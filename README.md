@@ -7,7 +7,7 @@ Cross-platform Rust system & developer-cache cleaner, real-time resource monitor
 - **Cross-Platform Parity**: Linux (Arch/Omarchy, Debian/Ubuntu, Fedora, NixOS, openSUSE, Alpine), macOS, and Windows.
 - **Hybrid Cleaner Engine**: Rust `CleanerModule` trait + declarative TOML rule engine (`rules/browsers/*`, `rules/apps/*`, `rules/agents/*`) with user overrides.
 - **Single-Pass `$HOME` Dev Cache Scanner**: Parallel `jwalk` + `rayon` discovery of `target/`, `node_modules/`, `.venv/`, `build/`, `vendor/`, and more, with 14-day idle staleness classification and active-build protection.
-- **Safety First**: Trash-by-default (`trash` crate), protected path blocklist, symlink-escape guard, active-process guard, SQLite audit log, and per-action privilege elevation (`pkexec`/`sudo`, `osascript`/`sudo`, UAC, or copyable command).
+- **Safety First**: Trash-by-default (`trash` crate), protected path blocklist, symlink-escape guard, active-process guard, SQLite audit log, and per-action privilege elevation (`pkexec`/`sudo` with masked TUI/GUI/CLI password entry or native OS prompt, `osascript`/`sudo`, UAC, or copyable command).
 - **Resource Monitor & Mini-HUD**: Live CPU (total & per-core), RAM/Swap, Network RX/TX, Disk space/I/O, Top Processes, and best-effort temperature/GPU telemetry.
 - **Coding Agent Zombie Reaper**: Process tree grouping by agent harness, CWD/Git branch/port enrichment, 4-state anomaly detection (`Active`, `TrueZombie`, `OrphanedHelper`, `Runaway`), safe parent `SIGCHLD`/kill reaping, tree kill, and self-protection.
 - **Junk Radar**: Live per-process disk-write velocity + SQLite directory growth snapshots (`telemetry.db`) with `table`/`json`/`md` reporting and opt-in background timer.
@@ -34,6 +34,13 @@ Cross-platform Rust system & developer-cache cleaner, real-time resource monitor
 ```bash
 # Check environment & detected platform capabilities
 cargo run -p broomie-cli -- doctor
+
+# Dry-run or clean including admin-required items (prompts masked sudo password on TTY)
+broomie clean --dry-run --elevate
+broomie clean --elevate
+
+# Non-interactive elevated clean reading the sudo password from stdin
+printf '%s\n' "$SUDO_PASS" | broomie clean --elevate -y --password-stdin --json
 
 # Run formatting, clippy, TOML & typo checks
 mise run check

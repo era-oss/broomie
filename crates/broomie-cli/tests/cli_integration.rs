@@ -145,7 +145,13 @@ fn binary_mcp_stdio_initialize_list_and_call() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"].as_str() == Some("find_large_files")),
+        "expected find_large_files in tools/list: {tools:?}"
+    );
 
     // 4. tools/call -> broomie_system_health
     writeln!(
@@ -285,4 +291,34 @@ fn binary_clean_non_interactive_permanent_refuses_without_yes() {
 
     assert!(!out.status.success());
     assert!(sample.exists(), "file must not be deleted without -y");
+}
+
+#[test]
+fn binary_clean_password_stdin_requires_yes_and_elevate_dry_run_skips_prompt() {
+    let home = tempfile::tempdir().expect("tempdir");
+
+    let no_yes = broomie_cmd(home.path())
+        .args(["clean", "--elevate", "--password-stdin"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run clean --password-stdin without -y");
+    assert!(!no_yes.status.success());
+    let stderr = String::from_utf8_lossy(&no_yes.stderr);
+    assert!(
+        stderr.contains("--password-stdin requires -y/--yes"),
+        "unexpected stderr: {stderr}"
+    );
+
+    let dry_run = broomie_cmd(home.path())
+        .args(["clean", "--elevate", "--dry-run", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run clean --elevate --dry-run --json");
+    assert!(
+        dry_run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&dry_run.stdout).expect("pure valid JSON");
+    assert_eq!(parsed["mode"], "DryRun");
 }

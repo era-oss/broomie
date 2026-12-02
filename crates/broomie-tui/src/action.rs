@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 
-use crate::app::{AppState, TabId};
+use crate::app::{AppState, DiskSubView, TabId};
 
 /// Semantic actions driving the Elm/TEA update loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +22,8 @@ pub enum Action {
     TriggerScan,
     TriggerClean,
     OpenElevationModal,
+    SubmitElevationPassword,
+    ToggleElevationMode,
     ExecuteElevation,
     CopyElevationCmd,
     ReapSelected,
@@ -37,6 +39,11 @@ pub enum Action {
     Quit,
     CycleTheme,
     CycleLanguage,
+    CycleLogFilter,
+    CopyBugReport,
+    ClearDiagnosticLogs,
+    DismissToasts,
+    CycleLargeThreshold,
     MouseClick(u16, u16),
     MouseScroll(i16),
     InputEvent(KeyEvent),
@@ -77,8 +84,40 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
     }
 
     // Elevation modal active
-    if state.elevation_modal.is_some() {
+    if let Some(modal) = &state.elevation_modal {
+        if modal.submitting {
+            return Action::Noop;
+        }
+        if modal.entering_password {
+            return match key.code {
+                KeyCode::Esc => Action::Cancel,
+                KeyCode::Enter => Action::SubmitElevationPassword,
+                KeyCode::Tab => Action::ToggleElevationMode,
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    Action::InputEvent(key)
+                }
+                KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    Action::CopyElevationCmd
+                }
+                KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    Action::ExecuteElevation
+                }
+                KeyCode::Backspace => Action::InputEvent(key),
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !c.is_control() =>
+                {
+                    Action::InputEvent(key)
+                }
+                _ => Action::Noop,
+            };
+        }
         return match key.code {
+            KeyCode::Char('p') | KeyCode::Tab if modal.password_supported => {
+                Action::ToggleElevationMode
+            }
             KeyCode::Char('e') | KeyCode::Enter => Action::ExecuteElevation,
             KeyCode::Char('y') => Action::CopyElevationCmd,
             KeyCode::Esc | KeyCode::Char('q') => Action::Cancel,
@@ -125,6 +164,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('6') => Action::SelectTab(TabId::Agents),
         KeyCode::Char('7') => Action::SelectTab(TabId::JunkRadar),
         KeyCode::Char('8') => Action::SelectTab(TabId::Tools),
+        KeyCode::Char('9') => Action::SelectTab(TabId::Logs),
 
         KeyCode::Up | KeyCode::Char('k') if state.active_tab != TabId::Agents => Action::MoveUp,
         KeyCode::Up => Action::MoveUp,
@@ -140,7 +180,21 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('s') | KeyCode::Char('r') => Action::TriggerScan,
         KeyCode::Char('c') => Action::TriggerClean,
         KeyCode::Char('e') => Action::OpenElevationModal,
-        KeyCode::Char('y') => Action::CopyElevationCmd,
+        KeyCode::Char('y') => {
+            if state.active_tab == TabId::Logs {
+                Action::CopyBugReport
+            } else {
+                Action::CopyElevationCmd
+            }
+        }
+        KeyCode::Char('f') if state.active_tab == TabId::Logs => Action::CycleLogFilter,
+        KeyCode::Char('x') if state.active_tab == TabId::Logs => Action::ClearDiagnosticLogs,
+        KeyCode::Char('d') => Action::DismissToasts,
+        KeyCode::Char('m')
+            if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::LargeOld =>
+        {
+            Action::CycleLargeThreshold
+        }
         KeyCode::Char('t') => {
             if state.active_tab == TabId::JunkRadar {
                 Action::TakeSnapshot

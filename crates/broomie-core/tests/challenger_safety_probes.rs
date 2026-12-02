@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_core::platform::{
-    ElevationPlan, ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PlatformProfile,
-    PrivilegeLevel, ProcessInfo, ProcessStatus, StandardPaths,
+    ElevationCredential, ElevationExecOutcome, ElevationPassword, ElevationPlan, ElevationTool,
+    LinuxDistro, MockElevationRunner, MockProcessBackend, OsKind, PlatformProfile, PrivilegeLevel,
+    ProcessInfo, ProcessStatus, StandardPaths,
 };
 use broomie_core::storage::StorageDb;
 use broomie_core::{BroomieError, DeletionMode, SafetyError, SafetyGuard};
@@ -770,4 +771,310 @@ fn cli_command_respects_cancellation_token() {
     );
     assert!(matches!(res, Err(BroomieError::Cancelled)));
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn elevated_clean_wrong_password_prevalidation_aborts_before_touching_any_files() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_dir = home.join(".cache/elev");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir");
+    let normal_file = cache_dir.join("normal.bin");
+    std::fs::write(&normal_file, vec![1u8; 64]).expect("write");
+
+    let paths = StandardPaths::for_home(home);
+    let profile = fake_user_profile();
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let db = StorageDb::open_in_memory().expect("db");
+    let inspector = MockProcessBackend::default();
+    let runner = MockElevationRunner::new().with_expected_password("right-pass");
+
+    let elev_item = CleanItem {
+        id: "sys.elev".to_string(),
+        cleaner_id: "system.linux".to_string(),
+        label: "Journal".to_string(),
+        path: PathBuf::from("/var/log/journal"),
+        allowed_root: None,
+        size_bytes: 2048,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "journalctl".to_string(),
+            args: vec!["--vacuum-time=7d".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: ElevationPlan::for_command(
+            &profile,
+            "journalctl",
+            &["--vacuum-time=7d"],
+            "Vacuum journal",
+        ),
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+
+    let items = vec![
+        make_file_item("norm", normal_file.clone(), Some(cache_dir), 64),
+        elev_item,
+    ];
+    let cred = ElevationCredential::Password(ElevationPassword::new("wrong-pass".to_string()));
+    let res = guard.execute_clean_elevated_with_progress(
+        &items,
+        DeletionMode::Permanent,
+        false,
+        &cred,
+        &runner,
+        &inspector,
+        Some(&db),
+        &CancellationToken::new(),
+        None,
+    );
+
+    assert!(matches!(res, Err(BroomieError::ElevationAuthFailed(_))));
+    assert_eq!(runner.validate_calls(), 1);
+    assert!(runner.executed_commands().is_empty());
+    assert!(normal_file.exists());
+    assert!(db.list_audit_logs(20).expect("logs").is_empty());
+}
+
+#[test]
+fn elevated_clean_mixed_batch_dry_run_active_guard_and_midbatch_failures() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_dir = home.join(".cache/elev_mix");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir");
+    let normal_file = cache_dir.join("normal.bin");
+    std::fs::write(&normal_file, vec![2u8; 128]).expect("write");
+
+    let paths = StandardPaths::for_home(home);
+    let profile = fake_user_profile();
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let db = StorageDb::open_in_memory().expect("db");
+
+    let live_pid = 4242;
+    let inspector = MockProcessBackend::new(
+        vec![ProcessInfo {
+            pid: live_pid,
+            ppid: Some(1),
+            pgid: Some(live_pid),
+            name: "apt-get".to_string(),
+            cmd: vec!["apt-get".to_string()],
+            exe: None,
+            cwd: None,
+            status: ProcessStatus::Sleeping,
+            cpu_percent: 0.0,
+            memory_bytes: 1024,
+            written_bytes: 0,
+            start_time_secs: 1,
+            run_time_secs: 10,
+            listening_ports: Vec::new(),
+        }],
+        9999,
+    );
+
+    let elev_ok = CleanItem {
+        id: "sys.elev.ok".to_string(),
+        cleaner_id: "system.linux".to_string(),
+        label: "Journal".to_string(),
+        path: PathBuf::from("/var/log/journal"),
+        allowed_root: None,
+        size_bytes: 4096,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "journalctl".to_string(),
+            args: vec!["--vacuum-time=7d".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: ElevationPlan::for_command(
+            &profile,
+            "journalctl",
+            &["--vacuum-time=7d"],
+            "Vacuum journal",
+        ),
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+
+    let elev_active = CleanItem {
+        id: "sys.elev.active".to_string(),
+        cleaner_id: "system.linux".to_string(),
+        label: "Apt".to_string(),
+        path: PathBuf::from("/var/cache/apt/archives"),
+        allowed_root: None,
+        size_bytes: 2048,
+        file_count: 2,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::CliCommand {
+            program: "apt-get".to_string(),
+            args: vec!["clean".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: ElevationPlan::for_command(
+            &profile,
+            "apt-get",
+            &["clean"],
+            "Clean apt",
+        ),
+        active_pids: vec![live_pid],
+        activity: None,
+        notes: None,
+    };
+
+    let elev_fail = CleanItem {
+        id: "sys.elev.fail".to_string(),
+        cleaner_id: "system.linux".to_string(),
+        label: "Pacman".to_string(),
+        path: PathBuf::from("/var/cache/pacman/pkg"),
+        allowed_root: None,
+        size_bytes: 1024,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::CliCommand {
+            program: "pacman".to_string(),
+            args: vec!["-Sc".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: ElevationPlan::for_command(
+            &profile,
+            "pacman",
+            &["-Sc"],
+            "Clean pacman",
+        ),
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+
+    let items = vec![
+        make_file_item("norm", normal_file.clone(), Some(cache_dir), 128),
+        elev_ok.clone(),
+        elev_active,
+        elev_fail,
+    ];
+
+    // 1. DryRun skips password validation & command execution even with wrong password
+    let dry_runner = MockElevationRunner::new().with_expected_password("real-secret");
+    let dry_summary = guard
+        .execute_clean_elevated_with_progress(
+            &items,
+            DeletionMode::DryRun,
+            false,
+            &ElevationCredential::Password(ElevationPassword::new("wrong".to_string())),
+            &dry_runner,
+            &inspector,
+            Some(&db),
+            &CancellationToken::new(),
+            None,
+        )
+        .expect("dry run succeeds");
+    assert_eq!(dry_runner.validate_calls(), 0);
+    assert!(dry_runner.executed_commands().is_empty());
+    assert_eq!(dry_summary.succeeded_count, 3);
+    assert_eq!(dry_summary.skipped_count, 1);
+    assert!(normal_file.exists());
+
+    // 2. Real mixed batch with right password
+    let runner = MockElevationRunner::new()
+        .with_expected_password("real-secret")
+        .with_fail_predicate(|plan| plan.target_program == "pacman");
+    let progress_steps = std::sync::Mutex::new(Vec::new());
+    let summary = guard
+        .execute_clean_elevated_with_progress(
+            &items,
+            DeletionMode::Permanent,
+            false,
+            &ElevationCredential::Password(ElevationPassword::new("real-secret".to_string())),
+            &runner,
+            &inspector,
+            Some(&db),
+            &CancellationToken::new(),
+            Some(&|done, total, freed| {
+                progress_steps
+                    .lock()
+                    .expect("lock")
+                    .push((done, total, freed));
+            }),
+        )
+        .expect("mixed elevated batch completes");
+
+    assert_eq!(runner.validate_calls(), 1);
+    assert_eq!(summary.succeeded_count, 2);
+    assert_eq!(summary.skipped_count, 1);
+    assert_eq!(summary.failed_count, 1);
+    assert_eq!(summary.freed_bytes, 128 + 4096);
+    assert_eq!(progress_steps.lock().expect("lock").len(), 4);
+    assert!(!normal_file.exists());
+
+    let executed = runner.executed_commands();
+    assert_eq!(executed.len(), 2);
+    assert_eq!(executed[0].0, "sudo");
+    assert!(!format!("{executed:?}").contains("real-secret"));
+
+    let logs = db.list_audit_logs(20).expect("logs");
+    assert!(
+        logs.iter()
+            .any(|l| l.deletion_mode == "Elevated" && l.outcome == "Deleted")
+    );
+    assert!(
+        logs.iter()
+            .any(|l| l.deletion_mode == "Elevated" && l.outcome == "Failed")
+    );
+    assert!(logs.iter().all(|l| {
+        l.error_msg
+            .as_deref()
+            .is_none_or(|m| !m.contains("real-secret"))
+    }));
+
+    // 3. Passwordless sudo with empty password skips validate_password
+    let nopass_runner = MockElevationRunner::new().with_passwordless(true);
+    let nopass_summary = guard
+        .execute_clean_elevated_with_progress(
+            std::slice::from_ref(&elev_ok),
+            DeletionMode::Permanent,
+            false,
+            &ElevationCredential::Password(ElevationPassword::new(String::new())),
+            &nopass_runner,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .expect("passwordless succeeds");
+    assert_eq!(nopass_runner.validate_calls(), 0);
+    assert_eq!(nopass_summary.succeeded_count, 1);
+
+    // 4. Mid-batch AuthFailed immediately aborts remaining items
+    let mid_auth_runner = MockElevationRunner::new()
+        .with_expected_password("real-secret")
+        .with_outcome_override(|plan| {
+            (plan.target_program == "journalctl")
+                .then(|| ElevationExecOutcome::AuthFailed("token expired".to_string()))
+        });
+    let mut second_elev = elev_ok.clone();
+    second_elev.id = "sys.elev.second".to_string();
+    second_elev.requires_elevation =
+        ElevationPlan::for_command(&profile, "apt-get", &["clean"], "Clean apt");
+    let abort_res = guard.execute_clean_elevated_with_progress(
+        &[elev_ok, second_elev],
+        DeletionMode::Permanent,
+        false,
+        &ElevationCredential::Password(ElevationPassword::new("real-secret".to_string())),
+        &mid_auth_runner,
+        &inspector,
+        None,
+        &CancellationToken::new(),
+        None,
+    );
+    assert!(matches!(
+        abort_res,
+        Err(BroomieError::ElevationAuthFailed(_))
+    ));
+    assert_eq!(mid_auth_runner.executed_commands().len(), 1);
 }

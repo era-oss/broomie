@@ -148,12 +148,16 @@ fn render_every_tab_subview_and_modal(state: &mut AppState, sizes: &[(u16, u16)]
                 .items
                 .iter()
                 .find(|i| i.requires_elevation.is_some())
+                .cloned()
             && let Some(plan) = locked.requires_elevation.clone()
         {
-            state.elevation_modal = Some(ElevationModal {
-                item: locked.clone(),
-                plan,
-            });
+            let pwd_ok =
+                state.profile.supports_password_elevation() && plan.sudo_stdin_command().is_some();
+            state.elevation_modal = Some(ElevationModal::for_single(locked, plan, pwd_ok));
+            draw_at_size(state, w, h);
+            if let Some(modal) = &mut state.elevation_modal {
+                modal.entering_password = false;
+            }
             draw_at_size(state, w, h);
             state.elevation_modal = None;
         }
@@ -186,11 +190,12 @@ async fn rapid_tab_and_action_cycling_and_out_of_bounds_mouse() {
     let (_backend, mut state) = populated_state().await;
 
     // Rapid tab cycling forward/backward
-    for _ in 0..64 {
+    let full_cycles = TabId::ALL.len() * 8;
+    for _ in 0..full_cycles {
         state.apply_action(Action::NextTab);
     }
     assert_eq!(state.active_tab, TabId::Dashboard);
-    for _ in 0..64 {
+    for _ in 0..full_cycles {
         state.apply_action(Action::PrevTab);
     }
     assert_eq!(state.active_tab, TabId::Dashboard);

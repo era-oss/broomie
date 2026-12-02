@@ -9,8 +9,9 @@ use broomie_core::{
     BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, MockCoreBackend,
 };
 use broomie_mcp::{
-    MAX_JSON_RPC_LINE_BYTES, MCP_PROTOCOL_VERSION, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS,
-    TOOL_SCAN_JUNK, TOOL_SYSTEM_HEALTH, error_codes, handle_json_rpc_line, run_reader_writer,
+    MAX_JSON_RPC_LINE_BYTES, MCP_PROTOCOL_VERSION, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT,
+    TOOL_LIST_AGENTS, TOOL_SCAN_JUNK, TOOL_SYSTEM_HEALTH, error_codes, handle_json_rpc_line,
+    run_reader_writer,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -233,7 +234,7 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
 }
 
 #[tokio::test]
-async fn sequential_multi_message_session_full_handshake_and_all_four_tools() {
+async fn sequential_multi_message_session_full_handshake_and_all_five_tools() {
     let backend = mock_backend();
 
     let session = [
@@ -287,6 +288,13 @@ async fn sequential_multi_message_session_full_handshake_and_all_four_tools() {
             "params": { "name": TOOL_JUNK_REPORT, "arguments": { "since": "24h" } }
         })
         .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": TOOL_FIND_LARGE_FILES, "arguments": { "min_size_mb": 100, "top": 5 } }
+        })
+        .to_string(),
     ];
 
     let input = format!("{}\n", session.join("\n"));
@@ -301,8 +309,8 @@ async fn sequential_multi_message_session_full_handshake_and_all_four_tools() {
         .map(|l| serde_json::from_str(l).expect("valid response JSON line"))
         .collect();
 
-    // 7 messages sent, 1 notification -> 6 responses expected
-    assert_eq!(responses.len(), 6);
+    // 8 messages sent, 1 notification -> 7 responses expected
+    assert_eq!(responses.len(), 7);
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(
         responses[0]["result"]["protocolVersion"],
@@ -312,10 +320,10 @@ async fn sequential_multi_message_session_full_handshake_and_all_four_tools() {
     assert_eq!(responses[1]["id"], 2);
     assert_eq!(
         responses[1]["result"]["tools"].as_array().map(Vec::len),
-        Some(4)
+        Some(5)
     );
 
-    for (idx, expected_id) in [(2, 3), (3, 4), (4, 5), (5, 6)] {
+    for (idx, expected_id) in [(2, 3), (3, 4), (4, 5), (5, 6), (6, 7)] {
         assert_eq!(responses[idx]["id"], expected_id);
         assert_eq!(responses[idx]["result"]["isError"], false);
         let payload_text = responses[idx]["result"]["content"][0]["text"]
@@ -371,7 +379,10 @@ impl CoreBackend for SlowCancellableBackend {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            if matches!(cmd, CoreCommand::ScanCleaners { .. }) {
+            if matches!(
+                cmd,
+                CoreCommand::ScanCleaners { .. } | CoreCommand::FindLargeOld { .. }
+            ) {
                 tokio::select! {
                     () = cancel.cancelled() => return Err(BroomieError::Cancelled),
                     () = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -452,6 +463,53 @@ async fn ping_and_notifications_cancelled_do_not_block_behind_slow_tool_call() {
         .expect("read cancelled scan");
     let cancel_resp: Value = serde_json::from_str(&line).expect("cancel json");
     assert_eq!(cancel_resp["id"], 10);
+    assert_eq!(cancel_resp["result"]["isError"], true);
+
+    drop(writer);
+    server_handle
+        .await
+        .expect("join server")
+        .expect("server ok");
+}
+
+#[tokio::test]
+async fn find_large_files_supports_cancellation_notification() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(SlowCancellableBackend {
+        inner: MockCoreBackend::new(),
+    });
+
+    let (client_in, server_in) = tokio::io::duplex(4096);
+    let (server_out, client_out) = tokio::io::duplex(4096);
+
+    let server_handle =
+        tokio::spawn(async move { run_reader_writer(server_in, server_out, backend).await });
+
+    let mut writer = client_in;
+    let mut reader = BufReader::new(client_out);
+
+    writer
+        .write_all(
+            br#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"find_large_files","arguments":{"min_size_mb":100}}}"#,
+        )
+        .await
+        .expect("write find_large_files");
+    writer.write_all(b"\n").await.expect("nl");
+    writer
+        .write_all(
+            br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":20}}"#,
+        )
+        .await
+        .expect("write cancel");
+    writer.write_all(b"\n").await.expect("nl");
+    writer.flush().await.expect("flush");
+
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+        .await
+        .expect("cancelled find_large_files must finish promptly")
+        .expect("read cancelled find_large_files");
+    let cancel_resp: Value = serde_json::from_str(&line).expect("cancel json");
+    assert_eq!(cancel_resp["id"], 20);
     assert_eq!(cancel_resp["result"]["isError"], true);
 
     drop(writer);

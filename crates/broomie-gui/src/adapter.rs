@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use broomie_core::{BroomieError, CoreBackend, CoreCommand, CoreEvent, ScanProfile};
+use broomie_core::analyzer::LargeOldFilter;
+use broomie_core::cleaners::CleanItem;
+use broomie_core::platform::ElevationCredential;
+use broomie_core::{BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode, ScanProfile};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -107,6 +110,42 @@ impl GuiAdapter {
                 )
                 .await?;
             }
+            GuiSection::Disk => {
+                let home = self.backend.paths().home;
+                let cmds = [
+                    CoreCommand::ScanDisk {
+                        root: home.clone(),
+                        max_depth: Some(3),
+                    },
+                    CoreCommand::FindLargeOld {
+                        root: home,
+                        filter: LargeOldFilter {
+                            min_size_bytes: state.large_min_size_mb.saturating_mul(1024 * 1024),
+                            min_age_days: None,
+                            top: 50,
+                        },
+                    },
+                ];
+                let mut first_err: Option<GuiError> = None;
+                for cmd in cmds {
+                    match self
+                        .dispatch_command_cancellable(state, cmd, cancel.clone())
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(GuiError::Cancelled) => return Err(GuiError::Cancelled),
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    state.status_message = format!("Disk scan partially updated ({err})");
+                    return Err(err);
+                }
+            }
             GuiSection::Monitor => {
                 self.dispatch_command_cancellable(state, CoreCommand::SampleResources, cancel)
                     .await?;
@@ -125,8 +164,93 @@ impl GuiAdapter {
                 )
                 .await?;
             }
+            GuiSection::Logs => {
+                state.mark_logs_read();
+                self.dispatch_command_cancellable(
+                    state,
+                    CoreCommand::ListDiagnosticLogs { limit: 200 },
+                    cancel,
+                )
+                .await?;
+            }
         }
         Ok(())
+    }
+
+    /// Cleans `items` using `mode` without privilege elevation.
+    pub async fn clean_items(
+        &self,
+        state: &mut GuiState,
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+        allow_active: bool,
+    ) -> Result<(), GuiError> {
+        self.clean_items_cancellable(state, items, mode, allow_active, CancellationToken::new())
+            .await
+    }
+
+    /// Cleans `items` using `mode` without privilege elevation, respecting `cancel`.
+    pub async fn clean_items_cancellable(
+        &self,
+        state: &mut GuiState,
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+        allow_active: bool,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(
+            state,
+            CoreCommand::CleanItems {
+                items,
+                mode,
+                allow_active,
+            },
+            cancel,
+        )
+        .await
+    }
+
+    /// Cleans `items` using `mode` and the provided [`ElevationCredential`].
+    pub async fn clean_items_elevated(
+        &self,
+        state: &mut GuiState,
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+        allow_active: bool,
+        credential: ElevationCredential,
+    ) -> Result<(), GuiError> {
+        self.clean_items_elevated_cancellable(
+            state,
+            items,
+            mode,
+            allow_active,
+            credential,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Cleans `items` using `mode` and the provided [`ElevationCredential`], respecting `cancel`.
+    pub async fn clean_items_elevated_cancellable(
+        &self,
+        state: &mut GuiState,
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+        allow_active: bool,
+        credential: ElevationCredential,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(
+            state,
+            CoreCommand::CleanItemsElevated {
+                items,
+                mode,
+                allow_active,
+                credential,
+            },
+            cancel,
+        )
+        .await
     }
 
     /// Executes a single [`CoreCommand`] against the backend and drains every emitted
@@ -170,6 +294,14 @@ impl GuiAdapter {
         if let Err(err) = exec_res {
             if matches!(err, BroomieError::Cancelled) || cancel.is_cancelled() {
                 return Err(GuiError::Cancelled);
+            }
+            if let BroomieError::ElevationAuthFailed(msg) = err {
+                if let Some(prompt) = &state.elevation_prompt
+                    && prompt.submitting
+                {
+                    state.apply_event(CoreEvent::ElevationAuthFailed(msg.clone()));
+                }
+                return Err(GuiError::ElevationAuthFailed(msg));
             }
             state.status_message = format!("Command failed: {err}");
             return Err(GuiError::Core(err));

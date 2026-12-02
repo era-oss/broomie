@@ -11,6 +11,10 @@ pub enum McpError {
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 
+    /// Invalid parameters supplied to a JSON-RPC method or tool call.
+    #[error("invalid params: {0}")]
+    InvalidParams(String),
+
     /// Underlying `broomie-core` execution error.
     #[error("core backend error: {0}")]
     Core(#[from] broomie_core::BroomieError),

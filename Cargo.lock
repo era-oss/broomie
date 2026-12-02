@@ -610,6 +610,7 @@ dependencies = [
  "broomie-tui",
  "clap",
  "clap_complete",
+ "crossterm",
  "miette",
  "serde",
  "serde_json",
@@ -617,6 +618,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -633,12 +635,14 @@ dependencies = [
  "miette",
  "nix 0.32.0",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "toml",
  "tracing",
+ "tracing-subscriber",
  "trash",
 ]
 
@@ -647,6 +651,7 @@ name = "broomie-gui"
 version = "0.1.0"
 dependencies = [
  "broomie-core",
+ "chrono",
  "rune",
  "serde",
  "tempfile",
@@ -654,6 +659,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -700,6 +706,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "windows-sys 0.101.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -732,6 +739,7 @@ dependencies = [
  "tracing",
  "tui-input",
  "tui-tree-widget",
+ "zeroize",
 ]
 
 [[package]]

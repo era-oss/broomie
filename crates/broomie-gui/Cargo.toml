@@ -12,10 +12,11 @@ workspace = true
 
 [features]
 default = ["rune-ui"]
-rune-ui = ["dep:rune"]
+rune-ui = ["dep:rune", "dep:zeroize"]
 
 [dependencies]
 broomie-core = { workspace = true }
+chrono = { workspace = true }
 rune = { workspace = true, features = [
   "accessibility",
   "embedded-fonts",
@@ -26,6 +27,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+zeroize = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rune = { workspace = true, features = ["x11"], optional = true }

@@ -7,6 +7,10 @@ pub enum GuiError {
     #[error("core backend error: {0}")]
     Core(#[from] broomie_core::BroomieError),
 
+    /// Elevation authentication failed (e.g., invalid password).
+    #[error("elevation authentication failed: {0}")]
+    ElevationAuthFailed(String),
+
     /// Background event channel closed unexpectedly before a command completed.
     #[error("event stream closed unexpectedly: {0}")]
     ChannelClosed(String),

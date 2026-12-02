@@ -10,7 +10,7 @@ use crate::components::widgets::format_bytes;
 use crate::i18n::tr;
 use crate::theme::{ThemePalette, theme_name};
 
-/// Renders the persistent header (app title + 8 tab buttons + throbber/search indicator).
+/// Renders the persistent header (app title + 9 tab buttons + throbber/search indicator).
 pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
     let block = Block::default()
@@ -102,28 +102,54 @@ pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         );
     }
 
-    // Second row: clickable 1-8 tab bar (responsive to narrow widths such as 80 cols)
+    // Second row: clickable 1-9 tab bar (responsive to narrow widths such as 80 cols)
     state.tab_bar_areas.clear();
     let available_width = rows[1].width;
+    let logs_badge = if state.unread_error_count > 0 {
+        format!("({})", state.unread_error_count)
+    } else {
+        String::new()
+    };
     let full_labels: Vec<String> = TabId::ALL
         .iter()
-        .map(|t| format!(" [{}] {} ", t.index() + 1, tr(state.language, t.i18n_key())))
+        .map(|t| {
+            let suffix = if *t == TabId::Logs {
+                logs_badge.as_str()
+            } else {
+                ""
+            };
+            format!(
+                " [{}] {}{} ",
+                t.index() + 1,
+                tr(state.language, t.i18n_key()),
+                suffix
+            )
+        })
         .collect();
     let full_total: usize = full_labels.iter().map(|s| s.chars().count() + 1).sum();
     let tight_labels: Vec<String> = TabId::ALL
         .iter()
-        .map(|t| format!("[{}]{}", t.index() + 1, compact_tab_label(*t)))
+        .map(|t| {
+            let suffix = if *t == TabId::Logs {
+                logs_badge.as_str()
+            } else {
+                ""
+            };
+            format!("{}:{}{}", t.index() + 1, compact_tab_label(*t), suffix)
+        })
         .collect();
+    let tight_total: usize = tight_labels.iter().map(|s| s.chars().count() + 1).sum();
 
-    let (labels, sep) = if full_total <= available_width as usize {
+    let (labels, sep) = if available_width >= 105 && full_total <= available_width as usize {
         (full_labels, " ")
+    } else if available_width >= 105
+        && full_labels.iter().map(|s| s.chars().count()).sum::<usize>() <= available_width as usize
+    {
+        (full_labels, "")
+    } else if tight_total <= available_width as usize {
+        (tight_labels, " ")
     } else {
-        let no_sep_total: usize = full_labels.iter().map(|s| s.chars().count()).sum();
-        if no_sep_total <= available_width as usize {
-            (full_labels, "")
-        } else {
-            (tight_labels, " ")
-        }
+        (tight_labels, "")
     };
 
     let mut tab_spans: Vec<Span<'static>> = Vec::new();
@@ -147,6 +173,10 @@ pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .fg(palette.highlight_fg)
                 .bg(palette.accent)
                 .add_modifier(Modifier::BOLD)
+        } else if tab == TabId::Logs && state.unread_error_count > 0 {
+            Style::default()
+                .fg(palette.danger)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(palette.fg_muted)
         };
@@ -168,6 +198,7 @@ fn compact_tab_label(tab: TabId) -> &'static str {
         TabId::Agents => "Agent",
         TabId::JunkRadar => "Radar",
         TabId::Tools => "Tools",
+        TabId::Logs => "Logs",
     }
 }
 

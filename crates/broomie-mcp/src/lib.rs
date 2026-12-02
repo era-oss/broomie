@@ -1,7 +1,8 @@
 //! Safe read-only stdio MCP server for `broomie`.
 //!
 //! Exposes strictly read-only inspection tools (`broomie_system_health`, `broomie_scan_junk`,
-//! `broomie_list_agents`, and `broomie_junk_report`) over newline-delimited JSON-RPC 2.0.
+//! `broomie_list_agents`, `broomie_junk_report`, and `find_large_files`) over newline-delimited
+//! JSON-RPC 2.0.
 
 pub mod error;
 pub mod protocol;
@@ -17,5 +18,6 @@ pub use server::{
     MAX_JSON_RPC_LINE_BYTES, handle_json_rpc_line, run_reader_writer, run_stdio_server,
 };
 pub use tools::{
-    TOOL_JUNK_REPORT, TOOL_LIST_AGENTS, TOOL_SCAN_JUNK, TOOL_SYSTEM_HEALTH, list_tools,
+    TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS, TOOL_SCAN_JUNK, TOOL_SYSTEM_HEALTH,
+    list_tools,
 };

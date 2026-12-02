@@ -8,6 +8,9 @@ pub mod ui;
 
 pub use adapter::GuiAdapter;
 pub use error::GuiError;
-pub use state::{FlatAgentRow, GuiSection, GuiState};
+pub use state::{
+    FlatAgentRow, GUI_LARGE_FILE_THRESHOLDS_MB, GuiCleanAction, GuiElevationPrompt, GuiLogFilter,
+    GuiSection, GuiState, GuiToast, GuiToastLevel,
+};
 #[cfg(feature = "rune-ui")]
 pub use ui::{new_headless_runtime, run_gui, view_gui};

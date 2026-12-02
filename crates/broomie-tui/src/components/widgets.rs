@@ -180,22 +180,26 @@ pub fn render_sparkline_card(
 
 /// Renders a stylized checkbox prefix for selectable tree/list rows.
 pub fn checkbox_span(selected: bool, locked: bool, palette: &ThemePalette) -> Span<'static> {
-    if locked {
-        Span::styled(
+    match (selected, locked) {
+        (true, true) => Span::styled(
+            "[✓]🔒",
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        (false, true) => Span::styled(
             "[🔒] ",
             Style::default()
                 .fg(palette.warning)
                 .add_modifier(Modifier::BOLD),
-        )
-    } else if selected {
-        Span::styled(
+        ),
+        (true, false) => Span::styled(
             "[✓] ",
             Style::default()
                 .fg(palette.success)
                 .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled("[ ] ", Style::default().fg(palette.fg_muted))
+        ),
+        (false, false) => Span::styled("[ ] ", Style::default().fg(palette.fg_muted)),
     }
 }
 

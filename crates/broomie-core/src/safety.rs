@@ -9,7 +9,10 @@ use broomie_cleaners::{
     CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
     execute_sqlite_domain_prune, execute_sqlite_vacuum,
 };
-use broomie_platform::{PrivilegeLevel, ProcessInspector, StandardPaths};
+use broomie_platform::{
+    ElevationCredential, ElevationExecOutcome, ElevationRunner, PrivilegeLevel, ProcessInspector,
+    StandardPaths,
+};
 use broomie_storage::{AuditRecord, StorageDb};
 use chrono::Utc;
 use tokio_util::sync::CancellationToken;
@@ -21,6 +24,8 @@ use crate::events::{CleanItemOutcome, CleanSummary};
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(300);
+const ELEVATION_VALIDATE_TIMEOUT: Duration = Duration::from_secs(30);
+const ELEVATION_TIMEOUT: Duration = Duration::from_secs(300);
 
 const UNIX_PROTECTED_PREFIXES: &[&str] = &[
     "/bin", "/sbin", "/usr", "/etc", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/System",
@@ -350,14 +355,8 @@ impl SafetyGuard {
             return Err(BroomieError::Cancelled);
         }
 
-        let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let session_id = format!("clean-{}-{seq}", Utc::now().timestamp_millis());
+        let mut batch = CleanBatchAcc::new(items.len(), mode);
         let total = items.len();
-        let mut freed_bytes: u64 = 0;
-        let mut succeeded_count: usize = 0;
-        let mut failed_count: usize = 0;
-        let mut skipped_count: usize = 0;
-        let mut outcomes = Vec::with_capacity(total);
 
         for (idx, item) in items.iter().enumerate() {
             if cancel.is_cancelled() {
@@ -368,225 +367,343 @@ impl SafetyGuard {
                 let err_msg = "Requires elevation".to_string();
                 self.record_item_audit(
                     storage,
-                    &session_id,
+                    &batch.session_id,
                     item,
                     mode,
                     "Skipped",
                     Some(err_msg.clone()),
                 )?;
-                skipped_count += 1;
-                outcomes.push(CleanItemOutcome {
-                    item_id: item.id.clone(),
-                    path: item.path.clone(),
-                    size_bytes: item.size_bytes,
-                    outcome: "Skipped".to_string(),
-                    error: Some(err_msg),
-                });
+                batch.push_skipped(item, err_msg);
                 if let Some(cb) = progress_cb {
-                    cb(idx + 1, total, freed_bytes);
+                    cb(idx + 1, total, batch.freed_bytes);
                 }
                 continue;
             }
 
-            if let Err(SafetyError::ActiveProcess { pids, .. }) =
-                self.check_active_process(item, inspector, allow_active)
+            self.execute_normal_item(
+                item,
+                mode,
+                allow_active,
+                inspector,
+                storage,
+                cancel,
+                &mut batch,
+            )?;
+
+            if let Some(cb) = progress_cb {
+                cb(idx + 1, total, batch.freed_bytes);
+            }
+        }
+
+        Ok(batch.into_summary())
+    }
+
+    /// Executes cleanup across a mixed batch of unprivileged and elevation-required items.
+    ///
+    /// When `mode != DeletionMode::DryRun` and `credential` is [`ElevationCredential::Password`],
+    /// validates the password **once** before mutating any normal or elevated item so an incorrect
+    /// password aborts with [`BroomieError::ElevationAuthFailed`] without leaving partial state or
+    /// hammering PAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_clean_elevated_with_progress(
+        &self,
+        items: &[CleanItem],
+        mode: DeletionMode,
+        allow_active: bool,
+        credential: &ElevationCredential,
+        runner: &dyn ElevationRunner,
+        inspector: &dyn ProcessInspector,
+        storage: Option<&StorageDb>,
+        cancel: &CancellationToken,
+        progress_cb: Option<&dyn Fn(usize, usize, u64)>,
+    ) -> Result<CleanSummary, BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        let has_elevated_items = self.privilege == PrivilegeLevel::User
+            && items.iter().any(|item| item.requires_elevation.is_some());
+
+        if mode != DeletionMode::DryRun
+            && has_elevated_items
+            && let ElevationCredential::Password(pwd) = credential
+        {
+            let skip_validate = pwd.is_empty() && runner.has_cached_or_nopasswd_sudo();
+            if !skip_validate {
+                let is_cancelled = || cancel.is_cancelled();
+                match runner.validate_password(pwd, ELEVATION_VALIDATE_TIMEOUT, &is_cancelled) {
+                    ElevationExecOutcome::Succeeded => {}
+                    ElevationExecOutcome::AuthFailed(msg) => {
+                        return Err(BroomieError::ElevationAuthFailed(msg));
+                    }
+                    ElevationExecOutcome::Failed(msg) => {
+                        return if cancel.is_cancelled() {
+                            Err(BroomieError::Cancelled)
+                        } else {
+                            Err(BroomieError::Other(msg))
+                        };
+                    }
+                }
+            }
+        }
+
+        let mut batch = CleanBatchAcc::new(items.len(), mode);
+        let total = items.len();
+
+        for (idx, item) in items.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
+
+            if let Some(plan) = &item.requires_elevation
+                && self.privilege == PrivilegeLevel::User
             {
-                let err_msg = format!("Active process running (PIDs: {pids:?})");
-                self.record_item_audit(
+                if let Err(SafetyError::ActiveProcess { pids, .. }) =
+                    self.check_active_process(item, inspector, allow_active)
+                {
+                    let err_msg = format!("Active process running (PIDs: {pids:?})");
+                    self.record_item_audit(
+                        storage,
+                        &batch.session_id,
+                        item,
+                        mode,
+                        "Skipped",
+                        Some(err_msg.clone()),
+                    )?;
+                    batch.push_skipped(item, err_msg);
+                    if let Some(cb) = progress_cb {
+                        cb(idx + 1, total, batch.freed_bytes);
+                    }
+                    continue;
+                }
+
+                if mode == DeletionMode::DryRun {
+                    self.record_item_audit(storage, &batch.session_id, item, mode, "DryRun", None)?;
+                    batch.push_succeeded(item, "DryRun".to_string(), item.size_bytes);
+                    if let Some(cb) = progress_cb {
+                        cb(idx + 1, total, batch.freed_bytes);
+                    }
+                    continue;
+                }
+
+                let is_cancelled = || cancel.is_cancelled();
+                match runner.execute(plan, credential, ELEVATION_TIMEOUT, &is_cancelled) {
+                    ElevationExecOutcome::Succeeded => {
+                        self.record_item_audit_with_mode_label(
+                            storage,
+                            &batch.session_id,
+                            item,
+                            item.size_bytes,
+                            "Elevated",
+                            "Deleted",
+                            None,
+                        )?;
+                        batch.push_succeeded(item, "Deleted".to_string(), item.size_bytes);
+                    }
+                    ElevationExecOutcome::AuthFailed(msg) => {
+                        self.record_item_audit_with_mode_label(
+                            storage,
+                            &batch.session_id,
+                            item,
+                            item.size_bytes,
+                            "Elevated",
+                            "Failed",
+                            Some(msg.clone()),
+                        )?;
+                        return Err(BroomieError::ElevationAuthFailed(msg));
+                    }
+                    ElevationExecOutcome::Failed(msg) => {
+                        if cancel.is_cancelled() {
+                            return Err(BroomieError::Cancelled);
+                        }
+                        self.record_item_audit_with_mode_label(
+                            storage,
+                            &batch.session_id,
+                            item,
+                            item.size_bytes,
+                            "Elevated",
+                            "Failed",
+                            Some(msg.clone()),
+                        )?;
+                        batch.push_failed(item, msg);
+                    }
+                }
+
+                if let Some(cb) = progress_cb {
+                    cb(idx + 1, total, batch.freed_bytes);
+                }
+                continue;
+            }
+
+            self.execute_normal_item(
+                item,
+                mode,
+                allow_active,
+                inspector,
+                storage,
+                cancel,
+                &mut batch,
+            )?;
+
+            if let Some(cb) = progress_cb {
+                cb(idx + 1, total, batch.freed_bytes);
+            }
+        }
+
+        Ok(batch.into_summary())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_normal_item(
+        &self,
+        item: &CleanItem,
+        mode: DeletionMode,
+        allow_active: bool,
+        inspector: &dyn ProcessInspector,
+        storage: Option<&StorageDb>,
+        cancel: &CancellationToken,
+        batch: &mut CleanBatchAcc,
+    ) -> Result<(), BroomieError> {
+        if let Err(SafetyError::ActiveProcess { pids, .. }) =
+            self.check_active_process(item, inspector, allow_active)
+        {
+            let err_msg = format!("Active process running (PIDs: {pids:?})");
+            self.record_item_audit(
+                storage,
+                &batch.session_id,
+                item,
+                mode,
+                "Skipped",
+                Some(err_msg.clone()),
+            )?;
+            batch.push_skipped(item, err_msg);
+            return Ok(());
+        }
+
+        let needs_path_validation = matches!(
+            item.method,
+            CleanMethod::FileDelete
+                | CleanMethod::SqliteVacuum
+                | CleanMethod::SqliteDomainPrune { .. }
+        );
+        if needs_path_validation
+            && let Err(err) = self.validate_path(&item.path, item.allowed_root.as_deref())
+        {
+            let err_msg = err.to_string();
+            self.record_item_audit(
+                storage,
+                &batch.session_id,
+                item,
+                mode,
+                "Failed",
+                Some(err_msg.clone()),
+            )?;
+            if matches!(
+                err,
+                SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }
+            ) {
+                return Err(BroomieError::SafetyViolation(err));
+            }
+            batch.push_failed(item, err_msg);
+            return Ok(());
+        }
+
+        if mode == DeletionMode::DryRun {
+            self.record_item_audit(storage, &batch.session_id, item, mode, "DryRun", None)?;
+            batch.push_succeeded(item, "DryRun".to_string(), item.size_bytes);
+            return Ok(());
+        }
+
+        let exec_result: Result<(String, u64), BroomieError> = match &item.method {
+            CleanMethod::FileDelete => match mode {
+                DeletionMode::Trash => self
+                    .safe_trash_target(&item.path, item.allowed_root.as_deref())
+                    .map(|()| ("Trashed".to_string(), item.size_bytes))
+                    .map_err(safety_to_broomie),
+                DeletionMode::Permanent => self
+                    .safe_remove_target(&item.path, item.allowed_root.as_deref(), false)
+                    .map(|()| ("Deleted".to_string(), item.size_bytes))
+                    .map_err(safety_to_broomie),
+                DeletionMode::Shred => self
+                    .safe_remove_target(&item.path, item.allowed_root.as_deref(), true)
+                    .map(|()| ("Deleted".to_string(), item.size_bytes))
+                    .map_err(safety_to_broomie),
+                DeletionMode::DryRun => unreachable!("handled above"),
+            },
+            CleanMethod::CliCommand { program, args } => {
+                execute_cli_command(program, args, &item.path, cancel)
+                    .map(|()| ("Deleted".to_string(), item.size_bytes))
+            }
+            CleanMethod::SqliteVacuum => execute_sqlite_vacuum(&item.path)
+                .map(|reclaimed| ("Deleted".to_string(), reclaimed))
+                .map_err(|e| {
+                    BroomieError::Other(
+                        SafetyError::InvalidPath {
+                            path: item.path.clone(),
+                            reason: e.to_string(),
+                        }
+                        .to_string(),
+                    )
+                }),
+            CleanMethod::SqliteDomainPrune {
+                tables,
+                whitelist_domains,
+            } => execute_sqlite_domain_prune(&item.path, tables, whitelist_domains)
+                .map(|reclaimed| ("Deleted".to_string(), reclaimed))
+                .map_err(|e| {
+                    BroomieError::Other(
+                        SafetyError::InvalidPath {
+                            path: item.path.clone(),
+                            reason: e.to_string(),
+                        }
+                        .to_string(),
+                    )
+                }),
+        };
+
+        match exec_result {
+            Ok((outcome_label, item_freed)) => {
+                self.record_item_audit_with_size(
                     storage,
-                    &session_id,
+                    &batch.session_id,
                     item,
+                    item_freed,
                     mode,
-                    "Skipped",
-                    Some(err_msg.clone()),
+                    &outcome_label,
+                    None,
                 )?;
-                skipped_count += 1;
-                outcomes.push(CleanItemOutcome {
-                    item_id: item.id.clone(),
-                    path: item.path.clone(),
-                    size_bytes: item.size_bytes,
-                    outcome: "Skipped".to_string(),
-                    error: Some(err_msg),
-                });
-                if let Some(cb) = progress_cb {
-                    cb(idx + 1, total, freed_bytes);
-                }
-                continue;
+                batch.push_succeeded(item, outcome_label, item_freed);
             }
-
-            let needs_path_validation = matches!(
-                item.method,
-                CleanMethod::FileDelete
-                    | CleanMethod::SqliteVacuum
-                    | CleanMethod::SqliteDomainPrune { .. }
-            );
-            if needs_path_validation
-                && let Err(err) = self.validate_path(&item.path, item.allowed_root.as_deref())
-            {
+            Err(BroomieError::Cancelled) => {
+                return Err(BroomieError::Cancelled);
+            }
+            Err(BroomieError::SafetyViolation(err)) => {
                 let err_msg = err.to_string();
                 self.record_item_audit(
                     storage,
-                    &session_id,
+                    &batch.session_id,
+                    item,
+                    mode,
+                    "Failed",
+                    Some(err_msg),
+                )?;
+                return Err(BroomieError::SafetyViolation(err));
+            }
+            Err(err) => {
+                let err_msg = err.to_string();
+                self.record_item_audit(
+                    storage,
+                    &batch.session_id,
                     item,
                     mode,
                     "Failed",
                     Some(err_msg.clone()),
                 )?;
-                if matches!(
-                    err,
-                    SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }
-                ) {
-                    return Err(BroomieError::SafetyViolation(err));
-                }
-                failed_count += 1;
-                outcomes.push(CleanItemOutcome {
-                    item_id: item.id.clone(),
-                    path: item.path.clone(),
-                    size_bytes: item.size_bytes,
-                    outcome: "Failed".to_string(),
-                    error: Some(err_msg),
-                });
-                if let Some(cb) = progress_cb {
-                    cb(idx + 1, total, freed_bytes);
-                }
-                continue;
-            }
-
-            if mode == DeletionMode::DryRun {
-                self.record_item_audit(storage, &session_id, item, mode, "DryRun", None)?;
-                succeeded_count += 1;
-                freed_bytes = freed_bytes.saturating_add(item.size_bytes);
-                outcomes.push(CleanItemOutcome {
-                    item_id: item.id.clone(),
-                    path: item.path.clone(),
-                    size_bytes: item.size_bytes,
-                    outcome: "DryRun".to_string(),
-                    error: None,
-                });
-                if let Some(cb) = progress_cb {
-                    cb(idx + 1, total, freed_bytes);
-                }
-                continue;
-            }
-
-            let exec_result: Result<(String, u64), BroomieError> = match &item.method {
-                CleanMethod::FileDelete => match mode {
-                    DeletionMode::Trash => self
-                        .safe_trash_target(&item.path, item.allowed_root.as_deref())
-                        .map(|()| ("Trashed".to_string(), item.size_bytes))
-                        .map_err(safety_to_broomie),
-                    DeletionMode::Permanent => self
-                        .safe_remove_target(&item.path, item.allowed_root.as_deref(), false)
-                        .map(|()| ("Deleted".to_string(), item.size_bytes))
-                        .map_err(safety_to_broomie),
-                    DeletionMode::Shred => self
-                        .safe_remove_target(&item.path, item.allowed_root.as_deref(), true)
-                        .map(|()| ("Deleted".to_string(), item.size_bytes))
-                        .map_err(safety_to_broomie),
-                    DeletionMode::DryRun => unreachable!("handled above"),
-                },
-                CleanMethod::CliCommand { program, args } => {
-                    execute_cli_command(program, args, &item.path, cancel)
-                        .map(|()| ("Deleted".to_string(), item.size_bytes))
-                }
-                CleanMethod::SqliteVacuum => execute_sqlite_vacuum(&item.path)
-                    .map(|reclaimed| ("Deleted".to_string(), reclaimed))
-                    .map_err(|e| {
-                        BroomieError::Other(
-                            SafetyError::InvalidPath {
-                                path: item.path.clone(),
-                                reason: e.to_string(),
-                            }
-                            .to_string(),
-                        )
-                    }),
-                CleanMethod::SqliteDomainPrune {
-                    tables,
-                    whitelist_domains,
-                } => execute_sqlite_domain_prune(&item.path, tables, whitelist_domains)
-                    .map(|reclaimed| ("Deleted".to_string(), reclaimed))
-                    .map_err(|e| {
-                        BroomieError::Other(
-                            SafetyError::InvalidPath {
-                                path: item.path.clone(),
-                                reason: e.to_string(),
-                            }
-                            .to_string(),
-                        )
-                    }),
-            };
-
-            match exec_result {
-                Ok((outcome_label, item_freed)) => {
-                    self.record_item_audit_with_size(
-                        storage,
-                        &session_id,
-                        item,
-                        item_freed,
-                        mode,
-                        &outcome_label,
-                        None,
-                    )?;
-                    succeeded_count += 1;
-                    freed_bytes = freed_bytes.saturating_add(item_freed);
-                    outcomes.push(CleanItemOutcome {
-                        item_id: item.id.clone(),
-                        path: item.path.clone(),
-                        size_bytes: item_freed,
-                        outcome: outcome_label,
-                        error: None,
-                    });
-                }
-                Err(BroomieError::Cancelled) => {
-                    return Err(BroomieError::Cancelled);
-                }
-                Err(BroomieError::SafetyViolation(err)) => {
-                    let err_msg = err.to_string();
-                    self.record_item_audit(
-                        storage,
-                        &session_id,
-                        item,
-                        mode,
-                        "Failed",
-                        Some(err_msg.clone()),
-                    )?;
-                    return Err(BroomieError::SafetyViolation(err));
-                }
-                Err(err) => {
-                    let err_msg = err.to_string();
-                    self.record_item_audit(
-                        storage,
-                        &session_id,
-                        item,
-                        mode,
-                        "Failed",
-                        Some(err_msg.clone()),
-                    )?;
-                    failed_count += 1;
-                    outcomes.push(CleanItemOutcome {
-                        item_id: item.id.clone(),
-                        path: item.path.clone(),
-                        size_bytes: item.size_bytes,
-                        outcome: "Failed".to_string(),
-                        error: Some(err_msg),
-                    });
-                }
-            }
-
-            if let Some(cb) = progress_cb {
-                cb(idx + 1, total, freed_bytes);
+                batch.push_failed(item, err_msg);
             }
         }
 
-        Ok(CleanSummary {
-            session_id,
-            mode,
-            freed_bytes,
-            succeeded_count,
-            failed_count,
-            skipped_count,
-            outcomes,
-        })
+        Ok(())
     }
 
     fn record_item_audit(
@@ -620,6 +737,28 @@ impl SafetyGuard {
         outcome: &str,
         error_msg: Option<String>,
     ) -> Result<(), BroomieError> {
+        self.record_item_audit_with_mode_label(
+            storage,
+            session_id,
+            item,
+            size_bytes,
+            deletion_mode_str(mode),
+            outcome,
+            error_msg,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_item_audit_with_mode_label(
+        &self,
+        storage: Option<&StorageDb>,
+        session_id: &str,
+        item: &CleanItem,
+        size_bytes: u64,
+        deletion_mode_label: &str,
+        outcome: &str,
+        error_msg: Option<String>,
+    ) -> Result<(), BroomieError> {
         let Some(db) = storage else {
             return Ok(());
         };
@@ -630,7 +769,7 @@ impl SafetyGuard {
             cleaner_id: item.cleaner_id.clone(),
             path: item.path.to_string_lossy().into_owned(),
             size_bytes,
-            deletion_mode: deletion_mode_str(mode).to_string(),
+            deletion_mode: deletion_mode_label.to_string(),
             risk_level: risk_level_str(item.risk).to_string(),
             outcome: outcome.to_string(),
             error_msg,
@@ -1440,5 +1579,77 @@ fn risk_level_str(risk: RiskLevel) -> &'static str {
         RiskLevel::Safe => "Safe",
         RiskLevel::Moderate => "Moderate",
         RiskLevel::Caution => "Caution",
+    }
+}
+
+struct CleanBatchAcc {
+    session_id: String,
+    mode: DeletionMode,
+    freed_bytes: u64,
+    succeeded_count: usize,
+    failed_count: usize,
+    skipped_count: usize,
+    outcomes: Vec<CleanItemOutcome>,
+}
+
+impl CleanBatchAcc {
+    fn new(capacity: usize, mode: DeletionMode) -> Self {
+        let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("clean-{}-{seq}", Utc::now().timestamp_millis());
+        Self {
+            session_id,
+            mode,
+            freed_bytes: 0,
+            succeeded_count: 0,
+            failed_count: 0,
+            skipped_count: 0,
+            outcomes: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn push_succeeded(&mut self, item: &CleanItem, outcome: String, freed: u64) {
+        self.succeeded_count += 1;
+        self.freed_bytes = self.freed_bytes.saturating_add(freed);
+        self.outcomes.push(CleanItemOutcome {
+            item_id: item.id.clone(),
+            path: item.path.clone(),
+            size_bytes: freed,
+            outcome,
+            error: None,
+        });
+    }
+
+    fn push_skipped(&mut self, item: &CleanItem, err_msg: String) {
+        self.skipped_count += 1;
+        self.outcomes.push(CleanItemOutcome {
+            item_id: item.id.clone(),
+            path: item.path.clone(),
+            size_bytes: item.size_bytes,
+            outcome: "Skipped".to_string(),
+            error: Some(err_msg),
+        });
+    }
+
+    fn push_failed(&mut self, item: &CleanItem, err_msg: String) {
+        self.failed_count += 1;
+        self.outcomes.push(CleanItemOutcome {
+            item_id: item.id.clone(),
+            path: item.path.clone(),
+            size_bytes: item.size_bytes,
+            outcome: "Failed".to_string(),
+            error: Some(err_msg),
+        });
+    }
+
+    fn into_summary(self) -> CleanSummary {
+        CleanSummary {
+            session_id: self.session_id,
+            mode: self.mode,
+            freed_bytes: self.freed_bytes,
+            succeeded_count: self.succeeded_count,
+            failed_count: self.failed_count,
+            skipped_count: self.skipped_count,
+            outcomes: self.outcomes,
+        }
     }
 }

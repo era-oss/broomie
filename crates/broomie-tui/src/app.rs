@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use broomie_core::analyzer::{
     AppRemnant, DiskTreeNode, DuplicateGroup, DuplicateReport, HygieneScanReport, InstalledApp,
@@ -14,21 +14,27 @@ use broomie_core::cleaners::dev::docker::{
     DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
 };
 use broomie_core::cleaners::{
-    CleanItem, CleanerCategory, ProjectActivityStatus, RiskLevel, ScanFilter,
+    CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel, ScanFilter,
 };
 use broomie_core::monitor::{
     AgentNode, AgentState, AgentTreeSnapshot, JunkReport, ReapAction, ReapReport, ResourceSnapshot,
     TimerStatus, TopProcessEntry,
 };
-use broomie_core::platform::{ElevationPlan, PlatformProfile, StandardPaths};
+use broomie_core::platform::{
+    ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, PlatformProfile,
+    PrivilegeLevel, StandardPaths,
+};
 use broomie_core::storage::{AuditRecord, DirGrowthRecord, ProcessWriteSummary};
 use broomie_core::{
     BroomieConfig, BroomieError, CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
-    Language, ScanProfile, ScanSummary, ThemeKind,
+    DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, Language, ScanProfile, ScanSummary,
+    ThemeKind, format_bug_report, global_diagnostics,
 };
+use chrono::Utc;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event as CrosstermEvent, KeyEvent,
+    DisableMouseCapture, EnableMouseCapture, Event as CrosstermEvent, KeyCode, KeyEvent,
+    KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -46,9 +52,11 @@ use tokio_util::sync::CancellationToken;
 use tui_input::Input;
 use tui_input::backend::crossterm::to_input_request;
 use tui_tree_widget::TreeState;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::action::{Action, map_key_event, map_mouse_event};
-use crate::components::{mini_hud, modals};
+use crate::components::toasts::{MAX_QUEUED_TOASTS, ToastNotification, toast_ttl};
+use crate::components::{mini_hud, modals, toasts};
 use crate::error::TuiError;
 use crate::i18n::{next_language, tr};
 use crate::theme::{ThemePalette, next_theme, theme_name};
@@ -57,7 +65,13 @@ use crate::views;
 static PANIC_HOOK_ONCE: Once = Once::new();
 static GUARD_PANIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Identifies the 8 top-level tabs of `broomie-tui`.
+/// Size threshold presets (in MiB) for `4: Disk -> Large/Old`.
+pub const LARGE_FILE_THRESHOLDS_MB: [u64; 4] = [50, 100, 500, 1024];
+
+/// Maximum number of diagnostic log entries retained in TUI state.
+const MAX_DIAGNOSTIC_LOGS: usize = 500;
+
+/// Identifies the 9 top-level tabs of `broomie-tui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TabId {
     Dashboard,
@@ -68,10 +82,11 @@ pub enum TabId {
     Agents,
     JunkRadar,
     Tools,
+    Logs,
 }
 
 impl TabId {
-    pub const ALL: [TabId; 8] = [
+    pub const ALL: [TabId; 9] = [
         TabId::Dashboard,
         TabId::Cleaner,
         TabId::DevCaches,
@@ -80,6 +95,7 @@ impl TabId {
         TabId::Agents,
         TabId::JunkRadar,
         TabId::Tools,
+        TabId::Logs,
     ];
 
     pub fn index(self) -> usize {
@@ -92,6 +108,7 @@ impl TabId {
             TabId::Agents => 5,
             TabId::JunkRadar => 6,
             TabId::Tools => 7,
+            TabId::Logs => 8,
         }
     }
 
@@ -113,8 +130,18 @@ impl TabId {
             TabId::Agents => "tab.agents",
             TabId::JunkRadar => "tab.junk_radar",
             TabId::Tools => "tab.tools",
+            TabId::Logs => "tab.logs",
         }
     }
+}
+
+/// Active severity filter on Tab `[9] Logs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogFilter {
+    #[default]
+    All,
+    Errors,
+    Warnings,
 }
 
 /// Severity level for the transient status banner in the Mini-HUD.
@@ -137,6 +164,7 @@ pub struct StatusBanner {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
     CleanSelected,
+    CleanLargeFiles,
     ReapAgent(ReapAction),
     UninstallApp {
         identifier: String,
@@ -152,11 +180,116 @@ pub struct ConfirmModal {
     pub action: ConfirmAction,
 }
 
-/// Elevation dialog state showing the exact command and `[e]` / `[y]` controls.
-#[derive(Debug, Clone)]
+/// Elevation dialog state supporting inline sudo password entry and native OS prompt fallback.
+#[derive(Clone)]
 pub struct ElevationModal {
     pub item: CleanItem,
     pub plan: ElevationPlan,
+    pub items: Vec<CleanItem>,
+    pub elevated_items: Vec<(CleanItem, ElevationPlan)>,
+    pub mode: DeletionMode,
+    pub password_supported: bool,
+    pub entering_password: bool,
+    pub password: Zeroizing<String>,
+    pub error_message: Option<String>,
+    pub attempts: u8,
+    pub submitting: bool,
+}
+
+impl std::fmt::Debug for ElevationModal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ElevationModal")
+            .field("item", &self.item)
+            .field("plan", &self.plan)
+            .field("items_len", &self.items.len())
+            .field("elevated_items_len", &self.elevated_items.len())
+            .field("mode", &self.mode)
+            .field("password_supported", &self.password_supported)
+            .field("entering_password", &self.entering_password)
+            .field("password", &"[REDACTED]")
+            .field("error_message", &self.error_message)
+            .field("attempts", &self.attempts)
+            .field("submitting", &self.submitting)
+            .finish()
+    }
+}
+
+impl ElevationModal {
+    /// Creates an [`ElevationModal`] targeting a single elevation-locked item.
+    pub fn for_single(item: CleanItem, plan: ElevationPlan, password_supported: bool) -> Self {
+        let password_supported = password_supported && plan.sudo_stdin_command().is_some();
+        Self {
+            items: vec![item.clone()],
+            elevated_items: vec![(item.clone(), plan.clone())],
+            item,
+            plan,
+            mode: DeletionMode::Trash,
+            password_supported,
+            entering_password: password_supported,
+            password: Zeroizing::new(String::new()),
+            error_message: None,
+            attempts: 0,
+            submitting: false,
+        }
+    }
+
+    /// Creates an [`ElevationModal`] for a selected batch (normal + elevated items).
+    pub fn for_batch(items: Vec<CleanItem>, mode: DeletionMode, password_supported: bool) -> Self {
+        let elevated_items: Vec<(CleanItem, ElevationPlan)> = items
+            .iter()
+            .filter_map(|i| i.requires_elevation.clone().map(|p| (i.clone(), p)))
+            .collect();
+        let password_supported = password_supported
+            && !elevated_items.is_empty()
+            && elevated_items
+                .iter()
+                .all(|(_, p)| p.sudo_stdin_command().is_some());
+        let (item, plan) = if let Some(first) = elevated_items.first().cloned() {
+            first
+        } else {
+            let fallback_item = items.first().cloned().unwrap_or_else(|| CleanItem {
+                id: String::new(),
+                cleaner_id: String::new(),
+                label: String::new(),
+                path: PathBuf::new(),
+                allowed_root: None,
+                size_bytes: 0,
+                file_count: 0,
+                category: CleanerCategory::System,
+                risk: RiskLevel::Caution,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            });
+            let fallback_plan = ElevationPlan {
+                tool: ElevationTool::Sudo,
+                command: String::new(),
+                args: Vec::new(),
+                description: String::new(),
+                requires_tty: false,
+                target_program: String::new(),
+                target_args: Vec::new(),
+                supports_password_stdin: false,
+            };
+            (fallback_item, fallback_plan)
+        };
+        Self {
+            item,
+            plan,
+            items,
+            elevated_items,
+            mode,
+            password_supported,
+            entering_password: password_supported,
+            password: Zeroizing::new(String::new()),
+            error_message: None,
+            attempts: 0,
+            submitting: false,
+        }
+    }
 }
 
 /// Entry inside the `Ctrl+P` Command Palette.
@@ -253,6 +386,24 @@ fn default_palette_commands() -> Vec<PaletteCommand> {
             label: "Go to Tools & Settings",
             hint: "8",
             action: Action::SelectTab(TabId::Tools),
+        },
+        PaletteCommand {
+            id: "tab.logs",
+            label: "Go to Error & Bug Logs",
+            hint: "9",
+            action: Action::SelectTab(TabId::Logs),
+        },
+        PaletteCommand {
+            id: "logs.clear",
+            label: "Clear Error Logs",
+            hint: "x",
+            action: Action::ClearDiagnosticLogs,
+        },
+        PaletteCommand {
+            id: "toasts.dismiss",
+            label: "Dismiss Toasts",
+            hint: "d",
+            action: Action::DismissToasts,
         },
         PaletteCommand {
             id: "agents.reap_orphans",
@@ -355,12 +506,13 @@ enum BusyOp {
     JunkReport,
     RadarTimer,
     AuditLogs,
+    DiagnosticLogs,
     ToolsApps,
     ToolsStartup,
     Uninstall,
 }
 
-/// Complete Elm/TEA state for the 8-tab `broomie` terminal UI.
+/// Complete Elm/TEA state for the 9-tab `broomie` terminal UI.
 pub struct AppState {
     pub active_tab: TabId,
     pub theme_kind: ThemeKind,
@@ -403,6 +555,8 @@ pub struct AppState {
     pub disk_selected: usize,
     pub disk_subview: DiskSubView,
     pub large_files: Vec<LargeFileEntry>,
+    pub large_threshold_idx: usize,
+    pub selected_large_paths: HashSet<PathBuf>,
     pub duplicates: Option<DuplicateReport>,
     pub hygiene: Option<HygieneScanReport>,
 
@@ -418,6 +572,13 @@ pub struct AppState {
     pub tools_subview: ToolsSubView,
     pub tools_selected: usize,
     pub settings_selected: usize,
+
+    pub diagnostic_logs: Vec<DiagnosticEntry>,
+    pub log_filter: LogFilter,
+    pub logs_selected: usize,
+    pub unread_error_count: usize,
+    pub toasts: Vec<ToastNotification>,
+    pub toast_areas: Vec<(u64, Rect)>,
 
     pub tab_bar_areas: Vec<(TabId, Rect)>,
     pub subview_bar_areas: Vec<(usize, Rect)>,
@@ -435,11 +596,14 @@ pub struct AppState {
     pub tools_apps_table_state: TableState,
     pub tools_startup_table_state: TableState,
     pub tools_settings_list_state: ListState,
+    pub logs_table_state: TableState,
     pub palette_list_state: ListState,
 
     busy_ops: HashSet<BusyOp>,
     cleaner_scanned: bool,
     dev_scanned: bool,
+    logs_loaded: bool,
+    next_toast_id: u64,
 }
 
 impl AppState {
@@ -486,6 +650,8 @@ impl AppState {
             disk_selected: 0,
             disk_subview: DiskSubView::Tree,
             large_files: Vec::new(),
+            large_threshold_idx: 0,
+            selected_large_paths: HashSet::new(),
             duplicates: None,
             hygiene: None,
             junk_report: None,
@@ -499,6 +665,12 @@ impl AppState {
             tools_subview: ToolsSubView::Apps,
             tools_selected: 0,
             settings_selected: 0,
+            diagnostic_logs: Vec::new(),
+            log_filter: LogFilter::default(),
+            logs_selected: 0,
+            unread_error_count: 0,
+            toasts: Vec::new(),
+            toast_areas: Vec::new(),
             tab_bar_areas: Vec::new(),
             subview_bar_areas: Vec::new(),
             list_body_area: Rect::default(),
@@ -514,10 +686,13 @@ impl AppState {
             tools_apps_table_state: TableState::default(),
             tools_startup_table_state: TableState::default(),
             tools_settings_list_state: ListState::default(),
+            logs_table_state: TableState::default(),
             palette_list_state: ListState::default(),
             busy_ops: HashSet::new(),
             cleaner_scanned: false,
             dev_scanned: false,
+            logs_loaded: false,
+            next_toast_id: 1,
         }
     }
 
@@ -526,10 +701,213 @@ impl AppState {
     }
 
     pub fn set_banner(&mut self, level: StatusLevel, message: impl Into<String>) {
+        let msg = message.into();
+        if matches!(
+            level,
+            StatusLevel::Error | StatusLevel::Warning | StatusLevel::Success
+        ) {
+            self.push_toast(level, "broomie", msg.clone());
+        }
+        self.status_banner = Some(StatusBanner {
+            level,
+            message: msg,
+        });
+    }
+
+    fn set_banner_only(&mut self, level: StatusLevel, message: impl Into<String>) {
         self.status_banner = Some(StatusBanner {
             level,
             message: message.into(),
         });
+    }
+
+    /// Returns the active Large/Old file size threshold in MiB.
+    pub fn large_threshold_mb(&self) -> u64 {
+        LARGE_FILE_THRESHOLDS_MB[self.large_threshold_idx % LARGE_FILE_THRESHOLDS_MB.len()]
+    }
+
+    /// Returns the active Large/Old file size threshold in bytes.
+    pub fn large_threshold_bytes(&self) -> u64 {
+        self.large_threshold_mb() * 1024 * 1024
+    }
+
+    /// Pushes a floating toast notification, deduplicating identical active `(level, message)` toasts.
+    pub fn push_toast(
+        &mut self,
+        level: StatusLevel,
+        source: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        let source = source.into();
+        let message = message.into();
+        let now = Instant::now();
+        let expires_at = now + toast_ttl(level);
+
+        if let Some(existing) = self
+            .toasts
+            .iter_mut()
+            .find(|t| t.level == level && t.message == message)
+        {
+            existing.repeat_count = existing.repeat_count.saturating_add(1);
+            existing.expires_at = expires_at;
+            existing.source = source;
+            return;
+        }
+
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.saturating_add(1);
+        self.toasts.insert(
+            0,
+            ToastNotification {
+                id,
+                level,
+                source,
+                message,
+                repeat_count: 1,
+                expires_at,
+            },
+        );
+        self.toasts.truncate(MAX_QUEUED_TOASTS);
+    }
+
+    /// Records a diagnostic entry newest-first (capped at 500), updating unread error badge and optional toast.
+    pub fn push_diagnostic(&mut self, entry: DiagnosticEntry, emit_toast: bool) {
+        let duplicate = if entry.id > 0 {
+            self.diagnostic_logs.iter().any(|e| {
+                e.id == entry.id
+                    && e.level == entry.level
+                    && e.source == entry.source
+                    && e.message == entry.message
+            })
+        } else {
+            self.diagnostic_logs.iter().take(24).any(|e| {
+                e.level == entry.level && e.source == entry.source && e.message == entry.message
+            })
+        };
+        if duplicate {
+            return;
+        }
+
+        if entry.level == DiagnosticLevel::Error && self.active_tab != TabId::Logs {
+            self.unread_error_count = self.unread_error_count.saturating_add(1);
+        }
+
+        if emit_toast {
+            match entry.level {
+                DiagnosticLevel::Error => {
+                    self.push_toast(
+                        StatusLevel::Error,
+                        entry.source.clone(),
+                        entry.message.clone(),
+                    );
+                }
+                DiagnosticLevel::Warn => {
+                    self.push_toast(
+                        StatusLevel::Warning,
+                        entry.source.clone(),
+                        entry.message.clone(),
+                    );
+                }
+                DiagnosticLevel::Info => {}
+            }
+        }
+
+        self.diagnostic_logs.insert(0, entry);
+        self.diagnostic_logs.truncate(MAX_DIAGNOSTIC_LOGS);
+        self.clamp_selections();
+    }
+
+    fn merge_historical_diagnostics(&mut self, entries: Vec<DiagnosticEntry>) {
+        for entry in entries {
+            let duplicate = if entry.id > 0 {
+                self.diagnostic_logs.iter().any(|e| {
+                    e.id == entry.id
+                        && e.level == entry.level
+                        && e.source == entry.source
+                        && e.message == entry.message
+                })
+            } else {
+                self.diagnostic_logs.iter().any(|e| {
+                    e.level == entry.level && e.source == entry.source && e.message == entry.message
+                })
+            };
+            if !duplicate {
+                self.diagnostic_logs.push(entry);
+            }
+        }
+        self.diagnostic_logs
+            .sort_by_key(|a| std::cmp::Reverse(a.timestamp));
+        self.diagnostic_logs.truncate(MAX_DIAGNOSTIC_LOGS);
+        self.clamp_selections();
+    }
+
+    /// Removes expired toasts and returns `true` if any toast expired.
+    pub fn prune_expired_toasts(&mut self, now: Instant) -> bool {
+        let before = self.toasts.len();
+        self.toasts.retain(|t| t.expires_at > now);
+        let changed = self.toasts.len() != before;
+        if changed && self.toasts.is_empty() {
+            self.toast_areas.clear();
+        }
+        changed
+    }
+
+    /// Dismisses all currently active toast notifications.
+    pub fn dismiss_toasts(&mut self) {
+        self.toasts.clear();
+        self.toast_areas.clear();
+    }
+
+    /// Returns severity counts for diagnostic logs currently held in TUI state.
+    pub fn diagnostic_counts(&self) -> DiagnosticCounts {
+        let mut counts = DiagnosticCounts::default();
+        for entry in &self.diagnostic_logs {
+            match entry.level {
+                DiagnosticLevel::Error => counts.errors += 1,
+                DiagnosticLevel::Warn => counts.warnings += 1,
+                DiagnosticLevel::Info => counts.infos += 1,
+            }
+        }
+        counts
+    }
+
+    /// Returns diagnostic entries matching the active [`LogFilter`] and `/` search query (newest-first).
+    pub fn filtered_diagnostic_logs(&self) -> Vec<&DiagnosticEntry> {
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        self.diagnostic_logs
+            .iter()
+            .filter(|entry| match self.log_filter {
+                LogFilter::All => true,
+                LogFilter::Errors => entry.level == DiagnosticLevel::Error,
+                LogFilter::Warnings => entry.level == DiagnosticLevel::Warn,
+            })
+            .filter(|entry| {
+                needle.is_empty()
+                    || entry.source.to_ascii_lowercase().contains(&needle)
+                    || entry.message.to_ascii_lowercase().contains(&needle)
+                    || entry.level.as_str().to_ascii_lowercase().contains(&needle)
+                    || entry
+                        .detail
+                        .as_deref()
+                        .is_some_and(|d| d.to_ascii_lowercase().contains(&needle))
+            })
+            .collect()
+    }
+
+    /// Records a core error into diagnostic logs, toast stack, and Mini-HUD status banner.
+    pub fn record_core_error(&mut self, msg: String) {
+        self.push_diagnostic(
+            DiagnosticEntry {
+                id: 0,
+                timestamp: Utc::now(),
+                level: DiagnosticLevel::Error,
+                source: "core".to_string(),
+                message: msg.clone(),
+                detail: None,
+            },
+            true,
+        );
+        self.set_banner_only(StatusLevel::Error, msg);
     }
 
     pub fn cleaner_items(&self) -> Vec<&CleanItem> {
@@ -854,6 +1232,8 @@ impl AppState {
         } else {
             self.settings_selected = clamp_index(self.settings_selected, 5);
         }
+        let logs_len = self.filtered_diagnostic_logs().len();
+        self.logs_selected = clamp_index(self.logs_selected, logs_len);
     }
 
     /// Removes cleaned item IDs from `scan_summary` and `selected_item_ids`, recomputing totals.
@@ -977,15 +1357,38 @@ impl AppState {
             CoreEvent::CleanCompleted(summary) => {
                 self.finish_busy(BusyOp::Clean);
                 self.finish_busy(BusyOp::Uninstall);
+                if let Some(mut modal) = self.elevation_modal.take() {
+                    modal.password.zeroize();
+                }
                 if summary.mode != DeletionMode::DryRun {
                     let mut cleaned_ids = Vec::new();
                     let mut cleaned_paths = HashSet::new();
+                    let mut trashed_or_deleted_paths = HashSet::new();
                     for outcome in &summary.outcomes {
                         if outcome.error.is_none()
                             && !matches!(outcome.outcome.as_str(), "Skipped" | "Failed" | "DryRun")
                         {
                             cleaned_ids.push(outcome.item_id.clone());
                             cleaned_paths.insert(outcome.path.clone());
+                            if matches!(outcome.outcome.as_str(), "Trashed" | "Deleted") {
+                                trashed_or_deleted_paths.insert(outcome.path.clone());
+                            }
+                        } else if outcome.outcome == "Failed" {
+                            let err_msg = outcome
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "Failed to clean item".to_string());
+                            self.push_diagnostic(
+                                DiagnosticEntry {
+                                    id: 0,
+                                    timestamp: Utc::now(),
+                                    level: DiagnosticLevel::Error,
+                                    source: outcome.item_id.clone(),
+                                    message: err_msg,
+                                    detail: Some(outcome.path.display().to_string()),
+                                },
+                                false,
+                            );
                         }
                     }
                     self.prune_cleaned_item_ids(&cleaned_ids);
@@ -993,15 +1396,48 @@ impl AppState {
                         self.app_remnants
                             .retain(|r| !cleaned_paths.contains(&r.path));
                     }
+                    if !trashed_or_deleted_paths.is_empty() {
+                        self.large_files
+                            .retain(|f| !trashed_or_deleted_paths.contains(&f.path));
+                        self.selected_large_paths
+                            .retain(|p| !trashed_or_deleted_paths.contains(p));
+                        self.clamp_selections();
+                    }
                 }
-                self.set_banner(
-                    StatusLevel::Success,
-                    format!(
-                        "Cleaned {} items ({} skipped, {} failed)",
-                        summary.succeeded_count, summary.skipped_count, summary.failed_count
-                    ),
+                let msg = format!(
+                    "Cleaned {} items ({} skipped, {} failed)",
+                    summary.succeeded_count, summary.skipped_count, summary.failed_count
                 );
+                if summary.failed_count > 0 {
+                    self.set_banner_only(StatusLevel::Error, msg.clone());
+                    self.push_toast(StatusLevel::Error, "clean", msg);
+                } else {
+                    self.set_banner_only(StatusLevel::Success, msg.clone());
+                    self.push_toast(StatusLevel::Success, "clean", msg);
+                }
                 self.last_clean_summary = Some(summary);
+            }
+            CoreEvent::ElevationAuthFailed(msg) => {
+                self.finish_busy(BusyOp::Clean);
+                if let Some(modal) = &mut self.elevation_modal {
+                    modal.submitting = false;
+                    modal.password.zeroize();
+                    modal.attempts = modal.attempts.saturating_add(1);
+                    modal.error_message = Some(msg.clone());
+                    modal.entering_password = modal.password_supported;
+                }
+                self.push_diagnostic(
+                    DiagnosticEntry {
+                        id: 0,
+                        timestamp: Utc::now(),
+                        level: DiagnosticLevel::Warn,
+                        source: "elevation".to_string(),
+                        message: msg.clone(),
+                        detail: None,
+                    },
+                    true,
+                );
+                self.set_banner_only(StatusLevel::Warning, msg);
             }
             CoreEvent::ResourceTick(snap) => {
                 push_bounded(
@@ -1029,13 +1465,36 @@ impl AppState {
             }
             CoreEvent::AgentsReaped(report) => {
                 self.finish_busy(BusyOp::Reap);
-                self.set_banner(
-                    StatusLevel::Info,
-                    format!(
+                for (pid, err) in &report.failed {
+                    self.push_diagnostic(
+                        DiagnosticEntry {
+                            id: 0,
+                            timestamp: Utc::now(),
+                            level: DiagnosticLevel::Error,
+                            source: format!("agent:{pid}"),
+                            message: err.clone(),
+                            detail: None,
+                        },
+                        false,
+                    );
+                }
+                if !report.failed.is_empty() {
+                    let msg = format!(
+                        "Reaped {:?} ({} failed, protected skipped: {:?})",
+                        report.reaped_pids,
+                        report.failed.len(),
+                        report.skipped_protected_pids
+                    );
+                    self.set_banner_only(StatusLevel::Error, msg.clone());
+                    self.push_toast(StatusLevel::Error, "agents", msg);
+                } else {
+                    let msg = format!(
                         "Reaped {:?} (protected skipped: {:?})",
                         report.reaped_pids, report.skipped_protected_pids
-                    ),
-                );
+                    );
+                    self.set_banner_only(StatusLevel::Success, msg.clone());
+                    self.push_toast(StatusLevel::Success, "agents", msg);
+                }
                 self.last_reap_report = Some(report);
             }
             CoreEvent::DiskTreeReady(tree) => {
@@ -1047,6 +1506,9 @@ impl AppState {
             }
             CoreEvent::LargeOldReady(entries) => {
                 self.finish_busy(BusyOp::DiskLargeOld);
+                let valid_paths: HashSet<&PathBuf> = entries.iter().map(|e| &e.path).collect();
+                self.selected_large_paths
+                    .retain(|p| valid_paths.contains(p));
                 self.large_files = entries;
                 self.clamp_selections();
             }
@@ -1081,6 +1543,11 @@ impl AppState {
                 self.audit_logs = logs;
                 self.clamp_selections();
             }
+            CoreEvent::DiagnosticLogsReady(entries) => {
+                self.finish_busy(BusyOp::DiagnosticLogs);
+                self.logs_loaded = true;
+                self.merge_historical_diagnostics(entries);
+            }
             CoreEvent::StartupListReady(entries) => {
                 self.finish_busy(BusyOp::ToolsStartup);
                 self.startup_entries = entries;
@@ -1114,7 +1581,8 @@ impl AppState {
                 self.busy_ops.clear();
                 self.is_busy = false;
                 self.busy_label = None;
-                self.set_banner(StatusLevel::Error, msg);
+                self.handle_elevation_submit_error(&msg);
+                self.record_core_error(msg);
             }
         }
     }
@@ -1173,7 +1641,11 @@ impl AppState {
                 } else if self.command_palette.is_some() {
                     self.command_palette = None;
                 } else if self.elevation_modal.is_some() {
-                    self.elevation_modal = None;
+                    if self.elevation_modal.as_ref().is_some_and(|m| !m.submitting)
+                        && let Some(mut modal) = self.elevation_modal.take()
+                    {
+                        modal.password.zeroize();
+                    }
                 } else if self.confirm_modal.is_some() {
                     self.confirm_modal = None;
                 } else if self.search_active {
@@ -1211,6 +1683,33 @@ impl AppState {
                     match modal.action {
                         ConfirmAction::CleanSelected => {
                             let items = self.selected_items_for_active_clean_tab();
+                            if !items.is_empty() {
+                                let needs_elevation = self.profile.privilege
+                                    == PrivilegeLevel::User
+                                    && items.iter().any(|i| i.requires_elevation.is_some());
+                                if needs_elevation {
+                                    let password_supported =
+                                        self.can_password_elevate_items(&items);
+                                    self.elevation_modal = Some(ElevationModal::for_batch(
+                                        items,
+                                        DeletionMode::Trash,
+                                        password_supported,
+                                    ));
+                                } else {
+                                    let label = tr(self.language, "status.cleaning").to_string();
+                                    self.start_busy(BusyOp::Clean, Some(label));
+                                    effects.push(TuiEffect::DispatchCore(
+                                        CoreCommand::CleanItems {
+                                            items,
+                                            mode: DeletionMode::Trash,
+                                            allow_active: false,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                        ConfirmAction::CleanLargeFiles => {
+                            let items = self.selected_large_file_clean_items();
                             if !items.is_empty() {
                                 let label = tr(self.language, "status.cleaning").to_string();
                                 self.start_busy(BusyOp::Clean, Some(label));
@@ -1269,7 +1768,35 @@ impl AppState {
                 effects.extend(self.trigger_tab_scan());
             }
             Action::TriggerClean => {
-                if !matches!(
+                if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::LargeOld {
+                    let items = self.selected_large_file_clean_items();
+                    if items.is_empty() {
+                        self.set_banner(
+                            StatusLevel::Warning,
+                            tr(self.language, "status.nothing_selected"),
+                        );
+                    } else {
+                        let total_bytes: u64 = items
+                            .iter()
+                            .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+                        let size_str = crate::components::widgets::format_bytes(total_bytes);
+                        let message = match self.language {
+                            Language::En => format!(
+                                "Move {} selected large file(s) ({size_str}) to Trash?",
+                                items.len()
+                            ),
+                            Language::Vi => format!(
+                                "Chuyển {} tệp lớn đã chọn ({size_str}) vào Thùng rác?",
+                                items.len()
+                            ),
+                        };
+                        self.confirm_modal = Some(ConfirmModal {
+                            title: tr(self.language, "modal.confirm_title").to_string(),
+                            message,
+                            action: ConfirmAction::CleanLargeFiles,
+                        });
+                    }
+                } else if !matches!(
                     self.active_tab,
                     TabId::Dashboard | TabId::Cleaner | TabId::DevCaches
                 ) {
@@ -1285,16 +1812,49 @@ impl AppState {
                             tr(self.language, "status.nothing_selected"),
                         );
                     } else {
+                        let elevated_count = if self.profile.privilege == PrivilegeLevel::User {
+                            items
+                                .iter()
+                                .filter(|i| i.requires_elevation.is_some())
+                                .count()
+                        } else {
+                            0
+                        };
                         let total_bytes: u64 = items
                             .iter()
                             .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+                        let size_str = crate::components::widgets::format_bytes(total_bytes);
+                        let message = match self.language {
+                            Language::En => {
+                                if elevated_count > 0 {
+                                    format!(
+                                        "Move {} selected item(s) ({size_str}) to Trash?\n({elevated_count} item(s) require admin elevation)",
+                                        items.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "Move {} selected item(s) ({size_str}) to Trash?",
+                                        items.len()
+                                    )
+                                }
+                            }
+                            Language::Vi => {
+                                if elevated_count > 0 {
+                                    format!(
+                                        "Chuyển {} mục đã chọn ({size_str}) vào Thùng rác?\n({elevated_count} mục cần quyền quản trị)",
+                                        items.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "Chuyển {} mục đã chọn ({size_str}) vào Thùng rác?",
+                                        items.len()
+                                    )
+                                }
+                            }
+                        };
                         self.confirm_modal = Some(ConfirmModal {
                             title: tr(self.language, "modal.confirm_title").to_string(),
-                            message: format!(
-                                "Move {} selected item(s) ({}) to Trash?",
-                                items.len(),
-                                crate::components::widgets::format_bytes(total_bytes)
-                            ),
+                            message,
                             action: ConfirmAction::CleanSelected,
                         });
                     }
@@ -1303,28 +1863,96 @@ impl AppState {
             Action::OpenElevationModal => {
                 if let Some(item) = self.focused_clean_item().cloned() {
                     if let Some(plan) = item.requires_elevation.clone() {
-                        self.elevation_modal = Some(ElevationModal { item, plan });
+                        let password_supported = self.profile.supports_password_elevation()
+                            && plan.sudo_stdin_command().is_some();
+                        self.elevation_modal =
+                            Some(ElevationModal::for_single(item, plan, password_supported));
                     } else {
                         self.set_banner(
                             StatusLevel::Info,
-                            "Selected item does not require elevation.",
+                            tr(self.language, "status.no_elevation_needed"),
                         );
                     }
                 }
             }
+            Action::ToggleElevationMode => {
+                if let Some(modal) = &mut self.elevation_modal
+                    && modal.password_supported
+                    && !modal.submitting
+                {
+                    modal.entering_password = !modal.entering_password;
+                }
+            }
+            Action::SubmitElevationPassword => {
+                if let Some(modal) = &mut self.elevation_modal
+                    && modal.password_supported
+                    && modal.entering_password
+                    && !modal.submitting
+                {
+                    let raw = std::mem::take(&mut *modal.password);
+                    let pwd = ElevationPassword::new(raw);
+                    modal.password.zeroize();
+                    modal.submitting = true;
+                    modal.error_message = None;
+                    let items = modal.items.clone();
+                    let mode = modal.mode;
+                    let label = tr(self.language, "status.cleaning").to_string();
+                    self.start_busy(BusyOp::Clean, Some(label));
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::CleanItemsElevated {
+                        items,
+                        mode,
+                        allow_active: false,
+                        credential: ElevationCredential::Password(pwd),
+                    }));
+                }
+            }
             Action::ExecuteElevation => {
-                if let Some(modal) = self.elevation_modal.take() {
-                    effects.push(TuiEffect::RunElevated {
-                        item: modal.item,
-                        plan: modal.plan,
-                    });
+                if let Some(modal) = &mut self.elevation_modal
+                    && !modal.submitting
+                {
+                    let single_tty = modal.items.len() == 1
+                        && modal.elevated_items.len() == 1
+                        && modal.plan.requires_tty;
+                    if single_tty {
+                        if let Some(mut taken) = self.elevation_modal.take() {
+                            taken.password.zeroize();
+                            effects.push(TuiEffect::RunElevated {
+                                item: taken.item,
+                                plan: taken.plan,
+                            });
+                        }
+                    } else {
+                        modal.password.zeroize();
+                        modal.submitting = true;
+                        modal.error_message = None;
+                        let items = modal.items.clone();
+                        let mode = modal.mode;
+                        let label = tr(self.language, "status.cleaning").to_string();
+                        self.start_busy(BusyOp::Clean, Some(label));
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::CleanItemsElevated {
+                            items,
+                            mode,
+                            allow_active: false,
+                            credential: ElevationCredential::NativePrompt,
+                        }));
+                    }
                 }
             }
             Action::CopyElevationCmd => {
                 let cmd = self
                     .elevation_modal
                     .as_ref()
-                    .map(|m| m.plan.display_command())
+                    .map(|m| {
+                        if m.elevated_items.is_empty() {
+                            m.plan.display_command()
+                        } else {
+                            m.elevated_items
+                                .iter()
+                                .map(|(_, p)| p.display_command())
+                                .collect::<Vec<_>>()
+                                .join(" && ")
+                        }
+                    })
                     .or_else(|| {
                         self.focused_clean_item()
                             .and_then(|i| i.requires_elevation.as_ref())
@@ -1333,7 +1961,10 @@ impl AppState {
                 if let Some(cmd_str) = cmd {
                     effects.push(TuiEffect::CopyClipboard(cmd_str));
                 } else {
-                    self.set_banner(StatusLevel::Info, "No elevation command for current item.");
+                    self.set_banner(
+                        StatusLevel::Info,
+                        tr(self.language, "status.no_elevation_cmd"),
+                    );
                 }
             }
             Action::ReapSelected => {
@@ -1425,12 +2056,71 @@ impl AppState {
                 self.start_busy(BusyOp::RadarTimer, None);
                 effects.push(TuiEffect::DispatchCore(CoreCommand::UninstallRadarTimer));
             }
+            Action::CycleLogFilter => {
+                self.log_filter = match self.log_filter {
+                    LogFilter::All => LogFilter::Errors,
+                    LogFilter::Errors => LogFilter::Warnings,
+                    LogFilter::Warnings => LogFilter::All,
+                };
+                self.logs_selected = 0;
+            }
+            Action::CopyBugReport => {
+                let filtered = self.filtered_diagnostic_logs();
+                if let Some(entry) = filtered
+                    .get(clamp_index(self.logs_selected, filtered.len()))
+                    .copied()
+                {
+                    let report = format_bug_report(entry, &self.profile);
+                    effects.push(TuiEffect::CopyClipboard(report));
+                    let msg = tr(self.language, "status.bug_report_copied").to_string();
+                    self.set_banner_only(StatusLevel::Success, msg.clone());
+                    self.push_toast(StatusLevel::Success, "logs", msg);
+                } else {
+                    self.set_banner(
+                        StatusLevel::Info,
+                        tr(self.language, "status.no_log_selected"),
+                    );
+                }
+            }
+            Action::ClearDiagnosticLogs => {
+                self.diagnostic_logs.clear();
+                self.unread_error_count = 0;
+                self.logs_selected = 0;
+            }
+            Action::DismissToasts => {
+                self.dismiss_toasts();
+            }
+            Action::CycleLargeThreshold => {
+                self.large_threshold_idx =
+                    (self.large_threshold_idx + 1) % LARGE_FILE_THRESHOLDS_MB.len();
+                self.disk_selected = 0;
+                let scan_label = tr(self.language, "status.scanning").to_string();
+                self.start_busy(BusyOp::DiskLargeOld, Some(scan_label));
+                effects.push(TuiEffect::DispatchCore(CoreCommand::FindLargeOld {
+                    root: self.paths.home.clone(),
+                    filter: LargeOldFilter {
+                        min_size_bytes: self.large_threshold_bytes(),
+                        min_age_days: None,
+                        top: 50,
+                    },
+                }));
+            }
             Action::MouseClick(col, row) => {
                 if self.show_help
                     || self.command_palette.is_some()
                     || self.elevation_modal.is_some()
                     || self.confirm_modal.is_some()
                 {
+                    return effects;
+                }
+                if let Some((toast_id, _)) = self
+                    .toast_areas
+                    .iter()
+                    .find(|(_, rect)| rect_contains(*rect, col, row))
+                    .map(|(id, r)| (*id, *r))
+                {
+                    self.toasts.retain(|t| t.id != toast_id);
+                    self.toast_areas.retain(|(id, _)| *id != toast_id);
                     return effects;
                 }
                 if let Some((tab, _)) = self
@@ -1469,6 +2159,9 @@ impl AppState {
                 }
             }
             Action::MouseScroll(delta) => {
+                if self.elevation_modal.is_some() || self.confirm_modal.is_some() {
+                    return effects;
+                }
                 self.move_selection(delta as isize);
             }
         }
@@ -1476,6 +2169,28 @@ impl AppState {
     }
 
     fn handle_text_input(&mut self, key: KeyEvent) {
+        if let Some(modal) = &mut self.elevation_modal {
+            if modal.entering_password && !modal.submitting {
+                match key.code {
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        modal.password.zeroize();
+                    }
+                    KeyCode::Backspace => {
+                        modal.password.pop();
+                    }
+                    KeyCode::Char(c)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                            && !c.is_control() =>
+                    {
+                        modal.password.push(c);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         let evt = CrosstermEvent::Key(key);
         if let Some(req) = to_input_request(&evt) {
             if let Some(palette) = &mut self.command_palette {
@@ -1489,6 +2204,7 @@ impl AppState {
                 self.disk_selected = 0;
                 self.radar_selected = 0;
                 self.tools_selected = 0;
+                self.logs_selected = 0;
             }
         }
     }
@@ -1544,6 +2260,17 @@ impl AppState {
                     TuiEffect::DispatchCore(CoreCommand::ListStartup),
                 ]
             }
+            TabId::Logs => {
+                self.unread_error_count = 0;
+                if !self.logs_loaded {
+                    self.start_busy(BusyOp::DiagnosticLogs, None);
+                    vec![TuiEffect::DispatchCore(CoreCommand::ListDiagnosticLogs {
+                        limit: 200,
+                    })]
+                } else {
+                    Vec::new()
+                }
+            }
         }
     }
 
@@ -1591,9 +2318,9 @@ impl AppState {
                         vec![TuiEffect::DispatchCore(CoreCommand::FindLargeOld {
                             root,
                             filter: LargeOldFilter {
-                                min_size_bytes: 50 * 1024 * 1024,
+                                min_size_bytes: self.large_threshold_bytes(),
                                 min_age_days: None,
-                                top: 30,
+                                top: 50,
                             },
                         })]
                     }
@@ -1627,6 +2354,13 @@ impl AppState {
                     TuiEffect::DispatchCore(CoreCommand::FindAppRemnants { app_filter: None }),
                     TuiEffect::DispatchCore(CoreCommand::ListStartup),
                 ]
+            }
+            TabId::Logs => {
+                self.unread_error_count = 0;
+                self.start_busy(BusyOp::DiagnosticLogs, Some(scan_label));
+                vec![TuiEffect::DispatchCore(CoreCommand::ListDiagnosticLogs {
+                    limit: 200,
+                })]
             }
         }
     }
@@ -1690,6 +2424,10 @@ impl AppState {
                     self.settings_selected = shift_index(self.settings_selected, delta, 5);
                 }
             },
+            TabId::Logs => {
+                let len = self.filtered_diagnostic_logs().len();
+                self.logs_selected = shift_index(self.logs_selected, delta, len);
+            }
             TabId::Dashboard | TabId::Monitor => {}
         }
     }
@@ -1714,6 +2452,7 @@ impl AppState {
                 ToolsSubView::Startup => self.tools_startup_table_state.offset(),
                 ToolsSubView::Settings => self.tools_settings_list_state.offset(),
             },
+            TabId::Logs => self.logs_table_state.offset(),
             TabId::Dashboard | TabId::Monitor => 0,
         }
     }
@@ -1751,6 +2490,13 @@ impl AppState {
                 if let Some(&sub) = order.get(idx) {
                     self.tools_subview = sub;
                     self.tools_selected = 0;
+                }
+            }
+            TabId::Logs => {
+                let order = [LogFilter::All, LogFilter::Errors, LogFilter::Warnings];
+                if let Some(&filter) = order.get(idx) {
+                    self.log_filter = filter;
+                    self.logs_selected = 0;
                 }
             }
             _ => {}
@@ -1814,6 +2560,12 @@ impl AppState {
                     self.settings_selected = index.min(4);
                 }
             },
+            TabId::Logs => {
+                let len = self.filtered_diagnostic_logs().len();
+                if len > 0 {
+                    self.logs_selected = index.min(len - 1);
+                }
+            }
             _ => {}
         }
     }
@@ -1870,6 +2622,15 @@ impl AppState {
                     }
                 }
             }
+            TabId::Logs => {
+                let order = [LogFilter::All, LogFilter::Errors, LogFilter::Warnings];
+                let idx = order
+                    .iter()
+                    .position(|&f| f == self.log_filter)
+                    .unwrap_or(0);
+                self.log_filter = order[shift_wrap(idx, dir, order.len())];
+                self.logs_selected = 0;
+            }
             _ => {}
         }
     }
@@ -1922,14 +2683,7 @@ impl AppState {
                 let items: Vec<CleanItem> = self.cleaner_items().into_iter().cloned().collect();
                 let idx = clamp_index(self.cleaner_selected, items.len());
                 if let Some(item) = items.get(idx) {
-                    if let Some(plan) = item.requires_elevation.clone() {
-                        self.elevation_modal = Some(ElevationModal {
-                            item: item.clone(),
-                            plan,
-                        });
-                    } else {
-                        self.toggle_item_id(&item.id);
-                    }
+                    self.toggle_item_id(&item.id);
                 }
                 Vec::new()
             }
@@ -1937,14 +2691,21 @@ impl AppState {
                 let items: Vec<CleanItem> = self.dev_items().into_iter().cloned().collect();
                 let idx = clamp_index(self.dev_selected, items.len());
                 if let Some(item) = items.get(idx) {
-                    if let Some(plan) = item.requires_elevation.clone() {
-                        self.elevation_modal = Some(ElevationModal {
-                            item: item.clone(),
-                            plan,
-                        });
-                    } else {
-                        self.toggle_item_id(&item.id);
-                    }
+                    self.toggle_item_id(&item.id);
+                }
+                Vec::new()
+            }
+            TabId::Disk if self.disk_subview == DiskSubView::LargeOld => {
+                let paths: Vec<PathBuf> = self
+                    .filtered_large_files()
+                    .into_iter()
+                    .map(|e| e.path.clone())
+                    .collect();
+                let idx = clamp_index(self.disk_selected, paths.len());
+                if let Some(path) = paths.get(idx)
+                    && !self.selected_large_paths.remove(path)
+                {
+                    self.selected_large_paths.insert(path.clone());
                 }
                 Vec::new()
             }
@@ -2081,6 +2842,25 @@ impl AppState {
         }
     }
 
+    fn can_password_elevate_items(&self, items: &[CleanItem]) -> bool {
+        self.profile.supports_password_elevation()
+            && items
+                .iter()
+                .filter_map(|i| i.requires_elevation.as_ref())
+                .all(|p| p.sudo_stdin_command().is_some())
+    }
+
+    fn handle_elevation_submit_error(&mut self, msg: &str) {
+        if let Some(modal) = &mut self.elevation_modal
+            && modal.submitting
+        {
+            modal.submitting = false;
+            modal.password.zeroize();
+            modal.error_message = Some(msg.to_string());
+            modal.entering_password = modal.password_supported;
+        }
+    }
+
     fn selected_items_for_active_clean_tab(&self) -> Vec<CleanItem> {
         match self.active_tab {
             TabId::Dashboard => self
@@ -2108,6 +2888,37 @@ impl AppState {
                 .collect(),
             _ => Vec::new(),
         }
+    }
+
+    fn selected_large_file_clean_items(&self) -> Vec<CleanItem> {
+        self.large_files
+            .iter()
+            .filter(|e| self.selected_large_paths.contains(&e.path))
+            .map(|e| {
+                let file_name = e
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| e.path.display().to_string());
+                CleanItem {
+                    id: format!("disk.large:{}", e.path.display()),
+                    cleaner_id: "disk.large".to_string(),
+                    label: file_name,
+                    path: e.path.clone(),
+                    allowed_root: e.path.parent().map(std::path::Path::to_path_buf),
+                    size_bytes: e.size_bytes,
+                    file_count: 1,
+                    category: CleanerCategory::System,
+                    risk: RiskLevel::Moderate,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default: false,
+                    requires_elevation: None,
+                    active_pids: Vec::new(),
+                    activity: None,
+                    notes: Some(format!("Modified at {}", e.modified_at.to_rfc3339())),
+                }
+            })
+            .collect()
     }
 
     /// Copies `cmd` using the provided clipboard writer, falling back to an in-TUI status banner
@@ -2329,10 +3140,21 @@ pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
         TabId::Agents => views::agents::render(frame, outer[1], state),
         TabId::JunkRadar => views::junk_radar::render(frame, outer[1], state),
         TabId::Tools => views::tools::render(frame, outer[1], state),
+        TabId::Logs => views::logs::render(frame, outer[1], state),
     }
 
     mini_hud::render_mini_hud(frame, outer[2], state);
     modals::render_active_overlays(frame, full, state);
+
+    let modal_open = state.show_help
+        || state.command_palette.is_some()
+        || state.elevation_modal.is_some()
+        || state.confirm_modal.is_some();
+    if !modal_open {
+        toasts::render_toasts(frame, full, state);
+    } else {
+        state.toast_areas.clear();
+    }
 }
 
 /// Terminal raw-mode / alternate-screen / mouse-capture operations abstracted for unit testing.
@@ -2595,6 +3417,7 @@ enum TaskKind {
     JunkReport,
     RadarTimer,
     AuditLogs,
+    DiagnosticLogs,
     ToolsApps,
     ToolsStartup,
     Uninstall,
@@ -2608,7 +3431,7 @@ impl TaskKind {
             CoreCommand::DetectPlatform => Self::DetectPlatform,
             CoreCommand::SampleResources => Self::Resources,
             CoreCommand::ScanCleaners { .. } => Self::CleanerScan,
-            CoreCommand::CleanItems { .. } => Self::Clean,
+            CoreCommand::CleanItems { .. } | CoreCommand::CleanItemsElevated { .. } => Self::Clean,
             CoreCommand::RecordElevatedAudit { .. } => Self::ElevatedAudit,
             CoreCommand::ReapAgents { .. } => Self::Reap,
             CoreCommand::ScanDisk { .. } => Self::DiskTree,
@@ -2621,6 +3444,7 @@ impl TaskKind {
                 Self::RadarTimer
             }
             CoreCommand::ListAuditLogs { .. } => Self::AuditLogs,
+            CoreCommand::ListDiagnosticLogs { .. } => Self::DiagnosticLogs,
             CoreCommand::FindAppRemnants { .. } | CoreCommand::ListInstalledApps => Self::ToolsApps,
             CoreCommand::ListStartup => Self::ToolsStartup,
             CoreCommand::UninstallApp { .. } => Self::Uninstall,
@@ -2657,6 +3481,7 @@ impl TaskKind {
             Self::JunkReport => Some(BusyOp::JunkReport),
             Self::RadarTimer => Some(BusyOp::RadarTimer),
             Self::AuditLogs => Some(BusyOp::AuditLogs),
+            Self::DiagnosticLogs => Some(BusyOp::DiagnosticLogs),
             Self::ToolsApps => Some(BusyOp::ToolsApps),
             Self::ToolsStartup => Some(BusyOp::ToolsStartup),
             Self::Uninstall => Some(BusyOp::Uninstall),
@@ -2746,7 +3571,10 @@ impl TaskTracker {
                 tracing::debug!(%join_err, "event forwarder task ended unexpectedly");
             }
             if let Err(err) = res
-                && !(matches!(err, BroomieError::Cancelled) || child_cancel.is_cancelled())
+                && !(matches!(
+                    err,
+                    BroomieError::Cancelled | BroomieError::ElevationAuthFailed(_)
+                ) || child_cancel.is_cancelled())
                 && let Err(send_err) = tagged_tx
                     .send(TaggedCoreMsg::Event {
                         kind,
@@ -2856,7 +3684,7 @@ impl Drop for InputReaderHandle {
     }
 }
 
-/// Runs the interactive 8-tab Ratatui TUI until the user exits (`q` / `Ctrl+C`).
+/// Runs the interactive 9-tab Ratatui TUI until the user exits (`q` / `Ctrl+C`).
 pub async fn run_tui(
     backend: Arc<dyn CoreBackend>,
     initial_tab: Option<TabId>,
@@ -2905,6 +3733,7 @@ pub async fn run_tui(
     let mut ui_tick = tokio::time::interval(Duration::from_millis(150));
     ui_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+    let mut last_diag_id = global_diagnostics().latest_id();
     let mut running = true;
     let mut needs_redraw = true;
     while running {
@@ -2930,7 +3759,10 @@ pub async fn run_tui(
                                     if let Some(op) = kind.busy_op() {
                                         state.finish_busy(op);
                                     }
-                                    state.set_banner(StatusLevel::Error, msg);
+                                    if kind == TaskKind::Clean {
+                                        state.handle_elevation_submit_error(&msg);
+                                    }
+                                    state.record_core_error(msg);
                                 }
                                 other => state.apply_event(other),
                             }
@@ -2944,6 +3776,12 @@ pub async fn run_tui(
                         {
                             let was_busy = state.is_busy;
                             state.finish_busy(op);
+                            if kind == TaskKind::Clean
+                                && let Some(modal) = &mut state.elevation_modal
+                                && modal.submitting
+                            {
+                                modal.submitting = false;
+                            }
                             if was_busy != state.is_busy {
                                 needs_redraw = true;
                             }
@@ -3021,13 +3859,41 @@ pub async fn run_tui(
                 }
             }
             Some(clip_res) = clip_rx.recv() => {
-                state.copy_elevation_cmd_with(&clip_res.cmd, |_| clip_res.result);
+                if clip_res.cmd.starts_with("## Broomie Diagnostic Report") {
+                    match clip_res.result {
+                        Ok(()) => {
+                            state.set_banner_only(
+                                StatusLevel::Success,
+                                tr(state.language, "status.bug_report_copied"),
+                            );
+                        }
+                        Err(_) => {
+                            state.set_banner(
+                                StatusLevel::Warning,
+                                tr(state.language, "status.clipboard_fallback_generic"),
+                            );
+                        }
+                    }
+                } else {
+                    state.copy_elevation_cmd_with(&clip_res.cmd, |_| clip_res.result);
+                }
                 needs_redraw = true;
             }
             _ = resource_tick.tick() => {
                 tracker.spawn(backend.clone(), CoreCommand::SampleResources, core_tx.clone());
             }
             _ = ui_tick.tick() => {
+                let new_diags = global_diagnostics().entries_since(last_diag_id);
+                if !new_diags.is_empty() {
+                    for entry in new_diags {
+                        last_diag_id = last_diag_id.max(entry.id);
+                        state.push_diagnostic(entry, true);
+                    }
+                    needs_redraw = true;
+                }
+                if state.prune_expired_toasts(Instant::now()) {
+                    needs_redraw = true;
+                }
                 if state.is_busy {
                     state.throbber_state.calc_next();
                     needs_redraw = true;

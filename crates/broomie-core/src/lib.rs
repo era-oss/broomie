@@ -1,6 +1,7 @@
 //! UI-agnostic async engine, [`SafetyGuard`], configuration, and `CoreCommand`/`CoreEvent` bus.
 
 pub mod config;
+pub mod diagnostics;
 pub mod engine;
 pub mod error;
 pub mod events;
@@ -13,6 +14,11 @@ pub use broomie_platform as platform;
 pub use broomie_storage as storage;
 
 pub use config::{BroomieConfig, DeletionMode, Language, ScanProfile, ThemeKind};
+pub use diagnostics::{
+    DEFAULT_DIAGNOSTIC_CAPACITY, DiagnosticCounts, DiagnosticEntry, DiagnosticLevel,
+    DiagnosticLogStore, TracingDiagnosticLayer, format_bug_report, global_diagnostics,
+    read_recent_log_file, record_diagnostic,
+};
 pub use engine::{MockCoreBackend, RealCoreBackend};
 pub use error::{BroomieError, SafetyError};
 pub use events::{

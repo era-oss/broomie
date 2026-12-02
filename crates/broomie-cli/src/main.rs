@@ -6,25 +6,31 @@ use std::fs::OpenOptions;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use broomie_core::RealCoreBackend;
 use broomie_core::platform::StandardPaths;
+use broomie_core::{RealCoreBackend, TracingDiagnosticLayer};
 use clap::{CommandFactory, Parser};
 use miette::IntoDiagnostic;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::prelude::*;
 
 use crate::cli::{Cli, Commands};
 use crate::commands::execute_cli;
 
 fn init_tracing(paths: Option<&StandardPaths>, stderr_only: bool) {
+    let diag_layer = TracingDiagnosticLayer::global();
+
     if !stderr_only
         && let Some(p) = paths
         && let Some(file) = try_open_log_file(&p.broomie_log_file())
     {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-        if tracing_subscriber::fmt()
-            .with_env_filter(filter)
+        let fmt_layer = tracing_subscriber::fmt::layer()
             .with_writer(Mutex::new(file))
             .with_ansi(false)
+            .with_filter(filter);
+        if tracing_subscriber::registry()
+            .with(fmt_layer)
+            .with(diag_layer)
             .try_init()
             .is_err()
         {
@@ -35,9 +41,12 @@ fn init_tracing(paths: Option<&StandardPaths>, stderr_only: bool) {
 
     // Fallback to stderr only (never stdout, preserving --json, TUI, and MCP stdio).
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-    if tracing_subscriber::fmt()
-        .with_env_filter(filter)
+    let fmt_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
+        .with_filter(filter);
+    if tracing_subscriber::registry()
+        .with(fmt_layer)
+        .with(diag_layer)
         .try_init()
         .is_err()
     {
@@ -90,14 +99,22 @@ async fn main() -> miette::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
-    use broomie_core::{CoreBackend, MockCoreBackend};
+    use broomie_core::platform::{
+        ElevationCredential, ElevationTool, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
+    };
+    use broomie_core::{
+        BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, MockCoreBackend,
+    };
     use clap::Parser;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
 
     use crate::cli::{Cli, parse_duration_hours, parse_human_size};
     use crate::commands::{
-        ConfirmPolicy, execute_cli, execute_cli_with_confirm, parse_confirmation_answer,
+        ConfirmPolicy, PasswordPolicy, execute_cli, execute_cli_with_confirm,
+        execute_cli_with_policies, parse_confirmation_answer,
     };
 
     fn mock_backend() -> Arc<dyn CoreBackend> {
@@ -526,6 +543,22 @@ mod tests {
     }
 
     #[test]
+    fn init_tracing_stderr_only_never_creates_log_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("isolated-home");
+        let paths = StandardPaths::for_home(home.clone());
+        super::init_tracing(Some(&paths), true);
+        assert!(
+            !paths.broomie_log_file().exists(),
+            "stderr_only mode must never create broomie.log"
+        );
+        assert!(
+            !home.exists(),
+            "stderr_only mode must never create home/state directories"
+        );
+    }
+
+    #[test]
     fn duration_cap_and_truncate_zero_and_utf8() {
         assert!(parse_duration_hours("10000000000h").is_err());
         assert_eq!(parse_duration_hours("876000h").expect("max"), 876_000);
@@ -617,5 +650,429 @@ mod tests {
             .expect("scoped clean");
         let val_scoped: serde_json::Value = serde_json::from_slice(&out_scoped).expect("json");
         assert_eq!(val_scoped["succeeded_count"], 0);
+    }
+
+    struct NativePromptMockBackend {
+        inner: MockCoreBackend,
+        profile: PlatformProfile,
+        dispatched: Mutex<Vec<CoreCommand>>,
+    }
+
+    impl NativePromptMockBackend {
+        fn new(profile: PlatformProfile) -> Self {
+            Self {
+                inner: MockCoreBackend::new(),
+                profile,
+                dispatched: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_commands(&self) -> Vec<CoreCommand> {
+            self.dispatched
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default()
+        }
+    }
+
+    impl CoreBackend for NativePromptMockBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            if let Ok(mut guard) = self.dispatched.lock() {
+                guard.push(cmd.clone());
+            }
+            self.inner.execute(cmd, events, cancel)
+        }
+
+        fn profile(&self) -> PlatformProfile {
+            self.profile.clone()
+        }
+
+        fn config(&self) -> BroomieConfig {
+            self.inner.config()
+        }
+
+        fn paths(&self) -> StandardPaths {
+            self.inner.paths()
+        }
+
+        fn has_passwordless_elevation(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn clean_elevate_interactive_retry_and_json_output() {
+        let backend: Arc<dyn CoreBackend> =
+            Arc::new(MockCoreBackend::new().with_elevation_password("hunter2"));
+        let cli =
+            Cli::try_parse_from(["broomie", "clean", "--elevate", "-y", "--json"]).expect("parse");
+        let password_policy = PasswordPolicy::scripted(["wrong-pass", "hunter2"]);
+        let mut out = Vec::new();
+
+        execute_cli_with_policies(
+            cli,
+            backend.clone(),
+            &ConfirmPolicy::AlwaysYes,
+            &password_policy,
+            &mut out,
+        )
+        .await
+        .expect("retry should succeed on second attempt");
+
+        let val: serde_json::Value =
+            serde_json::from_slice(&out).expect("stdout must stay pure valid JSON");
+        assert_eq!(val["mode"], "Trash");
+        assert_eq!(val["failed_count"], 0);
+        assert_eq!(val["skipped_count"], 0);
+        let outcomes = val["outcomes"].as_array().expect("outcomes array");
+        assert!(
+            outcomes
+                .iter()
+                .any(|o| o["item_id"] == "system.linux:journalctl" && o["outcome"] == "Deleted"),
+            "elevated item should be cleaned: {outcomes:?}"
+        );
+        assert!(
+            outcomes
+                .iter()
+                .any(|o| o["item_id"] == "system.common:thumbnails" && o["outcome"] == "Trashed"),
+            "normal item should be cleaned alongside elevated item: {outcomes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_elevate_fails_after_three_wrong_passwords_with_zero_items_cleaned() {
+        let mock = Arc::new(MockCoreBackend::new().with_elevation_password("hunter2"));
+        let backend: Arc<dyn CoreBackend> = mock.clone();
+
+        // Snapshot baseline audit log count
+        let (tx0, mut rx0) = mpsc::channel(8);
+        backend
+            .execute(
+                CoreCommand::ListAuditLogs { limit: 20 },
+                tx0,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("list logs before");
+        let before_len = match rx0.recv().await {
+            Some(CoreEvent::AuditLogsReady(logs)) => logs.len(),
+            other => panic!("unexpected event: {other:?}"),
+        };
+
+        let cli = Cli::try_parse_from(["broomie", "clean", "--elevate", "-y"]).expect("parse");
+        let password_policy = PasswordPolicy::scripted(["bad1", "bad2", "bad3"]);
+        let mut out = Vec::new();
+
+        let err = execute_cli_with_policies(
+            cli,
+            backend.clone(),
+            &ConfirmPolicy::AlwaysYes,
+            &password_policy,
+            &mut out,
+        )
+        .await
+        .expect_err("3 wrong passwords must fail");
+        assert!(
+            err.to_string().contains("3 attempts"),
+            "unexpected error: {err}"
+        );
+        assert!(out.is_empty());
+
+        let (tx1, mut rx1) = mpsc::channel(8);
+        backend
+            .execute(
+                CoreCommand::ListAuditLogs { limit: 20 },
+                tx1,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("list logs after");
+        let after_len = match rx1.recv().await {
+            Some(CoreEvent::AuditLogsReady(logs)) => logs.len(),
+            other => panic!("unexpected event: {other:?}"),
+        };
+        assert_eq!(
+            after_len, before_len,
+            "zero items may be cleaned when all auth attempts fail"
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_password_stdin_requires_yes_and_runs_single_attempt() {
+        let backend: Arc<dyn CoreBackend> =
+            Arc::new(MockCoreBackend::new().with_elevation_password("s3cr3t"));
+
+        // Rejects missing -y when not --dry-run
+        let cli_no_yes = Cli::try_parse_from(["broomie", "clean", "--elevate", "--password-stdin"])
+            .expect("parse");
+        let mut out_err = Vec::new();
+        let err = execute_cli_with_policies(
+            cli_no_yes,
+            backend.clone(),
+            &ConfirmPolicy::AlwaysYes,
+            &PasswordPolicy::from_stdin("s3cr3t\n"),
+            &mut out_err,
+        )
+        .await
+        .expect_err("must require -y");
+        assert!(
+            err.to_string()
+                .contains("--password-stdin requires -y/--yes")
+        );
+
+        // Succeeds with -y and trims \r\n
+        let cli_ok = Cli::try_parse_from([
+            "broomie",
+            "clean",
+            "--elevate",
+            "--password-stdin",
+            "-y",
+            "--json",
+        ])
+        .expect("parse");
+        let mut out_ok = Vec::new();
+        execute_cli_with_policies(
+            cli_ok,
+            backend.clone(),
+            &ConfirmPolicy::RefuseNonInteractive,
+            &PasswordPolicy::from_stdin("s3cr3t\r\n"),
+            &mut out_ok,
+        )
+        .await
+        .expect("password-stdin -y succeeds");
+        let val: serde_json::Value = serde_json::from_slice(&out_ok).expect("valid json");
+        let outcomes = val["outcomes"].as_array().expect("outcomes");
+        assert!(
+            outcomes
+                .iter()
+                .any(|o| o["item_id"] == "system.linux:journalctl" && o["outcome"] == "Deleted")
+        );
+
+        // Wrong password with --password-stdin fails on first attempt without retrying
+        let cli_bad =
+            Cli::try_parse_from(["broomie", "clean", "--elevate", "--password-stdin", "-y"])
+                .expect("parse");
+        let mut out_bad = Vec::new();
+        let bad_err = execute_cli_with_policies(
+            cli_bad,
+            backend,
+            &ConfirmPolicy::AlwaysYes,
+            &PasswordPolicy::from_stdin("wrong\n"),
+            &mut out_bad,
+        )
+        .await
+        .expect_err("wrong stdin password fails");
+        assert!(
+            bad_err
+                .to_string()
+                .contains("elevation authentication failed"),
+            "unexpected error: {bad_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_elevate_prompt_cancellation_stops_without_retrying() {
+        let backend: Arc<dyn CoreBackend> =
+            Arc::new(MockCoreBackend::new().with_elevation_password("hunter2"));
+        let cli = Cli::try_parse_from(["broomie", "clean", "--elevate", "-y"]).expect("parse");
+        let policy = PasswordPolicy::scripted_results([
+            Err("elevation authentication cancelled".to_string()),
+            Ok("hunter2".to_string()),
+        ]);
+        let mut out = Vec::new();
+        let err =
+            execute_cli_with_policies(cli, backend, &ConfirmPolicy::AlwaysYes, &policy, &mut out)
+                .await
+                .expect_err("prompt cancellation must abort without retrying");
+        assert!(err.to_string().contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn clean_elevate_dry_run_skips_password_and_confirmation_prompts() {
+        let backend: Arc<dyn CoreBackend> =
+            Arc::new(MockCoreBackend::new().with_elevation_password("hunter2"));
+        let cli = Cli::try_parse_from(["broomie", "clean", "--elevate", "--dry-run", "--json"])
+            .expect("parse");
+        // Empty scripted responses would fail if any password prompt were triggered
+        let password_policy = PasswordPolicy::scripted(Vec::<String>::new());
+        let mut out = Vec::new();
+
+        execute_cli_with_policies(
+            cli,
+            backend,
+            &ConfirmPolicy::RefuseNonInteractive,
+            &password_policy,
+            &mut out,
+        )
+        .await
+        .expect("dry-run must skip both confirmation and password prompt");
+
+        let val: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+        assert_eq!(val["mode"], "DryRun");
+        assert_eq!(val["skipped_count"], 0);
+        let outcomes = val["outcomes"].as_array().expect("outcomes");
+        assert!(
+            outcomes
+                .iter()
+                .any(|o| o["item_id"] == "system.linux:journalctl" && o["outcome"] == "DryRun")
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_non_interactive_elevate_errors_and_only_falls_back() {
+        let backend: Arc<dyn CoreBackend> =
+            Arc::new(MockCoreBackend::new().with_elevation_password("hunter2"));
+
+        let cli_elev = Cli::try_parse_from(["broomie", "clean", "--elevate", "-y"]).expect("parse");
+        let mut out = Vec::new();
+        let err = execute_cli_with_policies(
+            cli_elev,
+            backend.clone(),
+            &ConfirmPolicy::AlwaysYes,
+            &PasswordPolicy::NonInteractive,
+            &mut out,
+        )
+        .await
+        .expect_err("non-interactive --elevate without --password-stdin must fail");
+        assert!(
+            err.to_string()
+                .contains("--elevate requires an interactive terminal or --password-stdin")
+        );
+
+        // Plain --only <elevated-id> in non-interactive mode without --elevate falls back cleanly
+        let cli_only = Cli::try_parse_from([
+            "broomie",
+            "clean",
+            "--only",
+            "system.linux:journalctl",
+            "-y",
+            "--json",
+        ])
+        .expect("parse");
+        let mut out_only = Vec::new();
+        execute_cli_with_policies(
+            cli_only,
+            backend,
+            &ConfirmPolicy::AlwaysYes,
+            &PasswordPolicy::NonInteractive,
+            &mut out_only,
+        )
+        .await
+        .expect("plain --only falls back to CleanItems");
+        let val: serde_json::Value = serde_json::from_slice(&out_only).expect("valid json");
+        assert_eq!(val["skipped_count"], 1);
+        assert_eq!(val["outcomes"][0]["outcome"], "Skipped");
+    }
+
+    #[tokio::test]
+    async fn clean_elevate_native_prompt_profile_uses_native_credential_without_password() {
+        let win_profile = PlatformProfile {
+            os: OsKind::Windows {
+                build: "26100".to_string(),
+            },
+            arch: "x86_64".to_string(),
+            hostname: "win-mock".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: vec![ElevationTool::WindowsUac],
+        };
+        assert!(!win_profile.supports_password_elevation());
+
+        let mock = Arc::new(NativePromptMockBackend::new(win_profile));
+        let backend: Arc<dyn CoreBackend> = mock.clone();
+        let cli =
+            Cli::try_parse_from(["broomie", "clean", "--elevate", "-y", "--json"]).expect("parse");
+        let password_policy = PasswordPolicy::scripted(Vec::<String>::new());
+        let mut out = Vec::new();
+
+        execute_cli_with_policies(
+            cli,
+            backend,
+            &ConfirmPolicy::AlwaysYes,
+            &password_policy,
+            &mut out,
+        )
+        .await
+        .expect("native prompt profile should dispatch NativePrompt");
+
+        let val: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+        let outcomes = val["outcomes"].as_array().expect("outcomes");
+        assert!(
+            outcomes
+                .iter()
+                .any(|o| o["item_id"] == "system.linux:journalctl" && o["outcome"] == "Deleted")
+        );
+
+        let commands = mock.take_commands();
+        assert!(commands.iter().any(|cmd| matches!(
+            cmd,
+            CoreCommand::CleanItemsElevated {
+                credential: ElevationCredential::NativePrompt,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn clean_elevate_confirmation_mentions_admin_items_and_passwordless_fallback() {
+        // 1. Confirmation prompt mentions admin-required items
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let backend_pwless: Arc<dyn CoreBackend> =
+            Arc::new(MockCoreBackend::new().with_passwordless_elevation(true));
+        let cli_confirm =
+            Cli::try_parse_from(["broomie", "clean", "--elevate", "--json"]).expect("parse");
+        let mut out_confirm = Vec::new();
+        execute_cli_with_policies(
+            cli_confirm,
+            backend_pwless,
+            &ConfirmPolicy::CaptureYes(captured.clone()),
+            &PasswordPolicy::scripted(Vec::<String>::new()),
+            &mut out_confirm,
+        )
+        .await
+        .expect("passwordless elevation should succeed without prompting");
+        let prompts = captured.lock().expect("lock").clone();
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            prompts[0].contains("(includes 1 admin-required item(s))"),
+            "confirmation prompt missing admin item note: {}",
+            prompts[0]
+        );
+
+        // 2. Passwordless probe fails -> falls back to interactive prompt
+        let backend_fallback: Arc<dyn CoreBackend> = Arc::new(
+            MockCoreBackend::new()
+                .with_passwordless_elevation(true)
+                .with_elevation_password("fallback-pw"),
+        );
+        let cli_fb =
+            Cli::try_parse_from(["broomie", "clean", "--elevate", "-y", "--json"]).expect("parse");
+        let mut out_fb = Vec::new();
+        execute_cli_with_policies(
+            cli_fb,
+            backend_fallback,
+            &ConfirmPolicy::AlwaysYes,
+            &PasswordPolicy::scripted(["fallback-pw"]),
+            &mut out_fb,
+        )
+        .await
+        .expect("should fall back from failed passwordless probe to interactive prompt");
+        let val_fb: serde_json::Value = serde_json::from_slice(&out_fb).expect("valid json");
+        assert_eq!(val_fb["failed_count"], 0);
     }
 }

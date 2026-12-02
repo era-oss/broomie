@@ -4,13 +4,15 @@ use broomie_core::analyzer::{LargeOldFilter, StartupBackend, StartupEntry};
 use broomie_core::cleaners::{CleanMethod, CleanerCategory};
 use broomie_core::monitor::{AgentState, ReapAction};
 use broomie_core::platform::{
-    DevToolchain, ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PlatformProfile,
-    PrivilegeLevel, ProcessInfo, ProcessStatus, StandardPaths,
+    DevToolchain, ElevationCredential, ElevationPassword, ElevationTool, LinuxDistro,
+    MockElevationRunner, MockProcessBackend, OsKind, PlatformProfile, PrivilegeLevel, ProcessInfo,
+    ProcessStatus, StandardPaths,
 };
 use broomie_core::storage::StorageDb;
 use broomie_core::{
-    BroomieConfig, CoreBackend, CoreCommand, CoreEvent, DeletionMode, Language, MockCoreBackend,
-    RealCoreBackend, ScanProfile, ThemeKind,
+    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
+    DiagnosticLevel, Language, MockCoreBackend, RealCoreBackend, ScanProfile, ThemeKind,
+    record_diagnostic,
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -665,4 +667,355 @@ async fn read_only_backend_and_extreme_since_hours_are_safe() {
     // SampleResources twice in read-only mode must succeed without writing process samples
     let _ = dispatch(&backend, CoreCommand::SampleResources).await;
     let _ = dispatch(&backend, CoreCommand::SampleResources).await;
+
+    // Read-only backend must refuse CleanItemsElevated
+    let (tx, _rx) = mpsc::channel(8);
+    let err = backend
+        .execute(
+            CoreCommand::CleanItemsElevated {
+                items: Vec::new(),
+                mode: DeletionMode::DryRun,
+                allow_active: false,
+                credential: ElevationCredential::NativePrompt,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("read-only backend must reject CleanItemsElevated");
+    assert!(err.to_string().contains("read-only"));
+}
+
+#[tokio::test]
+async fn core_command_clean_items_elevated_skips_credential_in_json_and_mock_backend() {
+    let secret = "top-secret-sudo-pass-42";
+    let mock = MockCoreBackend::new()
+        .with_elevation_password(secret)
+        .with_passwordless_elevation(true);
+    assert!(mock.has_passwordless_elevation());
+
+    let scan_evs = dispatch(
+        &mock,
+        CoreCommand::ScanCleaners {
+            profile: ScanProfile::Deep,
+            filter: None,
+            idle_days_override: None,
+            include_recent_projects: false,
+        },
+    )
+    .await;
+    let scan_sum = scan_evs
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::ScanCompleted(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("ScanCompleted");
+    let elev_item = scan_sum
+        .items
+        .iter()
+        .find(|i| i.requires_elevation.is_some())
+        .cloned()
+        .expect("fixture has elevated item");
+    let normal_item = scan_sum
+        .items
+        .iter()
+        .find(|i| i.requires_elevation.is_none())
+        .cloned()
+        .expect("fixture has normal item");
+
+    // JSON serialization of CleanItemsElevated must omit the password credential
+    let cmd_for_json = CoreCommand::CleanItemsElevated {
+        items: vec![elev_item.clone()],
+        mode: DeletionMode::Permanent,
+        allow_active: false,
+        credential: ElevationCredential::Password(ElevationPassword::new(secret.to_string())),
+    };
+    let json = serde_json::to_string(&cmd_for_json).expect("serialize CleanItemsElevated");
+    assert!(!json.contains(secret));
+    let deserialized: CoreCommand =
+        serde_json::from_str(&json).expect("deserialize CleanItemsElevated");
+    assert!(matches!(
+        deserialized,
+        CoreCommand::CleanItemsElevated {
+            credential: ElevationCredential::NativePrompt,
+            ..
+        }
+    ));
+
+    // Wrong password emits ElevationAuthFailed and returns Err(ElevationAuthFailed)
+    let (tx_bad, mut rx_bad) = mpsc::channel(16);
+    let err = mock
+        .execute(
+            CoreCommand::CleanItemsElevated {
+                items: vec![normal_item.clone(), elev_item.clone()],
+                mode: DeletionMode::Permanent,
+                allow_active: false,
+                credential: ElevationCredential::Password(ElevationPassword::new(
+                    "wrong".to_string(),
+                )),
+            },
+            tx_bad,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("wrong password must fail");
+    assert!(matches!(err, BroomieError::ElevationAuthFailed(_)));
+    let bad_ev = rx_bad.try_recv().expect("ElevationAuthFailed event");
+    assert!(matches!(bad_ev, CoreEvent::ElevationAuthFailed(_)));
+
+    // Right password succeeds for mixed normal + elevated batch and never logs password
+    let ok_evs = dispatch(
+        &mock,
+        CoreCommand::CleanItemsElevated {
+            items: vec![normal_item.clone(), elev_item.clone()],
+            mode: DeletionMode::Trash,
+            allow_active: false,
+            credential: ElevationCredential::Password(ElevationPassword::new(secret.to_string())),
+        },
+    )
+    .await;
+    let clean_sum = ok_evs
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::CleanCompleted(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("CleanCompleted");
+    assert_eq!(clean_sum.succeeded_count, 2);
+    assert_eq!(clean_sum.failed_count, 0);
+
+    let audit_evs = dispatch(&mock, CoreCommand::ListAuditLogs { limit: 10 }).await;
+    let logs = match audit_evs.as_slice() {
+        [CoreEvent::AuditLogsReady(logs)] => logs,
+        other => panic!("unexpected audit events: {other:?}"),
+    };
+    assert!(logs.iter().any(|l| l.deletion_mode == "Elevated"));
+    assert!(
+        logs.iter()
+            .all(|l| l.error_msg.as_deref().is_none_or(|m| !m.contains(secret)))
+    );
+
+    // NativePrompt credential also succeeds on MockCoreBackend
+    let native_evs = dispatch(
+        &mock,
+        CoreCommand::CleanItemsElevated {
+            items: vec![elev_item],
+            mode: DeletionMode::Permanent,
+            allow_active: false,
+            credential: ElevationCredential::NativePrompt,
+        },
+    )
+    .await;
+    assert!(matches!(
+        native_evs.last(),
+        Some(CoreEvent::CleanCompleted(s)) if s.succeeded_count == 1
+    ));
+}
+
+#[tokio::test]
+async fn real_core_backend_clean_items_elevated_with_mock_runner() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let paths = StandardPaths::for_home(home);
+    let profile = PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "elev-test".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: vec![ElevationTool::Pkexec, ElevationTool::Sudo],
+    };
+    let db = StorageDb::open_in_memory().expect("in-memory db");
+    let runner = Arc::new(
+        MockElevationRunner::new()
+            .with_expected_password("hunter2")
+            .with_passwordless(true),
+    );
+    let backend =
+        RealCoreBackend::with_context(profile.clone(), paths, BroomieConfig::default(), Some(db))
+            .expect("backend")
+            .with_elevation_runner(runner.clone());
+
+    assert!(backend.has_passwordless_elevation());
+
+    let item = broomie_core::cleaners::CleanItem {
+        id: "sys.journal".to_string(),
+        cleaner_id: "system.linux".to_string(),
+        label: "Journal".to_string(),
+        path: std::path::PathBuf::from("/var/log/journal"),
+        allowed_root: None,
+        size_bytes: 512,
+        file_count: 1,
+        category: broomie_core::cleaners::CleanerCategory::System,
+        risk: broomie_core::cleaners::RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "journalctl".to_string(),
+            args: vec!["--vacuum-time=7d".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: broomie_core::platform::ElevationPlan::for_command(
+            &profile,
+            "journalctl",
+            &["--vacuum-time=7d"],
+            "Vacuum journal",
+        ),
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+
+    let (tx_bad, mut rx_bad) = mpsc::channel(16);
+    let err = backend
+        .execute(
+            CoreCommand::CleanItemsElevated {
+                items: vec![item.clone()],
+                mode: DeletionMode::Permanent,
+                allow_active: false,
+                credential: ElevationCredential::Password(ElevationPassword::new(
+                    "nope".to_string(),
+                )),
+            },
+            tx_bad,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("bad password must fail");
+    assert!(matches!(err, BroomieError::ElevationAuthFailed(_)));
+    assert!(matches!(
+        rx_bad.try_recv().ok(),
+        Some(CoreEvent::ElevationAuthFailed(_))
+    ));
+    assert!(runner.executed_commands().is_empty());
+
+    let ok_evs = dispatch(
+        &backend,
+        CoreCommand::CleanItemsElevated {
+            items: vec![item],
+            mode: DeletionMode::Permanent,
+            allow_active: false,
+            credential: ElevationCredential::Password(ElevationPassword::new(
+                "hunter2".to_string(),
+            )),
+        },
+    )
+    .await;
+    assert!(matches!(
+        ok_evs.last(),
+        Some(CoreEvent::CleanCompleted(s)) if s.succeeded_count == 1 && s.freed_bytes == 512
+    ));
+    assert_eq!(runner.executed_commands().len(), 1);
+}
+
+#[tokio::test]
+async fn list_diagnostic_logs_mock_and_real_backend() {
+    // 1. MockCoreBackend seeds 2 entries and records errors/warnings on clean ops.
+    let mock = MockCoreBackend::new().with_elevation_password("secret");
+    let mock_evs = dispatch(&mock, CoreCommand::ListDiagnosticLogs { limit: 10 }).await;
+    let initial = match mock_evs.as_slice() {
+        [CoreEvent::DiagnosticLogsReady(entries)] => entries,
+        other => panic!("unexpected mock diagnostic events: {other:?}"),
+    };
+    assert_eq!(initial.len(), 2);
+    assert_eq!(initial[0].level, DiagnosticLevel::Error);
+    assert_eq!(initial[0].source, "broomie_core::safety");
+    assert_eq!(initial[1].level, DiagnosticLevel::Warn);
+    assert_eq!(initial[1].source, "broomie_cleaners::dev::docker");
+
+    // 2. RealCoreBackend merges live diagnostics with broomie.log tail, deduplicates,
+    //    and never creates broomie.log when absent.
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let profile = PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "diag-test".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: Vec::new(),
+    };
+    let backend =
+        RealCoreBackend::with_context(profile, paths.clone(), BroomieConfig::default(), None)
+            .expect("backend")
+            .with_read_only(true);
+
+    let log_file = paths.broomie_log_file();
+    assert!(!log_file.exists());
+    let no_file_evs = dispatch(&backend, CoreCommand::ListDiagnosticLogs { limit: 50 }).await;
+    assert!(matches!(
+        no_file_evs.as_slice(),
+        [CoreEvent::DiagnosticLogsReady(_)]
+    ));
+    assert!(
+        !log_file.exists(),
+        "ListDiagnosticLogs must never create broomie.log"
+    );
+
+    // Seed unique live entry and persisted log file with one duplicate and one file-only error.
+    let unique_dup_msg = format!(
+        "live-and-file-dup-{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+    );
+    let unique_file_msg = format!(
+        "file-only-err-{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(2)
+    );
+    record_diagnostic(
+        DiagnosticLevel::Warn,
+        "broomie_core::diag_test",
+        &unique_dup_msg,
+        None,
+    );
+
+    std::fs::create_dir_all(log_file.parent().expect("log parent")).expect("mkdir");
+    std::fs::write(
+        &log_file,
+        format!(
+            "2026-12-02T12:00:00Z  WARN broomie_core::diag_test: {unique_dup_msg}\n\
+             2026-12-02T12:01:00Z  INFO broomie_core::diag_test: info line filtered from file\n\
+             2026-12-02T12:02:00Z ERROR broomie_core::diag_file: {unique_file_msg}\n"
+        ),
+    )
+    .expect("write log file");
+
+    let merged_evs = dispatch(&backend, CoreCommand::ListDiagnosticLogs { limit: 100 }).await;
+    let merged = match merged_evs.as_slice() {
+        [CoreEvent::DiagnosticLogsReady(entries)] => entries,
+        other => panic!("unexpected merged diagnostic events: {other:?}"),
+    };
+
+    let dup_matches: Vec<_> = merged
+        .iter()
+        .filter(|e| e.message == unique_dup_msg)
+        .collect();
+    assert_eq!(
+        dup_matches.len(),
+        1,
+        "duplicate (level, source, message) must be deduped"
+    );
+    assert!(
+        dup_matches[0].id >= 1,
+        "live in-memory entry should win over file entry"
+    );
+
+    let file_only = merged
+        .iter()
+        .find(|e| e.message == unique_file_msg)
+        .expect("file-only ERROR should be included");
+    assert_eq!(file_only.id, 0, "persisted entry must use synthetic id 0");
+    assert_eq!(file_only.level, DiagnosticLevel::Error);
+    assert!(
+        !merged
+            .iter()
+            .any(|e| e.message == "info line filtered from file"),
+        "INFO lines from log file should be excluded"
+    );
 }

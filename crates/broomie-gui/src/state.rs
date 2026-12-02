@@ -1,11 +1,61 @@
-use broomie_core::cleaners::dev::docker::deduplicate_overlapping_prune_items;
-use broomie_core::cleaners::{CleanItem, CleanerCategory, ProjectActivityStatus};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use broomie_core::analyzer::{DiskTreeNode, LargeFileEntry};
+use broomie_core::cleaners::dev::docker::{
+    conflicting_prune_item_ids, deduplicate_overlapping_prune_items,
+};
+use broomie_core::cleaners::{
+    CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
+};
 use broomie_core::monitor::{
     AgentNode, AgentState, AgentTreeSnapshot, JunkReport, ReapReport, ResourceSnapshot,
 };
-use broomie_core::platform::{OsKind, PlatformProfile};
-use broomie_core::{BroomieConfig, CleanSummary, CoreBackend, CoreEvent, ScanProfile, ScanSummary};
+use broomie_core::platform::{ElevationPlan, OsKind, PlatformProfile, PrivilegeLevel};
+use broomie_core::{
+    BroomieConfig, CleanSummary, CoreBackend, CoreEvent, DeletionMode, DiagnosticCounts,
+    DiagnosticEntry, DiagnosticLevel, ScanProfile, ScanSummary,
+};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
+
+/// Preset minimum file size thresholds (in MiB) offered in the Disk & Large Files view.
+pub const GUI_LARGE_FILE_THRESHOLDS_MB: [u64; 4] = [50, 100, 500, 1024];
+
+const MAX_DIAGNOSTIC_LOGS: usize = 500;
+const MAX_ACTIVE_TOASTS: usize = 6;
+const SYNTHETIC_DIAG_ID_BIT: u64 = 1u64 << 63;
+
+/// Severity level for a floating GUI toast notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GuiToastLevel {
+    Info,
+    Success,
+    Warn,
+    Error,
+}
+
+/// Floating toast notification rendered in the GUI overlay stack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuiToast {
+    pub id: u64,
+    pub level: GuiToastLevel,
+    pub source: String,
+    pub message: String,
+    pub detail: Option<String>,
+    pub repeat_count: u32,
+    pub created_at_ms: u64,
+    pub ttl_ms: u64,
+}
+
+/// Severity filter applied to the Error Logs view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum GuiLogFilter {
+    #[default]
+    All,
+    Errors,
+    Warnings,
+}
 
 /// Top-level navigation sections rendered in the `broomie` desktop GUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -13,20 +63,24 @@ pub enum GuiSection {
     Dashboard,
     Cleaner,
     DevCaches,
+    Disk,
     Monitor,
     Agents,
     JunkRadar,
+    Logs,
 }
 
 impl GuiSection {
     /// Ordered list of all GUI navigation sections.
-    pub const ALL: [GuiSection; 6] = [
+    pub const ALL: [GuiSection; 8] = [
         GuiSection::Dashboard,
         GuiSection::Cleaner,
         GuiSection::DevCaches,
+        GuiSection::Disk,
         GuiSection::Monitor,
         GuiSection::Agents,
         GuiSection::JunkRadar,
+        GuiSection::Logs,
     ];
 
     /// Human-readable section title shown in the sidebar and content header.
@@ -35,9 +89,11 @@ impl GuiSection {
             Self::Dashboard => "Dashboard",
             Self::Cleaner => "Cleaner",
             Self::DevCaches => "Dev Caches",
+            Self::Disk => "Disk & Large",
             Self::Monitor => "Monitor",
             Self::Agents => "Agents",
             Self::JunkRadar => "Junk Radar",
+            Self::Logs => "Error Logs",
         }
     }
 
@@ -47,9 +103,11 @@ impl GuiSection {
             Self::Dashboard => "nav-dashboard",
             Self::Cleaner => "nav-cleaner",
             Self::DevCaches => "nav-dev-caches",
+            Self::Disk => "nav-disk",
             Self::Monitor => "nav-monitor",
             Self::Agents => "nav-agents",
             Self::JunkRadar => "nav-junk-radar",
+            Self::Logs => "nav-logs",
         }
     }
 }
@@ -70,6 +128,28 @@ pub struct FlatAgentRow {
     pub reason: String,
 }
 
+/// State for the per-action administrator elevation prompt modal.
+///
+/// Plaintext passwords are never stored in this struct or anywhere in [`GuiState`].
+#[derive(Debug, Clone)]
+pub struct GuiElevationPrompt {
+    pub items: Vec<CleanItem>,
+    pub elevated_items: Vec<(CleanItem, ElevationPlan)>,
+    pub mode: DeletionMode,
+    pub password_supported: bool,
+    pub error: Option<String>,
+    pub attempts: u8,
+    pub submitting: bool,
+}
+
+/// Decision returned by [`GuiState::begin_clean_section`].
+#[derive(Debug, Clone)]
+pub enum GuiCleanAction {
+    NothingSelected,
+    Ready(Vec<CleanItem>),
+    NeedsElevation,
+}
+
 /// UI-framework-agnostic state model synchronized from `broomie-core` [`CoreEvent`]s.
 #[derive(Debug, Clone)]
 pub struct GuiState {
@@ -78,10 +158,23 @@ pub struct GuiState {
     pub config: BroomieConfig,
     pub scan_summary: Option<ScanSummary>,
     pub clean_summary: Option<CleanSummary>,
+    pub selected_clean_ids: BTreeSet<String>,
+    pub elevation_prompt: Option<GuiElevationPrompt>,
     pub resources: Option<ResourceSnapshot>,
     pub agents: Option<AgentTreeSnapshot>,
     pub junk_report: Option<JunkReport>,
     pub last_reap: Option<ReapReport>,
+    pub disk_tree: Option<DiskTreeNode>,
+    pub large_files: Vec<LargeFileEntry>,
+    pub large_min_size_mb: u64,
+    pub selected_large_paths: BTreeSet<PathBuf>,
+    pub diagnostic_logs: Vec<DiagnosticEntry>,
+    pub log_filter: GuiLogFilter,
+    pub selected_log_id: Option<u64>,
+    pub unread_error_count: usize,
+    pub toasts: Vec<GuiToast>,
+    next_toast_id: u64,
+    next_synthetic_diag_id: u64,
     pub status_message: String,
     pub busy: bool,
 }
@@ -95,10 +188,23 @@ impl GuiState {
             config,
             scan_summary: None,
             clean_summary: None,
+            selected_clean_ids: BTreeSet::new(),
+            elevation_prompt: None,
             resources: None,
             agents: None,
             junk_report: None,
             last_reap: None,
+            disk_tree: None,
+            large_files: Vec::new(),
+            large_min_size_mb: 50,
+            selected_large_paths: BTreeSet::new(),
+            diagnostic_logs: Vec::new(),
+            log_filter: GuiLogFilter::default(),
+            selected_log_id: None,
+            unread_error_count: 0,
+            toasts: Vec::new(),
+            next_toast_id: 1,
+            next_synthetic_diag_id: 1,
             status_message: "Ready".to_string(),
             busy: false,
         }
@@ -128,13 +234,15 @@ impl GuiState {
             }
             CoreEvent::ScanCompleted(summary) => {
                 let merged = merge_scan_summary(self.scan_summary.take(), summary);
-                self.status_message = format!(
-                    "Scan complete ({:?}): {} items, {} reclaimable",
-                    merged.profile,
-                    merged.items.len(),
-                    format_bytes(merged.total_bytes)
-                );
-                self.scan_summary = Some(merged);
+                self.sync_scan_summary(merged);
+                if let Some(scan) = &self.scan_summary {
+                    self.status_message = format!(
+                        "Scan complete ({:?}): {} items, {} reclaimable",
+                        scan.profile,
+                        scan.items.len(),
+                        format_bytes(scan.total_bytes)
+                    );
+                }
                 self.busy = false;
             }
             CoreEvent::CleanProgress {
@@ -148,6 +256,92 @@ impl GuiState {
                 );
             }
             CoreEvent::CleanCompleted(summary) => {
+                self.elevation_prompt = None;
+                if summary.mode != DeletionMode::DryRun {
+                    let pruned_ids: BTreeSet<String> = summary
+                        .outcomes
+                        .iter()
+                        .filter(|outcome| {
+                            outcome.error.is_none()
+                                && matches!(outcome.outcome.as_str(), "Deleted" | "Trashed")
+                        })
+                        .map(|outcome| outcome.item_id.clone())
+                        .collect();
+                    if !pruned_ids.is_empty() {
+                        self.selected_clean_ids
+                            .retain(|id| !pruned_ids.contains(id));
+                        if let Some(scan) = &mut self.scan_summary {
+                            scan.items.retain(|item| !pruned_ids.contains(&item.id));
+                            recompute_scan_bytes(scan, &self.selected_clean_ids);
+                        }
+                    }
+
+                    let pruned_paths: BTreeSet<PathBuf> = summary
+                        .outcomes
+                        .iter()
+                        .filter(|outcome| {
+                            outcome.error.is_none()
+                                && matches!(outcome.outcome.as_str(), "Deleted" | "Trashed")
+                        })
+                        .map(|outcome| outcome.path.clone())
+                        .collect();
+                    if !pruned_paths.is_empty() {
+                        self.large_files
+                            .retain(|entry| !pruned_paths.contains(&entry.path));
+                        self.selected_large_paths
+                            .retain(|path| !pruned_paths.contains(path));
+                    }
+                }
+                if summary.failed_count > 0 {
+                    let mut recorded_any = false;
+                    for outcome in &summary.outcomes {
+                        if outcome.error.is_some() || outcome.outcome.eq_ignore_ascii_case("failed")
+                        {
+                            recorded_any = true;
+                            let err_text =
+                                outcome.error.as_deref().unwrap_or("Unknown clean failure");
+                            let entry = self.make_diagnostic(
+                                DiagnosticLevel::Error,
+                                "broomie_gui::clean",
+                                format!("Failed to clean {}: {err_text}", outcome.path.display()),
+                                Some(format!(
+                                    "item_id={}\noutcome={}\nerror={err_text}",
+                                    outcome.item_id, outcome.outcome
+                                )),
+                            );
+                            self.push_diagnostic(entry, false);
+                        }
+                    }
+                    if !recorded_any {
+                        let entry = self.make_diagnostic(
+                            DiagnosticLevel::Error,
+                            "broomie_gui::clean",
+                            format!("Clean completed with {} failure(s)", summary.failed_count),
+                            None,
+                        );
+                        self.push_diagnostic(entry, false);
+                    }
+                    self.push_toast(
+                        GuiToastLevel::Error,
+                        "Cleaner",
+                        format!(
+                            "Clean completed with {} failure(s) ({} succeeded)",
+                            summary.failed_count, summary.succeeded_count
+                        ),
+                        None,
+                    );
+                } else {
+                    self.push_toast(
+                        GuiToastLevel::Success,
+                        "Cleaner",
+                        format!(
+                            "Cleaned {} item(s) ({} freed)",
+                            summary.succeeded_count,
+                            format_bytes(summary.freed_bytes)
+                        ),
+                        None,
+                    );
+                }
                 self.status_message = format!(
                     "Clean complete ({:?}): {} freed, {} succeeded, {} skipped, {} failed",
                     summary.mode,
@@ -157,6 +351,22 @@ impl GuiState {
                     summary.failed_count
                 );
                 self.clean_summary = Some(summary);
+                self.busy = false;
+            }
+            CoreEvent::ElevationAuthFailed(msg) => {
+                if let Some(prompt) = &mut self.elevation_prompt {
+                    prompt.submitting = false;
+                    prompt.attempts = prompt.attempts.saturating_add(1);
+                    prompt.error = Some(msg.clone());
+                }
+                let entry = self.make_diagnostic(
+                    DiagnosticLevel::Warn,
+                    "broomie_gui::elevation",
+                    format!("Authentication failed: {msg}"),
+                    None,
+                );
+                self.push_diagnostic(entry, true);
+                self.status_message = format!("Authentication failed: {msg}");
                 self.busy = false;
             }
             CoreEvent::ResourceTick(snapshot) => {
@@ -180,6 +390,38 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::AgentsReaped(report) => {
+                if !report.failed.is_empty() {
+                    for (pid, err) in &report.failed {
+                        let entry = self.make_diagnostic(
+                            DiagnosticLevel::Error,
+                            "broomie_gui::agents",
+                            format!("Failed to reap agent PID {pid}: {err}"),
+                            None,
+                        );
+                        self.push_diagnostic(entry, false);
+                    }
+                    self.push_toast(
+                        GuiToastLevel::Error,
+                        "Agents",
+                        format!(
+                            "Agent reap had {} failure(s) ({} reaped)",
+                            report.failed.len(),
+                            report.reaped_pids.len()
+                        ),
+                        None,
+                    );
+                } else {
+                    self.push_toast(
+                        GuiToastLevel::Success,
+                        "Agents",
+                        format!(
+                            "Reaped {} agent(s){}",
+                            report.reaped_pids.len(),
+                            if report.dry_run { " (dry-run)" } else { "" }
+                        ),
+                        None,
+                    );
+                }
                 self.status_message = format!(
                     "Agent reap{}: {} reaped, {} skipped, {} failed",
                     if report.dry_run { " (dry-run)" } else { "" },
@@ -218,10 +460,16 @@ impl GuiState {
                     tree.name,
                     format_bytes(tree.size_bytes)
                 );
+                self.disk_tree = Some(tree);
                 self.busy = false;
             }
             CoreEvent::LargeOldReady(entries) => {
                 self.status_message = format!("Found {} large/old files", entries.len());
+                self.large_files = entries;
+                let present: BTreeSet<PathBuf> =
+                    self.large_files.iter().map(|e| e.path.clone()).collect();
+                self.selected_large_paths
+                    .retain(|path| present.contains(path));
                 self.busy = false;
             }
             CoreEvent::DuplicatesReady {
@@ -246,6 +494,12 @@ impl GuiState {
                 self.status_message = format!("Loaded {} audit records", logs.len());
                 self.busy = false;
             }
+            CoreEvent::DiagnosticLogsReady(entries) => {
+                let count = entries.len();
+                self.merge_diagnostic_logs(entries);
+                self.status_message = format!("Loaded {count} diagnostic entries");
+                self.busy = false;
+            }
             CoreEvent::StartupListReady(entries) => {
                 self.status_message = format!("Loaded {} startup entries", entries.len());
                 self.busy = false;
@@ -266,6 +520,19 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::Error(msg) => {
+                if let Some(prompt) = &mut self.elevation_prompt
+                    && prompt.submitting
+                {
+                    prompt.submitting = false;
+                    prompt.error = Some(msg.clone());
+                }
+                let entry = self.make_diagnostic(
+                    DiagnosticLevel::Error,
+                    "broomie_gui::core",
+                    msg.clone(),
+                    None,
+                );
+                self.push_diagnostic(entry, true);
                 self.status_message = format!("Error: {msg}");
                 self.busy = false;
             }
@@ -310,6 +577,437 @@ impl GuiState {
         }
         rows
     }
+
+    /// Replaces `self.scan_summary` with `incoming`, pruning vanished IDs from
+    /// [`Self::selected_clean_ids`] and seeding newly discovered `selected_by_default` items
+    /// while respecting Docker/Podman Full-vs-Granular prune mutual exclusion.
+    pub fn sync_scan_summary(&mut self, mut incoming: ScanSummary) {
+        let prev_ids: BTreeSet<String> = self
+            .scan_summary
+            .as_ref()
+            .map(|scan| scan.items.iter().map(|item| item.id.clone()).collect())
+            .unwrap_or_default();
+        let present_ids: BTreeSet<String> =
+            incoming.items.iter().map(|item| item.id.clone()).collect();
+
+        self.selected_clean_ids
+            .retain(|id| present_ids.contains(id));
+
+        for item in &incoming.items {
+            if !prev_ids.contains(&item.id)
+                && item.selected_by_default
+                && !conflicting_prune_item_ids(&item.id)
+                    .iter()
+                    .any(|conflict| self.selected_clean_ids.contains(*conflict))
+            {
+                self.selected_clean_ids.insert(item.id.clone());
+            }
+        }
+
+        recompute_scan_bytes(&mut incoming, &self.selected_clean_ids);
+        self.scan_summary = Some(incoming);
+    }
+
+    /// Toggles selection of `item_id`, enforcing Docker/Podman Full-vs-Granular mutual exclusion.
+    pub fn toggle_item_selection(&mut self, item_id: &str) {
+        if !self.selected_clean_ids.remove(item_id) {
+            for &conflict in conflicting_prune_item_ids(item_id) {
+                self.selected_clean_ids.remove(conflict);
+            }
+            self.selected_clean_ids.insert(item_id.to_string());
+        }
+        if let Some(scan) = &mut self.scan_summary {
+            recompute_scan_bytes(scan, &self.selected_clean_ids);
+        }
+    }
+
+    /// Returns `true` if `item_id` is currently selected for cleaning.
+    pub fn is_item_selected(&self, item_id: &str) -> bool {
+        self.selected_clean_ids.contains(item_id)
+    }
+
+    /// Returns selected [`CleanItem`]s belonging to `section`, deduplicating overlapping
+    /// container-runtime prune items.
+    pub fn selected_items_for_section(&self, section: GuiSection) -> Vec<CleanItem> {
+        let mut items: Vec<CleanItem> = match section {
+            GuiSection::Cleaner => self
+                .cleaner_items()
+                .into_iter()
+                .filter(|item| self.is_item_selected(&item.id))
+                .cloned()
+                .collect(),
+            GuiSection::DevCaches => self
+                .dev_cache_items()
+                .into_iter()
+                .filter(|item| self.is_item_selected(&item.id))
+                .cloned()
+                .collect(),
+            GuiSection::Disk => self.selected_large_file_clean_items(),
+            GuiSection::Dashboard
+            | GuiSection::Monitor
+            | GuiSection::Agents
+            | GuiSection::JunkRadar
+            | GuiSection::Logs => Vec::new(),
+        };
+        deduplicate_overlapping_prune_items(&mut items);
+        items
+    }
+
+    /// Initiates cleaning for `section`, opening [`Self::elevation_prompt`] when non-dry-run
+    /// unprivileged execution encounters items requiring elevation.
+    pub fn begin_clean_section(
+        &mut self,
+        section: GuiSection,
+        mode: DeletionMode,
+    ) -> GuiCleanAction {
+        let items = self.selected_items_for_section(section);
+        if items.is_empty() {
+            return GuiCleanAction::NothingSelected;
+        }
+        let elevated_items: Vec<(CleanItem, ElevationPlan)> = items
+            .iter()
+            .filter_map(|item| {
+                item.requires_elevation
+                    .as_ref()
+                    .map(|plan| (item.clone(), plan.clone()))
+            })
+            .collect();
+        if mode != DeletionMode::DryRun
+            && self.profile.privilege == PrivilegeLevel::User
+            && !elevated_items.is_empty()
+        {
+            self.elevation_prompt = Some(GuiElevationPrompt {
+                items,
+                elevated_items,
+                mode,
+                password_supported: self.profile.supports_password_elevation(),
+                error: None,
+                attempts: 0,
+                submitting: false,
+            });
+            GuiCleanAction::NeedsElevation
+        } else {
+            GuiCleanAction::Ready(items)
+        }
+    }
+
+    /// Opens [`Self::elevation_prompt`] for a single `item_id` if present and requiring elevation.
+    pub fn request_elevate_item(&mut self, item_id: &str, mode: DeletionMode) -> bool {
+        let Some(item) = self
+            .scan_summary
+            .as_ref()
+            .and_then(|summary| summary.items.iter().find(|i| i.id == item_id))
+            .cloned()
+        else {
+            return false;
+        };
+        let Some(plan) = item.requires_elevation.clone() else {
+            return false;
+        };
+        self.elevation_prompt = Some(GuiElevationPrompt {
+            items: vec![item.clone()],
+            elevated_items: vec![(item, plan)],
+            mode,
+            password_supported: self.profile.supports_password_elevation(),
+            error: None,
+            attempts: 0,
+            submitting: false,
+        });
+        true
+    }
+
+    /// Closes any active elevation prompt without authenticating.
+    pub fn cancel_elevation_prompt(&mut self) {
+        self.elevation_prompt = None;
+    }
+
+    /// Updates the minimum file size threshold (in MiB) used by the Disk & Large Files view.
+    pub fn set_large_min_size_mb(&mut self, mb: u64) {
+        self.large_min_size_mb = mb;
+    }
+
+    /// Toggles selection of a large file path for cleaning.
+    pub fn toggle_large_file_selection(&mut self, path: &Path) {
+        if !self.selected_large_paths.remove(path) {
+            self.selected_large_paths.insert(path.to_path_buf());
+        }
+    }
+
+    /// Returns `true` if `path` is currently selected in the Disk & Large Files list.
+    pub fn is_large_file_selected(&self, path: &Path) -> bool {
+        self.selected_large_paths.contains(path)
+    }
+
+    /// Converts selected large files into [`CleanItem`]s routed through [`broomie_core::SafetyGuard`].
+    pub fn selected_large_file_clean_items(&self) -> Vec<CleanItem> {
+        self.large_files
+            .iter()
+            .filter(|entry| self.selected_large_paths.contains(&entry.path))
+            .map(|entry| {
+                let file_name = entry
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| entry.path.to_string_lossy().into_owned());
+                CleanItem {
+                    id: format!("large_file:{}", entry.path.to_string_lossy()),
+                    cleaner_id: "analyzer.large_old".to_string(),
+                    label: format!("Large File ({}d old): {file_name}", entry.age_days),
+                    path: entry.path.clone(),
+                    allowed_root: entry.path.parent().map(Path::to_path_buf),
+                    size_bytes: entry.size_bytes,
+                    file_count: 1,
+                    category: CleanerCategory::Disk,
+                    risk: RiskLevel::Moderate,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default: false,
+                    requires_elevation: None,
+                    active_pids: Vec::new(),
+                    activity: None,
+                    notes: Some(format!("Modified at {}", entry.modified_at.to_rfc3339())),
+                }
+            })
+            .collect()
+    }
+
+    /// Records a [`DiagnosticEntry`] into [`Self::diagnostic_logs`], deduplicating by live
+    /// `id > 0` or recent `(level, source, message)`, keeping up to 500 newest-first entries,
+    /// tracking unread errors when away from [`GuiSection::Logs`], and optionally emitting a
+    /// [`GuiToast`] for warnings and errors.
+    pub fn push_diagnostic(&mut self, entry: DiagnosticEntry, emit_toast: bool) {
+        if entry.id > 0 && self.diagnostic_logs.iter().any(|e| e.id == entry.id) {
+            return;
+        }
+        if let Some(existing) = self.diagnostic_logs.iter_mut().take(20).find(|e| {
+            e.level == entry.level
+                && e.source == entry.source
+                && e.message == entry.message
+                && (entry.timestamp - e.timestamp).num_seconds().abs() <= 5
+        }) {
+            if existing.id == 0 && entry.id > 0 {
+                existing.id = entry.id;
+            }
+            if existing.detail.is_none() && entry.detail.is_some() {
+                existing.detail = entry.detail;
+            }
+            return;
+        }
+
+        let level = entry.level;
+        let source = entry.source.clone();
+        let message = entry.message.clone();
+        let detail = entry.detail.clone();
+
+        self.diagnostic_logs.push(entry);
+        sort_and_cap_diagnostics(&mut self.diagnostic_logs);
+
+        if level == DiagnosticLevel::Error && self.section != GuiSection::Logs {
+            self.unread_error_count = self.unread_error_count.saturating_add(1);
+        }
+
+        if emit_toast {
+            match level {
+                DiagnosticLevel::Error => {
+                    self.push_toast(GuiToastLevel::Error, source, message, detail);
+                }
+                DiagnosticLevel::Warn => {
+                    self.push_toast(GuiToastLevel::Warn, source, message, detail);
+                }
+                DiagnosticLevel::Info => {}
+            }
+        }
+    }
+
+    /// Merges historical [`DiagnosticEntry`] records (e.g. from `CoreEvent::DiagnosticLogsReady`)
+    /// without spamming toast notifications or inflating unread counts.
+    pub fn merge_diagnostic_logs(&mut self, entries: Vec<DiagnosticEntry>) {
+        for entry in entries {
+            if entry.id > 0 && self.diagnostic_logs.iter().any(|e| e.id == entry.id) {
+                continue;
+            }
+            if let Some(existing) = self.diagnostic_logs.iter_mut().find(|e| {
+                e.level == entry.level && e.source == entry.source && e.message == entry.message
+            }) {
+                if (existing.id == 0 || existing.id >= SYNTHETIC_DIAG_ID_BIT)
+                    && entry.id > 0
+                    && entry.id < SYNTHETIC_DIAG_ID_BIT
+                {
+                    if self.selected_log_id == Some(existing.id) {
+                        self.selected_log_id = Some(entry.id);
+                    }
+                    existing.id = entry.id;
+                }
+                if existing.detail.is_none() && entry.detail.is_some() {
+                    existing.detail = entry.detail;
+                }
+                continue;
+            }
+            self.diagnostic_logs.push(entry);
+        }
+        sort_and_cap_diagnostics(&mut self.diagnostic_logs);
+    }
+
+    /// Pushes a floating toast notification, deduplicating active toasts with the same
+    /// `(level, message)` by bumping `repeat_count` and refreshing `created_at_ms`.
+    pub fn push_toast(
+        &mut self,
+        level: GuiToastLevel,
+        source: impl Into<String>,
+        message: impl Into<String>,
+        detail: Option<String>,
+    ) {
+        let source = source.into();
+        let message = message.into();
+        let now_ms = now_epoch_ms();
+
+        if let Some(existing) = self
+            .toasts
+            .iter_mut()
+            .find(|toast| toast.level == level && toast.message == message)
+        {
+            existing.repeat_count = existing.repeat_count.saturating_add(1);
+            existing.created_at_ms = now_ms;
+            if detail.is_some() {
+                existing.detail = detail;
+            }
+            return;
+        }
+
+        let ttl_ms = match level {
+            GuiToastLevel::Info | GuiToastLevel::Success => 4_000,
+            GuiToastLevel::Warn => 6_000,
+            GuiToastLevel::Error => 8_000,
+        };
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.saturating_add(1);
+        self.toasts.push(GuiToast {
+            id,
+            level,
+            source,
+            message,
+            detail,
+            repeat_count: 1,
+            created_at_ms: now_ms,
+            ttl_ms,
+        });
+        while self.toasts.len() > MAX_ACTIVE_TOASTS {
+            self.toasts.remove(0);
+        }
+    }
+
+    /// Dismisses the active toast matching `id`.
+    pub fn dismiss_toast(&mut self, id: u64) {
+        self.toasts.retain(|toast| toast.id != id);
+    }
+
+    /// Dismisses all active toasts.
+    pub fn dismiss_all_toasts(&mut self) {
+        self.toasts.clear();
+    }
+
+    /// Prunes toasts whose TTL has elapsed as of `now_ms`.
+    pub fn prune_expired_toasts(&mut self, now_ms: u64) {
+        self.toasts
+            .retain(|toast| now_ms.saturating_sub(toast.created_at_ms) < toast.ttl_ms);
+    }
+
+    /// Sets the active severity filter for the Error Logs view.
+    pub fn set_log_filter(&mut self, filter: GuiLogFilter) {
+        self.log_filter = filter;
+    }
+
+    /// Selects a diagnostic log entry by `id` for detail inspection.
+    pub fn select_log(&mut self, id: u64) {
+        self.selected_log_id = Some(id);
+    }
+
+    /// Clears all retained diagnostic logs, selection, and unread error badge count.
+    pub fn clear_diagnostics(&mut self) {
+        self.diagnostic_logs.clear();
+        self.selected_log_id = None;
+        self.unread_error_count = 0;
+    }
+
+    /// Marks all unread diagnostic errors as read.
+    pub fn mark_logs_read(&mut self) {
+        self.unread_error_count = 0;
+    }
+
+    /// Returns diagnostic entries matching [`Self::log_filter`].
+    pub fn filtered_diagnostics(&self) -> Vec<&DiagnosticEntry> {
+        self.diagnostic_logs
+            .iter()
+            .filter(|entry| match self.log_filter {
+                GuiLogFilter::All => true,
+                GuiLogFilter::Errors => entry.level == DiagnosticLevel::Error,
+                GuiLogFilter::Warnings => entry.level == DiagnosticLevel::Warn,
+            })
+            .collect()
+    }
+
+    /// Computes severity counts across [`Self::diagnostic_logs`].
+    pub fn diagnostic_counts(&self) -> DiagnosticCounts {
+        let mut counts = DiagnosticCounts::default();
+        for entry in &self.diagnostic_logs {
+            match entry.level {
+                DiagnosticLevel::Error => counts.errors += 1,
+                DiagnosticLevel::Warn => counts.warnings += 1,
+                DiagnosticLevel::Info => counts.infos += 1,
+            }
+        }
+        counts
+    }
+
+    fn make_diagnostic(
+        &mut self,
+        level: DiagnosticLevel,
+        source: impl Into<String>,
+        message: impl Into<String>,
+        detail: Option<String>,
+    ) -> DiagnosticEntry {
+        let seq = self.next_synthetic_diag_id;
+        self.next_synthetic_diag_id = self.next_synthetic_diag_id.saturating_add(1);
+        DiagnosticEntry {
+            id: SYNTHETIC_DIAG_ID_BIT | seq,
+            timestamp: Utc::now(),
+            level,
+            source: source.into(),
+            message: message.into(),
+            detail,
+        }
+    }
+}
+
+fn sort_and_cap_diagnostics(entries: &mut Vec<DiagnosticEntry>) {
+    entries.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
+    entries.truncate(MAX_DIAGNOSTIC_LOGS);
+}
+
+/// Returns the current UNIX epoch timestamp in milliseconds.
+pub fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn recompute_scan_bytes(scan: &mut ScanSummary, selected_ids: &BTreeSet<String>) {
+    let mut dedup_all = scan.items.clone();
+    deduplicate_overlapping_prune_items(&mut dedup_all);
+    scan.total_bytes = dedup_all
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+
+    let mut dedup_selected: Vec<CleanItem> = scan
+        .items
+        .iter()
+        .filter(|item| selected_ids.contains(&item.id))
+        .cloned()
+        .collect();
+    deduplicate_overlapping_prune_items(&mut dedup_selected);
+    scan.selected_bytes = dedup_selected
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
 }
 
 fn merge_scan_summary(existing: Option<ScanSummary>, incoming: ScanSummary) -> ScanSummary {

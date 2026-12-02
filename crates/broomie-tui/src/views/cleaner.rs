@@ -30,6 +30,16 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .map(|item| {
             let is_sel = state.selected_item_ids.contains(&item.id);
             let is_locked = item.requires_elevation.is_some();
+            let admin_tag = if is_locked {
+                Span::styled(
+                    " [Admin]",
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::raw("")
+            };
             let active_tag = if !item.active_pids.is_empty() {
                 Span::styled(" [ACTIVE] ", Style::default().fg(palette.danger))
             } else {
@@ -44,6 +54,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     Style::default().fg(palette.info),
                 ),
                 Span::raw(item.label.clone()),
+                admin_tag,
                 active_tag,
                 Span::styled(
                     format!(" ({})", format_bytes(item.size_bytes)),

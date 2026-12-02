@@ -9,13 +9,14 @@ use broomie_cleaners::{CleanItem, ScanFilter};
 use broomie_monitor::{
     AgentTreeSnapshot, JunkReport, ReapAction, ReapReport, ResourceSnapshot, TimerStatus,
 };
-use broomie_platform::{PlatformProfile, StandardPaths};
+use broomie_platform::{ElevationCredential, PlatformProfile, StandardPaths};
 use broomie_storage::AuditRecord;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
+use crate::diagnostics::DiagnosticEntry;
 use crate::error::BroomieError;
 
 /// Summary emitted after a cleaner scan completes.
@@ -66,6 +67,13 @@ pub enum CoreCommand {
         mode: DeletionMode,
         allow_active: bool,
     },
+    CleanItemsElevated {
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+        allow_active: bool,
+        #[serde(skip)]
+        credential: ElevationCredential,
+    },
     RecordElevatedAudit {
         item: CleanItem,
         outcome: String,
@@ -99,6 +107,9 @@ pub enum CoreCommand {
     },
     UninstallRadarTimer,
     ListAuditLogs {
+        limit: usize,
+    },
+    ListDiagnosticLogs {
         limit: usize,
     },
     ListStartup,
@@ -135,6 +146,7 @@ pub enum CoreEvent {
         freed_bytes: u64,
     },
     CleanCompleted(CleanSummary),
+    ElevationAuthFailed(String),
     ResourceTick(ResourceSnapshot),
     AgentTick(AgentTreeSnapshot),
     AgentsReaped(ReapReport),
@@ -150,6 +162,7 @@ pub enum CoreEvent {
     JunkReportReady(JunkReport),
     RadarTimerUpdated(TimerStatus),
     AuditLogsReady(Vec<AuditRecord>),
+    DiagnosticLogsReady(Vec<DiagnosticEntry>),
     StartupListReady(Vec<StartupEntry>),
     StartupUpdated {
         id: String,
@@ -176,4 +189,9 @@ pub trait CoreBackend: Send + Sync {
     fn profile(&self) -> PlatformProfile;
     fn config(&self) -> BroomieConfig;
     fn paths(&self) -> StandardPaths;
+
+    /// Returns `true` if `sudo` can run non-interactively (cached credential or `NOPASSWD`).
+    fn has_passwordless_elevation(&self) -> bool {
+        false
+    }
 }

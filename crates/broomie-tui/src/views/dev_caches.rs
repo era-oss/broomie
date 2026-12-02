@@ -39,6 +39,11 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .map(|item| {
             let is_sel = state.selected_item_ids.contains(&item.id);
             let is_locked = item.requires_elevation.is_some();
+            let label = if is_locked {
+                format!("{} [Admin]", item.label)
+            } else {
+                item.label.clone()
+            };
             Row::new(vec![
                 Cell::from(Line::from(checkbox_span(is_sel, is_locked, &palette))),
                 Cell::from(Line::from(activity_badge(
@@ -47,7 +52,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     &palette,
                 ))),
                 Cell::from(Line::from(risk_badge(item.risk, &palette))),
-                Cell::from(item.label.clone()),
+                Cell::from(label),
                 Cell::from(format_bytes(item.size_bytes)),
                 Cell::from(item.path.display().to_string()),
             ])

@@ -8,8 +8,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::McpError;
-use crate::protocol::{JsonRpcResponse, MCP_PROTOCOL_VERSION, error_codes};
-use crate::tools::{call_tool_cancellable, list_tools};
+use crate::protocol::{CallToolResult, JsonRpcResponse, MCP_PROTOCOL_VERSION, error_codes};
+use crate::tools::{call_tool_rpc_cancellable, list_tools};
 
 /// Maximum byte length accepted for a single incoming JSON-RPC line (2 MiB).
 pub const MAX_JSON_RPC_LINE_BYTES: usize = 2 * 1024 * 1024;
@@ -91,7 +91,7 @@ where
     let worker_in_flight = Arc::clone(&in_flight);
     tokio::spawn(async move {
         while let Some(task) = tools_rx.recv().await {
-            let call_result = call_tool_cancellable(
+            let outcome = call_tool_rpc_cancellable(
                 &task.name,
                 task.arguments,
                 &worker_backend,
@@ -101,15 +101,7 @@ where
             if let Ok(mut guard) = worker_in_flight.lock() {
                 guard.remove(&task.id_key);
             }
-            let rpc_resp = match serde_json::to_value(call_result) {
-                Ok(val) => JsonRpcResponse::success(task.id, val),
-                Err(err) => JsonRpcResponse::error(
-                    task.id,
-                    error_codes::INTERNAL_ERROR,
-                    "Failed to serialize tool result",
-                    Some(Value::String(err.to_string())),
-                ),
-            };
+            let rpc_resp = tool_outcome_to_rpc_response(task.id, outcome);
             if let Some(line) = rpc_resp.to_json_line()
                 && resp_tx.send(line).await.is_err()
             {
@@ -285,19 +277,33 @@ pub async fn handle_json_rpc_line(line: &str, backend: &Arc<dyn CoreBackend>) ->
             arguments,
             ..
         } => {
-            let call_result =
-                call_tool_cancellable(&name, arguments, backend, CancellationToken::new()).await;
-            match serde_json::to_value(call_result) {
-                Ok(val) => JsonRpcResponse::success(id, val).to_json_line(),
-                Err(err) => JsonRpcResponse::error(
-                    id,
-                    error_codes::INTERNAL_ERROR,
-                    "Failed to serialize tool result",
-                    Some(Value::String(err.to_string())),
-                )
-                .to_json_line(),
-            }
+            let outcome =
+                call_tool_rpc_cancellable(&name, arguments, backend, CancellationToken::new())
+                    .await;
+            tool_outcome_to_rpc_response(id, outcome).to_json_line()
         }
+    }
+}
+
+fn tool_outcome_to_rpc_response(
+    id: Value,
+    outcome: Result<CallToolResult, McpError>,
+) -> JsonRpcResponse {
+    let call_result = match outcome {
+        Ok(res) => res,
+        Err(McpError::InvalidParams(msg)) => {
+            return JsonRpcResponse::error(id, error_codes::INVALID_PARAMS, msg, None);
+        }
+        Err(err) => CallToolResult::err_message(err.to_string()),
+    };
+    match serde_json::to_value(call_result) {
+        Ok(val) => JsonRpcResponse::success(id, val),
+        Err(err) => JsonRpcResponse::error(
+            id,
+            error_codes::INTERNAL_ERROR,
+            "Failed to serialize tool result",
+            Some(Value::String(err.to_string())),
+        ),
     }
 }
 

@@ -4,13 +4,24 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use broomie_core::analyzer::{DiskTreeNode, DuplicateReport, HygieneScanReport};
-use broomie_core::monitor::{ReapAction, TimerStatus};
-use broomie_core::platform::{PlatformProfile, StandardPaths};
-use broomie_core::{
-    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
-    MockCoreBackend, ScanProfile,
+use broomie_core::cleaners::dev::docker::{
+    DOCKER_CONTAINER_PRUNE_ID, DOCKER_IMAGE_PRUNE_ID, DOCKER_SYSTEM_PRUNE_ID,
 };
-use broomie_gui::{GuiAdapter, GuiError, GuiSection, GuiState};
+use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+use broomie_core::monitor::{ReapAction, ReapReport, TimerStatus};
+use broomie_core::platform::{
+    ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, OsKind, PlatformProfile,
+    PrivilegeLevel, StandardPaths,
+};
+use broomie_core::{
+    BroomieConfig, BroomieError, CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand,
+    CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, MockCoreBackend, ScanProfile,
+    ScanSummary,
+};
+use broomie_gui::{
+    GUI_LARGE_FILE_THRESHOLDS_MB, GuiAdapter, GuiCleanAction, GuiError, GuiLogFilter, GuiSection,
+    GuiState, GuiToastLevel,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -71,6 +82,22 @@ async fn adapter_refreshes_all_gui_sections_with_mock_backend() {
     let junk = state.junk_report.as_ref().expect("junk report");
     assert!(!junk.top_writers.is_empty());
     assert!(!junk.dir_growth.is_empty());
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Disk)
+        .await
+        .expect("refresh disk");
+    assert_eq!(state.section, GuiSection::Disk);
+    assert!(state.disk_tree.is_some());
+    assert!(!state.large_files.is_empty());
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Logs)
+        .await
+        .expect("refresh logs");
+    assert_eq!(state.section, GuiSection::Logs);
+    assert!(!state.diagnostic_logs.is_empty());
+    assert_eq!(state.unread_error_count, 0);
 }
 
 #[tokio::test]
@@ -324,6 +351,525 @@ fn state_apply_event_handles_auxiliary_events() {
     assert!(!state.busy);
 }
 
+#[tokio::test]
+async fn state_selection_toggle_docker_mutual_exclusion_and_needs_elevation() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Cleaner)
+        .await
+        .expect("refresh cleaner");
+
+    assert!(state.is_item_selected("system.common:thumbnails"));
+    assert!(!state.is_item_selected("system.linux:journalctl"));
+
+    // Only non-elevated items are selected initially -> Ready.
+    match state.begin_clean_section(GuiSection::Cleaner, DeletionMode::Trash) {
+        GuiCleanAction::Ready(items) => {
+            assert!(!items.is_empty());
+            assert!(items.iter().all(|i| i.requires_elevation.is_none()));
+        }
+        other => panic!("expected Ready, got {other:?}"),
+    }
+    assert!(state.elevation_prompt.is_none());
+
+    // Toggle the elevated journalctl item -> NeedsElevation.
+    state.toggle_item_selection("system.linux:journalctl");
+    assert!(state.is_item_selected("system.linux:journalctl"));
+    match state.begin_clean_section(GuiSection::Cleaner, DeletionMode::Trash) {
+        GuiCleanAction::NeedsElevation => {
+            let prompt = state.elevation_prompt.as_ref().expect("elevation prompt");
+            assert!(prompt.password_supported);
+            assert_eq!(prompt.elevated_items.len(), 1);
+            assert_eq!(prompt.elevated_items[0].0.id, "system.linux:journalctl");
+        }
+        other => panic!("expected NeedsElevation, got {other:?}"),
+    }
+
+    // DryRun bypasses elevation prompt even when an elevated item is selected.
+    state.cancel_elevation_prompt();
+    assert!(state.elevation_prompt.is_none());
+    match state.begin_clean_section(GuiSection::Cleaner, DeletionMode::DryRun) {
+        GuiCleanAction::Ready(items) => {
+            assert!(items.iter().any(|i| i.id == "system.linux:journalctl"));
+        }
+        other => panic!("expected Ready on DryRun, got {other:?}"),
+    }
+
+    // Docker Full vs Granular mutual exclusion.
+    let make_docker = |id: &str, size_bytes: u64, selected_by_default: bool| CleanItem {
+        id: id.to_string(),
+        cleaner_id: "dev.docker".to_string(),
+        label: id.to_string(),
+        path: PathBuf::from("/var/lib/docker"),
+        allowed_root: None,
+        size_bytes,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "docker".to_string(),
+            args: vec!["system".to_string(), "prune".to_string()],
+        },
+        selected_by_default,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+    state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Dev,
+        items: vec![
+            make_docker(DOCKER_IMAGE_PRUNE_ID, 100, true),
+            make_docker(DOCKER_CONTAINER_PRUNE_ID, 200, true),
+            make_docker(DOCKER_SYSTEM_PRUNE_ID, 500, false),
+        ],
+        total_bytes: 500,
+        selected_bytes: 300,
+        duration_ms: 5,
+    }));
+    assert!(state.is_item_selected(DOCKER_IMAGE_PRUNE_ID));
+    assert!(state.is_item_selected(DOCKER_CONTAINER_PRUNE_ID));
+    assert!(!state.is_item_selected(DOCKER_SYSTEM_PRUNE_ID));
+
+    // Selecting Full system prune deselects conflicting granular prunes.
+    state.toggle_item_selection(DOCKER_SYSTEM_PRUNE_ID);
+    assert!(state.is_item_selected(DOCKER_SYSTEM_PRUNE_ID));
+    assert!(!state.is_item_selected(DOCKER_IMAGE_PRUNE_ID));
+    assert!(!state.is_item_selected(DOCKER_CONTAINER_PRUNE_ID));
+
+    // Selecting a granular prune deselects Full system prune.
+    state.toggle_item_selection(DOCKER_IMAGE_PRUNE_ID);
+    assert!(state.is_item_selected(DOCKER_IMAGE_PRUNE_ID));
+    assert!(!state.is_item_selected(DOCKER_SYSTEM_PRUNE_ID));
+}
+
+#[tokio::test]
+async fn elevated_clean_password_retry_and_prune_on_success() {
+    let backend: Arc<dyn CoreBackend> =
+        Arc::new(MockCoreBackend::new().with_elevation_password("secret"));
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Cleaner)
+        .await
+        .expect("refresh cleaner");
+    state.toggle_item_selection("system.linux:journalctl");
+
+    assert!(matches!(
+        state.begin_clean_section(GuiSection::Cleaner, DeletionMode::Trash),
+        GuiCleanAction::NeedsElevation
+    ));
+    let items = state
+        .elevation_prompt
+        .as_ref()
+        .expect("prompt open")
+        .items
+        .clone();
+    assert!(items.iter().any(|i| i.id == "system.linux:journalctl"));
+
+    // Wrong password -> ElevationAuthFailed, prompt stays open with inline error & attempts == 1.
+    if let Some(prompt) = &mut state.elevation_prompt {
+        prompt.submitting = true;
+    }
+    let err = adapter
+        .clean_items_elevated(
+            &mut state,
+            items.clone(),
+            DeletionMode::Trash,
+            false,
+            ElevationCredential::Password(ElevationPassword::new("wrong".to_string())),
+        )
+        .await
+        .expect_err("wrong password must fail");
+    assert!(matches!(err, GuiError::ElevationAuthFailed(_)));
+    let prompt = state
+        .elevation_prompt
+        .as_ref()
+        .expect("prompt must remain open after auth failure");
+    assert!(!prompt.submitting);
+    assert_eq!(prompt.attempts, 1);
+    assert!(prompt.error.is_some());
+    assert!(state.status_message.starts_with("Authentication failed:"));
+
+    // Correct password -> succeeds, closes prompt, prunes cleaned items.
+    if let Some(prompt) = &mut state.elevation_prompt {
+        prompt.submitting = true;
+    }
+    adapter
+        .clean_items_elevated(
+            &mut state,
+            items,
+            DeletionMode::Trash,
+            false,
+            ElevationCredential::Password(ElevationPassword::new("secret".to_string())),
+        )
+        .await
+        .expect("correct password succeeds");
+
+    assert!(state.elevation_prompt.is_none());
+    assert!(!state.busy);
+    assert!(!state.is_item_selected("system.linux:journalctl"));
+    let remaining = state.cleaner_items();
+    assert!(
+        remaining
+            .iter()
+            .all(|i| i.id != "system.linux:journalctl" && i.id != "system.common:thumbnails"),
+        "cleaned items should be pruned from scan_summary"
+    );
+}
+
+struct WindowsMockBackend {
+    inner: MockCoreBackend,
+    win_profile: PlatformProfile,
+}
+
+impl CoreBackend for WindowsMockBackend {
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BroomieError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.execute(cmd, events, cancel)
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.win_profile.clone()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.inner.config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.inner.paths()
+    }
+}
+
+#[tokio::test]
+async fn native_prompt_succeeds_on_windows_profile_without_password_support() {
+    let win_profile = PlatformProfile {
+        os: OsKind::Windows {
+            build: "22631".to_string(),
+        },
+        arch: "x86_64".to_string(),
+        hostname: "broomie-win".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: vec![ElevationTool::WindowsUac],
+    };
+    assert!(!win_profile.supports_password_elevation());
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(WindowsMockBackend {
+        inner: MockCoreBackend::new(),
+        win_profile: win_profile.clone(),
+    });
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+    assert!(!state.profile.supports_password_elevation());
+
+    let win_plan = ElevationPlan::for_command(
+        &win_profile,
+        "cleanmgr.exe",
+        &["/sagerun:1"],
+        "Run Windows Disk Cleanup",
+    )
+    .expect("windows uac plan");
+    state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Quick,
+        items: vec![CleanItem {
+            id: "system.windows:cleanmgr".to_string(),
+            cleaner_id: "system.windows".to_string(),
+            label: "Windows Disk Cleanup".to_string(),
+            path: PathBuf::from("C:\\Windows\\Temp"),
+            allowed_root: None,
+            size_bytes: 256 * 1024 * 1024,
+            file_count: 10,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Moderate,
+            method: CleanMethod::CliCommand {
+                program: "cleanmgr.exe".to_string(),
+                args: vec!["/sagerun:1".to_string()],
+            },
+            selected_by_default: true,
+            requires_elevation: Some(win_plan),
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        }],
+        total_bytes: 256 * 1024 * 1024,
+        selected_bytes: 256 * 1024 * 1024,
+        duration_ms: 10,
+    }));
+
+    assert!(matches!(
+        state.begin_clean_section(GuiSection::Cleaner, DeletionMode::Permanent),
+        GuiCleanAction::NeedsElevation
+    ));
+    let prompt = state.elevation_prompt.as_ref().expect("windows prompt");
+    assert!(!prompt.password_supported);
+    let items = prompt.items.clone();
+
+    adapter
+        .clean_items_elevated(
+            &mut state,
+            items,
+            DeletionMode::Permanent,
+            false,
+            ElevationCredential::NativePrompt,
+        )
+        .await
+        .expect("native prompt succeeds");
+
+    assert!(state.elevation_prompt.is_none());
+    assert!(state.cleaner_items().is_empty());
+}
+
+#[tokio::test]
+async fn disk_section_thresholds_selection_and_clean_prunes_large_files() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+
+    assert_eq!(GUI_LARGE_FILE_THRESHOLDS_MB, [50, 100, 500, 1024]);
+    assert_eq!(state.large_min_size_mb, 50);
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Disk)
+        .await
+        .expect("refresh disk");
+    assert!(state.disk_tree.is_some());
+    assert_eq!(state.large_files.len(), 1);
+    let file_path = state.large_files[0].path.clone();
+
+    state.toggle_large_file_selection(&file_path);
+    assert!(state.is_large_file_selected(&file_path));
+
+    let clean_items = state.selected_large_file_clean_items();
+    assert_eq!(clean_items.len(), 1);
+    assert_eq!(clean_items[0].path, file_path);
+    assert_eq!(
+        clean_items[0].allowed_root,
+        file_path.parent().map(std::path::Path::to_path_buf)
+    );
+    assert_eq!(clean_items[0].risk, RiskLevel::Moderate);
+    assert_eq!(clean_items[0].method, CleanMethod::FileDelete);
+    assert!(clean_items[0].requires_elevation.is_none());
+
+    // Raising threshold above mock file size (1200 MiB) clears matches and prunes selection.
+    state.set_large_min_size_mb(2048);
+    assert_eq!(state.large_min_size_mb, 2048);
+    adapter
+        .refresh_section(&mut state, GuiSection::Disk)
+        .await
+        .expect("refresh disk with 2048 MiB threshold");
+    assert!(state.large_files.is_empty());
+    assert!(!state.is_large_file_selected(&file_path));
+
+    // Lower back to 500 MiB, select, and trash via GuiAdapter.
+    state.set_large_min_size_mb(500);
+    adapter
+        .refresh_section(&mut state, GuiSection::Disk)
+        .await
+        .expect("refresh disk with 500 MiB threshold");
+    assert_eq!(state.large_files.len(), 1);
+    let file_path = state.large_files[0].path.clone();
+    state.toggle_large_file_selection(&file_path);
+
+    let items = match state.begin_clean_section(GuiSection::Disk, DeletionMode::Trash) {
+        GuiCleanAction::Ready(items) => items,
+        other => panic!("expected Ready for disk large files, got {other:?}"),
+    };
+    adapter
+        .clean_items(&mut state, items, DeletionMode::Trash, false)
+        .await
+        .expect("trash selected large file");
+
+    assert!(state.large_files.is_empty());
+    assert!(!state.is_large_file_selected(&file_path));
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.level == GuiToastLevel::Success),
+        "expected success toast after trashing large file"
+    );
+}
+
+#[tokio::test]
+async fn logs_section_diagnostics_dedup_filters_and_toasts() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+    state.section = GuiSection::Dashboard;
+
+    // CoreEvent::Error pushes diagnostic, increments unread count, and emits Error toast.
+    state.apply_event(CoreEvent::Error("disk read failed".to_string()));
+    assert_eq!(state.unread_error_count, 1);
+    assert_eq!(state.diagnostic_counts().errors, 1);
+    assert_eq!(state.toasts.len(), 1);
+    assert_eq!(state.toasts[0].level, GuiToastLevel::Error);
+
+    // Failed CleanCompleted pushes 1 diagnostic per failed outcome + 1 Error toast.
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "s1".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 0,
+        succeeded_count: 0,
+        failed_count: 1,
+        skipped_count: 0,
+        outcomes: vec![CleanItemOutcome {
+            item_id: "item-1".to_string(),
+            path: PathBuf::from("/tmp/locked"),
+            size_bytes: 128,
+            outcome: "Failed".to_string(),
+            error: Some("permission denied".to_string()),
+        }],
+    }));
+    assert_eq!(state.unread_error_count, 2);
+    assert_eq!(state.diagnostic_counts().errors, 2);
+
+    // AgentsReaped failure pushes diagnostic per failed PID + Error toast.
+    state.apply_event(CoreEvent::AgentsReaped(ReapReport {
+        dry_run: false,
+        attempted_pids: vec![4242],
+        reaped_pids: Vec::new(),
+        skipped_protected_pids: Vec::new(),
+        failed: vec![(4242, "EPERM".to_string())],
+    }));
+    assert_eq!(state.unread_error_count, 3);
+    assert_eq!(state.diagnostic_counts().errors, 3);
+
+    // ElevationAuthFailed pushes Warn diagnostic + Warn toast.
+    state.apply_event(CoreEvent::ElevationAuthFailed("bad password".to_string()));
+    assert_eq!(state.diagnostic_counts().warnings, 1);
+    assert!(state.toasts.iter().any(|t| t.level == GuiToastLevel::Warn));
+
+    // Navigating to Logs via refresh_section resets unread_error_count and loads backend logs
+    // without spamming extra toasts for historical entries.
+    let toasts_before_logs = state.toasts.len();
+    adapter
+        .refresh_section(&mut state, GuiSection::Logs)
+        .await
+        .expect("refresh logs");
+    assert_eq!(state.section, GuiSection::Logs);
+    assert_eq!(state.unread_error_count, 0);
+    assert_eq!(state.toasts.len(), toasts_before_logs);
+    assert!(state.diagnostic_counts().errors >= 4);
+    assert!(state.diagnostic_counts().warnings >= 2);
+
+    // Deduplication by live id > 0 and recent (level, source, message).
+    let before_len = state.diagnostic_logs.len();
+    let existing_live = state
+        .diagnostic_logs
+        .iter()
+        .find(|e| e.id > 0 && e.id < (1u64 << 63))
+        .expect("live entry from mock backend")
+        .clone();
+    state.push_diagnostic(existing_live, true);
+    assert_eq!(state.diagnostic_logs.len(), before_len);
+
+    let now = chrono::Utc::now();
+    state.push_diagnostic(
+        DiagnosticEntry {
+            id: 0,
+            timestamp: now,
+            level: DiagnosticLevel::Info,
+            source: "gui.test".to_string(),
+            message: "same message".to_string(),
+            detail: None,
+        },
+        true,
+    );
+    state.push_diagnostic(
+        DiagnosticEntry {
+            id: 0,
+            timestamp: now,
+            level: DiagnosticLevel::Info,
+            source: "gui.test".to_string(),
+            message: "same message".to_string(),
+            detail: None,
+        },
+        true,
+    );
+    assert_eq!(state.diagnostic_logs.len(), before_len + 1);
+
+    // Filtering and selection.
+    state.set_log_filter(GuiLogFilter::Errors);
+    assert!(
+        state
+            .filtered_diagnostics()
+            .iter()
+            .all(|e| e.level == DiagnosticLevel::Error)
+    );
+    state.set_log_filter(GuiLogFilter::Warnings);
+    assert!(
+        state
+            .filtered_diagnostics()
+            .iter()
+            .all(|e| e.level == DiagnosticLevel::Warn)
+    );
+    state.set_log_filter(GuiLogFilter::All);
+    let first_id = state.filtered_diagnostics()[0].id;
+    state.select_log(first_id);
+    assert_eq!(state.selected_log_id, Some(first_id));
+
+    // Clear resets logs, selection, and unread count.
+    state.clear_diagnostics();
+    assert!(state.diagnostic_logs.is_empty());
+    assert_eq!(state.selected_log_id, None);
+    assert_eq!(state.unread_error_count, 0);
+
+    // Toast deduplication, cap at 6, TTL expiry, and dismissal.
+    state.dismiss_all_toasts();
+    assert!(state.toasts.is_empty());
+    state.push_toast(GuiToastLevel::Info, "src", "hello", None);
+    state.push_toast(GuiToastLevel::Info, "src", "hello", None);
+    assert_eq!(state.toasts.len(), 1);
+    assert_eq!(state.toasts[0].repeat_count, 2);
+    assert_eq!(state.toasts[0].ttl_ms, 4_000);
+
+    let info_created = state.toasts[0].created_at_ms;
+    state.push_toast(GuiToastLevel::Warn, "src", "warn-1", None);
+    let warn_created = state.toasts[1].created_at_ms;
+    assert_eq!(state.toasts[1].ttl_ms, 6_000);
+    state.push_toast(GuiToastLevel::Error, "src", "err-1", None);
+    assert_eq!(state.toasts[2].ttl_ms, 8_000);
+
+    // Expiry at info_created + 4000 drops Info while keeping Warn and Error.
+    state.prune_expired_toasts(info_created.saturating_add(4_000));
+    assert_eq!(state.toasts.len(), 2);
+    assert_eq!(state.toasts[0].level, GuiToastLevel::Warn);
+
+    // Expiry at warn_created + 6000 drops Warn while keeping Error.
+    state.prune_expired_toasts(warn_created.saturating_add(6_000));
+    assert_eq!(state.toasts.len(), 1);
+    assert_eq!(state.toasts[0].level, GuiToastLevel::Error);
+
+    let err_id = state.toasts[0].id;
+    state.dismiss_toast(err_id);
+    assert!(state.toasts.is_empty());
+
+    for idx in 0..8 {
+        state.push_toast(GuiToastLevel::Info, "src", format!("msg-{idx}"), None);
+    }
+    assert_eq!(state.toasts.len(), 6);
+    assert_eq!(state.toasts[0].message, "msg-2");
+    assert_eq!(state.toasts[5].message, "msg-7");
+}
+
 #[cfg(feature = "rune-ui")]
 mod rune_headless_tests {
     use super::*;
@@ -364,6 +910,13 @@ mod rune_headless_tests {
                 CoreCommand::GenerateJunkReport { since_hours: 24 },
             )
             .await?;
+        adapter
+            .refresh_section(&mut state, GuiSection::Disk)
+            .await?;
+        adapter
+            .refresh_section(&mut state, GuiSection::Logs)
+            .await?;
+        state.section = GuiSection::Dashboard;
         Ok(state)
     }
 
@@ -482,5 +1035,169 @@ mod rune_headless_tests {
             junk_labels.iter().any(|l| l.contains("cargo")),
             "expected cargo writer in junk radar labels"
         );
+
+        let (x, y) = rt.find(GuiSection::Disk.nav_key()).expect("nav-disk");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.section, GuiSection::Disk);
+        assert!(rt.find("disk-summary").is_some());
+        assert!(rt.find("disk-threshold-50").is_some());
+        assert!(rt.find("disk-threshold-100").is_some());
+        assert!(rt.find("disk-threshold-500").is_some());
+        assert!(rt.find("disk-threshold-1024").is_some());
+        assert!(rt.find("disk-clean-large-btn").is_some());
+        assert!(rt.find("large-file-0").is_some());
+        assert!(rt.find("disk-tree-dirs").is_some());
+        assert!(rt.find("disk-tree-dir-0").is_some());
+
+        let (x, y) = rt.find(GuiSection::Logs.nav_key()).expect("nav-logs");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.section, GuiSection::Logs);
+        assert!(rt.find("logs-summary").is_some());
+        assert!(rt.find("log-filter-all").is_some());
+        assert!(rt.find("log-filter-errors").is_some());
+        assert!(rt.find("log-filter-warnings").is_some());
+        assert!(rt.find("log-clear-btn").is_some());
+        assert!(rt.find("log-entry-0").is_some());
+        assert!(rt.find("log-detail-panel").is_some());
+        assert!(rt.find("log-bug-report-preview").is_some());
+    }
+
+    #[tokio::test]
+    async fn headless_rune_runtime_renders_elevation_modal_and_error() {
+        let mut state = build_populated_state()
+            .await
+            .expect("build populated state");
+        state.section = GuiSection::Cleaner;
+
+        let mut rt = new_headless_runtime(state, (1280.0, 800.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("cleaner-clean-btn").is_some());
+        // Cleaner items are sorted by id in MockCoreBackend/merge_scan_summary; find the elevated item index.
+        let elev_idx = rt
+            .state
+            .cleaner_items()
+            .iter()
+            .position(|item| item.requires_elevation.is_some())
+            .expect("elevated cleaner item present");
+        let elev_btn_key = format!("elevate-item-{elev_idx}");
+        let (x, y) = rt.find(&elev_btn_key).expect("elevate item button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+
+        assert!(rt.state.elevation_prompt.is_some());
+        assert!(rt.find("elevation-modal").is_some());
+        assert!(rt.find("elevation-password-input").is_some());
+        assert!(rt.find("elevation-submit-password").is_some());
+        assert!(rt.find("elevation-native-prompt").is_some());
+        assert!(rt.find("elevation-cancel").is_some());
+        assert!(rt.find("elevation-error").is_none());
+
+        // Simulate ElevationAuthFailed event -> inline elevation-error renders inside modal.
+        rt.update(|s, _tx| {
+            s.apply_event(CoreEvent::ElevationAuthFailed(
+                "Sorry, try again.".to_string(),
+            ));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("elevation-modal").is_some());
+        assert!(rt.find("elevation-error").is_some());
+        let labels = collect_a11y_labels(&rt);
+        assert!(
+            labels.iter().any(|l| l.contains("Sorry, try again.")),
+            "expected inline elevation error in accessibility labels: {labels:?}"
+        );
+
+        // Clicking Cancel closes the elevation modal.
+        let (cx, cy) = rt.find("elevation-cancel").expect("elevation-cancel");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert!(rt.state.elevation_prompt.is_none());
+        assert!(rt.find("elevation-modal").is_none());
+    }
+
+    #[tokio::test]
+    async fn headless_rune_runtime_renders_disk_selection_logs_badge_and_toast_stack() {
+        let mut state = build_populated_state()
+            .await
+            .expect("build populated state");
+        state.section = GuiSection::Dashboard;
+        state.apply_event(CoreEvent::Error("synthetic boom".to_string()));
+        state.push_toast(
+            GuiToastLevel::Error,
+            "broomie_gui::core",
+            "synthetic boom",
+            None,
+        );
+
+        let mut rt = new_headless_runtime(state, (1280.0, 800.0));
+        rt.frame(0.0);
+
+        let nav_labels = collect_a11y_labels(&rt);
+        assert!(
+            nav_labels.iter().any(|l| l == "Error Logs (1)"),
+            "expected unread badge on Error Logs nav item: {nav_labels:?}"
+        );
+        assert!(rt.find("toast-stack").is_some());
+        let toast_id = rt.state.toasts[0].id;
+        assert_eq!(rt.state.toasts[0].repeat_count, 2);
+        let open_logs_key = format!("toast-open-logs-{toast_id}");
+        let dismiss_key = format!("toast-dismiss-{toast_id}");
+        assert!(rt.find(&open_logs_key).is_some());
+        assert!(rt.find(&dismiss_key).is_some());
+        assert!(
+            nav_labels
+                .iter()
+                .any(|l| l.contains("(x2)") || l.contains("synthetic boom")),
+            "expected toast content in labels"
+        );
+
+        // Clicking Open Logs navigates to Logs, marks read, and dismisses the toast.
+        let (ox, oy) = rt.find(&open_logs_key).expect("toast open logs");
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.section, GuiSection::Logs);
+        assert_eq!(rt.state.unread_error_count, 0);
+        assert!(rt.find("toast-stack").is_none());
+
+        // Filter Errors and click log-entry-0.
+        let (fx, fy) = rt.find("log-filter-errors").expect("log-filter-errors");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.log_filter, GuiLogFilter::Errors);
+
+        let (lx, ly) = rt.find("log-entry-0").expect("log-entry-0");
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        rt.frame(0.0);
+        assert!(rt.state.selected_log_id.is_some());
+        assert!(rt.find("log-detail-panel").is_some());
+
+        // Navigate to Disk, change threshold preset, and toggle large-file-0.
+        let (dx, dy) = rt.find(GuiSection::Disk.nav_key()).expect("nav-disk");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.section, GuiSection::Disk);
+
+        let (tx, ty) = rt.find("disk-threshold-500").expect("disk-threshold-500");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(0.0);
+        assert_eq!(rt.state.large_min_size_mb, 500);
+
+        let (fx, fy) = rt.find("large-file-0").expect("large-file-0");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected_large_paths.len(), 1);
     }
 }

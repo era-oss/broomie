@@ -1,5 +1,7 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use broomie_core::analyzer::{LargeFileEntry, LargeOldFilter};
 use broomie_core::cleaners::CleanItem;
 use broomie_core::monitor::{AgentNode, AgentState, JunkReport, ResourceSnapshot};
 use broomie_core::platform::PlatformProfile;
@@ -16,8 +18,14 @@ pub const TOOL_SYSTEM_HEALTH: &str = "broomie_system_health";
 pub const TOOL_SCAN_JUNK: &str = "broomie_scan_junk";
 pub const TOOL_LIST_AGENTS: &str = "broomie_list_agents";
 pub const TOOL_JUNK_REPORT: &str = "broomie_junk_report";
+pub const TOOL_FIND_LARGE_FILES: &str = "find_large_files";
 
-/// Returns the 4 read-only MCP tool descriptors for `tools/list`.
+const DEFAULT_MIN_SIZE_MB: u64 = 100;
+const DEFAULT_TOP_FILES: usize = 25;
+const MAX_TOP_FILES: u64 = 200;
+const BYTES_PER_MIB: u64 = 1024 * 1024;
+
+/// Returns the 5 read-only MCP tool descriptors for `tools/list`.
 pub fn list_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
@@ -73,6 +81,36 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: TOOL_FIND_LARGE_FILES.to_string(),
+            description: "Find large and optionally old files under a target directory (read-only).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Directory to scan (defaults to user home directory)"
+                    },
+                    "min_size_mb": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Minimum file size in MiB (default: 100)"
+                    },
+                    "min_age_days": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional minimum file age in days"
+                    },
+                    "top": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Maximum number of files to return (default: 25)"
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -92,30 +130,32 @@ pub async fn call_tool_cancellable(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
 ) -> CallToolResult {
+    match call_tool_rpc_cancellable(name, arguments, backend, cancel).await {
+        Ok(res) => res,
+        Err(err) => CallToolResult::err_message(err.to_string()),
+    }
+}
+
+/// Executes a read-only MCP tool, preserving [`McpError::InvalidParams`] for JSON-RPC `-32602` mapping.
+pub(crate) async fn call_tool_rpc_cancellable(
+    name: &str,
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
     if cancel.is_cancelled() {
-        return CallToolResult::err_message("Request cancelled");
+        return Ok(CallToolResult::err_message("Request cancelled"));
     }
 
     match name {
-        TOOL_SYSTEM_HEALTH => match handle_system_health(arguments, backend, cancel).await {
-            Ok(res) => res,
-            Err(err) => CallToolResult::err_message(err.to_string()),
-        },
-        TOOL_SCAN_JUNK => match handle_scan_junk(arguments, backend, cancel).await {
-            Ok(res) => res,
-            Err(err) => CallToolResult::err_message(err.to_string()),
-        },
-        TOOL_LIST_AGENTS => match handle_list_agents(arguments, backend, cancel).await {
-            Ok(res) => res,
-            Err(err) => CallToolResult::err_message(err.to_string()),
-        },
-        TOOL_JUNK_REPORT => match handle_junk_report(arguments, backend, cancel).await {
-            Ok(res) => res,
-            Err(err) => CallToolResult::err_message(err.to_string()),
-        },
-        other => CallToolResult::err_message(format!(
-            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}."
-        )),
+        TOOL_SYSTEM_HEALTH => handle_system_health(arguments, backend, cancel).await,
+        TOOL_SCAN_JUNK => handle_scan_junk(arguments, backend, cancel).await,
+        TOOL_LIST_AGENTS => handle_list_agents(arguments, backend, cancel).await,
+        TOOL_JUNK_REPORT => handle_junk_report(arguments, backend, cancel).await,
+        TOOL_FIND_LARGE_FILES => handle_find_large_files(arguments, backend, cancel).await,
+        other => Ok(CallToolResult::err_message(format!(
+            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}."
+        ))),
     }
 }
 
@@ -458,6 +498,121 @@ async fn handle_junk_report(
         window,
         since_hours,
         report,
+    };
+    Ok(CallToolResult::ok_json(&output)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindLargeFilesArgs {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    min_size_mb: Option<i64>,
+    #[serde(default)]
+    min_age_days: Option<i64>,
+    #[serde(default)]
+    top: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct FindLargeFilesOutput {
+    root: PathBuf,
+    min_size_bytes: u64,
+    min_age_days: Option<u64>,
+    top: usize,
+    count: usize,
+    files: Vec<LargeFileEntry>,
+}
+
+async fn handle_find_large_files(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: FindLargeFilesArgs =
+        serde_json::from_value(Value::Object(arguments)).map_err(|err| {
+            McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_FIND_LARGE_FILES}: {err}"
+            ))
+        })?;
+
+    let root = match args.path {
+        Some(p) => {
+            if p.trim().is_empty() {
+                return Err(McpError::InvalidParams(format!(
+                    "Invalid arguments for {TOOL_FIND_LARGE_FILES}: 'path' must not be empty"
+                )));
+            }
+            PathBuf::from(p)
+        }
+        None => backend.paths().home,
+    };
+
+    let min_size_mb = match args.min_size_mb {
+        None => DEFAULT_MIN_SIZE_MB,
+        Some(v) if v >= 1 => v as u64,
+        Some(_) => {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_FIND_LARGE_FILES}: 'min_size_mb' must be at least 1"
+            )));
+        }
+    };
+    let min_size_bytes = min_size_mb.checked_mul(BYTES_PER_MIB).ok_or_else(|| {
+        McpError::InvalidParams(format!(
+            "Invalid arguments for {TOOL_FIND_LARGE_FILES}: 'min_size_mb' overflows byte count"
+        ))
+    })?;
+
+    let min_age_days = match args.min_age_days {
+        None => None,
+        Some(v) if v >= 0 => Some(v as u64),
+        Some(_) => {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_FIND_LARGE_FILES}: 'min_age_days' must be at least 0"
+            )));
+        }
+    };
+
+    let top = match args.top {
+        None => DEFAULT_TOP_FILES,
+        Some(v) if v >= 1 => (v as u64).clamp(1, MAX_TOP_FILES) as usize,
+        Some(_) => {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_FIND_LARGE_FILES}: 'top' must be at least 1"
+            )));
+        }
+    };
+
+    let events = run_command(
+        backend,
+        CoreCommand::FindLargeOld {
+            root: root.clone(),
+            filter: LargeOldFilter {
+                min_size_bytes,
+                min_age_days,
+                top,
+            },
+        },
+        cancel,
+    )
+    .await?;
+
+    let files = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::LargeOldReady(files) => Some(files),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("LargeOldReady"))?;
+
+    let output = FindLargeFilesOutput {
+        root,
+        min_size_bytes,
+        min_age_days,
+        top,
+        count: files.len(),
+        files,
     };
     Ok(CallToolResult::ok_json(&output)?)
 }

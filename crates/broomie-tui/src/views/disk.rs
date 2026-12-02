@@ -73,9 +73,14 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         DiskSubView::Duplicates => render_duplicates(frame, rows[1], state),
     }
 
+    let hint_key = if state.disk_subview == DiskSubView::LargeOld {
+        "disk.large_subview_hint"
+    } else {
+        "disk.subview_hint"
+    };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            tr(state.language, "disk.subview_hint"),
+            tr(state.language, hint_key),
             palette.muted_style(),
         ))),
         rows[2],
@@ -187,13 +192,34 @@ fn render_disk_tree(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     state.disk_tree_table_state = table_state;
 }
 
+fn format_threshold_label(mb: u64) -> String {
+    if mb >= 1024 && mb.is_multiple_of(1024) {
+        format!("{} GiB", mb / 1024)
+    } else {
+        format!("{mb} MiB")
+    }
+}
+
 fn render_large_old(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
+    let threshold_str = format_threshold_label(state.large_threshold_mb());
     let rows: Vec<Row<'_>> = state
         .filtered_large_files()
         .iter()
         .map(|entry| {
+            let is_sel = state.selected_large_paths.contains(&entry.path);
+            let check_cell = if is_sel {
+                Cell::from(Span::styled(
+                    "[✓]",
+                    Style::default()
+                        .fg(palette.success)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else {
+                Cell::from(Span::styled("[ ]", palette.muted_style()))
+            };
             Row::new(vec![
+                check_cell,
                 Cell::from(format_bytes(entry.size_bytes)),
                 Cell::from(format!("{}d", entry.age_days)),
                 Cell::from(entry.path.display().to_string()),
@@ -201,13 +227,19 @@ fn render_large_old(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         })
         .collect();
     let row_count = rows.len();
+    let sel_count = state.selected_large_paths.len();
+    let sel_suffix = if sel_count > 0 {
+        format!(", {sel_count} selected")
+    } else {
+        String::new()
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(palette.focused_border_style())
         .style(palette.base_style())
         .title(Line::from(Span::styled(
-            format!(" {} ({row_count}) ", tr(state.language, "disk.large_old")),
+            format!(" Large/Old (>= {threshold_str}) — [m] Cycle ({row_count}{sel_suffix}) "),
             palette.title_style(),
         )));
 
@@ -217,8 +249,10 @@ fn render_large_old(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         state.disk_large_table_state.select(None);
         frame.render_widget(block, area);
         frame.render_widget(
-            Paragraph::new("No large/old files loaded. Press [s] to scan.")
-                .style(palette.muted_style()),
+            Paragraph::new(
+                "No large/old files loaded. Press [s] to scan or [m] to cycle threshold.",
+            )
+            .style(palette.muted_style()),
             inner,
         );
         return;
@@ -238,12 +272,13 @@ fn render_large_old(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let table = Table::new(
         rows,
         [
+            Constraint::Length(4),
             Constraint::Length(12),
             Constraint::Length(8),
-            Constraint::Min(24),
+            Constraint::Min(20),
         ],
     )
-    .header(Row::new(vec!["Size", "Age", "Path"]).style(palette.title_style()))
+    .header(Row::new(vec!["", "Size", "Age", "Path"]).style(palette.title_style()))
     .block(block)
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");

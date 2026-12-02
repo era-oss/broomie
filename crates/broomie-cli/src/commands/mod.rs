@@ -5,26 +5,35 @@ pub mod radar;
 pub mod scan_clean;
 pub mod tools;
 
+#[cfg(test)]
+use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 
-use broomie_core::{CoreBackend, CoreCommand, CoreEvent, DeletionMode};
+use broomie_core::platform::ElevationPassword;
+use broomie_core::{BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode};
 use broomie_tui::TabId;
 use clap::CommandFactory;
 use miette::{IntoDiagnostic, miette};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::cli::{Cli, Commands};
 
 /// Policy governing interactive confirmation prompts for destructive operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum ConfirmPolicy {
     /// Prompt on TTY stdin/stderr; refuse non-interactive `clean` without `-y`/`--dry-run`.
     Interactive,
     /// Automatically confirm (for `-y` or tests).
     #[cfg(test)]
     AlwaysYes,
+    /// Automatically confirm and capture the prompt strings for assertions in tests.
+    #[cfg(test)]
+    CaptureYes(Arc<Mutex<Vec<String>>>),
     /// Automatically decline (for testing user cancellation).
     #[cfg(test)]
     AlwaysNo,
@@ -42,6 +51,13 @@ impl ConfirmPolicy {
         match self {
             #[cfg(test)]
             ConfirmPolicy::AlwaysYes => Ok(true),
+            #[cfg(test)]
+            ConfirmPolicy::CaptureYes(captured) => {
+                if let Ok(mut guard) = captured.lock() {
+                    guard.push(prompt.to_string());
+                }
+                Ok(true)
+            }
             #[cfg(test)]
             ConfirmPolicy::AlwaysNo => Ok(false),
             #[cfg(test)]
@@ -73,20 +89,316 @@ fn prompt_stderr_stdin(prompt: &str) -> miette::Result<bool> {
     Ok(parse_confirmation_answer(&input))
 }
 
+/// Policy governing administrator password acquisition for elevated operations.
+#[derive(Debug, Clone)]
+pub enum PasswordPolicy {
+    /// Prompt interactively on stderr/stdin using raw mode with masked `*` feedback.
+    Interactive,
+    /// Read a single password line from stdin (`--password-stdin`).
+    Stdin,
+    /// Simulate non-interactive stdin (no TTY available) for tests.
+    #[cfg(test)]
+    NonInteractive,
+    /// Deterministic scripted password responses for unit tests.
+    #[cfg(test)]
+    Scripted {
+        interactive: bool,
+        responses: Arc<Mutex<VecDeque<Result<String, String>>>>,
+        stdin_line: Option<String>,
+    },
+}
+
+impl PasswordPolicy {
+    /// Creates a scripted interactive password policy yielding `passwords` in order.
+    #[cfg(test)]
+    pub fn scripted<I, S>(passwords: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let responses = passwords.into_iter().map(|s| Ok(s.into())).collect();
+        Self::Scripted {
+            interactive: true,
+            responses: Arc::new(Mutex::new(responses)),
+            stdin_line: None,
+        }
+    }
+
+    /// Creates a scripted interactive password policy yielding success or error results in order.
+    #[cfg(test)]
+    pub fn scripted_results<I>(results: I) -> Self
+    where
+        I: IntoIterator<Item = Result<String, String>>,
+    {
+        Self::Scripted {
+            interactive: true,
+            responses: Arc::new(Mutex::new(results.into_iter().collect())),
+            stdin_line: None,
+        }
+    }
+
+    /// Creates a test policy simulating `--password-stdin` input from `line`.
+    #[cfg(test)]
+    pub fn from_stdin(line: impl Into<String>) -> Self {
+        Self::Scripted {
+            interactive: false,
+            responses: Arc::new(Mutex::new(VecDeque::new())),
+            stdin_line: Some(line.into()),
+        }
+    }
+
+    /// Returns `true` if an interactive prompt can be presented to the user.
+    pub fn is_interactive(&self) -> bool {
+        match self {
+            Self::Interactive => std::io::stdin().is_terminal(),
+            Self::Stdin => false,
+            #[cfg(test)]
+            Self::NonInteractive => false,
+            #[cfg(test)]
+            Self::Scripted { interactive, .. } => *interactive,
+        }
+    }
+
+    /// Prompts interactively for an admin password (or reads stdin when configured as `Stdin`).
+    pub fn prompt_password(&self, prompt: &str) -> miette::Result<ElevationPassword> {
+        match self {
+            Self::Interactive => prompt_password_interactive(prompt),
+            Self::Stdin => read_password_from_stdin(),
+            #[cfg(test)]
+            Self::NonInteractive => Err(miette!(
+                "--elevate requires an interactive terminal or --password-stdin"
+            )),
+            #[cfg(test)]
+            Self::Scripted {
+                interactive,
+                responses,
+                ..
+            } => {
+                if !*interactive {
+                    return Err(miette!(
+                        "--elevate requires an interactive terminal or --password-stdin"
+                    ));
+                }
+                let next = {
+                    let mut guard = responses
+                        .lock()
+                        .map_err(|_| miette!("scripted password lock poisoned"))?;
+                    guard.pop_front()
+                };
+                match next {
+                    Some(Ok(pwd)) => Ok(ElevationPassword::new(pwd)),
+                    Some(Err(msg)) => Err(miette!("{msg}")),
+                    None => Err(miette!("test PasswordPolicy exhausted scripted responses")),
+                }
+            }
+        }
+    }
+
+    /// Reads a single password line for `--password-stdin`.
+    pub fn read_stdin_password(&self) -> miette::Result<ElevationPassword> {
+        match self {
+            Self::Interactive | Self::Stdin => read_password_from_stdin(),
+            #[cfg(test)]
+            Self::NonInteractive => read_password_from_stdin(),
+            #[cfg(test)]
+            Self::Scripted { stdin_line, .. } => {
+                if let Some(line) = stdin_line {
+                    let mut raw = Zeroizing::new(line.clone());
+                    trim_trailing_line_endings(&mut raw);
+                    let password = std::mem::take(&mut *raw);
+                    Ok(ElevationPassword::new(password))
+                } else {
+                    self.prompt_password("")
+                }
+            }
+        }
+    }
+}
+
+struct RawModeGuard;
+
+impl RawModeGuard {
+    fn enter() -> miette::Result<Self> {
+        crossterm::terminal::enable_raw_mode().into_diagnostic()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if crossterm::terminal::disable_raw_mode().is_err() {
+            // Best-effort restore on drop; avoid writing noise to stderr during unwind.
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptStep {
+    Continue,
+    Submit,
+    Cancel,
+}
+
+fn handle_password_key_event(
+    key: crossterm::event::KeyEvent,
+    buf: &mut Zeroizing<String>,
+    err: &mut dyn Write,
+) -> miette::Result<PromptStep> {
+    if key.kind == crossterm::event::KeyEventKind::Release {
+        return Ok(PromptStep::Continue);
+    }
+
+    match key.code {
+        crossterm::event::KeyCode::Enter => Ok(PromptStep::Submit),
+        crossterm::event::KeyCode::Esc => Ok(PromptStep::Cancel),
+        crossterm::event::KeyCode::Char('c')
+            if key
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL) =>
+        {
+            Ok(PromptStep::Cancel)
+        }
+        crossterm::event::KeyCode::Char('u')
+            if key
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL) =>
+        {
+            let count = buf.chars().count();
+            buf.zeroize();
+            for _ in 0..count {
+                write!(err, "\x08 \x08").into_diagnostic()?;
+            }
+            err.flush().into_diagnostic()?;
+            Ok(PromptStep::Continue)
+        }
+        crossterm::event::KeyCode::Backspace => {
+            if buf.pop().is_some() {
+                write!(err, "\x08 \x08").into_diagnostic()?;
+                err.flush().into_diagnostic()?;
+            }
+            Ok(PromptStep::Continue)
+        }
+        crossterm::event::KeyCode::Char(c)
+            if !key
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL) =>
+        {
+            buf.push(c);
+            write!(err, "*").into_diagnostic()?;
+            err.flush().into_diagnostic()?;
+            Ok(PromptStep::Continue)
+        }
+        _ => Ok(PromptStep::Continue),
+    }
+}
+
+fn finish_prompt_line(err: &mut dyn Write) {
+    if writeln!(err).is_err() {
+        return;
+    }
+    if err.flush().is_err() {
+        // Best-effort flush after restoring terminal line.
+    }
+}
+
+fn prompt_password_interactive(prompt: &str) -> miette::Result<ElevationPassword> {
+    if !std::io::stdin().is_terminal() {
+        return Err(miette!(
+            "--elevate requires an interactive terminal or --password-stdin"
+        ));
+    }
+
+    let guard = RawModeGuard::enter()?;
+    let mut err = std::io::stderr();
+    write!(err, "{prompt}").into_diagnostic()?;
+    err.flush().into_diagnostic()?;
+
+    let mut buf = Zeroizing::new(String::with_capacity(256));
+
+    loop {
+        let ev = match crossterm::event::read() {
+            Ok(ev) => ev,
+            Err(read_err) => {
+                drop(guard);
+                finish_prompt_line(&mut err);
+                return Err(read_err).into_diagnostic();
+            }
+        };
+
+        let crossterm::event::Event::Key(key) = ev else {
+            continue;
+        };
+
+        match handle_password_key_event(key, &mut buf, &mut err) {
+            Ok(PromptStep::Continue) => {}
+            Ok(PromptStep::Submit) => {
+                let raw = std::mem::take(&mut *buf);
+                drop(guard);
+                writeln!(err).into_diagnostic()?;
+                err.flush().into_diagnostic()?;
+                return Ok(ElevationPassword::new(raw));
+            }
+            Ok(PromptStep::Cancel) => {
+                drop(guard);
+                finish_prompt_line(&mut err);
+                return Err(miette!("elevation authentication cancelled"));
+            }
+            Err(step_err) => {
+                drop(guard);
+                finish_prompt_line(&mut err);
+                return Err(step_err);
+            }
+        }
+    }
+}
+
+fn trim_trailing_line_endings(buf: &mut Zeroizing<String>) {
+    while buf.ends_with('\n') || buf.ends_with('\r') {
+        buf.pop();
+    }
+}
+
+fn read_password_from_stdin() -> miette::Result<ElevationPassword> {
+    let mut raw = Zeroizing::new(String::with_capacity(256));
+    std::io::stdin().read_line(&mut raw).into_diagnostic()?;
+    trim_trailing_line_endings(&mut raw);
+    let password = std::mem::take(&mut *raw);
+    Ok(ElevationPassword::new(password))
+}
+
 /// Dispatches parsed CLI arguments against `backend`, writing output to `out`.
 pub async fn execute_cli(
     cli: Cli,
     backend: Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    execute_cli_with_confirm(cli, backend, &ConfirmPolicy::Interactive, out).await
+    execute_cli_with_policies(
+        cli,
+        backend,
+        &ConfirmPolicy::Interactive,
+        &PasswordPolicy::Interactive,
+        out,
+    )
+    .await
 }
 
 /// Dispatches parsed CLI arguments with an explicit [`ConfirmPolicy`] (for deterministic tests).
+#[allow(dead_code)]
 pub async fn execute_cli_with_confirm(
     cli: Cli,
     backend: Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    execute_cli_with_policies(cli, backend, confirm, &PasswordPolicy::Interactive, out).await
+}
+
+/// Dispatches parsed CLI arguments with explicit confirmation and password policies.
+pub async fn execute_cli_with_policies(
+    cli: Cli,
+    backend: Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    password: &PasswordPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match cli.command {
@@ -106,7 +418,9 @@ pub async fn execute_cli_with_confirm(
         }
         Some(Commands::Doctor(args)) => doctor::run(args, &backend, out).await,
         Some(Commands::Scan(args)) => scan_clean::run_scan(args, &backend, out).await,
-        Some(Commands::Clean(args)) => scan_clean::run_clean(args, &backend, confirm, out).await,
+        Some(Commands::Clean(args)) => {
+            scan_clean::run_clean(args, &backend, confirm, password, out).await
+        }
         Some(Commands::Dev(args)) => scan_clean::run_dev(args, &backend, confirm, out).await,
         Some(Commands::Analyze(args)) => analyze::run_analyze(args, &backend, out).await,
         Some(Commands::Dupes(args)) => analyze::run_dupes(args, &backend, out).await,
@@ -118,10 +432,10 @@ pub async fn execute_cli_with_confirm(
     }
 }
 
-pub(crate) async fn run_command(
+pub(crate) async fn run_command_core(
     backend: &Arc<dyn CoreBackend>,
     cmd: CoreCommand,
-) -> miette::Result<Vec<CoreEvent>> {
+) -> Result<Vec<CoreEvent>, BroomieError> {
     let (tx, mut rx) = mpsc::channel::<CoreEvent>(64);
     let cancel = CancellationToken::new();
 
@@ -135,13 +449,136 @@ pub(crate) async fn run_command(
     };
 
     let (exec_res, events) = tokio::join!(exec_fut, collect_fut);
-    exec_res.map_err(miette::Report::new)?;
+    exec_res?;
 
     for ev in &events {
-        if let CoreEvent::Error(msg) = ev {
-            return Err(miette!("{msg}"));
+        match ev {
+            CoreEvent::ElevationAuthFailed(msg) => {
+                return Err(BroomieError::ElevationAuthFailed(msg.clone()));
+            }
+            CoreEvent::Error(msg) => {
+                return Err(BroomieError::Other(msg.clone()));
+            }
+            _ => {}
         }
     }
 
     Ok(events)
+}
+
+pub(crate) async fn run_command(
+    backend: &Arc<dyn CoreBackend>,
+    cmd: CoreCommand,
+) -> miette::Result<Vec<CoreEvent>> {
+    run_command_core(backend, cmd)
+        .await
+        .map_err(miette::Report::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+
+    use super::*;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    #[test]
+    fn password_key_events_handle_masking_backspace_ctrl_u_enter_and_cancel() {
+        let mut buf = Zeroizing::new(String::new());
+        let mut stderr = Vec::new();
+
+        // Release events are ignored
+        let mut rel = key(KeyCode::Char('x'), KeyModifiers::NONE);
+        rel.kind = KeyEventKind::Release;
+        assert_eq!(
+            handle_password_key_event(rel, &mut buf, &mut stderr).expect("release"),
+            PromptStep::Continue
+        );
+        assert!(buf.is_empty());
+        assert!(stderr.is_empty());
+
+        // Typing characters masks with '*'
+        for ch in ['a', 'b', 'c'] {
+            assert_eq!(
+                handle_password_key_event(
+                    key(KeyCode::Char(ch), KeyModifiers::NONE),
+                    &mut buf,
+                    &mut stderr
+                )
+                .expect("char"),
+                PromptStep::Continue
+            );
+        }
+        assert_eq!(buf.as_str(), "abc");
+        assert_eq!(stderr, b"***");
+
+        // Backspace erases one char and one '*'
+        assert_eq!(
+            handle_password_key_event(
+                key(KeyCode::Backspace, KeyModifiers::NONE),
+                &mut buf,
+                &mut stderr
+            )
+            .expect("backspace"),
+            PromptStep::Continue
+        );
+        assert_eq!(buf.as_str(), "ab");
+        assert_eq!(stderr, b"***\x08 \x08");
+
+        // Ctrl+U clears buffer and erases remaining '*'
+        stderr.clear();
+        assert_eq!(
+            handle_password_key_event(
+                key(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                &mut buf,
+                &mut stderr
+            )
+            .expect("ctrl+u"),
+            PromptStep::Continue
+        );
+        assert!(buf.is_empty());
+        assert_eq!(stderr, b"\x08 \x08\x08 \x08");
+
+        // Enter submits
+        assert_eq!(
+            handle_password_key_event(
+                key(KeyCode::Enter, KeyModifiers::NONE),
+                &mut buf,
+                &mut stderr
+            )
+            .expect("enter"),
+            PromptStep::Submit
+        );
+
+        // Esc and Ctrl+C cancel
+        assert_eq!(
+            handle_password_key_event(key(KeyCode::Esc, KeyModifiers::NONE), &mut buf, &mut stderr)
+                .expect("esc"),
+            PromptStep::Cancel
+        );
+        assert_eq!(
+            handle_password_key_event(
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut buf,
+                &mut stderr
+            )
+            .expect("ctrl+c"),
+            PromptStep::Cancel
+        );
+    }
+
+    #[test]
+    fn trim_line_endings_strips_crlf() {
+        let mut s = Zeroizing::new("hunter2\r\n".to_string());
+        trim_trailing_line_endings(&mut s);
+        assert_eq!(s.as_str(), "hunter2");
+    }
 }

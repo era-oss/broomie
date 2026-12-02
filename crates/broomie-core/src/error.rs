@@ -98,6 +98,11 @@ pub enum BroomieError {
     #[error("command `{program}` failed: {reason}")]
     CommandFailed { program: String, reason: String },
 
+    /// Privilege elevation authentication failed (e.g. incorrect sudo password).
+    #[error("elevation authentication failed: {0}")]
+    #[diagnostic(code(broomie::elevation::auth_failed))]
+    ElevationAuthFailed(String),
+
     /// Requested entity (app, startup item, etc.) was not found.
     #[error("not found: {0}")]
     NotFound(String),

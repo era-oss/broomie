@@ -5,8 +5,8 @@ use std::sync::Arc;
 use broomie_core::platform::{LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths};
 use broomie_core::{BroomieConfig, CoreBackend, MockCoreBackend, RealCoreBackend};
 use broomie_mcp::{
-    MCP_PROTOCOL_VERSION, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS, TOOL_SCAN_JUNK, TOOL_SYSTEM_HEALTH,
-    error_codes, handle_json_rpc_line, run_reader_writer,
+    MCP_PROTOCOL_VERSION, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS,
+    TOOL_SCAN_JUNK, TOOL_SYSTEM_HEALTH, error_codes, handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -89,7 +89,7 @@ async fn initialize_ping_and_notifications() {
 }
 
 #[tokio::test]
-async fn tools_list_exposes_only_four_read_only_tools() {
+async fn tools_list_exposes_only_five_read_only_tools() {
     let backend = mock_backend();
 
     let resp = rpc(
@@ -105,7 +105,7 @@ async fn tools_list_exposes_only_four_read_only_tools() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools should be an array");
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
 
     let names: HashSet<&str> = tools
         .iter()
@@ -118,6 +118,7 @@ async fn tools_list_exposes_only_four_read_only_tools() {
             TOOL_SCAN_JUNK,
             TOOL_LIST_AGENTS,
             TOOL_JUNK_REPORT,
+            TOOL_FIND_LARGE_FILES,
         ])
     );
 
@@ -126,6 +127,24 @@ async fn tools_list_exposes_only_four_read_only_tools() {
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     }
+
+    let find_large = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_FIND_LARGE_FILES)
+        .expect("find_large_files descriptor");
+    assert_eq!(
+        find_large["description"],
+        "Find large and optionally old files under a target directory (read-only)."
+    );
+    let props = &find_large["inputSchema"]["properties"];
+    assert_eq!(props["path"]["type"], "string");
+    assert_eq!(props["min_size_mb"]["type"], "integer");
+    assert_eq!(props["min_size_mb"]["minimum"], 1);
+    assert_eq!(props["min_age_days"]["type"], "integer");
+    assert_eq!(props["min_age_days"]["minimum"], 0);
+    assert_eq!(props["top"]["type"], "integer");
+    assert_eq!(props["top"]["minimum"], 1);
+    assert_eq!(props["top"]["maximum"], 200);
 }
 
 #[tokio::test]
@@ -474,5 +493,237 @@ async fn run_reader_writer_streams_newline_delimited_json_rpc() {
     assert_eq!(r2["id"], 2);
     assert_eq!(r2["result"], json!({}));
     assert_eq!(r3["id"], 3);
-    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(4));
+    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(5));
+}
+
+fn collect_tree_snapshot(
+    root: &std::path::Path,
+) -> std::io::Result<Vec<(std::path::PathBuf, bool, u64)>> {
+    fn walk(
+        dir: &std::path::Path,
+        out: &mut Vec<(std::path::PathBuf, bool, u64)>,
+    ) -> std::io::Result<()> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|e| e.path());
+        for entry in entries {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            let is_dir = meta.is_dir();
+            let size = if is_dir { 0 } else { meta.len() };
+            out.push((path.clone(), is_dir, size));
+            if is_dir {
+                walk(&path, out)?;
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out)?;
+    Ok(out)
+}
+
+#[tokio::test]
+async fn tool_find_large_files_defaults_explicit_args_and_clamping() {
+    let backend = mock_backend();
+
+    // Default arguments use backend.paths().home, 100 MiB, min_age_days=None, top=25
+    let default_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 50,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_FIND_LARGE_FILES,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(default_resp["result"]["isError"], false);
+    let default_payload: Value = serde_json::from_str(
+        default_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text"),
+    )
+    .expect("json");
+    assert_eq!(
+        default_payload["root"],
+        backend.paths().home.to_string_lossy().as_ref()
+    );
+    assert_eq!(default_payload["min_size_bytes"], 100 * 1024 * 1024);
+    assert!(default_payload["min_age_days"].is_null());
+    assert_eq!(default_payload["top"], 25);
+    assert_eq!(default_payload["count"], 1);
+    assert_eq!(default_payload["files"].as_array().map(Vec::len), Some(1));
+
+    // Explicit path, min_size_mb, min_age_days, and top (clamped to 200)
+    let explicit_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_FIND_LARGE_FILES,
+                "arguments": {
+                    "path": "/tmp/custom-scan",
+                    "min_size_mb": 500,
+                    "min_age_days": 30,
+                    "top": 500
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(explicit_resp["result"]["isError"], false);
+    let explicit_payload: Value = serde_json::from_str(
+        explicit_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text"),
+    )
+    .expect("json");
+    assert_eq!(explicit_payload["root"], "/tmp/custom-scan");
+    assert_eq!(explicit_payload["min_size_bytes"], 500_u64 * 1024 * 1024);
+    assert_eq!(explicit_payload["min_age_days"], 30);
+    assert_eq!(explicit_payload["top"], 200);
+    assert_eq!(explicit_payload["count"], 1);
+    assert_eq!(
+        explicit_payload["files"][0]["path"],
+        "/tmp/custom-scan/iso/archlinux.iso"
+    );
+
+    // Filter out fixture via min_age_days > 92
+    let filtered_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 52,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_FIND_LARGE_FILES,
+                "arguments": {
+                    "min_size_mb": 100,
+                    "min_age_days": 365,
+                    "top": 5
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(filtered_resp["result"]["isError"], false);
+    let filtered_payload: Value = serde_json::from_str(
+        filtered_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text"),
+    )
+    .expect("json");
+    assert_eq!(filtered_payload["count"], 0);
+    assert_eq!(filtered_payload["files"].as_array().map(Vec::len), Some(0));
+}
+
+#[tokio::test]
+async fn tool_find_large_files_invalid_args_return_json_rpc_invalid_params() {
+    let backend = mock_backend();
+
+    for (case_id, args) in [
+        (60, json!({ "min_size_mb": 0 })),
+        (61, json!({ "min_size_mb": -5 })),
+        (62, json!({ "min_size_mb": "100" })),
+        (63, json!({ "min_size_mb": 17_592_186_044_416_u64 })),
+        (64, json!({ "min_age_days": -1 })),
+        (65, json!({ "min_age_days": "7" })),
+        (66, json!({ "top": 0 })),
+        (67, json!({ "top": -2 })),
+        (68, json!({ "top": "25" })),
+        (69, json!({ "path": 123 })),
+        (70, json!({ "path": "   " })),
+        (71, json!({ "delete": true })),
+    ] {
+        let resp = rpc(
+            &backend,
+            json!({
+                "jsonrpc": "2.0",
+                "id": case_id,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL_FIND_LARGE_FILES,
+                    "arguments": args
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp["id"], case_id);
+        assert_eq!(
+            resp["error"]["code"],
+            error_codes::INVALID_PARAMS,
+            "expected INVALID_PARAMS for id {case_id}, got {resp}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tool_find_large_files_real_read_only_backend_creates_zero_files() {
+    let tmp = TempDir::new().expect("tempdir");
+    let nested = tmp.path().join("downloads");
+    std::fs::create_dir_all(&nested).expect("create nested dir");
+
+    let large_path = nested.join("large-archive.bin");
+    let small_path = nested.join("small-note.txt");
+    let large_bytes = vec![0xAB_u8; 2 * 1024 * 1024];
+    std::fs::write(&large_path, &large_bytes).expect("write large file");
+    std::fs::write(&small_path, b"tiny note").expect("write small file");
+
+    let before_snapshot = collect_tree_snapshot(tmp.path()).expect("snapshot before");
+
+    let real_backend: Arc<dyn CoreBackend> =
+        Arc::new(RealCoreBackend::new_read_only().expect("construct read-only RealCoreBackend"));
+
+    let resp = rpc(
+        &real_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 80,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_FIND_LARGE_FILES,
+                "arguments": {
+                    "path": tmp.path().to_string_lossy(),
+                    "min_size_mb": 1,
+                    "min_age_days": 0,
+                    "top": 10
+                }
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(resp["result"]["isError"], false);
+    let payload: Value = serde_json::from_str(
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid JSON tool payload");
+    assert_eq!(payload["min_size_bytes"], 1024 * 1024);
+    assert_eq!(payload["min_age_days"], 0);
+    assert_eq!(payload["top"], 10);
+    assert_eq!(payload["count"], 1);
+
+    let files = payload["files"].as_array().expect("files array");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["size_bytes"], 2 * 1024 * 1024);
+    assert!(
+        files[0]["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("large-archive.bin")),
+        "unexpected matched file: {:?}",
+        files[0]
+    );
+
+    let after_snapshot = collect_tree_snapshot(tmp.path()).expect("snapshot after");
+    assert_eq!(
+        before_snapshot, after_snapshot,
+        "read-only find_large_files must create, modify, or delete 0 files/dirs"
+    );
 }

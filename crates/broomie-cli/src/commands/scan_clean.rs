@@ -2,15 +2,40 @@ use std::io::Write;
 use std::sync::Arc;
 
 use broomie_core::cleaners::dev::docker::deduplicate_overlapping_prune_items;
-use broomie_core::cleaners::{CleanItem, CleanerCategory, ProjectActivityStatus, ScanFilter};
+use broomie_core::cleaners::{
+    CleanItem, CleanerCategory, ProjectActivityStatus, RiskLevel, ScanFilter,
+};
+use broomie_core::platform::{
+    ElevationCredential, ElevationPassword, PlatformProfile, PrivilegeLevel,
+};
 use broomie_core::{
-    CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, ScanProfile, ScanSummary,
+    BroomieError, CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, ScanProfile,
+    ScanSummary,
 };
 use miette::{IntoDiagnostic, miette};
 
 use crate::cli::{CleanArgs, DevArgs, ScanArgs};
-use crate::commands::{ConfirmPolicy, run_command};
+use crate::commands::{ConfirmPolicy, PasswordPolicy, run_command, run_command_core};
 use crate::output::{format_bytes, truncate, write_json};
+
+const MAX_AUTH_ATTEMPTS: usize = 3;
+
+fn categories_for_profile(profile: ScanProfile) -> Option<Vec<CleanerCategory>> {
+    match profile {
+        ScanProfile::Quick => Some(vec![
+            CleanerCategory::System,
+            CleanerCategory::Browser,
+            CleanerCategory::App,
+            CleanerCategory::Privacy,
+        ]),
+        ScanProfile::Dev => Some(vec![
+            CleanerCategory::DevGlobal,
+            CleanerCategory::DevProject,
+            CleanerCategory::AiAgent,
+        ]),
+        ScanProfile::Deep => None,
+    }
+}
 
 pub async fn run_scan(
     args: ScanArgs,
@@ -41,6 +66,7 @@ pub async fn run_clean(
     args: CleanArgs,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
+    password_policy: &PasswordPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     let mode = if args.dry_run {
@@ -52,6 +78,12 @@ pub async fn run_clean(
     } else {
         DeletionMode::Trash
     };
+
+    if args.password_stdin && !args.yes && mode != DeletionMode::DryRun {
+        return Err(miette!(
+            "--password-stdin requires -y/--yes because stdin is consumed for the password"
+        ));
+    }
 
     let only_ids: Vec<String> = args
         .only
@@ -72,26 +104,21 @@ pub async fn run_clean(
         None => backend.config().default_profile,
     };
 
-    let categories_for_explicit_profile =
-        args.profile.map(ScanProfile::from).and_then(|p| match p {
-            ScanProfile::Quick => Some(vec![
-                CleanerCategory::System,
-                CleanerCategory::Browser,
-                CleanerCategory::App,
-                CleanerCategory::Privacy,
-            ]),
-            ScanProfile::Dev => Some(vec![
-                CleanerCategory::DevGlobal,
-                CleanerCategory::DevProject,
-                CleanerCategory::AiAgent,
-            ]),
-            ScanProfile::Deep => None,
-        });
+    let categories_for_explicit_profile = args
+        .profile
+        .map(ScanProfile::from)
+        .and_then(categories_for_profile);
 
     let filter = if has_only {
         Some(ScanFilter {
             categories: categories_for_explicit_profile,
             only_ids: Some(only_ids),
+            include_elevation_locked: true,
+        })
+    } else if args.elevate {
+        Some(ScanFilter {
+            categories: categories_for_profile(profile),
+            only_ids: None,
             include_elevation_locked: true,
         })
     } else {
@@ -112,6 +139,16 @@ pub async fn run_clean(
     let scan_summary = extract_scan_summary(scan_events)?;
     let mut selected_items: Vec<CleanItem> = if has_only {
         scan_summary.items
+    } else if args.elevate {
+        scan_summary
+            .items
+            .into_iter()
+            .filter(|i| {
+                i.selected_by_default
+                    || (i.requires_elevation.is_some()
+                        && matches!(i.risk, RiskLevel::Safe | RiskLevel::Moderate))
+            })
+            .collect()
     } else {
         scan_summary
             .items
@@ -121,29 +158,75 @@ pub async fn run_clean(
     };
     deduplicate_overlapping_prune_items(&mut selected_items);
 
+    let elevated_count = selected_items
+        .iter()
+        .filter(|item| item.requires_elevation.is_some())
+        .count();
+
     if mode != DeletionMode::DryRun && !args.yes && !selected_items.is_empty() {
         let total_bytes: u64 = selected_items
             .iter()
             .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        let elev_note = if elevated_count > 0 {
+            format!(" (includes {elevated_count} admin-required item(s))")
+        } else {
+            String::new()
+        };
         let prompt = format!(
-            "Proceed to clean {} item(s) ({}) using {mode:?} mode?",
+            "Proceed to clean {} item(s) ({}){} using {mode:?} mode?",
             selected_items.len(),
-            format_bytes(total_bytes)
+            format_bytes(total_bytes),
+            elev_note
         );
         if !confirm.confirm_destructive(&prompt, mode)? {
             return Err(miette!("clean aborted by user"));
         }
     }
 
-    let clean_events = run_command(
-        backend,
-        CoreCommand::CleanItems {
-            items: selected_items,
+    let profile_info = backend.profile();
+    let wants_elevation = args.elevate || args.password_stdin || has_only;
+    let clean_events = if mode == DeletionMode::DryRun
+        && profile_info.privilege == PrivilegeLevel::User
+        && elevated_count > 0
+        && wants_elevation
+    {
+        run_command(
+            backend,
+            CoreCommand::CleanItemsElevated {
+                items: selected_items,
+                mode,
+                allow_active: false,
+                credential: ElevationCredential::NativePrompt,
+            },
+        )
+        .await?
+    } else if mode != DeletionMode::DryRun
+        && profile_info.privilege == PrivilegeLevel::User
+        && elevated_count > 0
+        && wants_elevation
+    {
+        execute_elevated_clean(
+            backend,
+            password_policy,
+            selected_items,
             mode,
-            allow_active: false,
-        },
-    )
-    .await?;
+            elevated_count,
+            args.elevate,
+            args.password_stdin,
+            &profile_info,
+        )
+        .await?
+    } else {
+        run_command(
+            backend,
+            CoreCommand::CleanItems {
+                items: selected_items,
+                mode,
+                allow_active: false,
+            },
+        )
+        .await?
+    };
 
     let clean_summary = extract_clean_summary(clean_events)?;
     if args.json {
@@ -151,6 +234,139 @@ pub async fn run_clean(
     }
 
     write_clean_human(out, &clean_summary)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_elevated_clean(
+    backend: &Arc<dyn CoreBackend>,
+    password_policy: &PasswordPolicy,
+    selected_items: Vec<CleanItem>,
+    mode: DeletionMode,
+    elevated_count: usize,
+    elevate_flag: bool,
+    password_stdin_flag: bool,
+    profile: &PlatformProfile,
+) -> miette::Result<Vec<CoreEvent>> {
+    if !profile.supports_password_elevation() {
+        let mut err = std::io::stderr();
+        if writeln!(
+            err,
+            "Requesting administrator privileges via system prompt for {elevated_count} elevated item(s)..."
+        )
+        .is_err()
+        {
+            // Non-fatal stderr notice failure; proceed with native elevation prompt.
+        }
+        return run_command(
+            backend,
+            CoreCommand::CleanItemsElevated {
+                items: selected_items,
+                mode,
+                allow_active: false,
+                credential: ElevationCredential::NativePrompt,
+            },
+        )
+        .await;
+    }
+
+    if password_stdin_flag {
+        let stdin_policy = match password_policy {
+            PasswordPolicy::Interactive => PasswordPolicy::Stdin,
+            other => other.clone(),
+        };
+        let pwd = stdin_policy.read_stdin_password()?;
+        return run_command_core(
+            backend,
+            CoreCommand::CleanItemsElevated {
+                items: selected_items,
+                mode,
+                allow_active: false,
+                credential: ElevationCredential::Password(pwd),
+            },
+        )
+        .await
+        .map_err(miette::Report::new);
+    }
+
+    if backend.has_passwordless_elevation() {
+        match run_command_core(
+            backend,
+            CoreCommand::CleanItemsElevated {
+                items: selected_items.clone(),
+                mode,
+                allow_active: false,
+                credential: ElevationCredential::Password(ElevationPassword::new(String::new())),
+            },
+        )
+        .await
+        {
+            Ok(events) => return Ok(events),
+            Err(BroomieError::ElevationAuthFailed(_)) => {
+                // Cached/passwordless sudo unavailable or expired; fall through to interactive prompt.
+            }
+            Err(err) => return Err(miette::Report::new(err)),
+        }
+    }
+
+    if password_policy.is_interactive() {
+        let prompt =
+            format!("[sudo] Admin password for cleaning {elevated_count} elevated item(s): ");
+        for attempt in 0..MAX_AUTH_ATTEMPTS {
+            let policy = password_policy.clone();
+            let prompt_owned = prompt.clone();
+            let pwd = tokio::task::spawn_blocking(move || policy.prompt_password(&prompt_owned))
+                .await
+                .into_diagnostic()??;
+
+            match run_command_core(
+                backend,
+                CoreCommand::CleanItemsElevated {
+                    items: selected_items.clone(),
+                    mode,
+                    allow_active: false,
+                    credential: ElevationCredential::Password(pwd),
+                },
+            )
+            .await
+            {
+                Ok(events) => return Ok(events),
+                Err(BroomieError::ElevationAuthFailed(msg)) => {
+                    if attempt + 1 < MAX_AUTH_ATTEMPTS {
+                        let mut err = std::io::stderr();
+                        if writeln!(err, "Authentication failed ({msg}); please try again.")
+                            .is_err()
+                        {
+                            // Non-fatal stderr notice failure; continue retry loop.
+                        }
+                    } else {
+                        return Err(miette!(
+                            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts: {msg}"
+                        ));
+                    }
+                }
+                Err(err) => return Err(miette::Report::new(err)),
+            }
+        }
+        return Err(miette!(
+            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts"
+        ));
+    }
+
+    if elevate_flag {
+        return Err(miette!(
+            "--elevate requires an interactive terminal or --password-stdin"
+        ));
+    }
+
+    run_command(
+        backend,
+        CoreCommand::CleanItems {
+            items: selected_items,
+            mode,
+            allow_active: false,
+        },
+    )
+    .await
 }
 
 pub async fn run_dev(

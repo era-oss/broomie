@@ -105,6 +105,12 @@ pub struct CleanArgs {
     /// Skip interactive confirmation prompt
     #[arg(short = 'y', long)]
     pub yes: bool,
+    /// Include admin-required items and authenticate for elevated cleaning
+    #[arg(long)]
+    pub elevate: bool,
+    /// Read the admin password from stdin (requires -y/--yes unless --dry-run)
+    #[arg(long)]
+    pub password_stdin: bool,
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,

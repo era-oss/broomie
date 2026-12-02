@@ -80,6 +80,9 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 thiserror = "2.0.21"
 miette = "7.6.0"
 
+# Security
+zeroize = "1.9.2"
+
 # TUI & CLI
 ratatui = { version = "0.30.2", features = ["crossterm"] }
 crossterm = "0.29.0"

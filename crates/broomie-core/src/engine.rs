@@ -24,9 +24,9 @@ use broomie_monitor::{
     capture_hot_dir_snapshots, install_radar_timer, scan_agent_tree, uninstall_radar_timer,
 };
 use broomie_platform::{
-    DevToolchain, ElevationPlan, ElevationTool, LinuxDistro, OsKind, PackageManager,
-    PlatformProfile, PrivilegeLevel, ProcessInspector, ProcessSignaler, StandardPaths,
-    SysProcessBackend,
+    DevToolchain, ElevationCredential, ElevationPlan, ElevationRunner, ElevationTool, LinuxDistro,
+    OsKind, PackageManager, PlatformProfile, PrivilegeLevel, ProcessInspector, ProcessSignaler,
+    StandardPaths, SysProcessBackend, SystemElevationRunner,
 };
 use broomie_storage::{AuditRecord, DirGrowthRecord, ProcessWriteSummary, StorageDb};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -34,6 +34,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
+use crate::diagnostics::{
+    DiagnosticEntry, DiagnosticLevel, DiagnosticLogStore, global_diagnostics, read_recent_log_file,
+};
 use crate::error::BroomieError;
 use crate::events::{
     CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent, ScanSummary,
@@ -56,6 +59,7 @@ pub struct RealCoreBackend {
     io_tracker: Arc<Mutex<IoTracker>>,
     inspector: Arc<dyn ProcessInspector>,
     signaler: Arc<dyn ProcessSignaler>,
+    elevation_runner: Arc<dyn ElevationRunner>,
     guard: SafetyGuard,
 }
 
@@ -102,6 +106,7 @@ impl RealCoreBackend {
             io_tracker: Arc::new(Mutex::new(IoTracker::new())),
             inspector: sys.clone(),
             signaler: sys,
+            elevation_runner: Arc::new(SystemElevationRunner),
             guard,
         })
     }
@@ -109,6 +114,12 @@ impl RealCoreBackend {
     /// Marks this backend as read-only, disabling telemetry writes on `SampleResources`.
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    /// Overrides the elevation runner (e.g. with [`broomie_platform::MockElevationRunner`]).
+    pub fn with_elevation_runner(mut self, runner: Arc<dyn ElevationRunner>) -> Self {
+        self.elevation_runner = runner;
         self
     }
 
@@ -360,6 +371,60 @@ impl CoreBackend for RealCoreBackend {
 
                 Self::emit(&events, CoreEvent::CleanCompleted(summary)).await;
                 Ok(())
+            }
+
+            CoreCommand::CleanItemsElevated {
+                items,
+                mode,
+                allow_active,
+                credential,
+            } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+
+                let guard = self.guard.clone();
+                let elevation_runner = self.elevation_runner.clone();
+                let inspector = self.inspector.clone();
+                let storage = self.storage.clone();
+                let cancel_bg = cancel.clone();
+                let events_bg = events.clone();
+
+                let res = tokio::task::spawn_blocking(move || {
+                    guard.execute_clean_elevated_with_progress(
+                        &items,
+                        mode,
+                        allow_active,
+                        &credential,
+                        elevation_runner.as_ref(),
+                        inspector.as_ref(),
+                        storage.as_deref(),
+                        &cancel_bg,
+                        Some(&|completed, total, freed_bytes| {
+                            if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
+                                completed,
+                                total,
+                                freed_bytes,
+                            }) {
+                                tracing::trace!(%err, "clean progress event dropped");
+                            }
+                        }),
+                    )
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("elevated clean task join error: {e}")))?;
+
+                match res {
+                    Ok(summary) => {
+                        Self::emit(&events, CoreEvent::CleanCompleted(summary)).await;
+                        Ok(())
+                    }
+                    Err(BroomieError::ElevationAuthFailed(msg)) => {
+                        Self::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone())).await;
+                        Err(BroomieError::ElevationAuthFailed(msg))
+                    }
+                    Err(err) => Err(err),
+                }
             }
 
             CoreCommand::RecordElevatedAudit {
@@ -642,6 +707,45 @@ impl CoreBackend for RealCoreBackend {
                 Ok(())
             }
 
+            CoreCommand::ListDiagnosticLogs { limit } => {
+                let effective_limit = limit.clamp(1, 500);
+                let mut entries = global_diagnostics().snapshot();
+                let log_path = self.paths.broomie_log_file();
+                let persisted = tokio::task::spawn_blocking(move || {
+                    if !log_path.exists() {
+                        return Vec::new();
+                    }
+                    read_recent_log_file(&log_path, 500)
+                        .into_iter()
+                        .filter(|e| e.level >= DiagnosticLevel::Warn)
+                        .map(|mut e| {
+                            e.id = 0;
+                            e
+                        })
+                        .collect::<Vec<DiagnosticEntry>>()
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("diagnostic list join error: {e}")))?;
+
+                let mut seen: HashSet<(DiagnosticLevel, String, String)> = entries
+                    .iter()
+                    .map(|e| (e.level, e.source.clone(), e.message.clone()))
+                    .collect();
+
+                for entry in persisted {
+                    let key = (entry.level, entry.source.clone(), entry.message.clone());
+                    if seen.insert(key) {
+                        entries.push(entry);
+                    }
+                }
+
+                entries.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
+                entries.truncate(effective_limit);
+
+                Self::emit(&events, CoreEvent::DiagnosticLogsReady(entries)).await;
+                Ok(())
+            }
+
             CoreCommand::ListStartup => {
                 let profile = self.profile.clone();
                 let paths = self.paths.clone();
@@ -795,6 +899,10 @@ impl CoreBackend for RealCoreBackend {
 
     fn paths(&self) -> StandardPaths {
         self.paths.clone()
+    }
+
+    fn has_passwordless_elevation(&self) -> bool {
+        self.elevation_runner.has_cached_or_nopasswd_sudo()
     }
 }
 
@@ -1043,7 +1151,10 @@ pub struct MockCoreBackend {
     apps: Vec<InstalledApp>,
     remnants: Vec<AppRemnant>,
     audit_logs: RwLock<Vec<AuditRecord>>,
+    diagnostics: DiagnosticLogStore,
     timer_status: RwLock<TimerStatus>,
+    expected_elevation_password: Option<String>,
+    passwordless_elevation: bool,
 }
 
 impl Default for MockCoreBackend {
@@ -1153,6 +1264,23 @@ impl MockCoreBackend {
             detail: "systemd --user timer not installed".to_string(),
         };
 
+        let diagnostics = DiagnosticLogStore::new(500);
+        diagnostics.record(
+            DiagnosticLevel::Warn,
+            "broomie_cleaners::dev::docker",
+            "Docker daemon is not running; skipping container prune scan",
+            Some("socket=/var/run/docker.sock\nstatus=unavailable".to_string()),
+        );
+        diagnostics.record(
+            DiagnosticLevel::Error,
+            "broomie_core::safety",
+            "Failed to trash protected cache entry due to permission denied",
+            Some(
+                "path=/var/cache/pacman/pkg/example.pkg.tar.zst\nerror=EACCES: Permission denied"
+                    .to_string(),
+            ),
+        );
+
         Self {
             profile,
             paths,
@@ -1162,8 +1290,23 @@ impl MockCoreBackend {
             apps,
             remnants,
             audit_logs: RwLock::new(audit_logs),
+            diagnostics,
             timer_status: RwLock::new(timer_status),
+            expected_elevation_password: None,
+            passwordless_elevation: false,
         }
+    }
+
+    /// Configures the expected password for [`CoreCommand::CleanItemsElevated`] on this mock backend.
+    pub fn with_elevation_password(mut self, pwd: impl Into<String>) -> Self {
+        self.expected_elevation_password = Some(pwd.into());
+        self
+    }
+
+    /// Configures whether cached/NOPASSWD elevation is simulated as available.
+    pub fn with_passwordless_elevation(mut self, enabled: bool) -> Self {
+        self.passwordless_elevation = enabled;
+        self
     }
 
     fn fixture_items(home: &Path, profile: &PlatformProfile) -> Vec<CleanItem> {
@@ -1643,6 +1786,12 @@ impl CoreBackend for MockCoreBackend {
                         && self.profile.privilege == PrivilegeLevel::User
                     {
                         skipped_count += 1;
+                        self.diagnostics.record(
+                            DiagnosticLevel::Warn,
+                            "broomie_core::safety",
+                            format!("Skipped item requiring elevation: {}", item.id),
+                            Some(format!("path={}", item.path.display())),
+                        );
                         outcomes.push(CleanItemOutcome {
                             item_id: item.id.clone(),
                             path: item.path.clone(),
@@ -1672,6 +1821,162 @@ impl CoreBackend for MockCoreBackend {
                                     path: item.path.to_string_lossy().into_owned(),
                                     size_bytes: item.size_bytes,
                                     deletion_mode: format!("{mode:?}"),
+                                    risk_level: format!("{:?}", item.risk),
+                                    outcome: outcome_label.to_string(),
+                                    error_msg: None,
+                                },
+                            );
+                        }
+                    }
+
+                    RealCoreBackend::emit(
+                        &events,
+                        CoreEvent::CleanProgress {
+                            completed: idx + 1,
+                            total,
+                            freed_bytes,
+                        },
+                    )
+                    .await;
+                }
+
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::CleanCompleted(CleanSummary {
+                        session_id,
+                        mode,
+                        freed_bytes,
+                        succeeded_count,
+                        failed_count: 0,
+                        skipped_count,
+                        outcomes,
+                    }),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::CleanItemsElevated {
+                items,
+                mode,
+                allow_active,
+                credential,
+            } => {
+                let has_elevated = self.profile.privilege == PrivilegeLevel::User
+                    && items.iter().any(|item| item.requires_elevation.is_some());
+
+                if mode != DeletionMode::DryRun
+                    && has_elevated
+                    && let ElevationCredential::Password(pwd) = &credential
+                {
+                    let auth_err = if pwd.expose().contains('\0') {
+                        Some("password cannot contain NUL bytes".to_string())
+                    } else if let Some(expected) = &self.expected_elevation_password {
+                        (pwd.expose() != expected).then(|| "Sorry, try again.".to_string())
+                    } else {
+                        (pwd.is_empty() && !self.passwordless_elevation)
+                            .then(|| "no password was provided".to_string())
+                    };
+                    if let Some(msg) = auth_err {
+                        self.diagnostics.record(
+                            DiagnosticLevel::Error,
+                            "broomie_core::elevation",
+                            "Elevation authentication failed",
+                            Some(format!("error={msg}")),
+                        );
+                        RealCoreBackend::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone()))
+                            .await;
+                        return Err(BroomieError::ElevationAuthFailed(msg));
+                    }
+                }
+
+                let session_id = format!("mock-clean-elev-{}", Utc::now().timestamp_millis());
+                let total = items.len();
+                let mut freed_bytes = 0u64;
+                let mut succeeded_count = 0usize;
+                let mut skipped_count = 0usize;
+                let mut outcomes = Vec::with_capacity(total);
+
+                let normal_outcome_label = match mode {
+                    DeletionMode::DryRun => "DryRun",
+                    DeletionMode::Trash => "Trashed",
+                    DeletionMode::Permanent | DeletionMode::Shred => "Deleted",
+                };
+
+                for (idx, item) in items.iter().enumerate() {
+                    if cancel.is_cancelled() {
+                        return Err(BroomieError::Cancelled);
+                    }
+
+                    let is_active = !allow_active
+                        && (!item.active_pids.is_empty()
+                            || matches!(item.activity, Some(ProjectActivityStatus::Active { .. })));
+
+                    if is_active {
+                        let err_msg = "Active process running".to_string();
+                        skipped_count += 1;
+                        self.diagnostics.record(
+                            DiagnosticLevel::Warn,
+                            "broomie_core::safety",
+                            format!("Skipped active item during clean: {}", item.id),
+                            Some(format!("path={}", item.path.display())),
+                        );
+                        outcomes.push(CleanItemOutcome {
+                            item_id: item.id.clone(),
+                            path: item.path.clone(),
+                            size_bytes: item.size_bytes,
+                            outcome: "Skipped".to_string(),
+                            error: Some(err_msg.clone()),
+                        });
+                        if let Ok(mut logs) = self.audit_logs.write() {
+                            let next_id = (logs.len() + 1) as i64;
+                            logs.insert(
+                                0,
+                                AuditRecord {
+                                    id: Some(next_id),
+                                    session_id: session_id.clone(),
+                                    timestamp: Utc::now(),
+                                    cleaner_id: item.cleaner_id.clone(),
+                                    path: item.path.to_string_lossy().into_owned(),
+                                    size_bytes: item.size_bytes,
+                                    deletion_mode: format!("{mode:?}"),
+                                    risk_level: format!("{:?}", item.risk),
+                                    outcome: "Skipped".to_string(),
+                                    error_msg: Some(err_msg),
+                                },
+                            );
+                        }
+                    } else {
+                        let is_elevated = item.requires_elevation.is_some()
+                            && self.profile.privilege == PrivilegeLevel::User;
+                        let (outcome_label, deletion_mode_label) = if mode == DeletionMode::DryRun {
+                            ("DryRun", format!("{mode:?}"))
+                        } else if is_elevated {
+                            ("Deleted", "Elevated".to_string())
+                        } else {
+                            (normal_outcome_label, format!("{mode:?}"))
+                        };
+
+                        succeeded_count += 1;
+                        freed_bytes = freed_bytes.saturating_add(item.size_bytes);
+                        outcomes.push(CleanItemOutcome {
+                            item_id: item.id.clone(),
+                            path: item.path.clone(),
+                            size_bytes: item.size_bytes,
+                            outcome: outcome_label.to_string(),
+                            error: None,
+                        });
+                        if let Ok(mut logs) = self.audit_logs.write() {
+                            let next_id = (logs.len() + 1) as i64;
+                            logs.insert(
+                                0,
+                                AuditRecord {
+                                    id: Some(next_id),
+                                    session_id: session_id.clone(),
+                                    timestamp: Utc::now(),
+                                    cleaner_id: item.cleaner_id.clone(),
+                                    path: item.path.to_string_lossy().into_owned(),
+                                    size_bytes: item.size_bytes,
+                                    deletion_mode: deletion_mode_label,
                                     risk_level: format!("{:?}", item.risk),
                                     outcome: outcome_label.to_string(),
                                     error_msg: None,
@@ -1884,6 +2189,12 @@ impl CoreBackend for MockCoreBackend {
                 RealCoreBackend::emit(&events, CoreEvent::AuditLogsReady(logs)).await;
                 Ok(())
             }
+            CoreCommand::ListDiagnosticLogs { limit } => {
+                let mut entries = self.diagnostics.snapshot();
+                entries.truncate(limit.clamp(1, 500));
+                RealCoreBackend::emit(&events, CoreEvent::DiagnosticLogsReady(entries)).await;
+                Ok(())
+            }
             CoreCommand::ListStartup => {
                 let entries = self.startup.read().map(|g| g.clone()).unwrap_or_default();
                 RealCoreBackend::emit(&events, CoreEvent::StartupListReady(entries)).await;
@@ -1999,6 +2310,10 @@ impl CoreBackend for MockCoreBackend {
 
     fn paths(&self) -> StandardPaths {
         self.paths.clone()
+    }
+
+    fn has_passwordless_elevation(&self) -> bool {
+        self.passwordless_elevation
     }
 }
 

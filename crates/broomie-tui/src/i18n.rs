@@ -35,6 +35,7 @@ fn tr_en(key: &str) -> &'static str {
         "tab.agents" => "Agents",
         "tab.junk_radar" => "Junk Radar",
         "tab.tools" => "Tools",
+        "tab.logs" => "Logs",
 
         // Mini-HUD & Chrome
         "hud.cpu" => "CPU",
@@ -79,7 +80,9 @@ fn tr_en(key: &str) -> &'static str {
         "dev.stale" => "Stale",
         "dev.recent" => "Recent",
         "dev.active" => "Active",
-        "dev.select_safe" => "[a] Select Safe/Stale  [s] Dev Scan  [c] Clean Selected",
+        "dev.select_safe" => {
+            "[Space] Toggle  [a] Select Safe/Stale  [s] Dev Scan  [c] Clean  [e] Elevate"
+        }
 
         // Disk
         "disk.tree" => "Disk Space Tree (ncdu)",
@@ -88,6 +91,9 @@ fn tr_en(key: &str) -> &'static str {
         "disk.empty_broken" => "Empty Dirs & Broken Symlinks",
         "disk.subview_hint" => {
             "[h/l] Switch Subview  [Enter] Drill Down  [Backspace] Up  [s] Scan Disk"
+        }
+        "disk.large_subview_hint" => {
+            "[h/l] Subview | Space: Select | c: Trash | m: Threshold | s: Scan"
         }
 
         // Monitor
@@ -125,11 +131,50 @@ fn tr_en(key: &str) -> &'static str {
         "tools.whitelist" => "Privacy Whitelist Domains",
         "tools.hint" => "[h/l] Subview  [Space/Enter] Toggle/Cycle  [S] Save Config",
 
+        // Logs
+        "logs.title" => "Error & Diagnostic Logs",
+        "logs.detail_title" => "Diagnostic Entry Inspector",
+        "logs.filter_all" => "All",
+        "logs.filter_errors" => "Errors",
+        "logs.filter_warnings" => "Warnings",
+        "logs.empty" => {
+            "No diagnostic log entries match the current filter. Press [r] to reload file logs."
+        }
+        "logs.no_selection" => "Select a diagnostic entry to inspect details.",
+        "logs.hint" => {
+            "[h/l/f] Filter  [y] Copy Bug Report  [x] Clear  [r] Reload File Logs  [/] Search"
+        }
+
         // Modals
         "modal.confirm_title" => "Confirm Action",
         "modal.confirm_hint" => "[Enter/y] Confirm   [Esc/n] Cancel",
         "modal.elevate_title" => "Elevation Required",
         "modal.elevate_hint" => "[e] Elevate & Run   [y] Copy Command   [Esc] Close",
+        "modal.elevate_target" => "Target",
+        "modal.elevate_batch" => "Batch",
+        "modal.elevate_items_label" => "items",
+        "modal.elevate_require_admin" => "require admin",
+        "modal.elevate_more" => "more",
+        "modal.elevate_tool" => "Tool",
+        "modal.elevate_reason" => "Reason",
+        "modal.elevate_command" => "Command",
+        "modal.elevate_password_label" => "Admin Password (sudo)",
+        "modal.elevate_authenticating" => "Authenticating...",
+        "modal.elevate_options_mode_box" => {
+            "Options mode active — press [p] or [Tab] for password input"
+        }
+        "modal.elevate_auth_failed" => "Authentication failed",
+        "modal.elevate_attempt" => "attempt",
+        "modal.elevate_password_hint" => {
+            "[Enter] Unlock & Clean  [Tab] Options  [Ctrl+U] Clear  [Ctrl+Y] Copy  [Ctrl+E] Native  [Esc] Cancel"
+        }
+        "modal.elevate_options_hint" => {
+            "[e] Elevate & Run   [y] Copy Command   [p/Tab] Password   [Esc] Close"
+        }
+        "modal.elevate_no_pwd_note" => {
+            "Native OS elevation prompt will be used (password stdin unavailable)."
+        }
+        "modal.elevate_submitting_hint" => "Executing elevated cleanup... [Ctrl+C] Quit",
         "modal.palette_title" => "Command Palette (Ctrl+P)",
         "modal.palette_hint" => "Type to filter, [Up/Down] Select, [Enter] Run, [Esc] Close",
         "modal.help_title" => "broomie Keyboard & Mouse Guide (?)",
@@ -143,7 +188,14 @@ fn tr_en(key: &str) -> &'static str {
         "status.uninstalling" => "Uninstalling...",
         "status.clipboard_ok" => "Copied elevation command to clipboard.",
         "status.clipboard_fallback" => "Clipboard unavailable (headless): copy manually -> ",
+        "status.bug_report_copied" => "Copied Markdown bug report to clipboard.",
+        "status.clipboard_fallback_generic" => {
+            "Clipboard unavailable (headless); copy from detail pane."
+        }
+        "status.no_log_selected" => "No diagnostic log entry selected.",
         "status.nothing_selected" => "No items selected to clean.",
+        "status.no_elevation_needed" => "Selected item does not require elevation.",
+        "status.no_elevation_cmd" => "No elevation command for current item.",
         "status.config_saved" => "Configuration saved.",
         "status.clean_tab_only" => {
             "Switch to Cleaner, Dev Caches, or Dashboard to clean selected items."
@@ -167,6 +219,7 @@ fn tr_vi(key: &str) -> &'static str {
         "tab.agents" => "Agent AI",
         "tab.junk_radar" => "Radar Rác",
         "tab.tools" => "Công cụ",
+        "tab.logs" => "Nhật ký",
 
         // Mini-HUD & Chrome
         "hud.cpu" => "CPU",
@@ -209,7 +262,9 @@ fn tr_vi(key: &str) -> &'static str {
         "dev.stale" => "Cũ",
         "dev.recent" => "Gần đây",
         "dev.active" => "Đang chạy",
-        "dev.select_safe" => "[a] Chọn mục an toàn/cũ  [s] Quét Dev  [c] Dọn đã chọn",
+        "dev.select_safe" => {
+            "[Space] Chọn  [a] Chọn mục an toàn/cũ  [s] Quét Dev  [c] Dọn  [e] Nâng quyền"
+        }
 
         // Disk
         "disk.tree" => "Cây dung lượng ổ đĩa (ncdu)",
@@ -217,6 +272,9 @@ fn tr_vi(key: &str) -> &'static str {
         "disk.duplicates" => "Tệp trùng lặp BLAKE3 & Vệ sinh",
         "disk.empty_broken" => "Thư mục rỗng & Symlink hỏng",
         "disk.subview_hint" => "[h/l] Chuyển mục  [Enter] Mở sâu  [Backspace] Lên  [s] Quét đĩa",
+        "disk.large_subview_hint" => {
+            "[h/l] Chuyển mục | Space: Chọn | c: Thùng rác | m: Ngưỡng | s: Quét"
+        }
 
         // Monitor
         "monitor.cpu_cores" => "CPU tổng & từng nhân",
@@ -253,11 +311,48 @@ fn tr_vi(key: &str) -> &'static str {
         "tools.whitelist" => "Tên miền ngoại lệ bảo mật",
         "tools.hint" => "[h/l] Chuyển mục  [Space/Enter] Đổi/Chọn  [S] Lưu cấu hình",
 
+        // Logs
+        "logs.title" => "Nhật ký Lỗi & Chẩn đoán",
+        "logs.detail_title" => "Chi tiết mục nhật ký",
+        "logs.filter_all" => "Tất cả",
+        "logs.filter_errors" => "Lỗi",
+        "logs.filter_warnings" => "Cảnh báo",
+        "logs.empty" => "Không có mục nhật ký nào khớp bộ lọc. Nhấn [r] để nạp lại nhật ký tệp.",
+        "logs.no_selection" => "Chọn một mục nhật ký để xem chi tiết.",
+        "logs.hint" => "[h/l/f] Lọc  [y] Chép Báo lỗi  [x] Xóa  [r] Nạp nhật ký tệp  [/] Tìm",
+
         // Modals
         "modal.confirm_title" => "Xác nhận thao tác",
         "modal.confirm_hint" => "[Enter/y] Xác nhận   [Esc/n] Hủy",
         "modal.elevate_title" => "Yêu cầu quyền quản trị",
         "modal.elevate_hint" => "[e] Chạy với quyền cao   [y] Sao chép lệnh   [Esc] Đóng",
+        "modal.elevate_target" => "Mục tiêu",
+        "modal.elevate_batch" => "Hàng loạt",
+        "modal.elevate_items_label" => "mục",
+        "modal.elevate_require_admin" => "cần quyền quản trị",
+        "modal.elevate_more" => "mục nữa",
+        "modal.elevate_tool" => "Công cụ",
+        "modal.elevate_reason" => "Lý do",
+        "modal.elevate_command" => "Lệnh",
+        "modal.elevate_password_label" => "Mật khẩu quản trị (sudo)",
+        "modal.elevate_authenticating" => "Đang xác thực...",
+        "modal.elevate_options_mode_box" => {
+            "Đang ở chế độ Tùy chọn — nhấn [p] hoặc [Tab] để nhập mật khẩu"
+        }
+        "modal.elevate_auth_failed" => "Xác thực thất bại",
+        "modal.elevate_attempt" => "lần thử",
+        "modal.elevate_password_hint" => {
+            "[Enter] Mở khóa & Dọn  [Tab] Tùy chọn  [Ctrl+U] Xóa  [Ctrl+Y] Chép  [Ctrl+E] Hộp thoại gốc  [Esc] Hủy"
+        }
+        "modal.elevate_options_hint" => {
+            "[e] Chạy với quyền cao   [y] Sao chép lệnh   [p/Tab] Mật khẩu   [Esc] Đóng"
+        }
+        "modal.elevate_no_pwd_note" => {
+            "Sẽ dùng hộp thoại nâng quyền gốc của hệ thống (không hỗ trợ nhập mật khẩu qua stdin)."
+        }
+        "modal.elevate_submitting_hint" => {
+            "Đang tiến hành dọn dẹp với quyền quản trị... [Ctrl+C] Thoát"
+        }
         "modal.palette_title" => "Bảng lệnh nhanh (Ctrl+P)",
         "modal.palette_hint" => "Gõ để lọc, [Lên/Xuống] Chọn, [Enter] Chạy, [Esc] Đóng",
         "modal.help_title" => "Hướng dẫn phím tắt & chuột (?)",
@@ -271,7 +366,14 @@ fn tr_vi(key: &str) -> &'static str {
         "status.uninstalling" => "Đang gỡ cài đặt...",
         "status.clipboard_ok" => "Đã sao chép lệnh nâng quyền vào clipboard.",
         "status.clipboard_fallback" => "Không có clipboard (headless): hãy tự chép -> ",
+        "status.bug_report_copied" => "Đã sao chép báo cáo lỗi Markdown vào clipboard.",
+        "status.clipboard_fallback_generic" => {
+            "Không có clipboard (headless); hãy chép từ khung chi tiết."
+        }
+        "status.no_log_selected" => "Chưa chọn mục nhật ký nào.",
         "status.nothing_selected" => "Chưa chọn mục nào để dọn.",
+        "status.no_elevation_needed" => "Mục đang chọn không cần quyền quản trị.",
+        "status.no_elevation_cmd" => "Không có lệnh nâng quyền cho mục hiện tại.",
         "status.config_saved" => "Đã lưu cấu hình.",
         "status.clean_tab_only" => "Hãy chuyển sang tab Dọn rác, Cache Dev hoặc Tổng quan để dọn.",
         "status.settings_readonly" => {

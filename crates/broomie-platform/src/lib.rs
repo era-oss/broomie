@@ -14,7 +14,10 @@ pub use detect::{
     DevToolchain, ElevationTool, LinuxDistro, OsKind, PackageManager, PlatformProfile,
     PrivilegeLevel,
 };
-pub use elevation::{ElevationPlan, SupportStatus};
+pub use elevation::{
+    ElevationCredential, ElevationExecOutcome, ElevationPassword, ElevationPlan, ElevationRunner,
+    MockElevationRunner, SupportStatus, SystemElevationRunner,
+};
 pub use error::PlatformError;
 pub use paths::StandardPaths;
 pub use process::mock::{MockProcessBackend, RecordedSignal};

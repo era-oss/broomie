@@ -1,55 +1,81 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use broomie_core::CoreBackend;
+use broomie_core::cleaners::CleanItem;
 use broomie_core::monitor::AgentState;
+use broomie_core::platform::{ElevationCredential, ElevationPassword};
+use broomie_core::{
+    CoreBackend, CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, format_bug_report,
+    global_diagnostics,
+};
 use rune::tok::{self, Theme, radius, type_};
 use rune::{
-    App, AppSpec, Color, Current, Cx, El, Env, Runtime, ScrollSpec, col, row, spacer, text,
+    App, AppSpec, Color, Current, Cx, El, Env, Runtime, ScrollSpec, TextEdit, col, el, row, spacer,
+    text, text_input,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroize;
 
 use crate::adapter::GuiAdapter;
 use crate::error::GuiError;
 use crate::state::{
-    GuiSection, GuiState, format_activity, format_agent_state, format_bytes, format_os,
-    format_rate, format_signed_bytes,
+    GUI_LARGE_FILE_THRESHOLDS_MB, GuiCleanAction, GuiElevationPrompt, GuiLogFilter, GuiSection,
+    GuiState, GuiToastLevel, format_activity, format_agent_state, format_bytes, format_os,
+    format_rate, format_signed_bytes, now_epoch_ms,
 };
 
-struct RefreshRequest {
+enum GuiWorkerRequest {
+    Refresh(GuiSection),
+    SetLargeThreshold(u64),
+    Clean {
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+    },
+    CleanElevated {
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+        credential: ElevationCredential,
+    },
+}
+
+struct WorkerCommand {
     gen_id: u64,
-    section: GuiSection,
+    request: GuiWorkerRequest,
     cancel: CancellationToken,
 }
 
 struct RefreshCoordinator {
-    tx: mpsc::UnboundedSender<RefreshRequest>,
+    tx: mpsc::UnboundedSender<WorkerCommand>,
     latest_gen: Arc<AtomicU64>,
-    active_cancel: Mutex<Option<CancellationToken>>,
+    active_refresh_cancel: Mutex<Option<CancellationToken>>,
 }
 
 impl RefreshCoordinator {
-    fn new(tx: mpsc::UnboundedSender<RefreshRequest>, latest_gen: Arc<AtomicU64>) -> Self {
+    fn new(tx: mpsc::UnboundedSender<WorkerCommand>, latest_gen: Arc<AtomicU64>) -> Self {
         Self {
             tx,
             latest_gen,
-            active_cancel: Mutex::new(None),
+            active_refresh_cancel: Mutex::new(None),
         }
     }
 
-    fn enqueue(&self, section: GuiSection) -> Result<u64, String> {
+    fn enqueue(&self, request: GuiWorkerRequest) -> Result<u64, String> {
         let gen_id = self.latest_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let cancel = CancellationToken::new();
-        if let Ok(mut guard) = self.active_cancel.lock()
-            && let Some(prev) = guard.replace(cancel.clone())
-        {
-            prev.cancel();
+        if let Ok(mut guard) = self.active_refresh_cancel.lock() {
+            let next_refresh =
+                matches!(request, GuiWorkerRequest::Refresh(_)).then(|| cancel.clone());
+            if let Some(prev) = std::mem::replace(&mut *guard, next_refresh) {
+                prev.cancel();
+            }
         }
         self.tx
-            .send(RefreshRequest {
+            .send(WorkerCommand {
                 gen_id,
-                section,
+                request,
                 cancel,
             })
             .map_err(|_| "GUI background worker is unavailable".to_string())?;
@@ -60,18 +86,168 @@ impl RefreshCoordinator {
 struct RuneAppState {
     gui: GuiState,
     coordinator: Arc<RefreshCoordinator>,
+    password_edit: TextEdit,
+}
+
+impl Drop for RuneAppState {
+    fn drop(&mut self) {
+        self.password_edit.text.zeroize();
+    }
+}
+
+fn clear_password_edit(edit: &mut TextEdit) {
+    edit.text.zeroize();
+    edit.clear();
+}
+
+fn apply_refresh_snapshot(gui: &mut GuiState, snapshot: GuiState, is_latest: bool) {
+    gui.profile = snapshot.profile;
+    gui.config = snapshot.config;
+    gui.resources = snapshot.resources;
+    gui.agents = snapshot.agents;
+    gui.junk_report = snapshot.junk_report;
+    gui.disk_tree = snapshot.disk_tree;
+    gui.large_files = snapshot.large_files;
+    let present_large: std::collections::BTreeSet<PathBuf> =
+        gui.large_files.iter().map(|e| e.path.clone()).collect();
+    gui.selected_large_paths
+        .retain(|path| present_large.contains(path));
+    if let Some(scan) = snapshot.scan_summary {
+        gui.sync_scan_summary(scan);
+    }
+    if !snapshot.diagnostic_logs.is_empty() {
+        gui.merge_diagnostic_logs(snapshot.diagnostic_logs);
+    }
+    if is_latest {
+        gui.busy = false;
+        gui.status_message = snapshot.status_message;
+    }
+}
+
+fn drain_live_diagnostics(last_diag_id: &mut u64) -> Vec<DiagnosticEntry> {
+    let entries = global_diagnostics().entries_since(*last_diag_id);
+    if let Some(max_id) = entries.iter().map(|e| e.id).max() {
+        *last_diag_id = max_id;
+    }
+    entries
+}
+
+struct GuiViewHandlers<S: 'static> {
+    on_nav: fn(GuiSection, &mut S),
+    on_refresh: fn(&mut S),
+    on_toggle_item: fn(&mut S, String),
+    on_clean_section: fn(&mut S, GuiSection),
+    on_elevate_item: fn(&mut S, String),
+    on_submit_password: fn(&mut S),
+    on_native_prompt: fn(&mut S),
+    on_cancel_elevation: fn(&mut S),
+    on_set_large_threshold: fn(&mut S, u64),
+    on_toggle_large_file: fn(&mut S, PathBuf),
+    on_set_log_filter: fn(&mut S, GuiLogFilter),
+    on_select_log: fn(&mut S, u64),
+    on_clear_logs: fn(&mut S),
+    on_dismiss_toast: fn(&mut S, u64),
+    on_open_logs_from_toast: fn(&mut S, u64),
 }
 
 /// Pure Rune view function rendering [`GuiState`] directly (usable in headless [`Runtime`] tests).
 pub fn view_gui(state: &GuiState, _cx: &mut Cx<GuiState>) -> El {
+    let t = tok::theme(true);
+    let password_field = state
+        .elevation_prompt
+        .as_ref()
+        .filter(|prompt| prompt.password_supported)
+        .map(|_| {
+            row()
+                .key("elevation-password-input")
+                .role("textbox")
+                .label("Admin password")
+                .w_full()
+                .h(36.0)
+                .px(10.0)
+                .center_y()
+                .radius(radius::SM)
+                .fill(t.control_track)
+                .border(1.0, t.card_border)
+                .child(
+                    text("Admin password")
+                        .key("elevation-password-placeholder")
+                        .font(type_::BODY)
+                        .color(t.text_secondary),
+                )
+        });
+
     render_gui_root(
         state,
-        |section, s: &mut GuiState| {
-            s.section = section;
-            s.status_message = format!("Viewing {}", section.label());
-        },
-        |s: &mut GuiState| {
-            s.status_message = format!("Refreshed {}", s.section.label());
+        password_field,
+        GuiViewHandlers {
+            on_nav: |section, s: &mut GuiState| {
+                s.section = section;
+                s.status_message = format!("Viewing {}", section.label());
+            },
+            on_refresh: |s: &mut GuiState| {
+                s.status_message = format!("Refreshed {}", s.section.label());
+            },
+            on_toggle_item: |s: &mut GuiState, item_id| {
+                s.toggle_item_selection(&item_id);
+            },
+            on_clean_section: |s: &mut GuiState, section| match s
+                .begin_clean_section(section, DeletionMode::Trash)
+            {
+                GuiCleanAction::NothingSelected => {
+                    s.status_message = "No items selected to clean".to_string();
+                }
+                GuiCleanAction::Ready(items) => {
+                    s.status_message = format!("Ready to clean {} item(s)", items.len());
+                }
+                GuiCleanAction::NeedsElevation => {
+                    s.status_message = "Administrator elevation required".to_string();
+                }
+            },
+            on_elevate_item: |s: &mut GuiState, item_id| {
+                if s.request_elevate_item(&item_id, DeletionMode::Trash) {
+                    s.status_message = "Administrator elevation required".to_string();
+                }
+            },
+            on_submit_password: |s: &mut GuiState| {
+                if let Some(prompt) = &mut s.elevation_prompt {
+                    prompt.submitting = true;
+                }
+            },
+            on_native_prompt: |s: &mut GuiState| {
+                if let Some(prompt) = &mut s.elevation_prompt {
+                    prompt.submitting = true;
+                }
+            },
+            on_cancel_elevation: |s: &mut GuiState| {
+                s.cancel_elevation_prompt();
+            },
+            on_set_large_threshold: |s: &mut GuiState, mb| {
+                s.set_large_min_size_mb(mb);
+                s.status_message = format!("Large file threshold set to {mb} MiB");
+            },
+            on_toggle_large_file: |s: &mut GuiState, path| {
+                s.toggle_large_file_selection(&path);
+            },
+            on_set_log_filter: |s: &mut GuiState, filter| {
+                s.set_log_filter(filter);
+            },
+            on_select_log: |s: &mut GuiState, id| {
+                s.select_log(id);
+            },
+            on_clear_logs: |s: &mut GuiState| {
+                s.clear_diagnostics();
+                s.status_message = "Diagnostic logs cleared".to_string();
+            },
+            on_dismiss_toast: |s: &mut GuiState, id| {
+                s.dismiss_toast(id);
+            },
+            on_open_logs_from_toast: |s: &mut GuiState, id| {
+                s.dismiss_toast(id);
+                s.section = GuiSection::Logs;
+                s.mark_logs_read();
+                s.status_message = format!("Viewing {}", GuiSection::Logs.label());
+            },
         },
     )
 }
@@ -85,7 +261,7 @@ pub fn new_headless_runtime(state: GuiState, viewport: (f32, f32)) -> Runtime<Gu
 pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
     let adapter = Arc::new(GuiAdapter::new(Arc::clone(&backend)));
     let initial_gui = adapter.initial_state();
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<RefreshRequest>();
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkerCommand>();
     let latest_gen = Arc::new(AtomicU64::new(0));
     let coordinator = Arc::new(RefreshCoordinator::new(cmd_tx, Arc::clone(&latest_gen)));
 
@@ -121,56 +297,167 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
                     return;
                 }
             };
+            let worker_toasts_active = Arc::new(AtomicBool::new(false));
+            let ui_toasts_active = Arc::clone(&worker_toasts_active);
             rt.block_on(async move {
                 let mut shadow_state = worker_initial;
-                while let Some(mut req) = cmd_rx.recv().await {
-                    while let Ok(newer) = cmd_rx.try_recv() {
-                        req.cancel.cancel();
-                        req = newer;
-                    }
-                    if req.gen_id != worker_latest_gen.load(Ordering::SeqCst)
-                        || req.cancel.is_cancelled()
-                    {
-                        continue;
-                    }
+                let mut pending: Option<WorkerCommand> = None;
+                let mut last_diag_id = global_diagnostics().latest_id();
+                let mut diag_tick = tokio::time::interval(Duration::from_secs(1));
+                diag_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-                    match adapter
-                        .refresh_section_cancellable(
-                            &mut shadow_state,
-                            req.section,
-                            req.cancel.clone(),
-                        )
-                        .await
-                    {
-                        Ok(()) => shadow_state.busy = false,
-                        Err(GuiError::Cancelled) => continue,
-                        Err(err) => {
-                            shadow_state.busy = false;
-                            shadow_state.status_message = format!("Error: {err}");
+                loop {
+                    let mut req = match pending.take() {
+                        Some(cmd) => cmd,
+                        None => loop {
+                            tokio::select! {
+                                maybe_cmd = cmd_rx.recv() => {
+                                    match maybe_cmd {
+                                        Some(cmd) => break cmd,
+                                        None => return,
+                                    }
+                                }
+                                _ = diag_tick.tick() => {
+                                    let live_entries = drain_live_diagnostics(&mut last_diag_id);
+                                    let should_prune = ui_toasts_active.load(Ordering::Relaxed);
+                                    if !live_entries.is_empty() || should_prune {
+                                        let has_toasts_flag = Arc::clone(&worker_toasts_active);
+                                        worker_handle.update(move |app_state: &mut RuneAppState, _tx| {
+                                            for entry in live_entries {
+                                                app_state.gui.push_diagnostic(entry, true);
+                                            }
+                                            app_state.gui.prune_expired_toasts(now_epoch_ms());
+                                            has_toasts_flag.store(
+                                                !app_state.gui.toasts.is_empty(),
+                                                Ordering::Relaxed,
+                                            );
+                                        });
+                                    }
+                                }
+                            }
+                        },
+                    };
+
+                    if matches!(req.request, GuiWorkerRequest::Refresh(_)) {
+                        while let Ok(newer) = cmd_rx.try_recv() {
+                            if matches!(newer.request, GuiWorkerRequest::Refresh(_)) {
+                                req.cancel.cancel();
+                                req = newer;
+                            } else {
+                                pending = Some(newer);
+                                break;
+                            }
                         }
                     }
 
-                    if req.gen_id != worker_latest_gen.load(Ordering::SeqCst)
-                        || req.cancel.is_cancelled()
-                    {
+                    if req.cancel.is_cancelled() {
                         continue;
                     }
 
-                    let snapshot = shadow_state.clone();
-                    let update_latest_gen = Arc::clone(&worker_latest_gen);
-                    let req_gen = req.gen_id;
-                    worker_handle.update(move |app_state: &mut RuneAppState, _tx| {
-                        let current_section = app_state.gui.section;
-                        let is_latest = req_gen == update_latest_gen.load(Ordering::SeqCst);
-                        let current_busy = app_state.gui.busy;
-                        let current_status = app_state.gui.status_message.clone();
-                        app_state.gui = snapshot;
-                        app_state.gui.section = current_section;
-                        if !is_latest {
-                            app_state.gui.busy = current_busy;
-                            app_state.gui.status_message = current_status;
+                    match req.request {
+                        GuiWorkerRequest::SetLargeThreshold(mb) => {
+                            shadow_state.set_large_min_size_mb(mb);
                         }
-                    });
+                        GuiWorkerRequest::Refresh(section) => {
+                            if req.gen_id != worker_latest_gen.load(Ordering::SeqCst) {
+                                continue;
+                            }
+                            if section == GuiSection::Logs {
+                                shadow_state.mark_logs_read();
+                            }
+                            let refresh_err = match adapter
+                                .refresh_section_cancellable(
+                                    &mut shadow_state,
+                                    section,
+                                    req.cancel.clone(),
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    shadow_state.busy = false;
+                                    None
+                                }
+                                Err(GuiError::Cancelled) => continue,
+                                Err(err) => {
+                                    shadow_state.busy = false;
+                                    let err_msg = err.to_string();
+                                    shadow_state.status_message = format!("Error: {err_msg}");
+                                    Some(err_msg)
+                                }
+                            };
+
+                            if req.gen_id != worker_latest_gen.load(Ordering::SeqCst)
+                                || req.cancel.is_cancelled()
+                            {
+                                continue;
+                            }
+
+                            let live_entries = drain_live_diagnostics(&mut last_diag_id);
+                            let snapshot = shadow_state.clone();
+                            let update_latest_gen = Arc::clone(&worker_latest_gen);
+                            let has_toasts_flag = Arc::clone(&worker_toasts_active);
+                            let req_gen = req.gen_id;
+                            worker_handle.update(move |app_state: &mut RuneAppState, _tx| {
+                                let is_latest = req_gen == update_latest_gen.load(Ordering::SeqCst);
+                                apply_refresh_snapshot(&mut app_state.gui, snapshot, is_latest);
+                                for entry in live_entries {
+                                    app_state.gui.push_diagnostic(entry, true);
+                                }
+                                if let Some(err_msg) = refresh_err {
+                                    app_state.gui.apply_event(CoreEvent::Error(err_msg));
+                                }
+                                has_toasts_flag.store(
+                                    !app_state.gui.toasts.is_empty(),
+                                    Ordering::Relaxed,
+                                );
+                            });
+                        }
+                        GuiWorkerRequest::Clean { items, mode } => {
+                            shadow_state.clean_summary = None;
+                            let res = adapter
+                                .clean_items_cancellable(
+                                    &mut shadow_state,
+                                    items,
+                                    mode,
+                                    false,
+                                    req.cancel.clone(),
+                                )
+                                .await;
+                            let live_entries = drain_live_diagnostics(&mut last_diag_id);
+                            apply_clean_result_to_ui(
+                                res,
+                                &shadow_state,
+                                live_entries,
+                                &worker_handle,
+                                &worker_toasts_active,
+                            );
+                        }
+                        GuiWorkerRequest::CleanElevated {
+                            items,
+                            mode,
+                            credential,
+                        } => {
+                            shadow_state.clean_summary = None;
+                            let res = adapter
+                                .clean_items_elevated_cancellable(
+                                    &mut shadow_state,
+                                    items,
+                                    mode,
+                                    false,
+                                    credential,
+                                    req.cancel.clone(),
+                                )
+                                .await;
+                            let live_entries = drain_live_diagnostics(&mut last_diag_id);
+                            apply_clean_result_to_ui(
+                                res,
+                                &shadow_state,
+                                live_entries,
+                                &worker_handle,
+                                &worker_toasts_active,
+                            );
+                        }
+                    }
                 }
             });
         })
@@ -186,9 +473,12 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
     app.init(move || RuneAppState {
         gui: initial_gui,
         coordinator,
+        password_edit: TextEdit::default().secure(),
     })
     .on_ready(move |_| {
-        if let Err(err) = startup_coordinator.enqueue(GuiSection::Dashboard) {
+        if let Err(err) =
+            startup_coordinator.enqueue(GuiWorkerRequest::Refresh(GuiSection::Dashboard))
+        {
             tracing::debug!(%err, "failed to enqueue initial dashboard refresh");
         }
     })
@@ -197,42 +487,317 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
     std::process::exit(0);
 }
 
+fn apply_clean_result_to_ui(
+    res: Result<(), GuiError>,
+    shadow_state: &GuiState,
+    live_entries: Vec<DiagnosticEntry>,
+    worker_handle: &rune::AppHandle<RuneAppState>,
+    toasts_active: &Arc<AtomicBool>,
+) {
+    let toasts_flag = Arc::clone(toasts_active);
+    match res {
+        Ok(()) => {
+            let summary = shadow_state.clean_summary.clone();
+            worker_handle.update(move |app_state: &mut RuneAppState, _tx| {
+                clear_password_edit(&mut app_state.password_edit);
+                for entry in live_entries {
+                    app_state.gui.push_diagnostic(entry, true);
+                }
+                if let Some(summary) = summary {
+                    app_state
+                        .gui
+                        .apply_event(CoreEvent::CleanCompleted(summary));
+                } else {
+                    app_state.gui.cancel_elevation_prompt();
+                    app_state.gui.busy = false;
+                }
+                toasts_flag.store(!app_state.gui.toasts.is_empty(), Ordering::Relaxed);
+            });
+        }
+        Err(GuiError::ElevationAuthFailed(msg)) => {
+            worker_handle.update(move |app_state: &mut RuneAppState, _tx| {
+                clear_password_edit(&mut app_state.password_edit);
+                for entry in live_entries {
+                    app_state.gui.push_diagnostic(entry, true);
+                }
+                app_state
+                    .gui
+                    .apply_event(CoreEvent::ElevationAuthFailed(msg));
+                toasts_flag.store(!app_state.gui.toasts.is_empty(), Ordering::Relaxed);
+            });
+        }
+        Err(GuiError::Cancelled) => {
+            worker_handle.update(move |app_state: &mut RuneAppState, _tx| {
+                clear_password_edit(&mut app_state.password_edit);
+                for entry in live_entries {
+                    app_state.gui.push_diagnostic(entry, true);
+                }
+                if let Some(prompt) = &mut app_state.gui.elevation_prompt {
+                    prompt.submitting = false;
+                }
+                app_state.gui.busy = false;
+                toasts_flag.store(!app_state.gui.toasts.is_empty(), Ordering::Relaxed);
+            });
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            worker_handle.update(move |app_state: &mut RuneAppState, _tx| {
+                clear_password_edit(&mut app_state.password_edit);
+                for entry in live_entries {
+                    app_state.gui.push_diagnostic(entry, true);
+                }
+                app_state.gui.apply_event(CoreEvent::Error(msg));
+                toasts_flag.store(!app_state.gui.toasts.is_empty(), Ordering::Relaxed);
+            });
+        }
+    }
+}
+
+fn trigger_clean_section(s: &mut RuneAppState, section: GuiSection) {
+    let mode = DeletionMode::Trash;
+    match s.gui.begin_clean_section(section, mode) {
+        GuiCleanAction::NothingSelected => {
+            s.gui.status_message = "No items selected to clean".to_string();
+        }
+        GuiCleanAction::NeedsElevation => {
+            clear_password_edit(&mut s.password_edit);
+            s.gui.status_message = "Administrator elevation required".to_string();
+        }
+        GuiCleanAction::Ready(items) => {
+            s.gui.busy = true;
+            s.gui.status_message = format!("Cleaning {} item(s)...", items.len());
+            if let Err(msg) = s
+                .coordinator
+                .enqueue(GuiWorkerRequest::Clean { items, mode })
+            {
+                tracing::debug!(%msg, "gui command worker channel closed");
+                s.gui.busy = false;
+                s.gui.status_message = format!("Error: {msg}");
+            }
+        }
+    }
+}
+
+fn trigger_elevate_item(s: &mut RuneAppState, item_id: String) {
+    if s.gui.request_elevate_item(&item_id, DeletionMode::Trash) {
+        clear_password_edit(&mut s.password_edit);
+        s.gui.status_message = "Administrator elevation required".to_string();
+    }
+}
+
+fn submit_password_elevation(s: &mut RuneAppState) {
+    let Some(prompt) = s.gui.elevation_prompt.as_mut() else {
+        return;
+    };
+    if prompt.submitting || !prompt.password_supported {
+        return;
+    }
+    let raw = std::mem::take(&mut s.password_edit.text);
+    clear_password_edit(&mut s.password_edit);
+    let credential = ElevationCredential::Password(ElevationPassword::new(raw));
+    let items = prompt.items.clone();
+    let mode = prompt.mode;
+    prompt.submitting = true;
+    prompt.error = None;
+    s.gui.busy = true;
+    s.gui.status_message = "Authenticating elevation...".to_string();
+
+    if let Err(msg) = s.coordinator.enqueue(GuiWorkerRequest::CleanElevated {
+        items,
+        mode,
+        credential,
+    }) {
+        tracing::debug!(%msg, "gui command worker channel closed");
+        if let Some(prompt) = s.gui.elevation_prompt.as_mut() {
+            prompt.submitting = false;
+            prompt.error = Some(msg.clone());
+        }
+        s.gui.busy = false;
+        s.gui.status_message = format!("Error: {msg}");
+    }
+}
+
+fn submit_native_elevation(s: &mut RuneAppState) {
+    let Some(prompt) = s.gui.elevation_prompt.as_mut() else {
+        return;
+    };
+    if prompt.submitting {
+        return;
+    }
+    clear_password_edit(&mut s.password_edit);
+    let items = prompt.items.clone();
+    let mode = prompt.mode;
+    prompt.submitting = true;
+    prompt.error = None;
+    s.gui.busy = true;
+    s.gui.status_message = "Waiting for native OS elevation prompt...".to_string();
+
+    if let Err(msg) = s.coordinator.enqueue(GuiWorkerRequest::CleanElevated {
+        items,
+        mode,
+        credential: ElevationCredential::NativePrompt,
+    }) {
+        tracing::debug!(%msg, "gui command worker channel closed");
+        if let Some(prompt) = s.gui.elevation_prompt.as_mut() {
+            prompt.submitting = false;
+            prompt.error = Some(msg.clone());
+        }
+        s.gui.busy = false;
+        s.gui.status_message = format!("Error: {msg}");
+    }
+}
+
+fn cancel_elevation(s: &mut RuneAppState) {
+    if s.gui
+        .elevation_prompt
+        .as_ref()
+        .is_some_and(|prompt| prompt.submitting)
+    {
+        return;
+    }
+    clear_password_edit(&mut s.password_edit);
+    s.gui.cancel_elevation_prompt();
+    s.gui.status_message = "Elevation cancelled".to_string();
+}
+
 fn view_app_state(state: &RuneAppState, _cx: &mut Cx<RuneAppState>) -> El {
+    let t = tok::theme(true);
+    let password_field = state
+        .gui
+        .elevation_prompt
+        .as_ref()
+        .filter(|prompt| prompt.password_supported)
+        .map(|_| {
+            text_input(&state.password_edit, type_::BODY)
+                .key("elevation-password-input")
+                .single_line()
+                .secure()
+                .w_full()
+                .padding(10.0)
+                .radius(radius::SM)
+                .fill(t.control_track)
+                .border(1.0, t.card_border)
+                .color(t.text)
+                .placeholder("Admin password", t.text_secondary)
+                .label("Admin password")
+                .on_edit(|s: &mut RuneAppState| &mut s.password_edit)
+                .on_submit(|s: &mut RuneAppState, _tx| submit_password_elevation(s))
+        });
+
     render_gui_root(
         &state.gui,
-        |section, s: &mut RuneAppState| {
-            s.gui.section = section;
-            s.gui.busy = true;
-            s.gui.status_message = format!("Loading {}...", section.label());
-            if let Err(msg) = s.coordinator.enqueue(section) {
-                tracing::debug!(%msg, "gui command worker channel closed");
-                s.gui.busy = false;
-                s.gui.status_message = format!("Error: {msg}");
-            }
-        },
-        |s: &mut RuneAppState| {
-            let section = s.gui.section;
-            s.gui.busy = true;
-            s.gui.status_message = format!("Refreshing {}...", section.label());
-            if let Err(msg) = s.coordinator.enqueue(section) {
-                tracing::debug!(%msg, "gui command worker channel closed");
-                s.gui.busy = false;
-                s.gui.status_message = format!("Error: {msg}");
-            }
+        password_field,
+        GuiViewHandlers {
+            on_nav: |section, s: &mut RuneAppState| {
+                s.gui.section = section;
+                if section == GuiSection::Logs {
+                    s.gui.mark_logs_read();
+                }
+                s.gui.busy = true;
+                s.gui.status_message = format!("Loading {}...", section.label());
+                if let Err(msg) = s.coordinator.enqueue(GuiWorkerRequest::Refresh(section)) {
+                    tracing::debug!(%msg, "gui command worker channel closed");
+                    s.gui.busy = false;
+                    s.gui.status_message = format!("Error: {msg}");
+                }
+            },
+            on_refresh: |s: &mut RuneAppState| {
+                let section = s.gui.section;
+                if section == GuiSection::Logs {
+                    s.gui.mark_logs_read();
+                }
+                s.gui.busy = true;
+                s.gui.status_message = format!("Refreshing {}...", section.label());
+                if let Err(msg) = s.coordinator.enqueue(GuiWorkerRequest::Refresh(section)) {
+                    tracing::debug!(%msg, "gui command worker channel closed");
+                    s.gui.busy = false;
+                    s.gui.status_message = format!("Error: {msg}");
+                }
+            },
+            on_toggle_item: |s: &mut RuneAppState, item_id| {
+                s.gui.toggle_item_selection(&item_id);
+            },
+            on_clean_section: trigger_clean_section,
+            on_elevate_item: trigger_elevate_item,
+            on_submit_password: submit_password_elevation,
+            on_native_prompt: submit_native_elevation,
+            on_cancel_elevation: cancel_elevation,
+            on_set_large_threshold: |s: &mut RuneAppState, mb| {
+                s.gui.set_large_min_size_mb(mb);
+                s.gui.busy = true;
+                s.gui.status_message = format!("Scanning files >= {mb} MiB...");
+                if let Err(msg) = s
+                    .coordinator
+                    .enqueue(GuiWorkerRequest::SetLargeThreshold(mb))
+                    .and_then(|_| {
+                        s.coordinator
+                            .enqueue(GuiWorkerRequest::Refresh(GuiSection::Disk))
+                    })
+                {
+                    tracing::debug!(%msg, "gui command worker channel closed");
+                    s.gui.busy = false;
+                    s.gui.status_message = format!("Error: {msg}");
+                }
+            },
+            on_toggle_large_file: |s: &mut RuneAppState, path| {
+                s.gui.toggle_large_file_selection(&path);
+            },
+            on_set_log_filter: |s: &mut RuneAppState, filter| {
+                s.gui.set_log_filter(filter);
+            },
+            on_select_log: |s: &mut RuneAppState, id| {
+                s.gui.select_log(id);
+            },
+            on_clear_logs: |s: &mut RuneAppState| {
+                s.gui.clear_diagnostics();
+                s.gui.status_message = "Diagnostic logs cleared".to_string();
+            },
+            on_dismiss_toast: |s: &mut RuneAppState, id| {
+                s.gui.dismiss_toast(id);
+            },
+            on_open_logs_from_toast: |s: &mut RuneAppState, id| {
+                s.gui.dismiss_toast(id);
+                s.gui.section = GuiSection::Logs;
+                s.gui.mark_logs_read();
+                s.gui.busy = true;
+                s.gui.status_message = format!("Loading {}...", GuiSection::Logs.label());
+                if let Err(msg) = s
+                    .coordinator
+                    .enqueue(GuiWorkerRequest::Refresh(GuiSection::Logs))
+                {
+                    tracing::debug!(%msg, "gui command worker channel closed");
+                    s.gui.busy = false;
+                    s.gui.status_message = format!("Error: {msg}");
+                }
+            },
         },
     )
 }
 
 fn render_gui_root<S: 'static>(
     state: &GuiState,
-    on_nav: fn(GuiSection, &mut S),
-    on_refresh: fn(&mut S),
+    password_field: Option<El>,
+    handlers: GuiViewHandlers<S>,
 ) -> El {
     let t = tok::theme(true);
     let accent = tok::accent(0, true);
 
-    let sidebar = render_sidebar(state, t, accent, on_nav);
-    let main_pane = render_main_pane(state, t, accent, on_refresh);
+    let sidebar = render_sidebar(state, t, accent, handlers.on_nav);
+    let main_pane = render_main_pane(state, t, accent, &handlers);
+    let toast_stack = render_toast_stack(state, t, accent, &handlers);
+    let modal_overlay = state.elevation_prompt.as_ref().map(|prompt| {
+        el().key("elevation-scrim")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(Color::BLACK.alpha(0.45))
+            .center()
+            .child(render_elevation_modal(
+                prompt,
+                password_field,
+                t,
+                accent,
+                &handlers,
+            ))
+    });
 
     row()
         .key("broomie-root")
@@ -241,6 +806,8 @@ fn render_gui_root<S: 'static>(
         .fill(t.bg)
         .child(sidebar)
         .child(main_pane)
+        .children(toast_stack)
+        .children(modal_overlay)
 }
 
 fn render_sidebar<S: 'static>(
@@ -279,10 +846,22 @@ fn render_sidebar<S: 'static>(
 
     for section in GuiSection::ALL {
         let active = state.section == section;
+        let nav_label = if section == GuiSection::Logs && state.unread_error_count > 0 {
+            format!("{} ({})", section.label(), state.unread_error_count)
+        } else {
+            section.label().to_string()
+        };
+        let label_color = if section == GuiSection::Logs && state.unread_error_count > 0 {
+            tok::accent(2, true)
+        } else if active {
+            t.text
+        } else {
+            t.text_secondary
+        };
         let mut btn = row()
             .key(section.nav_key())
             .role("tab")
-            .label(section.label())
+            .label(nav_label.clone())
             .focusable(true)
             .w_full()
             .h(36.0)
@@ -294,10 +873,10 @@ fn render_sidebar<S: 'static>(
             .hover_fill(t.hover)
             .on_press(move |s: &mut S| on_nav(section, s))
             .child(
-                text(section.label())
+                text(nav_label)
                     .key(format!("{}-label", section.nav_key()))
                     .font(type_::LABEL)
-                    .color(if active { t.text } else { t.text_secondary }),
+                    .color(label_color),
             );
         if active {
             btn = btn.current(Current::Page);
@@ -345,8 +924,9 @@ fn render_main_pane<S: 'static>(
     state: &GuiState,
     t: Theme,
     accent: Color,
-    on_refresh: fn(&mut S),
+    handlers: &GuiViewHandlers<S>,
 ) -> El {
+    let on_refresh = handlers.on_refresh;
     let header = row()
         .key("section-header")
         .w_full()
@@ -383,11 +963,13 @@ fn render_main_pane<S: 'static>(
 
     let body_content = match state.section {
         GuiSection::Dashboard => render_dashboard(state, t, accent),
-        GuiSection::Cleaner => render_cleaner(state, t),
-        GuiSection::DevCaches => render_dev_caches(state, t),
+        GuiSection::Cleaner => render_cleaner(state, t, accent, handlers),
+        GuiSection::DevCaches => render_dev_caches(state, t, accent, handlers),
+        GuiSection::Disk => render_disk(state, t, accent, handlers),
         GuiSection::Monitor => render_monitor(state, t),
         GuiSection::Agents => render_agents(state, t),
         GuiSection::JunkRadar => render_junk_radar(state, t),
+        GuiSection::Logs => render_logs(state, t, accent, handlers),
     };
 
     let scroll_body = body_content
@@ -595,39 +1177,124 @@ fn render_dashboard(state: &GuiState, t: Theme, accent: Color) -> El {
         .child(platform_card)
 }
 
-fn render_cleaner(state: &GuiState, t: Theme) -> El {
-    let items = state.cleaner_items();
+fn render_cleaner<S: 'static>(
+    state: &GuiState,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> El {
+    render_cleanable_section(state, GuiSection::Cleaner, t, accent, handlers)
+}
+
+fn render_dev_caches<S: 'static>(
+    state: &GuiState,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> El {
+    render_cleanable_section(state, GuiSection::DevCaches, t, accent, handlers)
+}
+
+fn render_cleanable_section<S: 'static>(
+    state: &GuiState,
+    section: GuiSection,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> El {
+    let (
+        items,
+        summary_key,
+        summary_text_key,
+        clean_btn_key,
+        empty_key,
+        empty_msg,
+        item_key_prefix,
+    ) = match section {
+        GuiSection::DevCaches => (
+            state.dev_cache_items(),
+            "dev-caches-summary",
+            "dev-caches-summary-text",
+            "dev-clean-btn",
+            "dev-caches-empty",
+            "No developer cache items scanned yet.",
+            "dev-item",
+        ),
+        _ => (
+            state.cleaner_items(),
+            "cleaner-summary",
+            "cleaner-summary-text",
+            "cleaner-clean-btn",
+            "cleaner-empty",
+            "No cleaner items scanned yet.",
+            "cleaner-item",
+        ),
+    };
+
     let total_bytes: u64 = items
         .iter()
         .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-    let selected_bytes: u64 = items
+    let selected_items = state.selected_items_for_section(section);
+    let selected_bytes: u64 = selected_items
         .iter()
-        .filter(|i| i.selected_by_default)
         .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
 
-    let summary_label = format!(
-        "Cleaner items: {} • Total {} • Selected {}",
-        items.len(),
-        format_bytes(total_bytes),
-        format_bytes(selected_bytes)
-    );
+    let summary_label = match section {
+        GuiSection::DevCaches => format!(
+            "Developer & AI Caches: {} items • {} total • {} selected",
+            items.len(),
+            format_bytes(total_bytes),
+            format_bytes(selected_bytes)
+        ),
+        _ => format!(
+            "Cleaner items: {} • Total {} • Selected {}",
+            items.len(),
+            format_bytes(total_bytes),
+            format_bytes(selected_bytes)
+        ),
+    };
+
+    let on_clean_section = handlers.on_clean_section;
+    let clean_button = row()
+        .key(clean_btn_key)
+        .role("button")
+        .label("Clean Selected")
+        .focusable(true)
+        .h(30.0)
+        .px(12.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(accent.alpha(0.22))
+        .border(1.0, accent)
+        .hover_fill(accent.alpha(0.32))
+        .on_press(move |s: &mut S| on_clean_section(s, section))
+        .child(
+            text("Clean Selected")
+                .key(format!("{clean_btn_key}-label"))
+                .font(type_::LABEL)
+                .color(t.text),
+        );
 
     let mut container = col().gap(10.0).child(
-        col()
-            .key("cleaner-summary")
+        row()
+            .key(summary_key)
             .role("region")
             .label(summary_label.clone())
             .w_full()
+            .justify_between()
+            .center_y()
+            .gap(12.0)
             .padding(12.0)
             .radius(radius::MD)
             .fill(t.card)
             .border(1.0, t.card_border)
             .child(
                 text(summary_label)
-                    .key("cleaner-summary-text")
+                    .key(summary_text_key)
                     .font(type_::BODY)
                     .color(t.text),
-            ),
+            )
+            .child(clean_button),
     );
 
     if let Some(clean) = &state.clean_summary {
@@ -660,58 +1327,104 @@ fn render_cleaner(state: &GuiState, t: Theme) -> El {
 
     if items.is_empty() {
         return container.child(
-            text("No cleaner items scanned yet.")
-                .key("cleaner-empty")
+            text(empty_msg)
+                .key(empty_key)
                 .font(type_::BODY)
                 .color(t.text_secondary),
         );
     }
 
+    let on_toggle_item = handlers.on_toggle_item;
+    let on_elevate_item = handlers.on_elevate_item;
+
     for (idx, item) in items.iter().enumerate() {
-        let elev = if item.requires_elevation.is_some() {
-            " [Elevation]"
-        } else {
-            ""
+        let selected = state.is_item_selected(&item.id);
+        let check = if selected { "[x]" } else { "[ ]" };
+        let needs_elev = item.requires_elevation.is_some();
+        let elev = if needs_elev { " [Admin Required]" } else { "" };
+        let meta = match section {
+            GuiSection::DevCaches => format!(
+                "{:?} • [{}] • {}{}",
+                item.category,
+                format_activity(item.activity.as_ref()),
+                format_bytes(item.size_bytes),
+                elev
+            ),
+            _ => format!(
+                "{:?} • {:?} • {}{}",
+                item.category,
+                item.risk,
+                format_bytes(item.size_bytes),
+                elev
+            ),
         };
-        let meta = format!(
-            "{:?} • {:?} • {}{}",
-            item.category,
-            item.risk,
-            format_bytes(item.size_bytes),
-            elev
-        );
-        let row_label = format!("{} ({meta})", item.label);
+        let row_title = format!("{check} {}", item.label);
+        let row_label = format!("{row_title} ({meta})");
+
+        let mut header_row = row()
+            .w_full()
+            .justify_between()
+            .center_y()
+            .gap(8.0)
+            .child(
+                text(row_title)
+                    .key(format!("{item_key_prefix}-{idx}-label"))
+                    .font(type_::BODY)
+                    .color(t.text),
+            )
+            .child(
+                row().center_y().gap(8.0).child(
+                    text(meta)
+                        .key(format!("{item_key_prefix}-{idx}-meta"))
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+            );
+
+        if needs_elev {
+            let elev_id = item.id.clone();
+            header_row = header_row.child(
+                row()
+                    .key(format!("elevate-item-{idx}"))
+                    .role("button")
+                    .label(format!("Elevate {}", item.label))
+                    .focusable(true)
+                    .h(26.0)
+                    .px(10.0)
+                    .center_y()
+                    .radius(radius::SM)
+                    .fill(accent.alpha(0.18))
+                    .border(1.0, accent)
+                    .hover_fill(accent.alpha(0.3))
+                    .on_press(move |s: &mut S| on_elevate_item(s, elev_id.clone()))
+                    .child(
+                        text("Elevate")
+                            .key(format!("elevate-item-{idx}-label"))
+                            .font(type_::LABEL)
+                            .color(t.text),
+                    ),
+            );
+        }
+
+        let toggle_id = item.id.clone();
         container = container.child(
             col()
-                .key(format!("cleaner-item-{idx}"))
+                .key(format!("{item_key_prefix}-{idx}"))
                 .role("listitem")
                 .label(row_label)
+                .focusable(true)
                 .w_full()
                 .padding(12.0)
                 .gap(4.0)
                 .radius(radius::SM)
-                .fill(t.card)
-                .border(1.0, t.card_border)
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .child(
-                            text(item.label.clone())
-                                .key(format!("cleaner-item-{idx}-label"))
-                                .font(type_::BODY)
-                                .color(t.text),
-                        )
-                        .child(
-                            text(meta)
-                                .key(format!("cleaner-item-{idx}-meta"))
-                                .font(type_::LABEL)
-                                .color(t.text_secondary),
-                        ),
-                )
+                .fill(if selected { accent.alpha(0.08) } else { t.card })
+                .border(1.0, if selected { accent } else { t.card_border })
+                .hover_fill(t.hover)
+                .on_press(move |s: &mut S| on_toggle_item(s, toggle_id.clone()))
+                .child(header_row)
                 .child(
                     text(item.path.to_string_lossy().into_owned())
-                        .key(format!("cleaner-item-{idx}-path"))
+                        .key(format!("{item_key_prefix}-{idx}-path"))
                         .font(type_::MONO_CAPTION)
                         .color(t.text_secondary)
                         .wrap(),
@@ -722,84 +1435,48 @@ fn render_cleaner(state: &GuiState, t: Theme) -> El {
     container
 }
 
-fn render_dev_caches(state: &GuiState, t: Theme) -> El {
-    let items = state.dev_cache_items();
-    let total_bytes: u64 = items
-        .iter()
-        .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-    let summary_label = format!(
-        "Developer & AI Caches: {} items • {} total",
-        items.len(),
-        format_bytes(total_bytes)
-    );
+fn render_elevation_modal<S: 'static>(
+    prompt: &GuiElevationPrompt,
+    password_field: Option<El>,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> El {
+    let on_submit_password = handlers.on_submit_password;
+    let on_native_prompt = handlers.on_native_prompt;
+    let on_cancel_elevation = handlers.on_cancel_elevation;
 
-    let mut container = col().gap(10.0).child(
-        col()
-            .key("dev-caches-summary")
-            .role("region")
-            .label(summary_label.clone())
-            .w_full()
-            .padding(12.0)
-            .radius(radius::MD)
-            .fill(t.card)
-            .border(1.0, t.card_border)
-            .child(
-                text(summary_label)
-                    .key("dev-caches-summary-text")
-                    .font(type_::BODY)
-                    .color(t.text),
-            ),
-    );
-
-    if items.is_empty() {
-        return container.child(
-            text("No developer cache items scanned yet.")
-                .key("dev-caches-empty")
-                .font(type_::BODY)
-                .color(t.text_secondary),
-        );
-    }
-
-    for (idx, item) in items.iter().enumerate() {
-        let activity_tag = format_activity(item.activity.as_ref());
-        let meta = format!(
-            "{:?} • [{}] • {}",
-            item.category,
-            activity_tag,
-            format_bytes(item.size_bytes)
-        );
-        let row_label = format!("{} ({meta})", item.label);
-        container = container.child(
+    let mut preview_col = col().key("elevation-targets").w_full().gap(6.0);
+    for (idx, (item, plan)) in prompt.elevated_items.iter().enumerate() {
+        let cmd_preview = if prompt.password_supported {
+            format!(
+                "{} — target: `{}` (native: `{}`)",
+                item.label,
+                plan.display_target_command(),
+                plan.display_command()
+            )
+        } else {
+            format!("{} — command: `{}`", item.label, plan.display_command())
+        };
+        preview_col = preview_col.child(
             col()
-                .key(format!("dev-item-{idx}"))
-                .role("listitem")
-                .label(row_label)
+                .key(format!("elevation-target-{idx}"))
                 .w_full()
-                .padding(12.0)
+                .padding(10.0)
                 .gap(4.0)
                 .radius(radius::SM)
-                .fill(t.card)
+                .fill(t.control_track)
                 .border(1.0, t.card_border)
                 .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .child(
-                            text(item.label.clone())
-                                .key(format!("dev-item-{idx}-label"))
-                                .font(type_::BODY)
-                                .color(t.text),
-                        )
-                        .child(
-                            text(meta)
-                                .key(format!("dev-item-{idx}-meta"))
-                                .font(type_::LABEL)
-                                .color(t.text_secondary),
-                        ),
+                    text(plan.description.clone())
+                        .key(format!("elevation-target-{idx}-desc"))
+                        .font(type_::LABEL)
+                        .color(t.text)
+                        .wrap(),
                 )
                 .child(
-                    text(item.path.to_string_lossy().into_owned())
-                        .key(format!("dev-item-{idx}-path"))
+                    text(cmd_preview)
+                        .key(format!("elevation-target-{idx}-cmd"))
                         .font(type_::MONO_CAPTION)
                         .color(t.text_secondary)
                         .wrap(),
@@ -807,7 +1484,135 @@ fn render_dev_caches(state: &GuiState, t: Theme) -> El {
         );
     }
 
-    container
+    let mut dialog = col()
+        .key("elevation-modal")
+        .role("dialog")
+        .label("Administrator Elevation Required")
+        .w(540.0)
+        .max_w(600.0)
+        .padding(20.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, accent)
+        .modal(!prompt.submitting, move |s: &mut S| on_cancel_elevation(s))
+        .child(
+            text("Administrator Elevation Required")
+                .key("elevation-modal-title")
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(format!(
+                "{} item(s) selected ({} require admin privileges) • Mode: {:?}",
+                prompt.items.len(),
+                prompt.elevated_items.len(),
+                prompt.mode
+            ))
+            .key("elevation-modal-subtitle")
+            .font(type_::LABEL)
+            .color(t.text_secondary)
+            .wrap(),
+        )
+        .child(preview_col);
+
+    if prompt.password_supported
+        && let Some(field) = password_field
+    {
+        dialog = dialog.child(field);
+    }
+
+    if let Some(err) = &prompt.error {
+        dialog = dialog.child(
+            text(err.clone())
+                .key("elevation-error")
+                .role("alert")
+                .label(err.clone())
+                .font(type_::LABEL)
+                .color(tok::accent(2, true))
+                .wrap(),
+        );
+    }
+
+    let mut actions = row()
+        .key("elevation-actions")
+        .w_full()
+        .justify_end()
+        .gap(8.0);
+    if prompt.password_supported {
+        let submit_label = if prompt.submitting {
+            "Authenticating..."
+        } else {
+            "Authenticate & Clean"
+        };
+        actions = actions.child(
+            row()
+                .key("elevation-submit-password")
+                .role("button")
+                .label(submit_label)
+                .focusable(true)
+                .h(34.0)
+                .px(14.0)
+                .center_y()
+                .radius(radius::SM)
+                .fill(accent.alpha(0.26))
+                .border(1.0, accent)
+                .hover_fill(accent.alpha(0.36))
+                .on_press(move |s: &mut S| on_submit_password(s))
+                .child(
+                    text(submit_label)
+                        .key("elevation-submit-password-label")
+                        .font(type_::LABEL)
+                        .color(t.text),
+                ),
+        );
+    }
+
+    actions = actions
+        .child(
+            row()
+                .key("elevation-native-prompt")
+                .role("button")
+                .label("Use Native OS Prompt")
+                .focusable(true)
+                .h(34.0)
+                .px(14.0)
+                .center_y()
+                .radius(radius::SM)
+                .fill(t.control_track)
+                .border(1.0, t.card_border)
+                .hover_fill(t.hover)
+                .on_press(move |s: &mut S| on_native_prompt(s))
+                .child(
+                    text("Use Native OS Prompt")
+                        .key("elevation-native-prompt-label")
+                        .font(type_::LABEL)
+                        .color(t.text),
+                ),
+        )
+        .child(
+            row()
+                .key("elevation-cancel")
+                .role("button")
+                .label("Cancel")
+                .focusable(true)
+                .h(34.0)
+                .px(14.0)
+                .center_y()
+                .radius(radius::SM)
+                .fill(t.control_track)
+                .border(1.0, t.card_border)
+                .hover_fill(t.hover)
+                .on_press(move |s: &mut S| on_cancel_elevation(s))
+                .child(
+                    text("Cancel")
+                        .key("elevation-cancel-label")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        );
+
+    dialog.child(actions)
 }
 
 fn render_monitor(state: &GuiState, t: Theme) -> El {
@@ -1182,6 +1987,655 @@ fn render_junk_radar(state: &GuiState, t: Theme) -> El {
         .child(dirs_col)
 }
 
+fn render_disk<S: 'static>(
+    state: &GuiState,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> El {
+    let selected_items = state.selected_large_file_clean_items();
+    let selected_bytes: u64 = selected_items
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+    let tree_summary = match &state.disk_tree {
+        Some(tree) => format!(
+            "Root {} ({}) • {} large files (>= {} MiB) • {} selected ({})",
+            tree.path.to_string_lossy(),
+            format_bytes(tree.size_bytes),
+            state.large_files.len(),
+            state.large_min_size_mb,
+            selected_items.len(),
+            format_bytes(selected_bytes)
+        ),
+        None => format!(
+            "Disk not scanned yet • {} large files (>= {} MiB) • {} selected ({})",
+            state.large_files.len(),
+            state.large_min_size_mb,
+            selected_items.len(),
+            format_bytes(selected_bytes)
+        ),
+    };
+
+    let on_set_large_threshold = handlers.on_set_large_threshold;
+    let on_clean_section = handlers.on_clean_section;
+    let on_toggle_large_file = handlers.on_toggle_large_file;
+
+    let mut threshold_row = row().key("disk-thresholds").center_y().gap(6.0);
+    for mb in GUI_LARGE_FILE_THRESHOLDS_MB {
+        let active = state.large_min_size_mb == mb;
+        let btn_label = if mb == 1024 {
+            ">= 1 GiB".to_string()
+        } else {
+            format!(">= {mb} MiB")
+        };
+        threshold_row = threshold_row.child(
+            row()
+                .key(format!("disk-threshold-{mb}"))
+                .role("button")
+                .label(format!("Minimum size {mb} MiB"))
+                .focusable(true)
+                .h(28.0)
+                .px(10.0)
+                .center_y()
+                .radius(radius::SM)
+                .fill(if active {
+                    accent.alpha(0.22)
+                } else {
+                    t.control_track
+                })
+                .border(1.0, if active { accent } else { t.card_border })
+                .hover_fill(t.hover)
+                .on_press(move |s: &mut S| on_set_large_threshold(s, mb))
+                .child(
+                    text(btn_label)
+                        .key(format!("disk-threshold-{mb}-label"))
+                        .font(type_::LABEL)
+                        .color(if active { t.text } else { t.text_secondary }),
+                ),
+        );
+    }
+
+    let trash_btn = row()
+        .key("disk-clean-large-btn")
+        .role("button")
+        .label("Trash Selected")
+        .focusable(true)
+        .h(30.0)
+        .px(12.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(accent.alpha(0.22))
+        .border(1.0, accent)
+        .hover_fill(accent.alpha(0.32))
+        .on_press(move |s: &mut S| on_clean_section(s, GuiSection::Disk))
+        .child(
+            text("Trash Selected")
+                .key("disk-clean-large-btn-label")
+                .font(type_::LABEL)
+                .color(t.text),
+        );
+
+    let summary_card = col()
+        .key("disk-summary")
+        .role("region")
+        .label(tree_summary.clone())
+        .w_full()
+        .padding(12.0)
+        .gap(10.0)
+        .radius(radius::MD)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    text(tree_summary)
+                        .key("disk-summary-text")
+                        .font(type_::BODY)
+                        .color(t.text)
+                        .wrap(),
+                )
+                .child(trash_btn),
+        )
+        .child(threshold_row);
+
+    let mut container = col().gap(12.0).child(summary_card);
+
+    if let Some(clean) = &state.clean_summary {
+        let clean_msg = format!(
+            "Last Clean ({:?}): {} freed ({} ok, {} skipped, {} failed)",
+            clean.mode,
+            format_bytes(clean.freed_bytes),
+            clean.succeeded_count,
+            clean.skipped_count,
+            clean.failed_count
+        );
+        container = container.child(
+            col()
+                .key("disk-clean-result")
+                .role("status")
+                .label(clean_msg.clone())
+                .w_full()
+                .padding(10.0)
+                .radius(radius::SM)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(
+                    text(clean_msg)
+                        .key("disk-clean-result-text")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        );
+    }
+
+    if state.disk_tree.is_none() && state.large_files.is_empty() {
+        return container.child(
+            text("No disk scan results yet.")
+                .key("disk-empty")
+                .font(type_::BODY)
+                .color(t.text_secondary),
+        );
+    }
+
+    let mut large_col = col().key("disk-large-files").w_full().gap(6.0).child(
+        text(format!("Large Files (>= {} MiB)", state.large_min_size_mb))
+            .key("disk-large-files-title")
+            .font(type_::SECTION)
+            .color(t.text),
+    );
+
+    if state.large_files.is_empty() {
+        large_col = large_col.child(
+            text("No files match the current size threshold.")
+                .key("disk-large-empty")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    } else {
+        for (idx, entry) in state.large_files.iter().enumerate() {
+            let selected = state.is_large_file_selected(&entry.path);
+            let check = if selected { "[x]" } else { "[ ]" };
+            let file_name = entry
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entry.path.to_string_lossy().into_owned());
+            let title = format!("{check} {file_name}");
+            let meta = format!("{} • {}d", format_bytes(entry.size_bytes), entry.age_days);
+            let path_text = entry.path.to_string_lossy().into_owned();
+            let a11y = format!("{title} ({meta}) {path_text}");
+            let toggle_path = entry.path.clone();
+
+            large_col = large_col.child(
+                col()
+                    .key(format!("large-file-{idx}"))
+                    .role("listitem")
+                    .label(a11y)
+                    .focusable(true)
+                    .w_full()
+                    .padding(10.0)
+                    .gap(4.0)
+                    .radius(radius::SM)
+                    .fill(if selected { accent.alpha(0.08) } else { t.card })
+                    .border(1.0, if selected { accent } else { t.card_border })
+                    .hover_fill(t.hover)
+                    .on_press(move |s: &mut S| on_toggle_large_file(s, toggle_path.clone()))
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .center_y()
+                            .gap(8.0)
+                            .child(
+                                text(title)
+                                    .key(format!("large-file-{idx}-label"))
+                                    .font(type_::BODY)
+                                    .color(t.text),
+                            )
+                            .child(
+                                text(meta)
+                                    .key(format!("large-file-{idx}-meta"))
+                                    .font(type_::LABEL)
+                                    .color(t.text_secondary),
+                            ),
+                    )
+                    .child(
+                        text(path_text)
+                            .key(format!("large-file-{idx}-path"))
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    ),
+            );
+        }
+    }
+    container = container.child(large_col);
+
+    if let Some(tree) = &state.disk_tree {
+        let mut dirs_col = col().key("disk-tree-dirs").w_full().gap(6.0).child(
+            text(format!(
+                "Top Directories ({}, {} files, {} dirs)",
+                format_bytes(tree.size_bytes),
+                tree.file_count,
+                tree.dir_count
+            ))
+            .key("disk-tree-dirs-title")
+            .font(type_::SECTION)
+            .color(t.text),
+        );
+        for (idx, child) in tree.children.iter().take(15).enumerate() {
+            let line = format!(
+                "{} — {} ({} files, {} dirs) • {}",
+                child.name,
+                format_bytes(child.size_bytes),
+                child.file_count,
+                child.dir_count,
+                child.path.to_string_lossy()
+            );
+            dirs_col = dirs_col.child(
+                col()
+                    .key(format!("disk-tree-dir-{idx}"))
+                    .role("listitem")
+                    .label(line.clone())
+                    .w_full()
+                    .padding(10.0)
+                    .radius(radius::SM)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .child(
+                        text(line)
+                            .key(format!("disk-tree-dir-{idx}-text"))
+                            .font(type_::LABEL)
+                            .color(t.text)
+                            .wrap(),
+                    ),
+            );
+        }
+        container = container.child(dirs_col);
+    }
+
+    container
+}
+
+fn render_logs<S: 'static>(
+    state: &GuiState,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> El {
+    let counts = state.diagnostic_counts();
+    let summary_label = format!(
+        "Errors: {} • Warnings: {} • Info: {}",
+        counts.errors, counts.warnings, counts.infos
+    );
+
+    let on_set_log_filter = handlers.on_set_log_filter;
+    let on_select_log = handlers.on_select_log;
+    let on_clear_logs = handlers.on_clear_logs;
+
+    let filter_specs = [
+        (GuiLogFilter::All, "log-filter-all", "All"),
+        (GuiLogFilter::Errors, "log-filter-errors", "Errors"),
+        (GuiLogFilter::Warnings, "log-filter-warnings", "Warnings"),
+    ];
+
+    let mut controls_row = row().key("logs-controls").center_y().gap(6.0);
+    for (filter, key_name, label) in filter_specs {
+        let active = state.log_filter == filter;
+        controls_row = controls_row.child(
+            row()
+                .key(key_name)
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .h(28.0)
+                .px(10.0)
+                .center_y()
+                .radius(radius::SM)
+                .fill(if active {
+                    accent.alpha(0.22)
+                } else {
+                    t.control_track
+                })
+                .border(1.0, if active { accent } else { t.card_border })
+                .hover_fill(t.hover)
+                .on_press(move |s: &mut S| on_set_log_filter(s, filter))
+                .child(
+                    text(label)
+                        .key(format!("{key_name}-label"))
+                        .font(type_::LABEL)
+                        .color(if active { t.text } else { t.text_secondary }),
+                ),
+        );
+    }
+
+    let clear_btn = row()
+        .key("log-clear-btn")
+        .role("button")
+        .label("Clear")
+        .focusable(true)
+        .h(28.0)
+        .px(12.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(t.control_track)
+        .border(1.0, t.card_border)
+        .hover_fill(t.hover)
+        .on_press(move |s: &mut S| on_clear_logs(s))
+        .child(
+            text("Clear")
+                .key("log-clear-btn-label")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+
+    let summary_card = row()
+        .key("logs-summary")
+        .role("region")
+        .label(summary_label.clone())
+        .w_full()
+        .justify_between()
+        .center_y()
+        .gap(12.0)
+        .padding(12.0)
+        .radius(radius::MD)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(
+            text(summary_label)
+                .key("logs-summary-text")
+                .font(type_::BODY)
+                .color(t.text),
+        )
+        .child(controls_row.child(clear_btn));
+
+    let filtered = state.filtered_diagnostics();
+    let mut entries_col = col()
+        .key("log-entries")
+        .w_full()
+        .max_h(340.0)
+        .gap(6.0)
+        .scroll(ScrollSpec::default());
+
+    if filtered.is_empty() {
+        entries_col = entries_col.child(
+            text("No diagnostic entries match the active filter.")
+                .key("logs-empty")
+                .font(type_::BODY)
+                .color(t.text_secondary),
+        );
+    } else {
+        for (idx, entry) in filtered.iter().enumerate() {
+            let level_color = diagnostic_level_color(entry.level, t);
+            let selected = state.selected_log_id == Some(entry.id);
+            let ts = entry.timestamp.format("%Y-%m-%d %H:%M:%S UTC");
+            let header = format!("[{}] {} • {}", entry.level.as_str(), ts, entry.source);
+            let a11y = format!("{header} — {}", entry.message);
+            let entry_id = entry.id;
+
+            entries_col = entries_col.child(
+                col()
+                    .key(format!("log-entry-{idx}"))
+                    .role("listitem")
+                    .label(a11y)
+                    .focusable(true)
+                    .w_full()
+                    .padding(10.0)
+                    .gap(4.0)
+                    .radius(radius::SM)
+                    .fill(if selected { accent.alpha(0.1) } else { t.card })
+                    .border(1.0, if selected { accent } else { t.card_border })
+                    .hover_fill(t.hover)
+                    .on_press(move |s: &mut S| on_select_log(s, entry_id))
+                    .child(
+                        text(header)
+                            .key(format!("log-entry-{idx}-header"))
+                            .font(type_::LABEL)
+                            .color(level_color),
+                    )
+                    .child(
+                        text(entry.message.clone())
+                            .key(format!("log-entry-{idx}-msg"))
+                            .font(type_::BODY)
+                            .color(t.text)
+                            .wrap(),
+                    ),
+            );
+        }
+    }
+
+    let selected_entry = state
+        .selected_log_id
+        .and_then(|id| {
+            filtered
+                .iter()
+                .copied()
+                .find(|entry| entry.id == id)
+                .or_else(|| state.diagnostic_logs.iter().find(|entry| entry.id == id))
+        })
+        .or_else(|| filtered.first().copied());
+
+    let detail_panel = match selected_entry {
+        Some(entry) => {
+            let bug_report = format_bug_report(entry, &state.profile);
+            let mut panel = col()
+                .key("log-detail-panel")
+                .role("region")
+                .label(format!("Diagnostic details: {}", entry.message))
+                .w_full()
+                .padding(12.0)
+                .gap(8.0)
+                .radius(radius::MD)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(
+                    text(format!(
+                        "[{}] {} • {}",
+                        entry.level.as_str(),
+                        entry.timestamp.to_rfc3339(),
+                        entry.source
+                    ))
+                    .key("log-detail-meta")
+                    .font(type_::LABEL)
+                    .color(diagnostic_level_color(entry.level, t))
+                    .wrap(),
+                )
+                .child(
+                    text(entry.message.clone())
+                        .key("log-detail-message")
+                        .font(type_::BODY)
+                        .color(t.text)
+                        .wrap(),
+                );
+            if let Some(detail) = &entry.detail {
+                panel = panel.child(
+                    text(detail.clone())
+                        .key("log-detail-body")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .wrap(),
+                );
+            }
+            panel.child(
+                col()
+                    .key("log-bug-report-preview")
+                    .w_full()
+                    .padding(10.0)
+                    .gap(4.0)
+                    .radius(radius::SM)
+                    .fill(t.control_track)
+                    .border(1.0, t.card_border)
+                    .child(
+                        text("Bug Report Preview")
+                            .key("log-bug-report-title")
+                            .font(type_::LABEL)
+                            .color(t.text),
+                    )
+                    .child(
+                        text(bug_report)
+                            .key("log-bug-report-text")
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    ),
+            )
+        }
+        None => col()
+            .key("log-detail-panel")
+            .role("region")
+            .label("Diagnostic details")
+            .w_full()
+            .padding(12.0)
+            .radius(radius::MD)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .child(
+                text("Select a log entry to inspect full details and bug-report preview.")
+                    .key("log-detail-placeholder")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            ),
+    };
+
+    col()
+        .gap(12.0)
+        .child(summary_card)
+        .child(entries_col)
+        .child(detail_panel)
+}
+
+fn render_toast_stack<S: 'static>(
+    state: &GuiState,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> Option<El> {
+    if state.toasts.is_empty() {
+        return None;
+    }
+
+    let on_dismiss_toast = handlers.on_dismiss_toast;
+    let on_open_logs_from_toast = handlers.on_open_logs_from_toast;
+
+    let mut stack = col()
+        .key("toast-stack")
+        .role("region")
+        .label("Notifications")
+        .pin(None, Some(16.0), Some(16.0), None)
+        .w(380.0)
+        .gap(8.0);
+
+    for toast in state.toasts.iter().rev().take(3) {
+        let level_color = match toast.level {
+            GuiToastLevel::Error => tok::accent(2, true),
+            GuiToastLevel::Warn => tok::accent(3, true),
+            GuiToastLevel::Success => tok::accent(1, true),
+            GuiToastLevel::Info => accent,
+        };
+        let title = if toast.repeat_count > 1 {
+            format!("{} (x{})", toast.source, toast.repeat_count)
+        } else {
+            toast.source.clone()
+        };
+        let toast_id = toast.id;
+
+        let mut actions = row().center_y().gap(6.0);
+        if toast.level == GuiToastLevel::Error {
+            actions = actions.child(
+                row()
+                    .key(format!("toast-open-logs-{toast_id}"))
+                    .role("button")
+                    .label("Open Logs")
+                    .focusable(true)
+                    .h(24.0)
+                    .px(8.0)
+                    .center_y()
+                    .radius(radius::SM)
+                    .fill(level_color.alpha(0.2))
+                    .border(1.0, level_color)
+                    .hover_fill(level_color.alpha(0.32))
+                    .on_press(move |s: &mut S| on_open_logs_from_toast(s, toast_id))
+                    .child(
+                        text("Open Logs")
+                            .key(format!("toast-open-logs-{toast_id}-label"))
+                            .font(type_::LABEL)
+                            .color(t.text),
+                    ),
+            );
+        }
+        actions = actions.child(
+            row()
+                .key(format!("toast-dismiss-{toast_id}"))
+                .role("button")
+                .label("Dismiss")
+                .focusable(true)
+                .h(24.0)
+                .px(8.0)
+                .center_y()
+                .radius(radius::SM)
+                .fill(t.control_track)
+                .border(1.0, t.card_border)
+                .hover_fill(t.hover)
+                .on_press(move |s: &mut S| on_dismiss_toast(s, toast_id))
+                .child(
+                    text("×")
+                        .key(format!("toast-dismiss-{toast_id}-label"))
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        );
+
+        let a11y = format!("{title}: {}", toast.message);
+        stack = stack.child(
+            col()
+                .key(format!("toast-{toast_id}"))
+                .role("status")
+                .label(a11y)
+                .w_full()
+                .padding(12.0)
+                .gap(6.0)
+                .radius(radius::MD)
+                .fill(t.card)
+                .border(1.5, level_color)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            text(title)
+                                .key(format!("toast-{toast_id}-title"))
+                                .font(type_::LABEL)
+                                .color(level_color),
+                        )
+                        .child(actions),
+                )
+                .child(
+                    text(toast.message.clone())
+                        .key(format!("toast-{toast_id}-msg"))
+                        .font(type_::BODY)
+                        .color(t.text)
+                        .wrap(),
+                ),
+        );
+    }
+
+    Some(stack)
+}
+
+fn diagnostic_level_color(level: DiagnosticLevel, t: Theme) -> Color {
+    match level {
+        DiagnosticLevel::Error => tok::accent(2, true),
+        DiagnosticLevel::Warn => tok::accent(3, true),
+        DiagnosticLevel::Info => t.text,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1192,8 +2646,12 @@ mod tests {
         let latest_gen = Arc::new(AtomicU64::new(0));
         let coordinator = RefreshCoordinator::new(tx, Arc::clone(&latest_gen));
 
-        let g1 = coordinator.enqueue(GuiSection::Dashboard).expect("gen 1");
-        let g2 = coordinator.enqueue(GuiSection::Monitor).expect("gen 2");
+        let g1 = coordinator
+            .enqueue(GuiWorkerRequest::Refresh(GuiSection::Dashboard))
+            .expect("gen 1");
+        let g2 = coordinator
+            .enqueue(GuiWorkerRequest::Refresh(GuiSection::Monitor))
+            .expect("gen 2");
         assert_eq!(g1, 1);
         assert_eq!(g2, 2);
         assert_eq!(latest_gen.load(Ordering::SeqCst), 2);
@@ -1201,10 +2659,88 @@ mod tests {
         let r1 = rx.try_recv().expect("req 1");
         let r2 = rx.try_recv().expect("req 2");
         assert_eq!(r1.gen_id, 1);
-        assert_eq!(r1.section, GuiSection::Dashboard);
+        assert!(matches!(
+            r1.request,
+            GuiWorkerRequest::Refresh(GuiSection::Dashboard)
+        ));
         assert!(r1.cancel.is_cancelled());
         assert_eq!(r2.gen_id, 2);
-        assert_eq!(r2.section, GuiSection::Monitor);
+        assert!(matches!(
+            r2.request,
+            GuiWorkerRequest::Refresh(GuiSection::Monitor)
+        ));
         assert!(!r2.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn refresh_snapshot_preserves_open_elevation_prompt_and_error() {
+        let backend = broomie_core::MockCoreBackend::new();
+        let mut gui = GuiState::from_backend(&backend);
+        let snapshot = GuiState::from_backend(&backend);
+
+        gui.elevation_prompt = Some(GuiElevationPrompt {
+            items: Vec::new(),
+            elevated_items: Vec::new(),
+            mode: DeletionMode::Trash,
+            password_supported: true,
+            error: Some("Sorry, try again.".to_string()),
+            attempts: 1,
+            submitting: true,
+        });
+        gui.busy = true;
+        gui.status_message = "Authenticating elevation...".to_string();
+
+        // Stale refresh (is_latest == false) must not wipe prompt, error, busy, or status_message.
+        apply_refresh_snapshot(&mut gui, snapshot, false);
+        let prompt = gui.elevation_prompt.as_ref().expect("prompt preserved");
+        assert_eq!(prompt.error.as_deref(), Some("Sorry, try again."));
+        assert_eq!(prompt.attempts, 1);
+        assert!(prompt.submitting);
+        assert!(gui.busy);
+        assert_eq!(gui.status_message, "Authenticating elevation...");
+    }
+
+    #[test]
+    fn refresh_snapshot_preserves_live_logs_toasts_filters_and_disk_selection() {
+        let backend = broomie_core::MockCoreBackend::new();
+        let mut gui = GuiState::from_backend(&backend);
+        gui.set_large_min_size_mb(500);
+        gui.set_log_filter(GuiLogFilter::Errors);
+        gui.select_log(999);
+        gui.push_toast(GuiToastLevel::Warn, "test", "live warning", None);
+        gui.apply_event(CoreEvent::Error("live error".to_string()));
+        let keep_path = PathBuf::from("/tmp/big.iso");
+        gui.toggle_large_file_selection(&keep_path);
+        gui.toggle_large_file_selection(&PathBuf::from("/tmp/vanished.iso"));
+
+        let mut snapshot = GuiState::from_backend(&backend);
+        snapshot.large_min_size_mb = 50;
+        snapshot.large_files = vec![broomie_core::analyzer::LargeFileEntry {
+            path: keep_path.clone(),
+            size_bytes: 600 * 1024 * 1024,
+            age_days: 10,
+            modified_at: chrono::Utc::now(),
+        }];
+        snapshot.diagnostic_logs = vec![DiagnosticEntry {
+            id: 42,
+            timestamp: chrono::Utc::now(),
+            level: DiagnosticLevel::Warn,
+            source: "historical".to_string(),
+            message: "old warning".to_string(),
+            detail: None,
+        }];
+        snapshot.status_message = "Refreshed".to_string();
+
+        apply_refresh_snapshot(&mut gui, snapshot, true);
+
+        assert_eq!(gui.large_min_size_mb, 500);
+        assert_eq!(gui.log_filter, GuiLogFilter::Errors);
+        assert_eq!(gui.selected_log_id, Some(999));
+        assert_eq!(gui.toasts.len(), 2);
+        assert!(gui.is_large_file_selected(&keep_path));
+        assert!(!gui.is_large_file_selected(&PathBuf::from("/tmp/vanished.iso")));
+        assert_eq!(gui.diagnostic_logs.len(), 2);
+        assert!(!gui.busy);
+        assert_eq!(gui.status_message, "Refreshed");
     }
 }

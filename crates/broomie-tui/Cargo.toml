@@ -23,6 +23,7 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 tui-input = { workspace = true }
 tui-tree-widget = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

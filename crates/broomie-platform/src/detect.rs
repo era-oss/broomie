@@ -297,6 +297,11 @@ impl PlatformProfile {
     pub fn preferred_elevation(&self) -> Option<ElevationTool> {
         self.elevation_tools.first().copied()
     }
+
+    /// Returns `true` if password-authenticated `sudo -S` elevation is available on this host.
+    pub fn supports_password_elevation(&self) -> bool {
+        self.elevation_tools.contains(&ElevationTool::Sudo)
+    }
 }
 
 fn unquote_os_release(val: &str) -> &str {

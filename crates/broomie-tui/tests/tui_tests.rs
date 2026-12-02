@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use broomie_core::monitor::{AgentNode, AgentRole, AgentState, AgentTreeSnapshot, ReapAction};
 use broomie_core::{CoreBackend, CoreCommand, Language, MockCoreBackend, ScanProfile, ThemeKind};
 use broomie_tui::{
-    Action, AppState, ConfirmAction, ConfirmModal, DiskSubView, ElevationModal, RadarSubView,
-    StatusLevel, TabId, TerminalGuard, TerminalOps, ToolsSubView, TuiEffect, TuiError,
-    map_key_event, map_mouse_event, render_app, suspend_for_elevation_with_runner,
+    Action, AppState, ConfirmAction, ConfirmModal, DiskSubView, ElevationModal,
+    LARGE_FILE_THRESHOLDS_MB, LogFilter, RadarSubView, StatusLevel, TabId, TerminalGuard,
+    TerminalOps, ToolsSubView, TuiEffect, TuiError, map_key_event, map_mouse_event, render_app,
+    suspend_for_elevation_with_runner,
 };
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -139,6 +140,7 @@ async fn render_all_eight_tabs_and_subviews_without_panics() {
     assert!(txt.contains("Empty Dirs: 1"));
 
     // 5. Monitor
+    state.dismiss_toasts();
     state.active_tab = TabId::Monitor;
     let (_buf, txt) = draw_to_string(&mut state, 130, 38);
     assert!(txt.contains("23.5%"));
@@ -178,6 +180,19 @@ async fn render_all_eight_tabs_and_subviews_without_panics() {
     let (_buf, txt) = draw_to_string(&mut state, 130, 38);
     assert!(txt.contains("Adaptive"));
     assert!(txt.contains("14 days"));
+
+    // 9. Logs
+    dispatch_into_state(
+        &_backend,
+        &mut state,
+        CoreCommand::ListDiagnosticLogs { limit: 200 },
+    )
+    .await;
+    state.active_tab = TabId::Logs;
+    let (_buf, txt) = draw_to_string(&mut state, 130, 38);
+    assert!(txt.contains("Errors:"));
+    assert!(txt.contains("Warnings:"));
+    assert!(txt.contains("broomie_core::safety"));
 }
 
 #[tokio::test]
@@ -208,7 +223,7 @@ async fn render_all_modals_and_overlays() {
     assert!(txt.contains("Move 2 selected item(s) to Trash?"));
     state.confirm_modal = None;
 
-    // ElevationModal
+    // ElevationModal (Password mode + Options mode)
     let locked_item = state
         .scan_summary
         .as_ref()
@@ -219,15 +234,15 @@ async fn render_all_modals_and_overlays() {
         .unwrap()
         .clone();
     let plan = locked_item.requires_elevation.clone().unwrap();
-    state.elevation_modal = Some(ElevationModal {
-        item: locked_item,
-        plan,
-    });
+    state.elevation_modal = Some(ElevationModal::for_single(locked_item, plan, true));
     let (_buf, txt) = draw_to_string(&mut state, 120, 38);
     assert!(txt.contains("Elevation Required"));
-    assert!(txt.contains("[e] Elevate & Run"));
-    assert!(txt.contains("[y] Copy Command"));
+    assert!(txt.contains("Admin Password"));
     assert!(txt.contains("journalctl"));
+    state.elevation_modal.as_mut().unwrap().entering_password = false;
+    let (_buf, txt_opts) = draw_to_string(&mut state, 120, 38);
+    assert!(txt_opts.contains("[e] Elevate & Run"));
+    assert!(txt_opts.contains("[y] Copy Command"));
 }
 
 #[tokio::test]
@@ -284,13 +299,26 @@ async fn key_and_mouse_actions_drive_state_and_headless_clipboard_fallback() {
     state.apply_action(Action::MoveDown);
     assert_eq!(state.cleaner_selected, 1);
 
-    // Item 1 in MockCoreBackend cleaner_items is journalctl (requires_elevation = Some), so Space opens ElevationModal!
+    // Item 1 in MockCoreBackend cleaner_items is journalctl (requires_elevation = Some):
+    // Space toggles selection for batch cleaning, while `e` opens ElevationModal directly!
+    let journal_id = state.cleaner_items()[1].id.clone();
     let key_space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
     assert_eq!(map_key_event(key_space, &state), Action::ToggleSelect);
     state.apply_action(Action::ToggleSelect);
+    assert!(state.selected_item_ids.contains(&journal_id));
+    assert!(state.elevation_modal.is_none());
+    state.apply_action(Action::ToggleSelect);
+    assert!(!state.selected_item_ids.contains(&journal_id));
+
+    let key_e = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE);
+    assert_eq!(map_key_event(key_e, &state), Action::OpenElevationModal);
+    state.apply_action(Action::OpenElevationModal);
     assert!(state.elevation_modal.is_some());
 
-    // Pressing `y` inside ElevationModal triggers CopyElevationCmd
+    // Pressing `Tab` switches to Options mode, then `y` triggers CopyElevationCmd
+    let key_tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(map_key_event(key_tab, &state), Action::ToggleElevationMode);
+    state.apply_action(Action::ToggleElevationMode);
     let key_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
     assert_eq!(map_key_event(key_y, &state), Action::CopyElevationCmd);
     let effects = state.apply_action(Action::CopyElevationCmd);
@@ -830,6 +858,9 @@ async fn select_safe_scoped_respects_docker_full_prune_and_dev_elevation_modal()
             ],
             description: "Clean locked dev cache".to_string(),
             requires_tty: true,
+            target_program: "rm".to_string(),
+            target_args: vec!["-rf".to_string(), "/var/lib/locked-dev".to_string()],
+            supports_password_stdin: true,
         }),
         active_pids: Vec::new(),
         activity: None,
@@ -855,7 +886,7 @@ async fn select_safe_scoped_respects_docker_full_prune_and_dev_elevation_modal()
     assert!(!state.selected_item_ids.contains(DOCKER_BUILDER_PRUNE_ID));
     assert!(!state.selected_item_ids.contains("sys.tmp"));
 
-    // Pressing Space on elevation-locked DevCaches item opens ElevationModal
+    // Pressing Space on elevation-locked DevCaches item toggles selection; pressing `e` opens ElevationModal
     let locked_idx = state
         .dev_items()
         .iter()
@@ -863,8 +894,10 @@ async fn select_safe_scoped_respects_docker_full_prune_and_dev_elevation_modal()
         .unwrap();
     state.dev_selected = locked_idx;
     state.apply_action(Action::ToggleSelect);
+    assert!(state.selected_item_ids.contains("dev.locked"));
+    assert!(state.elevation_modal.is_none());
+    state.apply_action(Action::OpenElevationModal);
     assert!(state.elevation_modal.is_some());
-    assert!(!state.selected_item_ids.contains("dev.locked"));
     state.elevation_modal = None;
 
     // TriggerClean (`c`) on Monitor tab is rejected cleanly without touching Cleaner items
@@ -905,12 +938,12 @@ async fn concurrent_busy_ops_clamped_shrink_mouse_scroll_and_80_col_tabs() {
     ));
     state.confirm_modal = None;
 
-    // 3. 80-col terminal renders all 8 clickable tabs within bounds
+    // 3. 80-col terminal renders all 9 clickable tabs within bounds
     let (_buf, _txt) = draw_to_string(&mut state, 80, 24);
-    assert_eq!(state.tab_bar_areas.len(), 8);
+    assert_eq!(state.tab_bar_areas.len(), 9);
     assert!(
         state.tab_bar_areas.iter().all(|(_, r)| r.x + r.width <= 80),
-        "all 8 tabs must fit within 80 columns"
+        "all 9 tabs must fit within 80 columns"
     );
 
     // 4. Scrolled list hit-testing & modal click isolation
@@ -988,4 +1021,908 @@ async fn concurrent_busy_ops_clamped_shrink_mouse_scroll_and_80_col_tabs() {
         a.name.to_ascii_lowercase().contains("vscode")
             || a.identifier.to_ascii_lowercase().contains("vscode")
     }));
+}
+
+#[tokio::test]
+async fn elevation_password_masking_and_shortcut_isolation() {
+    let (_backend, mut state) = populated_mock_state().await;
+    state.apply_action(Action::SelectTab(TabId::Cleaner));
+    let journal_idx = state
+        .cleaner_items()
+        .iter()
+        .position(|i| i.requires_elevation.is_some())
+        .unwrap();
+    state.cleaner_selected = journal_idx;
+    state.apply_action(Action::OpenElevationModal);
+
+    let modal = state.elevation_modal.as_ref().unwrap();
+    assert!(modal.password_supported);
+    assert!(modal.entering_password);
+
+    // Every shortcut char ('e', 'y', 'q', '?', '1') must enter the password buffer instead of firing shortcuts
+    let typed = "eyq?1!abc";
+    for ch in typed.chars() {
+        let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        let action = map_key_event(key, &state);
+        assert!(matches!(action, Action::InputEvent(_)));
+        let effects = state.apply_action(action);
+        assert!(effects.is_empty());
+    }
+
+    assert!(!state.show_help);
+    assert_eq!(state.active_tab, TabId::Cleaner);
+    let modal = state.elevation_modal.as_ref().unwrap();
+    assert_eq!(modal.password.as_str(), typed);
+
+    // Debug output must never leak the plaintext password
+    let dbg = format!("{modal:?}");
+    assert!(!dbg.contains(typed));
+    assert!(dbg.contains("[REDACTED]"));
+
+    // Render and verify bullet masking + zero plaintext leak
+    let (_buf, txt) = draw_to_string(&mut state, 120, 38);
+    assert!(txt.contains("•••••••••"));
+    assert!(!txt.contains(typed));
+
+    // Backspace pops last char
+    let bs = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+    state.apply_action(map_key_event(bs, &state));
+    assert_eq!(
+        state.elevation_modal.as_ref().unwrap().password.as_str(),
+        "eyq?1!ab"
+    );
+
+    // Ctrl+U clears the password buffer
+    let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    state.apply_action(map_key_event(ctrl_u, &state));
+    assert!(state.elevation_modal.as_ref().unwrap().password.is_empty());
+
+    // Esc closes modal cleanly
+    state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &state,
+    ));
+    assert!(state.elevation_modal.is_none());
+}
+
+#[tokio::test]
+async fn elevation_wrong_and_right_password_mixed_batch_flow() {
+    use broomie_core::BroomieError;
+    use broomie_core::platform::ElevationCredential;
+
+    let backend: Arc<dyn CoreBackend> =
+        Arc::new(MockCoreBackend::new().with_elevation_password("secret"));
+    let mut state = AppState::new(
+        backend.profile(),
+        backend.config(),
+        backend.paths(),
+        Some(TabId::Cleaner),
+    );
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::ScanCleaners {
+            profile: ScanProfile::Deep,
+            filter: None,
+            idle_days_override: None,
+            include_recent_projects: true,
+        },
+    )
+    .await;
+
+    // Clear default selections and verify `a` (SelectSafe) never selects elevated items
+    state.selected_item_ids.clear();
+    state.apply_action(Action::SelectSafe);
+    let locked_id = state
+        .cleaner_items()
+        .iter()
+        .find(|i| i.requires_elevation.is_some())
+        .unwrap()
+        .id
+        .clone();
+    let normal_id = state
+        .cleaner_items()
+        .iter()
+        .find(|i| i.requires_elevation.is_none())
+        .unwrap()
+        .id
+        .clone();
+    assert!(!state.selected_item_ids.contains(&locked_id));
+
+    // Explicitly select both the normal item and the elevated item with Space
+    state.selected_item_ids.clear();
+    let normal_idx = state
+        .cleaner_items()
+        .iter()
+        .position(|i| i.id == normal_id)
+        .unwrap();
+    let locked_idx = state
+        .cleaner_items()
+        .iter()
+        .position(|i| i.id == locked_id)
+        .unwrap();
+    state.cleaner_selected = normal_idx;
+    state.apply_action(Action::ToggleSelect);
+    state.cleaner_selected = locked_idx;
+    state.apply_action(Action::ToggleSelect);
+    assert!(state.selected_item_ids.contains(&normal_id));
+    assert!(state.selected_item_ids.contains(&locked_id));
+
+    // Render Cleaner list and verify both `[✓] ` and `[✓]🔒` + `[Admin]` appear
+    let (_buf, cleaner_txt) = draw_to_string(&mut state, 120, 36);
+    assert!(cleaner_txt.contains("[✓]🔒"));
+    assert!(cleaner_txt.contains("[Admin]"));
+
+    // TriggerClean -> ConfirmModal notes elevated count in EN & VI
+    state.apply_action(Action::TriggerClean);
+    let confirm = state.confirm_modal.as_ref().unwrap();
+    assert!(
+        confirm
+            .message
+            .contains("1 item(s) require admin elevation")
+    );
+
+    state.language = Language::Vi;
+    state.confirm_modal = None;
+    state.apply_action(Action::TriggerClean);
+    assert!(
+        state
+            .confirm_modal
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("1 mục cần quyền quản trị")
+    );
+    state.language = Language::En;
+
+    // Confirm opens ElevationModal for the mixed batch (normal + elevated)
+    let effects = state.apply_action(Action::Confirm);
+    assert!(effects.is_empty());
+    assert!(state.confirm_modal.is_none());
+    let modal = state.elevation_modal.as_ref().unwrap();
+    assert_eq!(modal.items.len(), 2);
+    assert_eq!(modal.elevated_items.len(), 1);
+    assert!(modal.password_supported);
+    assert!(modal.entering_password);
+
+    // Type wrong password & press Enter
+    for ch in "wrong".chars() {
+        let act = map_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &state);
+        state.apply_action(act);
+    }
+    let effects = state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &state,
+    ));
+    assert!(state.is_busy);
+    assert!(state.elevation_modal.as_ref().unwrap().submitting);
+    assert!(state.elevation_modal.as_ref().unwrap().password.is_empty());
+
+    // While submitting, normal keys are ignored while Ctrl+C still quits
+    assert_eq!(
+        map_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &state),
+        Action::Noop
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &state
+        ),
+        Action::Quit
+    );
+
+    let cmd = match effects.into_iter().next().unwrap() {
+        TuiEffect::DispatchCore(cmd) => cmd,
+        other => panic!("expected DispatchCore, got {other:?}"),
+    };
+    assert!(matches!(
+        &cmd,
+        CoreCommand::CleanItemsElevated {
+            credential: ElevationCredential::Password(_),
+            items,
+            ..
+        } if items.len() == 2
+    ));
+
+    // Execute wrong password against MockCoreBackend -> ElevationAuthFailed
+    let (tx, mut rx) = mpsc::channel(32);
+    let err = backend
+        .execute(cmd, tx, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BroomieError::ElevationAuthFailed(_)));
+    while let Ok(evt) = rx.try_recv() {
+        state.apply_event(evt);
+    }
+
+    assert!(!state.is_busy);
+    let modal = state.elevation_modal.as_ref().unwrap();
+    assert!(!modal.submitting);
+    assert_eq!(modal.attempts, 1);
+    assert!(modal.error_message.is_some());
+    assert!(modal.entering_password);
+    assert_eq!(
+        state.status_banner.as_ref().unwrap().level,
+        StatusLevel::Warning
+    );
+
+    // Render and confirm inline red error & attempt count show up
+    let (_buf, err_txt) = draw_to_string(&mut state, 120, 38);
+    assert!(err_txt.contains("Authentication failed"));
+    assert!(err_txt.contains("#1"));
+
+    // Now type the right password "secret" and submit
+    for ch in "secret".chars() {
+        let act = map_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &state);
+        state.apply_action(act);
+    }
+    let effects = state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &state,
+    ));
+    let cmd = match effects.into_iter().next().unwrap() {
+        TuiEffect::DispatchCore(cmd) => cmd,
+        other => panic!("expected DispatchCore, got {other:?}"),
+    };
+    dispatch_into_state(&backend, &mut state, cmd).await;
+
+    // Modal closed, both normal & elevated items pruned, success banner set
+    assert!(state.elevation_modal.is_none());
+    assert!(!state.is_busy);
+    assert!(!state.selected_item_ids.contains(&normal_id));
+    assert!(!state.selected_item_ids.contains(&locked_id));
+    assert!(!state.cleaner_items().iter().any(|i| i.id == normal_id));
+    assert!(!state.cleaner_items().iter().any(|i| i.id == locked_id));
+    assert_eq!(
+        state.status_banner.as_ref().unwrap().level,
+        StatusLevel::Success
+    );
+}
+
+#[tokio::test]
+async fn elevation_options_mode_tab_copy_native_and_windows_uac() {
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::platform::{
+        ElevationCredential, ElevationPlan, ElevationTool, OsKind, PrivilegeLevel,
+    };
+
+    // 1. Tab switches to Options mode -> `y` copies joined commands, `e` runs native elevation
+    let (backend, mut state) = populated_mock_state().await;
+    state.apply_action(Action::SelectTab(TabId::Cleaner));
+    let locked_item = (*state
+        .cleaner_items()
+        .iter()
+        .find(|i| i.requires_elevation.is_some())
+        .unwrap())
+    .clone();
+    let mut second_locked = locked_item.clone();
+    second_locked.id = "sys.second_locked".to_string();
+    second_locked.label = "Second Locked".to_string();
+    state.elevation_modal = Some(ElevationModal::for_batch(
+        vec![locked_item.clone(), second_locked],
+        broomie_core::DeletionMode::Trash,
+        true,
+    ));
+
+    // Switch Password -> Options via Tab
+    let tab_act = map_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &state);
+    assert_eq!(tab_act, Action::ToggleElevationMode);
+    state.apply_action(tab_act);
+    assert!(!state.elevation_modal.as_ref().unwrap().entering_password);
+
+    // `y` copies joined `&&` command
+    let y_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(y_act, Action::CopyElevationCmd);
+    let copy_effects = state.apply_action(y_act);
+    match &copy_effects[0] {
+        TuiEffect::CopyClipboard(cmd) => assert!(cmd.contains(" && ")),
+        other => panic!("expected CopyClipboard, got {other:?}"),
+    }
+
+    // `e` on multi-item batch dispatches CleanItemsElevated with NativePrompt
+    let e_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(e_act, Action::ExecuteElevation);
+    let exec_effects = state.apply_action(e_act);
+    let cmd = match exec_effects.into_iter().next().unwrap() {
+        TuiEffect::DispatchCore(cmd) => cmd,
+        other => panic!("expected DispatchCore, got {other:?}"),
+    };
+    assert!(matches!(
+        &cmd,
+        CoreCommand::CleanItemsElevated {
+            credential: ElevationCredential::NativePrompt,
+            ..
+        }
+    ));
+    dispatch_into_state(&backend, &mut state, cmd).await;
+    assert!(state.elevation_modal.is_none());
+
+    // Single-item TTY sudo plan in Options mode keeps TuiEffect::RunElevated
+    let mut sudo_profile = backend.profile();
+    sudo_profile.privilege = PrivilegeLevel::User;
+    sudo_profile.elevation_tools = vec![ElevationTool::Sudo];
+    let sudo_plan =
+        ElevationPlan::for_command(&sudo_profile, "journalctl", &["--vacuum-time=7d"], "Vacuum")
+            .unwrap();
+    assert!(sudo_plan.requires_tty);
+    state.elevation_modal = Some(ElevationModal::for_single(
+        locked_item.clone(),
+        sudo_plan,
+        true,
+    ));
+    state.apply_action(Action::ToggleElevationMode);
+    let tty_effects = state.apply_action(Action::ExecuteElevation);
+    assert!(matches!(
+        tty_effects.as_slice(),
+        [TuiEffect::RunElevated { .. }]
+    ));
+
+    // 2. Windows UAC / `password_supported == false` opens in Options mode without password box
+    let mut win_profile = backend.profile();
+    win_profile.os = OsKind::Windows {
+        build: "22631".to_string(),
+    };
+    win_profile.privilege = PrivilegeLevel::User;
+    win_profile.elevation_tools = vec![ElevationTool::WindowsUac];
+    assert!(!win_profile.supports_password_elevation());
+    let win_plan =
+        ElevationPlan::for_command(&win_profile, "cleanmgr", &[], "Disk cleanup").unwrap();
+    let win_item = CleanItem {
+        id: "win.cleanmgr".to_string(),
+        cleaner_id: "system.windows".to_string(),
+        label: "Windows Disk Cleanup".to_string(),
+        path: PathBuf::from("C:\\Windows\\Temp"),
+        allowed_root: None,
+        size_bytes: 2048,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "cleanmgr".to_string(),
+            args: Vec::new(),
+        },
+        selected_by_default: false,
+        requires_elevation: Some(win_plan),
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+
+    let mut win_state = AppState::new(
+        win_profile,
+        backend.config(),
+        backend.paths(),
+        Some(TabId::Cleaner),
+    );
+    win_state.scan_summary = Some(broomie_core::ScanSummary {
+        profile: ScanProfile::Quick,
+        items: vec![win_item],
+        total_bytes: 2048,
+        selected_bytes: 0,
+        duration_ms: 1,
+    });
+    win_state.apply_action(Action::OpenElevationModal);
+    let win_modal = win_state.elevation_modal.as_ref().unwrap();
+    assert!(!win_modal.password_supported);
+    assert!(!win_modal.entering_password);
+    // `p` and `Tab` do not switch into password mode when unsupported
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            &win_state
+        ),
+        Action::Noop
+    );
+    assert_eq!(
+        map_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &win_state),
+        Action::Noop
+    );
+
+    let (_buf, win_txt) = draw_to_string(&mut win_state, 120, 38);
+    assert!(!win_txt.contains("Admin Password"));
+    assert!(win_txt.contains("Native OS elevation prompt"));
+    assert!(win_txt.contains("[e] Elevate & Run"));
+
+    // 3. Password mode Ctrl+Y and Ctrl+E shortcuts, plus CoreEvent::Error unblocking submitting
+    state.apply_action(Action::SelectTab(TabId::Cleaner));
+    let plan3 = locked_item.requires_elevation.clone().unwrap();
+    state.elevation_modal = Some(ElevationModal::for_single(locked_item, plan3, true));
+    assert!(state.elevation_modal.is_some());
+    let ctrl_y = map_key_event(
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+        &state,
+    );
+    assert_eq!(ctrl_y, Action::CopyElevationCmd);
+    let ctrl_e = map_key_event(
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+        &state,
+    );
+    assert_eq!(ctrl_e, Action::ExecuteElevation);
+    let native_effects = state.apply_action(ctrl_e);
+    assert!(matches!(
+        native_effects.as_slice(),
+        [TuiEffect::DispatchCore(CoreCommand::CleanItemsElevated {
+            credential: ElevationCredential::NativePrompt,
+            ..
+        })]
+    ));
+    assert!(state.elevation_modal.as_ref().unwrap().submitting);
+    state.apply_event(broomie_core::CoreEvent::Error(
+        "pkexec dismissed".to_string(),
+    ));
+    let modal = state.elevation_modal.as_ref().unwrap();
+    assert!(!modal.submitting);
+    assert_eq!(modal.error_message.as_deref(), Some("pkexec dismissed"));
+
+    // Mouse clicks and wheel events cannot bypass an open elevation_modal.
+    let saved_tab = state.active_tab;
+    let saved_sel = state.cleaner_selected;
+    state.apply_action(Action::MouseClick(1, 1));
+    state.apply_action(Action::MouseScroll(1));
+    assert_eq!(state.active_tab, saved_tab);
+    assert_eq!(state.cleaner_selected, saved_sel);
+    assert!(state.elevation_modal.is_some());
+}
+
+#[tokio::test]
+async fn logs_tab_navigation_badge_filtering_search_copy_and_clear() {
+    use broomie_core::{DiagnosticEntry, DiagnosticLevel, global_diagnostics};
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.active_tab = TabId::Dashboard;
+
+    // Key '9' selects TabId::Logs, and command palette includes Logs/Clear/Dismiss entries
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::SelectTab(TabId::Logs)
+    );
+    state.apply_action(Action::OpenCommandPalette);
+    let palette_labels: Vec<&str> = state
+        .filtered_palette_commands()
+        .iter()
+        .map(|c| c.label)
+        .collect();
+    assert!(palette_labels.contains(&"Go to Error & Bug Logs"));
+    assert!(palette_labels.contains(&"Clear Error Logs"));
+    assert!(palette_labels.contains(&"Dismiss Toasts"));
+    state.command_palette = None;
+
+    // Push Info, Warn, and Error while on Dashboard -> only Error increments unread_error_count
+    state.push_diagnostic(
+        DiagnosticEntry {
+            id: 101,
+            timestamp: Utc::now(),
+            level: DiagnosticLevel::Info,
+            source: "broomie_tui::init".to_string(),
+            message: "startup info".to_string(),
+            detail: None,
+        },
+        true,
+    );
+    state.push_diagnostic(
+        DiagnosticEntry {
+            id: 102,
+            timestamp: Utc::now(),
+            level: DiagnosticLevel::Warn,
+            source: "broomie_cleaners::brew".to_string(),
+            message: "brew not found".to_string(),
+            detail: None,
+        },
+        true,
+    );
+    state.push_diagnostic(
+        DiagnosticEntry {
+            id: 103,
+            timestamp: Utc::now(),
+            level: DiagnosticLevel::Error,
+            source: "broomie_core::safety".to_string(),
+            message: "permission denied on /var/log/test".to_string(),
+            detail: Some("errno=EACCES".to_string()),
+        },
+        true,
+    );
+    assert_eq!(state.unread_error_count, 1);
+
+    // 80-col header renders red bold unread badge `9:Logs(1)`
+    let (buf, txt80) = draw_to_string(&mut state, 80, 24);
+    assert!(txt80.contains("9:Logs(1)"));
+    let logs_rect = state
+        .tab_bar_areas
+        .iter()
+        .find(|(t, _)| *t == TabId::Logs)
+        .unwrap()
+        .1;
+    assert_eq!(buf[(logs_rect.x, logs_rect.y)].fg, state.palette().danger);
+    assert!(
+        buf[(logs_rect.x, logs_rect.y)]
+            .modifier
+            .contains(ratatui::style::Modifier::BOLD)
+    );
+
+    // Switching to Tab 9 resets unread_error_count and dispatches ListDiagnosticLogs { limit: 200 }
+    let effects = state.apply_action(Action::SelectTab(TabId::Logs));
+    assert_eq!(state.active_tab, TabId::Logs);
+    assert_eq!(state.unread_error_count, 0);
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ListDiagnosticLogs { limit: 200 })
+    )));
+
+    // Historical logs merge without wiping live entries and without emitting historical toasts
+    let toasts_before = state.toasts.len();
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::ListDiagnosticLogs { limit: 200 },
+    )
+    .await;
+    assert_eq!(state.toasts.len(), toasts_before);
+    assert!(
+        state
+            .diagnostic_logs
+            .iter()
+            .any(|e| e.message == "permission denied on /var/log/test")
+    );
+    assert!(
+        state
+            .diagnostic_logs
+            .iter()
+            .any(|e| e.source == "broomie_cleaners::dev::docker")
+    );
+
+    // Filter cycling via `f` and `h`/`l`
+    assert_eq!(state.log_filter, LogFilter::All);
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::CycleLogFilter
+    );
+    state.apply_action(Action::CycleLogFilter);
+    assert_eq!(state.log_filter, LogFilter::Errors);
+    assert!(
+        state
+            .filtered_diagnostic_logs()
+            .iter()
+            .all(|e| e.level == DiagnosticLevel::Error)
+    );
+    state.apply_action(Action::MoveRight);
+    assert_eq!(state.log_filter, LogFilter::Warnings);
+    assert!(
+        state
+            .filtered_diagnostic_logs()
+            .iter()
+            .all(|e| e.level == DiagnosticLevel::Warn)
+    );
+    state.apply_action(Action::MoveLeft);
+    assert_eq!(state.log_filter, LogFilter::Errors);
+    state.apply_action(Action::CycleLogFilter); // Warnings
+    state.apply_action(Action::CycleLogFilter); // All
+    assert_eq!(state.log_filter, LogFilter::All);
+
+    // Search `/` filters diagnostic logs
+    state.apply_action(Action::OpenSearch);
+    for ch in "errno=EACCES".chars() {
+        let act = map_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &state);
+        state.apply_action(act);
+    }
+    state.apply_action(Action::Confirm);
+    let filtered = state.filtered_diagnostic_logs();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].message, "permission denied on /var/log/test");
+
+    // `y` on Logs copies Markdown bug report + pushes Success toast
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::CopyBugReport
+    );
+    state.dismiss_toasts();
+    let copy_effects = state.apply_action(Action::CopyBugReport);
+    match copy_effects.as_slice() {
+        [TuiEffect::CopyClipboard(report)] => {
+            assert!(report.contains("## Broomie Diagnostic Report"));
+            assert!(report.contains("permission denied on /var/log/test"));
+            assert!(report.contains("errno=EACCES"));
+        }
+        other => panic!("expected CopyClipboard, got {other:?}"),
+    }
+    assert!(state.toasts.iter().any(|t| t.level == StatusLevel::Success));
+
+    // Clear search and verify `r` reloads file logs
+    state.apply_action(Action::Cancel);
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::TriggerScan
+    );
+    let reload_effects = state.apply_action(Action::TriggerScan);
+    assert!(reload_effects.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ListDiagnosticLogs { limit: 200 })
+    )));
+
+    // `x` clears TUI logs only (does not mutate global_diagnostics())
+    let global_before = global_diagnostics().latest_id();
+    let _sentinel = global_diagnostics().record(
+        DiagnosticLevel::Info,
+        "broomie_tui::test",
+        "isolation-sentinel",
+        None,
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::ClearDiagnosticLogs
+    );
+    state.apply_action(Action::ClearDiagnosticLogs);
+    assert!(state.diagnostic_logs.is_empty());
+    assert_eq!(state.unread_error_count, 0);
+    assert!(global_diagnostics().latest_id() > global_before);
+    assert!(
+        global_diagnostics()
+            .snapshot()
+            .iter()
+            .any(|e| e.message == "isolation-sentinel")
+    );
+}
+
+#[tokio::test]
+async fn floating_toasts_dedup_ttl_dismiss_modal_isolation_and_auto_capture() {
+    use std::time::{Duration, Instant};
+
+    use broomie_core::monitor::ReapReport;
+    use broomie_core::{CleanItemOutcome, CleanSummary, CoreEvent, DeletionMode, DiagnosticLevel};
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.active_tab = TabId::Dashboard;
+    state.dismiss_toasts();
+
+    // 1. Deduplication increments repeat_count and renders `(x2)` + Error hint
+    state.push_toast(StatusLevel::Error, "core", "I/O timeout");
+    state.push_toast(StatusLevel::Error, "core", "I/O timeout");
+    assert_eq!(state.toasts.len(), 1);
+    assert_eq!(state.toasts[0].repeat_count, 2);
+
+    let (_buf, txt) = draw_to_string(&mut state, 120, 36);
+    assert!(txt.contains("I/O timeout"));
+    assert!(txt.contains("(x2)"));
+    assert!(txt.contains("Press [9] for Logs"));
+    assert_eq!(state.toast_areas.len(), 1);
+
+    // 2. Clicking inside toast area dismisses the toast
+    let toast_rect = state.toast_areas[0].1;
+    state.apply_action(Action::MouseClick(toast_rect.x + 1, toast_rect.y + 1));
+    assert!(state.toasts.is_empty());
+
+    // 3. Queue caps at 5, renders top 3, and hides when a modal is open
+    for i in 1..=6 {
+        state.push_toast(StatusLevel::Info, "test", format!("Toast message #{i}"));
+    }
+    assert_eq!(state.toasts.len(), 5);
+    let (_buf, txt) = draw_to_string(&mut state, 120, 36);
+    assert_eq!(state.toast_areas.len(), 3);
+    assert!(txt.contains("Toast message #6"));
+    assert!(txt.contains("Toast message #4"));
+    assert!(!txt.contains("Toast message #2"));
+
+    state.confirm_modal = Some(ConfirmModal {
+        title: "Confirm Action".to_string(),
+        message: "Modal active".to_string(),
+        action: ConfirmAction::CleanSelected,
+    });
+    let (_buf, modal_txt) = draw_to_string(&mut state, 120, 36);
+    assert!(state.toast_areas.is_empty());
+    assert!(!modal_txt.contains("Toast message #6"));
+    state.confirm_modal = None;
+
+    // 4. `d` dismisses toasts; TTL expiration removes expired toasts
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::DismissToasts
+    );
+    state.apply_action(Action::DismissToasts);
+    assert!(state.toasts.is_empty());
+
+    state.push_toast(StatusLevel::Info, "ttl", "short info");
+    assert!(!state.prune_expired_toasts(Instant::now()));
+    assert!(state.prune_expired_toasts(Instant::now() + Duration::from_secs(10)));
+    assert!(state.toasts.is_empty());
+
+    // 5. Automatic diagnostic + toast capture in apply_event & set_banner
+    state.apply_event(CoreEvent::Error("backend crashed".to_string()));
+    assert_eq!(state.diagnostic_logs[0].level, DiagnosticLevel::Error);
+    assert_eq!(state.diagnostic_logs[0].source, "core");
+    assert_eq!(state.toasts[0].level, StatusLevel::Error);
+    assert_eq!(state.unread_error_count, 1);
+
+    state.apply_event(CoreEvent::ElevationAuthFailed(
+        "wrong sudo password".to_string(),
+    ));
+    assert_eq!(state.diagnostic_logs[0].level, DiagnosticLevel::Warn);
+    assert_eq!(state.diagnostic_logs[0].source, "elevation");
+    assert_eq!(state.toasts[0].level, StatusLevel::Warning);
+
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "s1".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 0,
+        succeeded_count: 0,
+        failed_count: 1,
+        skipped_count: 0,
+        outcomes: vec![CleanItemOutcome {
+            item_id: "sys.broken".to_string(),
+            path: PathBuf::from("/tmp/broken"),
+            size_bytes: 128,
+            outcome: "Failed".to_string(),
+            error: Some("EPERM".to_string()),
+        }],
+    }));
+    assert_eq!(state.diagnostic_logs[0].source, "sys.broken");
+    assert_eq!(
+        state.diagnostic_logs[0].detail.as_deref(),
+        Some("/tmp/broken")
+    );
+    assert_eq!(state.toasts[0].level, StatusLevel::Error);
+
+    state.apply_event(CoreEvent::AgentsReaped(ReapReport {
+        dry_run: false,
+        attempted_pids: vec![4242],
+        reaped_pids: vec![],
+        skipped_protected_pids: vec![],
+        failed: vec![(4242, "Operation not permitted".to_string())],
+    }));
+    assert_eq!(state.diagnostic_logs[0].source, "agent:4242");
+    assert_eq!(state.toasts[0].level, StatusLevel::Error);
+
+    state.dismiss_toasts();
+    state.set_banner(StatusLevel::Warning, "Disk almost full");
+    assert_eq!(
+        state.status_banner.as_ref().unwrap().message,
+        "Disk almost full"
+    );
+    assert_eq!(state.toasts[0].level, StatusLevel::Warning);
+    assert_eq!(state.toasts[0].message, "Disk almost full");
+}
+
+#[tokio::test]
+async fn disk_large_old_thresholds_selection_and_trash_deletion() {
+    use broomie_core::analyzer::LargeFileEntry;
+    use broomie_core::cleaners::{CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::{CleanItemOutcome, CleanSummary, CoreEvent, DeletionMode};
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.apply_action(Action::SelectTab(TabId::Disk));
+    state.disk_subview = DiskSubView::LargeOld;
+
+    let iso_path = state.paths.home.join("iso/archlinux.iso");
+    let vm_path = state.paths.home.join("vms/ubuntu.qcow2");
+    state.large_files = vec![
+        LargeFileEntry {
+            path: iso_path.clone(),
+            size_bytes: 1_200 * 1024 * 1024,
+            age_days: 92,
+            modified_at: Utc::now(),
+        },
+        LargeFileEntry {
+            path: vm_path.clone(),
+            size_bytes: 600 * 1024 * 1024,
+            age_days: 40,
+            modified_at: Utc::now(),
+        },
+    ];
+    state.disk_selected = 0;
+
+    // 1. Threshold defaults to 50 MiB and `m` cycles 50 -> 100 -> 500 -> 1024 -> 50 MiB
+    assert_eq!(state.large_threshold_idx, 0);
+    assert_eq!(LARGE_FILE_THRESHOLDS_MB, [50, 100, 500, 1024]);
+    let (_buf, txt) = draw_to_string(&mut state, 120, 36);
+    assert!(txt.contains("Large/Old (>= 50 MiB) — [m] Cycle"));
+    assert!(txt.contains("Space: Select | c: Trash | m: Threshold"));
+    assert!(txt.contains("[ ]"));
+
+    for expected_mb in [100u64, 500, 1024, 50] {
+        let act = map_key_event(
+            KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
+            &state,
+        );
+        assert_eq!(act, Action::CycleLargeThreshold);
+        let effects = state.apply_action(act);
+        match effects.as_slice() {
+            [TuiEffect::DispatchCore(CoreCommand::FindLargeOld { filter, .. })] => {
+                assert_eq!(filter.min_size_bytes, expected_mb * 1024 * 1024);
+                assert_eq!(filter.top, 50);
+            }
+            other => panic!("expected FindLargeOld, got {other:?}"),
+        }
+    }
+
+    // 2. `c` with empty selection shows warning and opens no modal
+    state.apply_action(Action::TriggerClean);
+    assert!(state.confirm_modal.is_none());
+    assert_eq!(
+        state.status_banner.as_ref().unwrap().level,
+        StatusLevel::Warning
+    );
+
+    // 3. `Space` toggles checkbox selection and renders `[✓]`
+    state.disk_selected = 0;
+    state.apply_action(Action::ToggleSelect);
+    assert!(state.selected_large_paths.contains(&iso_path));
+    assert!(!state.selected_large_paths.contains(&vm_path));
+    let (_buf, checked_txt) = draw_to_string(&mut state, 120, 36);
+    assert!(checked_txt.contains("[✓]"));
+
+    // 4. `c` opens ConfirmModal, Confirm dispatches CleanItems with DeletionMode::Trash
+    state.apply_action(Action::TriggerClean);
+    let modal = state.confirm_modal.as_ref().unwrap();
+    assert_eq!(modal.action, ConfirmAction::CleanLargeFiles);
+    assert!(modal.message.contains("1 selected large file(s)"));
+
+    let effects = state.apply_action(Action::Confirm);
+    match effects.as_slice() {
+        [
+            TuiEffect::DispatchCore(CoreCommand::CleanItems {
+                items,
+                mode: DeletionMode::Trash,
+                allow_active: false,
+            }),
+        ] => {
+            assert_eq!(items.len(), 1);
+            let item = &items[0];
+            assert_eq!(item.id, format!("disk.large:{}", iso_path.display()));
+            assert_eq!(item.cleaner_id, "disk.large");
+            assert_eq!(item.label, "archlinux.iso");
+            assert_eq!(item.path, iso_path);
+            assert_eq!(
+                item.allowed_root,
+                iso_path.parent().map(|p| p.to_path_buf())
+            );
+            assert_eq!(item.category, CleanerCategory::System);
+            assert_eq!(item.risk, RiskLevel::Moderate);
+            assert_eq!(item.method, CleanMethod::FileDelete);
+            assert!(!item.selected_by_default);
+            assert!(item.requires_elevation.is_none());
+        }
+        other => panic!("expected CleanItems Trash, got {other:?}"),
+    }
+
+    // 5. CleanCompleted prunes trashed file from large_files & selected_large_paths
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "large-clean".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 1_200 * 1024 * 1024,
+        succeeded_count: 1,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: vec![CleanItemOutcome {
+            item_id: format!("disk.large:{}", iso_path.display()),
+            path: iso_path.clone(),
+            size_bytes: 1_200 * 1024 * 1024,
+            outcome: "Trashed".to_string(),
+            error: None,
+        }],
+    }));
+    assert!(!state.large_files.iter().any(|f| f.path == iso_path));
+    assert!(state.large_files.iter().any(|f| f.path == vm_path));
+    assert!(!state.selected_large_paths.contains(&iso_path));
 }
