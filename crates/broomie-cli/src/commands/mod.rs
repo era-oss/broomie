@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod analyze;
+pub mod care;
 pub mod doctor;
 pub mod history;
 pub mod optimize;
@@ -420,6 +421,8 @@ pub async fn execute_cli_with_policies(
             clap_complete::generate(args.shell, &mut cmd, "broomie", out);
             Ok(())
         }
+        Some(Commands::Care(args)) => care::run_care(args, &backend, confirm, out).await,
+        Some(Commands::Hygiene(args)) => care::run_hygiene(args, &backend, out).await,
         Some(Commands::Doctor(args)) => doctor::run(args, &backend, out).await,
         Some(Commands::Scan(args)) => scan_clean::run_scan(args, &backend, out).await,
         Some(Commands::Clean(args)) => {
@@ -434,7 +437,11 @@ pub async fn execute_cli_with_policies(
                 Arc::new(SystemElevationRunner);
             touchid::run_touchid(args, &backend, confirm, password, &runner, out).await
         }
-        Some(Commands::Slim(args)) => slim::run_slim(args, &backend, confirm, out).await,
+        Some(Commands::Slim(args)) => {
+            let runner: Arc<dyn broomie_core::platform::ElevationRunner> =
+                Arc::new(SystemElevationRunner);
+            slim::run_slim_with_policies(args, &backend, confirm, password, &runner, out).await
+        }
         Some(Commands::Analyze(args)) => analyze::run_analyze(args, &backend, out).await,
         Some(Commands::Dupes(args)) => analyze::run_dupes(args, &backend, out).await,
         Some(Commands::Agents(args)) => agents::run(args, &backend, confirm, out).await,

@@ -183,6 +183,7 @@ impl OptimizationRegistry {
         reg.register(Box::new(WindowsTrimDisabledRule));
         reg.register(Box::new(WindowsDnsFlushRule));
         reg.register(Box::new(WindowsExplorerIconCacheRule));
+        reg.register(Box::new(WslVhdxCompactRule));
         reg
     }
 
@@ -2930,5 +2931,180 @@ impl OptimizationRule for WindowsExplorerIconCacheRule {
             },
             reversible: true,
         }]
+    }
+}
+
+/// Parses `~/.wslconfig` content and returns `true` when `sparseVhd=true` is enabled inside
+/// the `[wsl2]` section (case-insensitive).
+pub fn parse_wslconfig_sparse_vhd(content: &str) -> bool {
+    let mut in_wsl2 = false;
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let section = trimmed[1..trimmed.len() - 1].trim();
+            in_wsl2 = section.eq_ignore_ascii_case("wsl2");
+            continue;
+        }
+        if in_wsl2 && let Some((key, val)) = trimmed.split_once('=') {
+            let val_clean = val.split(['#', ';']).next().unwrap_or("").trim();
+            if key.trim().eq_ignore_ascii_case("sparseVhd")
+                && val_clean.eq_ignore_ascii_case("true")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Builds the `opt.vm.wsl_vhdx_compact` advisory recommendation when one or more `.vhdx` files
+/// meet or exceed the 10 GiB threshold.
+pub fn build_wsl_vhdx_recommendation(
+    vhdx_files: &[(PathBuf, u64)],
+    sparse_enabled: bool,
+) -> Option<OptimizationRecommendation> {
+    let mut oversized: Vec<&(PathBuf, u64)> = vhdx_files
+        .iter()
+        .filter(|(_, size)| *size >= TEN_GIB)
+        .collect();
+    if oversized.is_empty() {
+        return None;
+    }
+
+    oversized.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut evidence: Vec<String> = oversized
+        .iter()
+        .map(|(path, size)| format!("{} ({})", path.display(), format_gib(*size)))
+        .collect();
+    evidence.push(format!(
+        ".wslconfig sparseVhd: {}",
+        if sparse_enabled {
+            "true (sparse VHD enabled)"
+        } else {
+            "false / unset (consider enabling sparseVhd=true in ~/.wslconfig)"
+        }
+    ));
+
+    let mut manual_steps = vec![
+        "1. Save all work inside WSL2 and Docker Desktop, then shut down WSL2: `wsl --shutdown`"
+            .to_string(),
+    ];
+    for (path, _) in oversized.iter().take(5) {
+        manual_steps.push(format!(
+            "PowerShell (Admin, Hyper-V): `Optimize-VHD -Path \"{}\" -Mode Full`",
+            path.display()
+        ));
+        manual_steps.push(format!(
+            "Or diskpart (Admin): `select vdisk file=\"{}\"` -> `attach vdisk readonly` -> `compact vdisk` -> `detach vdisk`",
+            path.display()
+        ));
+    }
+    if !sparse_enabled {
+        manual_steps.push(
+            "Enable sparse VHD auto-reclaim (WSL 2.0+): `wsl --manage <distro> --set-sparse true` (or add `sparseVhd=true` under `[wsl2]` in `%USERPROFILE%\\.wslconfig`)"
+                .to_string(),
+        );
+    }
+
+    Some(OptimizationRecommendation {
+        id: "opt.vm.wsl_vhdx_compact".to_string(),
+        title: "Compact Oversized WSL2 / Docker .vhdx Virtual Disks".to_string(),
+        category: OptimizationCategory::Virtualization,
+        severity: OptimizationSeverity::Warning,
+        risk: OptimizationRisk::Caution,
+        summary: OptimizationSummary {
+            root_cause: "WSL2/Docker dynamic .vhdx virtual disks grow as files are written but do not auto-shrink when files are deleted inside Linux.".to_string(),
+            evidence,
+            why_it_matters: "Can trap 50–150+ GiB of reclaimed space on the Windows host drive.".to_string(),
+            expected_outcome: "Compacting .vhdx reclaims zeroed/unused blocks back to Windows NTFS.".to_string(),
+            rollback_note: Some(
+                "IMPORTANT: Running wsl --shutdown terminates ALL active WSL2 distributions and Docker Desktop containers. Save all work first; never run inside automated timers."
+                    .to_string(),
+            ),
+        },
+        action: OptimizationAction::Advisory {
+            manual_steps,
+            docs_hint: Some(
+                "Advisory-only so `wsl --shutdown` never terminates active WSL2 or Docker Desktop sessions without explicit user intervention."
+                    .to_string(),
+            ),
+        },
+        reversible: true,
+    })
+}
+
+fn collect_vhdx_under_subdirs(parent: &Path, suffix: &str, out: &mut Vec<(PathBuf, u64)>) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let candidate = entry.path().join(suffix);
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+            && meta.is_file()
+            && !meta.file_type().is_symlink()
+        {
+            out.push((candidate, meta.len()));
+        }
+    }
+}
+
+fn collect_vhdx_in_dir(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("vhdx"))
+            && let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.is_file()
+            && !meta.file_type().is_symlink()
+        {
+            out.push((path, meta.len()));
+        }
+    }
+}
+
+struct WslVhdxCompactRule;
+
+impl OptimizationRule for WslVhdxCompactRule {
+    fn id(&self) -> &'static str {
+        "opt.vm.wsl_vhdx_compact"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Windows { .. })
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let local_app_data = ctx
+            .paths
+            .expand_template("%LOCALAPPDATA%")
+            .unwrap_or_else(|| ctx.paths.home.join("AppData/Local"));
+
+        let mut vhdx_files = Vec::new();
+        collect_vhdx_under_subdirs(
+            &local_app_data.join("Packages"),
+            "LocalState/ext4.vhdx",
+            &mut vhdx_files,
+        );
+        collect_vhdx_under_subdirs(&local_app_data.join("wsl"), "ext4.vhdx", &mut vhdx_files);
+        collect_vhdx_in_dir(&local_app_data.join("Docker/wsl/data"), &mut vhdx_files);
+        collect_vhdx_in_dir(&local_app_data.join("Docker/wsl/disk"), &mut vhdx_files);
+
+        let wslconfig_path = ctx.paths.home.join(".wslconfig");
+        let sparse_enabled = std::fs::read_to_string(&wslconfig_path)
+            .ok()
+            .is_some_and(|c| parse_wslconfig_sparse_vhd(&c));
+
+        build_wsl_vhdx_recommendation(&vhdx_files, sparse_enabled)
+            .into_iter()
+            .collect()
     }
 }

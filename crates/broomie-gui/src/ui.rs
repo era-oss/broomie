@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use broomie_core::cleaners::CleanItem;
-use broomie_core::monitor::{AgentState, HealthGrade};
+use broomie_core::monitor::{AgentState, HealthGrade, SystemHealthScore};
 use broomie_core::platform::{ElevationCredential, ElevationPassword};
 use broomie_core::{
     CoreBackend, CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, OptimizationAction,
@@ -45,6 +45,11 @@ enum GuiWorkerRequest {
         recommendation: Box<OptimizationRecommendation>,
         dry_run: bool,
         credential: ElevationCredential,
+    },
+    SmartCareScan,
+    SmartCareApplySafe {
+        items: Vec<CleanItem>,
+        dry_run: bool,
     },
 }
 
@@ -143,6 +148,12 @@ fn apply_refresh_snapshot(gui: &mut GuiState, snapshot: GuiState, is_latest: boo
         }
         gui.optimizations = Some(report);
     }
+    if let Some(report) = snapshot.smart_care_report {
+        gui.smart_care_report = Some(report);
+    }
+    if let Some(res) = snapshot.last_smart_care_result {
+        gui.last_smart_care_result = Some(res);
+    }
     if !snapshot.diagnostic_logs.is_empty() {
         gui.merge_diagnostic_logs(snapshot.diagnostic_logs);
     }
@@ -180,6 +191,8 @@ struct GuiViewHandlers<S: 'static> {
     on_clear_logs: fn(&mut S),
     on_dismiss_toast: fn(&mut S, u64),
     on_open_logs_from_toast: fn(&mut S, u64),
+    on_smart_care_scan: fn(&mut S),
+    on_smart_care_apply: fn(&mut S),
 }
 
 /// Pure Rune view function rendering [`GuiState`] directly (usable in headless [`Runtime`] tests).
@@ -309,6 +322,23 @@ pub fn view_gui(state: &GuiState, _cx: &mut Cx<GuiState>) -> El {
                 s.section = GuiSection::Logs;
                 s.mark_logs_read();
                 s.status_message = format!("Viewing {}", GuiSection::Logs.label());
+            },
+            on_smart_care_scan: |s: &mut GuiState| {
+                s.status_message = "Running Smart Care scan...".to_string();
+            },
+            on_smart_care_apply: |s: &mut GuiState| match &s.smart_care_report {
+                Some(report) if !report.safe_clean_items.is_empty() => {
+                    s.status_message = format!(
+                        "Ready to apply {} safe Smart Care fix(es)",
+                        report.safe_clean_items.len()
+                    );
+                }
+                Some(_) => {
+                    s.status_message = "No safe Smart Care fixes available".to_string();
+                }
+                None => {
+                    s.status_message = "Run Smart Care scan first".to_string();
+                }
             },
         },
     )
@@ -543,6 +573,44 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
                                 &worker_toasts_active,
                             );
                         }
+                        GuiWorkerRequest::SmartCareScan => {
+                            shadow_state.smart_care_report = None;
+                            let res = adapter
+                                .run_smart_care_scan_cancellable(
+                                    &mut shadow_state,
+                                    req.cancel.clone(),
+                                )
+                                .await;
+                            let live_entries = drain_live_diagnostics(&mut last_diag_id);
+                            let report = shadow_state.smart_care_report.clone();
+                            apply_smart_care_outcome_to_ui(
+                                res,
+                                report.map(CoreEvent::SmartCareReady),
+                                live_entries,
+                                &worker_handle,
+                                &worker_toasts_active,
+                            );
+                        }
+                        GuiWorkerRequest::SmartCareApplySafe { items, dry_run } => {
+                            shadow_state.last_smart_care_result = None;
+                            let res = adapter
+                                .apply_smart_care_safe_cancellable(
+                                    &mut shadow_state,
+                                    items,
+                                    dry_run,
+                                    req.cancel.clone(),
+                                )
+                                .await;
+                            let live_entries = drain_live_diagnostics(&mut last_diag_id);
+                            let apply_res = shadow_state.last_smart_care_result.clone();
+                            apply_smart_care_outcome_to_ui(
+                                res,
+                                apply_res.map(CoreEvent::SmartCareApplied),
+                                live_entries,
+                                &worker_handle,
+                                &worker_toasts_active,
+                            );
+                        }
                     }
                 }
             });
@@ -696,6 +764,50 @@ fn apply_optimize_result_to_ui(
             let msg = err.to_string();
             worker_handle.update(move |app_state: &mut RuneAppState, _tx| {
                 clear_password_edit(&mut app_state.password_edit);
+                for entry in live_entries {
+                    app_state.gui.push_diagnostic(entry, true);
+                }
+                app_state.gui.apply_event(CoreEvent::Error(msg));
+                toasts_flag.store(!app_state.gui.toasts.is_empty(), Ordering::Relaxed);
+            });
+        }
+    }
+}
+
+fn apply_smart_care_outcome_to_ui(
+    res: Result<(), GuiError>,
+    event: Option<CoreEvent>,
+    live_entries: Vec<DiagnosticEntry>,
+    worker_handle: &rune::AppHandle<RuneAppState>,
+    toasts_active: &Arc<AtomicBool>,
+) {
+    let toasts_flag = Arc::clone(toasts_active);
+    match res {
+        Ok(()) => {
+            worker_handle.update(move |app_state: &mut RuneAppState, _tx| {
+                for entry in live_entries {
+                    app_state.gui.push_diagnostic(entry, true);
+                }
+                if let Some(ev) = event {
+                    app_state.gui.apply_event(ev);
+                } else {
+                    app_state.gui.busy = false;
+                }
+                toasts_flag.store(!app_state.gui.toasts.is_empty(), Ordering::Relaxed);
+            });
+        }
+        Err(GuiError::Cancelled) => {
+            worker_handle.update(move |app_state: &mut RuneAppState, _tx| {
+                for entry in live_entries {
+                    app_state.gui.push_diagnostic(entry, true);
+                }
+                app_state.gui.busy = false;
+                toasts_flag.store(!app_state.gui.toasts.is_empty(), Ordering::Relaxed);
+            });
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            worker_handle.update(move |app_state: &mut RuneAppState, _tx| {
                 for entry in live_entries {
                     app_state.gui.push_diagnostic(entry, true);
                 }
@@ -991,6 +1103,37 @@ fn view_app_state(state: &RuneAppState, _cx: &mut Cx<RuneAppState>) -> El {
                     s.gui.status_message = format!("Error: {msg}");
                 }
             },
+            on_smart_care_scan: |s: &mut RuneAppState| {
+                s.gui.busy = true;
+                s.gui.status_message = "Running Smart Care scan...".to_string();
+                if let Err(msg) = s.coordinator.enqueue(GuiWorkerRequest::SmartCareScan) {
+                    tracing::debug!(%msg, "gui command worker channel closed");
+                    s.gui.busy = false;
+                    s.gui.status_message = format!("Error: {msg}");
+                }
+            },
+            on_smart_care_apply: |s: &mut RuneAppState| {
+                let Some(report) = s.gui.smart_care_report.as_ref() else {
+                    s.gui.status_message = "Run Smart Care scan first".to_string();
+                    return;
+                };
+                if report.safe_clean_items.is_empty() {
+                    s.gui.status_message = "No safe Smart Care items to fix".to_string();
+                    return;
+                }
+                let items = report.safe_clean_items.clone();
+                s.gui.busy = true;
+                s.gui.status_message =
+                    format!("Applying {} safe Smart Care fix(es)...", items.len());
+                if let Err(msg) = s.coordinator.enqueue(GuiWorkerRequest::SmartCareApplySafe {
+                    items,
+                    dry_run: false,
+                }) {
+                    tracing::debug!(%msg, "gui command worker channel closed");
+                    s.gui.busy = false;
+                    s.gui.status_message = format!("Error: {msg}");
+                }
+            },
         },
     )
 }
@@ -1183,7 +1326,7 @@ fn render_main_pane<S: 'static>(
         );
 
     let body_content = match state.section {
-        GuiSection::Dashboard => render_dashboard(state, t, accent),
+        GuiSection::Dashboard => render_dashboard(state, t, accent, handlers),
         GuiSection::Cleaner => render_cleaner(state, t, accent, handlers),
         GuiSection::DevCaches => render_dev_caches(state, t, accent, handlers),
         GuiSection::Disk => render_disk(state, t, accent, handlers),
@@ -1271,7 +1414,164 @@ fn format_opt_command(program: &str, args: &[String]) -> String {
     }
 }
 
-fn render_dashboard(state: &GuiState, t: Theme, accent: Color) -> El {
+fn format_optional_health(health: Option<&SystemHealthScore>) -> String {
+    health
+        .map(|h| format!("{}/100 ({})", h.score, format_health_grade(h.grade)))
+        .unwrap_or_else(|| "n/a".to_string())
+}
+
+fn render_smart_care_card<S: 'static>(
+    state: &GuiState,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> El {
+    let on_scan = handlers.on_smart_care_scan;
+    let on_apply = handlers.on_smart_care_apply;
+    let green = tok::accent(1, true);
+    let has_safe_items = state
+        .smart_care_report
+        .as_ref()
+        .is_some_and(|r| !r.safe_clean_items.is_empty());
+
+    let summary_line = match &state.smart_care_report {
+        Some(report) => format!(
+            "Safe reclaimable: {} ({} safe item(s)) • Skipped non-safe: {} • Optimizations: {} • Agent anomalies: {} • Hygiene: {}",
+            format_bytes(report.safe_reclaimable_bytes),
+            report.safe_clean_items.len(),
+            report.skipped_non_safe_count,
+            report.optimizations.recommendations.len(),
+            report.agent_anomalies,
+            report.hygiene_count,
+        ),
+        None => "Assess strictly safe junk, optimization recommendations, agent anomalies, and directory hygiene without touching elevated or active items.".to_string(),
+    };
+
+    let health_line = match (&state.smart_care_report, &state.last_smart_care_result) {
+        (Some(report), Some(res)) => format!(
+            "Health Score: Pre {} -> Post {} • Freed: {} ({} succeeded, {} skipped)",
+            format_optional_health(report.pre_health.as_ref()),
+            format_optional_health(res.post_health.as_ref()),
+            format_bytes(res.clean_summary.freed_bytes),
+            res.clean_summary.succeeded_count,
+            res.skipped_non_safe_or_elevated,
+        ),
+        (Some(report), None) => format!(
+            "Pre Health Score: {} • Safe-only contract: Moderate, Caution, elevated, and active items are skipped.",
+            format_optional_health(report.pre_health.as_ref()),
+        ),
+        (None, Some(res)) => format!(
+            "Post Health Score: {} • Freed: {} ({} succeeded, {} skipped)",
+            format_optional_health(res.post_health.as_ref()),
+            format_bytes(res.clean_summary.freed_bytes),
+            res.clean_summary.succeeded_count,
+            res.skipped_non_safe_or_elevated,
+        ),
+        (None, None) => format!(
+            "Current Health Score: {} • Click Scan Smart Care to inspect.",
+            format_optional_health(state.health_score().as_ref()),
+        ),
+    };
+
+    let scan_btn = row()
+        .key("dashboard-smart-care-scan-btn")
+        .role("button")
+        .label("Scan Smart Care")
+        .focusable(true)
+        .h(30.0)
+        .px(12.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(accent.alpha(0.20))
+        .border(1.0, accent)
+        .hover_fill(accent.alpha(0.32))
+        .on_press(move |s: &mut S| on_scan(s))
+        .child(
+            text("Scan Smart Care")
+                .key("dashboard-smart-care-scan-btn-label")
+                .font(type_::LABEL)
+                .color(t.text),
+        );
+
+    let apply_btn = row()
+        .key("dashboard-smart-care-apply-btn")
+        .role("button")
+        .label("Run Safe Fixes")
+        .focusable(true)
+        .h(30.0)
+        .px(12.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(if has_safe_items {
+            green.alpha(0.22)
+        } else {
+            t.control_track
+        })
+        .border(1.0, if has_safe_items { green } else { t.card_border })
+        .hover_fill(if has_safe_items {
+            green.alpha(0.34)
+        } else {
+            t.hover
+        })
+        .on_press(move |s: &mut S| on_apply(s))
+        .child(
+            text("Run Safe Fixes")
+                .key("dashboard-smart-care-apply-btn-label")
+                .font(type_::LABEL)
+                .color(if has_safe_items {
+                    t.text
+                } else {
+                    t.text_secondary
+                }),
+        );
+
+    let a11y_label = format!("Smart Care 1-Click: {summary_line} | {health_line}");
+    col()
+        .key("dashboard-smart-care-card")
+        .role("region")
+        .label(a11y_label)
+        .w_full()
+        .padding(14.0)
+        .gap(8.0)
+        .radius(radius::MD)
+        .fill(t.card)
+        .border(1.0, accent.alpha(0.45))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    text("Smart Care 1-Click")
+                        .key("dashboard-smart-care-title")
+                        .font(type_::SECTION)
+                        .color(t.text),
+                )
+                .child(row().center_y().gap(8.0).child(scan_btn).child(apply_btn)),
+        )
+        .child(
+            text(summary_line)
+                .key("dashboard-smart-care-summary")
+                .font(type_::BODY)
+                .color(t.text)
+                .wrap(),
+        )
+        .child(
+            text(health_line)
+                .key("dashboard-smart-care-health")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+}
+
+fn render_dashboard<S: 'static>(
+    state: &GuiState,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> El {
     let (health_val, health_detail) = match state.health_score() {
         Some(health) => {
             let factors_summary: Vec<String> = health
@@ -1455,8 +1755,11 @@ fn render_dashboard(state: &GuiState, t: Theme, accent: Color) -> El {
             .wrap(),
         );
 
+    let smart_care_card = render_smart_care_card(state, t, accent, handlers);
+
     col()
         .gap(12.0)
+        .child(smart_care_card)
         .child(metrics_row_1)
         .child(metrics_row_2)
         .child(platform_card)
@@ -3802,5 +4105,58 @@ mod tests {
         apply_refresh_snapshot(&mut gui, disk_snapshot, true);
         assert!(gui.hidden_space_insights.is_empty());
         assert!(gui.last_uninstall_refs.is_some());
+    }
+
+    #[test]
+    fn refresh_snapshot_preserves_smart_care_report_and_result() {
+        let backend = broomie_core::MockCoreBackend::new();
+        let mut gui = GuiState::from_backend(&backend);
+        let report = broomie_core::SmartCareReport {
+            pre_health: None,
+            safe_clean_items: Vec::new(),
+            safe_reclaimable_bytes: 128 * 1024,
+            skipped_non_safe_count: 3,
+            optimizations: broomie_core::OptimizationReport {
+                recommendations: Vec::new(),
+                scanned_rules: 7,
+                duration_ms: 4,
+            },
+            agent_anomalies: 1,
+            hygiene_count: 2,
+            duration_ms: 9,
+        };
+        let apply_res = broomie_core::SmartCareApplyResult {
+            clean_summary: broomie_core::CleanSummary {
+                session_id: "smart-care-test".to_string(),
+                mode: DeletionMode::Trash,
+                freed_bytes: 128 * 1024,
+                succeeded_count: 1,
+                skipped_count: 0,
+                failed_count: 0,
+                outcomes: Vec::new(),
+            },
+            skipped_non_safe_or_elevated: 2,
+            post_health: None,
+            dry_run: false,
+        };
+        gui.apply_event(CoreEvent::SmartCareReady(report));
+        gui.apply_event(CoreEvent::SmartCareApplied(apply_res));
+
+        let mut refresh_snapshot = GuiState::from_backend(&backend);
+        refresh_snapshot.section = GuiSection::Dashboard;
+        apply_refresh_snapshot(&mut gui, refresh_snapshot, true);
+
+        let preserved_report = gui
+            .smart_care_report
+            .as_ref()
+            .expect("smart_care_report preserved");
+        assert_eq!(preserved_report.safe_reclaimable_bytes, 128 * 1024);
+        assert_eq!(preserved_report.skipped_non_safe_count, 3);
+        let preserved_result = gui
+            .last_smart_care_result
+            .as_ref()
+            .expect("last_smart_care_result preserved");
+        assert_eq!(preserved_result.clean_summary.freed_bytes, 128 * 1024);
+        assert_eq!(preserved_result.skipped_non_safe_or_elevated, 2);
     }
 }

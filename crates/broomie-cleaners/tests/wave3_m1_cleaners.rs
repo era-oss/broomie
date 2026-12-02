@@ -1,0 +1,650 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use broomie_cleaners::dev::AiDevCleaner;
+use broomie_cleaners::{
+    CleanMethod, CleanerCategory, CleanerModule, CleanerRegistry, DEFAULT_MIN_ATTACHMENT_AGE_DAYS,
+    DEFAULT_MIN_ATTACHMENT_BYTES, HomeProjectScanner, MailAttachmentsCleaner,
+    ProjectActivityStatus, RiskLevel, ScanContext, ScanFilter, VmDiskKind,
+    cargo_sweep_items_for_target, discover_vm_disk_images, parse_wslconfig_sparse_vhd,
+    scan_cargo_sweep_candidates, scan_heavy_attachments_in,
+};
+use broomie_platform::{
+    ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PlatformProfile, PrivilegeLevel,
+    ProcessInfo, ProcessStatus, StandardPaths,
+};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+fn fake_profile(os: OsKind) -> PlatformProfile {
+    let elevation_tools = match &os {
+        OsKind::Linux(_) => vec![ElevationTool::Pkexec, ElevationTool::Sudo],
+        OsKind::MacOs { .. } => vec![ElevationTool::Osascript, ElevationTool::Sudo],
+        OsKind::Windows { .. } => vec![ElevationTool::WindowsUac],
+    };
+    PlatformProfile {
+        os,
+        arch: "x86_64".to_string(),
+        hostname: "wave3-m1-test".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools,
+    }
+}
+
+fn make_proc(pid: u32, name: &str, cmd: Vec<&str>) -> ProcessInfo {
+    ProcessInfo {
+        pid,
+        ppid: Some(1),
+        pgid: Some(pid),
+        name: name.to_string(),
+        cmd: cmd.into_iter().map(str::to_string).collect(),
+        exe: None,
+        cwd: None,
+        status: ProcessStatus::Running,
+        cpu_percent: 0.1,
+        memory_bytes: 1024 * 1024,
+        written_bytes: 0,
+        start_time_secs: 100,
+        run_time_secs: 10,
+        listening_ports: Vec::new(),
+    }
+}
+
+#[allow(clippy::expect_used)]
+fn write_bytes(path: &Path, content: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(path, content).expect("write test file");
+}
+
+#[allow(clippy::expect_used)]
+fn set_age_days(path: &Path, days: u64) {
+    let target = SystemTime::now() - Duration::from_secs(days * 86_400);
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open file for mtime");
+    file.set_modified(target).expect("set modified time");
+}
+
+#[allow(clippy::expect_used)]
+fn set_old_dir_tree(dir: &Path) {
+    #[cfg(unix)]
+    {
+        for entry in walk_dirs_and_files(dir) {
+            let status = std::process::Command::new("touch")
+                .args(["-t", "202001010000"])
+                .arg(&entry)
+                .status()
+                .expect("invoke touch");
+            assert!(status.success(), "touch -t failed for {}", entry.display());
+        }
+    }
+    #[cfg(windows)]
+    {
+        for entry in walk_dirs_and_files(dir) {
+            let escaped = entry.to_string_lossy().replace('\'', "''");
+            let cmd = format!("(Get-Item -LiteralPath '{escaped}').LastWriteTime = '2020-01-01'");
+            let status = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &cmd])
+                .status()
+                .expect("invoke powershell");
+            assert!(status.success(), "powershell set LastWriteTime failed");
+        }
+    }
+}
+
+#[allow(clippy::expect_used)]
+fn walk_dirs_and_files(root: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        out.push(dir.clone());
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.reverse();
+    out
+}
+
+#[tokio::test]
+async fn ai_dev_cleaner_separates_caution_weights_from_safe_temp_caches_and_guards_processes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let paths = StandardPaths::for_home(root.to_path_buf());
+
+    // Model weights -> ALWAYS RiskLevel::Caution + selected_by_default == false
+    let lmstudio_models = root.join(".lmstudio/models/qwen2.5/model.gguf");
+    let lmstudio_cache_models = root.join(".cache/lm-studio/models/llama3/weights.gguf");
+    let gpt4all_models = root.join(".local/share/nomic.ai/GPT4All/mistral.gguf");
+    let comfy_models = root.join("ComfyUI/models/checkpoints/sdxl.safetensors");
+    let comfy_outputs = root.join("ComfyUI/output/render_0001.png");
+
+    // Temp / inference caches -> RiskLevel::Safe
+    let lmstudio_tmp = root.join(".cache/lm-studio/tmp/partial.bin");
+    let lmstudio_internal = root.join(".lmstudio/.internal/cache/kv.bin");
+    let gpt4all_cache = root.join(".cache/gpt4all/cache.bin");
+    let llamacpp_cache = root.join(".cache/llama.cpp/hf_cache.bin");
+    let mlx_cache = root.join(".cache/mlx/compiled.metallib");
+    let comfy_temp = root.join("ComfyUI/temp/preview.png");
+
+    for p in [
+        &lmstudio_models,
+        &lmstudio_cache_models,
+        &gpt4all_models,
+        &comfy_models,
+        &comfy_outputs,
+        &lmstudio_tmp,
+        &lmstudio_internal,
+        &gpt4all_cache,
+        &llamacpp_cache,
+        &mlx_cache,
+        &comfy_temp,
+    ] {
+        write_bytes(p, b"payload");
+    }
+
+    let profile = fake_profile(OsKind::Linux(LinuxDistro::Ubuntu));
+    let idle_inspector = MockProcessBackend::new(Vec::new(), 1);
+    let ctx_idle = ScanContext {
+        profile: &profile,
+        paths: &paths,
+        inspector: &idle_inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: false,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+
+    let items = AiDevCleaner
+        .scan(&ctx_idle, &CancellationToken::new())
+        .await
+        .expect("ai_dev scan");
+
+    // Check Caution model weights
+    for weight_dir in [
+        root.join(".lmstudio/models"),
+        root.join(".cache/lm-studio/models"),
+        root.join(".local/share/nomic.ai/GPT4All"),
+        root.join("ComfyUI/models"),
+        root.join("ComfyUI/output"),
+    ] {
+        let item = items
+            .iter()
+            .find(|i| i.path == weight_dir)
+            .unwrap_or_else(|| panic!("missing weight item {}", weight_dir.display()));
+        assert_eq!(item.risk, RiskLevel::Caution);
+        assert!(!item.selected_by_default);
+        assert!(item.active_pids.is_empty());
+    }
+
+    // Check Safe inference / temp caches
+    for cache_dir in [
+        root.join(".cache/lm-studio/tmp"),
+        root.join(".lmstudio/.internal/cache"),
+        root.join(".cache/gpt4all"),
+        root.join(".cache/llama.cpp"),
+        root.join(".cache/mlx"),
+        root.join("ComfyUI/temp"),
+    ] {
+        let item = items
+            .iter()
+            .find(|i| i.path == cache_dir)
+            .unwrap_or_else(|| panic!("missing cache item {}", cache_dir.display()));
+        assert_eq!(item.risk, RiskLevel::Safe);
+        assert!(item.selected_by_default);
+    }
+
+    // Active process guard (`llama-server`, `lms`, `comfyui`, `gpt4all`) prevents default selection
+    let busy_inspector = MockProcessBackend::new(
+        vec![make_proc(4242, "llama-server", vec!["llama-server"])],
+        1,
+    );
+    let ctx_busy = ScanContext {
+        profile: &profile,
+        paths: &paths,
+        inspector: &busy_inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: false,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+    let busy_items = AiDevCleaner
+        .scan(&ctx_busy, &CancellationToken::new())
+        .await
+        .expect("ai_dev busy scan");
+    assert!(!busy_items.is_empty());
+    for item in &busy_items {
+        assert_eq!(item.active_pids, vec![4242]);
+        assert!(!item.selected_by_default);
+    }
+}
+
+#[tokio::test]
+async fn home_project_scanner_detects_kondo_polyglot_game_engines_and_caution_venvs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let paths = StandardPaths::for_home(root.to_path_buf());
+
+    // Terraform
+    let tf = root.join("infra/tf-app");
+    write_bytes(&tf.join("main.tf"), b"terraform {}");
+    write_bytes(&tf.join(".terraform/providers/aws.bin"), b"provider");
+    set_age_days(&tf.join("main.tf"), 45);
+    set_age_days(&tf.join(".terraform/providers/aws.bin"), 45);
+
+    // Unity
+    let unity = root.join("games/unity-app");
+    write_bytes(
+        &unity.join("ProjectSettings/ProjectVersion.txt"),
+        b"m_EditorVersion: 2022.3.10f1",
+    );
+    write_bytes(&unity.join("Library/ArtifactDB"), b"unity-lib");
+    write_bytes(&unity.join("Temp/lock"), b"unity-temp");
+    write_bytes(&unity.join("Obj/Debug/a.obj"), b"unity-obj");
+    set_age_days(&unity.join("ProjectSettings/ProjectVersion.txt"), 45);
+    set_age_days(&unity.join("Library/ArtifactDB"), 45);
+    set_age_days(&unity.join("Temp/lock"), 45);
+    set_age_days(&unity.join("Obj/Debug/a.obj"), 45);
+
+    // Non-Unity ~/Library must still be pruned (must not trigger without ProjectSettings/ProjectVersion.txt)
+    write_bytes(&root.join("Library/Caches/unrelated.bin"), b"mac-library");
+
+    // Unreal Engine
+    let unreal = root.join("games/unreal-app");
+    write_bytes(&unreal.join("MyGame.uproject"), b"{}");
+    write_bytes(&unreal.join("Intermediate/Build/data.o"), b"obj");
+    write_bytes(&unreal.join("DerivedDataCache/Boot.ddc"), b"ddc");
+    set_age_days(&unreal.join("MyGame.uproject"), 45);
+    set_age_days(&unreal.join("Intermediate/Build/data.o"), 45);
+    set_age_days(&unreal.join("DerivedDataCache/Boot.ddc"), 45);
+
+    // Godot
+    let godot = root.join("games/godot-app");
+    write_bytes(&godot.join("project.godot"), b"[application]");
+    write_bytes(&godot.join(".godot/imported/sprite.ctex"), b"ctex");
+    set_age_days(&godot.join("project.godot"), 45);
+    set_age_days(&godot.join(".godot/imported/sprite.ctex"), 45);
+
+    // Elixir
+    let elixir = root.join("code/elixir-app");
+    write_bytes(&elixir.join("mix.exs"), b"defmodule App.MixProject do end");
+    write_bytes(&elixir.join("_build/dev/app.beam"), b"beam");
+    write_bytes(&elixir.join("deps/plug/mix.exs"), b"plug");
+    set_age_days(&elixir.join("mix.exs"), 45);
+    set_age_days(&elixir.join("_build/dev/app.beam"), 45);
+    set_age_days(&elixir.join("deps/plug/mix.exs"), 45);
+
+    // Haskell (stack.yaml + .cabal)
+    let hs_stack = root.join("code/hs-stack");
+    write_bytes(&hs_stack.join("stack.yaml"), b"resolver: lts-22.0");
+    write_bytes(&hs_stack.join(".stack-work/install/pkg.db"), b"stack");
+    set_age_days(&hs_stack.join("stack.yaml"), 45);
+    set_age_days(&hs_stack.join(".stack-work/install/pkg.db"), 45);
+
+    let hs_cabal = root.join("code/hs-cabal");
+    write_bytes(&hs_cabal.join("app.cabal"), b"name: app");
+    write_bytes(&hs_cabal.join("dist-newstyle/build/app.o"), b"cabal");
+    set_age_days(&hs_cabal.join("app.cabal"), 45);
+    set_age_days(&hs_cabal.join("dist-newstyle/build/app.o"), 45);
+
+    // SwiftPM
+    let swift = root.join("code/swift-app");
+    write_bytes(&swift.join("Package.swift"), b"// swift-tools-version:5.9");
+    write_bytes(&swift.join(".build/debug/App.swiftmodule"), b"swift");
+    set_age_days(&swift.join("Package.swift"), 45);
+    set_age_days(&swift.join(".build/debug/App.swiftmodule"), 45);
+
+    // CMake
+    let cmake = root.join("code/cmake-app");
+    write_bytes(&cmake.join("CMakeLists.txt"), b"project(app)");
+    write_bytes(&cmake.join("CMakeFiles/app.dir/main.o"), b"obj");
+    set_age_days(&cmake.join("CMakeLists.txt"), 45);
+    set_age_days(&cmake.join("CMakeFiles/app.dir/main.o"), 45);
+
+    // Python Virtualenvs (.venv and venv) -> RiskLevel::Caution, selected_by_default == false even when Stale!
+    let py_dotvenv = root.join("code/py-dotvenv");
+    write_bytes(&py_dotvenv.join("pyproject.toml"), b"[project]");
+    write_bytes(&py_dotvenv.join(".venv/bin/python"), b"py");
+    set_old_dir_tree(&py_dotvenv);
+
+    let py_venv = root.join("code/py-venv");
+    write_bytes(&py_venv.join("requirements.txt"), b"pytest");
+    write_bytes(&py_venv.join("venv/bin/python"), b"py");
+    set_old_dir_tree(&py_venv);
+
+    let profile = fake_profile(OsKind::Linux(LinuxDistro::Arch));
+    let inspector = MockProcessBackend::new(Vec::new(), 1);
+    let ctx = ScanContext {
+        profile: &profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: true,
+        include_recent_projects: true,
+        progress_tx: None,
+    };
+
+    let items = HomeProjectScanner::with_root(root)
+        .scan(&ctx, &CancellationToken::new())
+        .await
+        .expect("project_scan");
+
+    let expected_risks = [
+        (tf.join(".terraform"), RiskLevel::Moderate),
+        (unity.join("Library"), RiskLevel::Moderate),
+        (unity.join("Temp"), RiskLevel::Moderate),
+        (unity.join("Obj"), RiskLevel::Moderate),
+        (unreal.join("Intermediate"), RiskLevel::Moderate),
+        (unreal.join("DerivedDataCache"), RiskLevel::Moderate),
+        (godot.join(".godot"), RiskLevel::Safe),
+        (elixir.join("_build"), RiskLevel::Safe),
+        (elixir.join("deps"), RiskLevel::Moderate),
+        (hs_stack.join(".stack-work"), RiskLevel::Safe),
+        (hs_cabal.join("dist-newstyle"), RiskLevel::Safe),
+        (swift.join(".build"), RiskLevel::Safe),
+        (cmake.join("CMakeFiles"), RiskLevel::Safe),
+        (py_dotvenv.join(".venv"), RiskLevel::Caution),
+        (py_venv.join("venv"), RiskLevel::Caution),
+    ];
+
+    for (path, expected_risk) in expected_risks {
+        let item = items
+            .iter()
+            .find(|i| i.path == path)
+            .unwrap_or_else(|| panic!("expected project artifact {}", path.display()));
+        assert_eq!(
+            item.risk,
+            expected_risk,
+            "risk mismatch for {}",
+            path.display()
+        );
+        if expected_risk == RiskLevel::Caution {
+            assert!(
+                !item.selected_by_default,
+                "Python virtualenv {} must NEVER be selected_by_default",
+                path.display()
+            );
+            assert!(matches!(
+                item.activity,
+                Some(ProjectActivityStatus::Stale { .. })
+            ));
+        }
+    }
+
+    assert!(
+        !items
+            .iter()
+            .any(|i| i.path.starts_with(root.join("Library"))),
+        "macOS ~/Library without ProjectSettings/ProjectVersion.txt must remain pruned"
+    );
+}
+
+#[test]
+fn cargo_sweep_picks_only_stale_artifacts_and_preserves_fresh_outputs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let proj = tmp.path().join("my-rust-crate");
+    write_bytes(
+        &proj.join("Cargo.toml"),
+        b"[package]\nname = \"my-rust-crate\"\n",
+    );
+
+    let stale_dep = proj.join("target/debug/deps/libold_dep-111.rlib");
+    let fresh_dep = proj.join("target/debug/deps/libnew_dep-222.rlib");
+    let stale_build = proj.join("target/release/build/old_pkg-333/out");
+    let fresh_inc = proj.join("target/debug/incremental/my_rust_crate-444/s-1.bin");
+    let stale_fp = proj.join("target/debug/.fingerprint/old_pkg-555/dep-lib");
+
+    write_bytes(&stale_dep, &vec![b'a'; 2048]);
+    write_bytes(&fresh_dep, &vec![b'b'; 4096]);
+    write_bytes(&stale_build, &vec![b'c'; 1024]);
+    write_bytes(&fresh_inc, &vec![b'd'; 1024]);
+    write_bytes(&stale_fp, &vec![b'e'; 512]);
+
+    set_age_days(&stale_dep, 45);
+    set_age_days(&stale_build, 40);
+    set_age_days(&stale_fp, 35);
+    // fresh_dep and fresh_inc stay at mtime = now
+
+    let cand = scan_cargo_sweep_candidates(&proj, 30).expect("sweep candidate");
+    assert_eq!(cand.project_root, proj);
+    assert_eq!(cand.target_dir, proj.join("target"));
+    assert_eq!(cand.max_age_days, 30);
+    assert!(cand.stale_paths.contains(&stale_dep));
+    assert!(
+        cand.stale_paths
+            .contains(&proj.join("target/release/build/old_pkg-333"))
+    );
+    assert!(
+        cand.stale_paths
+            .contains(&proj.join("target/debug/.fingerprint/old_pkg-555"))
+    );
+    assert!(!cand.stale_paths.contains(&fresh_dep));
+    assert!(
+        !cand
+            .stale_paths
+            .contains(&proj.join("target/debug/incremental/my_rust_crate-444"))
+    );
+    assert_eq!(cand.total_bytes, 2048 + 1024 + 512);
+
+    let items = cargo_sweep_items_for_target(&proj, 30);
+    assert_eq!(items.len(), 3);
+    for item in &items {
+        assert_eq!(item.cleaner_id, "dev.rust.sweep");
+        assert_eq!(item.risk, RiskLevel::Moderate);
+        assert!(!item.selected_by_default);
+        assert_eq!(
+            item.allowed_root.as_deref(),
+            Some(proj.join("target").as_path())
+        );
+        assert_eq!(item.method, CleanMethod::FileDelete);
+    }
+
+    // Missing Cargo.toml -> None
+    let not_cargo = tmp.path().join("not-a-cargo-project");
+    write_bytes(&not_cargo.join("target/debug/deps/libold.rlib"), b"123");
+    set_age_days(&not_cargo.join("target/debug/deps/libold.rlib"), 45);
+    assert!(scan_cargo_sweep_candidates(&not_cargo, 30).is_none());
+}
+
+#[tokio::test]
+async fn mail_attachments_cleaner_surfaces_only_heavy_aged_non_db_files() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let paths = StandardPaths::for_home(root.to_path_buf());
+
+    let tb_imap = root.join(".thunderbird/abcd.default/ImapMail/imap.example.com");
+    let old_big_zip = tb_imap.join("attachments/presentation_backup.zip");
+    let recent_big_zip = tb_imap.join("attachments/recent_video.mp4");
+    let old_small_pdf = tb_imap.join("attachments/tiny_receipt.pdf");
+    let old_msf = tb_imap.join("INBOX.msf");
+    let old_sqlite = tb_imap.join("global-messages-db.sqlite");
+    let old_db = tb_imap.join("cache.db");
+    let old_inbox = tb_imap.join("INBOX");
+    let old_sent = tb_imap.join("Sent");
+    let old_drafts = tb_imap.join("Drafts");
+    let old_trash = tb_imap.join("Trash");
+
+    let big_payload = vec![b'x'; (DEFAULT_MIN_ATTACHMENT_BYTES + 1024) as usize];
+    write_bytes(&old_big_zip, &big_payload);
+    write_bytes(&recent_big_zip, &big_payload);
+    write_bytes(&old_small_pdf, &[b'y'; 4096]);
+    for forbidden in [
+        &old_msf,
+        &old_sqlite,
+        &old_db,
+        &old_inbox,
+        &old_sent,
+        &old_drafts,
+        &old_trash,
+    ] {
+        write_bytes(forbidden, &big_payload);
+        set_age_days(forbidden, 60);
+    }
+    set_age_days(&old_big_zip, 45);
+    set_age_days(&old_small_pdf, 45);
+    // recent_big_zip stays fresh (<30 days)
+
+    // Direct helper check
+    let found = scan_heavy_attachments_in(
+        &tb_imap,
+        DEFAULT_MIN_ATTACHMENT_BYTES,
+        DEFAULT_MIN_ATTACHMENT_AGE_DAYS,
+        &CancellationToken::new(),
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, old_big_zip);
+    assert_eq!(found[0].cleaner_id, "system.mail_attachments");
+    assert_eq!(found[0].category, CleanerCategory::App);
+    assert_eq!(found[0].risk, RiskLevel::Moderate);
+    assert!(!found[0].selected_by_default);
+    assert_eq!(found[0].method, CleanMethod::FileDelete);
+
+    // Registry integration check + Thunderbird process guard
+    let registry = CleanerRegistry::with_builtins(&paths).expect("with_builtins");
+    assert!(
+        registry
+            .modules()
+            .iter()
+            .any(|m| m.meta().id == "system.mail_attachments")
+    );
+
+    let profile = fake_profile(OsKind::Linux(LinuxDistro::Ubuntu));
+    let inspector =
+        MockProcessBackend::new(vec![make_proc(5150, "thunderbird", vec!["thunderbird"])], 1);
+    let ctx = ScanContext {
+        profile: &profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: false,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+    let items = registry
+        .scan_all(
+            &ctx,
+            &ScanFilter {
+                only_ids: Some(vec!["system.mail_attachments".to_string()]),
+                ..Default::default()
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("mail scan");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].path, old_big_zip);
+    assert_eq!(items[0].active_pids, vec![5150]);
+    assert!(!items[0].selected_by_default);
+    assert!(MailAttachmentsCleaner.meta().id == "system.mail_attachments");
+}
+
+#[test]
+fn wslconfig_parser_and_vm_disk_discovery_work_on_synthetic_tempdirs() {
+    assert!(parse_wslconfig_sparse_vhd(
+        "[wsl2]\nmemory=8GB\nsparseVhd = true\n"
+    ));
+    assert!(parse_wslconfig_sparse_vhd(
+        "[WSL2]\nSPARSEVHD=TRUE # enable sparse\n"
+    ));
+    assert!(!parse_wslconfig_sparse_vhd("[wsl2]\nsparseVhd=false\n"));
+    assert!(!parse_wslconfig_sparse_vhd(
+        "[experimental]\nsparseVhd=true\n"
+    ));
+    assert!(!parse_wslconfig_sparse_vhd("sparseVhd=true\n"));
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let paths = StandardPaths::for_home(root.to_path_buf());
+
+    write_bytes(&root.join(".wslconfig"), b"[wsl2]\nsparseVhd=true\n");
+
+    let ubuntu_vhdx =
+        root.join("AppData/Local/Packages/CanonicalGroupLimited.Ubuntu/LocalState/ext4.vhdx");
+    let wsl_vhdx = root.join("AppData/Local/wsl/distro-1/ext4.vhdx");
+    let docker_vhdx = root.join("AppData/Local/Docker/wsl/disk/docker_data.vhdx");
+    let docker_raw = root.join("Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw");
+    let orbstack_img = root.join(".orbstack/data/disk.img");
+    let lima_diffdisk = root.join(".lima/default/diffdisk");
+
+    for p in [
+        &ubuntu_vhdx,
+        &wsl_vhdx,
+        &docker_vhdx,
+        &orbstack_img,
+        &lima_diffdisk,
+    ] {
+        write_bytes(p, b"disk-header");
+    }
+
+    // Create a sparse Docker.raw file (apparent 4 MiB, physical ~0 or tiny)
+    fs::create_dir_all(docker_raw.parent().expect("parent")).expect("mkdir");
+    {
+        let mut f = fs::File::create(&docker_raw).expect("create sparse file");
+        f.write_all(b"raw").expect("write");
+        f.set_len(4 * 1024 * 1024).expect("set_len");
+    }
+
+    let images = discover_vm_disk_images(&paths);
+    assert_eq!(images.len(), 6);
+
+    let ubu = images
+        .iter()
+        .find(|i| i.path == ubuntu_vhdx)
+        .expect("ubuntu vhdx");
+    assert_eq!(ubu.kind, VmDiskKind::Wsl2Vhdx);
+    assert_eq!(ubu.sparse_vhd_enabled, Some(true));
+
+    let d_vhdx = images
+        .iter()
+        .find(|i| i.path == docker_vhdx)
+        .expect("docker vhdx");
+    assert_eq!(d_vhdx.kind, VmDiskKind::DockerDesktopVhdx);
+    assert_eq!(d_vhdx.sparse_vhd_enabled, Some(true));
+
+    let d_raw = images
+        .iter()
+        .find(|i| i.path == docker_raw)
+        .expect("docker raw");
+    assert_eq!(d_raw.kind, VmDiskKind::DockerDesktopRaw);
+    assert_eq!(d_raw.apparent_bytes, 4 * 1024 * 1024);
+    assert_eq!(d_raw.sparse_vhd_enabled, None);
+    #[cfg(unix)]
+    assert!(d_raw.physical_bytes < d_raw.apparent_bytes);
+
+    let orb = images
+        .iter()
+        .find(|i| i.path == orbstack_img)
+        .expect("orbstack");
+    assert_eq!(orb.kind, VmDiskKind::OrbStackDisk);
+
+    let lima = images
+        .iter()
+        .find(|i| i.path == lima_diffdisk)
+        .expect("lima");
+    assert_eq!(lima.kind, VmDiskKind::LimaDisk);
+}

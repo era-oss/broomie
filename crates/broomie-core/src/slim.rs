@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use broomie_platform::{OsKind, PlatformProfile};
+use broomie_platform::{ElevationPlan, OsKind, PlatformProfile, PrivilegeLevel};
 use serde::{Deserialize, Serialize};
 
 /// Mach-O universal ("fat") binary magic number (32-bit offsets, big-endian).
@@ -345,4 +345,123 @@ pub fn slim_verification_description(bundle_path: &Path) -> String {
         "Verify bundle signature integrity after slimming: `codesign --verify --deep --strict \"{}\"` (restore backup or ad-hoc re-sign only if explicitly desired)",
         bundle_path.display()
     )
+}
+
+/// Complete hardened execution plan for slimming a universal macOS `.app` bundle.
+///
+/// Sequences an APFS clone backup (`ditto --clone`), Finder detritus cleanup (`xattr -cr`),
+/// per-binary `lipo -thin arm64` + atomic replace steps, `codesign --verify --deep --strict`,
+/// and an optional [`ElevationPlan`] when the bundle is not writable by the current user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlimExecutionPlan {
+    pub bundle_path: PathBuf,
+    pub backup_path: PathBuf,
+    pub requires_elevation: bool,
+    pub clone_backup_cmd: (String, Vec<String>),
+    pub strip_xattr_cmd: (String, Vec<String>),
+    pub lipo_steps: Vec<(PathBuf, String, Vec<String>)>,
+    pub verify_cmd: (String, Vec<String>),
+    pub elevation_plan: Option<ElevationPlan>,
+}
+
+fn shell_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Builds a [`SlimExecutionPlan`] for `candidate` on `profile`.
+///
+/// When `owner_is_current_user` is `false` and `profile.privilege == PrivilegeLevel::User`
+/// (e.g., root-owned `/Applications/*.app`), `requires_elevation` is `true` and
+/// `elevation_plan` is constructed via [`ElevationPlan::for_command`].
+pub fn build_slim_execution_plan(
+    candidate: &SlimCandidate,
+    profile: &PlatformProfile,
+    owner_is_current_user: bool,
+) -> SlimExecutionPlan {
+    let bundle_path = candidate.bundle_path.clone();
+    let backup_path = PathBuf::from(format!("{}.broomie-backup", bundle_path.display()));
+    let bundle_str = bundle_path.to_string_lossy().into_owned();
+    let backup_str = backup_path.to_string_lossy().into_owned();
+
+    let clone_backup_cmd = (
+        "ditto".to_string(),
+        vec![
+            "--clone".to_string(),
+            bundle_str.clone(),
+            backup_str.clone(),
+        ],
+    );
+    let strip_xattr_cmd = (
+        "xattr".to_string(),
+        vec!["-cr".to_string(), bundle_str.clone()],
+    );
+
+    let mut lipo_steps = Vec::with_capacity(candidate.binary_paths.len());
+    let mut lipo_shell_parts = Vec::with_capacity(candidate.binary_paths.len());
+    for bin_path in &candidate.binary_paths {
+        let tmp_arm64 = PathBuf::from(format!("{}.arm64", bin_path.display()));
+        let (prog, args) = slim_binary_command_plan(bin_path, &tmp_arm64);
+        lipo_steps.push((bin_path.clone(), prog, args));
+
+        let bin_q = shell_single_quote(&bin_path.to_string_lossy());
+        let tmp_q = shell_single_quote(&tmp_arm64.to_string_lossy());
+        lipo_shell_parts.push(format!(
+            "lipo -thin arm64 {bin_q} -output {tmp_q} && mv -f {tmp_q} {bin_q}"
+        ));
+    }
+
+    let verify_cmd = slim_verify_codesign_command(&bundle_path);
+    let requires_elevation = profile.privilege == PrivilegeLevel::User && !owner_is_current_user;
+
+    let elevation_plan = if requires_elevation {
+        let has_nul = bundle_str.contains('\0')
+            || backup_str.contains('\0')
+            || candidate
+                .binary_paths
+                .iter()
+                .any(|p| p.to_string_lossy().contains('\0'));
+        if has_nul {
+            None
+        } else {
+            let bundle_q = shell_single_quote(&bundle_str);
+            let backup_q = shell_single_quote(&backup_str);
+            let mut cmds = vec![
+                "set -e".to_string(),
+                format!("ditto --clone {bundle_q} {backup_q}"),
+                format!("xattr -cr {bundle_q}"),
+            ];
+            cmds.extend(lipo_shell_parts);
+            cmds.push(format!("codesign --verify --deep --strict {bundle_q}"));
+            let script = cmds.join(" && ");
+            ElevationPlan::for_command(
+                profile,
+                "sh",
+                &["-c", &script],
+                format!("Slim universal application bundle {}", candidate.app_name),
+            )
+        }
+    } else {
+        None
+    };
+
+    SlimExecutionPlan {
+        bundle_path,
+        backup_path,
+        requires_elevation,
+        clone_backup_cmd,
+        strip_xattr_cmd,
+        lipo_steps,
+        verify_cmd,
+        elevation_plan,
+    }
 }

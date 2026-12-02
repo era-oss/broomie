@@ -19,6 +19,7 @@ use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 use crate::diagnostics::DiagnosticEntry;
 use crate::error::BroomieError;
 use crate::optimizer::{OptimizationApplyResult, OptimizationRecommendation, OptimizationReport};
+use crate::smart_care::{SmartCareApplyResult, SmartCareReport};
 
 /// Summary emitted after a cleaner scan completes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +136,15 @@ pub enum CoreCommand {
         #[serde(skip)]
         credential: ElevationCredential,
     },
+    RunSmartCareScan,
+    ApplySmartCareSafe {
+        items: Vec<CleanItem>,
+        dry_run: bool,
+    },
+    RunHygieneProfile {
+        profile_name: String,
+        dry_run: bool,
+    },
     SaveConfig(BroomieConfig),
 }
 
@@ -189,6 +199,12 @@ pub enum CoreEvent {
     },
     OptimizationsReady(OptimizationReport),
     OptimizationApplied(OptimizationApplyResult),
+    SmartCareReady(SmartCareReport),
+    SmartCareApplied(SmartCareApplyResult),
+    HygieneProfileCompleted {
+        profile_name: String,
+        summary: CleanSummary,
+    },
     ConfigUpdated(BroomieConfig),
     Error(String),
 }

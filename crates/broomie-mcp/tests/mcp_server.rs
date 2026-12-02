@@ -6,8 +6,8 @@ use broomie_core::platform::{LinuxDistro, OsKind, PlatformProfile, PrivilegeLeve
 use broomie_core::{BroomieConfig, CoreBackend, MockCoreBackend, RealCoreBackend};
 use broomie_mcp::{
     MCP_PROTOCOL_VERSION, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS,
-    TOOL_SCAN_JUNK, TOOL_SCAN_OPTIMIZATIONS, TOOL_SYSTEM_HEALTH, error_codes, handle_json_rpc_line,
-    run_reader_writer,
+    TOOL_SCAN_JUNK, TOOL_SCAN_OPTIMIZATIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH, error_codes,
+    handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -90,7 +90,7 @@ async fn initialize_ping_and_notifications() {
 }
 
 #[tokio::test]
-async fn tools_list_exposes_only_six_read_only_tools() {
+async fn tools_list_exposes_only_seven_read_only_tools() {
     let backend = mock_backend();
 
     let resp = rpc(
@@ -106,7 +106,7 @@ async fn tools_list_exposes_only_six_read_only_tools() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools should be an array");
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
 
     let names: HashSet<&str> = tools
         .iter()
@@ -121,6 +121,7 @@ async fn tools_list_exposes_only_six_read_only_tools() {
             TOOL_JUNK_REPORT,
             TOOL_FIND_LARGE_FILES,
             TOOL_SCAN_OPTIMIZATIONS,
+            TOOL_SMART_CARE,
         ])
     );
 
@@ -152,6 +153,16 @@ async fn tools_list_exposes_only_six_read_only_tools() {
         "Inspect the host for system/storage optimization recommendations with root cause, evidence, impact, and expected outcome (read-only; never applies changes)."
     );
     assert_eq!(scan_opt["inputSchema"]["properties"], json!({}));
+
+    let smart_care = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_SMART_CARE)
+        .expect("broomie_smart_care descriptor");
+    assert_eq!(
+        smart_care["description"],
+        "Run a unified read-only Smart Care assessment combining Safe reclaimable items, optimization findings, coding-agent anomalies, and SystemHealthScore (read-only; never modifies files)."
+    );
+    assert_eq!(smart_care["inputSchema"]["properties"], json!({}));
 
     let find_large = tools
         .iter()
@@ -558,7 +569,7 @@ async fn run_reader_writer_streams_newline_delimited_json_rpc() {
     assert_eq!(r2["id"], 2);
     assert_eq!(r2["result"], json!({}));
     assert_eq!(r3["id"], 3);
-    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(6));
+    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(7));
 }
 
 fn collect_tree_snapshot(
@@ -1005,5 +1016,121 @@ async fn tool_system_health_real_read_only_backend_reports_hidden_space_insights
     assert_eq!(
         before_snapshot, after_snapshot,
         "read-only broomie_system_health must create, modify, or delete 0 files/dirs"
+    );
+}
+
+#[tokio::test]
+async fn tool_smart_care_returns_unified_read_only_report() {
+    let backend = mock_backend();
+
+    let resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 95,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SMART_CARE,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(resp["result"]["isError"], false);
+    let payload: Value = serde_json::from_str(
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid JSON smart care report");
+
+    let pre_health = &payload["pre_health"];
+    assert!(pre_health.is_object(), "expected pre_health object");
+    assert!(
+        pre_health["score"].as_u64().is_some_and(|s| s <= 100),
+        "expected pre_health.score in 0..=100"
+    );
+
+    let safe_items = payload["safe_clean_items"]
+        .as_array()
+        .expect("safe_clean_items array");
+    assert!(!safe_items.is_empty());
+    let mut expected_bytes = 0_u64;
+    for item in safe_items {
+        assert_eq!(item["risk"], "Safe");
+        assert!(item["requires_elevation"].is_null());
+        assert!(
+            item["active_pids"]
+                .as_array()
+                .is_none_or(|pids| pids.is_empty())
+        );
+        expected_bytes += item["size_bytes"].as_u64().unwrap_or(0);
+    }
+    assert_eq!(
+        payload["safe_reclaimable_bytes"].as_u64(),
+        Some(expected_bytes)
+    );
+    assert!(payload["skipped_non_safe_count"].as_u64().is_some());
+    assert!(payload["optimizations"]["recommendations"].is_array());
+    assert!(payload["agent_anomalies"].as_u64().is_some());
+    assert!(payload["hygiene_count"].as_u64().is_some());
+    assert!(payload["duration_ms"].as_u64().is_some());
+}
+
+#[tokio::test]
+async fn tool_smart_care_real_read_only_backend_creates_zero_files() {
+    let tmp = TempDir::new().expect("tempdir");
+    let thumb_dir = tmp.path().join(".cache/thumbnails");
+    std::fs::create_dir_all(&thumb_dir).expect("create thumbnails dir");
+    let thumb_file = thumb_dir.join("sample.png");
+    std::fs::write(&thumb_file, b"fake-thumbnail-bytes").expect("write thumbnail");
+
+    let before_snapshot = collect_tree_snapshot(tmp.path()).expect("snapshot before");
+
+    let isolated_backend: Arc<dyn CoreBackend> = Arc::new(
+        RealCoreBackend::with_context(
+            broomie_core::platform::PlatformProfile::detect(),
+            StandardPaths::for_home(tmp.path().to_path_buf()),
+            BroomieConfig::default(),
+            None,
+        )
+        .expect("construct isolated RealCoreBackend")
+        .with_read_only(true),
+    );
+
+    let resp = rpc(
+        &isolated_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 96,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SMART_CARE,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(resp["result"]["isError"], false);
+    let payload: Value = serde_json::from_str(
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid JSON smart care payload from read-only RealCoreBackend");
+    assert!(payload["safe_clean_items"].is_array());
+    assert!(payload["safe_reclaimable_bytes"].as_u64().is_some());
+    assert!(payload["skipped_non_safe_count"].as_u64().is_some());
+    assert!(payload["optimizations"]["recommendations"].is_array());
+    assert!(payload["agent_anomalies"].as_u64().is_some());
+    assert!(payload["hygiene_count"].as_u64().is_some());
+    assert!(payload["duration_ms"].as_u64().is_some());
+
+    let after_snapshot = collect_tree_snapshot(tmp.path()).expect("snapshot after");
+    assert_eq!(
+        before_snapshot, after_snapshot,
+        "read-only broomie_smart_care must create, modify, or delete 0 files/dirs"
     );
 }

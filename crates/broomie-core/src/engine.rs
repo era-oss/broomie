@@ -22,8 +22,9 @@ use broomie_cleaners::{
 use broomie_monitor::{
     AgentNode, AgentReaper, AgentRole, AgentSignatures, AgentState, AgentTreeSnapshot,
     ClassifierThresholds, DiskStats, IoTracker, JunkReport, OsTimerCommandRunner, ReapAction,
-    ReapReport, ResourceMonitor, ResourceSnapshot, TimerStatus, TopProcessEntry, build_junk_report,
-    capture_hot_dir_snapshots, install_radar_timer, scan_agent_tree, uninstall_radar_timer,
+    ReapReport, ResourceMonitor, ResourceSnapshot, SystemHealthScore, TimerStatus, TopProcessEntry,
+    build_junk_report, capture_hot_dir_snapshots, install_radar_timer, scan_agent_tree,
+    uninstall_radar_timer,
 };
 use broomie_platform::{
     DevToolchain, ElevationCredential, ElevationExecOutcome, ElevationPlan, ElevationRunner,
@@ -43,6 +44,7 @@ use crate::error::BroomieError;
 use crate::events::{
     CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent, ScanSummary,
 };
+use crate::hygiene::{select_hygiene_items, validate_hygiene_profile_name};
 use crate::optimizer::{
     OptimizationAction, OptimizationApplyResult, OptimizationCategory, OptimizationOutcome,
     OptimizationRecommendation, OptimizationRegistry, OptimizationReport, OptimizationRisk,
@@ -52,6 +54,7 @@ use crate::safety::{
     DEFAULT_CLI_TIMEOUT, ELEVATION_TIMEOUT, ELEVATION_VALIDATE_TIMEOUT, SafetyGuard,
     clean_item_from_remnant, run_bounded_cli_command,
 };
+use crate::smart_care::{SmartCareApplyResult, SmartCareReport, filter_smart_care_safe_items};
 
 type MonitorReq = tokio::sync::oneshot::Sender<Result<ResourceSnapshot, BroomieError>>;
 
@@ -259,6 +262,129 @@ impl RealCoreBackend {
             tracing::debug!(%err, "core event receiver dropped");
         }
     }
+
+    async fn sample_resources_snapshot(&self) -> Result<ResourceSnapshot, BroomieError> {
+        let tx = self.ensure_monitor_sender()?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let reply_rx = match tx.send(reply_tx) {
+            Ok(()) => reply_rx,
+            Err(send_err) => {
+                self.reset_monitor_sender();
+                let fresh_tx = self.ensure_monitor_sender()?;
+                let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
+                drop(send_err);
+                fresh_tx.send(retry_tx).map_err(|_| {
+                    BroomieError::Other("resource monitor worker thread terminated".to_string())
+                })?;
+                retry_rx
+            }
+        };
+
+        let snapshot = reply_rx.await.map_err(|_| {
+            BroomieError::Other("resource monitor reply channel closed".to_string())
+        })??;
+
+        let tracker_arc = self.io_tracker.clone();
+        let inspector = self.inspector.clone();
+        let storage = self.storage.clone();
+        if !self.read_only
+            && let Some(db) = storage
+            && let Err(err) = tokio::task::spawn_blocking(move || {
+                if let Ok(procs) = inspector.list_processes()
+                    && let Ok(mut tracker) = tracker_arc.lock()
+                {
+                    let samples = tracker.tick(&procs);
+                    if !samples.is_empty()
+                        && let Err(err) = db.record_process_write_samples(&samples)
+                    {
+                        tracing::debug!(%err, "failed to record process write samples");
+                    }
+                }
+            })
+            .await
+        {
+            tracing::debug!(%err, "io tracker task join error");
+        }
+
+        Ok(snapshot)
+    }
+
+    async fn count_agent_anomalies(&self) -> usize {
+        let cfg = self.read_config();
+        let paths = self.paths.clone();
+        let inspector = self.inspector.clone();
+        match tokio::task::spawn_blocking(move || -> Result<usize, BroomieError> {
+            let sigs = AgentSignatures::load(&paths)?;
+            let thresholds = ClassifierThresholds {
+                runaway_cpu_percent: cfg.runaway_cpu_percent,
+                runaway_rss_bytes: cfg.runaway_rss_mb.saturating_mul(1024 * 1024),
+                min_runaway_age_secs: 60,
+            };
+            let snap = scan_agent_tree(inspector.as_ref(), &sigs, &thresholds)?;
+            Ok(snap.zombie_count + snap.orphan_count + snap.runaway_count)
+        })
+        .await
+        {
+            Ok(Ok(count)) => count,
+            Ok(Err(err)) => {
+                tracing::debug!(%err, "agent anomaly scan unavailable");
+                0
+            }
+            Err(err) => {
+                tracing::debug!(%err, "agent anomaly scan join error");
+                0
+            }
+        }
+    }
+
+    async fn sample_health_and_anomalies(&self) -> (Option<SystemHealthScore>, usize) {
+        let agent_anomalies = self.count_agent_anomalies().await;
+        let health = match self.sample_resources_snapshot().await {
+            Ok(snap) => Some(snap.health_score(agent_anomalies)),
+            Err(err) => {
+                tracing::debug!(%err, "resource monitor unavailable while sampling health score");
+                None
+            }
+        };
+        (health, agent_anomalies)
+    }
+
+    async fn run_clean_with_progress(
+        &self,
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+        allow_active: bool,
+        events: &mpsc::Sender<CoreEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<CleanSummary, BroomieError> {
+        let guard = self.guard.clone();
+        let inspector = self.inspector.clone();
+        let storage = self.storage.clone();
+        let cancel_bg = cancel.clone();
+        let events_bg = events.clone();
+
+        tokio::task::spawn_blocking(move || {
+            guard.execute_clean_with_progress(
+                &items,
+                mode,
+                allow_active,
+                inspector.as_ref(),
+                storage.as_deref(),
+                &cancel_bg,
+                Some(&|completed, total, freed_bytes| {
+                    if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
+                        completed,
+                        total,
+                        freed_bytes,
+                    }) {
+                        tracing::trace!(%err, "clean progress event dropped");
+                    }
+                }),
+            )
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("clean task join error: {e}")))?
+    }
 }
 
 #[async_trait]
@@ -351,34 +477,9 @@ impl CoreBackend for RealCoreBackend {
                 mode,
                 allow_active,
             } => {
-                let guard = self.guard.clone();
-                let inspector = self.inspector.clone();
-                let storage = self.storage.clone();
-                let cancel_bg = cancel.clone();
-                let events_bg = events.clone();
-
-                let summary = tokio::task::spawn_blocking(move || {
-                    guard.execute_clean_with_progress(
-                        &items,
-                        mode,
-                        allow_active,
-                        inspector.as_ref(),
-                        storage.as_deref(),
-                        &cancel_bg,
-                        Some(&|completed, total, freed_bytes| {
-                            if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
-                                completed,
-                                total,
-                                freed_bytes,
-                            }) {
-                                tracing::trace!(%err, "clean progress event dropped");
-                            }
-                        }),
-                    )
-                })
-                .await
-                .map_err(|e| BroomieError::Other(format!("clean task join error: {e}")))??;
-
+                let summary = self
+                    .run_clean_with_progress(items, mode, allow_active, &events, &cancel)
+                    .await?;
                 Self::emit(&events, CoreEvent::CleanCompleted(summary)).await;
                 Ok(())
             }
@@ -466,50 +567,7 @@ impl CoreBackend for RealCoreBackend {
             }
 
             CoreCommand::SampleResources => {
-                let tx = self.ensure_monitor_sender()?;
-                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                let reply_rx = match tx.send(reply_tx) {
-                    Ok(()) => reply_rx,
-                    Err(send_err) => {
-                        self.reset_monitor_sender();
-                        let fresh_tx = self.ensure_monitor_sender()?;
-                        let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
-                        drop(send_err);
-                        fresh_tx.send(retry_tx).map_err(|_| {
-                            BroomieError::Other(
-                                "resource monitor worker thread terminated".to_string(),
-                            )
-                        })?;
-                        retry_rx
-                    }
-                };
-
-                let snapshot = reply_rx.await.map_err(|_| {
-                    BroomieError::Other("resource monitor reply channel closed".to_string())
-                })??;
-
-                let tracker_arc = self.io_tracker.clone();
-                let inspector = self.inspector.clone();
-                let storage = self.storage.clone();
-                if !self.read_only
-                    && let Some(db) = storage
-                    && let Err(err) = tokio::task::spawn_blocking(move || {
-                        if let Ok(procs) = inspector.list_processes()
-                            && let Ok(mut tracker) = tracker_arc.lock()
-                        {
-                            let samples = tracker.tick(&procs);
-                            if !samples.is_empty()
-                                && let Err(err) = db.record_process_write_samples(&samples)
-                            {
-                                tracing::debug!(%err, "failed to record process write samples");
-                            }
-                        }
-                    })
-                    .await
-                {
-                    tracing::debug!(%err, "io tracker task join error");
-                }
-
+                let snapshot = self.sample_resources_snapshot().await?;
                 Self::emit(&events, CoreEvent::ResourceTick(snapshot)).await;
                 Ok(())
             }
@@ -1060,6 +1118,182 @@ impl CoreBackend for RealCoreBackend {
                     }
                     Err(err) => Err(err),
                 }
+            }
+
+            CoreCommand::RunSmartCareScan => {
+                let started = Instant::now();
+                let cfg = self.read_config();
+                let (pre_health, agent_anomalies) = self.sample_health_and_anomalies().await;
+
+                if cancel.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+
+                let effective_filter = ScanFilter {
+                    categories: None,
+                    only_ids: None,
+                    include_elevation_locked: true,
+                };
+                let all_items = {
+                    let ctx = ScanContext {
+                        profile: &self.profile,
+                        paths: &self.paths,
+                        inspector: self.inspector.as_ref(),
+                        idle_days_threshold: cfg.idle_days,
+                        excludes: &cfg.excludes,
+                        whitelist_domains: &cfg.whitelist_domains,
+                        scan_home_projects: false,
+                        include_recent_projects: false,
+                        progress_tx: None,
+                    };
+                    self.registry
+                        .scan_all(&ctx, &effective_filter, &cancel)
+                        .await?
+                };
+                let (safe_clean_items, skipped_non_safe_count) =
+                    filter_smart_care_safe_items(&all_items);
+                let (safe_reclaimable_bytes, _) = compute_scan_totals(&safe_clean_items);
+
+                let profile_for_opt = self.profile.clone();
+                let paths_for_opt = self.paths.clone();
+                let optimizations = tokio::task::spawn_blocking(move || {
+                    let ctx = OptimizeContext {
+                        profile: &profile_for_opt,
+                        paths: &paths_for_opt,
+                    };
+                    OptimizationRegistry::with_builtins().scan(&ctx)
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("smart care opt join error: {e}")))?;
+
+                let cache_dir = self.paths.cache_dir.clone();
+                let cancel_hyg = cancel.clone();
+                let hygiene_count = tokio::task::spawn_blocking(move || {
+                    if !cache_dir.is_dir() {
+                        return Ok(0usize);
+                    }
+                    match find_empty_and_broken(&cache_dir, &cancel_hyg) {
+                        Ok(hyg) => Ok(hyg.empty_dirs.len() + hyg.broken_symlinks.len()),
+                        Err(broomie_analyzer::AnalyzerError::Cancelled) => {
+                            Err(BroomieError::Cancelled)
+                        }
+                        Err(err) => {
+                            tracing::debug!(%err, "smart care hygiene check unavailable");
+                            Ok(0)
+                        }
+                    }
+                })
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("smart care hygiene join error: {e}"))
+                })??;
+
+                let duration_ms = started.elapsed().as_millis() as u64;
+                Self::emit(
+                    &events,
+                    CoreEvent::SmartCareReady(SmartCareReport {
+                        pre_health,
+                        safe_clean_items,
+                        safe_reclaimable_bytes,
+                        skipped_non_safe_count,
+                        optimizations,
+                        agent_anomalies,
+                        hygiene_count,
+                        duration_ms,
+                    }),
+                )
+                .await;
+                Ok(())
+            }
+
+            CoreCommand::ApplySmartCareSafe { items, dry_run } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                let (safe_items, skipped_non_safe_or_elevated) =
+                    filter_smart_care_safe_items(&items);
+                let mode = if dry_run {
+                    DeletionMode::DryRun
+                } else {
+                    DeletionMode::Trash
+                };
+                let clean_summary = self
+                    .run_clean_with_progress(safe_items, mode, false, &events, &cancel)
+                    .await?;
+                let (post_health, _) = self.sample_health_and_anomalies().await;
+                Self::emit(
+                    &events,
+                    CoreEvent::SmartCareApplied(SmartCareApplyResult {
+                        clean_summary,
+                        skipped_non_safe_or_elevated,
+                        post_health,
+                        dry_run,
+                    }),
+                )
+                .await;
+                Ok(())
+            }
+
+            CoreCommand::RunHygieneProfile {
+                profile_name,
+                dry_run,
+            } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                validate_hygiene_profile_name(&profile_name)?;
+                let cfg = self.read_config();
+                let hygiene_profile = cfg
+                    .hygiene_profiles
+                    .iter()
+                    .find(|p| p.name == profile_name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        BroomieError::NotFound(format!(
+                            "hygiene profile `{profile_name}` not found"
+                        ))
+                    })?;
+
+                let scan_home_projects = hygiene_profile
+                    .categories
+                    .contains(&CleanerCategory::DevProject);
+                let filter = ScanFilter {
+                    categories: Some(hygiene_profile.categories.clone()),
+                    only_ids: None,
+                    include_elevation_locked: false,
+                };
+                let scanned = {
+                    let ctx = ScanContext {
+                        profile: &self.profile,
+                        paths: &self.paths,
+                        inspector: self.inspector.as_ref(),
+                        idle_days_threshold: cfg.idle_days,
+                        excludes: &cfg.excludes,
+                        whitelist_domains: &cfg.whitelist_domains,
+                        scan_home_projects,
+                        include_recent_projects: false,
+                        progress_tx: None,
+                    };
+                    self.registry.scan_all(&ctx, &filter, &cancel).await?
+                };
+                let selected = select_hygiene_items(&scanned, &hygiene_profile);
+                let mode = if dry_run || hygiene_profile.dry_run_only {
+                    DeletionMode::DryRun
+                } else {
+                    DeletionMode::Trash
+                };
+                let summary = self
+                    .run_clean_with_progress(selected, mode, false, &events, &cancel)
+                    .await?;
+                Self::emit(
+                    &events,
+                    CoreEvent::HygieneProfileCompleted {
+                        profile_name,
+                        summary,
+                    },
+                )
+                .await;
+                Ok(())
             }
 
             CoreCommand::SaveConfig(new_cfg) => {
@@ -2029,6 +2263,93 @@ impl MockCoreBackend {
             ],
         }
     }
+
+    async fn mock_execute_clean(
+        &self,
+        items: &[CleanItem],
+        mode: DeletionMode,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> CleanSummary {
+        let session_id = format!("mock-clean-{}", Utc::now().timestamp_millis());
+        let total = items.len();
+        let mut freed_bytes = 0u64;
+        let mut succeeded_count = 0usize;
+        let mut skipped_count = 0usize;
+        let mut outcomes = Vec::with_capacity(total);
+
+        let outcome_label = match mode {
+            DeletionMode::DryRun => "DryRun",
+            DeletionMode::Trash => "Trashed",
+            DeletionMode::Permanent | DeletionMode::Shred => "Deleted",
+        };
+
+        for (idx, item) in items.iter().enumerate() {
+            if item.requires_elevation.is_some() && self.profile.privilege == PrivilegeLevel::User {
+                skipped_count += 1;
+                self.diagnostics.record(
+                    DiagnosticLevel::Warn,
+                    "broomie_core::safety",
+                    format!("Skipped item requiring elevation: {}", item.id),
+                    Some(format!("path={}", item.path.display())),
+                );
+                outcomes.push(CleanItemOutcome {
+                    item_id: item.id.clone(),
+                    path: item.path.clone(),
+                    size_bytes: item.size_bytes,
+                    outcome: "Skipped".to_string(),
+                    error: Some("Requires elevation".to_string()),
+                });
+            } else {
+                succeeded_count += 1;
+                freed_bytes = freed_bytes.saturating_add(item.size_bytes);
+                outcomes.push(CleanItemOutcome {
+                    item_id: item.id.clone(),
+                    path: item.path.clone(),
+                    size_bytes: item.size_bytes,
+                    outcome: outcome_label.to_string(),
+                    error: None,
+                });
+                if let Ok(mut logs) = self.audit_logs.write() {
+                    let next_id = (logs.len() + 1) as i64;
+                    logs.insert(
+                        0,
+                        AuditRecord {
+                            id: Some(next_id),
+                            session_id: session_id.clone(),
+                            timestamp: Utc::now(),
+                            cleaner_id: item.cleaner_id.clone(),
+                            path: item.path.to_string_lossy().into_owned(),
+                            size_bytes: item.size_bytes,
+                            deletion_mode: format!("{mode:?}"),
+                            risk_level: format!("{:?}", item.risk),
+                            outcome: outcome_label.to_string(),
+                            error_msg: None,
+                        },
+                    );
+                }
+            }
+
+            RealCoreBackend::emit(
+                events,
+                CoreEvent::CleanProgress {
+                    completed: idx + 1,
+                    total,
+                    freed_bytes,
+                },
+            )
+            .await;
+        }
+
+        CleanSummary {
+            session_id,
+            mode,
+            freed_bytes,
+            succeeded_count,
+            failed_count: 0,
+            skipped_count,
+            outcomes,
+        }
+    }
 }
 
 #[async_trait]
@@ -2109,91 +2430,8 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::CleanItems { items, mode, .. } => {
-                let session_id = format!("mock-clean-{}", Utc::now().timestamp_millis());
-                let total = items.len();
-                let mut freed_bytes = 0u64;
-                let mut succeeded_count = 0usize;
-                let mut skipped_count = 0usize;
-                let mut outcomes = Vec::with_capacity(total);
-
-                let outcome_label = match mode {
-                    DeletionMode::DryRun => "DryRun",
-                    DeletionMode::Trash => "Trashed",
-                    DeletionMode::Permanent | DeletionMode::Shred => "Deleted",
-                };
-
-                for (idx, item) in items.iter().enumerate() {
-                    if item.requires_elevation.is_some()
-                        && self.profile.privilege == PrivilegeLevel::User
-                    {
-                        skipped_count += 1;
-                        self.diagnostics.record(
-                            DiagnosticLevel::Warn,
-                            "broomie_core::safety",
-                            format!("Skipped item requiring elevation: {}", item.id),
-                            Some(format!("path={}", item.path.display())),
-                        );
-                        outcomes.push(CleanItemOutcome {
-                            item_id: item.id.clone(),
-                            path: item.path.clone(),
-                            size_bytes: item.size_bytes,
-                            outcome: "Skipped".to_string(),
-                            error: Some("Requires elevation".to_string()),
-                        });
-                    } else {
-                        succeeded_count += 1;
-                        freed_bytes = freed_bytes.saturating_add(item.size_bytes);
-                        outcomes.push(CleanItemOutcome {
-                            item_id: item.id.clone(),
-                            path: item.path.clone(),
-                            size_bytes: item.size_bytes,
-                            outcome: outcome_label.to_string(),
-                            error: None,
-                        });
-                        if let Ok(mut logs) = self.audit_logs.write() {
-                            let next_id = (logs.len() + 1) as i64;
-                            logs.insert(
-                                0,
-                                AuditRecord {
-                                    id: Some(next_id),
-                                    session_id: session_id.clone(),
-                                    timestamp: Utc::now(),
-                                    cleaner_id: item.cleaner_id.clone(),
-                                    path: item.path.to_string_lossy().into_owned(),
-                                    size_bytes: item.size_bytes,
-                                    deletion_mode: format!("{mode:?}"),
-                                    risk_level: format!("{:?}", item.risk),
-                                    outcome: outcome_label.to_string(),
-                                    error_msg: None,
-                                },
-                            );
-                        }
-                    }
-
-                    RealCoreBackend::emit(
-                        &events,
-                        CoreEvent::CleanProgress {
-                            completed: idx + 1,
-                            total,
-                            freed_bytes,
-                        },
-                    )
-                    .await;
-                }
-
-                RealCoreBackend::emit(
-                    &events,
-                    CoreEvent::CleanCompleted(CleanSummary {
-                        session_id,
-                        mode,
-                        freed_bytes,
-                        succeeded_count,
-                        failed_count: 0,
-                        skipped_count,
-                        outcomes,
-                    }),
-                )
-                .await;
+                let summary = self.mock_execute_clean(&items, mode, &events).await;
+                RealCoreBackend::emit(&events, CoreEvent::CleanCompleted(summary)).await;
                 Ok(())
             }
             CoreCommand::CleanItemsElevated {
@@ -2803,6 +3041,92 @@ impl CoreBackend for MockCoreBackend {
                     Ok(())
                 }
             },
+            CoreCommand::RunSmartCareScan => {
+                let agents = self.fixture_agents();
+                let agent_anomalies =
+                    agents.zombie_count + agents.orphan_count + agents.runaway_count;
+                let pre_health = Some(self.fixture_resources().health_score(agent_anomalies));
+                let (safe_clean_items, skipped_non_safe_count) =
+                    filter_smart_care_safe_items(&self.items);
+                let (safe_reclaimable_bytes, _) = compute_scan_totals(&safe_clean_items);
+                let optimizations = OptimizationReport {
+                    recommendations: self.optimizations.clone(),
+                    scanned_rules: 7,
+                    duration_ms: 8,
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::SmartCareReady(SmartCareReport {
+                        pre_health,
+                        safe_clean_items,
+                        safe_reclaimable_bytes,
+                        skipped_non_safe_count,
+                        optimizations,
+                        agent_anomalies,
+                        hygiene_count: 2,
+                        duration_ms: 14,
+                    }),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ApplySmartCareSafe { items, dry_run } => {
+                let (safe_items, skipped_non_safe_or_elevated) =
+                    filter_smart_care_safe_items(&items);
+                let mode = if dry_run {
+                    DeletionMode::DryRun
+                } else {
+                    DeletionMode::Trash
+                };
+                let clean_summary = self.mock_execute_clean(&safe_items, mode, &events).await;
+                let agents = self.fixture_agents();
+                let anomalies = agents.zombie_count + agents.orphan_count + agents.runaway_count;
+                let post_health = Some(self.fixture_resources().health_score(anomalies));
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::SmartCareApplied(SmartCareApplyResult {
+                        clean_summary,
+                        skipped_non_safe_or_elevated,
+                        post_health,
+                        dry_run,
+                    }),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::RunHygieneProfile {
+                profile_name,
+                dry_run,
+            } => {
+                validate_hygiene_profile_name(&profile_name)?;
+                let cfg = self.config();
+                let hygiene_profile = cfg
+                    .hygiene_profiles
+                    .iter()
+                    .find(|p| p.name == profile_name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        BroomieError::NotFound(format!(
+                            "hygiene profile `{profile_name}` not found"
+                        ))
+                    })?;
+                let selected = select_hygiene_items(&self.items, &hygiene_profile);
+                let mode = if dry_run || hygiene_profile.dry_run_only {
+                    DeletionMode::DryRun
+                } else {
+                    DeletionMode::Trash
+                };
+                let summary = self.mock_execute_clean(&selected, mode, &events).await;
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::HygieneProfileCompleted {
+                        profile_name,
+                        summary,
+                    },
+                )
+                .await;
+                Ok(())
+            }
             CoreCommand::SaveConfig(new_cfg) => {
                 if let Ok(mut guard) = self.config.write() {
                     *guard = new_cfg.clone();

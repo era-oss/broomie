@@ -2,18 +2,24 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
-use broomie_core::platform::{ElevationTool, OsKind, PlatformProfile, PrivilegeLevel};
+use broomie_core::platform::{
+    ElevationCredential, ElevationExecOutcome, ElevationPassword, ElevationRunner, ElevationTool,
+    OsKind, PlatformProfile, PrivilegeLevel, StandardPaths, SystemElevationRunner,
+};
 use broomie_core::{
-    CoreBackend, SlimCandidate, scan_universal_apps, slim_binary_command_plan,
-    slim_verification_description, slim_verify_codesign_command,
+    CoreBackend, SlimCandidate, SlimExecutionPlan, build_slim_execution_plan, scan_universal_apps,
+    slim_verification_description,
 };
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::SlimArgs;
-use crate::commands::ConfirmPolicy;
+use crate::commands::{ConfirmPolicy, PasswordPolicy};
 use crate::output::{format_bytes, truncate, write_json};
+
+const ELEVATION_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlimBinaryPlan {
@@ -28,18 +34,25 @@ pub struct SlimBinaryPlan {
 pub struct SlimBundlePlan {
     pub app_name: String,
     pub bundle_path: PathBuf,
+    pub backup_path: PathBuf,
     pub reclaimable_bytes: u64,
+    pub requires_elevation: bool,
+    pub clone_backup_command: String,
+    pub strip_xattr_command: String,
     pub lipo_commands: Vec<SlimBinaryPlan>,
     pub codesign_program: String,
     pub codesign_args: Vec<String>,
     pub codesign_command: String,
     pub verification_description: String,
+    pub execution_plan: SlimExecutionPlan,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlimBundleResult {
     pub app_name: String,
     pub bundle_path: PathBuf,
+    pub backup_path: PathBuf,
+    pub requires_elevation: bool,
     pub reclaimable_bytes: u64,
     pub binaries_slimmed: usize,
     pub codesign_verified: bool,
@@ -85,10 +98,6 @@ fn synthetic_arm64_inspection_profile() -> PlatformProfile {
     }
 }
 
-fn temp_thin_output_path(binary_path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.arm64.tmp", binary_path.display()))
-}
-
 fn format_cmd(program: &str, args: &[String]) -> String {
     if args.is_empty() {
         program.to_string()
@@ -97,48 +106,135 @@ fn format_cmd(program: &str, args: &[String]) -> String {
     }
 }
 
-fn build_bundle_plan(candidate: &SlimCandidate) -> SlimBundlePlan {
-    let lipo_commands = candidate
-        .binary_paths
+fn current_uid_hint(paths: &StandardPaths) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = std::fs::metadata("/proc/self") {
+            return Some(m.uid());
+        }
+        if let Ok(m) = std::fs::metadata(&paths.home) {
+            return Some(m.uid());
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            && let Ok(m) = std::fs::metadata(home)
+        {
+            return Some(m.uid());
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = paths;
+        None
+    }
+}
+
+pub(crate) fn is_bundle_owned_by_current_user(bundle_path: &Path, paths: &StandardPaths) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(bundle_meta) = std::fs::metadata(bundle_path) else {
+            return !bundle_path.starts_with("/Applications");
+        };
+        if let Some(uid) = current_uid_hint(paths) {
+            return bundle_meta.uid() == uid;
+        }
+        bundle_meta.uid() != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (bundle_path, paths);
+        true
+    }
+}
+
+pub(crate) fn build_bundle_plan(
+    candidate: &SlimCandidate,
+    profile: &PlatformProfile,
+    owner_is_current_user: bool,
+) -> SlimBundlePlan {
+    let execution_plan = build_slim_execution_plan(candidate, profile, owner_is_current_user);
+
+    let lipo_commands = execution_plan
+        .lipo_steps
         .iter()
-        .map(|bin| {
-            let out_path = temp_thin_output_path(bin);
-            let (program, args) = slim_binary_command_plan(bin, &out_path);
-            let command = format_cmd(&program, &args);
+        .map(|(bin_path, program, args)| {
+            let output_path = args
+                .last()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("{}.arm64", bin_path.display())));
             SlimBinaryPlan {
-                binary_path: bin.clone(),
-                output_path: out_path,
-                program,
-                args,
-                command,
+                binary_path: bin_path.clone(),
+                output_path,
+                program: program.clone(),
+                args: args.clone(),
+                command: format_cmd(program, args),
             }
         })
         .collect();
 
-    let (codesign_program, codesign_args) = slim_verify_codesign_command(&candidate.bundle_path);
+    let clone_backup_command = format_cmd(
+        &execution_plan.clone_backup_cmd.0,
+        &execution_plan.clone_backup_cmd.1,
+    );
+    let strip_xattr_command = format_cmd(
+        &execution_plan.strip_xattr_cmd.0,
+        &execution_plan.strip_xattr_cmd.1,
+    );
+    let codesign_program = execution_plan.verify_cmd.0.clone();
+    let codesign_args = execution_plan.verify_cmd.1.clone();
     let codesign_command = format_cmd(&codesign_program, &codesign_args);
     let verification_description = slim_verification_description(&candidate.bundle_path);
 
     SlimBundlePlan {
         app_name: candidate.app_name.clone(),
         bundle_path: candidate.bundle_path.clone(),
+        backup_path: execution_plan.backup_path.clone(),
         reclaimable_bytes: candidate.reclaimable_bytes,
+        requires_elevation: execution_plan.requires_elevation,
+        clone_backup_command,
+        strip_xattr_command,
         lipo_commands,
         codesign_program,
         codesign_args,
         codesign_command,
         verification_description,
+        execution_plan,
     }
 }
 
 /// Runs `broomie slim [PATH] [--apply] [--dry-run] [-y] [--json]`.
+#[allow(dead_code)]
 pub async fn run_slim(
     args: SlimArgs,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    let runner: Arc<dyn ElevationRunner> = Arc::new(SystemElevationRunner);
+    run_slim_with_policies(
+        args,
+        backend,
+        confirm,
+        &PasswordPolicy::Interactive,
+        &runner,
+        out,
+    )
+    .await
+}
+
+/// Runs `broomie slim` with explicit confirmation, password, and elevation runner policies.
+pub async fn run_slim_with_policies(
+    args: SlimArgs,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    password_policy: &PasswordPolicy,
+    runner: &Arc<dyn ElevationRunner>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
     let profile = backend.profile();
+    let paths = backend.paths();
     let supported = is_macos_arm64(&profile);
 
     if args.path.is_none() && !supported {
@@ -179,7 +275,7 @@ pub async fn run_slim(
         None => {
             let roots = vec![
                 PathBuf::from("/Applications"),
-                backend.paths().home.join("Applications"),
+                paths.home.join("Applications"),
             ];
             (roots.clone(), roots, None)
         }
@@ -190,9 +286,10 @@ pub async fn run_slim(
     } else {
         synthetic_arm64_inspection_profile()
     };
+    let scan_profile_bg = scan_profile.clone();
 
     let mut candidates = tokio::task::spawn_blocking(move || {
-        let mut found = scan_universal_apps(&scan_roots, &scan_profile);
+        let mut found = scan_universal_apps(&scan_roots, &scan_profile_bg);
         if let Some(target_bundle) = single_bundle_filter {
             let canon_target = std::fs::canonicalize(&target_bundle).ok();
             found.retain(|c| {
@@ -222,7 +319,13 @@ pub async fn run_slim(
         .fold(0u64, |acc, c| acc.saturating_add(c.reclaimable_bytes));
 
     let plans: Vec<SlimBundlePlan> = if args.dry_run || args.apply {
-        actionable.iter().map(|c| build_bundle_plan(c)).collect()
+        actionable
+            .iter()
+            .map(|c| {
+                let owner_is_current_user = is_bundle_owned_by_current_user(&c.bundle_path, &paths);
+                build_bundle_plan(c, &scan_profile, owner_is_current_user)
+            })
+            .collect()
     } else {
         Vec::new()
     };
@@ -277,9 +380,16 @@ pub async fn run_slim(
         return write_slim_human(out, &output);
     }
 
+    let elevated_bundles = plans.iter().filter(|p| p.requires_elevation).count();
+
     if !args.yes {
+        let elev_note = if elevated_bundles > 0 {
+            format!(" ({elevated_bundles} root-owned bundle(s) require admin privileges)")
+        } else {
+            String::new()
+        };
         let prompt = format!(
-            "Proceed to slim {} universal app bundle(s) (~{} reclaimable) to arm64?",
+            "Proceed to slim {} universal app bundle(s) (~{} reclaimable) to arm64{elev_note}?",
             actionable.len(),
             format_bytes(total_reclaimable_bytes)
         );
@@ -288,10 +398,22 @@ pub async fn run_slim(
         }
     }
 
+    let shared_credential: Option<ElevationCredential> = if elevated_bundles > 0 {
+        Some(acquire_slim_credential(backend, &profile, password_policy, elevated_bundles).await?)
+    } else {
+        None
+    };
+
+    let plans_for_exec = plans.clone();
+    let runner_bg = Arc::clone(runner);
     let results = tokio::task::spawn_blocking(move || {
-        let mut out_results = Vec::with_capacity(plans.len());
-        for plan in &plans {
-            out_results.push(execute_bundle_slim(plan));
+        let mut out_results = Vec::with_capacity(plans_for_exec.len());
+        for plan in &plans_for_exec {
+            out_results.push(execute_bundle_slim(
+                plan,
+                runner_bg.as_ref(),
+                shared_credential.as_ref(),
+            ));
         }
         out_results
     })
@@ -305,7 +427,7 @@ pub async fn run_slim(
         search_roots: display_roots,
         candidates,
         total_reclaimable_bytes,
-        plans: Vec::new(),
+        plans,
         results,
         message: None,
     };
@@ -317,50 +439,104 @@ pub async fn run_slim(
     write_slim_human(out, &output)
 }
 
+async fn acquire_slim_credential(
+    backend: &Arc<dyn CoreBackend>,
+    profile: &PlatformProfile,
+    password_policy: &PasswordPolicy,
+    elevated_bundles: usize,
+) -> miette::Result<ElevationCredential> {
+    if !profile.supports_password_elevation() {
+        return Ok(ElevationCredential::NativePrompt);
+    }
+    if backend.has_passwordless_elevation() {
+        return Ok(ElevationCredential::Password(ElevationPassword::new(
+            String::new(),
+        )));
+    }
+    if password_policy.is_interactive() {
+        let prompt =
+            format!("[sudo] Admin password for slimming {elevated_bundles} root-owned bundle(s): ");
+        let policy = password_policy.clone();
+        let pwd = tokio::task::spawn_blocking(move || policy.prompt_password(&prompt))
+            .await
+            .into_diagnostic()??;
+        return Ok(ElevationCredential::Password(pwd));
+    }
+    Ok(ElevationCredential::NativePrompt)
+}
+
 fn remove_temp_file_best_effort(path: &Path) {
     if std::fs::remove_file(path).is_err() {
         // Best-effort cleanup of temporary slimming output.
     }
 }
 
-fn execute_bundle_slim(plan: &SlimBundlePlan) -> SlimBundleResult {
-    let mut binaries_slimmed = 0usize;
+fn run_step_command(program: &str, args: &[String], step_label: &str) -> Result<(), String> {
+    match Command::new(program).args(args).output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if stderr.is_empty() {
+                Err(format!("{step_label} exited with status {}", out.status))
+            } else {
+                Err(stderr)
+            }
+        }
+        Err(err) => Err(format!("failed to execute {step_label}: {err}")),
+    }
+}
 
+fn failed_result(
+    plan: &SlimBundlePlan,
+    binaries_slimmed: usize,
+    error: String,
+) -> SlimBundleResult {
+    SlimBundleResult {
+        app_name: plan.app_name.clone(),
+        bundle_path: plan.bundle_path.clone(),
+        backup_path: plan.backup_path.clone(),
+        requires_elevation: plan.requires_elevation,
+        reclaimable_bytes: plan.reclaimable_bytes,
+        binaries_slimmed,
+        codesign_verified: false,
+        status: "Failed".to_string(),
+        error: Some(error),
+    }
+}
+
+fn execute_bundle_slim(
+    plan: &SlimBundlePlan,
+    runner: &dyn ElevationRunner,
+    credential: Option<&ElevationCredential>,
+) -> SlimBundleResult {
+    if plan.requires_elevation {
+        return execute_elevated_bundle_slim(plan, runner, credential);
+    }
+
+    // 1. APFS clone backup (`ditto --clone <bundle> <backup>`)
+    if let Err(err) = run_step_command(
+        &plan.execution_plan.clone_backup_cmd.0,
+        &plan.execution_plan.clone_backup_cmd.1,
+        "ditto --clone",
+    ) {
+        return failed_result(plan, 0, err);
+    }
+
+    // 2. Strip Finder extended attribute detritus (`xattr -cr <bundle>`)
+    if let Err(err) = run_step_command(
+        &plan.execution_plan.strip_xattr_cmd.0,
+        &plan.execution_plan.strip_xattr_cmd.1,
+        "xattr -cr",
+    ) {
+        return failed_result(plan, 0, err);
+    }
+
+    // 3. Per-binary `lipo -thin arm64` + atomic replace
+    let mut binaries_slimmed = 0usize;
     for bin_plan in &plan.lipo_commands {
-        match Command::new(&bin_plan.program)
-            .args(&bin_plan.args)
-            .output()
-        {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => {
-                remove_temp_file_best_effort(&bin_plan.output_path);
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                return SlimBundleResult {
-                    app_name: plan.app_name.clone(),
-                    bundle_path: plan.bundle_path.clone(),
-                    reclaimable_bytes: plan.reclaimable_bytes,
-                    binaries_slimmed,
-                    codesign_verified: false,
-                    status: "Failed".to_string(),
-                    error: Some(if stderr.is_empty() {
-                        format!("lipo exited with status {}", out.status)
-                    } else {
-                        stderr
-                    }),
-                };
-            }
-            Err(err) => {
-                remove_temp_file_best_effort(&bin_plan.output_path);
-                return SlimBundleResult {
-                    app_name: plan.app_name.clone(),
-                    bundle_path: plan.bundle_path.clone(),
-                    reclaimable_bytes: plan.reclaimable_bytes,
-                    binaries_slimmed,
-                    codesign_verified: false,
-                    status: "Failed".to_string(),
-                    error: Some(format!("failed to execute lipo: {err}")),
-                };
-            }
+        if let Err(err) = run_step_command(&bin_plan.program, &bin_plan.args, "lipo") {
+            remove_temp_file_best_effort(&bin_plan.output_path);
+            return failed_result(plan, binaries_slimmed, err);
         }
 
         if let Ok(orig_meta) = std::fs::metadata(&bin_plan.binary_path)
@@ -370,44 +546,33 @@ fn execute_bundle_slim(plan: &SlimBundlePlan) -> SlimBundleResult {
         }
         if let Err(err) = std::fs::rename(&bin_plan.output_path, &bin_plan.binary_path) {
             remove_temp_file_best_effort(&bin_plan.output_path);
-            return SlimBundleResult {
-                app_name: plan.app_name.clone(),
-                bundle_path: plan.bundle_path.clone(),
-                reclaimable_bytes: plan.reclaimable_bytes,
+            return failed_result(
+                plan,
                 binaries_slimmed,
-                codesign_verified: false,
-                status: "Failed".to_string(),
-                error: Some(format!(
+                format!(
                     "failed to replace {}: {err}",
                     bin_plan.binary_path.display()
-                )),
-            };
+                ),
+            );
         }
         binaries_slimmed += 1;
     }
 
-    let (codesign_verified, cs_err) = match Command::new(&plan.codesign_program)
-        .args(&plan.codesign_args)
-        .output()
-    {
-        Ok(out) if out.status.success() => (true, None),
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            (
-                false,
-                Some(if stderr.is_empty() {
-                    format!("codesign verification exited with status {}", out.status)
-                } else {
-                    stderr
-                }),
-            )
-        }
-        Err(err) => (false, Some(format!("failed to execute codesign: {err}"))),
+    // 4. Verify code signature (`codesign --verify --deep --strict <bundle>`)
+    let (codesign_verified, cs_err) = match run_step_command(
+        &plan.codesign_program,
+        &plan.codesign_args,
+        "codesign verification",
+    ) {
+        Ok(()) => (true, None),
+        Err(err) => (false, Some(err)),
     };
 
     SlimBundleResult {
         app_name: plan.app_name.clone(),
         bundle_path: plan.bundle_path.clone(),
+        backup_path: plan.backup_path.clone(),
+        requires_elevation: false,
         reclaimable_bytes: plan.reclaimable_bytes,
         binaries_slimmed,
         codesign_verified,
@@ -417,6 +582,38 @@ fn execute_bundle_slim(plan: &SlimBundlePlan) -> SlimBundleResult {
             "SlimmedUnverified".to_string()
         },
         error: cs_err,
+    }
+}
+
+fn execute_elevated_bundle_slim(
+    plan: &SlimBundlePlan,
+    runner: &dyn ElevationRunner,
+    credential: Option<&ElevationCredential>,
+) -> SlimBundleResult {
+    let Some(ref elev_plan) = plan.execution_plan.elevation_plan else {
+        return failed_result(
+            plan,
+            0,
+            "root-owned bundle requires elevation, but no ElevationPlan could be built".to_string(),
+        );
+    };
+    let cred = credential.unwrap_or(&ElevationCredential::NativePrompt);
+    match runner.execute(elev_plan, cred, ELEVATION_TIMEOUT, &|| false) {
+        ElevationExecOutcome::Succeeded => SlimBundleResult {
+            app_name: plan.app_name.clone(),
+            bundle_path: plan.bundle_path.clone(),
+            backup_path: plan.backup_path.clone(),
+            requires_elevation: true,
+            reclaimable_bytes: plan.reclaimable_bytes,
+            binaries_slimmed: plan.lipo_commands.len(),
+            codesign_verified: true,
+            status: "Slimmed".to_string(),
+            error: None,
+        },
+        ElevationExecOutcome::AuthFailed(msg) => {
+            failed_result(plan, 0, format!("elevation authentication failed: {msg}"))
+        }
+        ElevationExecOutcome::Failed(msg) => failed_result(plan, 0, msg),
     }
 }
 
@@ -472,15 +669,36 @@ fn write_slim_human(out: &mut dyn Write, output: &SlimOutput) -> miette::Result<
 
     if !output.plans.is_empty() {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "== Planned Commands (dry-run preview) ==").into_diagnostic()?;
+        let heading = if output.dry_run {
+            "== Planned Commands (dry-run preview) =="
+        } else {
+            "== Hardened Slimming Pipeline =="
+        };
+        writeln!(out, "{heading}").into_diagnostic()?;
         for plan in &output.plans {
-            writeln!(out, "* {} ({})", plan.app_name, plan.bundle_path.display())
-                .into_diagnostic()?;
+            let elev_tag = if plan.requires_elevation {
+                " [Admin Required]"
+            } else {
+                ""
+            };
+            writeln!(
+                out,
+                "* {} ({}){}",
+                plan.app_name,
+                plan.bundle_path.display(),
+                elev_tag
+            )
+            .into_diagnostic()?;
+            writeln!(out, "    backup:  {}", plan.clone_backup_command).into_diagnostic()?;
+            writeln!(out, "    xattr:   {}", plan.strip_xattr_command).into_diagnostic()?;
             for cmd in &plan.lipo_commands {
-                writeln!(out, "    {}", cmd.command).into_diagnostic()?;
+                writeln!(out, "    lipo:    {}", cmd.command).into_diagnostic()?;
             }
-            writeln!(out, "    {}", plan.codesign_command).into_diagnostic()?;
-            writeln!(out, "    {}", plan.verification_description).into_diagnostic()?;
+            writeln!(out, "    verify:  {}", plan.codesign_command).into_diagnostic()?;
+            if let Some(ref elev) = plan.execution_plan.elevation_plan {
+                writeln!(out, "    elevate: {}", elev.display_command()).into_diagnostic()?;
+            }
+            writeln!(out, "    note:    {}", plan.verification_description).into_diagnostic()?;
         }
     }
 
@@ -495,11 +713,12 @@ fn write_slim_human(out: &mut dyn Write, output: &SlimOutput) -> miette::Result<
                 .unwrap_or_default();
             writeln!(
                 out,
-                "  [{}] {} ({} binaries, codesign_verified={}): {}{}",
+                "  [{}] {} ({} binaries, codesign_verified={}, backup={}): {}{}",
                 res.status,
                 res.app_name,
                 res.binaries_slimmed,
                 res.codesign_verified,
+                res.backup_path.display(),
                 res.bundle_path.display(),
                 err_suffix
             )

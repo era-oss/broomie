@@ -58,6 +58,7 @@ fn broomie_config_defaults_and_roundtrip() {
         runaway_cpu_percent: 85.0,
         runaway_rss_mb: 4096,
         radar_interval_minutes: 15,
+        ..BroomieConfig::default()
     };
     custom.save(&paths).expect("save config");
 

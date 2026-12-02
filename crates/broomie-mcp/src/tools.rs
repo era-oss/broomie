@@ -8,7 +8,8 @@ use broomie_core::monitor::{
 };
 use broomie_core::platform::PlatformProfile;
 use broomie_core::{
-    BroomieError, CoreBackend, CoreCommand, CoreEvent, OptimizationReport, ScanProfile, ScanSummary,
+    BroomieError, CoreBackend, CoreCommand, CoreEvent, OptimizationReport, ScanProfile,
+    ScanSummary, SmartCareReport,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -24,13 +25,14 @@ pub const TOOL_LIST_AGENTS: &str = "broomie_list_agents";
 pub const TOOL_JUNK_REPORT: &str = "broomie_junk_report";
 pub const TOOL_FIND_LARGE_FILES: &str = "find_large_files";
 pub const TOOL_SCAN_OPTIMIZATIONS: &str = "scan_optimizations";
+pub const TOOL_SMART_CARE: &str = "broomie_smart_care";
 
 const DEFAULT_MIN_SIZE_MB: u64 = 100;
 const DEFAULT_TOP_FILES: usize = 25;
 const MAX_TOP_FILES: u64 = 200;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 
-/// Returns the 6 read-only MCP tool descriptors for `tools/list`.
+/// Returns the 7 read-only MCP tool descriptors for `tools/list`.
 pub fn list_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
@@ -125,6 +127,15 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: TOOL_SMART_CARE.to_string(),
+            description: "Run a unified read-only Smart Care assessment combining Safe reclaimable items, optimization findings, coding-agent anomalies, and SystemHealthScore (read-only; never modifies files).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -168,8 +179,9 @@ pub(crate) async fn call_tool_rpc_cancellable(
         TOOL_JUNK_REPORT => handle_junk_report(arguments, backend, cancel).await,
         TOOL_FIND_LARGE_FILES => handle_find_large_files(arguments, backend, cancel).await,
         TOOL_SCAN_OPTIMIZATIONS => handle_scan_optimizations(arguments, backend, cancel).await,
+        TOOL_SMART_CARE => handle_smart_care(arguments, backend, cancel).await,
         other => Ok(CallToolResult::err_message(format!(
-            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}."
+            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}, {TOOL_SMART_CARE}."
         ))),
     }
 }
@@ -699,6 +711,29 @@ async fn handle_scan_optimizations(
             _ => None,
         })
         .ok_or(McpError::MissingEvent("OptimizationsReady"))?;
+
+    Ok(CallToolResult::ok_json(&report)?)
+}
+
+async fn handle_smart_care(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    if !arguments.is_empty() {
+        return Ok(CallToolResult::err_message(format!(
+            "{TOOL_SMART_CARE} does not accept arguments"
+        )));
+    }
+
+    let events = run_command(backend, CoreCommand::RunSmartCareScan, cancel).await?;
+    let report: SmartCareReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SmartCareReady(report) => Some(report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("SmartCareReady"))?;
 
     Ok(CallToolResult::ok_json(&report)?)
 }

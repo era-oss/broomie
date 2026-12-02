@@ -1143,6 +1143,160 @@ async fn health_score_returns_deterministic_score_on_populated_state() {
     assert_eq!(score_a.grade, HealthGrade::from_score(score_a.score));
 }
 
+#[tokio::test]
+async fn adapter_runs_smart_care_scan_and_apply_safe_with_toast() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+
+    adapter
+        .run_smart_care_scan(&mut state)
+        .await
+        .expect("run smart care scan");
+    assert!(!state.busy);
+
+    let report = state
+        .smart_care_report
+        .as_ref()
+        .expect("smart_care_report populated")
+        .clone();
+    assert!(report.pre_health.is_some());
+    assert!(!report.safe_clean_items.is_empty());
+    assert!(report.safe_reclaimable_bytes > 0);
+    assert!(report.skipped_non_safe_count > 0);
+    assert!(!report.optimizations.recommendations.is_empty());
+    assert!(
+        report
+            .safe_clean_items
+            .iter()
+            .all(|item| item.risk == RiskLevel::Safe && item.requires_elevation.is_none())
+    );
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        adapter
+            .run_smart_care_scan_cancellable(&mut state, cancelled.clone())
+            .await,
+        Err(GuiError::Cancelled)
+    ));
+    assert!(!state.busy);
+    assert!(matches!(
+        adapter
+            .apply_smart_care_safe_cancellable(&mut state, Vec::new(), true, cancelled)
+            .await,
+        Err(GuiError::Cancelled)
+    ));
+    assert!(!state.busy);
+
+    let mut candidate_items = report.safe_clean_items.clone();
+    candidate_items.push(CleanItem {
+        id: "synthetic.moderate".to_string(),
+        cleaner_id: "test".to_string(),
+        label: "Moderate Non-Safe Item".to_string(),
+        path: PathBuf::from("/tmp/synthetic-moderate"),
+        allowed_root: Some(PathBuf::from("/tmp")),
+        size_bytes: 4096,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    });
+
+    adapter
+        .apply_smart_care_safe(&mut state, candidate_items, false)
+        .await
+        .expect("apply smart care safe");
+    assert!(!state.busy);
+
+    let apply_res = state
+        .last_smart_care_result
+        .as_ref()
+        .expect("last_smart_care_result populated");
+    assert!(!apply_res.dry_run);
+    assert!(apply_res.post_health.is_some());
+    assert_eq!(apply_res.skipped_non_safe_or_elevated, 1);
+    assert!(apply_res.clean_summary.freed_bytes > 0);
+
+    let pre_score = report.pre_health.as_ref().expect("pre health").score;
+    let post_score = apply_res.post_health.as_ref().expect("post health").score;
+    let freed_str = broomie_gui::state::format_bytes(apply_res.clean_summary.freed_bytes);
+    let expected_health_delta = format!("Health {pre_score} -> {post_score}");
+    assert!(
+        state.toasts.iter().any(|toast| {
+            toast.level == GuiToastLevel::Success
+                && toast.source == "Smart Care"
+                && toast.message.contains(&expected_health_delta)
+                && toast.message.contains(&freed_str)
+        }),
+        "expected Success toast with Pre -> Post Health Score and freed bytes, got {:?}",
+        state.toasts
+    );
+}
+
+#[test]
+fn state_handles_hygiene_profile_completed_event() {
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    state.busy = true;
+
+    state.apply_event(CoreEvent::HygieneProfileCompleted {
+        profile_name: "daily-safe".to_string(),
+        summary: CleanSummary {
+            session_id: "hyg-daily-safe".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 2 * 1024 * 1024,
+            succeeded_count: 3,
+            skipped_count: 1,
+            failed_count: 0,
+            outcomes: Vec::new(),
+        },
+    });
+    assert!(!state.busy);
+    assert!(state.status_message.contains("daily-safe"));
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.level == GuiToastLevel::Success
+                && t.source == "Hygiene"
+                && t.message.contains("daily-safe")
+                && t.message.contains("2.0 MiB"))
+    );
+
+    let before_errors = state.diagnostic_counts().errors;
+    state.apply_event(CoreEvent::HygieneProfileCompleted {
+        profile_name: "weekly-dev".to_string(),
+        summary: CleanSummary {
+            session_id: "hyg-weekly-dev".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 0,
+            succeeded_count: 0,
+            skipped_count: 0,
+            failed_count: 1,
+            outcomes: vec![CleanItemOutcome {
+                item_id: "hyg.fail".to_string(),
+                path: PathBuf::from("/tmp/hyg-fail"),
+                size_bytes: 512,
+                outcome: "Failed".to_string(),
+                error: Some("permission denied".to_string()),
+            }],
+        },
+    });
+    assert_eq!(state.diagnostic_counts().errors, before_errors + 1);
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.level == GuiToastLevel::Error && t.source == "Hygiene")
+    );
+}
+
 #[cfg(feature = "rune-ui")]
 mod rune_headless_tests {
     use super::*;
@@ -1619,5 +1773,95 @@ mod rune_headless_tests {
                 && l.contains("Use vendor uninstaller tool.")),
             "expected uninstaller warning toast in labels: {labels:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn headless_rune_runtime_renders_dashboard_smart_care_card() {
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend);
+        let mut state = adapter.initial_state();
+        state.section = GuiSection::Dashboard;
+
+        adapter
+            .run_smart_care_scan(&mut state)
+            .await
+            .expect("run smart care scan");
+        let report = state
+            .smart_care_report
+            .as_ref()
+            .expect("smart care report")
+            .clone();
+        let safe_reclaimable_str = broomie_gui::state::format_bytes(report.safe_reclaimable_bytes);
+        let pre_score = report.pre_health.as_ref().expect("pre health").score;
+
+        let mut rt = new_headless_runtime(state, (1280.0, 800.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("dashboard-smart-care-card").is_some());
+        assert!(rt.find("dashboard-smart-care-scan-btn").is_some());
+        assert!(rt.find("dashboard-smart-care-apply-btn").is_some());
+
+        let labels_pre = collect_a11y_labels(&rt);
+        assert!(
+            labels_pre.iter().any(|l| {
+                l.contains(&safe_reclaimable_str)
+                    && l.contains(&format!(
+                        "Skipped non-safe: {}",
+                        report.skipped_non_safe_count
+                    ))
+                    && l.contains(&format!(
+                        "Optimizations: {}",
+                        report.optimizations.recommendations.len()
+                    ))
+                    && l.contains(&format!("Pre Health Score: {pre_score}/100"))
+            }),
+            "expected Smart Care scan metrics in dashboard labels: {labels_pre:?}"
+        );
+
+        // Apply safe fixes and verify Pre -> Post Health Score + freed bytes render on the card.
+        let mut apply_state = rt.state.clone();
+        adapter
+            .apply_smart_care_safe(&mut apply_state, report.safe_clean_items.clone(), false)
+            .await
+            .expect("apply smart care safe");
+        let apply_res = apply_state
+            .last_smart_care_result
+            .as_ref()
+            .expect("apply result")
+            .clone();
+        let post_score = apply_res.post_health.as_ref().expect("post health").score;
+        let freed_str = broomie_gui::state::format_bytes(apply_res.clean_summary.freed_bytes);
+
+        rt.update(move |s, _tx| {
+            *s = apply_state;
+        });
+        rt.frame(0.0);
+
+        let labels_post = collect_a11y_labels(&rt);
+        assert!(
+            labels_post.iter().any(|l| {
+                l.contains(&format!("Pre {pre_score}/100"))
+                    && l.contains(&format!("Post {post_score}/100"))
+                    && l.contains(&format!("Freed: {freed_str}"))
+            }),
+            "expected Pre -> Post Health Score and Freed bytes in dashboard labels: {labels_post:?}"
+        );
+
+        // Click Scan Smart Care and Run Safe Fixes buttons in headless runtime.
+        let (sx, sy) = rt
+            .find("dashboard-smart-care-scan-btn")
+            .expect("smart care scan btn");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.status_message, "Running Smart Care scan...");
+
+        let (ax, ay) = rt
+            .find("dashboard-smart-care-apply-btn")
+            .expect("smart care apply btn");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(0.0);
+        assert!(rt.state.status_message.contains("Smart Care"));
     }
 }

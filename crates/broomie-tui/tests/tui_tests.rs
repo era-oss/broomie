@@ -2153,56 +2153,65 @@ async fn phase_b_dashboard_interactive_quick_actions_and_no_debug_leaks() {
     assert!(txt130.contains("Dev Toolchain"));
     assert!(txt130.contains("AI Agent"));
     assert!(!txt130.contains("Linux("));
-    assert_eq!(state.dashboard_action_areas.len(), 4);
+    assert_eq!(state.dashboard_action_areas.len(), 5);
 
-    // Quick Action 0 (Enter) -> Quick Scan
+    // Quick Action 0 (Enter) -> Smart Care 1-Click Scan (when report is None)
     assert_eq!(state.dashboard_action_selected, 0);
     let effects0 = state.apply_action(Action::EnterItem);
     assert!(matches!(
         effects0.as_slice(),
-        [TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
-            profile: ScanProfile::Quick,
-            ..
-        })]
+        [TuiEffect::DispatchCore(CoreCommand::RunSmartCareScan)]
     ));
 
-    // j moves to 1 (Enter) -> Dev Scan
+    // j moves to 1 (Enter) -> Quick Scan
     state.apply_action(Action::MoveDown);
     assert_eq!(state.dashboard_action_selected, 1);
     let effects1 = state.apply_action(Action::EnterItem);
     assert!(matches!(
         effects1.as_slice(),
         [TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
+            profile: ScanProfile::Quick,
+            ..
+        })]
+    ));
+
+    // j moves to 2 (Enter) -> Dev Scan
+    state.apply_action(Action::MoveDown);
+    assert_eq!(state.dashboard_action_selected, 2);
+    let effects2 = state.apply_action(Action::EnterItem);
+    assert!(matches!(
+        effects2.as_slice(),
+        [TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
             profile: ScanProfile::Dev,
             ..
         })]
     ));
 
-    // j moves to 2 (Enter) -> switch to TabId::Disk + scan
+    // j moves to 3 (Enter) -> switch to TabId::Disk + scan
     state.apply_action(Action::MoveDown);
-    assert_eq!(state.dashboard_action_selected, 2);
-    let effects2 = state.apply_action(Action::EnterItem);
+    assert_eq!(state.dashboard_action_selected, 3);
+    let effects3 = state.apply_action(Action::EnterItem);
     assert_eq!(state.active_tab, TabId::Disk);
     assert!(
-        effects2
+        effects3
             .iter()
             .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ScanDisk { .. })))
     );
 
-    // Return to Dashboard, mouse click Quick Action 3 -> switch to TabId::Agents + scan
+    // Return to Dashboard, mouse click Quick Action 4 -> switch to TabId::Agents + scan
     state.apply_action(Action::SelectTab(TabId::Dashboard));
     let _ = draw_to_string(&mut state, 130, 38);
-    let action3_rect = state
+    let action4_rect = state
         .dashboard_action_areas
         .iter()
-        .find(|(idx, _)| *idx == 3)
+        .find(|(idx, _)| *idx == 4)
         .unwrap()
         .1;
-    let effects3 = state.apply_action(Action::MouseClick(action3_rect.x + 1, action3_rect.y));
-    assert_eq!(state.dashboard_action_selected, 3);
+    let effects4 = state.apply_action(Action::MouseClick(action4_rect.x + 1, action4_rect.y));
+    assert_eq!(state.dashboard_action_selected, 4);
     assert_eq!(state.active_tab, TabId::Agents);
     assert!(
-        effects3
+        effects4
             .iter()
             .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ScanAgents)))
     );
@@ -3000,4 +3009,208 @@ async fn wave2_uninstall_config_refs_and_official_warning_rendering() {
     assert!(txt_vi.contains("Liên kết cấu hình được tìm thấy"));
     assert!(txt_vi.contains("/home/tester/.bashrc:7"));
     assert!(txt_vi.contains("[falcon]"));
+}
+
+#[tokio::test]
+async fn m1_dashboard_smart_care_scan_confirm_apply_and_hygiene_toasts() {
+    use broomie_core::monitor::{HealthGrade, SystemHealthScore};
+    use broomie_core::{
+        CleanItemOutcome, CleanSummary, DeletionMode, SmartCareApplyResult, SmartCareReport,
+    };
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.active_tab = TabId::Dashboard;
+    state.dashboard_action_selected = 0;
+
+    // 1. Pressing Enter on Smart Care 1-Click when smart_care_report is None -> RunSmartCareScan
+    assert!(state.smart_care_report.is_none());
+    let scan_effects = state.apply_action(Action::EnterItem);
+    assert!(state.is_busy);
+    assert!(matches!(
+        scan_effects.as_slice(),
+        [TuiEffect::DispatchCore(CoreCommand::RunSmartCareScan)]
+    ));
+    for effect in scan_effects {
+        if let TuiEffect::DispatchCore(cmd) = effect {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(!state.is_busy);
+
+    let initial_report = state
+        .smart_care_report
+        .clone()
+        .expect("SmartCareReady must populate smart_care_report");
+    let safe_count = initial_report.safe_clean_items.len();
+    let skipped_count = initial_report.skipped_non_safe_count;
+    assert!(safe_count > 0, "mock SmartCareReport must have safe items");
+    assert!(
+        skipped_count > 0,
+        "mock SmartCareReport must keep non-safe/elevated items"
+    );
+
+    // Dashboard renders compact Smart Care summary cleanly at 80x24, 120x35, 160x45 (EN + VI)
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        for (w, h) in [(80, 24), (120, 35), (160, 45)] {
+            let (_buf, txt) = draw_to_string(&mut state, w, h);
+            assert!(
+                txt.contains("Smart Care"),
+                "Dashboard must render Smart Care summary at {w}x{h} {lang:?}:\n{txt}"
+            );
+            assert!(!txt.contains("SmartCareReport"));
+            assert!(!txt.contains("HealthGrade::"));
+            assert!(!txt.contains("Linux("));
+        }
+    }
+    state.language = Language::En;
+
+    // 2. Pressing Enter on Smart Care with safe items opens ConfirmModal(ApplySmartCareSafe)
+    let open_modal_effects = state.apply_action(Action::EnterItem);
+    assert!(open_modal_effects.is_empty());
+    let modal = state
+        .confirm_modal
+        .as_ref()
+        .expect("ConfirmModal must open when smart_care_report has safe items");
+    assert_eq!(modal.action, ConfirmAction::ApplySmartCareSafe);
+    assert!(modal.message.contains(&safe_count.to_string()));
+    assert!(modal.message.contains(&skipped_count.to_string()));
+    assert!(modal.message.contains("Trash"));
+
+    // Confirm modal renders cleanly without panic
+    let (_buf_m, txt_m) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_m.contains("Smart Care"));
+
+    // 3. Confirming modal dispatches CoreCommand::ApplySmartCareSafe { items, dry_run: false }
+    let apply_effects = state.apply_action(Action::Confirm);
+    assert!(state.confirm_modal.is_none());
+    assert!(state.is_busy);
+    match apply_effects.as_slice() {
+        [
+            TuiEffect::DispatchCore(CoreCommand::ApplySmartCareSafe {
+                items,
+                dry_run: false,
+            }),
+        ] => {
+            assert_eq!(items.len(), safe_count);
+        }
+        other => panic!("Expected ApplySmartCareSafe dry_run=false, got {other:?}"),
+    }
+
+    // Execute via MockCoreBackend and verify SmartCareApplied clears safe items and pushes toast
+    for effect in apply_effects {
+        if let TuiEffect::DispatchCore(cmd) = effect {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(!state.is_busy);
+    assert!(state.last_smart_care_result.is_some());
+    let updated_report = state.smart_care_report.as_ref().unwrap();
+    assert!(
+        updated_report.safe_clean_items.is_empty(),
+        "Applied safe items must be cleared from smart_care_report"
+    );
+    assert_eq!(updated_report.safe_reclaimable_bytes, 0);
+    assert!(
+        state.toasts.iter().any(|t| {
+            t.level == StatusLevel::Success
+                && t.source == "smart_care"
+                && t.message.contains("Health")
+                && t.message.contains("->")
+        }),
+        "SmartCareApplied must push Success toast with Pre -> Post Health Score: {:?}",
+        state.toasts
+    );
+
+    // 4. Verify explicit Pre -> Post Health Score improvement + freed bytes in SmartCareApplied toast
+    state.dismiss_toasts();
+    state.smart_care_report = Some(SmartCareReport {
+        pre_health: Some(SystemHealthScore {
+            score: 72,
+            grade: HealthGrade::Fair,
+            factors: Vec::new(),
+            warnings: Vec::new(),
+        }),
+        safe_clean_items: initial_report.safe_clean_items.clone(),
+        safe_reclaimable_bytes: 4 * 1024 * 1024,
+        skipped_non_safe_count: 2,
+        optimizations: initial_report.optimizations.clone(),
+        agent_anomalies: 0,
+        hygiene_count: 0,
+        duration_ms: 10,
+    });
+    let first_safe = &initial_report.safe_clean_items[0];
+    state.apply_event(CoreEvent::SmartCareApplied(SmartCareApplyResult {
+        clean_summary: CleanSummary {
+            session_id: "sc-test".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 4 * 1024 * 1024,
+            succeeded_count: initial_report.safe_clean_items.len(),
+            failed_count: 0,
+            skipped_count: 2,
+            outcomes: vec![CleanItemOutcome {
+                item_id: first_safe.id.clone(),
+                path: first_safe.path.clone(),
+                size_bytes: first_safe.size_bytes,
+                outcome: "Trashed".to_string(),
+                error: None,
+            }],
+        },
+        skipped_non_safe_or_elevated: 2,
+        post_health: Some(SystemHealthScore {
+            score: 89,
+            grade: HealthGrade::Healthy,
+            factors: Vec::new(),
+            warnings: Vec::new(),
+        }),
+        dry_run: false,
+    }));
+    let sc_toast = state
+        .toasts
+        .iter()
+        .find(|t| t.source == "smart_care" && t.level == StatusLevel::Success)
+        .expect("Success toast must be pushed on SmartCareApplied");
+    assert!(sc_toast.message.contains("72/100 -> 89/100"));
+    assert!(sc_toast.message.contains("4.0 MiB"));
+
+    // Dashboard renders both report and last_smart_care_result cleanly across all viewports (EN + VI)
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        for (w, h) in [(80, 24), (120, 35), (160, 45)] {
+            let (_buf, txt) = draw_to_string(&mut state, w, h);
+            assert!(
+                txt.contains("72->89") || txt.contains("89/100"),
+                "Dashboard must surface Smart Care health result at {w}x{h} {lang:?}:\n{txt}"
+            );
+            assert!(!txt.contains("SmartCareApplyResult"));
+            assert!(!txt.contains("HealthGrade::"));
+        }
+    }
+
+    // 5. CoreEvent::HygieneProfileCompleted pushes Success toast
+    state.dismiss_toasts();
+    state.language = Language::En;
+    state.apply_event(CoreEvent::HygieneProfileCompleted {
+        profile_name: "daily-safe".to_string(),
+        summary: CleanSummary {
+            session_id: "hyg-1".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 2 * 1024 * 1024,
+            succeeded_count: 3,
+            failed_count: 0,
+            skipped_count: 0,
+            outcomes: Vec::new(),
+        },
+    });
+    assert!(
+        state.toasts.iter().any(|t| {
+            t.level == StatusLevel::Success
+                && t.source == "hygiene"
+                && t.message.contains("daily-safe")
+                && t.message.contains("2.0 MiB")
+        }),
+        "HygieneProfileCompleted must push Success toast: {:?}",
+        state.toasts
+    );
 }

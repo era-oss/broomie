@@ -388,9 +388,9 @@ fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
             .iter()
             .filter(|r| r.is_supported(&win_prof))
             .count(),
-        3
+        4
     );
-    assert_eq!(builtins.rules().len(), 21);
+    assert_eq!(builtins.rules().len(), 22);
 
     let mut custom_reg = OptimizationRegistry::new();
     custom_reg.register(Box::new(DummyRule));

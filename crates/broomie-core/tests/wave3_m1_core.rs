@@ -1,0 +1,799 @@
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use broomie_core::cleaners::{
+    CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
+};
+use broomie_core::monitor::{MonitorError, TimerCommandRunner};
+use broomie_core::platform::{
+    ElevationPlan, ElevationTool, LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel,
+    StandardPaths,
+};
+use broomie_core::storage::StorageDb;
+use broomie_core::{
+    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode, HygieneProfile,
+    MockCoreBackend, OptimizationAction, OptimizationCategory, OptimizationRegistry,
+    OptimizationRisk, OptimizationSeverity, OptimizeContext, RealCoreBackend, SlimCandidate,
+    build_slim_execution_plan, build_wsl_vhdx_recommendation, default_hygiene_profiles,
+    filter_smart_care_safe_items, install_hygiene_timer, install_hygiene_timer_with_runner,
+    parse_wslconfig_sparse_vhd, render_launchd_hygiene_plist, render_schtasks_hygiene_args,
+    render_systemd_hygiene_service, render_systemd_hygiene_timer, select_hygiene_items,
+    uninstall_hygiene_timer, uninstall_hygiene_timer_with_runner,
+};
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+fn linux_user_profile() -> PlatformProfile {
+    PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "test-host".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: vec![ElevationTool::Sudo],
+    }
+}
+
+fn macos_arm64_profile() -> PlatformProfile {
+    PlatformProfile {
+        os: OsKind::MacOs {
+            version: "15.2".to_string(),
+        },
+        arch: "aarch64".to_string(),
+        hostname: "mac-arm64".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: vec![ElevationTool::Sudo, ElevationTool::Osascript],
+    }
+}
+
+fn windows_user_profile() -> PlatformProfile {
+    PlatformProfile {
+        os: OsKind::Windows {
+            build: "26100".to_string(),
+        },
+        arch: "x86_64".to_string(),
+        hostname: "win-host".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: vec![ElevationTool::WindowsUac],
+    }
+}
+
+fn make_item(
+    id: &str,
+    path: PathBuf,
+    allowed_root: Option<PathBuf>,
+    category: CleanerCategory,
+    risk: RiskLevel,
+    size_bytes: u64,
+) -> CleanItem {
+    CleanItem {
+        id: id.to_string(),
+        cleaner_id: "test.cleaner".to_string(),
+        label: id.to_string(),
+        path,
+        allowed_root,
+        size_bytes,
+        file_count: 1,
+        category,
+        risk,
+        method: CleanMethod::FileDelete,
+        selected_by_default: risk == RiskLevel::Safe,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    }
+}
+
+async fn dispatch(backend: &dyn CoreBackend, cmd: CoreCommand) -> Vec<CoreEvent> {
+    let (tx, mut rx) = mpsc::channel(64);
+    let cancel = CancellationToken::new();
+    if let Err(err) = backend.execute(cmd, tx, cancel).await {
+        panic!("backend command should succeed: {err}");
+    }
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    events
+}
+
+#[derive(Default)]
+struct RecordingTimerRunner {
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl TimerCommandRunner for RecordingTimerRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<String, MonitorError> {
+        if let Ok(mut guard) = self.calls.lock() {
+            guard.push((
+                program.to_string(),
+                args.iter().map(|s| (*s).to_string()).collect(),
+            ));
+        }
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn filter_smart_care_safe_items_strictly_rejects_unsafe_elevated_and_active() {
+    let profile = linux_user_profile();
+    let root = PathBuf::from("/tmp/smart-care-filter");
+
+    let safe = make_item(
+        "safe",
+        root.join("safe.bin"),
+        Some(root.clone()),
+        CleanerCategory::System,
+        RiskLevel::Safe,
+        1024,
+    );
+    let moderate = make_item(
+        "moderate",
+        root.join("moderate.bin"),
+        Some(root.clone()),
+        CleanerCategory::System,
+        RiskLevel::Moderate,
+        2048,
+    );
+    let caution = make_item(
+        "caution",
+        root.join("caution.bin"),
+        Some(root.clone()),
+        CleanerCategory::Privacy,
+        RiskLevel::Caution,
+        4096,
+    );
+    let mut elevated = make_item(
+        "elevated",
+        root.join("elevated.bin"),
+        Some(root.clone()),
+        CleanerCategory::System,
+        RiskLevel::Safe,
+        512,
+    );
+    elevated.requires_elevation =
+        ElevationPlan::for_command(&profile, "rm", &["-f", "/var/cache/x"], "Elevated");
+
+    let mut active_pid = make_item(
+        "active-pid",
+        root.join("active.bin"),
+        Some(root.clone()),
+        CleanerCategory::Browser,
+        RiskLevel::Safe,
+        512,
+    );
+    active_pid.active_pids = vec![4242];
+
+    let mut active_project = make_item(
+        "active-project",
+        root.join("proj.bin"),
+        Some(root),
+        CleanerCategory::DevProject,
+        RiskLevel::Safe,
+        512,
+    );
+    active_project.activity = Some(ProjectActivityStatus::Active { pids: vec![9001] });
+
+    let (accepted, skipped) = filter_smart_care_safe_items(&[
+        safe.clone(),
+        moderate,
+        caution,
+        elevated,
+        active_pid,
+        active_project,
+    ]);
+
+    assert_eq!(skipped, 5);
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].id, safe.id);
+}
+
+#[tokio::test]
+async fn smart_care_real_backend_read_only_and_defense_in_depth() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().to_path_buf();
+    let paths = StandardPaths::for_home(home.clone());
+    let cache_root = home.join(".cache/test-smart-care");
+    std::fs::create_dir_all(&cache_root).expect("mkdir");
+
+    let safe_file = cache_root.join("safe.tmp");
+    let caution_file = cache_root.join("caution.db");
+    let moderate_file = cache_root.join("moderate.tar");
+    let elevated_file = cache_root.join("elevated.log");
+    let active_file = cache_root.join("active.lock");
+    for f in [
+        &safe_file,
+        &caution_file,
+        &moderate_file,
+        &elevated_file,
+        &active_file,
+    ] {
+        std::fs::write(f, b"broomie-test-payload").expect("write file");
+    }
+
+    let profile = linux_user_profile();
+    let safe_item = make_item(
+        "safe.item",
+        safe_file.clone(),
+        Some(cache_root.clone()),
+        CleanerCategory::System,
+        RiskLevel::Safe,
+        20,
+    );
+    let caution_item = make_item(
+        "caution.smuggled",
+        caution_file.clone(),
+        Some(cache_root.clone()),
+        CleanerCategory::Privacy,
+        RiskLevel::Caution,
+        20,
+    );
+    let moderate_item = make_item(
+        "moderate.smuggled",
+        moderate_file.clone(),
+        Some(cache_root.clone()),
+        CleanerCategory::DevProject,
+        RiskLevel::Moderate,
+        20,
+    );
+    let mut elevated_item = make_item(
+        "elevated.smuggled",
+        elevated_file.clone(),
+        Some(cache_root.clone()),
+        CleanerCategory::System,
+        RiskLevel::Safe,
+        20,
+    );
+    elevated_item.requires_elevation =
+        ElevationPlan::for_command(&profile, "rm", &["-f"], "Elevated");
+    let mut active_item = make_item(
+        "active.smuggled",
+        active_file.clone(),
+        Some(cache_root.clone()),
+        CleanerCategory::Browser,
+        RiskLevel::Safe,
+        20,
+    );
+    active_item.active_pids = vec![1];
+
+    // 1. Read-only backend permits RunSmartCareScan and rejects ApplySmartCareSafe.
+    let ro_backend = RealCoreBackend::with_context(
+        profile.clone(),
+        paths.clone(),
+        BroomieConfig::default(),
+        None,
+    )
+    .expect("ro backend")
+    .with_read_only(true);
+
+    let ro_scan_evs = dispatch(&ro_backend, CoreCommand::RunSmartCareScan).await;
+    assert!(
+        ro_scan_evs
+            .iter()
+            .any(|ev| matches!(ev, CoreEvent::SmartCareReady(_))),
+        "expected SmartCareReady in read-only mode, got {ro_scan_evs:?}"
+    );
+
+    let (tx, _rx) = mpsc::channel(8);
+    let ro_apply_err = ro_backend
+        .execute(
+            CoreCommand::ApplySmartCareSafe {
+                items: vec![safe_item.clone()],
+                dry_run: true,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("ApplySmartCareSafe must fail on read_only backend");
+    assert!(matches!(ro_apply_err, BroomieError::Other(_)));
+    assert!(safe_file.exists(), "read_only rejection must not delete");
+
+    // 2. Writable backend with StorageDb rejects smuggled Caution/Moderate/Elevated/Active items
+    // and executes only Safe items via SafetyGuard + SQLite audit log.
+    let db = StorageDb::open(&paths.broomie_telemetry_db()).expect("open db");
+    let rw_backend =
+        RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), Some(db))
+            .expect("rw backend");
+
+    let smuggled = vec![
+        safe_item,
+        caution_item,
+        moderate_item,
+        elevated_item,
+        active_item,
+    ];
+
+    // Dry-run first: leaves safe_file intact and skips 4 smuggled items.
+    let dry_evs = dispatch(
+        &rw_backend,
+        CoreCommand::ApplySmartCareSafe {
+            items: smuggled.clone(),
+            dry_run: true,
+        },
+    )
+    .await;
+    let dry_res = dry_evs
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SmartCareApplied(res) => Some(res),
+            _ => None,
+        })
+        .expect("SmartCareApplied dry-run");
+    assert!(dry_res.dry_run);
+    assert_eq!(dry_res.skipped_non_safe_or_elevated, 4);
+    assert_eq!(dry_res.clean_summary.mode, DeletionMode::DryRun);
+    assert_eq!(dry_res.clean_summary.succeeded_count, 1);
+    assert!(safe_file.exists());
+
+    // Real Trash execution: deletes/trashes ONLY safe_file (or removes it); smuggled files remain.
+    let apply_evs = dispatch(
+        &rw_backend,
+        CoreCommand::ApplySmartCareSafe {
+            items: smuggled,
+            dry_run: false,
+        },
+    )
+    .await;
+    let apply_res = apply_evs
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SmartCareApplied(res) => Some(res),
+            _ => None,
+        })
+        .expect("SmartCareApplied");
+    assert!(!apply_res.dry_run);
+    assert_eq!(apply_res.skipped_non_safe_or_elevated, 4);
+    assert_eq!(apply_res.clean_summary.mode, DeletionMode::Trash);
+    assert_eq!(apply_res.clean_summary.outcomes.len(), 1);
+    assert_eq!(apply_res.clean_summary.outcomes[0].item_id, "safe.item");
+    assert!(caution_file.exists(), "Caution item must NEVER be touched");
+    assert!(
+        moderate_file.exists(),
+        "Moderate item must NEVER be touched"
+    );
+    assert!(
+        elevated_file.exists(),
+        "Elevated item must NEVER be touched"
+    );
+    assert!(active_file.exists(), "Active item must NEVER be touched");
+
+    let audits = rw_backend
+        .storage()
+        .expect("storage")
+        .list_audit_logs(10)
+        .expect("list audits");
+    assert!(!audits.is_empty());
+    assert!(
+        audits
+            .iter()
+            .all(|a| !a.path.contains("caution.db") && !a.path.contains("elevated.log")),
+        "smuggled items must never reach execution/audit: {audits:?}"
+    );
+}
+
+#[tokio::test]
+async fn smart_care_mock_backend_scan_and_apply() {
+    let mock = MockCoreBackend::new();
+
+    let scan_evs = dispatch(&mock, CoreCommand::RunSmartCareScan).await;
+    let report = scan_evs
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SmartCareReady(r) => Some(r),
+            _ => None,
+        })
+        .expect("SmartCareReady");
+
+    assert!(report.pre_health.is_some());
+    assert!(!report.safe_clean_items.is_empty());
+    assert!(
+        report
+            .safe_clean_items
+            .iter()
+            .all(|i| i.risk == RiskLevel::Safe
+                && i.requires_elevation.is_none()
+                && i.active_pids.is_empty())
+    );
+    assert!(report.skipped_non_safe_count >= 3);
+    assert!(report.agent_anomalies >= 2);
+    assert_eq!(report.hygiene_count, 2);
+
+    // Attempt to smuggle a Caution item alongside a Safe item.
+    let mut smuggled = report.safe_clean_items.clone();
+    smuggled.push(make_item(
+        "smuggled.caution",
+        PathBuf::from("/tmp/mock-caution"),
+        None,
+        CleanerCategory::Privacy,
+        RiskLevel::Caution,
+        9999,
+    ));
+
+    let apply_evs = dispatch(
+        &mock,
+        CoreCommand::ApplySmartCareSafe {
+            items: smuggled,
+            dry_run: true,
+        },
+    )
+    .await;
+    let applied = apply_evs
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SmartCareApplied(r) => Some(r),
+            _ => None,
+        })
+        .expect("SmartCareApplied");
+
+    assert!(applied.dry_run);
+    assert_eq!(applied.skipped_non_safe_or_elevated, 1);
+    assert_eq!(
+        applied.clean_summary.succeeded_count,
+        report.safe_clean_items.len()
+    );
+    assert!(applied.post_health.is_some());
+}
+
+#[test]
+fn hygiene_config_defaults_and_item_selection_contracts() {
+    let cfg = BroomieConfig::default();
+    assert_eq!(cfg.hygiene_profiles, default_hygiene_profiles());
+    assert_eq!(cfg.hygiene_profiles.len(), 3);
+    assert!(cfg.hygiene_profiles.iter().all(|p| !p.enabled));
+    let names: Vec<&str> = cfg
+        .hygiene_profiles
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["daily-safe", "weekly-dev", "privacy-safe"]);
+    assert_eq!(cfg.hygiene_profiles[0].interval_hours, 24);
+    assert_eq!(cfg.hygiene_profiles[1].interval_hours, 168);
+    assert_eq!(cfg.hygiene_profiles[2].interval_hours, 168);
+
+    // Legacy TOML without hygiene_profiles deserializes with defaults.
+    let legacy: BroomieConfig = toml::from_str("idle_days = 7\n").expect("parse legacy");
+    assert_eq!(legacy.hygiene_profiles.len(), 3);
+    assert!(legacy.hygiene_profiles.iter().all(|p| !p.enabled));
+
+    let root = PathBuf::from("/tmp/hygiene-select");
+    let sys_small = make_item(
+        "sys.small",
+        root.join("sys1"),
+        Some(root.clone()),
+        CleanerCategory::System,
+        RiskLevel::Safe,
+        400,
+    );
+    let browser_fit = make_item(
+        "browser.fit",
+        root.join("br1"),
+        Some(root.clone()),
+        CleanerCategory::Browser,
+        RiskLevel::Safe,
+        500,
+    );
+    let browser_too_big = make_item(
+        "browser.big",
+        root.join("br2"),
+        Some(root.clone()),
+        CleanerCategory::Browser,
+        RiskLevel::Safe,
+        800,
+    );
+    let sys_moderate = make_item(
+        "sys.moderate",
+        root.join("sys2"),
+        Some(root.clone()),
+        CleanerCategory::System,
+        RiskLevel::Moderate,
+        100,
+    );
+    let dev_wrong_cat = make_item(
+        "dev.safe",
+        root.join("dev1"),
+        Some(root.clone()),
+        CleanerCategory::DevGlobal,
+        RiskLevel::Safe,
+        100,
+    );
+    let mut app_elevated = make_item(
+        "app.elevated",
+        root.join("app1"),
+        Some(root.clone()),
+        CleanerCategory::App,
+        RiskLevel::Safe,
+        100,
+    );
+    app_elevated.requires_elevation =
+        ElevationPlan::for_command(&linux_user_profile(), "rm", &["-f"], "Elevated");
+    let mut app_active = make_item(
+        "app.active",
+        root.join("app2"),
+        Some(root),
+        CleanerCategory::App,
+        RiskLevel::Safe,
+        100,
+    );
+    app_active.active_pids = vec![88];
+
+    let profile = HygieneProfile {
+        name: "daily-safe".to_string(),
+        description: "Test".to_string(),
+        enabled: true,
+        interval_hours: 24,
+        categories: vec![
+            CleanerCategory::System,
+            CleanerCategory::Browser,
+            CleanerCategory::App,
+        ],
+        max_bytes_per_run: Some(1000),
+        dry_run_only: false,
+    };
+
+    let selected = select_hygiene_items(
+        &[
+            sys_small,
+            browser_too_big,
+            browser_fit,
+            sys_moderate,
+            dev_wrong_cat,
+            app_elevated,
+            app_active,
+        ],
+        &profile,
+    );
+    let selected_ids: Vec<&str> = selected.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(selected_ids, vec!["sys.small", "browser.fit"]);
+    let total_bytes: u64 = selected.iter().map(|i| i.size_bytes).sum();
+    assert!(total_bytes <= 1000);
+}
+
+#[test]
+fn hygiene_timer_rendering_and_injection_rejection() {
+    let bin = Path::new("/usr/local/bin/broomie");
+
+    let svc = render_systemd_hygiene_service(bin, "daily-safe");
+    assert!(svc.contains("Type=oneshot"));
+    assert!(svc.contains("\"/usr/local/bin/broomie\" hygiene run daily-safe"));
+
+    let tmr = render_systemd_hygiene_timer("daily-safe", 24);
+    assert!(tmr.contains("OnUnitActiveSec=24h"));
+    assert!(tmr.contains("WantedBy=timers.target"));
+
+    let plist = render_launchd_hygiene_plist(bin, "weekly-dev", 168);
+    assert!(plist.contains("<string>com.broomie.hygiene.weekly-dev</string>"));
+    assert!(plist.contains("<integer>604800</integer>"));
+    assert!(plist.contains("<string>weekly-dev</string>"));
+
+    let schtasks_hourly = render_schtasks_hygiene_args(bin, "daily-safe", 6);
+    assert!(schtasks_hourly.contains(&"HOURLY".to_string()));
+    assert!(schtasks_hourly.contains(&"6".to_string()));
+
+    let schtasks_daily = render_schtasks_hygiene_args(bin, "daily-safe", 24);
+    assert!(schtasks_daily.contains(&"DAILY".to_string()));
+    assert!(schtasks_daily.contains(&"1".to_string()));
+
+    // Profile-name injection rejection across install & uninstall.
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let linux_prof = linux_user_profile();
+    let runner = RecordingTimerRunner::default();
+
+    for bad_name in [
+        "",
+        "../escape",
+        "bad name",
+        "semi;rm -rf /",
+        "newline\nExecStart=/bin/sh",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", // 33 chars
+    ] {
+        assert!(
+            install_hygiene_timer(&linux_prof, &paths, bad_name, 24).is_err(),
+            "install must reject `{bad_name}`"
+        );
+        assert!(
+            uninstall_hygiene_timer(&linux_prof, &paths, bad_name).is_err(),
+            "uninstall must reject `{bad_name}`"
+        );
+    }
+
+    let status =
+        install_hygiene_timer_with_runner(&linux_prof, &paths, "daily-safe", 24, bin, &runner)
+            .expect("install valid hygiene timer");
+    assert!(status.installed);
+    assert_eq!(status.interval_minutes, Some(24 * 60));
+    let timer_unit = status.unit_path.expect("unit path");
+    assert!(timer_unit.is_file());
+
+    let uninstalled =
+        uninstall_hygiene_timer_with_runner(&linux_prof, &paths, "daily-safe", &runner)
+            .expect("uninstall valid hygiene timer");
+    assert!(!uninstalled.installed);
+    assert!(!timer_unit.exists());
+}
+
+#[tokio::test]
+async fn hygiene_profile_command_runs_on_mock_backend() {
+    let mock = MockCoreBackend::new();
+    let evs = dispatch(
+        &mock,
+        CoreCommand::RunHygieneProfile {
+            profile_name: "daily-safe".to_string(),
+            dry_run: true,
+        },
+    )
+    .await;
+
+    let (name, summary) = evs
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::HygieneProfileCompleted {
+                profile_name,
+                summary,
+            } => Some((profile_name, summary)),
+            _ => None,
+        })
+        .expect("HygieneProfileCompleted");
+
+    assert_eq!(name, "daily-safe");
+    assert_eq!(summary.mode, DeletionMode::DryRun);
+    // Mock has Safe items in System, Browser, and App (3 items); Moderate/Caution excluded.
+    assert_eq!(summary.succeeded_count, 3);
+}
+
+#[test]
+fn wsl_vhdx_compaction_optimizer_checks_sparse_vhd_and_warns_on_shutdown() {
+    assert!(parse_wslconfig_sparse_vhd("[wsl2]\nsparseVhd=true\n"));
+    assert!(parse_wslconfig_sparse_vhd(
+        "[experimental]\nautoMemoryReclaim=gradual\n[WSL2]\n# comment\n  sparsevhd = TRUE ; inline\n"
+    ));
+    assert!(!parse_wslconfig_sparse_vhd("[wsl2]\nsparseVhd=false\n"));
+    assert!(!parse_wslconfig_sparse_vhd("[other]\nsparseVhd=true\n"));
+
+    let small_vhdx = vec![(PathBuf::from("C:\\wsl\\ext4.vhdx"), 4 * 1024 * 1024 * 1024)];
+    assert!(build_wsl_vhdx_recommendation(&small_vhdx, false).is_none());
+
+    let big_path = PathBuf::from(r"C:\Users\alice\AppData\Local\Docker\wsl\disk\docker_data.vhdx");
+    let big_vhdx = vec![(big_path.clone(), 42 * 1024 * 1024 * 1024)];
+    let rec = build_wsl_vhdx_recommendation(&big_vhdx, false).expect("should recommend compaction");
+
+    assert_eq!(rec.id, "opt.vm.wsl_vhdx_compact");
+    assert_eq!(rec.category, OptimizationCategory::Virtualization);
+    assert_eq!(rec.severity, OptimizationSeverity::Warning);
+    assert_eq!(rec.risk, OptimizationRisk::Caution);
+
+    let evidence_joined = rec.summary.evidence.join("\n");
+    assert!(evidence_joined.contains("docker_data.vhdx"));
+    assert!(evidence_joined.contains("sparseVhd"));
+
+    let rollback = rec
+        .summary
+        .rollback_note
+        .as_deref()
+        .expect("rollback note required");
+    assert!(rollback.contains("wsl --shutdown"));
+    assert!(rollback.contains("terminates ALL active WSL2 distributions"));
+
+    match &rec.action {
+        OptimizationAction::Advisory { manual_steps, .. } => {
+            let steps_joined = manual_steps.join("\n");
+            assert!(steps_joined.contains("wsl --shutdown"));
+            assert!(steps_joined.contains("Optimize-VHD"));
+            assert!(steps_joined.contains("diskpart"));
+            assert!(steps_joined.contains("--set-sparse true"));
+        }
+        other => panic!("expected Advisory action to protect active WSL sessions, got {other:?}"),
+    }
+
+    // Verify rule registration & Windows-only support gating.
+    let reg = OptimizationRegistry::with_builtins();
+    let win_prof = windows_user_profile();
+    let linux_prof = linux_user_profile();
+    let rule = reg
+        .rules()
+        .iter()
+        .find(|r| r.id() == "opt.vm.wsl_vhdx_compact")
+        .expect("opt.vm.wsl_vhdx_compact registered");
+    assert!(rule.is_supported(&win_prof));
+    assert!(!rule.is_supported(&linux_prof));
+
+    // Also inspect synthetic Windows home tempdir with no VHDX files -> 0 recommendations.
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let ctx = OptimizeContext {
+        profile: &win_prof,
+        paths: &paths,
+    };
+    assert!(rule.inspect(&ctx).is_empty());
+}
+
+#[test]
+fn slim_execution_plan_hardening_covers_clone_xattr_lipo_verify_and_elevation() {
+    let profile = macos_arm64_profile();
+
+    // 1. User-owned bundle -> no elevation plan.
+    let user_bundle = PathBuf::from("/Users/alice/Applications/MyApp.app");
+    let user_bin = user_bundle.join("Contents/MacOS/MyApp");
+    let user_candidate = SlimCandidate {
+        app_name: "MyApp".to_string(),
+        bundle_path: user_bundle.clone(),
+        binary_paths: vec![user_bin.clone()],
+        reclaimable_bytes: 12_000_000,
+        skipped_reason: None,
+    };
+    let user_plan = build_slim_execution_plan(&user_candidate, &profile, true);
+    assert!(!user_plan.requires_elevation);
+    assert!(user_plan.elevation_plan.is_none());
+    assert_eq!(user_plan.bundle_path, user_bundle);
+    assert_eq!(
+        user_plan.backup_path,
+        PathBuf::from("/Users/alice/Applications/MyApp.app.broomie-backup")
+    );
+    assert_eq!(user_plan.clone_backup_cmd.0, "ditto");
+    assert_eq!(user_plan.clone_backup_cmd.1[0], "--clone");
+    assert_eq!(user_plan.strip_xattr_cmd.0, "xattr");
+    assert_eq!(user_plan.strip_xattr_cmd.1[0], "-cr");
+    assert_eq!(user_plan.lipo_steps.len(), 1);
+    assert_eq!(user_plan.lipo_steps[0].0, user_bin);
+    assert_eq!(user_plan.lipo_steps[0].1, "lipo");
+    assert_eq!(
+        user_plan.lipo_steps[0].2,
+        vec![
+            "-thin",
+            "arm64",
+            "/Users/alice/Applications/MyApp.app/Contents/MacOS/MyApp",
+            "-output",
+            "/Users/alice/Applications/MyApp.app/Contents/MacOS/MyApp.arm64",
+        ]
+    );
+    assert_eq!(user_plan.verify_cmd.0, "codesign");
+    assert_eq!(
+        user_plan.verify_cmd.1,
+        vec![
+            "--verify",
+            "--deep",
+            "--strict",
+            "/Users/alice/Applications/MyApp.app"
+        ]
+    );
+
+    // 2. Root-owned `/Applications/*.app` -> requires_elevation && elevation_plan.is_some().
+    let root_bundle = PathBuf::from("/Applications/ExampleApp.app");
+    let root_bin = root_bundle.join("Contents/MacOS/ExampleApp");
+    let root_candidate = SlimCandidate {
+        app_name: "ExampleApp".to_string(),
+        bundle_path: root_bundle,
+        binary_paths: vec![root_bin],
+        reclaimable_bytes: 24_000_000,
+        skipped_reason: None,
+    };
+    let root_plan = build_slim_execution_plan(&root_candidate, &profile, false);
+    assert!(root_plan.requires_elevation);
+    let elev = root_plan
+        .elevation_plan
+        .as_ref()
+        .expect("root-owned /Applications bundle must produce ElevationPlan");
+    assert_eq!(elev.target_program, "sh");
+    let script = elev.target_args.join(" ");
+    assert!(script.contains("ditto --clone"));
+    assert!(script.contains("xattr -cr"));
+    assert!(script.contains("lipo -thin arm64"));
+    assert!(script.contains("codesign --verify --deep --strict"));
+}

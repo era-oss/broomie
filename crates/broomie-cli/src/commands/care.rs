@@ -1,0 +1,401 @@
+use std::io::Write;
+use std::sync::Arc;
+
+use broomie_core::monitor::{SystemHealthScore, TimerStatus};
+use broomie_core::{
+    CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, HygieneProfile,
+    SmartCareApplyResult, SmartCareReport, install_hygiene_timer, uninstall_hygiene_timer,
+};
+use miette::{IntoDiagnostic, miette};
+use serde::{Deserialize, Serialize};
+
+use crate::cli::{CareArgs, HygieneArgs, HygieneSubcommand};
+use crate::commands::{ConfirmPolicy, run_command};
+use crate::output::{format_bytes, truncate, write_json};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CareApplyOutput {
+    pub pre_health: Option<SystemHealthScore>,
+    #[serde(flatten)]
+    pub result: SmartCareApplyResult,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HygieneRunOutput {
+    pub profile_name: String,
+    #[serde(flatten)]
+    pub summary: CleanSummary,
+}
+
+/// Runs `broomie care [--apply] [--dry-run] [-y] [--json]`.
+pub async fn run_care(
+    args: CareArgs,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let scan_events = run_command(backend, CoreCommand::RunSmartCareScan).await?;
+    let report = extract_smart_care_report(scan_events)?;
+
+    if !args.apply {
+        if args.json {
+            return write_json(out, &report);
+        }
+        return write_care_scan_human(out, &report);
+    }
+
+    if !args.dry_run && !args.yes && !report.safe_clean_items.is_empty() {
+        let prompt = format!(
+            "Proceed to safely move {} Smart Care item(s) ({}) to Trash?",
+            report.safe_clean_items.len(),
+            format_bytes(report.safe_reclaimable_bytes)
+        );
+        if !confirm.confirm_destructive(&prompt, DeletionMode::Trash)? {
+            return Err(miette!("smart care apply aborted by user"));
+        }
+    }
+
+    let apply_events = run_command(
+        backend,
+        CoreCommand::ApplySmartCareSafe {
+            items: report.safe_clean_items,
+            dry_run: args.dry_run,
+        },
+    )
+    .await?;
+    let result = extract_smart_care_apply_result(apply_events)?;
+    let output = CareApplyOutput {
+        pre_health: report.pre_health,
+        result,
+    };
+
+    if args.json {
+        return write_json(out, &output);
+    }
+
+    write_care_apply_human(out, &output)
+}
+
+/// Runs `broomie hygiene <list|run|install-timer|uninstall-timer>`.
+pub async fn run_hygiene(
+    args: HygieneArgs,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    match args.command {
+        HygieneSubcommand::List { json } => {
+            let profiles = backend.config().hygiene_profiles;
+            if json {
+                return write_json(out, &profiles);
+            }
+            write_hygiene_list_human(out, &profiles)
+        }
+        HygieneSubcommand::Run {
+            profile_arg,
+            profile,
+            dry_run,
+            json,
+        } => {
+            let profile_name = profile
+                .or(profile_arg)
+                .unwrap_or_else(|| "daily-safe".to_string());
+            let events = run_command(
+                backend,
+                CoreCommand::RunHygieneProfile {
+                    profile_name,
+                    dry_run,
+                },
+            )
+            .await?;
+            let (completed_profile, summary) = extract_hygiene_completed(events)?;
+            let output = HygieneRunOutput {
+                profile_name: completed_profile,
+                summary,
+            };
+            if json {
+                return write_json(out, &output);
+            }
+            write_hygiene_run_human(out, &output)
+        }
+        HygieneSubcommand::InstallTimer {
+            profile,
+            interval_hours,
+            json,
+        } => {
+            let hours = interval_hours.unwrap_or_else(|| {
+                backend
+                    .config()
+                    .hygiene_profiles
+                    .iter()
+                    .find(|p| p.name == profile)
+                    .map(|p| p.interval_hours)
+                    .unwrap_or(24)
+            });
+            let status =
+                install_hygiene_timer(&backend.profile(), &backend.paths(), &profile, hours)
+                    .map_err(miette::Report::new)?;
+            if json {
+                return write_json(out, &status);
+            }
+            write_hygiene_timer_human(out, &profile, &status)
+        }
+        HygieneSubcommand::UninstallTimer { profile, json } => {
+            let status = uninstall_hygiene_timer(&backend.profile(), &backend.paths(), &profile)
+                .map_err(miette::Report::new)?;
+            if json {
+                return write_json(out, &status);
+            }
+            write_hygiene_timer_human(out, &profile, &status)
+        }
+    }
+}
+
+fn extract_smart_care_report(events: Vec<CoreEvent>) -> miette::Result<SmartCareReport> {
+    events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SmartCareReady(report) => Some(report),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit SmartCareReady event"))
+}
+
+fn extract_smart_care_apply_result(events: Vec<CoreEvent>) -> miette::Result<SmartCareApplyResult> {
+    events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SmartCareApplied(result) => Some(result),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit SmartCareApplied event"))
+}
+
+fn extract_hygiene_completed(events: Vec<CoreEvent>) -> miette::Result<(String, CleanSummary)> {
+    events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::HygieneProfileCompleted {
+                profile_name,
+                summary,
+            } => Some((profile_name, summary)),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit HygieneProfileCompleted event"))
+}
+
+fn format_health(health: Option<&SystemHealthScore>) -> String {
+    match health {
+        Some(h) => format!("{}/100 ({:?})", h.score, h.grade),
+        None => "unavailable".to_string(),
+    }
+}
+
+fn write_care_scan_human(out: &mut dyn Write, report: &SmartCareReport) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Broomie Smart Care Scan (duration: {}ms)",
+        report.duration_ms
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "  Pre-Health Score:       {}",
+        format_health(report.pre_health.as_ref())
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "  Safe Reclaimable:       {} item(s) ({})",
+        report.safe_clean_items.len(),
+        format_bytes(report.safe_reclaimable_bytes)
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "  Skipped (Non-Safe):     {} item(s)",
+        report.skipped_non_safe_count
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "  Optimizations:          {} recommendation(s)",
+        report.optimizations.recommendations.len()
+    )
+    .into_diagnostic()?;
+    writeln!(out, "  Agent Anomalies:        {}", report.agent_anomalies).into_diagnostic()?;
+    writeln!(out, "  Hygiene Items:          {}", report.hygiene_count).into_diagnostic()?;
+
+    if !report.safe_clean_items.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(out, "{:<30} {:<11} {:>10}  PATH", "ID", "CATEGORY", "SIZE").into_diagnostic()?;
+        for item in &report.safe_clean_items {
+            writeln!(
+                out,
+                "{:<30} {:<11} {:>10}  {}",
+                truncate(&item.id, 30),
+                format!("{:?}", item.category),
+                format_bytes(item.size_bytes),
+                item.path.display()
+            )
+            .into_diagnostic()?;
+        }
+        writeln!(out).into_diagnostic()?;
+        writeln!(
+            out,
+            "Run `broomie care --apply` to safely move these items to Trash (or `--apply --dry-run` to preview)."
+        )
+        .into_diagnostic()?;
+    }
+
+    Ok(())
+}
+
+fn write_care_apply_human(out: &mut dyn Write, output: &CareApplyOutput) -> miette::Result<()> {
+    let summary = &output.result.clean_summary;
+    let total_skipped = summary.skipped_count + output.result.skipped_non_safe_or_elevated;
+
+    writeln!(
+        out,
+        "Broomie Smart Care Apply (mode: {:?}, dry-run: {}, session: {})",
+        summary.mode, output.result.dry_run, summary.session_id
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "  Health Score:           {} -> {}",
+        format_health(output.pre_health.as_ref()),
+        format_health(output.result.post_health.as_ref())
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "  Freed Bytes:            {}",
+        format_bytes(summary.freed_bytes)
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "  Succeeded / Failed:     {} / {}",
+        summary.succeeded_count, summary.failed_count
+    )
+    .into_diagnostic()?;
+    writeln!(out, "  Skipped Count:          {total_skipped}").into_diagnostic()?;
+
+    if !summary.outcomes.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(out, "{:<10} {:>10} {:<30} PATH", "OUTCOME", "SIZE", "ID").into_diagnostic()?;
+        for o in &summary.outcomes {
+            let err_suffix = o
+                .error
+                .as_deref()
+                .map(|e| format!(" ({e})"))
+                .unwrap_or_default();
+            writeln!(
+                out,
+                "{:<10} {:>10} {:<30} {}{}",
+                o.outcome,
+                format_bytes(o.size_bytes),
+                truncate(&o.item_id, 30),
+                o.path.display(),
+                err_suffix
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    Ok(())
+}
+
+fn write_hygiene_list_human(
+    out: &mut dyn Write,
+    profiles: &[HygieneProfile],
+) -> miette::Result<()> {
+    writeln!(out, "Auto-Hygiene Profiles ({})", profiles.len()).into_diagnostic()?;
+    if profiles.is_empty() {
+        writeln!(out, "(no hygiene profiles configured)").into_diagnostic()?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "{:<16} {:<7} {:>8}  {:<12} {:>10}  CATEGORIES",
+        "NAME", "ENABLED", "INTERVAL", "DRY_RUN_ONLY", "MAX_BYTES"
+    )
+    .into_diagnostic()?;
+    for p in profiles {
+        let max_bytes = p
+            .max_bytes_per_run
+            .map(format_bytes)
+            .unwrap_or_else(|| "unlimited".to_string());
+        let cats = p
+            .categories
+            .iter()
+            .map(|c| format!("{c:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            out,
+            "{:<16} {:<7} {:>7}h  {:<12} {:>10}  {}",
+            truncate(&p.name, 16),
+            p.enabled,
+            p.interval_hours,
+            p.dry_run_only,
+            max_bytes,
+            cats
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
+}
+
+fn write_hygiene_run_human(out: &mut dyn Write, output: &HygieneRunOutput) -> miette::Result<()> {
+    let s = &output.summary;
+    writeln!(
+        out,
+        "Hygiene Profile '{}' (mode: {:?}, freed: {}, succeeded: {}, skipped: {}, failed: {})",
+        output.profile_name,
+        s.mode,
+        format_bytes(s.freed_bytes),
+        s.succeeded_count,
+        s.skipped_count,
+        s.failed_count
+    )
+    .into_diagnostic()?;
+
+    if s.outcomes.is_empty() {
+        writeln!(out, "(no matching safe hygiene items found)").into_diagnostic()?;
+        return Ok(());
+    }
+
+    writeln!(out, "{:<10} {:>10} {:<30} PATH", "OUTCOME", "SIZE", "ID").into_diagnostic()?;
+    for o in &s.outcomes {
+        writeln!(
+            out,
+            "{:<10} {:>10} {:<30} {}",
+            o.outcome,
+            format_bytes(o.size_bytes),
+            truncate(&o.item_id, 30),
+            o.path.display()
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
+}
+
+fn write_hygiene_timer_human(
+    out: &mut dyn Write,
+    profile_name: &str,
+    status: &TimerStatus,
+) -> miette::Result<()> {
+    writeln!(out, "Auto-Hygiene Timer Status ({profile_name})").into_diagnostic()?;
+    writeln!(out, "  Installed: {}", status.installed).into_diagnostic()?;
+    writeln!(out, "  Backend:   {}", status.backend).into_diagnostic()?;
+    if let Some(mins) = status.interval_minutes {
+        writeln!(out, "  Interval:  {}h ({mins}m)", mins / 60).into_diagnostic()?;
+    }
+    if let Some(unit) = &status.unit_path {
+        writeln!(out, "  Unit Path: {}", unit.display()).into_diagnostic()?;
+    }
+    writeln!(out, "  Detail:    {}", status.detail).into_diagnostic()?;
+    Ok(())
+}

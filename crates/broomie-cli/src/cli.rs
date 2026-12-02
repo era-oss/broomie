@@ -21,6 +21,10 @@ pub struct Cli {
 /// Top-level CLI subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Run 1-Click Smart Care scan or apply safe cleanups
+    Care(CareArgs),
+    /// List, run, or schedule opt-in auto-hygiene profiles
+    Hygiene(HygieneArgs),
     /// Inspect detected OS, distro, arch, privilege, package managers, toolchains, and paths
     Doctor(DoctorArgs),
     /// Scan for reclaimable caches and junk files without deleting anything
@@ -59,6 +63,74 @@ pub enum Commands {
     Mcp,
     /// Generate shell completion scripts
     Completions(CompletionsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CareArgs {
+    /// Apply strictly safe, non-elevated, non-active cleanups (moves to Trash unless --dry-run is set)
+    #[arg(long)]
+    pub apply: bool,
+    /// Simulate Smart Care apply without deleting any files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt when --apply is used
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HygieneArgs {
+    #[command(subcommand)]
+    pub command: HygieneSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HygieneSubcommand {
+    /// List configured auto-hygiene profiles
+    List {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run an auto-hygiene profile (safe, non-elevated, non-active items only)
+    Run {
+        /// Optional positional hygiene profile name (used by OS background timers)
+        #[arg(value_name = "PROFILE")]
+        profile_arg: Option<String>,
+        /// Hygiene profile name to run (defaults to "daily-safe")
+        #[arg(long)]
+        profile: Option<String>,
+        /// Simulate hygiene cleanup without deleting any files
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install an OS background timer for an auto-hygiene profile
+    InstallTimer {
+        /// Hygiene profile name (defaults to "daily-safe")
+        #[arg(long, default_value = "daily-safe")]
+        profile: String,
+        /// Timer interval in hours (defaults to the profile's configured interval_hours)
+        #[arg(long)]
+        interval_hours: Option<u64>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Uninstall the OS background timer for an auto-hygiene profile
+    UninstallTimer {
+        /// Hygiene profile name (defaults to "daily-safe")
+        #[arg(long, default_value = "daily-safe")]
+        profile: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -202,6 +274,9 @@ pub struct DevArgs {
     /// Idle days threshold before a project artifact is marked [Stale]
     #[arg(long)]
     pub idle_days: Option<u64>,
+    /// Also inspect detected Rust project target/ directories for stale incremental artifacts older than DAYS
+    #[arg(long, value_name = "DAYS")]
+    pub sweep_days: Option<u64>,
     /// Include [Recent] projects in addition to [Stale] projects
     #[arg(long)]
     pub all: bool,

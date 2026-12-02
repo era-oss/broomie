@@ -300,6 +300,50 @@ impl GuiAdapter {
         .await
     }
 
+    /// Runs a read-only Smart Care assessment across safe junk, optimizations, agent anomalies,
+    /// and directory hygiene.
+    pub async fn run_smart_care_scan(&self, state: &mut GuiState) -> Result<(), GuiError> {
+        self.run_smart_care_scan_cancellable(state, CancellationToken::new())
+            .await
+    }
+
+    /// Runs a read-only Smart Care assessment respecting `cancel`.
+    pub async fn run_smart_care_scan_cancellable(
+        &self,
+        state: &mut GuiState,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(state, CoreCommand::RunSmartCareScan, cancel)
+            .await
+    }
+
+    /// Applies strictly safe, unprivileged, non-active Smart Care [`CleanItem`]s.
+    pub async fn apply_smart_care_safe(
+        &self,
+        state: &mut GuiState,
+        items: Vec<CleanItem>,
+        dry_run: bool,
+    ) -> Result<(), GuiError> {
+        self.apply_smart_care_safe_cancellable(state, items, dry_run, CancellationToken::new())
+            .await
+    }
+
+    /// Applies strictly safe Smart Care [`CleanItem`]s respecting `cancel`.
+    pub async fn apply_smart_care_safe_cancellable(
+        &self,
+        state: &mut GuiState,
+        items: Vec<CleanItem>,
+        dry_run: bool,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(
+            state,
+            CoreCommand::ApplySmartCareSafe { items, dry_run },
+            cancel,
+        )
+        .await
+    }
+
     /// Executes a single [`CoreCommand`] against the backend and drains every emitted
     /// [`CoreEvent`] into `state`.
     pub async fn dispatch_command(

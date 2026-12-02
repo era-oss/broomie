@@ -8,6 +8,7 @@ pub mod other_langs;
 pub mod project_scan;
 pub mod python;
 pub mod rust;
+pub mod vm_compact;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -31,7 +32,13 @@ pub use nodejs::NodeDevCleaner;
 pub use other_langs::OtherLangsDevCleaner;
 pub use project_scan::HomeProjectScanner;
 pub use python::PythonDevCleaner;
-pub use rust::RustDevCleaner;
+pub use rust::{
+    CargoSweepCandidate, DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS, RustDevCleaner,
+    cargo_sweep_items_for_target, scan_cargo_sweep_candidates,
+};
+pub use vm_compact::{
+    VmDiskImage, VmDiskKind, discover_vm_disk_images, parse_wslconfig_sparse_vhd,
+};
 
 pub(crate) struct DevTargetSpec<'a> {
     pub label: &'a str,

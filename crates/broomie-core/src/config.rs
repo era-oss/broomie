@@ -1,7 +1,64 @@
+use broomie_cleaners::CleanerCategory;
 use broomie_platform::StandardPaths;
 use serde::{Deserialize, Serialize};
 
 use crate::error::BroomieError;
+
+/// Scheduled opt-in auto-hygiene profile restricting automated runs to safe items within
+/// specific categories and optional byte budgets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HygieneProfile {
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    pub interval_hours: u64,
+    pub categories: Vec<CleanerCategory>,
+    pub max_bytes_per_run: Option<u64>,
+    pub dry_run_only: bool,
+}
+
+/// Built-in opt-in auto-hygiene presets (all disabled by default until explicitly enabled).
+pub fn default_hygiene_profiles() -> Vec<HygieneProfile> {
+    vec![
+        HygieneProfile {
+            name: "daily-safe".to_string(),
+            description: "Daily safe cleanup for system, browser, and app caches".to_string(),
+            enabled: false,
+            interval_hours: 24,
+            categories: vec![
+                CleanerCategory::System,
+                CleanerCategory::Browser,
+                CleanerCategory::App,
+            ],
+            max_bytes_per_run: None,
+            dry_run_only: false,
+        },
+        HygieneProfile {
+            name: "weekly-dev".to_string(),
+            description:
+                "Weekly safe cleanup for global dev toolchains, stale projects, and AI agent caches"
+                    .to_string(),
+            enabled: false,
+            interval_hours: 168,
+            categories: vec![
+                CleanerCategory::DevGlobal,
+                CleanerCategory::DevProject,
+                CleanerCategory::AiAgent,
+            ],
+            max_bytes_per_run: None,
+            dry_run_only: false,
+        },
+        HygieneProfile {
+            name: "privacy-safe".to_string(),
+            description: "Weekly safe cleanup for privacy and browser cache artifacts".to_string(),
+            enabled: false,
+            interval_hours: 168,
+            categories: vec![CleanerCategory::Privacy, CleanerCategory::Browser],
+            max_bytes_per_run: None,
+            dry_run_only: false,
+        },
+    ]
+}
 
 /// Preset scan scope for cleaner discovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +137,9 @@ pub struct BroomieConfig {
     pub runaway_rss_mb: u64,
     /// Default interval (minutes) for the opt-in Junk Radar background timer.
     pub radar_interval_minutes: u64,
+    /// Opt-in scheduled auto-hygiene profiles (all disabled by default).
+    #[serde(default = "default_hygiene_profiles")]
+    pub hygiene_profiles: Vec<HygieneProfile>,
 }
 
 impl Default for BroomieConfig {
@@ -95,6 +155,7 @@ impl Default for BroomieConfig {
             runaway_cpu_percent: 90.0,
             runaway_rss_mb: 2048,
             radar_interval_minutes: 60,
+            hygiene_profiles: default_hygiene_profiles(),
         }
     }
 }

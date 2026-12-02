@@ -1896,6 +1896,22 @@ mod tests {
 
         let plans = val_dry["plans"].as_array().expect("plans");
         assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0]["requires_elevation"], false);
+        assert!(
+            plans[0]["backup_path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("FastTool.app.broomie-backup"))
+        );
+        assert!(
+            plans[0]["clone_backup_command"]
+                .as_str()
+                .is_some_and(|c| c.contains("ditto --clone"))
+        );
+        assert!(
+            plans[0]["strip_xattr_command"]
+                .as_str()
+                .is_some_and(|c| c.contains("xattr -cr"))
+        );
         assert!(
             plans[0]["lipo_commands"][0]["command"]
                 .as_str()
@@ -1905,6 +1921,380 @@ mod tests {
             plans[0]["codesign_command"]
                 .as_str()
                 .is_some_and(|c| c.contains("codesign --verify --deep --strict"))
+        );
+        assert_eq!(plans[0]["execution_plan"]["clone_backup_cmd"][0], "ditto");
+        assert_eq!(plans[0]["execution_plan"]["strip_xattr_cmd"][0], "xattr");
+        assert!(plans[0]["execution_plan"]["elevation_plan"].is_null());
+
+        // 3. Root-owned bundle plan surfaces ElevationPlan (`sudo sh -c ...`)
+        let mac_profile = PlatformProfile {
+            os: OsKind::MacOs {
+                version: "15.2".to_string(),
+            },
+            arch: "aarch64".to_string(),
+            hostname: "mac-arm64".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: Some("Aqua".to_string()),
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: vec![ElevationTool::Sudo],
+        };
+        let root_cand = broomie_core::SlimCandidate {
+            app_name: "RootApp".to_string(),
+            bundle_path: PathBuf::from("/Applications/RootApp.app"),
+            binary_paths: vec![PathBuf::from(
+                "/Applications/RootApp.app/Contents/MacOS/RootApp",
+            )],
+            reclaimable_bytes: 2_500_000,
+            skipped_reason: None,
+        };
+        let root_plan = crate::commands::slim::build_bundle_plan(&root_cand, &mac_profile, false);
+        assert!(root_plan.requires_elevation);
+        assert!(root_plan.clone_backup_command.contains("ditto --clone"));
+        assert!(root_plan.strip_xattr_command.contains("xattr -cr"));
+        assert!(
+            root_plan
+                .codesign_command
+                .contains("codesign --verify --deep --strict")
+        );
+        let elev_plan = root_plan
+            .execution_plan
+            .elevation_plan
+            .as_ref()
+            .expect("root-owned bundle should produce ElevationPlan");
+        assert_eq!(elev_plan.target_program, "sh");
+        let elev_script = elev_plan.target_args.join(" ");
+        assert!(elev_script.contains("ditto --clone"));
+        assert!(elev_script.contains("xattr -cr"));
+        assert!(elev_script.contains("lipo -thin arm64"));
+        assert!(elev_script.contains("codesign --verify --deep --strict"));
+    }
+
+    #[tokio::test]
+    async fn care_scan_apply_dry_run_yes_and_refusal() {
+        let backend = mock_backend();
+
+        // 1. `broomie care --json` (read-only scan)
+        let cli_scan = Cli::try_parse_from(["broomie", "care", "--json"]).expect("parse care");
+        let mut out_scan = Vec::new();
+        execute_cli(cli_scan, backend.clone(), &mut out_scan)
+            .await
+            .expect("care --json");
+        let val_scan: serde_json::Value = serde_json::from_slice(&out_scan).expect("valid json");
+        assert!(val_scan["pre_health"]["score"].as_u64().is_some());
+        assert!(
+            val_scan["safe_clean_items"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        );
+        assert!(val_scan["safe_reclaimable_bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(val_scan["skipped_non_safe_count"].as_u64().is_some());
+        assert!(val_scan["optimizations"]["recommendations"].is_array());
+        assert!(val_scan["agent_anomalies"].as_u64().is_some());
+        assert!(val_scan["hygiene_count"].as_u64().is_some());
+
+        // Human scan output
+        let cli_human = Cli::try_parse_from(["broomie", "care"]).expect("parse care human");
+        let mut out_human = Vec::new();
+        execute_cli(cli_human, backend.clone(), &mut out_human)
+            .await
+            .expect("care human");
+        let text_human = String::from_utf8(out_human).expect("utf8");
+        assert!(text_human.contains("Pre-Health Score:"));
+        assert!(text_human.contains("Safe Reclaimable:"));
+
+        // 2. `broomie care --apply` without -y or --dry-run must refuse non-interactively
+        let cli_refuse =
+            Cli::try_parse_from(["broomie", "care", "--apply"]).expect("parse care apply");
+        let mut out_refuse = Vec::new();
+        let err = execute_cli_with_confirm(
+            cli_refuse,
+            backend.clone(),
+            &ConfirmPolicy::RefuseNonInteractive,
+            &mut out_refuse,
+        )
+        .await
+        .expect_err("care --apply without -y must refuse non-interactively");
+        assert!(err.to_string().contains("refusing non-interactive"));
+
+        // 3. `broomie care --apply --dry-run --json` succeeds without -y
+        let cli_dry = Cli::try_parse_from(["broomie", "care", "--apply", "--dry-run", "--json"])
+            .expect("parse care apply dry-run");
+        let mut out_dry = Vec::new();
+        execute_cli_with_confirm(
+            cli_dry,
+            backend.clone(),
+            &ConfirmPolicy::RefuseNonInteractive,
+            &mut out_dry,
+        )
+        .await
+        .expect("care --apply --dry-run --json");
+        let val_dry: serde_json::Value = serde_json::from_slice(&out_dry).expect("valid json");
+        assert_eq!(val_dry["dry_run"], true);
+        assert_eq!(val_dry["clean_summary"]["mode"], "DryRun");
+        assert!(val_dry["pre_health"]["score"].as_u64().is_some());
+        assert!(val_dry["post_health"]["score"].as_u64().is_some());
+        assert!(
+            val_dry["clean_summary"]["succeeded_count"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+
+        // 4. `broomie care --apply -y --json` succeeds with Trash mode
+        let cli_yes = Cli::try_parse_from(["broomie", "care", "--apply", "-y", "--json"])
+            .expect("parse care apply -y");
+        let mut out_yes = Vec::new();
+        execute_cli_with_confirm(
+            cli_yes,
+            backend.clone(),
+            &ConfirmPolicy::RefuseNonInteractive,
+            &mut out_yes,
+        )
+        .await
+        .expect("care --apply -y --json");
+        let val_yes: serde_json::Value = serde_json::from_slice(&out_yes).expect("valid json");
+        assert_eq!(val_yes["dry_run"], false);
+        assert_eq!(val_yes["clean_summary"]["mode"], "Trash");
+        assert!(
+            val_yes["clean_summary"]["freed_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+        assert!(val_yes["post_health"]["score"].as_u64().is_some());
+
+        // Human apply output
+        let cli_apply_human =
+            Cli::try_parse_from(["broomie", "care", "--apply", "--dry-run"]).expect("parse");
+        let mut out_apply_human = Vec::new();
+        execute_cli_with_confirm(
+            cli_apply_human,
+            backend,
+            &ConfirmPolicy::RefuseNonInteractive,
+            &mut out_apply_human,
+        )
+        .await
+        .expect("care --apply --dry-run human");
+        let text_apply = String::from_utf8(out_apply_human).expect("utf8");
+        assert!(text_apply.contains("Health Score:"));
+        assert!(text_apply.contains("Freed Bytes:"));
+        assert!(text_apply.contains("Skipped Count:"));
+    }
+
+    #[tokio::test]
+    async fn hygiene_list_and_run_json_and_human() {
+        let backend = mock_backend();
+
+        // 1. `broomie hygiene list --json`
+        let cli_list =
+            Cli::try_parse_from(["broomie", "hygiene", "list", "--json"]).expect("parse list");
+        let mut out_list = Vec::new();
+        execute_cli(cli_list, backend.clone(), &mut out_list)
+            .await
+            .expect("hygiene list --json");
+        let profiles: serde_json::Value =
+            serde_json::from_slice(&out_list).expect("valid hygiene list json");
+        let arr = profiles.as_array().expect("profiles array");
+        assert!(arr.len() >= 3);
+        let daily = arr
+            .iter()
+            .find(|p| p["name"] == "daily-safe")
+            .expect("daily-safe profile present");
+        assert_eq!(daily["interval_hours"], 24);
+        assert_eq!(daily["enabled"], false);
+        assert_eq!(daily["dry_run_only"], false);
+        assert!(daily["categories"].is_array());
+
+        // Human list output
+        let cli_list_human =
+            Cli::try_parse_from(["broomie", "hygiene", "list"]).expect("parse list human");
+        let mut out_list_human = Vec::new();
+        execute_cli(cli_list_human, backend.clone(), &mut out_list_human)
+            .await
+            .expect("hygiene list human");
+        let text_list = String::from_utf8(out_list_human).expect("utf8");
+        assert!(text_list.contains("daily-safe"));
+        assert!(text_list.contains("weekly-dev"));
+
+        // 2. `broomie hygiene run --profile daily-safe --dry-run --json`
+        let cli_run = Cli::try_parse_from([
+            "broomie",
+            "hygiene",
+            "run",
+            "--profile",
+            "daily-safe",
+            "--dry-run",
+            "--json",
+        ])
+        .expect("parse hygiene run");
+        let mut out_run = Vec::new();
+        execute_cli(cli_run, backend.clone(), &mut out_run)
+            .await
+            .expect("hygiene run --json");
+        let val_run: serde_json::Value = serde_json::from_slice(&out_run).expect("valid json");
+        assert_eq!(val_run["profile_name"], "daily-safe");
+        assert_eq!(val_run["mode"], "DryRun");
+        assert!(val_run["succeeded_count"].as_u64().unwrap_or(0) > 0);
+
+        // 3. Positional invocation (matching systemd/launchd/schtasks unit ExecStart)
+        let cli_pos = Cli::try_parse_from([
+            "broomie",
+            "hygiene",
+            "run",
+            "weekly-dev",
+            "--dry-run",
+            "--json",
+        ])
+        .expect("parse positional hygiene run");
+        let mut out_pos = Vec::new();
+        execute_cli(cli_pos, backend, &mut out_pos)
+            .await
+            .expect("hygiene run positional");
+        let val_pos: serde_json::Value = serde_json::from_slice(&out_pos).expect("valid json");
+        assert_eq!(val_pos["profile_name"], "weekly-dev");
+        assert_eq!(val_pos["mode"], "DryRun");
+    }
+
+    #[tokio::test]
+    async fn dev_sweep_days_inspects_rust_target_roots() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().to_path_buf();
+        let proj = home.join("Projects/my-rust-crate");
+        let old_deps = proj.join("target/debug/deps");
+        std::fs::create_dir_all(&old_deps).expect("mkdir deps");
+        std::fs::write(
+            proj.join("Cargo.toml"),
+            "[package]\nname = \"my-rust-crate\"\n",
+        )
+        .expect("write Cargo.toml");
+
+        let stale_rlib = old_deps.join("libold_dep-1234.rlib");
+        {
+            let mut file = std::fs::File::create(&stale_rlib).expect("create rlib");
+            std::io::Write::write_all(&mut file, &[0xAB; 4096]).expect("write rlib");
+            let forty_days_ago =
+                std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+            file.set_modified(forty_days_ago).expect("backdate rlib");
+        }
+
+        struct RustSweepMockBackend {
+            paths: StandardPaths,
+            profile: PlatformProfile,
+            items: Vec<broomie_core::cleaners::CleanItem>,
+        }
+
+        impl CoreBackend for RustSweepMockBackend {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                cmd: CoreCommand,
+                events: mpsc::Sender<CoreEvent>,
+                _cancel: CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let items = self.items.clone();
+                Box::pin(async move {
+                    if let CoreCommand::ScanCleaners { profile, .. } = cmd {
+                        let total_bytes = items.iter().fold(0u64, |acc, i| acc + i.size_bytes);
+                        let selected_bytes = items
+                            .iter()
+                            .filter(|i| i.selected_by_default)
+                            .fold(0u64, |acc, i| acc + i.size_bytes);
+                        events
+                            .send(CoreEvent::ScanCompleted(broomie_core::ScanSummary {
+                                profile,
+                                items,
+                                total_bytes,
+                                selected_bytes,
+                                duration_ms: 1,
+                            }))
+                            .await
+                            .map_err(|e| BroomieError::Other(e.to_string()))?;
+                    }
+                    Ok(())
+                })
+            }
+
+            fn profile(&self) -> PlatformProfile {
+                self.profile.clone()
+            }
+
+            fn config(&self) -> BroomieConfig {
+                BroomieConfig::default()
+            }
+
+            fn paths(&self) -> StandardPaths {
+                self.paths.clone()
+            }
+        }
+
+        let target_dir = proj.join("target");
+        let recent_item = broomie_core::cleaners::CleanItem {
+            id: "dev.projects:my-rust-crate".to_string(),
+            cleaner_id: "dev.projects".to_string(),
+            label: "Rust target (my-rust-crate)".to_string(),
+            path: target_dir,
+            allowed_root: Some(proj.clone()),
+            size_bytes: 4096,
+            file_count: 1,
+            category: broomie_core::cleaners::CleanerCategory::DevProject,
+            risk: broomie_core::cleaners::RiskLevel::Moderate,
+            method: broomie_core::cleaners::CleanMethod::FileDelete,
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: Some(broomie_core::cleaners::ProjectActivityStatus::Recent { idle_days: 1 }),
+            notes: None,
+        };
+
+        let sweep_backend: Arc<dyn CoreBackend> = Arc::new(RustSweepMockBackend {
+            paths: StandardPaths::for_home(home),
+            profile: PlatformProfile {
+                os: OsKind::Linux(broomie_core::platform::LinuxDistro::Arch),
+                arch: "x86_64".to_string(),
+                hostname: "test".to_string(),
+                is_wsl: false,
+                is_container: false,
+                desktop_env: None,
+                privilege: PrivilegeLevel::User,
+                package_managers: Vec::new(),
+                toolchains: Vec::new(),
+                elevation_tools: Vec::new(),
+            },
+            items: vec![recent_item],
+        });
+
+        let days_str = broomie_core::cleaners::DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS.to_string();
+        let cli_dev = Cli::try_parse_from(["broomie", "dev", "--sweep-days", &days_str, "--json"])
+            .expect("parse dev --sweep-days");
+        let mut out_dev = Vec::new();
+        execute_cli(cli_dev, sweep_backend, &mut out_dev)
+            .await
+            .expect("dev --sweep-days --json");
+        let val_dev: serde_json::Value = serde_json::from_slice(&out_dev).expect("valid json");
+        let items = val_dev["items"].as_array().expect("items array");
+        assert!(
+            items
+                .iter()
+                .any(|i| i["cleaner_id"] == "dev.rust.sweep" && i["size_bytes"] == 4096),
+            "expected dev.rust.sweep item in dev --sweep-days output: {items:?}"
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|i| i["id"] == "dev.projects:my-rust-crate"),
+            "recent whole target/ item should not be included when --all is omitted"
         );
     }
 

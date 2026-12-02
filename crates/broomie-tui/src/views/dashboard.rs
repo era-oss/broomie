@@ -250,6 +250,46 @@ fn render_disk_overview(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         )));
     }
 
+    if lines.len() < inner.height as usize {
+        if let Some(res) = &state.last_smart_care_result {
+            let post_part = res
+                .post_health
+                .as_ref()
+                .map(|h| format!(" · {}: {}/100", tr(state.language, "health.label"), h.score))
+                .unwrap_or_default();
+            let care_line = format!(
+                "{}: {} ({} {}){post_part}",
+                tr(state.language, "dash.smart_care_label"),
+                format_compact_bytes(res.clean_summary.freed_bytes),
+                res.clean_summary.succeeded_count,
+                tr(state.language, "dash.smart_care_ok"),
+            );
+            let style = if res.clean_summary.failed_count > 0 {
+                Style::default().fg(palette.warning)
+            } else {
+                Style::default().fg(palette.success)
+            };
+            lines.push(Line::from(Span::styled(
+                truncate_chars(&care_line, inner.width as usize),
+                style,
+            )));
+        } else if let Some(report) = &state.smart_care_report {
+            let care_line = format!(
+                "{}: {} {} ({}) · {} {}",
+                tr(state.language, "dash.smart_care_label"),
+                report.safe_clean_items.len(),
+                tr(state.language, "dash.smart_care_safe"),
+                format_compact_bytes(report.safe_reclaimable_bytes),
+                report.skipped_non_safe_count,
+                tr(state.language, "dash.smart_care_kept"),
+            );
+            lines.push(Line::from(Span::styled(
+                truncate_chars(&care_line, inner.width as usize),
+                Style::default().fg(palette.info),
+            )));
+        }
+    }
+
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -614,7 +654,8 @@ fn render_quick_actions_card(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
     }
 
     let actions = [
-        (tr(state.language, "dash.action_quick_scan"), "[Enter]"),
+        (tr(state.language, "dash.action_smart_care"), "[Enter]"),
+        (tr(state.language, "dash.action_quick_scan"), "[s]"),
         (tr(state.language, "dash.action_dev_scan"), "[3]"),
         (tr(state.language, "dash.action_disk"), "[4]"),
         (tr(state.language, "dash.action_agents"), "[6]"),
@@ -663,6 +704,77 @@ fn render_quick_actions_card(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
             Span::styled(" ", row_style),
         ];
         frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
+    }
+
+    let mut next_y = inner.y.saturating_add(actions.len() as u16);
+    if let Some(report) = &state.smart_care_report
+        && next_y < inner.bottom()
+    {
+        let summary = format!(
+            "{}: {} {} ({}) · {} {} · {}: {}",
+            tr(state.language, "dash.smart_care_label"),
+            report.safe_clean_items.len(),
+            tr(state.language, "dash.smart_care_safe"),
+            format_compact_bytes(report.safe_reclaimable_bytes),
+            report.skipped_non_safe_count,
+            tr(state.language, "dash.smart_care_kept"),
+            tr(state.language, "dash.smart_care_opt"),
+            report.optimizations.recommendations.len(),
+        );
+        let line_style = if report.safe_clean_items.is_empty() {
+            Style::default().fg(palette.success)
+        } else {
+            Style::default().fg(palette.info)
+        };
+        let row_rect = Rect::new(inner.x, next_y, inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_chars(&summary, inner.width as usize),
+                line_style,
+            ))),
+            row_rect,
+        );
+        next_y = next_y.saturating_add(1);
+    }
+
+    if let Some(res) = &state.last_smart_care_result
+        && next_y < inner.bottom()
+    {
+        let pre_score = state
+            .smart_care_report
+            .as_ref()
+            .and_then(|r| r.pre_health.as_ref())
+            .map(|h| h.score);
+        let post_score = res.post_health.as_ref().map(|h| h.score);
+        let health_part = match (pre_score, post_score) {
+            (Some(pre), Some(post)) => {
+                format!(" · {} {pre}->{post}", tr(state.language, "health.label"))
+            }
+            (None, Some(post)) => {
+                format!(" · {} {post}/100", tr(state.language, "health.label"))
+            }
+            _ => String::new(),
+        };
+        let result_line = format!(
+            "{}: {} ({} {}){health_part}",
+            tr(state.language, "dash.smart_care_last"),
+            format_compact_bytes(res.clean_summary.freed_bytes),
+            res.clean_summary.succeeded_count,
+            tr(state.language, "dash.smart_care_ok"),
+        );
+        let line_style = if res.clean_summary.failed_count > 0 {
+            Style::default().fg(palette.warning)
+        } else {
+            Style::default().fg(palette.success)
+        };
+        let row_rect = Rect::new(inner.x, next_y, inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_chars(&result_line, inner.width as usize),
+                line_style,
+            ))),
+            row_rect,
+        );
     }
 }
 

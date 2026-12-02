@@ -8,7 +8,8 @@ use crate::traits::{
     CleanItem, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
 };
 
-/// Global AI/ML model and framework cache cleaner (HuggingFace, Ollama, PyTorch, Triton, vLLM).
+/// Global AI/ML model and framework cache cleaner (HuggingFace, Ollama, LM Studio, GPT4All,
+/// llama.cpp, MLX, ComfyUI, PyTorch, Triton, vLLM).
 pub struct AiDevCleaner;
 
 #[async_trait]
@@ -17,7 +18,7 @@ impl CleanerModule for AiDevCleaner {
         CleanerMeta {
             id: "dev.ai_dev".to_string(),
             name: "AI & ML Model Caches".to_string(),
-            description: "HuggingFace Hub, Ollama blobs, PyTorch, Triton, and vLLM caches"
+            description: "HuggingFace Hub, Ollama, LM Studio, GPT4All, llama.cpp, MLX, ComfyUI, PyTorch, Triton, and vLLM caches"
                 .to_string(),
             category: CleanerCategory::AiAgent,
             risk: RiskLevel::Caution,
@@ -60,6 +61,88 @@ impl CleanerModule for AiDevCleaner {
                 ),
             },
             DevTargetSpec {
+                label: "LM Studio Model Weights",
+                env_overrides: &[],
+                templates: &["~/.lmstudio/models", "~/.cache/lm-studio/models"],
+                risk: RiskLevel::Caution,
+                notes: Some(
+                    "Downloaded local LLM weights in LM Studio (large re-download required if deleted)",
+                ),
+            },
+            DevTargetSpec {
+                label: "LM Studio Temp & Internal Cache",
+                env_overrides: &[],
+                templates: &["~/.cache/lm-studio/tmp", "~/.lmstudio/.internal/cache"],
+                risk: RiskLevel::Safe,
+                notes: Some(
+                    "Regenerable LM Studio temporary downloads and internal inference cache",
+                ),
+            },
+            DevTargetSpec {
+                label: "GPT4All Model Weights",
+                env_overrides: &[],
+                templates: &[
+                    "~/.local/share/nomic.ai/GPT4All",
+                    "~/Library/Application Support/nomic.ai/GPT4All",
+                ],
+                risk: RiskLevel::Caution,
+                notes: Some(
+                    "Downloaded local LLM weights for GPT4All (large re-download required if deleted)",
+                ),
+            },
+            DevTargetSpec {
+                label: "GPT4All Cache",
+                env_overrides: &[],
+                templates: &["$XDG_CACHE_HOME/gpt4all", "~/.cache/gpt4all"],
+                risk: RiskLevel::Safe,
+                notes: Some("Regenerable GPT4All temporary cache"),
+            },
+            DevTargetSpec {
+                label: "llama.cpp Inference Cache",
+                env_overrides: &[],
+                templates: &[
+                    "$XDG_CACHE_HOME/llama.cpp",
+                    "~/.cache/llama.cpp",
+                    "~/Library/Caches/llama.cpp",
+                ],
+                risk: RiskLevel::Safe,
+                notes: Some("Regenerable llama.cpp model download and prompt/KV cache"),
+            },
+            DevTargetSpec {
+                label: "MLX Cache",
+                env_overrides: &[],
+                templates: &[
+                    "$XDG_CACHE_HOME/mlx",
+                    "~/.cache/mlx",
+                    "~/Library/Caches/mlx",
+                ],
+                risk: RiskLevel::Safe,
+                notes: Some("Regenerable Apple MLX framework cache"),
+            },
+            DevTargetSpec {
+                label: "ComfyUI Model Weights",
+                env_overrides: &[],
+                templates: &["~/ComfyUI/models"],
+                risk: RiskLevel::Caution,
+                notes: Some(
+                    "ComfyUI checkpoints, LoRAs, and VAE weights (large re-download required if deleted)",
+                ),
+            },
+            DevTargetSpec {
+                label: "ComfyUI Generated Outputs",
+                env_overrides: &[],
+                templates: &["~/ComfyUI/output", "~/ComfyUI/outputs"],
+                risk: RiskLevel::Caution,
+                notes: Some("ComfyUI generated image/video outputs (user creations)"),
+            },
+            DevTargetSpec {
+                label: "ComfyUI Temp Files",
+                env_overrides: &[],
+                templates: &["~/ComfyUI/temp"],
+                risk: RiskLevel::Safe,
+                notes: Some("Regenerable ComfyUI temporary preview and scratch files"),
+            },
+            DevTargetSpec {
                 label: "PyTorch & Triton Kernel Caches",
                 env_overrides: &[("TORCH_HOME", ""), ("VLLM_CACHE_ROOT", "")],
                 templates: &[
@@ -77,7 +160,15 @@ impl CleanerModule for AiDevCleaner {
         scan_dev_targets(
             "dev.ai_dev",
             CleanerCategory::AiAgent,
-            &["ollama", "vllm", "lm-studio"],
+            &[
+                "ollama",
+                "vllm",
+                "lm-studio",
+                "lms",
+                "llama-server",
+                "comfyui",
+                "gpt4all",
+            ],
             &specs,
             ctx,
             cancel,

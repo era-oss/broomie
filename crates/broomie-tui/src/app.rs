@@ -30,8 +30,8 @@ use broomie_core::{
     BroomieConfig, BroomieError, CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
     DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, IconSet, Language, OptimizationAction,
     OptimizationOutcome, OptimizationRecommendation, OptimizationReport, ScanProfile, ScanSummary,
-    ThemeKind, clean_item_from_duplicate_path, clean_item_from_hygiene_path, format_bug_report,
-    global_diagnostics,
+    SmartCareApplyResult, SmartCareReport, ThemeKind, clean_item_from_duplicate_path,
+    clean_item_from_hygiene_path, format_bug_report, global_diagnostics,
 };
 use chrono::Utc;
 use crossterm::cursor::{Hide, Show};
@@ -80,6 +80,9 @@ const MAX_DIAGNOSTIC_LOGS: usize = 500;
 
 /// Number of settings entries in `8: Tools -> Settings`.
 pub const SETTINGS_COUNT: usize = 10;
+
+/// Number of interactive Quick Actions on `1: Dashboard`.
+pub const DASHBOARD_ACTIONS_COUNT: usize = 5;
 
 /// Identifies the 9 top-level tabs of `broomie-tui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -199,6 +202,7 @@ pub enum ConfirmAction {
         remnants_only: bool,
     },
     ApplyOptimization(Box<OptimizationRecommendation>),
+    ApplySmartCareSafe,
 }
 
 /// Flattened visual row in `4: Disk -> Duplicates`.
@@ -682,6 +686,8 @@ pub struct AppState {
     pub last_reap_report: Option<ReapReport>,
 
     pub scan_summary: Option<ScanSummary>,
+    pub smart_care_report: Option<SmartCareReport>,
+    pub last_smart_care_result: Option<SmartCareApplyResult>,
     pub selected_item_ids: HashSet<String>,
     pub cleaner_selected: usize,
     pub cleaner_row_map: Vec<Option<usize>>,
@@ -804,6 +810,8 @@ impl AppState {
             seen_agent_paths: HashSet::new(),
             last_reap_report: None,
             scan_summary: None,
+            smart_care_report: None,
+            last_smart_care_result: None,
             selected_item_ids: HashSet::new(),
             cleaner_selected: 0,
             cleaner_row_map: Vec::new(),
@@ -2153,6 +2161,200 @@ impl AppState {
                     }
                 }
             }
+            CoreEvent::SmartCareReady(report) => {
+                self.finish_busy(BusyOp::CleanerScan);
+                let safe_count = report.safe_clean_items.len();
+                let safe_bytes = format_bytes(report.safe_reclaimable_bytes);
+                let skipped = report.skipped_non_safe_count;
+                let msg = match self.language {
+                    Language::En => format!(
+                        "Smart Care ready: {safe_count} Safe items ({safe_bytes}), {skipped} kept untouched"
+                    ),
+                    Language::Vi => format!(
+                        "Smart Care sẵn sàng: {safe_count} mục an toàn ({safe_bytes}), giữ nguyên {skipped} mục"
+                    ),
+                };
+                self.set_banner_only(StatusLevel::Info, msg.clone());
+                self.push_toast(StatusLevel::Info, "smart_care", msg);
+                self.smart_care_report = Some(report);
+            }
+            CoreEvent::SmartCareApplied(res) => {
+                self.finish_busy(BusyOp::Clean);
+                let pre_score = self
+                    .smart_care_report
+                    .as_ref()
+                    .and_then(|r| r.pre_health.as_ref())
+                    .map(|h| format!("{}/100", h.score))
+                    .or_else(|| {
+                        self.system_health_score()
+                            .map(|h| format!("{}/100", h.score))
+                    })
+                    .unwrap_or_else(|| "—".to_string());
+                let post_score = res
+                    .post_health
+                    .as_ref()
+                    .map(|h| format!("{}/100", h.score))
+                    .unwrap_or_else(|| pre_score.clone());
+
+                if !res.dry_run {
+                    let mut cleaned_ids = HashSet::new();
+                    for outcome in &res.clean_summary.outcomes {
+                        if outcome.error.is_none()
+                            && !matches!(outcome.outcome.as_str(), "Skipped" | "Failed" | "DryRun")
+                        {
+                            cleaned_ids.insert(outcome.item_id.clone());
+                        } else if outcome.outcome == "Failed" {
+                            let err_msg = outcome
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "Failed to clean item".to_string());
+                            self.push_diagnostic(
+                                DiagnosticEntry {
+                                    id: 0,
+                                    timestamp: Utc::now(),
+                                    level: DiagnosticLevel::Error,
+                                    source: outcome.item_id.clone(),
+                                    message: err_msg,
+                                    detail: Some(outcome.path.display().to_string()),
+                                },
+                                false,
+                            );
+                        }
+                    }
+
+                    if let Some(report) = &mut self.smart_care_report {
+                        if !cleaned_ids.is_empty() {
+                            report
+                                .safe_clean_items
+                                .retain(|item| !cleaned_ids.contains(&item.id));
+                        } else if res.clean_summary.outcomes.is_empty()
+                            && res.clean_summary.failed_count == 0
+                        {
+                            report.safe_clean_items.clear();
+                        }
+                        report.safe_reclaimable_bytes = report
+                            .safe_clean_items
+                            .iter()
+                            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+                    }
+
+                    if !cleaned_ids.is_empty() {
+                        let id_vec: Vec<String> = cleaned_ids.into_iter().collect();
+                        self.prune_cleaned_item_ids(&id_vec);
+                    }
+                }
+
+                let freed_str = format_bytes(res.clean_summary.freed_bytes);
+                let cleaned = res.clean_summary.succeeded_count;
+                let failed = res.clean_summary.failed_count;
+                let msg = match self.language {
+                    Language::En => {
+                        if failed > 0 {
+                            format!(
+                                "Smart Care cleaned {cleaned} items ({freed_str}, {failed} failed) | Health {pre_score} -> {post_score}"
+                            )
+                        } else {
+                            format!(
+                                "Smart Care cleaned {cleaned} items ({freed_str}) | Health {pre_score} -> {post_score}"
+                            )
+                        }
+                    }
+                    Language::Vi => {
+                        if failed > 0 {
+                            format!(
+                                "Smart Care đã dọn {cleaned} mục ({freed_str}, {failed} lỗi) | Sức khỏe {pre_score} -> {post_score}"
+                            )
+                        } else {
+                            format!(
+                                "Smart Care đã dọn {cleaned} mục ({freed_str}) | Sức khỏe {pre_score} -> {post_score}"
+                            )
+                        }
+                    }
+                };
+                if failed > 0 {
+                    self.set_banner_only(StatusLevel::Error, msg.clone());
+                    self.push_toast(StatusLevel::Error, "smart_care", msg);
+                } else {
+                    self.set_banner_only(StatusLevel::Success, msg.clone());
+                    self.push_toast(StatusLevel::Success, "smart_care", msg);
+                }
+                self.last_smart_care_result = Some(res);
+            }
+            CoreEvent::HygieneProfileCompleted {
+                profile_name,
+                summary,
+            } => {
+                self.finish_busy(BusyOp::Clean);
+                let dry_run = summary.mode == DeletionMode::DryRun;
+                if !dry_run {
+                    let mut cleaned_ids = Vec::new();
+                    for outcome in &summary.outcomes {
+                        if outcome.error.is_none()
+                            && !matches!(outcome.outcome.as_str(), "Skipped" | "Failed" | "DryRun")
+                        {
+                            cleaned_ids.push(outcome.item_id.clone());
+                        } else if outcome.outcome == "Failed" {
+                            let err_msg = outcome
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "Failed to clean item".to_string());
+                            self.push_diagnostic(
+                                DiagnosticEntry {
+                                    id: 0,
+                                    timestamp: Utc::now(),
+                                    level: DiagnosticLevel::Error,
+                                    source: outcome.item_id.clone(),
+                                    message: err_msg,
+                                    detail: Some(outcome.path.display().to_string()),
+                                },
+                                false,
+                            );
+                        }
+                    }
+                    self.prune_cleaned_item_ids(&cleaned_ids);
+                }
+
+                let cleaned = summary.succeeded_count;
+                let freed_str = format_bytes(summary.freed_bytes);
+                let failed = summary.failed_count;
+                let msg = match self.language {
+                    Language::En => {
+                        if failed > 0 {
+                            format!(
+                                "Hygiene '{profile_name}' finished: {cleaned} items ({freed_str}, {failed} failed)"
+                            )
+                        } else if dry_run {
+                            format!(
+                                "Hygiene '{profile_name}' dry-run: {cleaned} items ({freed_str})"
+                            )
+                        } else {
+                            format!(
+                                "Hygiene '{profile_name}' completed: {cleaned} items ({freed_str} freed)"
+                            )
+                        }
+                    }
+                    Language::Vi => {
+                        if failed > 0 {
+                            format!(
+                                "Hồ sơ '{profile_name}' hoàn tất: {cleaned} mục ({freed_str}, {failed} lỗi)"
+                            )
+                        } else if dry_run {
+                            format!("Hồ sơ '{profile_name}' chạy thử: {cleaned} mục ({freed_str})")
+                        } else {
+                            format!(
+                                "Hồ sơ '{profile_name}' hoàn tất: {cleaned} mục (giải phóng {freed_str})"
+                            )
+                        }
+                    }
+                };
+                if failed > 0 {
+                    self.set_banner_only(StatusLevel::Error, msg.clone());
+                    self.push_toast(StatusLevel::Error, "hygiene", msg);
+                } else {
+                    self.set_banner_only(StatusLevel::Success, msg.clone());
+                    self.push_toast(StatusLevel::Success, "hygiene", msg);
+                }
+            }
             CoreEvent::ConfigUpdated(cfg) => {
                 self.theme_kind = cfg.theme;
                 self.language = cfg.lang;
@@ -2407,6 +2609,23 @@ impl AppState {
                                         },
                                     ));
                                 }
+                            }
+                        }
+                        ConfirmAction::ApplySmartCareSafe => {
+                            if let Some(items) = self
+                                .smart_care_report
+                                .as_ref()
+                                .map(|r| r.safe_clean_items.clone())
+                                .filter(|items| !items.is_empty())
+                            {
+                                let label = tr(self.language, "status.cleaning").to_string();
+                                self.start_busy(BusyOp::Clean, Some(label));
+                                effects.push(TuiEffect::DispatchCore(
+                                    CoreCommand::ApplySmartCareSafe {
+                                        items,
+                                        dry_run: false,
+                                    },
+                                ));
                             }
                         }
                     }
@@ -3219,8 +3438,11 @@ impl AppState {
 
         match self.active_tab {
             TabId::Dashboard => {
-                self.dashboard_action_selected =
-                    shift_index(self.dashboard_action_selected, delta, 4);
+                self.dashboard_action_selected = shift_index(
+                    self.dashboard_action_selected,
+                    delta,
+                    DASHBOARD_ACTIONS_COUNT,
+                );
             }
             TabId::Cleaner => {
                 let len = self.cleaner_items().len();
@@ -3516,6 +3738,33 @@ impl AppState {
                 let scan_label = tr(self.language, "status.scanning").to_string();
                 match self.dashboard_action_selected {
                     0 => {
+                        if let Some(report) = &self.smart_care_report
+                            && !report.safe_clean_items.is_empty()
+                        {
+                            let safe_count = report.safe_clean_items.len();
+                            let size_str = format_bytes(report.safe_reclaimable_bytes);
+                            let skipped = report.skipped_non_safe_count;
+                            let message = match self.language {
+                                Language::En => format!(
+                                    "Safely move {safe_count} Safe non-elevated item(s) ({size_str}) to Trash?\n{skipped} non-safe or elevated item(s) will remain untouched."
+                                ),
+                                Language::Vi => format!(
+                                    "Chuyển an toàn {safe_count} mục An toàn không cần quyền quản trị ({size_str}) vào Thùng rác?\n{skipped} mục không an toàn hoặc cần quyền cao sẽ được giữ nguyên."
+                                ),
+                            };
+                            self.confirm_modal = Some(ConfirmModal {
+                                title: tr(self.language, "modal.confirm_smart_care_title")
+                                    .to_string(),
+                                message,
+                                action: ConfirmAction::ApplySmartCareSafe,
+                            });
+                            Vec::new()
+                        } else {
+                            self.start_busy(BusyOp::CleanerScan, Some(scan_label));
+                            vec![TuiEffect::DispatchCore(CoreCommand::RunSmartCareScan)]
+                        }
+                    }
+                    1 => {
                         self.start_busy(BusyOp::CleanerScan, Some(scan_label));
                         vec![TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
                             profile: ScanProfile::Quick,
@@ -3524,7 +3773,7 @@ impl AppState {
                             include_recent_projects: true,
                         })]
                     }
-                    1 => {
+                    2 => {
                         self.start_busy(BusyOp::CleanerScan, Some(scan_label));
                         vec![TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
                             profile: ScanProfile::Dev,
@@ -3533,13 +3782,13 @@ impl AppState {
                             include_recent_projects: true,
                         })]
                     }
-                    2 => {
+                    3 => {
                         self.active_tab = TabId::Disk;
                         self.focus_pane = FocusPane::Master;
                         self.inspector_scroll = 0;
                         self.trigger_tab_scan()
                     }
-                    3 => {
+                    4 => {
                         self.active_tab = TabId::Agents;
                         self.focus_pane = FocusPane::Master;
                         self.inspector_scroll = 0;
@@ -4731,6 +4980,10 @@ impl TaskKind {
             CoreCommand::SetStartupEnabled { .. } => Self::StartupToggle,
             CoreCommand::ScanOptimizations => Self::ScanOptimizations,
             CoreCommand::ApplyOptimization { .. } => Self::ApplyOptimization,
+            CoreCommand::RunSmartCareScan => Self::CleanerScan,
+            CoreCommand::ApplySmartCareSafe { .. } | CoreCommand::RunHygieneProfile { .. } => {
+                Self::Clean
+            }
             CoreCommand::SaveConfig(_) => Self::SaveConfig,
         }
     }

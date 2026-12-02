@@ -19,7 +19,7 @@ use crate::system::LinuxSystemCleaner;
 use crate::system::MacosSystemCleaner;
 #[cfg(target_os = "windows")]
 use crate::system::WindowsSystemCleaner;
-use crate::system::{CommonSystemCleaner, InstallerCleaner};
+use crate::system::{CommonSystemCleaner, InstallerCleaner, MailAttachmentsCleaner};
 use crate::traits::{CleanItem, CleanerModule, ScanContext, ScanFilter};
 
 /// Registry of built-in and rule-driven [`CleanerModule`] implementations.
@@ -49,6 +49,7 @@ impl CleanerRegistry {
         // System cleaners (compile-time OS gating + runtime PlatformProfile filtering).
         registry.register(Arc::new(CommonSystemCleaner));
         registry.register(Arc::new(InstallerCleaner));
+        registry.register(Arc::new(MailAttachmentsCleaner));
         #[cfg(target_os = "linux")]
         registry.register(Arc::new(LinuxSystemCleaner));
         #[cfg(target_os = "macos")]

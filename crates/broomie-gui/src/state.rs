@@ -17,6 +17,7 @@ use broomie_core::{
     BroomieConfig, CleanSummary, CoreBackend, CoreEvent, DeletionMode, DiagnosticCounts,
     DiagnosticEntry, DiagnosticLevel, OptimizationAction, OptimizationApplyResult,
     OptimizationOutcome, OptimizationRecommendation, OptimizationReport, ScanProfile, ScanSummary,
+    SmartCareApplyResult, SmartCareReport,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -198,6 +199,8 @@ pub struct GuiState {
     pub selected_opt_id: Option<String>,
     pub pending_opt_confirm: Option<OptimizationRecommendation>,
     pub last_opt_result: Option<OptimizationApplyResult>,
+    pub smart_care_report: Option<SmartCareReport>,
+    pub last_smart_care_result: Option<SmartCareApplyResult>,
     pub diagnostic_logs: Vec<DiagnosticEntry>,
     pub log_filter: GuiLogFilter,
     pub selected_log_id: Option<u64>,
@@ -234,6 +237,8 @@ impl GuiState {
             selected_opt_id: None,
             pending_opt_confirm: None,
             last_opt_result: None,
+            smart_care_report: None,
+            last_smart_care_result: None,
             diagnostic_logs: Vec::new(),
             log_filter: GuiLogFilter::default(),
             selected_log_id: None,
@@ -294,69 +299,14 @@ impl GuiState {
             CoreEvent::CleanCompleted(summary) => {
                 self.elevation_prompt = None;
                 if summary.mode != DeletionMode::DryRun {
-                    let pruned_ids: BTreeSet<String> = summary
-                        .outcomes
-                        .iter()
-                        .filter(|outcome| {
-                            outcome.error.is_none()
-                                && matches!(outcome.outcome.as_str(), "Deleted" | "Trashed")
-                        })
-                        .map(|outcome| outcome.item_id.clone())
-                        .collect();
-                    if !pruned_ids.is_empty() {
-                        self.selected_clean_ids
-                            .retain(|id| !pruned_ids.contains(id));
-                        if let Some(scan) = &mut self.scan_summary {
-                            scan.items.retain(|item| !pruned_ids.contains(&item.id));
-                            recompute_scan_bytes(scan, &self.selected_clean_ids);
-                        }
-                    }
-
-                    let pruned_paths: BTreeSet<PathBuf> = summary
-                        .outcomes
-                        .iter()
-                        .filter(|outcome| {
-                            outcome.error.is_none()
-                                && matches!(outcome.outcome.as_str(), "Deleted" | "Trashed")
-                        })
-                        .map(|outcome| outcome.path.clone())
-                        .collect();
-                    if !pruned_paths.is_empty() {
-                        self.large_files
-                            .retain(|entry| !pruned_paths.contains(&entry.path));
-                        self.selected_large_paths
-                            .retain(|path| !pruned_paths.contains(path));
-                    }
+                    self.prune_cleaned_outcomes(&summary);
                 }
                 if summary.failed_count > 0 {
-                    let mut recorded_any = false;
-                    for outcome in &summary.outcomes {
-                        if outcome.error.is_some() || outcome.outcome.eq_ignore_ascii_case("failed")
-                        {
-                            recorded_any = true;
-                            let err_text =
-                                outcome.error.as_deref().unwrap_or("Unknown clean failure");
-                            let entry = self.make_diagnostic(
-                                DiagnosticLevel::Error,
-                                "broomie_gui::clean",
-                                format!("Failed to clean {}: {err_text}", outcome.path.display()),
-                                Some(format!(
-                                    "item_id={}\noutcome={}\nerror={err_text}",
-                                    outcome.item_id, outcome.outcome
-                                )),
-                            );
-                            self.push_diagnostic(entry, false);
-                        }
-                    }
-                    if !recorded_any {
-                        let entry = self.make_diagnostic(
-                            DiagnosticLevel::Error,
-                            "broomie_gui::clean",
-                            format!("Clean completed with {} failure(s)", summary.failed_count),
-                            None,
-                        );
-                        self.push_diagnostic(entry, false);
-                    }
+                    self.record_clean_failures(
+                        "broomie_gui::clean",
+                        &format!("Clean completed with {} failure(s)", summary.failed_count),
+                        &summary,
+                    );
                     self.push_toast(
                         GuiToastLevel::Error,
                         "Cleaner",
@@ -684,6 +634,126 @@ impl GuiState {
                     res.title, res.outcome, res.detail
                 );
                 self.last_opt_result = Some(res);
+                self.busy = false;
+            }
+            CoreEvent::SmartCareReady(report) => {
+                self.status_message = format!(
+                    "Smart Care scan ready: {} safe item(s) ({}), {} skipped, {} optimization(s)",
+                    report.safe_clean_items.len(),
+                    format_bytes(report.safe_reclaimable_bytes),
+                    report.skipped_non_safe_count,
+                    report.optimizations.recommendations.len(),
+                );
+                self.smart_care_report = Some(report);
+                self.busy = false;
+            }
+            CoreEvent::SmartCareApplied(res) => {
+                if !res.dry_run && res.clean_summary.mode != DeletionMode::DryRun {
+                    self.prune_cleaned_outcomes(&res.clean_summary);
+                }
+                let pre_score = self
+                    .smart_care_report
+                    .as_ref()
+                    .and_then(|r| r.pre_health.as_ref().map(|h| h.score))
+                    .or_else(|| self.health_score().map(|h| h.score));
+                let post_score = res.post_health.as_ref().map(|h| h.score);
+                let health_label = match (pre_score, post_score) {
+                    (Some(pre), Some(post)) => format!("Health {pre} -> {post}"),
+                    (None, Some(post)) => format!("Health -> {post}"),
+                    (Some(pre), None) => format!("Health {pre} -> n/a"),
+                    (None, None) => "Health n/a".to_string(),
+                };
+                if res.clean_summary.failed_count > 0 {
+                    self.record_clean_failures(
+                        "broomie_gui::smart_care",
+                        &format!(
+                            "Smart Care completed with {} failure(s)",
+                            res.clean_summary.failed_count
+                        ),
+                        &res.clean_summary,
+                    );
+                    self.push_toast(
+                        GuiToastLevel::Error,
+                        "Smart Care",
+                        format!(
+                            "Smart Care completed with {} failure(s) ({} succeeded, {} freed) • {health_label}",
+                            res.clean_summary.failed_count,
+                            res.clean_summary.succeeded_count,
+                            format_bytes(res.clean_summary.freed_bytes),
+                        ),
+                        None,
+                    );
+                } else {
+                    let dry_tag = if res.dry_run { " (dry-run)" } else { "" };
+                    self.push_toast(
+                        GuiToastLevel::Success,
+                        "Smart Care",
+                        format!(
+                            "Smart Care{dry_tag}: {} freed ({} item(s), {} skipped) • {health_label}",
+                            format_bytes(res.clean_summary.freed_bytes),
+                            res.clean_summary.succeeded_count,
+                            res.skipped_non_safe_or_elevated,
+                        ),
+                        None,
+                    );
+                }
+                self.status_message = format!(
+                    "Smart Care applied ({:?}): {} freed, {} succeeded, {} skipped, {} failed • {health_label}",
+                    res.clean_summary.mode,
+                    format_bytes(res.clean_summary.freed_bytes),
+                    res.clean_summary.succeeded_count,
+                    res.skipped_non_safe_or_elevated,
+                    res.clean_summary.failed_count,
+                );
+                self.last_smart_care_result = Some(res);
+                self.busy = false;
+            }
+            CoreEvent::HygieneProfileCompleted {
+                profile_name,
+                summary,
+            } => {
+                if summary.mode != DeletionMode::DryRun {
+                    self.prune_cleaned_outcomes(&summary);
+                }
+                if summary.failed_count > 0 {
+                    self.record_clean_failures(
+                        "broomie_gui::hygiene",
+                        &format!(
+                            "Hygiene profile '{profile_name}' completed with {} failure(s)",
+                            summary.failed_count
+                        ),
+                        &summary,
+                    );
+                    self.push_toast(
+                        GuiToastLevel::Error,
+                        "Hygiene",
+                        format!(
+                            "Profile '{profile_name}' had {} failure(s) ({} succeeded)",
+                            summary.failed_count, summary.succeeded_count
+                        ),
+                        None,
+                    );
+                } else {
+                    self.push_toast(
+                        GuiToastLevel::Success,
+                        "Hygiene",
+                        format!(
+                            "Profile '{profile_name}': cleaned {} item(s) ({} freed)",
+                            summary.succeeded_count,
+                            format_bytes(summary.freed_bytes)
+                        ),
+                        None,
+                    );
+                }
+                self.status_message = format!(
+                    "Hygiene profile '{profile_name}' complete ({:?}): {} freed, {} succeeded, {} skipped, {} failed",
+                    summary.mode,
+                    format_bytes(summary.freed_bytes),
+                    summary.succeeded_count,
+                    summary.skipped_count,
+                    summary.failed_count
+                );
+                self.clean_summary = Some(summary);
                 self.busy = false;
             }
             CoreEvent::Error(msg) => {
@@ -1223,6 +1293,84 @@ impl GuiState {
             }
         }
         counts
+    }
+
+    fn prune_cleaned_outcomes(&mut self, summary: &CleanSummary) {
+        let pruned_ids: BTreeSet<String> = summary
+            .outcomes
+            .iter()
+            .filter(|outcome| {
+                outcome.error.is_none() && matches!(outcome.outcome.as_str(), "Deleted" | "Trashed")
+            })
+            .map(|outcome| outcome.item_id.clone())
+            .collect();
+        if !pruned_ids.is_empty() {
+            self.selected_clean_ids
+                .retain(|id| !pruned_ids.contains(id));
+            if let Some(scan) = &mut self.scan_summary {
+                scan.items.retain(|item| !pruned_ids.contains(&item.id));
+                recompute_scan_bytes(scan, &self.selected_clean_ids);
+            }
+            if let Some(report) = &mut self.smart_care_report {
+                report
+                    .safe_clean_items
+                    .retain(|item| !pruned_ids.contains(&item.id));
+                let mut dedup_safe = report.safe_clean_items.clone();
+                deduplicate_overlapping_prune_items(&mut dedup_safe);
+                report.safe_reclaimable_bytes = dedup_safe
+                    .iter()
+                    .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+            }
+        }
+
+        let pruned_paths: BTreeSet<PathBuf> = summary
+            .outcomes
+            .iter()
+            .filter(|outcome| {
+                outcome.error.is_none() && matches!(outcome.outcome.as_str(), "Deleted" | "Trashed")
+            })
+            .map(|outcome| outcome.path.clone())
+            .collect();
+        if !pruned_paths.is_empty() {
+            self.large_files
+                .retain(|entry| !pruned_paths.contains(&entry.path));
+            self.selected_large_paths
+                .retain(|path| !pruned_paths.contains(path));
+        }
+    }
+
+    fn record_clean_failures(
+        &mut self,
+        source: &str,
+        fallback_message: &str,
+        summary: &CleanSummary,
+    ) {
+        let mut recorded_any = false;
+        for outcome in &summary.outcomes {
+            if outcome.error.is_some() || outcome.outcome.eq_ignore_ascii_case("failed") {
+                recorded_any = true;
+                let err_text = outcome.error.as_deref().unwrap_or("Unknown clean failure");
+                let entry = self.make_diagnostic(
+                    DiagnosticLevel::Error,
+                    source,
+                    format!("Failed to clean {}: {err_text}", outcome.path.display()),
+                    Some(format!(
+                        "item_id={}\noutcome={}\nerror={err_text}",
+                        outcome.item_id, outcome.outcome
+                    )),
+                );
+                self.push_diagnostic(entry, false);
+            }
+        }
+        if !recorded_any {
+            let entry = self.make_diagnostic(
+                DiagnosticLevel::Error,
+                source,
+                fallback_message.to_string(),
+                None,
+            );
+            self.push_diagnostic(entry, false);
+        }
     }
 
     fn make_diagnostic(

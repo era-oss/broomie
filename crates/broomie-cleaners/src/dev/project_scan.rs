@@ -120,6 +120,14 @@ const BUILD_PROCESS_NAMES: &[&str] = &[
     "cmake",
     "ninja",
     "bazel",
+    "mix",
+    "beam.smp",
+    "stack",
+    "cabal",
+    "ghc",
+    "swift",
+    "godot",
+    "godot4",
 ];
 
 #[derive(Debug, Clone)]
@@ -127,6 +135,7 @@ struct DetectedArtifact {
     project_dir: PathBuf,
     artifact_path: PathBuf,
     label: String,
+    risk: RiskLevel,
     manifest_paths: Vec<PathBuf>,
 }
 
@@ -267,7 +276,7 @@ impl CleanerModule for HomeProjectScanner {
                         &art.manifest_paths,
                     );
 
-                    let (activity, selected_by_default, notes) = if !active_pids.is_empty() {
+                    let (activity, mut selected_by_default, mut notes) = if !active_pids.is_empty() {
                         (
                             ProjectActivityStatus::Active {
                                 pids: active_pids.clone(),
@@ -296,6 +305,16 @@ impl CleanerModule for HomeProjectScanner {
                         )
                     };
 
+                    if art.risk == RiskLevel::Caution {
+                        selected_by_default = false;
+                        notes = Some(match notes {
+                            Some(existing) => {
+                                format!("{existing}; Caution: manual review required before removing")
+                            }
+                            None => "Caution: manual review required before removing".to_string(),
+                        });
+                    }
+
                     let project_name = art
                         .project_dir
                         .file_name()
@@ -316,7 +335,7 @@ impl CleanerModule for HomeProjectScanner {
                         size_bytes,
                         file_count,
                         category: CleanerCategory::DevProject,
-                        risk: RiskLevel::Moderate,
+                        risk: art.risk,
                         method: CleanMethod::FileDelete,
                         selected_by_default,
                         requires_elevation: None,
@@ -375,6 +394,14 @@ fn collect_project_artifacts(
             let mut has_zig = false;
             let mut has_dart = false;
             let mut has_angular = false;
+            let mut has_terraform = false;
+            let mut has_unity = false;
+            let mut has_unreal = false;
+            let mut has_godot = false;
+            let mut has_elixir = false;
+            let mut has_haskell = false;
+            let mut has_swift = false;
+            let mut has_cmake = false;
             let mut has_cachedir_tag = false;
             let mut manifests = Vec::new();
 
@@ -417,6 +444,30 @@ fn collect_project_artifacts(
                             has_angular = true;
                             manifests.push(child.path());
                         }
+                        ".terraform.lock.hcl" => {
+                            has_terraform = true;
+                            manifests.push(child.path());
+                        }
+                        "project.godot" => {
+                            has_godot = true;
+                            manifests.push(child.path());
+                        }
+                        "mix.exs" => {
+                            has_elixir = true;
+                            manifests.push(child.path());
+                        }
+                        "stack.yaml" => {
+                            has_haskell = true;
+                            manifests.push(child.path());
+                        }
+                        "Package.swift" => {
+                            has_swift = true;
+                            manifests.push(child.path());
+                        }
+                        "CMakeLists.txt" => {
+                            has_cmake = true;
+                            manifests.push(child.path());
+                        }
                         "CACHEDIR.TAG" => {
                             has_cachedir_tag = true;
                         }
@@ -424,7 +475,25 @@ fn collect_project_artifacts(
                             has_csproj = true;
                             manifests.push(child.path());
                         }
+                        other if other.ends_with(".tf") => {
+                            has_terraform = true;
+                            manifests.push(child.path());
+                        }
+                        other if other.ends_with(".uproject") => {
+                            has_unreal = true;
+                            manifests.push(child.path());
+                        }
+                        other if other.ends_with(".cabal") => {
+                            has_haskell = true;
+                            manifests.push(child.path());
+                        }
                         _ => {}
+                    }
+                } else if child.file_type().is_dir() && child.file_name() == "ProjectSettings" {
+                    let version_file = child.path().join("ProjectVersion.txt");
+                    if version_file.is_file() {
+                        has_unity = true;
+                        manifests.push(version_file);
                     }
                 }
             }
@@ -439,6 +508,7 @@ fn collect_project_artifacts(
                         project_dir: dir_path.parent().unwrap_or(&root_owned).to_path_buf(),
                         artifact_path: dir_path.to_path_buf(),
                         label: "Standard Cache Directory (CACHEDIR.TAG)".to_string(),
+                        risk: RiskLevel::Safe,
                         manifest_paths: manifests,
                     });
                 }
@@ -468,6 +538,7 @@ fn collect_project_artifacts(
 
                 let name = child.file_name().to_string_lossy().into_owned();
                 let mut artifact_label: Option<&'static str> = None;
+                let mut artifact_risk = RiskLevel::Moderate;
                 let mut artifact_path_override: Option<PathBuf> = None;
                 let mut artifact_project_dir = dir_path.to_path_buf();
 
@@ -506,21 +577,54 @@ fn collect_project_artifacts(
                     artifact_label = Some("Dart/Flutter tool cache");
                 } else if name == ".terragrunt-cache" {
                     artifact_label = Some("Terragrunt cache");
+                } else if has_terraform && name == ".terraform" {
+                    artifact_label = Some("Terraform providers & modules");
+                    artifact_risk = RiskLevel::Moderate;
+                } else if has_unity && matches!(name.as_str(), "Library" | "Temp" | "Obj") {
+                    artifact_label = Some("Unity build cache");
+                    artifact_risk = RiskLevel::Moderate;
+                } else if has_unreal && matches!(name.as_str(), "Intermediate" | "DerivedDataCache")
+                {
+                    artifact_label = Some("Unreal Engine build cache");
+                    artifact_risk = RiskLevel::Moderate;
+                } else if has_godot && name == ".godot" {
+                    artifact_label = Some("Godot editor cache");
+                    artifact_risk = RiskLevel::Safe;
+                } else if has_elixir && name == "_build" {
+                    artifact_label = Some("Elixir build output");
+                    artifact_risk = RiskLevel::Safe;
+                } else if has_elixir && name == "deps" {
+                    artifact_label = Some("Elixir dependencies");
+                    artifact_risk = RiskLevel::Moderate;
+                } else if has_haskell && matches!(name.as_str(), ".stack-work" | "dist-newstyle") {
+                    artifact_label = Some("Haskell build cache");
+                    artifact_risk = RiskLevel::Safe;
+                } else if has_swift && name == ".build" {
+                    artifact_label = Some("SwiftPM build cache");
+                    artifact_risk = RiskLevel::Safe;
+                } else if has_cmake && name == "CMakeFiles" {
+                    artifact_label = Some("CMake build cache");
+                    artifact_risk = RiskLevel::Safe;
                 } else if (name == ".gocache" || name == "gocache")
                     && has_go_cache_readme_signature(&child_path)
                 {
                     artifact_label = Some("Go build cache");
+                } else if has_python && matches!(name.as_str(), ".venv" | "venv") {
+                    artifact_label = Some("Python virtualenv");
+                    artifact_risk = RiskLevel::Caution;
                 } else if has_python
                     && matches!(
                         name.as_str(),
-                        ".venv" | "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
+                        "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
                     )
                 {
                     artifact_label = Some("Python artifact");
+                    artifact_risk = RiskLevel::Safe;
                 } else if name == "__pycache__"
                     && let Some(py_root) = python_root_state.as_ref()
                 {
                     artifact_label = Some("Python bytecode cache");
+                    artifact_risk = RiskLevel::Safe;
                     artifact_project_dir = py_root.clone();
                 } else if has_jvm && matches!(name.as_str(), "build" | "target") {
                     artifact_label = Some("JVM build output");
@@ -538,6 +642,7 @@ fn collect_project_artifacts(
                     && is_valid_cachedir_tag(&child_path.join("CACHEDIR.TAG"))
                 {
                     artifact_label = Some("Standard Cache Directory (CACHEDIR.TAG)");
+                    artifact_risk = RiskLevel::Safe;
                 }
 
                 if let Some(label) = artifact_label {
@@ -546,6 +651,7 @@ fn collect_project_artifacts(
                         project_dir: artifact_project_dir,
                         artifact_path: target_path,
                         label: label.to_string(),
+                        risk: artifact_risk,
                         manifest_paths: manifests.clone(),
                     });
                     // Skip recursion inside matched artifact directories.
@@ -619,6 +725,11 @@ fn is_workspace_root_dir(dir: &Path) -> bool {
         "pubspec.yaml",
         "terragrunt.hcl",
         "angular.json",
+        "project.godot",
+        "mix.exs",
+        "stack.yaml",
+        "Package.swift",
+        "CMakeLists.txt",
     ];
     WORKSPACE_MANIFESTS.iter().any(|m| dir.join(m).is_file())
 }
