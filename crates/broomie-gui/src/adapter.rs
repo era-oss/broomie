@@ -3,7 +3,10 @@ use std::sync::Arc;
 use broomie_core::analyzer::LargeOldFilter;
 use broomie_core::cleaners::CleanItem;
 use broomie_core::platform::ElevationCredential;
-use broomie_core::{BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode, ScanProfile};
+use broomie_core::{
+    BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode, OptimizationRecommendation,
+    ScanProfile,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -164,6 +167,10 @@ impl GuiAdapter {
                 )
                 .await?;
             }
+            GuiSection::Optimize => {
+                self.dispatch_command_cancellable(state, CoreCommand::ScanOptimizations, cancel)
+                    .await?;
+            }
             GuiSection::Logs => {
                 state.mark_logs_read();
                 self.dispatch_command_cancellable(
@@ -246,6 +253,45 @@ impl GuiAdapter {
                 items,
                 mode,
                 allow_active,
+                credential,
+            },
+            cancel,
+        )
+        .await
+    }
+
+    /// Applies an [`OptimizationRecommendation`] with explicit user consent and optional elevation.
+    pub async fn apply_optimization(
+        &self,
+        state: &mut GuiState,
+        recommendation: OptimizationRecommendation,
+        dry_run: bool,
+        credential: ElevationCredential,
+    ) -> Result<(), GuiError> {
+        self.apply_optimization_cancellable(
+            state,
+            recommendation,
+            dry_run,
+            credential,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Applies an [`OptimizationRecommendation`] respecting `cancel`.
+    pub async fn apply_optimization_cancellable(
+        &self,
+        state: &mut GuiState,
+        recommendation: OptimizationRecommendation,
+        dry_run: bool,
+        credential: ElevationCredential,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(
+            state,
+            CoreCommand::ApplyOptimization {
+                recommendation,
+                dry_run,
                 credential,
             },
             cancel,

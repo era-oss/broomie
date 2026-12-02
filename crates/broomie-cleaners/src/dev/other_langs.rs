@@ -85,12 +85,44 @@ impl CleanerModule for OtherLangsDevCleaner {
                 risk: RiskLevel::Moderate,
                 notes: None,
             },
+            DevTargetSpec {
+                label: "GitHub CLI Cache",
+                env_overrides: &[],
+                templates: &[
+                    "$XDG_CACHE_HOME/gh",
+                    "~/.cache/gh",
+                    "~/Library/Caches/gh",
+                    "%LOCALAPPDATA%/gh",
+                ],
+                risk: RiskLevel::Safe,
+                notes: Some("GitHub CLI HTTP response cache only; auth config is preserved"),
+            },
+            DevTargetSpec {
+                label: "Nix Evaluation & Tarball Cache",
+                env_overrides: &[],
+                templates: &[
+                    "$XDG_CACHE_HOME/nix",
+                    "~/.cache/nix",
+                    "~/Library/Caches/nix",
+                ],
+                risk: RiskLevel::Safe,
+                notes: Some("Nix tarball and evaluation cache only; /nix/store is untouched"),
+            },
         ];
 
         scan_dev_targets(
             "dev.other_langs",
             CleanerCategory::DevGlobal,
-            &["dotnet", "composer", "bundle", "ccache", "bazel"],
+            &[
+                "dotnet",
+                "composer",
+                "bundle",
+                "ccache",
+                "bazel",
+                "gh",
+                "nix",
+                "nix-daemon",
+            ],
             &specs,
             ctx,
             cancel,

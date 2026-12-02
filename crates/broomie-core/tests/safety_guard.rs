@@ -658,3 +658,62 @@ fn helper_converters_populate_allowed_root_and_fields() {
     assert_eq!(large_item.risk, RiskLevel::Caution);
     assert_eq!(large_item.allowed_root, Some(PathBuf::from("/tmp/u")));
 }
+
+#[test]
+fn validate_path_normalizes_trailing_slashes_on_root_and_target() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let scratch_dir = tmp.path().join("work").join("scratch");
+    let gocache_dir = scratch_dir.join("gocache");
+    let outside_dir = tmp.path().join("outside");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    std::fs::create_dir_all(&gocache_dir).expect("mkdir gocache");
+    std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+    std::fs::write(gocache_dir.join("README"), b"go cache").expect("write marker");
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+    let root_with_slash = PathBuf::from(format!("{}/", scratch_dir.display()));
+    let target_with_slash = PathBuf::from(format!("{}/", gocache_dir.display()));
+    let outside_with_slash = PathBuf::from(format!("{}/", outside_dir.display()));
+
+    // Trailing slashes on both allowed_root and target must validate cleanly.
+    guard
+        .validate_path(&target_with_slash, Some(&root_with_slash))
+        .expect("trailing slash target inside trailing slash allowed_root should succeed");
+    guard
+        .validate_path(&gocache_dir, Some(&root_with_slash))
+        .expect("target without trailing slash inside trailing slash allowed_root should succeed");
+    guard
+        .validate_path(&target_with_slash, Some(&scratch_dir))
+        .expect("trailing slash target inside normalized allowed_root should succeed");
+
+    // Outside directory with trailing slash must still be rejected.
+    let err = guard
+        .validate_path(&outside_with_slash, Some(&root_with_slash))
+        .expect_err("outside target with trailing slash must be rejected");
+    assert!(matches!(err, SafetyError::SymlinkEscape { .. }));
+
+    // Permanent removal of a trailing-slash directory inside trailing-slash root succeeds cleanly.
+    let inspector = MockProcessBackend::default();
+    let db = StorageDb::open_in_memory().expect("db");
+    let item = make_file_item(
+        "trailing-slash-gocache",
+        target_with_slash,
+        Some(root_with_slash),
+        8,
+    );
+    let summary = guard
+        .execute_clean(
+            &[item],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            Some(&db),
+            &CancellationToken::new(),
+        )
+        .expect("clean trailing-slash target");
+    assert_eq!(summary.succeeded_count, 1);
+    assert!(!gocache_dir.exists());
+}

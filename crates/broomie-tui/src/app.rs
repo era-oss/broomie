@@ -18,7 +18,7 @@ use broomie_core::cleaners::{
 };
 use broomie_core::monitor::{
     AgentNode, AgentState, AgentTreeSnapshot, JunkReport, ReapAction, ReapReport, ResourceSnapshot,
-    TimerStatus, TopProcessEntry,
+    SystemHealthScore, TimerStatus, TopProcessEntry,
 };
 use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, PlatformProfile,
@@ -27,8 +27,10 @@ use broomie_core::platform::{
 use broomie_core::storage::{AuditRecord, DirGrowthRecord, ProcessWriteSummary};
 use broomie_core::{
     BroomieConfig, BroomieError, CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
-    DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, Language, ScanProfile, ScanSummary,
-    ThemeKind, format_bug_report, global_diagnostics,
+    DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, IconSet, Language, OptimizationAction,
+    OptimizationOutcome, OptimizationRecommendation, OptimizationReport, ScanProfile, ScanSummary,
+    ThemeKind, clean_item_from_duplicate_path, clean_item_from_hygiene_path, format_bug_report,
+    global_diagnostics,
 };
 use chrono::Utc;
 use crossterm::cursor::{Hide, Show};
@@ -56,9 +58,13 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::action::{Action, map_key_event, map_mouse_event};
 use crate::components::toasts::{MAX_QUEUED_TOASTS, ToastNotification, toast_ttl};
+use crate::components::widgets::{
+    LayoutTier, format_bytes, format_optimization_category_label, format_pids_label, icon_set_name,
+    next_icon_set,
+};
 use crate::components::{mini_hud, modals, toasts};
 use crate::error::TuiError;
-use crate::i18n::{next_language, tr};
+use crate::i18n::{language_name, next_language, tr};
 use crate::theme::{ThemePalette, next_theme, theme_name};
 use crate::views;
 
@@ -70,6 +76,9 @@ pub const LARGE_FILE_THRESHOLDS_MB: [u64; 4] = [50, 100, 500, 1024];
 
 /// Maximum number of diagnostic log entries retained in TUI state.
 const MAX_DIAGNOSTIC_LOGS: usize = 500;
+
+/// Number of settings entries in `8: Tools -> Settings`.
+pub const SETTINGS_COUNT: usize = 10;
 
 /// Identifies the 9 top-level tabs of `broomie-tui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -144,6 +153,23 @@ pub enum LogFilter {
     Warnings,
 }
 
+/// Active focus pane inside master-detail views (`w` toggles between them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusPane {
+    #[default]
+    Master,
+    Inspector,
+}
+
+/// Sort column for Monitor -> Top Processes (`o` cycles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcessSort {
+    #[default]
+    Cpu,
+    Memory,
+    Pid,
+}
+
 /// Severity level for the transient status banner in the Mini-HUD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusLevel {
@@ -165,10 +191,32 @@ pub struct StatusBanner {
 pub enum ConfirmAction {
     CleanSelected,
     CleanLargeFiles,
+    CleanDuplicatesAndHygiene,
     ReapAgent(ReapAction),
     UninstallApp {
         identifier: String,
         remnants_only: bool,
+    },
+    ApplyOptimization(Box<OptimizationRecommendation>),
+}
+
+/// Flattened visual row in `4: Disk -> Duplicates`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DupeListRow {
+    GroupHeader {
+        hash_hex: String,
+        file_size: u64,
+        copy_count: usize,
+        wasted_bytes: u64,
+        first_path: PathBuf,
+        expanded: bool,
+    },
+    FileCopy {
+        hash_hex: String,
+        path: PathBuf,
+        file_size: u64,
+        copy_index: usize,
+        total_copies: usize,
     },
 }
 
@@ -180,9 +228,17 @@ pub struct ConfirmModal {
     pub action: ConfirmAction,
 }
 
+/// Target operation guarded by [`ElevationModal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElevationTarget {
+    CleanBatch,
+    Optimize(Box<OptimizationRecommendation>),
+}
+
 /// Elevation dialog state supporting inline sudo password entry and native OS prompt fallback.
 #[derive(Clone)]
 pub struct ElevationModal {
+    pub target: ElevationTarget,
     pub item: CleanItem,
     pub plan: ElevationPlan,
     pub items: Vec<CleanItem>,
@@ -199,6 +255,7 @@ pub struct ElevationModal {
 impl std::fmt::Debug for ElevationModal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ElevationModal")
+            .field("target", &self.target)
             .field("item", &self.item)
             .field("plan", &self.plan)
             .field("items_len", &self.items.len())
@@ -219,6 +276,7 @@ impl ElevationModal {
     pub fn for_single(item: CleanItem, plan: ElevationPlan, password_supported: bool) -> Self {
         let password_supported = password_supported && plan.sudo_stdin_command().is_some();
         Self {
+            target: ElevationTarget::CleanBatch,
             items: vec![item.clone()],
             elevated_items: vec![(item.clone(), plan.clone())],
             item,
@@ -277,11 +335,55 @@ impl ElevationModal {
             (fallback_item, fallback_plan)
         };
         Self {
+            target: ElevationTarget::CleanBatch,
             item,
             plan,
             items,
             elevated_items,
             mode,
+            password_supported,
+            entering_password: password_supported,
+            password: Zeroizing::new(String::new()),
+            error_message: None,
+            attempts: 0,
+            submitting: false,
+        }
+    }
+
+    /// Creates an [`ElevationModal`] targeting an elevated [`OptimizationRecommendation`].
+    pub fn for_optimization(
+        recommendation: OptimizationRecommendation,
+        plan: ElevationPlan,
+        password_supported: bool,
+    ) -> Self {
+        let password_supported = password_supported && plan.sudo_stdin_command().is_some();
+        let placeholder_item = CleanItem {
+            id: recommendation.id.clone(),
+            cleaner_id: "optimizer".to_string(),
+            label: recommendation.title.clone(),
+            path: PathBuf::new(),
+            allowed_root: None,
+            size_bytes: 0,
+            file_count: 0,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Moderate,
+            method: CleanMethod::CliCommand {
+                program: plan.target_program.clone(),
+                args: plan.target_args.clone(),
+            },
+            selected_by_default: false,
+            requires_elevation: Some(plan.clone()),
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        };
+        Self {
+            target: ElevationTarget::Optimize(Box::new(recommendation)),
+            item: placeholder_item,
+            plan,
+            items: Vec::new(),
+            elevated_items: Vec::new(),
+            mode: DeletionMode::Trash,
             password_supported,
             entering_password: password_supported,
             password: Zeroizing::new(String::new()),
@@ -311,145 +413,164 @@ pub struct CommandPaletteState {
 
 impl Default for CommandPaletteState {
     fn default() -> Self {
+        Self::for_language(Language::En)
+    }
+}
+
+impl CommandPaletteState {
+    /// Builds a localized [`CommandPaletteState`] for the given [`Language`].
+    pub fn for_language(lang: Language) -> Self {
         Self {
             input: Input::default(),
             selected: 0,
-            commands: default_palette_commands(),
+            commands: localized_palette_commands(lang),
         }
     }
 }
 
-fn default_palette_commands() -> Vec<PaletteCommand> {
+fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
     vec![
         PaletteCommand {
             id: "scan.smart",
-            label: "Run Smart Cleaner Scan",
+            label: tr(lang, "palette.scan_smart"),
             hint: "s",
             action: Action::TriggerScan,
         },
         PaletteCommand {
             id: "clean.selected",
-            label: "Clean Selected Items (Trash)",
+            label: tr(lang, "palette.clean_selected"),
             hint: "c",
             action: Action::TriggerClean,
         },
         PaletteCommand {
             id: "select.safe",
-            label: "Select Safe / Stale Items",
+            label: tr(lang, "palette.select_safe"),
             hint: "a",
             action: Action::SelectSafe,
         },
         PaletteCommand {
             id: "tab.dashboard",
-            label: "Go to Dashboard",
+            label: tr(lang, "palette.tab_dashboard"),
             hint: "1",
             action: Action::SelectTab(TabId::Dashboard),
         },
         PaletteCommand {
             id: "tab.cleaner",
-            label: "Go to Cleaner",
+            label: tr(lang, "palette.tab_cleaner"),
             hint: "2",
             action: Action::SelectTab(TabId::Cleaner),
         },
         PaletteCommand {
             id: "tab.dev",
-            label: "Go to Dev Caches",
+            label: tr(lang, "palette.tab_dev"),
             hint: "3",
             action: Action::SelectTab(TabId::DevCaches),
         },
         PaletteCommand {
             id: "tab.disk",
-            label: "Go to Disk Analyzer",
+            label: tr(lang, "palette.tab_disk"),
             hint: "4",
             action: Action::SelectTab(TabId::Disk),
         },
         PaletteCommand {
             id: "tab.monitor",
-            label: "Go to Resource Monitor",
+            label: tr(lang, "palette.tab_monitor"),
             hint: "5",
             action: Action::SelectTab(TabId::Monitor),
         },
         PaletteCommand {
             id: "tab.agents",
-            label: "Go to Coding Agents Reaper",
+            label: tr(lang, "palette.tab_agents"),
             hint: "6",
             action: Action::SelectTab(TabId::Agents),
         },
         PaletteCommand {
             id: "tab.radar",
-            label: "Go to Junk Radar",
+            label: tr(lang, "palette.tab_radar"),
             hint: "7",
             action: Action::SelectTab(TabId::JunkRadar),
         },
         PaletteCommand {
             id: "tab.tools",
-            label: "Go to Tools & Settings",
+            label: tr(lang, "palette.tab_tools"),
             hint: "8",
             action: Action::SelectTab(TabId::Tools),
         },
         PaletteCommand {
             id: "tab.logs",
-            label: "Go to Error & Bug Logs",
+            label: tr(lang, "palette.tab_logs"),
             hint: "9",
             action: Action::SelectTab(TabId::Logs),
         },
         PaletteCommand {
             id: "logs.clear",
-            label: "Clear Error Logs",
+            label: tr(lang, "palette.logs_clear"),
             hint: "x",
             action: Action::ClearDiagnosticLogs,
         },
         PaletteCommand {
             id: "toasts.dismiss",
-            label: "Dismiss Toasts",
+            label: tr(lang, "palette.toasts_dismiss"),
             hint: "d",
             action: Action::DismissToasts,
         },
         PaletteCommand {
             id: "agents.reap_orphans",
-            label: "Reap All Orphaned Agent Helpers",
+            label: tr(lang, "palette.agents_reap_orphans"),
             hint: "R",
             action: Action::ReapAllOrphans,
         },
         PaletteCommand {
             id: "radar.snapshot",
-            label: "Capture Junk Radar Directory Snapshot",
-            hint: "t",
+            label: tr(lang, "palette.radar_snapshot"),
+            hint: "n",
             action: Action::TakeSnapshot,
         },
         PaletteCommand {
             id: "radar.timer_install",
-            label: "Install Junk Radar Background Timer",
+            label: tr(lang, "palette.radar_timer_install"),
             hint: "i",
             action: Action::InstallRadarTimer,
         },
         PaletteCommand {
             id: "radar.timer_uninstall",
-            label: "Uninstall Junk Radar Background Timer",
+            label: tr(lang, "palette.radar_timer_uninstall"),
             hint: "u",
             action: Action::UninstallRadarTimer,
         },
         PaletteCommand {
             id: "config.save",
-            label: "Save Configuration",
+            label: tr(lang, "palette.config_save"),
             hint: "S",
             action: Action::SaveConfig,
         },
         PaletteCommand {
             id: "ui.theme",
-            label: "Cycle Color Theme",
+            label: tr(lang, "palette.ui_theme"),
             hint: "t",
             action: Action::CycleTheme,
         },
         PaletteCommand {
             id: "ui.lang",
-            label: "Switch Language (EN / VI)",
+            label: tr(lang, "palette.ui_lang"),
             hint: "L",
             action: Action::CycleLanguage,
         },
         PaletteCommand {
+            id: "ui.icons",
+            label: tr(lang, "palette.ui_icons"),
+            hint: "I",
+            action: Action::CycleIconSet,
+        },
+        PaletteCommand {
+            id: "ui.focus",
+            label: tr(lang, "palette.ui_focus"),
+            hint: "w",
+            action: Action::ToggleFocusPane,
+        },
+        PaletteCommand {
             id: "ui.help",
-            label: "Toggle Help Overlay",
+            label: tr(lang, "palette.ui_help"),
             hint: "?",
             action: Action::ToggleHelp,
         },
@@ -477,6 +598,7 @@ pub enum RadarSubView {
 pub enum ToolsSubView {
     Apps,
     Startup,
+    Optimize,
     Settings,
 }
 
@@ -509,6 +631,8 @@ enum BusyOp {
     DiagnosticLogs,
     ToolsApps,
     ToolsStartup,
+    Optimizations,
+    ApplyOptimization,
     Uninstall,
 }
 
@@ -517,6 +641,15 @@ pub struct AppState {
     pub active_tab: TabId,
     pub theme_kind: ThemeKind,
     pub language: Language,
+    pub icon_set: IconSet,
+    pub focus_pane: FocusPane,
+    pub inspector_scroll: u16,
+    pub config_dirty: bool,
+    pub last_layout_tier: LayoutTier,
+    pub last_terminal_width: u16,
+    pub process_sort: ProcessSort,
+    pub dashboard_action_selected: usize,
+    pub dashboard_action_areas: Vec<(usize, Rect)>,
     pub config: BroomieConfig,
     pub profile: PlatformProfile,
     pub paths: StandardPaths,
@@ -538,20 +671,26 @@ pub struct AppState {
     pub cpu_history: Vec<u64>,
     pub net_rx_history: Vec<u64>,
     pub net_tx_history: Vec<u64>,
+    pub monitor_selected: usize,
+    pub monitor_table_state: TableState,
 
     pub agents: Option<AgentTreeSnapshot>,
     pub agent_selected: usize,
     pub agent_tree_state: TreeState<u32>,
+    seen_agent_paths: HashSet<Vec<u32>>,
     pub last_reap_report: Option<ReapReport>,
 
     pub scan_summary: Option<ScanSummary>,
     pub selected_item_ids: HashSet<String>,
     pub cleaner_selected: usize,
+    pub cleaner_row_map: Vec<Option<usize>>,
     pub dev_selected: usize,
+    pub dev_row_map: Vec<Option<usize>>,
     pub last_clean_summary: Option<CleanSummary>,
 
     pub disk_tree: Option<DiskTreeNode>,
     pub disk_breadcrumb: Vec<String>,
+    pub disk_breadcrumb_areas: Vec<(usize, Rect)>,
     pub disk_selected: usize,
     pub disk_subview: DiskSubView,
     pub large_files: Vec<LargeFileEntry>,
@@ -559,6 +698,10 @@ pub struct AppState {
     pub selected_large_paths: HashSet<PathBuf>,
     pub duplicates: Option<DuplicateReport>,
     pub hygiene: Option<HygieneScanReport>,
+    pub expanded_dupe_groups: HashSet<String>,
+    pub selected_dupe_paths: HashSet<PathBuf>,
+    pub selected_hygiene_paths: HashSet<PathBuf>,
+    pub hygiene_selected: usize,
 
     pub junk_report: Option<JunkReport>,
     pub audit_logs: Vec<AuditRecord>,
@@ -569,6 +712,7 @@ pub struct AppState {
     pub installed_apps: Vec<InstalledApp>,
     pub app_remnants: Vec<AppRemnant>,
     pub startup_entries: Vec<StartupEntry>,
+    pub optimizations: Option<OptimizationReport>,
     pub tools_subview: ToolsSubView,
     pub tools_selected: usize,
     pub settings_selected: usize,
@@ -587,14 +731,18 @@ pub struct AppState {
 
     pub cleaner_list_state: ListState,
     pub dev_table_state: TableState,
+    pub dev_list_state: ListState,
     pub disk_tree_table_state: TableState,
     pub disk_large_table_state: TableState,
     pub disk_dupes_list_state: ListState,
+    pub hygiene_list_state: ListState,
+    pub hygiene_body_area: Rect,
     pub radar_writers_table_state: TableState,
     pub radar_growth_table_state: TableState,
     pub radar_audit_table_state: TableState,
     pub tools_apps_table_state: TableState,
     pub tools_startup_table_state: TableState,
+    pub tools_optimize_list_state: ListState,
     pub tools_settings_list_state: ListState,
     pub logs_table_state: TableState,
     pub palette_list_state: ListState,
@@ -618,6 +766,15 @@ impl AppState {
             active_tab: initial_tab.unwrap_or(TabId::Dashboard),
             theme_kind: config.theme,
             language: config.lang,
+            icon_set: config.icon_set,
+            focus_pane: FocusPane::Master,
+            inspector_scroll: 0,
+            config_dirty: false,
+            last_layout_tier: LayoutTier::Compact,
+            last_terminal_width: 80,
+            process_sort: ProcessSort::Cpu,
+            dashboard_action_selected: 0,
+            dashboard_action_areas: Vec::new(),
             config,
             profile,
             paths,
@@ -636,17 +793,23 @@ impl AppState {
             cpu_history: Vec::new(),
             net_rx_history: Vec::new(),
             net_tx_history: Vec::new(),
+            monitor_selected: 0,
+            monitor_table_state: TableState::default(),
             agents: None,
             agent_selected: 0,
             agent_tree_state: TreeState::default(),
+            seen_agent_paths: HashSet::new(),
             last_reap_report: None,
             scan_summary: None,
             selected_item_ids: HashSet::new(),
             cleaner_selected: 0,
+            cleaner_row_map: Vec::new(),
             dev_selected: 0,
+            dev_row_map: Vec::new(),
             last_clean_summary: None,
             disk_tree: None,
             disk_breadcrumb: Vec::new(),
+            disk_breadcrumb_areas: Vec::new(),
             disk_selected: 0,
             disk_subview: DiskSubView::Tree,
             large_files: Vec::new(),
@@ -654,6 +817,10 @@ impl AppState {
             selected_large_paths: HashSet::new(),
             duplicates: None,
             hygiene: None,
+            expanded_dupe_groups: HashSet::new(),
+            selected_dupe_paths: HashSet::new(),
+            selected_hygiene_paths: HashSet::new(),
+            hygiene_selected: 0,
             junk_report: None,
             audit_logs: Vec::new(),
             radar_timer: None,
@@ -662,6 +829,7 @@ impl AppState {
             installed_apps: Vec::new(),
             app_remnants: Vec::new(),
             startup_entries: Vec::new(),
+            optimizations: None,
             tools_subview: ToolsSubView::Apps,
             tools_selected: 0,
             settings_selected: 0,
@@ -677,14 +845,18 @@ impl AppState {
             content_area: Rect::default(),
             cleaner_list_state: ListState::default(),
             dev_table_state: TableState::default(),
+            dev_list_state: ListState::default(),
             disk_tree_table_state: TableState::default(),
             disk_large_table_state: TableState::default(),
             disk_dupes_list_state: ListState::default(),
+            hygiene_list_state: ListState::default(),
+            hygiene_body_area: Rect::default(),
             radar_writers_table_state: TableState::default(),
             radar_growth_table_state: TableState::default(),
             radar_audit_table_state: TableState::default(),
             tools_apps_table_state: TableState::default(),
             tools_startup_table_state: TableState::default(),
+            tools_optimize_list_state: ListState::default(),
             tools_settings_list_state: ListState::default(),
             logs_table_state: TableState::default(),
             palette_list_state: ListState::default(),
@@ -915,6 +1087,34 @@ impl AppState {
             return Vec::new();
         };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let mut grouped = Vec::new();
+        for cat in [
+            CleanerCategory::System,
+            CleanerCategory::Browser,
+            CleanerCategory::App,
+            CleanerCategory::Privacy,
+        ] {
+            for item in &summary.items {
+                if item.category == cat
+                    && (needle.is_empty()
+                        || item.label.to_ascii_lowercase().contains(&needle)
+                        || item
+                            .path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&needle))
+                {
+                    grouped.push(item);
+                }
+            }
+        }
+        grouped
+    }
+
+    pub fn cleaner_total_count(&self) -> usize {
+        let Some(summary) = &self.scan_summary else {
+            return 0;
+        };
         summary
             .items
             .iter()
@@ -927,16 +1127,7 @@ impl AppState {
                         | CleanerCategory::Privacy
                 )
             })
-            .filter(|item| {
-                needle.is_empty()
-                    || item.label.to_ascii_lowercase().contains(&needle)
-                    || item
-                        .path
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains(&needle)
-            })
-            .collect()
+            .count()
     }
 
     pub fn dev_items(&self) -> Vec<&CleanItem> {
@@ -944,6 +1135,42 @@ impl AppState {
             return Vec::new();
         };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let matches_needle = |item: &&CleanItem| {
+            needle.is_empty()
+                || item.label.to_ascii_lowercase().contains(&needle)
+                || item
+                    .path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+        };
+        let mut grouped = Vec::new();
+        for item in summary.items.iter().filter(|i| {
+            matches!(
+                i.category,
+                CleanerCategory::DevGlobal | CleanerCategory::AiAgent
+            )
+        }) {
+            if matches_needle(&item) {
+                grouped.push(item);
+            }
+        }
+        for item in summary
+            .items
+            .iter()
+            .filter(|i| i.category == CleanerCategory::DevProject)
+        {
+            if matches_needle(&item) {
+                grouped.push(item);
+            }
+        }
+        grouped
+    }
+
+    pub fn dev_total_count(&self) -> usize {
+        let Some(summary) = &self.scan_summary else {
+            return 0;
+        };
         summary
             .items
             .iter()
@@ -955,16 +1182,7 @@ impl AppState {
                         | CleanerCategory::AiAgent
                 )
             })
-            .filter(|item| {
-                needle.is_empty()
-                    || item.label.to_ascii_lowercase().contains(&needle)
-                    || item
-                        .path
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains(&needle)
-            })
-            .collect()
+            .count()
     }
 
     /// Returns the tree identifier path (`Vec<pid>`) and whether the currently highlighted
@@ -974,6 +1192,8 @@ impl AppState {
             nodes: &'a [AgentNode],
             prefix: &[u32],
             needle: &str,
+            opened: &HashSet<Vec<u32>>,
+            seen: &HashSet<Vec<u32>>,
             out: &mut Vec<(Vec<u32>, &'a AgentNode)>,
         ) {
             for node in nodes {
@@ -983,13 +1203,25 @@ impl AppState {
                 let mut path = prefix.to_vec();
                 path.push(node.pid);
                 out.push((path.clone(), node));
-                collect(&node.children, &path, needle, out);
+                let is_expanded =
+                    !needle.is_empty() || opened.contains(&path) || !seen.contains(&path);
+                if is_expanded {
+                    collect(&node.children, &path, needle, opened, seen, out);
+                }
             }
         }
         let snap = self.agents.as_ref()?;
         let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let opened = self.agent_tree_state.opened();
         let mut all = Vec::new();
-        collect(&snap.roots, &[], &needle, &mut all);
+        collect(
+            &snap.roots,
+            &[],
+            &needle,
+            opened,
+            &self.seen_agent_paths,
+            &mut all,
+        );
         all.get(self.agent_selected.min(all.len().saturating_sub(1)))
             .map(|(path, node)| {
                 let has_visible_children = node
@@ -1004,26 +1236,50 @@ impl AppState {
         fn push_node<'a>(
             out: &mut Vec<(usize, &'a AgentNode)>,
             depth: usize,
+            prefix: &[u32],
             node: &'a AgentNode,
             needle: &str,
+            opened: &HashSet<Vec<u32>>,
+            seen: &HashSet<Vec<u32>>,
         ) {
             if !agent_node_or_descendant_matches(node, needle) {
                 return;
             }
+            let mut path = prefix.to_vec();
+            path.push(node.pid);
             out.push((depth, node));
-            for child in &node.children {
-                push_node(out, depth + 1, child, needle);
+            let is_expanded = !needle.is_empty() || opened.contains(&path) || !seen.contains(&path);
+            if is_expanded {
+                for child in &node.children {
+                    push_node(out, depth + 1, &path, child, needle, opened, seen);
+                }
             }
         }
         let Some(snap) = &self.agents else {
             return Vec::new();
         };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let opened = self.agent_tree_state.opened();
         let mut out = Vec::new();
         for root in &snap.roots {
-            push_node(&mut out, 0, root, &needle);
+            push_node(
+                &mut out,
+                0,
+                &[],
+                root,
+                &needle,
+                opened,
+                &self.seen_agent_paths,
+            );
         }
         out
+    }
+
+    pub fn agent_total_count(&self) -> usize {
+        fn count_nodes(nodes: &[AgentNode]) -> usize {
+            nodes.iter().map(|n| 1 + count_nodes(&n.children)).sum()
+        }
+        self.agents.as_ref().map_or(0, |s| count_nodes(&s.roots))
     }
 
     pub fn current_disk_node(&self) -> Option<&DiskTreeNode> {
@@ -1068,6 +1324,23 @@ impl AppState {
         children
     }
 
+    pub fn disk_tree_total_count(&self) -> usize {
+        self.current_disk_node()
+            .map_or(0, |node| node.children.len())
+    }
+
+    pub fn disk_tree_selectable_len(&self) -> usize {
+        if self.current_disk_node().is_none() {
+            return 0;
+        }
+        let children_len = self.filtered_disk_children().len();
+        if self.disk_breadcrumb.is_empty() {
+            children_len
+        } else {
+            children_len + 1
+        }
+    }
+
     pub fn filtered_large_files(&self) -> Vec<&LargeFileEntry> {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
         self.large_files
@@ -1098,6 +1371,59 @@ impl AppState {
                         .any(|p| p.to_string_lossy().to_ascii_lowercase().contains(&needle))
             })
             .collect()
+    }
+
+    pub fn duplicates_total_count(&self) -> usize {
+        self.duplicates.as_ref().map_or(0, |r| r.groups.len())
+    }
+
+    /// Returns the flattened list of duplicate group headers and expanded file copy rows.
+    pub fn flattened_dupe_rows(&self) -> Vec<DupeListRow> {
+        let mut rows = Vec::new();
+        for g in self.filtered_duplicate_groups() {
+            let expanded = self.expanded_dupe_groups.contains(&g.hash_hex);
+            let first_path = g.paths.first().cloned().unwrap_or_default();
+            rows.push(DupeListRow::GroupHeader {
+                hash_hex: g.hash_hex.clone(),
+                file_size: g.file_size,
+                copy_count: g.paths.len(),
+                wasted_bytes: g.wasted_bytes,
+                first_path,
+                expanded,
+            });
+            if expanded {
+                for (idx, path) in g.paths.iter().enumerate() {
+                    rows.push(DupeListRow::FileCopy {
+                        hash_hex: g.hash_hex.clone(),
+                        path: path.clone(),
+                        file_size: g.file_size,
+                        copy_index: idx,
+                        total_copies: g.paths.len(),
+                    });
+                }
+            }
+        }
+        rows
+    }
+
+    /// Returns all hygiene entries `(is_broken_symlink, &PathBuf)` matching the active search query.
+    pub fn hygiene_entries(&self) -> Vec<(bool, &PathBuf)> {
+        let Some(hyg) = &self.hygiene else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let mut out = Vec::new();
+        for p in &hyg.empty_dirs {
+            if needle.is_empty() || p.to_string_lossy().to_ascii_lowercase().contains(&needle) {
+                out.push((false, p));
+            }
+        }
+        for p in &hyg.broken_symlinks {
+            if needle.is_empty() || p.to_string_lossy().to_ascii_lowercase().contains(&needle) {
+                out.push((true, p));
+            }
+        }
+        out
     }
 
     pub fn filtered_writers(&self) -> Vec<&ProcessWriteSummary> {
@@ -1157,6 +1483,33 @@ impl AppState {
             .collect()
     }
 
+    /// Returns the currently selected [`InstalledApp`] under the active search filter.
+    pub fn selected_installed_app(&self) -> Option<&InstalledApp> {
+        let apps = self.filtered_installed_apps();
+        apps.get(clamp_index(self.tools_selected, apps.len()))
+            .copied()
+    }
+
+    /// Partitions `app_remnants` into `(matched_for_app, other_remnants)` for `app`.
+    pub fn correlate_app_remnants<'a>(
+        &'a self,
+        app: Option<&InstalledApp>,
+    ) -> (Vec<&'a AppRemnant>, Vec<&'a AppRemnant>) {
+        let Some(app) = app else {
+            return (Vec::new(), self.app_remnants.iter().collect());
+        };
+        let mut matched = Vec::new();
+        let mut others = Vec::new();
+        for r in &self.app_remnants {
+            if app_matches_remnant(app, r) {
+                matched.push(r);
+            } else {
+                others.push(r);
+            }
+        }
+        (matched, others)
+    }
+
     pub fn filtered_startup_entries(&self) -> Vec<&StartupEntry> {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
         self.startup_entries
@@ -1170,19 +1523,93 @@ impl AppState {
             .collect()
     }
 
+    /// Computes the composite 0–100 [`SystemHealthScore`] whenever resource telemetry is available.
+    pub fn system_health_score(&self) -> Option<SystemHealthScore> {
+        let res = self.resources.as_ref()?;
+        let anomalies = self
+            .agents
+            .as_ref()
+            .map(|a| a.zombie_count + a.orphan_count + a.runaway_count)
+            .unwrap_or(0);
+        Some(res.health_score(anomalies))
+    }
+
+    /// Returns optimization recommendations filtered by the active inline search query.
+    pub fn filtered_optimizations(&self) -> Vec<&OptimizationRecommendation> {
+        let Some(report) = &self.optimizations else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        report
+            .recommendations
+            .iter()
+            .filter(|rec| {
+                needle.is_empty()
+                    || rec.title.to_ascii_lowercase().contains(&needle)
+                    || rec.id.to_ascii_lowercase().contains(&needle)
+                    || rec
+                        .summary
+                        .root_cause
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                    || rec
+                        .summary
+                        .why_it_matters
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                    || format_optimization_category_label(rec.category, self.language)
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .collect()
+    }
+
+    /// Returns the total optimization recommendations count before search filtering.
+    pub fn optimizations_total_count(&self) -> usize {
+        self.optimizations
+            .as_ref()
+            .map_or(0, |r| r.recommendations.len())
+    }
+
+    /// Returns the currently highlighted [`OptimizationRecommendation`] under the active filter.
+    pub fn selected_optimization(&self) -> Option<&OptimizationRecommendation> {
+        let recs = self.filtered_optimizations();
+        recs.get(clamp_index(self.tools_selected, recs.len()))
+            .copied()
+    }
+
     pub fn filtered_top_processes(&self) -> Vec<&TopProcessEntry> {
         let Some(res) = &self.resources else {
             return Vec::new();
         };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
-        res.top_processes
+        let mut procs: Vec<&TopProcessEntry> = res
+            .top_processes
             .iter()
             .filter(|p| {
                 needle.is_empty()
                     || p.name.to_ascii_lowercase().contains(&needle)
                     || p.pid.to_string().contains(&needle)
             })
-            .collect()
+            .collect();
+        match self.process_sort {
+            ProcessSort::Cpu => procs.sort_by(|a, b| {
+                b.cpu_percent
+                    .total_cmp(&a.cpu_percent)
+                    .then_with(|| a.pid.cmp(&b.pid))
+            }),
+            ProcessSort::Memory => procs.sort_by(|a, b| {
+                b.mem_bytes
+                    .cmp(&a.mem_bytes)
+                    .then_with(|| a.pid.cmp(&b.pid))
+            }),
+            ProcessSort::Pid => procs.sort_by_key(|p| p.pid),
+        }
+        procs
+    }
+
+    pub fn top_processes_total_count(&self) -> usize {
+        self.resources.as_ref().map_or(0, |r| r.top_processes.len())
     }
 
     fn start_busy(&mut self, op: BusyOp, label: Option<String>) {
@@ -1208,14 +1635,18 @@ impl AppState {
         self.cleaner_selected = clamp_index(self.cleaner_selected, cleaner_len);
         let dev_len = self.dev_items().len();
         self.dev_selected = clamp_index(self.dev_selected, dev_len);
+        let monitor_len = self.filtered_top_processes().len();
+        self.monitor_selected = clamp_index(self.monitor_selected, monitor_len);
         let agents_len = self.flattened_agents().len();
         self.agent_selected = clamp_index(self.agent_selected, agents_len);
         let disk_len = match self.disk_subview {
-            DiskSubView::Tree => self.filtered_disk_children().len(),
+            DiskSubView::Tree => self.disk_tree_selectable_len(),
             DiskSubView::LargeOld => self.filtered_large_files().len(),
-            DiskSubView::Duplicates => self.filtered_duplicate_groups().len(),
+            DiskSubView::Duplicates => self.flattened_dupe_rows().len(),
         };
         self.disk_selected = clamp_index(self.disk_selected, disk_len);
+        let hygiene_len = self.hygiene_entries().len();
+        self.hygiene_selected = clamp_index(self.hygiene_selected, hygiene_len);
         let radar_len = match self.radar_subview {
             RadarSubView::Writers => self.filtered_writers().len(),
             RadarSubView::Growth => self.filtered_growth().len(),
@@ -1225,12 +1656,13 @@ impl AppState {
         let tools_len = match self.tools_subview {
             ToolsSubView::Apps => self.filtered_installed_apps().len(),
             ToolsSubView::Startup => self.filtered_startup_entries().len(),
-            ToolsSubView::Settings => 5,
+            ToolsSubView::Optimize => self.filtered_optimizations().len(),
+            ToolsSubView::Settings => SETTINGS_COUNT,
         };
         if self.tools_subview != ToolsSubView::Settings {
             self.tools_selected = clamp_index(self.tools_selected, tools_len);
         } else {
-            self.settings_selected = clamp_index(self.settings_selected, 5);
+            self.settings_selected = clamp_index(self.settings_selected, SETTINGS_COUNT);
         }
         let logs_len = self.filtered_diagnostic_logs().len();
         self.logs_selected = clamp_index(self.logs_selected, logs_len);
@@ -1401,6 +1833,33 @@ impl AppState {
                             .retain(|f| !trashed_or_deleted_paths.contains(&f.path));
                         self.selected_large_paths
                             .retain(|p| !trashed_or_deleted_paths.contains(p));
+                        if let Some(report) = &mut self.duplicates {
+                            for g in &mut report.groups {
+                                g.paths.retain(|p| !trashed_or_deleted_paths.contains(p));
+                                g.wasted_bytes = g
+                                    .file_size
+                                    .saturating_mul(g.paths.len().saturating_sub(1) as u64);
+                            }
+                            report.groups.retain(|g| g.paths.len() >= 2);
+                            report.total_wasted_bytes = report
+                                .groups
+                                .iter()
+                                .fold(0u64, |acc, g| acc.saturating_add(g.wasted_bytes));
+                            let valid_hashes: HashSet<&str> =
+                                report.groups.iter().map(|g| g.hash_hex.as_str()).collect();
+                            self.expanded_dupe_groups
+                                .retain(|h| valid_hashes.contains(h.as_str()));
+                        }
+                        if let Some(hyg) = &mut self.hygiene {
+                            hyg.empty_dirs
+                                .retain(|p| !trashed_or_deleted_paths.contains(p));
+                            hyg.broken_symlinks
+                                .retain(|p| !trashed_or_deleted_paths.contains(p));
+                        }
+                        self.selected_dupe_paths
+                            .retain(|p| !trashed_or_deleted_paths.contains(p));
+                        self.selected_hygiene_paths
+                            .retain(|p| !trashed_or_deleted_paths.contains(p));
                         self.clamp_selections();
                     }
                 }
@@ -1419,6 +1878,7 @@ impl AppState {
             }
             CoreEvent::ElevationAuthFailed(msg) => {
                 self.finish_busy(BusyOp::Clean);
+                self.finish_busy(BusyOp::ApplyOptimization);
                 if let Some(modal) = &mut self.elevation_modal {
                     modal.submitting = false;
                     modal.password.zeroize();
@@ -1456,10 +1916,15 @@ impl AppState {
                     48,
                 );
                 self.resources = Some(snap);
+                self.clamp_selections();
             }
             CoreEvent::AgentTick(snap) => {
                 self.finish_busy(BusyOp::AgentsScan);
-                open_all_agent_tree_nodes(&mut self.agent_tree_state, &snap.roots, &[]);
+                sync_agent_tree_open_state(
+                    &mut self.agent_tree_state,
+                    &mut self.seen_agent_paths,
+                    &snap.roots,
+                );
                 self.agents = Some(snap);
                 self.clamp_selections();
             }
@@ -1478,20 +1943,18 @@ impl AppState {
                         false,
                     );
                 }
+                let reaped_str = format_pids_label(&report.reaped_pids);
+                let skipped_str = format_pids_label(&report.skipped_protected_pids);
                 if !report.failed.is_empty() {
                     let msg = format!(
-                        "Reaped {:?} ({} failed, protected skipped: {:?})",
-                        report.reaped_pids,
+                        "Reaped PIDs: {reaped_str} ({} failed, protected skipped: {skipped_str})",
                         report.failed.len(),
-                        report.skipped_protected_pids
                     );
                     self.set_banner_only(StatusLevel::Error, msg.clone());
                     self.push_toast(StatusLevel::Error, "agents", msg);
                 } else {
-                    let msg = format!(
-                        "Reaped {:?} (protected skipped: {:?})",
-                        report.reaped_pids, report.skipped_protected_pids
-                    );
+                    let msg =
+                        format!("Reaped PIDs: {reaped_str} (protected skipped: {skipped_str})");
                     self.set_banner_only(StatusLevel::Success, msg.clone());
                     self.push_toast(StatusLevel::Success, "agents", msg);
                 }
@@ -1517,6 +1980,27 @@ impl AppState {
                 hygiene,
             } => {
                 self.finish_busy(BusyOp::DiskDuplicates);
+                let valid_dupe_hashes: HashSet<&str> = duplicates
+                    .groups
+                    .iter()
+                    .map(|g| g.hash_hex.as_str())
+                    .collect();
+                let valid_dupe_paths: HashSet<&PathBuf> = duplicates
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.paths.iter())
+                    .collect();
+                let valid_hyg_paths: HashSet<&PathBuf> = hygiene
+                    .empty_dirs
+                    .iter()
+                    .chain(hygiene.broken_symlinks.iter())
+                    .collect();
+                self.expanded_dupe_groups
+                    .retain(|h| valid_dupe_hashes.contains(h.as_str()));
+                self.selected_dupe_paths
+                    .retain(|p| valid_dupe_paths.contains(p));
+                self.selected_hygiene_paths
+                    .retain(|p| valid_hyg_paths.contains(p));
                 self.duplicates = Some(duplicates);
                 self.hygiene = Some(hygiene);
                 self.clamp_selections();
@@ -1568,10 +2052,53 @@ impl AppState {
                 self.app_remnants = remnants;
                 self.clamp_selections();
             }
+            CoreEvent::OptimizationsReady(report) => {
+                self.finish_busy(BusyOp::Optimizations);
+                self.optimizations = Some(report);
+                self.clamp_selections();
+            }
+            CoreEvent::OptimizationApplied(res) => {
+                self.finish_busy(BusyOp::ApplyOptimization);
+                if let Some(mut modal) = self.elevation_modal.take() {
+                    modal.password.zeroize();
+                }
+                match res.outcome {
+                    OptimizationOutcome::Applied | OptimizationOutcome::Unchanged => {
+                        let msg = format!("{}: {}", res.title, res.detail);
+                        self.set_banner_only(StatusLevel::Success, msg.clone());
+                        self.push_toast(StatusLevel::Success, "optimize", msg);
+                    }
+                    OptimizationOutcome::DryRun
+                    | OptimizationOutcome::Skipped
+                    | OptimizationOutcome::Attention => {
+                        let msg = format!("{}: {}", res.title, res.detail);
+                        self.set_banner_only(StatusLevel::Info, msg.clone());
+                        self.push_toast(StatusLevel::Info, "optimize", msg);
+                    }
+                    OptimizationOutcome::Unavailable | OptimizationOutcome::Failed => {
+                        let msg = format!("{}: {}", res.title, res.detail);
+                        self.push_diagnostic(
+                            DiagnosticEntry {
+                                id: 0,
+                                timestamp: Utc::now(),
+                                level: DiagnosticLevel::Error,
+                                source: res.id.clone(),
+                                message: res.detail.clone(),
+                                detail: Some(res.title.clone()),
+                            },
+                            false,
+                        );
+                        self.set_banner_only(StatusLevel::Error, msg.clone());
+                        self.push_toast(StatusLevel::Error, "optimize", msg);
+                    }
+                }
+            }
             CoreEvent::ConfigUpdated(cfg) => {
                 self.theme_kind = cfg.theme;
                 self.language = cfg.lang;
+                self.icon_set = cfg.icon_set;
                 self.config = cfg;
+                self.config_dirty = false;
                 self.set_banner(
                     StatusLevel::Success,
                     tr(self.language, "status.config_saved"),
@@ -1598,26 +2125,33 @@ impl AppState {
                 self.help_scroll = 0;
             }
             Action::OpenCommandPalette => {
-                self.command_palette = Some(CommandPaletteState::default());
+                self.command_palette = Some(CommandPaletteState::for_language(self.language));
             }
             Action::OpenSearch => {
                 self.search_active = true;
             }
             Action::NextTab => {
                 self.active_tab = self.active_tab.next();
+                self.focus_pane = FocusPane::Master;
+                self.inspector_scroll = 0;
                 effects.extend(self.effects_for_tab_entry());
             }
             Action::PrevTab => {
                 self.active_tab = self.active_tab.prev();
+                self.focus_pane = FocusPane::Master;
+                self.inspector_scroll = 0;
                 effects.extend(self.effects_for_tab_entry());
             }
             Action::SelectTab(tab) => {
                 self.active_tab = tab;
+                self.focus_pane = FocusPane::Master;
+                self.inspector_scroll = 0;
                 effects.extend(self.effects_for_tab_entry());
             }
             Action::CycleTheme => {
                 self.theme_kind = next_theme(self.theme_kind);
                 self.config.theme = self.theme_kind;
+                self.config_dirty = true;
                 self.set_banner(
                     StatusLevel::Info,
                     format!("Theme: {}", theme_name(self.theme_kind)),
@@ -1626,11 +2160,39 @@ impl AppState {
             Action::CycleLanguage => {
                 self.language = next_language(self.language);
                 self.config.lang = self.language;
-                self.set_banner(StatusLevel::Info, format!("Language: {:?}", self.language));
+                self.config_dirty = true;
+                self.set_banner(
+                    StatusLevel::Info,
+                    format!("Language: {}", language_name(self.language)),
+                );
+            }
+            Action::CycleIconSet => {
+                self.icon_set = next_icon_set(self.icon_set);
+                self.config.icon_set = self.icon_set;
+                self.config_dirty = true;
+                self.set_banner(
+                    StatusLevel::Info,
+                    format!("Icons: {}", icon_set_name(self.icon_set)),
+                );
+            }
+            Action::ToggleFocusPane => {
+                self.focus_pane = match self.focus_pane {
+                    FocusPane::Master => FocusPane::Inspector,
+                    FocusPane::Inspector => FocusPane::Master,
+                };
+            }
+            Action::SortProcesses => {
+                self.process_sort = match self.process_sort {
+                    ProcessSort::Cpu => ProcessSort::Memory,
+                    ProcessSort::Memory => ProcessSort::Pid,
+                    ProcessSort::Pid => ProcessSort::Cpu,
+                };
+                self.monitor_selected = 0;
             }
             Action::SaveConfig => {
                 self.config.theme = self.theme_kind;
                 self.config.lang = self.language;
+                self.config.icon_set = self.icon_set;
                 effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
                     self.config.clone(),
                 )));
@@ -1655,6 +2217,9 @@ impl AppState {
                 } else if !self.search_input.value().is_empty() {
                     self.search_input.reset();
                     self.clamp_selections();
+                } else if self.focus_pane == FocusPane::Inspector {
+                    self.focus_pane = FocusPane::Master;
+                    self.inspector_scroll = 0;
                 }
             }
             Action::InputEvent(key) => {
@@ -1720,6 +2285,18 @@ impl AppState {
                                 }));
                             }
                         }
+                        ConfirmAction::CleanDuplicatesAndHygiene => {
+                            let items = self.selected_dupes_and_hygiene_clean_items();
+                            if !items.is_empty() {
+                                let label = tr(self.language, "status.cleaning").to_string();
+                                self.start_busy(BusyOp::Clean, Some(label));
+                                effects.push(TuiEffect::DispatchCore(CoreCommand::CleanItems {
+                                    items,
+                                    mode: DeletionMode::Trash,
+                                    allow_active: false,
+                                }));
+                            }
+                        }
                         ConfirmAction::ReapAgent(reap_action) => {
                             let label = tr(self.language, "status.reaping").to_string();
                             self.start_busy(BusyOp::Reap, Some(label));
@@ -1742,6 +2319,36 @@ impl AppState {
                                 mode: DeletionMode::Trash,
                             }));
                         }
+                        ConfirmAction::ApplyOptimization(rec) => {
+                            let rec = *rec;
+                            if let OptimizationAction::Command {
+                                requires_elevation, ..
+                            } = &rec.action
+                            {
+                                if let Some(plan) = requires_elevation.clone()
+                                    && self.profile.privilege == PrivilegeLevel::User
+                                {
+                                    let password_supported =
+                                        self.profile.supports_password_elevation()
+                                            && plan.sudo_stdin_command().is_some();
+                                    self.elevation_modal = Some(ElevationModal::for_optimization(
+                                        rec,
+                                        plan,
+                                        password_supported,
+                                    ));
+                                } else {
+                                    let label = tr(self.language, "status.optimizing").to_string();
+                                    self.start_busy(BusyOp::ApplyOptimization, Some(label));
+                                    effects.push(TuiEffect::DispatchCore(
+                                        CoreCommand::ApplyOptimization {
+                                            recommendation: rec,
+                                            dry_run: false,
+                                            credential: ElevationCredential::NativePrompt,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1762,7 +2369,11 @@ impl AppState {
                 effects.extend(self.toggle_current_selection());
             }
             Action::SelectSafe => {
-                self.select_safe_items();
+                if self.active_tab == TabId::Tools && self.tools_subview == ToolsSubView::Optimize {
+                    self.request_apply_selected_optimization();
+                } else {
+                    self.select_safe_items();
+                }
             }
             Action::TriggerScan => {
                 effects.extend(self.trigger_tab_scan());
@@ -1794,6 +2405,36 @@ impl AppState {
                             title: tr(self.language, "modal.confirm_title").to_string(),
                             message,
                             action: ConfirmAction::CleanLargeFiles,
+                        });
+                    }
+                } else if self.active_tab == TabId::Disk
+                    && self.disk_subview == DiskSubView::Duplicates
+                {
+                    let items = self.selected_dupes_and_hygiene_clean_items();
+                    if items.is_empty() {
+                        self.set_banner(
+                            StatusLevel::Warning,
+                            tr(self.language, "status.nothing_selected"),
+                        );
+                    } else {
+                        let total_bytes: u64 = items
+                            .iter()
+                            .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+                        let size_str = crate::components::widgets::format_bytes(total_bytes);
+                        let message = match self.language {
+                            Language::En => format!(
+                                "Move {} selected duplicate/hygiene item(s) ({size_str}) to Trash?",
+                                items.len()
+                            ),
+                            Language::Vi => format!(
+                                "Chuyển {} mục trùng lặp/vệ sinh đã chọn ({size_str}) vào Thùng rác?",
+                                items.len()
+                            ),
+                        };
+                        self.confirm_modal = Some(ConfirmModal {
+                            title: tr(self.language, "modal.confirm_title").to_string(),
+                            message,
+                            action: ConfirmAction::CleanDuplicatesAndHygiene,
                         });
                     }
                 } else if !matches!(
@@ -1894,78 +2535,121 @@ impl AppState {
                     modal.password.zeroize();
                     modal.submitting = true;
                     modal.error_message = None;
-                    let items = modal.items.clone();
-                    let mode = modal.mode;
-                    let label = tr(self.language, "status.cleaning").to_string();
-                    self.start_busy(BusyOp::Clean, Some(label));
-                    effects.push(TuiEffect::DispatchCore(CoreCommand::CleanItemsElevated {
-                        items,
-                        mode,
-                        allow_active: false,
-                        credential: ElevationCredential::Password(pwd),
-                    }));
+                    match modal.target.clone() {
+                        ElevationTarget::CleanBatch => {
+                            let items = modal.items.clone();
+                            let mode = modal.mode;
+                            let label = tr(self.language, "status.cleaning").to_string();
+                            self.start_busy(BusyOp::Clean, Some(label));
+                            effects.push(TuiEffect::DispatchCore(
+                                CoreCommand::CleanItemsElevated {
+                                    items,
+                                    mode,
+                                    allow_active: false,
+                                    credential: ElevationCredential::Password(pwd),
+                                },
+                            ));
+                        }
+                        ElevationTarget::Optimize(recommendation) => {
+                            let label = tr(self.language, "status.optimizing").to_string();
+                            self.start_busy(BusyOp::ApplyOptimization, Some(label));
+                            effects.push(TuiEffect::DispatchCore(CoreCommand::ApplyOptimization {
+                                recommendation: *recommendation,
+                                dry_run: false,
+                                credential: ElevationCredential::Password(pwd),
+                            }));
+                        }
+                    }
                 }
             }
             Action::ExecuteElevation => {
                 if let Some(modal) = &mut self.elevation_modal
                     && !modal.submitting
                 {
-                    let single_tty = modal.items.len() == 1
-                        && modal.elevated_items.len() == 1
-                        && modal.plan.requires_tty;
-                    if single_tty {
-                        if let Some(mut taken) = self.elevation_modal.take() {
-                            taken.password.zeroize();
-                            effects.push(TuiEffect::RunElevated {
-                                item: taken.item,
-                                plan: taken.plan,
-                            });
+                    match modal.target.clone() {
+                        ElevationTarget::Optimize(recommendation) => {
+                            modal.password.zeroize();
+                            modal.submitting = true;
+                            modal.error_message = None;
+                            let label = tr(self.language, "status.optimizing").to_string();
+                            self.start_busy(BusyOp::ApplyOptimization, Some(label));
+                            effects.push(TuiEffect::DispatchCore(CoreCommand::ApplyOptimization {
+                                recommendation: *recommendation,
+                                dry_run: false,
+                                credential: ElevationCredential::NativePrompt,
+                            }));
                         }
-                    } else {
-                        modal.password.zeroize();
-                        modal.submitting = true;
-                        modal.error_message = None;
-                        let items = modal.items.clone();
-                        let mode = modal.mode;
-                        let label = tr(self.language, "status.cleaning").to_string();
-                        self.start_busy(BusyOp::Clean, Some(label));
-                        effects.push(TuiEffect::DispatchCore(CoreCommand::CleanItemsElevated {
-                            items,
-                            mode,
-                            allow_active: false,
-                            credential: ElevationCredential::NativePrompt,
-                        }));
+                        ElevationTarget::CleanBatch => {
+                            let single_tty = modal.items.len() == 1
+                                && modal.elevated_items.len() == 1
+                                && modal.plan.requires_tty;
+                            if single_tty {
+                                if let Some(mut taken) = self.elevation_modal.take() {
+                                    taken.password.zeroize();
+                                    effects.push(TuiEffect::RunElevated {
+                                        item: taken.item,
+                                        plan: taken.plan,
+                                    });
+                                }
+                            } else {
+                                modal.password.zeroize();
+                                modal.submitting = true;
+                                modal.error_message = None;
+                                let items = modal.items.clone();
+                                let mode = modal.mode;
+                                let label = tr(self.language, "status.cleaning").to_string();
+                                self.start_busy(BusyOp::Clean, Some(label));
+                                effects.push(TuiEffect::DispatchCore(
+                                    CoreCommand::CleanItemsElevated {
+                                        items,
+                                        mode,
+                                        allow_active: false,
+                                        credential: ElevationCredential::NativePrompt,
+                                    },
+                                ));
+                            }
+                        }
                     }
                 }
             }
             Action::CopyElevationCmd => {
-                let cmd = self
-                    .elevation_modal
-                    .as_ref()
-                    .map(|m| {
-                        if m.elevated_items.is_empty() {
-                            m.plan.display_command()
-                        } else {
-                            m.elevated_items
-                                .iter()
-                                .map(|(_, p)| p.display_command())
-                                .collect::<Vec<_>>()
-                                .join(" && ")
-                        }
-                    })
-                    .or_else(|| {
-                        self.focused_clean_item()
-                            .and_then(|i| i.requires_elevation.as_ref())
-                            .map(ElevationPlan::display_command)
-                    });
-                if let Some(cmd_str) = cmd {
-                    effects.push(TuiEffect::CopyClipboard(cmd_str));
+                if self.elevation_modal.is_none()
+                    && self.active_tab == TabId::Tools
+                    && self.tools_subview == ToolsSubView::Optimize
+                {
+                    effects.extend(self.copy_selected_optimization());
                 } else {
-                    self.set_banner(
-                        StatusLevel::Info,
-                        tr(self.language, "status.no_elevation_cmd"),
-                    );
+                    let cmd = self
+                        .elevation_modal
+                        .as_ref()
+                        .map(|m| {
+                            if m.elevated_items.is_empty() {
+                                m.plan.display_command()
+                            } else {
+                                m.elevated_items
+                                    .iter()
+                                    .map(|(_, p)| p.display_command())
+                                    .collect::<Vec<_>>()
+                                    .join(" && ")
+                            }
+                        })
+                        .or_else(|| {
+                            self.focused_clean_item()
+                                .and_then(|i| i.requires_elevation.as_ref())
+                                .map(ElevationPlan::display_command)
+                        });
+                    if let Some(cmd_str) = cmd {
+                        effects.push(TuiEffect::CopyClipboard(cmd_str));
+                    } else {
+                        self.set_banner(
+                            StatusLevel::Info,
+                            tr(self.language, "status.no_elevation_cmd"),
+                        );
+                    }
                 }
+            }
+            Action::CopyOptimizationCmd => {
+                effects.extend(self.copy_selected_optimization());
             }
             Action::ReapSelected => {
                 let flat = self.flattened_agents();
@@ -2049,7 +2733,7 @@ impl AppState {
             Action::InstallRadarTimer => {
                 self.start_busy(BusyOp::RadarTimer, None);
                 effects.push(TuiEffect::DispatchCore(CoreCommand::InstallRadarTimer {
-                    interval_minutes: 15,
+                    interval_minutes: self.config.radar_interval_minutes.max(1),
                 }));
             }
             Action::UninstallRadarTimer => {
@@ -2130,6 +2814,8 @@ impl AppState {
                 {
                     let target = *tab;
                     self.active_tab = target;
+                    self.focus_pane = FocusPane::Master;
+                    self.inspector_scroll = 0;
                     effects.extend(self.effects_for_tab_entry());
                 } else if let Some((sub_idx, _)) = self
                     .subview_bar_areas
@@ -2137,6 +2823,34 @@ impl AppState {
                     .find(|(_, rect)| rect_contains(*rect, col, row))
                 {
                     self.select_subview_index(*sub_idx);
+                } else if self.active_tab == TabId::Dashboard
+                    && let Some((action_idx, _)) = self
+                        .dashboard_action_areas
+                        .iter()
+                        .find(|(_, rect)| rect_contains(*rect, col, row))
+                {
+                    self.dashboard_action_selected = *action_idx;
+                    effects.extend(self.enter_current_item());
+                } else if self.active_tab == TabId::Disk
+                    && self.disk_subview == DiskSubView::Tree
+                    && let Some((seg_idx, _)) = self
+                        .disk_breadcrumb_areas
+                        .iter()
+                        .find(|(_, rect)| rect_contains(*rect, col, row))
+                {
+                    self.disk_breadcrumb.truncate(*seg_idx);
+                    self.disk_selected = 0;
+                } else if self.active_tab == TabId::Disk
+                    && self.disk_subview == DiskSubView::Duplicates
+                    && rect_contains(self.hygiene_body_area, col, row)
+                {
+                    self.focus_pane = FocusPane::Inspector;
+                    let rel = row.saturating_sub(self.hygiene_body_area.y) as usize;
+                    let idx = self.hygiene_list_state.offset().saturating_add(rel);
+                    let len = self.hygiene_entries().len();
+                    if len > 0 {
+                        self.hygiene_selected = idx.min(len - 1);
+                    }
                 } else if rect_contains(self.list_body_area, col, row) {
                     if self.active_tab == TabId::Agents {
                         if let Some(path) = self
@@ -2151,7 +2865,27 @@ impl AppState {
                         {
                             self.agent_selected = idx;
                         }
+                    } else if self.active_tab == TabId::Cleaner {
+                        let rel = row.saturating_sub(self.list_body_area.y) as usize;
+                        let visual_row = self.cleaner_list_state.offset().saturating_add(rel);
+                        if let Some(Some(item_idx)) = self.cleaner_row_map.get(visual_row).copied()
+                        {
+                            self.focus_pane = FocusPane::Master;
+                            self.set_selection_index(item_idx);
+                        }
+                    } else if self.active_tab == TabId::DevCaches {
+                        let rel = row.saturating_sub(self.list_body_area.y) as usize;
+                        let visual_row = self.dev_list_state.offset().saturating_add(rel);
+                        if let Some(Some(item_idx)) = self.dev_row_map.get(visual_row).copied() {
+                            self.focus_pane = FocusPane::Master;
+                            self.set_selection_index(item_idx);
+                        }
                     } else {
+                        if self.active_tab == TabId::Disk
+                            && self.disk_subview == DiskSubView::Duplicates
+                        {
+                            self.focus_pane = FocusPane::Master;
+                        }
                         let rel = row.saturating_sub(self.list_body_area.y) as usize;
                         let offset = self.active_list_scroll_offset();
                         self.set_selection_index(offset.saturating_add(rel));
@@ -2200,8 +2934,10 @@ impl AppState {
                 self.search_input.handle(req);
                 self.cleaner_selected = 0;
                 self.dev_selected = 0;
+                self.monitor_selected = 0;
                 self.agent_selected = 0;
                 self.disk_selected = 0;
+                self.hygiene_selected = 0;
                 self.radar_selected = 0;
                 self.tools_selected = 0;
                 self.logs_selected = 0;
@@ -2211,7 +2947,15 @@ impl AppState {
 
     fn effects_for_tab_entry(&mut self) -> Vec<TuiEffect> {
         match self.active_tab {
-            TabId::Dashboard | TabId::Monitor => {
+            TabId::Dashboard => {
+                let mut eff = vec![TuiEffect::DispatchCore(CoreCommand::SampleResources)];
+                if self.optimizations.is_none() {
+                    self.start_busy(BusyOp::Optimizations, None);
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::ScanOptimizations));
+                }
+                eff
+            }
+            TabId::Monitor => {
                 vec![TuiEffect::DispatchCore(CoreCommand::SampleResources)]
             }
             TabId::Cleaner => {
@@ -2255,9 +2999,11 @@ impl AppState {
             TabId::Tools => {
                 self.start_busy(BusyOp::ToolsApps, None);
                 self.start_busy(BusyOp::ToolsStartup, None);
+                self.start_busy(BusyOp::Optimizations, None);
                 vec![
                     TuiEffect::DispatchCore(CoreCommand::FindAppRemnants { app_filter: None }),
                     TuiEffect::DispatchCore(CoreCommand::ListStartup),
+                    TuiEffect::DispatchCore(CoreCommand::ScanOptimizations),
                 ]
             }
             TabId::Logs => {
@@ -2348,12 +3094,19 @@ impl AppState {
                 ]
             }
             TabId::Tools => {
-                self.start_busy(BusyOp::ToolsApps, Some(scan_label.clone()));
-                self.start_busy(BusyOp::ToolsStartup, Some(scan_label));
-                vec![
-                    TuiEffect::DispatchCore(CoreCommand::FindAppRemnants { app_filter: None }),
-                    TuiEffect::DispatchCore(CoreCommand::ListStartup),
-                ]
+                if self.tools_subview == ToolsSubView::Optimize {
+                    self.start_busy(BusyOp::Optimizations, Some(scan_label));
+                    vec![TuiEffect::DispatchCore(CoreCommand::ScanOptimizations)]
+                } else {
+                    self.start_busy(BusyOp::ToolsApps, Some(scan_label.clone()));
+                    self.start_busy(BusyOp::ToolsStartup, Some(scan_label.clone()));
+                    self.start_busy(BusyOp::Optimizations, Some(scan_label));
+                    vec![
+                        TuiEffect::DispatchCore(CoreCommand::FindAppRemnants { app_filter: None }),
+                        TuiEffect::DispatchCore(CoreCommand::ListStartup),
+                        TuiEffect::DispatchCore(CoreCommand::ScanOptimizations),
+                    ]
+                }
             }
             TabId::Logs => {
                 self.unread_error_count = 0;
@@ -2381,8 +3134,28 @@ impl AppState {
             }
             return;
         }
+        if self.focus_pane == FocusPane::Inspector {
+            if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::Duplicates {
+                let len = self.hygiene_entries().len();
+                self.hygiene_selected = shift_index(self.hygiene_selected, delta, len);
+                return;
+            }
+            if delta < 0 {
+                self.inspector_scroll = self
+                    .inspector_scroll
+                    .saturating_sub(delta.unsigned_abs() as u16);
+            } else {
+                self.inspector_scroll = self.inspector_scroll.saturating_add(delta as u16);
+            }
+            return;
+        }
+        self.inspector_scroll = 0;
 
         match self.active_tab {
+            TabId::Dashboard => {
+                self.dashboard_action_selected =
+                    shift_index(self.dashboard_action_selected, delta, 4);
+            }
             TabId::Cleaner => {
                 let len = self.cleaner_items().len();
                 self.cleaner_selected = shift_index(self.cleaner_selected, delta, len);
@@ -2393,9 +3166,9 @@ impl AppState {
             }
             TabId::Disk => {
                 let len = match self.disk_subview {
-                    DiskSubView::Tree => self.filtered_disk_children().len(),
+                    DiskSubView::Tree => self.disk_tree_selectable_len(),
                     DiskSubView::LargeOld => self.filtered_large_files().len(),
-                    DiskSubView::Duplicates => self.filtered_duplicate_groups().len(),
+                    DiskSubView::Duplicates => self.flattened_dupe_rows().len(),
                 };
                 self.disk_selected = shift_index(self.disk_selected, delta, len);
             }
@@ -2420,27 +3193,42 @@ impl AppState {
                     let len = self.filtered_startup_entries().len();
                     self.tools_selected = shift_index(self.tools_selected, delta, len);
                 }
+                ToolsSubView::Optimize => {
+                    let len = self.filtered_optimizations().len();
+                    self.tools_selected = shift_index(self.tools_selected, delta, len);
+                }
                 ToolsSubView::Settings => {
-                    self.settings_selected = shift_index(self.settings_selected, delta, 5);
+                    self.settings_selected =
+                        shift_index(self.settings_selected, delta, SETTINGS_COUNT);
                 }
             },
             TabId::Logs => {
                 let len = self.filtered_diagnostic_logs().len();
                 self.logs_selected = shift_index(self.logs_selected, delta, len);
             }
-            TabId::Dashboard | TabId::Monitor => {}
+            TabId::Monitor => {
+                let len = self.filtered_top_processes().len();
+                self.monitor_selected = shift_index(self.monitor_selected, delta, len);
+            }
         }
     }
 
     fn active_list_scroll_offset(&self) -> usize {
         match self.active_tab {
             TabId::Cleaner => self.cleaner_list_state.offset(),
-            TabId::DevCaches => self.dev_table_state.offset(),
+            TabId::DevCaches => self.dev_list_state.offset(),
             TabId::Disk => match self.disk_subview {
                 DiskSubView::Tree => self.disk_tree_table_state.offset(),
                 DiskSubView::LargeOld => self.disk_large_table_state.offset(),
-                DiskSubView::Duplicates => self.disk_dupes_list_state.offset(),
+                DiskSubView::Duplicates => {
+                    if self.focus_pane == FocusPane::Inspector {
+                        self.hygiene_list_state.offset()
+                    } else {
+                        self.disk_dupes_list_state.offset()
+                    }
+                }
             },
+            TabId::Monitor => self.monitor_table_state.offset(),
             TabId::Agents => self.agent_tree_state.get_offset(),
             TabId::JunkRadar => match self.radar_subview {
                 RadarSubView::Writers => self.radar_writers_table_state.offset(),
@@ -2450,14 +3238,17 @@ impl AppState {
             TabId::Tools => match self.tools_subview {
                 ToolsSubView::Apps => self.tools_apps_table_state.offset(),
                 ToolsSubView::Startup => self.tools_startup_table_state.offset(),
+                ToolsSubView::Optimize => self.tools_optimize_list_state.offset(),
                 ToolsSubView::Settings => self.tools_settings_list_state.offset(),
             },
             TabId::Logs => self.logs_table_state.offset(),
-            TabId::Dashboard | TabId::Monitor => 0,
+            TabId::Dashboard => 0,
         }
     }
 
     fn select_subview_index(&mut self, idx: usize) {
+        self.focus_pane = FocusPane::Master;
+        self.inspector_scroll = 0;
         match self.active_tab {
             TabId::Disk => {
                 let order = [
@@ -2485,6 +3276,7 @@ impl AppState {
                 let order = [
                     ToolsSubView::Apps,
                     ToolsSubView::Startup,
+                    ToolsSubView::Optimize,
                     ToolsSubView::Settings,
                 ];
                 if let Some(&sub) = order.get(idx) {
@@ -2504,6 +3296,7 @@ impl AppState {
     }
 
     fn set_selection_index(&mut self, index: usize) {
+        self.inspector_scroll = 0;
         match self.active_tab {
             TabId::Cleaner => {
                 let len = self.cleaner_items().len();
@@ -2519,9 +3312,9 @@ impl AppState {
             }
             TabId::Disk => {
                 let len = match self.disk_subview {
-                    DiskSubView::Tree => self.filtered_disk_children().len(),
+                    DiskSubView::Tree => self.disk_tree_selectable_len(),
                     DiskSubView::LargeOld => self.filtered_large_files().len(),
-                    DiskSubView::Duplicates => self.filtered_duplicate_groups().len(),
+                    DiskSubView::Duplicates => self.flattened_dupe_rows().len(),
                 };
                 if len > 0 {
                     self.disk_selected = index.min(len - 1);
@@ -2556,10 +3349,22 @@ impl AppState {
                         self.tools_selected = index.min(len - 1);
                     }
                 }
+                ToolsSubView::Optimize => {
+                    let len = self.filtered_optimizations().len();
+                    if len > 0 {
+                        self.tools_selected = index.min(len - 1);
+                    }
+                }
                 ToolsSubView::Settings => {
-                    self.settings_selected = index.min(4);
+                    self.settings_selected = index.min(SETTINGS_COUNT - 1);
                 }
             },
+            TabId::Monitor => {
+                let len = self.filtered_top_processes().len();
+                if len > 0 {
+                    self.monitor_selected = index.min(len - 1);
+                }
+            }
             TabId::Logs => {
                 let len = self.filtered_diagnostic_logs().len();
                 if len > 0 {
@@ -2571,6 +3376,8 @@ impl AppState {
     }
 
     fn switch_subview(&mut self, dir: isize) {
+        self.focus_pane = FocusPane::Master;
+        self.inspector_scroll = 0;
         match self.active_tab {
             TabId::Disk => {
                 let order = [
@@ -2602,6 +3409,7 @@ impl AppState {
                 let order = [
                     ToolsSubView::Apps,
                     ToolsSubView::Startup,
+                    ToolsSubView::Optimize,
                     ToolsSubView::Settings,
                 ];
                 let idx = order
@@ -2620,6 +3428,7 @@ impl AppState {
                     } else {
                         self.agent_tree_state.open(path);
                     }
+                    self.clamp_selections();
                 }
             }
             TabId::Logs => {
@@ -2637,15 +3446,77 @@ impl AppState {
 
     fn enter_current_item(&mut self) -> Vec<TuiEffect> {
         match self.active_tab {
+            TabId::Dashboard => {
+                let scan_label = tr(self.language, "status.scanning").to_string();
+                match self.dashboard_action_selected {
+                    0 => {
+                        self.start_busy(BusyOp::CleanerScan, Some(scan_label));
+                        vec![TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
+                            profile: ScanProfile::Quick,
+                            filter: None,
+                            idle_days_override: None,
+                            include_recent_projects: true,
+                        })]
+                    }
+                    1 => {
+                        self.start_busy(BusyOp::CleanerScan, Some(scan_label));
+                        vec![TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
+                            profile: ScanProfile::Dev,
+                            filter: None,
+                            idle_days_override: None,
+                            include_recent_projects: true,
+                        })]
+                    }
+                    2 => {
+                        self.active_tab = TabId::Disk;
+                        self.focus_pane = FocusPane::Master;
+                        self.inspector_scroll = 0;
+                        self.trigger_tab_scan()
+                    }
+                    3 => {
+                        self.active_tab = TabId::Agents;
+                        self.focus_pane = FocusPane::Master;
+                        self.inspector_scroll = 0;
+                        self.trigger_tab_scan()
+                    }
+                    _ => Vec::new(),
+                }
+            }
             TabId::Disk if self.disk_subview == DiskSubView::Tree => {
+                let has_parent = !self.disk_breadcrumb.is_empty();
                 let children = self.filtered_disk_children();
-                let idx = clamp_index(self.disk_selected, children.len());
-                if let Some(child) = children.get(idx)
-                    && child.is_dir
-                {
-                    let name = child.name.clone();
-                    self.disk_breadcrumb.push(name);
+                let total_len = if has_parent {
+                    children.len() + 1
+                } else {
+                    children.len()
+                };
+                let idx = clamp_index(self.disk_selected, total_len);
+                if has_parent && idx == 0 {
+                    self.disk_breadcrumb.pop();
                     self.disk_selected = 0;
+                } else {
+                    let child_idx = if has_parent { idx - 1 } else { idx };
+                    if let Some(child) = children.get(child_idx)
+                        && child.is_dir
+                    {
+                        let name = child.name.clone();
+                        self.disk_breadcrumb.push(name);
+                        self.disk_selected = 0;
+                    }
+                }
+                Vec::new()
+            }
+            TabId::Disk
+                if self.disk_subview == DiskSubView::Duplicates
+                    && self.focus_pane == FocusPane::Master =>
+            {
+                let rows = self.flattened_dupe_rows();
+                let idx = clamp_index(self.disk_selected, rows.len());
+                if let Some(DupeListRow::GroupHeader { hash_hex, .. }) = rows.get(idx) {
+                    if !self.expanded_dupe_groups.remove(hash_hex) {
+                        self.expanded_dupe_groups.insert(hash_hex.clone());
+                    }
+                    self.clamp_selections();
                 }
                 Vec::new()
             }
@@ -2655,18 +3526,62 @@ impl AppState {
             TabId::Tools if self.tools_subview == ToolsSubView::Startup => {
                 self.toggle_selected_startup()
             }
+            TabId::Tools if self.tools_subview == ToolsSubView::Optimize => {
+                self.request_apply_selected_optimization();
+                Vec::new()
+            }
             TabId::Tools if self.tools_subview == ToolsSubView::Apps => {
-                let apps = self.filtered_installed_apps();
-                let idx = clamp_index(self.tools_selected, apps.len());
-                if let Some((name, identifier)) = apps
-                    .get(idx)
-                    .map(|a| (a.name.clone(), a.identifier.clone()))
-                {
+                if let Some(app) = self.selected_installed_app().cloned() {
+                    let (matched, _) = self.correlate_app_remnants(Some(&app));
+                    let total_bytes: u64 = matched
+                        .iter()
+                        .fold(0u64, |acc, r| acc.saturating_add(r.size_bytes));
+                    let message = if matched.is_empty() {
+                        match self.language {
+                            Language::En => format!(
+                                "Scan and remove leftover remnants for `{}` ({})?",
+                                app.name, app.identifier
+                            ),
+                            Language::Vi => format!(
+                                "Quét và chuyển dữ liệu thừa của `{}` ({}) vào Thùng rác?",
+                                app.name, app.identifier
+                            ),
+                        }
+                    } else {
+                        let paths_preview: Vec<String> = matched
+                            .iter()
+                            .take(4)
+                            .map(|r| {
+                                format!("  • {} ({})", r.path.display(), format_bytes(r.size_bytes))
+                            })
+                            .collect();
+                        let extra = if matched.len() > 4 {
+                            format!("\n  ... +{} more", matched.len() - 4)
+                        } else {
+                            String::new()
+                        };
+                        match self.language {
+                            Language::En => format!(
+                                "Move {} remnant(s) ({}) for `{}` to Trash?\n{}{extra}",
+                                matched.len(),
+                                format_bytes(total_bytes),
+                                app.name,
+                                paths_preview.join("\n")
+                            ),
+                            Language::Vi => format!(
+                                "Chuyển {} mục dữ liệu thừa ({}) của `{}` vào Thùng rác?\n{}{extra}",
+                                matched.len(),
+                                format_bytes(total_bytes),
+                                app.name,
+                                paths_preview.join("\n")
+                            ),
+                        }
+                    };
                     self.confirm_modal = Some(ConfirmModal {
                         title: tr(self.language, "modal.confirm_title").to_string(),
-                        message: format!("Remove leftover remnants for `{name}`?"),
+                        message,
                         action: ConfirmAction::UninstallApp {
-                            identifier,
+                            identifier: app.identifier,
                             remnants_only: true,
                         },
                     });
@@ -2709,8 +3624,54 @@ impl AppState {
                 }
                 Vec::new()
             }
+            TabId::Disk if self.disk_subview == DiskSubView::Duplicates => {
+                if self.focus_pane == FocusPane::Inspector {
+                    let entries: Vec<PathBuf> = self
+                        .hygiene_entries()
+                        .into_iter()
+                        .map(|(_, p)| p.clone())
+                        .collect();
+                    let idx = clamp_index(self.hygiene_selected, entries.len());
+                    if let Some(path) = entries.get(idx)
+                        && !self.selected_hygiene_paths.remove(path)
+                    {
+                        self.selected_hygiene_paths.insert(path.clone());
+                    }
+                } else {
+                    let rows = self.flattened_dupe_rows();
+                    let idx = clamp_index(self.disk_selected, rows.len());
+                    if let Some(DupeListRow::FileCopy { hash_hex, path, .. }) = rows.get(idx)
+                        && !self.selected_dupe_paths.remove(path)
+                    {
+                        let unselected_in_group = self
+                            .duplicates
+                            .as_ref()
+                            .and_then(|r| r.groups.iter().find(|g| g.hash_hex == *hash_hex))
+                            .map(|g| {
+                                g.paths
+                                    .iter()
+                                    .filter(|p| !self.selected_dupe_paths.contains(*p))
+                                    .count()
+                            })
+                            .unwrap_or(0);
+                        if unselected_in_group <= 1 {
+                            self.set_banner(
+                                StatusLevel::Warning,
+                                tr(self.language, "disk.dupe_keep_one_warn"),
+                            );
+                        } else {
+                            self.selected_dupe_paths.insert(path.clone());
+                        }
+                    }
+                }
+                Vec::new()
+            }
             TabId::Tools if self.tools_subview == ToolsSubView::Startup => {
                 self.toggle_selected_startup()
+            }
+            TabId::Tools if self.tools_subview == ToolsSubView::Optimize => {
+                self.request_apply_selected_optimization();
+                Vec::new()
             }
             TabId::Tools if self.tools_subview == ToolsSubView::Settings => {
                 self.activate_selected_setting()
@@ -2745,24 +3706,162 @@ impl AppState {
         Vec::new()
     }
 
+    fn format_optimization_command_preview(
+        &self,
+        program: &str,
+        args: &[String],
+        requires_elevation: Option<&ElevationPlan>,
+    ) -> String {
+        if let Some(plan) = requires_elevation
+            && self.profile.privilege == PrivilegeLevel::User
+        {
+            return plan.display_command();
+        }
+        if args.is_empty() {
+            program.to_string()
+        } else {
+            format!("{program} {}", args.join(" "))
+        }
+    }
+
+    fn optimization_clipboard_text(&self, rec: &OptimizationRecommendation) -> String {
+        match &rec.action {
+            OptimizationAction::Command {
+                program,
+                args,
+                requires_elevation,
+            } => {
+                self.format_optimization_command_preview(program, args, requires_elevation.as_ref())
+            }
+            OptimizationAction::Advisory {
+                manual_steps,
+                docs_hint,
+            } => {
+                let mut lines: Vec<String> = manual_steps
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| format!("{}. {s}", i + 1))
+                    .collect();
+                if let Some(hint) = docs_hint {
+                    lines.push(format!("{}: {hint}", tr(self.language, "opt.docs_hint")));
+                }
+                lines.join("\n")
+            }
+        }
+    }
+
+    fn request_apply_selected_optimization(&mut self) {
+        let Some(rec) = self.selected_optimization().cloned() else {
+            self.set_banner(StatusLevel::Info, tr(self.language, "opt.no_selection"));
+            return;
+        };
+        match &rec.action {
+            OptimizationAction::Command {
+                program,
+                args,
+                requires_elevation,
+            } => {
+                let cmd_preview = self.format_optimization_command_preview(
+                    program,
+                    args,
+                    requires_elevation.as_ref(),
+                );
+                let message = format!(
+                    "{}\n\n{}: {}\n{}: {}\n{}: {}",
+                    rec.title,
+                    tr(self.language, "opt.why_it_matters"),
+                    rec.summary.why_it_matters,
+                    tr(self.language, "opt.expected_outcome"),
+                    rec.summary.expected_outcome,
+                    tr(self.language, "opt.command"),
+                    cmd_preview,
+                );
+                self.confirm_modal = Some(ConfirmModal {
+                    title: tr(self.language, "modal.confirm_opt_title").to_string(),
+                    message,
+                    action: ConfirmAction::ApplyOptimization(Box::new(rec)),
+                });
+            }
+            OptimizationAction::Advisory { .. } => {
+                let msg = tr(self.language, "opt.advisory_toast").to_string();
+                self.set_banner_only(StatusLevel::Info, msg.clone());
+                self.push_toast(StatusLevel::Info, "optimize", msg);
+            }
+        }
+    }
+
+    fn copy_selected_optimization(&mut self) -> Vec<TuiEffect> {
+        let Some(rec) = self.selected_optimization().cloned() else {
+            self.set_banner(StatusLevel::Info, tr(self.language, "opt.no_selection"));
+            return Vec::new();
+        };
+        let text = self.optimization_clipboard_text(&rec);
+        vec![TuiEffect::CopyClipboard(text)]
+    }
+
     fn activate_selected_setting(&mut self) -> Vec<TuiEffect> {
         match self.settings_selected {
             0 => {
                 self.theme_kind = next_theme(self.theme_kind);
                 self.config.theme = self.theme_kind;
+                self.config_dirty = true;
             }
             1 => {
                 self.language = next_language(self.language);
                 self.config.lang = self.language;
+                self.config_dirty = true;
             }
             2 => {
                 self.config.idle_days = match self.config.idle_days {
                     7 => 14,
                     14 => 30,
+                    30 => 60,
                     _ => 7,
                 };
+                self.config_dirty = true;
             }
-            3 | 4 => {
+            3 => {
+                self.icon_set = next_icon_set(self.icon_set);
+                self.config.icon_set = self.icon_set;
+                self.config_dirty = true;
+            }
+            4 => {
+                self.config.default_profile = match self.config.default_profile {
+                    ScanProfile::Quick => ScanProfile::Dev,
+                    ScanProfile::Dev => ScanProfile::Deep,
+                    ScanProfile::Deep => ScanProfile::Quick,
+                };
+                self.config_dirty = true;
+            }
+            5 => {
+                let cpu = self.config.runaway_cpu_percent.round() as u32;
+                self.config.runaway_cpu_percent = match cpu {
+                    70 => 80.0,
+                    80 => 90.0,
+                    90 => 95.0,
+                    _ => 70.0,
+                };
+                self.config_dirty = true;
+            }
+            6 => {
+                self.config.runaway_rss_mb = match self.config.runaway_rss_mb {
+                    1024 => 2048,
+                    2048 => 4096,
+                    4096 => 8192,
+                    _ => 1024,
+                };
+                self.config_dirty = true;
+            }
+            7 => {
+                self.config.radar_interval_minutes = match self.config.radar_interval_minutes {
+                    15 => 30,
+                    30 => 60,
+                    60 => 120,
+                    _ => 15,
+                };
+                self.config_dirty = true;
+            }
+            8 | 9 => {
                 self.set_banner(
                     StatusLevel::Info,
                     tr(self.language, "status.settings_readonly"),
@@ -2921,6 +4020,32 @@ impl AppState {
             .collect()
     }
 
+    fn selected_dupes_and_hygiene_clean_items(&self) -> Vec<CleanItem> {
+        let mut items = Vec::new();
+        if let Some(report) = &self.duplicates {
+            for g in &report.groups {
+                for p in &g.paths {
+                    if self.selected_dupe_paths.contains(p) {
+                        items.push(clean_item_from_duplicate_path(p, g.file_size, &g.hash_hex));
+                    }
+                }
+            }
+        }
+        if let Some(hyg) = &self.hygiene {
+            for p in &hyg.empty_dirs {
+                if self.selected_hygiene_paths.contains(p) {
+                    items.push(clean_item_from_hygiene_path(p, false));
+                }
+            }
+            for p in &hyg.broken_symlinks {
+                if self.selected_hygiene_paths.contains(p) {
+                    items.push(clean_item_from_hygiene_path(p, true));
+                }
+            }
+        }
+        items
+    }
+
     /// Copies `cmd` using the provided clipboard writer, falling back to an in-TUI status banner
     /// with the copyable command on headless / display-less systems.
     pub fn copy_elevation_cmd_with<F>(&mut self, cmd: &str, copier: F)
@@ -2958,15 +4083,66 @@ pub(crate) fn agent_node_or_descendant_matches(node: &AgentNode, needle: &str) -
             .any(|child| agent_node_or_descendant_matches(child, needle))
 }
 
-fn open_all_agent_tree_nodes(state: &mut TreeState<u32>, nodes: &[AgentNode], prefix: &[u32]) {
-    for node in nodes {
-        if !node.children.is_empty() {
-            let mut path = prefix.to_vec();
-            path.push(node.pid);
-            state.open(path.clone());
-            open_all_agent_tree_nodes(state, &node.children, &path);
+fn sync_agent_tree_open_state(
+    tree_state: &mut TreeState<u32>,
+    seen_paths: &mut HashSet<Vec<u32>>,
+    roots: &[AgentNode],
+) {
+    fn collect_parent_paths(
+        nodes: &[AgentNode],
+        prefix: &[u32],
+        live: &mut HashSet<Vec<u32>>,
+        ordered: &mut Vec<Vec<u32>>,
+    ) {
+        for node in nodes {
+            if !node.children.is_empty() {
+                let mut path = prefix.to_vec();
+                path.push(node.pid);
+                if live.insert(path.clone()) {
+                    ordered.push(path.clone());
+                }
+                collect_parent_paths(&node.children, &path, live, ordered);
+            }
         }
     }
+
+    let mut live_paths = HashSet::new();
+    let mut ordered_paths = Vec::new();
+    collect_parent_paths(roots, &[], &mut live_paths, &mut ordered_paths);
+    seen_paths.retain(|p| live_paths.contains(p));
+    for path in ordered_paths {
+        if seen_paths.insert(path.clone()) {
+            tree_state.open(path);
+        }
+    }
+}
+
+fn app_matches_remnant(app: &InstalledApp, remnant: &AppRemnant) -> bool {
+    let r_name = remnant.app_name.trim().to_ascii_lowercase();
+    if r_name.is_empty() {
+        return false;
+    }
+    let app_name = app.name.trim().to_ascii_lowercase();
+    let app_id = app.identifier.trim().to_ascii_lowercase();
+    if r_name == app_name || r_name == app_id {
+        return true;
+    }
+    if r_name.len() >= 3 && (app_name.contains(&r_name) || app_id.contains(&r_name)) {
+        return true;
+    }
+    if app_name.len() >= 3 && r_name.contains(&app_name) {
+        return true;
+    }
+    if app_id.len() >= 3 && r_name.contains(&app_id) {
+        return true;
+    }
+    if let Some(last_seg) = app_id.rsplit('.').next()
+        && last_seg.len() >= 3
+        && (r_name == last_seg || r_name.contains(last_seg) || last_seg.contains(&r_name))
+    {
+        return true;
+    }
+    false
 }
 
 fn push_bounded(buf: &mut Vec<u64>, val: u64, cap: usize) {
@@ -3110,6 +4286,9 @@ impl PersistentClipboard {
 pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
     let full = frame.area();
     let palette = state.palette();
+    let tier = LayoutTier::from_width(full.width);
+    state.last_layout_tier = tier;
+    state.last_terminal_width = full.width;
 
     // Paint base background
     frame.render_widget(
@@ -3117,33 +4296,43 @@ pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
         full,
     );
 
-    let outer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(8),
-            Constraint::Length(3),
-        ])
-        .split(full);
-
-    mini_hud::render_header(frame, outer[0], state);
-    state.content_area = outer[1];
+    state.tab_bar_areas.clear();
     state.list_body_area = Rect::default();
+    state.hygiene_body_area = Rect::default();
     state.subview_bar_areas.clear();
+    state.dashboard_action_areas.clear();
+    state.disk_breadcrumb_areas.clear();
 
-    match state.active_tab {
-        TabId::Dashboard => views::dashboard::render(frame, outer[1], state),
-        TabId::Cleaner => views::cleaner::render(frame, outer[1], state),
-        TabId::DevCaches => views::dev_caches::render(frame, outer[1], state),
-        TabId::Disk => views::disk::render(frame, outer[1], state),
-        TabId::Monitor => views::monitor::render(frame, outer[1], state),
-        TabId::Agents => views::agents::render(frame, outer[1], state),
-        TabId::JunkRadar => views::junk_radar::render(frame, outer[1], state),
-        TabId::Tools => views::tools::render(frame, outer[1], state),
-        TabId::Logs => views::logs::render(frame, outer[1], state),
+    if tier.is_rail() {
+        let vertical = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(4), Constraint::Length(2)])
+            .split(full);
+        let main_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(22), Constraint::Min(20)])
+            .split(vertical[0]);
+
+        mini_hud::render_left_rail(frame, main_cols[0], state);
+        state.content_area = main_cols[1];
+        render_active_tab(frame, main_cols[1], state);
+        mini_hud::render_footer(frame, vertical[1], state);
+    } else {
+        let vertical = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(2),
+                Constraint::Min(4),
+                Constraint::Length(2),
+            ])
+            .split(full);
+
+        mini_hud::render_top_header(frame, vertical[0], state);
+        state.content_area = vertical[1];
+        render_active_tab(frame, vertical[1], state);
+        mini_hud::render_footer(frame, vertical[2], state);
     }
 
-    mini_hud::render_mini_hud(frame, outer[2], state);
     modals::render_active_overlays(frame, full, state);
 
     let modal_open = state.show_help
@@ -3154,6 +4343,20 @@ pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
         toasts::render_toasts(frame, full, state);
     } else {
         state.toast_areas.clear();
+    }
+}
+
+fn render_active_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    match state.active_tab {
+        TabId::Dashboard => views::dashboard::render(frame, area, state),
+        TabId::Cleaner => views::cleaner::render(frame, area, state),
+        TabId::DevCaches => views::dev_caches::render(frame, area, state),
+        TabId::Disk => views::disk::render(frame, area, state),
+        TabId::Monitor => views::monitor::render(frame, area, state),
+        TabId::Agents => views::agents::render(frame, area, state),
+        TabId::JunkRadar => views::junk_radar::render(frame, area, state),
+        TabId::Tools => views::tools::render(frame, area, state),
+        TabId::Logs => views::logs::render(frame, area, state),
     }
 }
 
@@ -3422,6 +4625,8 @@ enum TaskKind {
     ToolsStartup,
     Uninstall,
     StartupToggle,
+    ScanOptimizations,
+    ApplyOptimization,
     SaveConfig,
 }
 
@@ -3449,6 +4654,8 @@ impl TaskKind {
             CoreCommand::ListStartup => Self::ToolsStartup,
             CoreCommand::UninstallApp { .. } => Self::Uninstall,
             CoreCommand::SetStartupEnabled { .. } => Self::StartupToggle,
+            CoreCommand::ScanOptimizations => Self::ScanOptimizations,
+            CoreCommand::ApplyOptimization { .. } => Self::ApplyOptimization,
             CoreCommand::SaveConfig(_) => Self::SaveConfig,
         }
     }
@@ -3465,6 +4672,7 @@ impl TaskKind {
                 | Self::AuditLogs
                 | Self::ToolsApps
                 | Self::ToolsStartup
+                | Self::ScanOptimizations
         )
     }
 
@@ -3485,6 +4693,8 @@ impl TaskKind {
             Self::ToolsApps => Some(BusyOp::ToolsApps),
             Self::ToolsStartup => Some(BusyOp::ToolsStartup),
             Self::Uninstall => Some(BusyOp::Uninstall),
+            Self::ScanOptimizations => Some(BusyOp::Optimizations),
+            Self::ApplyOptimization => Some(BusyOp::ApplyOptimization),
             Self::DetectPlatform
             | Self::Resources
             | Self::ElevatedAudit
@@ -3759,7 +4969,7 @@ pub async fn run_tui(
                                     if let Some(op) = kind.busy_op() {
                                         state.finish_busy(op);
                                     }
-                                    if kind == TaskKind::Clean {
+                                    if matches!(kind, TaskKind::Clean | TaskKind::ApplyOptimization) {
                                         state.handle_elevation_submit_error(&msg);
                                     }
                                     state.record_core_error(msg);
@@ -3776,7 +4986,7 @@ pub async fn run_tui(
                         {
                             let was_busy = state.is_busy;
                             state.finish_busy(op);
-                            if kind == TaskKind::Clean
+                            if matches!(kind, TaskKind::Clean | TaskKind::ApplyOptimization)
                                 && let Some(modal) = &mut state.elevation_modal
                                 && modal.submitting
                             {

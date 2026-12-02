@@ -1,0 +1,72 @@
+id = "app.cloud_office"
+name = "Cloud Storage & Office Caches"
+description = "Cache and log folders for OneDrive, Google Drive, Dropbox, and Microsoft Office (preserves all sync folders and user documents)"
+category = "App"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = [
+  "OneDrive",
+  "OneDrive.exe",
+  "onedrive",
+  "Google Drive",
+  "GoogleDriveFS.exe",
+  "Dropbox",
+  "dropbox",
+  "Dropbox.exe",
+  "Microsoft Word",
+  "Microsoft Excel",
+  "Microsoft PowerPoint",
+  "Microsoft Outlook",
+  "WINWORD.EXE",
+  "EXCEL.EXE",
+  "POWERPNT.EXE",
+  "OUTLOOK.EXE",
+]
+
+[[targets]]
+label = "OneDrive Caches & Logs"
+paths = [
+  "$XDG_CACHE_HOME/onedrive",
+  "~/Library/Caches/com.microsoft.OneDrive",
+  "~/Library/Caches/com.microsoft.OneDriveUpdater",
+  "~/Library/Logs/OneDrive",
+  "%LOCALAPPDATA%/Microsoft/OneDrive/logs",
+]
+risk = "Safe"
+notes = "Caches and logs only; synced user files are untouched"
+
+[[targets]]
+label = "Google Drive Caches & Logs"
+paths = [
+  "~/Library/Caches/com.google.drivefs",
+  "~/Library/Application Support/Google/DriveFS/Logs",
+  "%LOCALAPPDATA%/Google/DriveFS/Logs",
+]
+risk = "Safe"
+notes = "Caches and diagnostic logs only; synced Drive files are untouched"
+
+[[targets]]
+label = "Dropbox Cache & Logs"
+paths = [
+  "~/Dropbox/.dropbox.cache",
+  "~/.dropbox/logs",
+  "~/Library/Caches/com.getdropbox.dropbox",
+  "~/Library/Logs/Dropbox",
+  "%LOCALAPPDATA%/Dropbox/logs",
+]
+risk = "Safe"
+notes = "Internal Dropbox cache and logs only; synced files are untouched"
+
+[[targets]]
+label = "Microsoft Office Caches & Logs"
+paths = [
+  "~/Library/Containers/com.microsoft.Word/Data/Library/Caches",
+  "~/Library/Containers/com.microsoft.Excel/Data/Library/Caches",
+  "~/Library/Containers/com.microsoft.Powerpoint/Data/Library/Caches",
+  "~/Library/Containers/com.microsoft.Outlook/Data/Library/Caches",
+  "~/Library/Logs/Microsoft",
+  "%LOCALAPPDATA%/Microsoft/Office/16.0/OfficeFileCache",
+  "%LOCALAPPDATA%/Microsoft/Outlook/RoamCache",
+]
+risk = "Safe"
+notes = "Temporary Office/Outlook caches and logs only; documents and mail profiles are untouched"

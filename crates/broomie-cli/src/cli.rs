@@ -45,6 +45,10 @@ pub enum Commands {
     Startup(StartupArgs),
     /// List installed apps/remnants or uninstall an application and its leftovers
     Uninstall(UninstallArgs),
+    /// Scan for host-specific system optimizations or apply a recommendation
+    Optimize(OptimizeArgs),
+    /// Show recent cleaning and optimization audit history
+    History(HistoryArgs),
     /// Run the read-only MCP server over stdio (JSON-RPC 2.0)
     Mcp,
     /// Generate shell completion scripts
@@ -306,6 +310,52 @@ pub struct UninstallArgs {
     /// Skip interactive confirmation prompt
     #[arg(short = 'y', long)]
     pub yes: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct OptimizeArgs {
+    /// Output machine-readable JSON when scanning recommendations
+    #[arg(long)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub command: Option<OptimizeSubcommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OptimizeSubcommand {
+    /// Apply a detected optimization recommendation by ID after reviewing its 4-part summary
+    Apply(OptimizeApplyArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct OptimizeApplyArgs {
+    /// Optimization recommendation ID (e.g., opt.storage.fstrim_now)
+    pub id: String,
+    /// Simulate applying the optimization without executing commands
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Authenticate for elevated administrator actions when required
+    #[arg(long)]
+    pub elevate: bool,
+    /// Read the admin password from stdin (requires -y/--yes unless --dry-run)
+    #[arg(long)]
+    pub password_stdin: bool,
+    /// Skip interactive confirmation prompt
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HistoryArgs {
+    /// Maximum number of audit log entries to display (clamped to 1..=500)
+    #[arg(long, default_value_t = 30)]
+    pub limit: usize,
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,

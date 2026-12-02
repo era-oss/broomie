@@ -81,6 +81,15 @@ impl CleanerModule for JvmMobileDevCleaner {
                 notes: None,
             },
             DevTargetSpec {
+                label: "Xcode iOS DeviceSupport",
+                env_overrides: &[],
+                templates: &["~/Library/Developer/Xcode/iOS DeviceSupport"],
+                risk: RiskLevel::Moderate,
+                notes: Some(
+                    "iOS device debug symbol caches; re-extracted automatically when connecting a device",
+                ),
+            },
+            DevTargetSpec {
                 label: "CocoaPods Cache",
                 env_overrides: &[],
                 templates: &["~/Library/Caches/CocoaPods"],

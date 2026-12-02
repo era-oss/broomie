@@ -1,0 +1,854 @@
+use std::sync::Arc;
+
+use broomie_core::optimizer::{
+    OptimizationAction, OptimizationCategory, OptimizationOutcome, OptimizationRecommendation,
+    OptimizationRegistry, OptimizationRisk, OptimizationRule, OptimizationSeverity,
+    OptimizationSummary, OptimizeContext, detect_vm_hypervisor_from_strings, has_journald_size_cap,
+    parse_btrfs_mounts_missing_discard, parse_btrfs_usage_bytes, parse_defaults_bool,
+    parse_fstrim_timer_needs_enable, parse_luks_missing_discard, parse_plist_launch_program,
+    parse_windows_trim_disabled, should_recommend_btrfs_balance,
+};
+use broomie_core::platform::{
+    ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, LinuxDistro,
+    MockElevationRunner, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
+};
+use broomie_core::storage::StorageDb;
+use broomie_core::{
+    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, MockCoreBackend,
+    RealCoreBackend,
+};
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+fn linux_profile(privilege: PrivilegeLevel) -> PlatformProfile {
+    PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "opt-test".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: vec![ElevationTool::Pkexec, ElevationTool::Sudo],
+    }
+}
+
+fn macos_profile() -> PlatformProfile {
+    PlatformProfile {
+        os: OsKind::MacOs {
+            version: "15.2".to_string(),
+        },
+        arch: "aarch64".to_string(),
+        hostname: "mac-test".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: Some("Aqua".to_string()),
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: vec![ElevationTool::Osascript, ElevationTool::Sudo],
+    }
+}
+
+fn windows_profile() -> PlatformProfile {
+    PlatformProfile {
+        os: OsKind::Windows {
+            build: "26100".to_string(),
+        },
+        arch: "x86_64".to_string(),
+        hostname: "win-test".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: Some("WindowsExplorer".to_string()),
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: vec![ElevationTool::WindowsUac],
+    }
+}
+
+#[allow(clippy::expect_used)]
+async fn dispatch(backend: &dyn CoreBackend, cmd: CoreCommand) -> Vec<CoreEvent> {
+    let (tx, mut rx) = mpsc::channel(32);
+    backend
+        .execute(cmd, tx, CancellationToken::new())
+        .await
+        .expect("backend command should succeed");
+    let mut out = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        out.push(ev);
+    }
+    out
+}
+
+#[test]
+fn parse_btrfs_mounts_missing_discard_filters_accurately() {
+    let proc_mounts = "\
+/dev/mapper/cryptroot / btrfs rw,noatime,compress=zstd:3,ssd,space_cache=v2,subvol=/@ 0 0
+/dev/mapper/cryptroot /home btrfs rw,noatime,discard=async,subvol=/@home 0 0
+/dev/sdb1 /mnt/data btrfs rw,relatime,discard 0 0
+/dev/sdc1 /mnt/ro btrfs ro,relatime 0 0
+/dev/sdd1 /mnt/space\\040dir btrfs rw,relatime 0 0
+/dev/nvme0n1p1 /boot vfat rw,relatime 0 0
+";
+
+    let missing = parse_btrfs_mounts_missing_discard(proc_mounts);
+    assert_eq!(missing.len(), 3);
+    assert_eq!(missing[0].mount_point, "/");
+    assert_eq!(missing[1].mount_point, "/mnt/data");
+    assert_eq!(missing[2].mount_point, "/mnt/space dir");
+}
+
+#[test]
+fn parse_luks_missing_discard_handles_cmdline_and_crypttab() {
+    let mounts = "/dev/mapper/cryptroot / btrfs rw,noatime 0 0\n";
+
+    // Arch cryptdevice without :allow-discards
+    let missing_arch = parse_luks_missing_discard(
+        mounts,
+        "quiet rw cryptdevice=UUID=aaaa-bbbb:cryptroot root=/dev/mapper/cryptroot",
+        None,
+    );
+    assert_eq!(missing_arch.len(), 1);
+    assert_eq!(missing_arch[0].mapper_name, "cryptroot");
+
+    // Arch cryptdevice with :allow-discards
+    let ok_arch = parse_luks_missing_discard(
+        mounts,
+        "quiet rw cryptdevice=UUID=aaaa-bbbb:cryptroot:allow-discards root=/dev/mapper/cryptroot",
+        None,
+    );
+    assert!(ok_arch.is_empty());
+
+    // systemd initrd without discard
+    let missing_sd = parse_luks_missing_discard(
+        mounts,
+        "rd.luks.name=aaaa-bbbb=cryptroot root=/dev/mapper/cryptroot",
+        None,
+    );
+    assert_eq!(missing_sd.len(), 1);
+
+    // systemd initrd with rd.luks.options=discard
+    let ok_sd = parse_luks_missing_discard(
+        mounts,
+        "rd.luks.name=aaaa-bbbb=cryptroot rd.luks.options=discard root=/dev/mapper/cryptroot",
+        None,
+    );
+    assert!(ok_sd.is_empty());
+
+    // /etc/crypttab missing discard vs enabled
+    let crypttab_missing = "# comment\ncryptroot UUID=aaaa-bbbb none luks\n";
+    assert_eq!(
+        parse_luks_missing_discard(mounts, "", Some(crypttab_missing)).len(),
+        1
+    );
+
+    let crypttab_ok = "cryptroot UUID=aaaa-bbbb none luks,discard\n";
+    assert!(parse_luks_missing_discard(mounts, "", Some(crypttab_ok)).is_empty());
+}
+
+#[test]
+fn parse_btrfs_usage_bytes_detects_healthy_low_unalloc_and_fragmented() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    // 1. Healthy: 500 GiB total, 200 GiB allocated, 300 GiB unallocated (60%), 180 GiB used
+    let healthy_out = format!(
+        "\
+Overall:
+    Device size:                  {}
+    Device allocated:             {}
+    Device unallocated:           {}
+    Device missing:                         0
+    Used:                         {}
+
+Data,single: Size:{}, Used:{}
+Metadata,DUP: Size:{}, Used:{}
+",
+        500 * GIB,
+        200 * GIB,
+        300 * GIB,
+        180 * GIB,
+        190 * GIB,
+        175 * GIB,
+        5 * GIB,
+        2 * GIB
+    );
+    let healthy = parse_btrfs_usage_bytes(&healthy_out).expect("parse healthy btrfs");
+    assert_eq!(healthy.device_size_bytes, 500 * GIB);
+    assert_eq!(healthy.used_bytes, 180 * GIB);
+    assert!(!should_recommend_btrfs_balance(&healthy));
+
+    // 2. Low unallocated ratio (< 15%): 500 GiB total, 450 GiB allocated, 50 GiB unallocated (10%)
+    let low_ratio_out = format!(
+        "\
+Overall:
+    Device size:                  {}
+    Device allocated:             {}
+    Device unallocated:           {}
+    Used:                         {}
+",
+        500 * GIB,
+        450 * GIB,
+        50 * GIB,
+        420 * GIB
+    );
+    let low_ratio = parse_btrfs_usage_bytes(&low_ratio_out).expect("parse low ratio btrfs");
+    assert!(should_recommend_btrfs_balance(&low_ratio));
+
+    // 3. Low absolute unallocated (< 10 GiB even if > 15%): 20 GiB total, 8 GiB unallocated (40%)
+    let low_abs_out = format!(
+        "\
+Overall:
+    Device size:                  {}
+    Device allocated:             {}
+    Device unallocated:           {}
+    Used:                         {}
+",
+        20 * GIB,
+        12 * GIB,
+        8 * GIB,
+        11 * GIB
+    );
+    let low_abs = parse_btrfs_usage_bytes(&low_abs_out).expect("parse low abs btrfs");
+    assert!(should_recommend_btrfs_balance(&low_abs));
+
+    // 4. Fragmented (>= 64 GiB unused overhead AND >= 20% overhead, even with > 15% unallocated):
+    // 500 GiB total, 300 GiB allocated, 200 GiB unallocated (40%), 180 GiB used -> 120 GiB overhead (40%)
+    let frag_out = format!(
+        "\
+Overall:
+    Device size:                  {}
+    Device allocated:             {}
+    Device unallocated:           {}
+    Used:                         {}
+",
+        500 * GIB,
+        300 * GIB,
+        200 * GIB,
+        180 * GIB
+    );
+    let frag = parse_btrfs_usage_bytes(&frag_out).expect("parse fragmented btrfs");
+    assert!(should_recommend_btrfs_balance(&frag));
+}
+
+#[test]
+fn journald_cap_windows_trim_vm_and_macos_parsers() {
+    // journald SystemMaxUse
+    assert!(!has_journald_size_cap(&[
+        "[Journal]\n#SystemMaxUse=\n#Storage=persistent\n"
+    ]));
+    assert!(!has_journald_size_cap(&[
+        "[Journal]\nSystemMaxUse=   # empty\n"
+    ]));
+    assert!(!has_journald_size_cap(&[
+        "[OtherSection]\nSystemMaxUse=500M\n"
+    ]));
+    assert!(has_journald_size_cap(&[
+        "[Journal]\n#SystemMaxUse=\n",
+        "[Journal]\nSystemMaxUse=500M\n",
+    ]));
+
+    // Windows fsutil DisableDeleteNotify
+    assert_eq!(
+        parse_windows_trim_disabled("DisableDeleteNotify = 0\n"),
+        Some(false)
+    );
+    assert_eq!(
+        parse_windows_trim_disabled(
+            "NTFS DisableDeleteNotify = 0  (Allows TRIM operations)\n\
+             ReFS DisableDeleteNotify = 0  (Allows TRIM operations)\n"
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        parse_windows_trim_disabled("NTFS DisableDeleteNotify = 0\nReFS DisableDeleteNotify = 1\n"),
+        Some(true)
+    );
+    assert_eq!(parse_windows_trim_disabled("unrecognized output"), None);
+
+    // VM hypervisor detection
+    assert_eq!(
+        detect_vm_hypervisor_from_strings(
+            Some("Standard PC (Q35 + ICH9, 2009)"),
+            Some("QEMU"),
+            None
+        ),
+        Some("QEMU/KVM".to_string())
+    );
+    assert_eq!(
+        detect_vm_hypervisor_from_strings(Some("Proxmox VE"), Some("QEMU"), Some("kvm")),
+        Some("Proxmox / QEMU-KVM".to_string())
+    );
+    assert_eq!(
+        detect_vm_hypervisor_from_strings(Some("VMware Virtual Platform"), None, None),
+        Some("VMware".to_string())
+    );
+    assert_eq!(
+        detect_vm_hypervisor_from_strings(Some("VirtualBox"), Some("innotek GmbH"), None),
+        Some("VirtualBox".to_string())
+    );
+    assert_eq!(
+        detect_vm_hypervisor_from_strings(Some("ThinkPad X1 Carbon"), Some("LENOVO"), Some("none")),
+        None
+    );
+
+    // Misc parsers
+    assert!(parse_fstrim_timer_needs_enable("disabled\n"));
+    assert!(!parse_fstrim_timer_needs_enable("enabled\n"));
+    assert_eq!(parse_defaults_bool("1\n"), Some(true));
+    assert_eq!(parse_defaults_bool("0\n"), Some(false));
+
+    let plist = r#"
+    <plist version="1.0">
+    <dict>
+        <key>Label</key><string>com.example.helper</string>
+        <key>ProgramArguments</key>
+        <array>
+            <string>/Applications/MissingApp.app/Contents/MacOS/helper</string>
+            <string>--daemon</string>
+        </array>
+    </dict>
+    </plist>
+    "#;
+    assert_eq!(
+        parse_plist_launch_program(plist).as_deref(),
+        Some("/Applications/MissingApp.app/Contents/MacOS/helper")
+    );
+}
+
+struct DummyRule;
+
+impl OptimizationRule for DummyRule {
+    fn id(&self) -> &'static str {
+        "opt.custom.dummy"
+    }
+
+    fn is_supported(&self, _profile: &PlatformProfile) -> bool {
+        true
+    }
+
+    fn inspect(&self, _ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        vec![OptimizationRecommendation {
+            id: self.id().to_string(),
+            title: "Dummy custom rule".to_string(),
+            category: OptimizationCategory::Developer,
+            severity: OptimizationSeverity::Info,
+            risk: OptimizationRisk::Safe,
+            summary: OptimizationSummary {
+                root_cause: "Custom check triggered".to_string(),
+                evidence: vec!["metric=42".to_string()],
+                why_it_matters: "Demonstrates plugin extensibility".to_string(),
+                expected_outcome: "Completes cleanly".to_string(),
+                rollback_note: None,
+            },
+            action: OptimizationAction::Advisory {
+                manual_steps: vec!["No-op".to_string()],
+                docs_hint: None,
+            },
+            reversible: true,
+        }]
+    }
+}
+
+#[test]
+fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let builtins = OptimizationRegistry::with_builtins();
+
+    let linux_prof = linux_profile(PrivilegeLevel::User);
+    let mac_prof = macos_profile();
+    let win_prof = windows_profile();
+
+    assert_eq!(
+        builtins
+            .rules()
+            .iter()
+            .filter(|r| r.is_supported(&linux_prof))
+            .count(),
+        7
+    );
+    assert_eq!(
+        builtins
+            .rules()
+            .iter()
+            .filter(|r| r.is_supported(&mac_prof))
+            .count(),
+        3
+    );
+    assert_eq!(
+        builtins
+            .rules()
+            .iter()
+            .filter(|r| r.is_supported(&win_prof))
+            .count(),
+        1
+    );
+
+    let mut custom_reg = OptimizationRegistry::new();
+    custom_reg.register(Box::new(DummyRule));
+    let ctx = OptimizeContext {
+        profile: &linux_prof,
+        paths: &paths,
+    };
+    let report = custom_reg.scan(&ctx);
+    assert_eq!(report.scanned_rules, 1);
+    assert_eq!(report.recommendations.len(), 1);
+    assert_eq!(report.recommendations[0].id, "opt.custom.dummy");
+}
+
+#[tokio::test]
+async fn mock_core_backend_scan_and_apply_optimizations() {
+    let secret = "mock-opt-secret";
+    let mock = MockCoreBackend::new().with_elevation_password(secret);
+
+    let scan_evs = dispatch(&mock, CoreCommand::ScanOptimizations).await;
+    let report = match scan_evs.as_slice() {
+        [CoreEvent::OptimizationsReady(r)] => r,
+        other => panic!("unexpected scan events: {other:?}"),
+    };
+    assert_eq!(report.recommendations.len(), 3);
+    for rec in &report.recommendations {
+        assert!(!rec.summary.root_cause.is_empty());
+        assert!(!rec.summary.evidence.is_empty());
+        assert!(!rec.summary.why_it_matters.is_empty());
+        assert!(!rec.summary.expected_outcome.is_empty());
+    }
+
+    let elevated_rec = report
+        .recommendations
+        .iter()
+        .find(|r| {
+            matches!(
+                &r.action,
+                OptimizationAction::Command {
+                    requires_elevation: Some(_),
+                    ..
+                }
+            )
+        })
+        .cloned()
+        .expect("elevated rec");
+    let user_rec = report
+        .recommendations
+        .iter()
+        .find(|r| {
+            matches!(
+                &r.action,
+                OptimizationAction::Command {
+                    requires_elevation: None,
+                    ..
+                }
+            )
+        })
+        .cloned()
+        .expect("user rec");
+    let advisory_rec = report
+        .recommendations
+        .iter()
+        .find(|r| matches!(&r.action, OptimizationAction::Advisory { .. }))
+        .cloned()
+        .expect("advisory rec");
+
+    // 1. Advisory returns Attention without needing auth
+    let adv_evs = dispatch(
+        &mock,
+        CoreCommand::ApplyOptimization {
+            recommendation: advisory_rec,
+            dry_run: false,
+            credential: ElevationCredential::NativePrompt,
+        },
+    )
+    .await;
+    assert!(matches!(
+        adv_evs.as_slice(),
+        [CoreEvent::OptimizationApplied(r)] if r.outcome == OptimizationOutcome::Attention
+    ));
+
+    // 2. DryRun returns DryRun without validating password
+    let dry_evs = dispatch(
+        &mock,
+        CoreCommand::ApplyOptimization {
+            recommendation: elevated_rec.clone(),
+            dry_run: true,
+            credential: ElevationCredential::Password(ElevationPassword::new("wrong".to_string())),
+        },
+    )
+    .await;
+    assert!(matches!(
+        dry_evs.as_slice(),
+        [CoreEvent::OptimizationApplied(r)] if r.outcome == OptimizationOutcome::DryRun && r.dry_run
+    ));
+
+    // 3. Wrong password emits ElevationAuthFailed and returns Err(ElevationAuthFailed)
+    let (tx_bad, mut rx_bad) = mpsc::channel(16);
+    let err = mock
+        .execute(
+            CoreCommand::ApplyOptimization {
+                recommendation: elevated_rec.clone(),
+                dry_run: false,
+                credential: ElevationCredential::Password(ElevationPassword::new(
+                    "wrong".to_string(),
+                )),
+            },
+            tx_bad,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("wrong password must fail");
+    assert!(matches!(err, BroomieError::ElevationAuthFailed(_)));
+    assert!(matches!(
+        rx_bad.try_recv().ok(),
+        Some(CoreEvent::ElevationAuthFailed(_))
+    ));
+
+    // 4. Right password succeeds and records Optimize audit entry
+    let ok_elev_evs = dispatch(
+        &mock,
+        CoreCommand::ApplyOptimization {
+            recommendation: elevated_rec,
+            dry_run: false,
+            credential: ElevationCredential::Password(ElevationPassword::new(secret.to_string())),
+        },
+    )
+    .await;
+    assert!(matches!(
+        ok_elev_evs.as_slice(),
+        [CoreEvent::OptimizationApplied(r)] if r.outcome == OptimizationOutcome::Applied && !r.dry_run
+    ));
+
+    // 5. Non-elevated command succeeds directly
+    let ok_user_evs = dispatch(
+        &mock,
+        CoreCommand::ApplyOptimization {
+            recommendation: user_rec,
+            dry_run: false,
+            credential: ElevationCredential::NativePrompt,
+        },
+    )
+    .await;
+    assert!(matches!(
+        ok_user_evs.as_slice(),
+        [CoreEvent::OptimizationApplied(r)] if r.outcome == OptimizationOutcome::Applied
+    ));
+
+    // Audit log contains Optimize entries and zero secret leakage
+    let audit_evs = dispatch(&mock, CoreCommand::ListAuditLogs { limit: 10 }).await;
+    let logs = match audit_evs.as_slice() {
+        [CoreEvent::AuditLogsReady(logs)] => logs,
+        other => panic!("unexpected audit events: {other:?}"),
+    };
+    assert!(
+        logs.iter()
+            .any(|l| l.deletion_mode == "Optimize" && l.outcome == "Applied")
+    );
+    assert!(
+        logs.iter()
+            .any(|l| l.deletion_mode == "Optimize" && l.outcome == "DryRun")
+    );
+    assert!(logs.iter().all(|l| {
+        !l.path.contains(secret) && l.error_msg.as_deref().is_none_or(|m| !m.contains(secret))
+    }));
+}
+
+#[tokio::test]
+async fn real_core_backend_apply_optimization_with_mock_elevation_runner_and_read_only() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let profile = linux_profile(PrivilegeLevel::User);
+    let db = StorageDb::open_in_memory().expect("in-memory db");
+    let secret = "super-secret-opt-pw";
+    let runner = Arc::new(MockElevationRunner::new().with_expected_password(secret));
+
+    let backend = RealCoreBackend::with_context(
+        profile.clone(),
+        paths.clone(),
+        BroomieConfig::default(),
+        Some(db),
+    )
+    .expect("backend")
+    .with_elevation_runner(runner.clone());
+
+    let elevated_rec = OptimizationRecommendation {
+        id: "opt.storage.fstrim_now".to_string(),
+        title: "Run fstrim -av".to_string(),
+        category: OptimizationCategory::Storage,
+        severity: OptimizationSeverity::Warning,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: "Unused blocks".to_string(),
+            evidence: vec!["/dev/sda discard_max_bytes=4096".to_string()],
+            why_it_matters: "Reclaim thin pool blocks".to_string(),
+            expected_outcome: "Runs fstrim -av".to_string(),
+            rollback_note: None,
+        },
+        action: OptimizationAction::Command {
+            program: "fstrim".to_string(),
+            args: vec!["-av".to_string()],
+            requires_elevation: ElevationPlan::for_command(
+                &profile,
+                "fstrim",
+                &["-av"],
+                "Run fstrim -av",
+            ),
+        },
+        reversible: false,
+    };
+
+    let advisory_rec = OptimizationRecommendation {
+        id: "opt.storage.vm_discard_advisory".to_string(),
+        title: "VM Discard Advisory".to_string(),
+        category: OptimizationCategory::Virtualization,
+        severity: OptimizationSeverity::Critical,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: "VM guest".to_string(),
+            evidence: vec!["QEMU".to_string()],
+            why_it_matters: "Thin pool io-error".to_string(),
+            expected_outcome: "Enable discard=on".to_string(),
+            rollback_note: None,
+        },
+        action: OptimizationAction::Advisory {
+            manual_steps: vec!["Enable discard=on in Proxmox".to_string()],
+            docs_hint: None,
+        },
+        reversible: true,
+    };
+
+    // JSON serialization of ApplyOptimization omits password
+    let cmd_json = serde_json::to_string(&CoreCommand::ApplyOptimization {
+        recommendation: elevated_rec.clone(),
+        dry_run: false,
+        credential: ElevationCredential::Password(ElevationPassword::new(secret.to_string())),
+    })
+    .expect("serialize ApplyOptimization");
+    assert!(!cmd_json.contains(secret));
+
+    // 1. Dry-run skips auth and execution, records DryRun audit
+    let dry_evs = dispatch(
+        &backend,
+        CoreCommand::ApplyOptimization {
+            recommendation: elevated_rec.clone(),
+            dry_run: true,
+            credential: ElevationCredential::Password(ElevationPassword::new("bad".to_string())),
+        },
+    )
+    .await;
+    assert!(matches!(
+        dry_evs.as_slice(),
+        [CoreEvent::OptimizationApplied(r)] if r.outcome == OptimizationOutcome::DryRun && r.dry_run
+    ));
+    assert_eq!(runner.validate_calls(), 0);
+    assert!(runner.executed_commands().is_empty());
+
+    // 2. Advisory returns Attention without auth or execution
+    let adv_evs = dispatch(
+        &backend,
+        CoreCommand::ApplyOptimization {
+            recommendation: advisory_rec,
+            dry_run: false,
+            credential: ElevationCredential::NativePrompt,
+        },
+    )
+    .await;
+    assert!(matches!(
+        adv_evs.as_slice(),
+        [CoreEvent::OptimizationApplied(r)] if r.outcome == OptimizationOutcome::Attention
+    ));
+    assert_eq!(runner.validate_calls(), 0);
+    assert!(runner.executed_commands().is_empty());
+
+    // 3. Wrong password returns ElevationAuthFailed, 1 validate call, 0 exec calls
+    let (tx_bad, mut rx_bad) = mpsc::channel(16);
+    let bad_res = backend
+        .execute(
+            CoreCommand::ApplyOptimization {
+                recommendation: elevated_rec.clone(),
+                dry_run: false,
+                credential: ElevationCredential::Password(ElevationPassword::new(
+                    "wrong-pw".to_string(),
+                )),
+            },
+            tx_bad,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("wrong password must fail");
+    assert!(matches!(bad_res, BroomieError::ElevationAuthFailed(_)));
+    assert!(matches!(
+        rx_bad.try_recv().ok(),
+        Some(CoreEvent::ElevationAuthFailed(_))
+    ));
+    assert_eq!(runner.validate_calls(), 1);
+    assert!(runner.executed_commands().is_empty());
+
+    // 4. Right password executes elevated command and writes SQLite audit log
+    let ok_evs = dispatch(
+        &backend,
+        CoreCommand::ApplyOptimization {
+            recommendation: elevated_rec.clone(),
+            dry_run: false,
+            credential: ElevationCredential::Password(ElevationPassword::new(secret.to_string())),
+        },
+    )
+    .await;
+    assert!(matches!(
+        ok_evs.as_slice(),
+        [CoreEvent::OptimizationApplied(r)] if r.outcome == OptimizationOutcome::Applied && !r.dry_run
+    ));
+    assert_eq!(runner.validate_calls(), 2);
+    assert_eq!(
+        runner.executed_commands(),
+        vec![(
+            "sudo".to_string(),
+            vec![
+                "-S".to_string(),
+                "-p".to_string(),
+                String::new(),
+                "--".to_string(),
+                "fstrim".to_string(),
+                "-av".to_string()
+            ]
+        )]
+    );
+
+    let logs = backend
+        .storage()
+        .expect("storage")
+        .list_audit_logs(10)
+        .expect("list audit logs");
+    assert!(logs.iter().any(|l| {
+        l.cleaner_id == "opt.storage.fstrim_now"
+            && l.deletion_mode == "Optimize"
+            && l.outcome == "Applied"
+    }));
+    assert!(logs.iter().any(|l| {
+        l.cleaner_id == "opt.storage.fstrim_now"
+            && l.deletion_mode == "Optimize"
+            && l.outcome == "DryRun"
+    }));
+    assert!(logs.iter().all(|l| {
+        !l.path.contains(secret) && l.error_msg.as_deref().is_none_or(|m| !m.contains(secret))
+    }));
+
+    // 5. Read-only backend allows ScanOptimizations but refuses ApplyOptimization
+    let ro_backend = RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), None)
+        .expect("ro backend")
+        .with_read_only(true);
+    let ro_scan = dispatch(&ro_backend, CoreCommand::ScanOptimizations).await;
+    assert!(matches!(
+        ro_scan.as_slice(),
+        [CoreEvent::OptimizationsReady(r)] if r.scanned_rules == 7
+    ));
+
+    let (tx_ro, _rx_ro) = mpsc::channel(8);
+    let ro_err = ro_backend
+        .execute(
+            CoreCommand::ApplyOptimization {
+                recommendation: elevated_rec,
+                dry_run: false,
+                credential: ElevationCredential::NativePrompt,
+            },
+            tx_ro,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("read_only backend must reject ApplyOptimization");
+    assert!(ro_err.to_string().contains("read-only"));
+}
+
+#[tokio::test]
+async fn real_core_backend_non_elevated_command_and_failure_audit() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let profile = linux_profile(PrivilegeLevel::User);
+    let db = StorageDb::open_in_memory().expect("in-memory db");
+    let backend = RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), Some(db))
+        .expect("backend");
+
+    // Non-elevated NUL-byte command returns Failed without crashing and writes audit log
+    let nul_rec = OptimizationRecommendation {
+        id: "opt.test.nul".to_string(),
+        title: "Invalid NUL command".to_string(),
+        category: OptimizationCategory::System,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: "test".to_string(),
+            evidence: vec!["test".to_string()],
+            why_it_matters: "test".to_string(),
+            expected_outcome: "test".to_string(),
+            rollback_note: None,
+        },
+        action: OptimizationAction::Command {
+            program: "echo".to_string(),
+            args: vec!["bad\0arg".to_string()],
+            requires_elevation: None,
+        },
+        reversible: true,
+    };
+
+    let nul_evs = dispatch(
+        &backend,
+        CoreCommand::ApplyOptimization {
+            recommendation: nul_rec,
+            dry_run: false,
+            credential: ElevationCredential::NativePrompt,
+        },
+    )
+    .await;
+    assert!(matches!(
+        nul_evs.as_slice(),
+        [CoreEvent::OptimizationApplied(r)] if r.outcome == OptimizationOutcome::Failed
+    ));
+
+    // Missing binary returns Failed and records audit
+    let missing_rec = OptimizationRecommendation {
+        id: "opt.test.missing_bin".to_string(),
+        title: "Missing binary".to_string(),
+        category: OptimizationCategory::System,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: "test".to_string(),
+            evidence: vec!["test".to_string()],
+            why_it_matters: "test".to_string(),
+            expected_outcome: "test".to_string(),
+            rollback_note: None,
+        },
+        action: OptimizationAction::Command {
+            program: "broomie-nonexistent-opt-binary-xyz".to_string(),
+            args: Vec::new(),
+            requires_elevation: None,
+        },
+        reversible: true,
+    };
+
+    let missing_evs = dispatch(
+        &backend,
+        CoreCommand::ApplyOptimization {
+            recommendation: missing_rec,
+            dry_run: false,
+            credential: ElevationCredential::NativePrompt,
+        },
+    )
+    .await;
+    assert!(matches!(
+        missing_evs.as_slice(),
+        [CoreEvent::OptimizationApplied(r)] if r.outcome == OptimizationOutcome::Failed
+    ));
+
+    let logs = backend
+        .storage()
+        .expect("storage")
+        .list_audit_logs(10)
+        .expect("audit logs");
+    assert_eq!(logs.len(), 2);
+    assert!(
+        logs.iter()
+            .all(|l| l.deletion_mode == "Optimize" && l.outcome == "Failed")
+    );
+}

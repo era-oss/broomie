@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 
-use crate::app::{AppState, DiskSubView, TabId};
+use crate::app::{AppState, DiskSubView, TabId, ToolsSubView};
 
 /// Semantic actions driving the Elm/TEA update loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,8 +39,12 @@ pub enum Action {
     Quit,
     CycleTheme,
     CycleLanguage,
+    CycleIconSet,
+    ToggleFocusPane,
+    SortProcesses,
     CycleLogFilter,
     CopyBugReport,
+    CopyOptimizationCmd,
     ClearDiagnosticLogs,
     DismissToasts,
     CycleLargeThreshold,
@@ -166,8 +170,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('8') => Action::SelectTab(TabId::Tools),
         KeyCode::Char('9') => Action::SelectTab(TabId::Logs),
 
-        KeyCode::Up | KeyCode::Char('k') if state.active_tab != TabId::Agents => Action::MoveUp,
-        KeyCode::Up => Action::MoveUp,
+        KeyCode::Up | KeyCode::Char('k') => Action::MoveUp,
         KeyCode::Down | KeyCode::Char('j') => Action::MoveDown,
         KeyCode::Left | KeyCode::Char('h') => Action::MoveLeft,
         KeyCode::Right | KeyCode::Char('l') => Action::MoveRight,
@@ -176,13 +179,23 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Esc => Action::Cancel,
         KeyCode::Char(' ') => Action::ToggleSelect,
 
-        KeyCode::Char('a') => Action::SelectSafe,
+        KeyCode::Char('a') => {
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Optimize {
+                Action::EnterItem
+            } else {
+                Action::SelectSafe
+            }
+        }
         KeyCode::Char('s') | KeyCode::Char('r') => Action::TriggerScan,
         KeyCode::Char('c') => Action::TriggerClean,
         KeyCode::Char('e') => Action::OpenElevationModal,
         KeyCode::Char('y') => {
             if state.active_tab == TabId::Logs {
                 Action::CopyBugReport
+            } else if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Optimize
+            {
+                Action::CopyOptimizationCmd
             } else {
                 Action::CopyElevationCmd
             }
@@ -195,23 +208,21 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         {
             Action::CycleLargeThreshold
         }
-        KeyCode::Char('t') => {
-            if state.active_tab == TabId::JunkRadar {
-                Action::TakeSnapshot
-            } else {
-                Action::CycleTheme
-            }
-        }
+        KeyCode::Char('t') => Action::CycleTheme,
         KeyCode::Char('L') => Action::CycleLanguage,
+        KeyCode::Char('I') => Action::CycleIconSet,
+        KeyCode::Char('w') => Action::ToggleFocusPane,
         KeyCode::Char('S') => Action::SaveConfig,
+        KeyCode::Char('o') if state.active_tab == TabId::Monitor => Action::SortProcesses,
 
-        // Agents-specific keys (`k` graceful reap, `K` force tree kill, `z` zombie parent, `R` reap all orphans)
-        KeyCode::Char('k') if state.active_tab == TabId::Agents => Action::ReapSelected,
-        KeyCode::Char('K') if state.active_tab == TabId::Agents => Action::ForceTreeKill,
+        // Agents-specific keys (`x` graceful reap, `X` force tree kill, `z` zombie parent, `R` reap all orphans)
+        KeyCode::Char('x') if state.active_tab == TabId::Agents => Action::ReapSelected,
+        KeyCode::Char('X') if state.active_tab == TabId::Agents => Action::ForceTreeKill,
         KeyCode::Char('z') if state.active_tab == TabId::Agents => Action::ReapParent,
         KeyCode::Char('R') if state.active_tab == TabId::Agents => Action::ReapAllOrphans,
 
-        // Junk Radar timer controls (`i` install background timer, `u` uninstall)
+        // Junk Radar snapshot & timer controls (`n` snapshot, `i` install timer, `u` uninstall)
+        KeyCode::Char('n') if state.active_tab == TabId::JunkRadar => Action::TakeSnapshot,
         KeyCode::Char('i') if state.active_tab == TabId::JunkRadar => Action::InstallRadarTimer,
         KeyCode::Char('u') if state.active_tab == TabId::JunkRadar => Action::UninstallRadarTimer,
 

@@ -1,0 +1,22 @@
+id = "agent.devin"
+name = "Devin CLI Caches & Temp Logs"
+description = "Devin cache and temporary logs only (strictly preserves ~/.local/share/devin/cli/sessions.db)"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["devin"]
+
+[[targets]]
+label = "Devin Cache & Temp Logs"
+paths = [
+  "~/.local/share/devin/cache",
+  "$XDG_DATA_HOME/devin/cache",
+  "~/.local/share/devin/logs",
+  "$XDG_DATA_HOME/devin/logs",
+  "~/.local/share/devin/tmp",
+  "$XDG_DATA_HOME/devin/tmp",
+  "$XDG_CACHE_HOME/devin",
+  "~/.cache/devin",
+]
+risk = "Safe"
+notes = "Preserves ~/.local/share/devin/cli/sessions.db"

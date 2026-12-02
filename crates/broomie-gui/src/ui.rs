@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use broomie_core::cleaners::CleanItem;
-use broomie_core::monitor::AgentState;
+use broomie_core::monitor::{AgentState, HealthGrade};
 use broomie_core::platform::{ElevationCredential, ElevationPassword};
 use broomie_core::{
-    CoreBackend, CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, format_bug_report,
+    CoreBackend, CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, OptimizationAction,
+    OptimizationOutcome, OptimizationRecommendation, OptimizationSeverity, format_bug_report,
     global_diagnostics,
 };
 use rune::tok::{self, Theme, radius, type_};
@@ -22,9 +23,10 @@ use zeroize::Zeroize;
 use crate::adapter::GuiAdapter;
 use crate::error::GuiError;
 use crate::state::{
-    GUI_LARGE_FILE_THRESHOLDS_MB, GuiCleanAction, GuiElevationPrompt, GuiLogFilter, GuiSection,
-    GuiState, GuiToastLevel, format_activity, format_agent_state, format_bytes, format_os,
-    format_rate, format_signed_bytes, now_epoch_ms,
+    GUI_LARGE_FILE_THRESHOLDS_MB, GuiCleanAction, GuiElevationPrompt, GuiLogFilter,
+    GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToastLevel,
+    format_activity, format_agent_state, format_bytes, format_os, format_rate, format_signed_bytes,
+    now_epoch_ms,
 };
 
 enum GuiWorkerRequest {
@@ -37,6 +39,11 @@ enum GuiWorkerRequest {
     CleanElevated {
         items: Vec<CleanItem>,
         mode: DeletionMode,
+        credential: ElevationCredential,
+    },
+    ApplyOptimization {
+        recommendation: Box<OptimizationRecommendation>,
+        dry_run: bool,
         credential: ElevationCredential,
     },
 }
@@ -115,6 +122,21 @@ fn apply_refresh_snapshot(gui: &mut GuiState, snapshot: GuiState, is_latest: boo
     if let Some(scan) = snapshot.scan_summary {
         gui.sync_scan_summary(scan);
     }
+    if let Some(report) = snapshot.optimizations {
+        let valid_selected = gui
+            .selected_opt_id
+            .as_ref()
+            .is_some_and(|id| report.recommendations.iter().any(|r| &r.id == id));
+        if !valid_selected {
+            gui.selected_opt_id = report.recommendations.first().map(|r| r.id.clone());
+        }
+        if let Some(pending) = &gui.pending_opt_confirm
+            && !report.recommendations.iter().any(|r| r.id == pending.id)
+        {
+            gui.pending_opt_confirm = None;
+        }
+        gui.optimizations = Some(report);
+    }
     if !snapshot.diagnostic_logs.is_empty() {
         gui.merge_diagnostic_logs(snapshot.diagnostic_logs);
     }
@@ -143,6 +165,10 @@ struct GuiViewHandlers<S: 'static> {
     on_cancel_elevation: fn(&mut S),
     on_set_large_threshold: fn(&mut S, u64),
     on_toggle_large_file: fn(&mut S, PathBuf),
+    on_select_opt: fn(&mut S, String),
+    on_request_apply_opt: fn(&mut S, String),
+    on_confirm_apply_opt: fn(&mut S),
+    on_cancel_apply_opt: fn(&mut S),
     on_set_log_filter: fn(&mut S, GuiLogFilter),
     on_select_log: fn(&mut S, u64),
     on_clear_logs: fn(&mut S),
@@ -228,6 +254,36 @@ pub fn view_gui(state: &GuiState, _cx: &mut Cx<GuiState>) -> El {
             },
             on_toggle_large_file: |s: &mut GuiState, path| {
                 s.toggle_large_file_selection(&path);
+            },
+            on_select_opt: |s: &mut GuiState, id| {
+                s.select_optimization(&id);
+            },
+            on_request_apply_opt: |s: &mut GuiState, id| match s.request_apply_optimization(&id) {
+                GuiOptimizeAction::NotFound => {
+                    s.status_message = "Optimization not found".to_string();
+                }
+                GuiOptimizeAction::AdvisoryOnly => {
+                    s.status_message = "Advisory optimization requires manual steps".to_string();
+                }
+                GuiOptimizeAction::NeedsConfirmation => {
+                    s.status_message =
+                        "Review optimization command and confirm to apply".to_string();
+                }
+            },
+            on_confirm_apply_opt: |s: &mut GuiState| match s.confirm_pending_optimization() {
+                GuiOptimizeConfirmOutcome::NonePending => {
+                    s.status_message = "No pending optimization to apply".to_string();
+                }
+                GuiOptimizeConfirmOutcome::NeedsElevation => {
+                    s.status_message = "Administrator elevation required".to_string();
+                }
+                GuiOptimizeConfirmOutcome::Ready(rec) => {
+                    s.status_message = format!("Ready to apply {}", rec.title);
+                }
+            },
+            on_cancel_apply_opt: |s: &mut GuiState| {
+                s.cancel_pending_optimization();
+                s.status_message = "Optimization apply cancelled".to_string();
             },
             on_set_log_filter: |s: &mut GuiState, filter| {
                 s.set_log_filter(filter);
@@ -457,6 +513,30 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
                                 &worker_toasts_active,
                             );
                         }
+                        GuiWorkerRequest::ApplyOptimization {
+                            recommendation,
+                            dry_run,
+                            credential,
+                        } => {
+                            shadow_state.last_opt_result = None;
+                            let res = adapter
+                                .apply_optimization_cancellable(
+                                    &mut shadow_state,
+                                    *recommendation,
+                                    dry_run,
+                                    credential,
+                                    req.cancel.clone(),
+                                )
+                                .await;
+                            let live_entries = drain_live_diagnostics(&mut last_diag_id);
+                            apply_optimize_result_to_ui(
+                                res,
+                                &shadow_state,
+                                live_entries,
+                                &worker_handle,
+                                &worker_toasts_active,
+                            );
+                        }
                     }
                 }
             });
@@ -553,6 +633,73 @@ fn apply_clean_result_to_ui(
     }
 }
 
+fn apply_optimize_result_to_ui(
+    res: Result<(), GuiError>,
+    shadow_state: &GuiState,
+    live_entries: Vec<DiagnosticEntry>,
+    worker_handle: &rune::AppHandle<RuneAppState>,
+    toasts_active: &Arc<AtomicBool>,
+) {
+    let toasts_flag = Arc::clone(toasts_active);
+    match res {
+        Ok(()) => {
+            let opt_result = shadow_state.last_opt_result.clone();
+            worker_handle.update(move |app_state: &mut RuneAppState, _tx| {
+                clear_password_edit(&mut app_state.password_edit);
+                for entry in live_entries {
+                    app_state.gui.push_diagnostic(entry, true);
+                }
+                if let Some(opt_res) = opt_result {
+                    app_state
+                        .gui
+                        .apply_event(CoreEvent::OptimizationApplied(opt_res));
+                } else {
+                    app_state.gui.cancel_pending_optimization();
+                    app_state.gui.cancel_elevation_prompt();
+                    app_state.gui.busy = false;
+                }
+                toasts_flag.store(!app_state.gui.toasts.is_empty(), Ordering::Relaxed);
+            });
+        }
+        Err(GuiError::ElevationAuthFailed(msg)) => {
+            worker_handle.update(move |app_state: &mut RuneAppState, _tx| {
+                clear_password_edit(&mut app_state.password_edit);
+                for entry in live_entries {
+                    app_state.gui.push_diagnostic(entry, true);
+                }
+                app_state
+                    .gui
+                    .apply_event(CoreEvent::ElevationAuthFailed(msg));
+                toasts_flag.store(!app_state.gui.toasts.is_empty(), Ordering::Relaxed);
+            });
+        }
+        Err(GuiError::Cancelled) => {
+            worker_handle.update(move |app_state: &mut RuneAppState, _tx| {
+                clear_password_edit(&mut app_state.password_edit);
+                for entry in live_entries {
+                    app_state.gui.push_diagnostic(entry, true);
+                }
+                if let Some(prompt) = &mut app_state.gui.elevation_prompt {
+                    prompt.submitting = false;
+                }
+                app_state.gui.busy = false;
+                toasts_flag.store(!app_state.gui.toasts.is_empty(), Ordering::Relaxed);
+            });
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            worker_handle.update(move |app_state: &mut RuneAppState, _tx| {
+                clear_password_edit(&mut app_state.password_edit);
+                for entry in live_entries {
+                    app_state.gui.push_diagnostic(entry, true);
+                }
+                app_state.gui.apply_event(CoreEvent::Error(msg));
+                toasts_flag.store(!app_state.gui.toasts.is_empty(), Ordering::Relaxed);
+            });
+        }
+    }
+}
+
 fn trigger_clean_section(s: &mut RuneAppState, section: GuiSection) {
     let mode = DeletionMode::Trash;
     match s.gui.begin_clean_section(section, mode) {
@@ -595,6 +742,7 @@ fn submit_password_elevation(s: &mut RuneAppState) {
     let raw = std::mem::take(&mut s.password_edit.text);
     clear_password_edit(&mut s.password_edit);
     let credential = ElevationCredential::Password(ElevationPassword::new(raw));
+    let optimization = prompt.optimization.clone();
     let items = prompt.items.clone();
     let mode = prompt.mode;
     prompt.submitting = true;
@@ -602,11 +750,21 @@ fn submit_password_elevation(s: &mut RuneAppState) {
     s.gui.busy = true;
     s.gui.status_message = "Authenticating elevation...".to_string();
 
-    if let Err(msg) = s.coordinator.enqueue(GuiWorkerRequest::CleanElevated {
-        items,
-        mode,
-        credential,
-    }) {
+    let req = if let Some(recommendation) = optimization {
+        GuiWorkerRequest::ApplyOptimization {
+            recommendation: Box::new(recommendation),
+            dry_run: false,
+            credential,
+        }
+    } else {
+        GuiWorkerRequest::CleanElevated {
+            items,
+            mode,
+            credential,
+        }
+    };
+
+    if let Err(msg) = s.coordinator.enqueue(req) {
         tracing::debug!(%msg, "gui command worker channel closed");
         if let Some(prompt) = s.gui.elevation_prompt.as_mut() {
             prompt.submitting = false;
@@ -625,6 +783,7 @@ fn submit_native_elevation(s: &mut RuneAppState) {
         return;
     }
     clear_password_edit(&mut s.password_edit);
+    let optimization = prompt.optimization.clone();
     let items = prompt.items.clone();
     let mode = prompt.mode;
     prompt.submitting = true;
@@ -632,11 +791,21 @@ fn submit_native_elevation(s: &mut RuneAppState) {
     s.gui.busy = true;
     s.gui.status_message = "Waiting for native OS elevation prompt...".to_string();
 
-    if let Err(msg) = s.coordinator.enqueue(GuiWorkerRequest::CleanElevated {
-        items,
-        mode,
-        credential: ElevationCredential::NativePrompt,
-    }) {
+    let req = if let Some(recommendation) = optimization {
+        GuiWorkerRequest::ApplyOptimization {
+            recommendation: Box::new(recommendation),
+            dry_run: false,
+            credential: ElevationCredential::NativePrompt,
+        }
+    } else {
+        GuiWorkerRequest::CleanElevated {
+            items,
+            mode,
+            credential: ElevationCredential::NativePrompt,
+        }
+    };
+
+    if let Err(msg) = s.coordinator.enqueue(req) {
         tracing::debug!(%msg, "gui command worker channel closed");
         if let Some(prompt) = s.gui.elevation_prompt.as_mut() {
             prompt.submitting = false;
@@ -741,6 +910,52 @@ fn view_app_state(state: &RuneAppState, _cx: &mut Cx<RuneAppState>) -> El {
             },
             on_toggle_large_file: |s: &mut RuneAppState, path| {
                 s.gui.toggle_large_file_selection(&path);
+            },
+            on_select_opt: |s: &mut RuneAppState, id| {
+                s.gui.select_optimization(&id);
+            },
+            on_request_apply_opt: |s: &mut RuneAppState, id| match s
+                .gui
+                .request_apply_optimization(&id)
+            {
+                GuiOptimizeAction::NotFound => {
+                    s.gui.status_message = "Optimization not found".to_string();
+                }
+                GuiOptimizeAction::AdvisoryOnly => {
+                    s.gui.status_message =
+                        "Advisory optimization requires manual steps".to_string();
+                }
+                GuiOptimizeAction::NeedsConfirmation => {
+                    s.gui.status_message =
+                        "Review optimization command and confirm to apply".to_string();
+                }
+            },
+            on_confirm_apply_opt: |s: &mut RuneAppState| match s.gui.confirm_pending_optimization()
+            {
+                GuiOptimizeConfirmOutcome::NonePending => {
+                    s.gui.status_message = "No pending optimization to apply".to_string();
+                }
+                GuiOptimizeConfirmOutcome::NeedsElevation => {
+                    clear_password_edit(&mut s.password_edit);
+                    s.gui.status_message = "Administrator elevation required".to_string();
+                }
+                GuiOptimizeConfirmOutcome::Ready(rec) => {
+                    s.gui.busy = true;
+                    s.gui.status_message = format!("Applying optimization: {}...", rec.title);
+                    if let Err(msg) = s.coordinator.enqueue(GuiWorkerRequest::ApplyOptimization {
+                        recommendation: Box::new(rec),
+                        dry_run: false,
+                        credential: ElevationCredential::NativePrompt,
+                    }) {
+                        tracing::debug!(%msg, "gui command worker channel closed");
+                        s.gui.busy = false;
+                        s.gui.status_message = format!("Error: {msg}");
+                    }
+                }
+            },
+            on_cancel_apply_opt: |s: &mut RuneAppState| {
+                s.gui.cancel_pending_optimization();
+                s.gui.status_message = "Optimization apply cancelled".to_string();
             },
             on_set_log_filter: |s: &mut RuneAppState, filter| {
                 s.gui.set_log_filter(filter);
@@ -969,6 +1184,7 @@ fn render_main_pane<S: 'static>(
         GuiSection::Monitor => render_monitor(state, t),
         GuiSection::Agents => render_agents(state, t),
         GuiSection::JunkRadar => render_junk_radar(state, t),
+        GuiSection::Optimize => render_optimize(state, t, accent, handlers),
         GuiSection::Logs => render_logs(state, t, accent, handlers),
     };
 
@@ -1024,7 +1240,63 @@ fn metric_card(key: &str, title: &str, value: String, detail: String, t: Theme) 
         )
 }
 
+fn format_health_grade(grade: HealthGrade) -> &'static str {
+    match grade {
+        HealthGrade::Healthy => "Healthy",
+        HealthGrade::Fair => "Fair",
+        HealthGrade::Warning => "Warning",
+        HealthGrade::Critical => "Critical",
+    }
+}
+
+fn format_opt_severity(severity: OptimizationSeverity) -> &'static str {
+    match severity {
+        OptimizationSeverity::Info => "Info",
+        OptimizationSeverity::Warning => "Warning",
+        OptimizationSeverity::Critical => "Critical",
+    }
+}
+
+fn format_opt_command(program: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        program.to_string()
+    } else {
+        format!("{program} {}", args.join(" "))
+    }
+}
+
 fn render_dashboard(state: &GuiState, t: Theme, accent: Color) -> El {
+    let (health_val, health_detail) = match state.health_score() {
+        Some(health) => {
+            let factors_summary: Vec<String> = health
+                .factors
+                .iter()
+                .map(|f| format!("{} {}/{}", f.name, f.score, f.max_score))
+                .collect();
+            let detail = if health.warnings.is_empty() {
+                factors_summary.join(" • ")
+            } else {
+                format!(
+                    "{} — {}",
+                    factors_summary.join(" • "),
+                    health.warnings.join("; ")
+                )
+            };
+            (
+                format!(
+                    "Health: {}/100 ({})",
+                    health.score,
+                    format_health_grade(health.grade)
+                ),
+                detail,
+            )
+        }
+        None => (
+            "No sample".to_string(),
+            "Awaiting resource telemetry".to_string(),
+        ),
+    };
+
     let (reclaim_val, reclaim_detail) = match &state.scan_summary {
         Some(scan) => (
             format_bytes(scan.total_bytes),
@@ -1091,6 +1363,13 @@ fn render_dashboard(state: &GuiState, t: Theme, accent: Color) -> El {
         .key("dashboard-metrics")
         .w_full()
         .gap(12.0)
+        .child(metric_card(
+            "metric-health",
+            "System Health",
+            health_val,
+            health_detail,
+            t,
+        ))
         .child(metric_card(
             "metric-reclaimable",
             "Reclaimable Space",
@@ -1447,20 +1726,39 @@ fn render_elevation_modal<S: 'static>(
     let on_cancel_elevation = handlers.on_cancel_elevation;
 
     let mut preview_col = col().key("elevation-targets").w_full().gap(6.0);
-    for (idx, (item, plan)) in prompt.elevated_items.iter().enumerate() {
-        let cmd_preview = if prompt.password_supported {
-            format!(
-                "{} — target: `{}` (native: `{}`)",
-                item.label,
-                plan.display_target_command(),
-                plan.display_command()
-            )
-        } else {
-            format!("{} — command: `{}`", item.label, plan.display_command())
+    let subtitle = if let Some(opt) = &prompt.optimization {
+        let (desc, cmd_preview) = match &opt.action {
+            OptimizationAction::Command {
+                requires_elevation: Some(plan),
+                ..
+            } => {
+                let preview = if prompt.password_supported {
+                    format!(
+                        "{} — target: `{}` (native: `{}`)",
+                        opt.title,
+                        plan.display_target_command(),
+                        plan.display_command()
+                    )
+                } else {
+                    format!("{} — command: `{}`", opt.title, plan.display_command())
+                };
+                (plan.description.clone(), preview)
+            }
+            OptimizationAction::Command { program, args, .. } => (
+                opt.summary.expected_outcome.clone(),
+                format!(
+                    "{} — command: `{}`",
+                    opt.title,
+                    format_opt_command(program, args)
+                ),
+            ),
+            OptimizationAction::Advisory { .. } => {
+                (opt.summary.expected_outcome.clone(), opt.title.clone())
+            }
         };
         preview_col = preview_col.child(
             col()
-                .key(format!("elevation-target-{idx}"))
+                .key("elevation-target-0")
                 .w_full()
                 .padding(10.0)
                 .gap(4.0)
@@ -1468,21 +1766,68 @@ fn render_elevation_modal<S: 'static>(
                 .fill(t.control_track)
                 .border(1.0, t.card_border)
                 .child(
-                    text(plan.description.clone())
-                        .key(format!("elevation-target-{idx}-desc"))
+                    text(desc)
+                        .key("elevation-target-0-desc")
                         .font(type_::LABEL)
                         .color(t.text)
                         .wrap(),
                 )
                 .child(
                     text(cmd_preview)
-                        .key(format!("elevation-target-{idx}-cmd"))
+                        .key("elevation-target-0-cmd")
                         .font(type_::MONO_CAPTION)
                         .color(t.text_secondary)
                         .wrap(),
                 ),
         );
-    }
+        format!(
+            "Optimization: {} • Category: {:?} • Risk: {:?}",
+            opt.title, opt.category, opt.risk
+        )
+    } else {
+        for (idx, (item, plan)) in prompt.elevated_items.iter().enumerate() {
+            let cmd_preview = if prompt.password_supported {
+                format!(
+                    "{} — target: `{}` (native: `{}`)",
+                    item.label,
+                    plan.display_target_command(),
+                    plan.display_command()
+                )
+            } else {
+                format!("{} — command: `{}`", item.label, plan.display_command())
+            };
+            preview_col = preview_col.child(
+                col()
+                    .key(format!("elevation-target-{idx}"))
+                    .w_full()
+                    .padding(10.0)
+                    .gap(4.0)
+                    .radius(radius::SM)
+                    .fill(t.control_track)
+                    .border(1.0, t.card_border)
+                    .child(
+                        text(plan.description.clone())
+                            .key(format!("elevation-target-{idx}-desc"))
+                            .font(type_::LABEL)
+                            .color(t.text)
+                            .wrap(),
+                    )
+                    .child(
+                        text(cmd_preview)
+                            .key(format!("elevation-target-{idx}-cmd"))
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    ),
+            );
+        }
+        format!(
+            "{} item(s) selected ({} require admin privileges) • Mode: {:?}",
+            prompt.items.len(),
+            prompt.elevated_items.len(),
+            prompt.mode
+        )
+    };
 
     let mut dialog = col()
         .key("elevation-modal")
@@ -1503,16 +1848,11 @@ fn render_elevation_modal<S: 'static>(
                 .color(t.text),
         )
         .child(
-            text(format!(
-                "{} item(s) selected ({} require admin privileges) • Mode: {:?}",
-                prompt.items.len(),
-                prompt.elevated_items.len(),
-                prompt.mode
-            ))
-            .key("elevation-modal-subtitle")
-            .font(type_::LABEL)
-            .color(t.text_secondary)
-            .wrap(),
+            text(subtitle)
+                .key("elevation-modal-subtitle")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
         )
         .child(preview_col);
 
@@ -1542,6 +1882,8 @@ fn render_elevation_modal<S: 'static>(
     if prompt.password_supported {
         let submit_label = if prompt.submitting {
             "Authenticating..."
+        } else if prompt.optimization.is_some() {
+            "Authenticate & Apply"
         } else {
             "Authenticate & Clean"
         };
@@ -1624,6 +1966,29 @@ fn render_monitor(state: &GuiState, t: Theme) -> El {
                 .color(t.text_secondary),
         );
     };
+
+    let health_card = state.health_score().map(|health| {
+        let headline = format!(
+            "Health: {}/100 ({})",
+            health.score,
+            format_health_grade(health.grade)
+        );
+        let factors_line: Vec<String> = health
+            .factors
+            .iter()
+            .map(|f| format!("{} {}/{} ({})", f.name, f.score, f.max_score, f.detail))
+            .collect();
+        let detail = if health.warnings.is_empty() {
+            factors_line.join(" • ")
+        } else {
+            format!(
+                "{} | Warnings: {}",
+                factors_line.join(" • "),
+                health.warnings.join("; ")
+            )
+        };
+        metric_card("monitor-health", "System Health Score", headline, detail, t)
+    });
 
     let top_row = row()
         .key("monitor-metrics")
@@ -1771,6 +2136,7 @@ fn render_monitor(state: &GuiState, t: Theme) -> El {
 
     col()
         .gap(12.0)
+        .children(health_card)
         .child(top_row)
         .child(temps_card)
         .child(disks_col)
@@ -2261,6 +2627,508 @@ fn render_disk<S: 'static>(
     container
 }
 
+fn render_optimize<S: 'static>(
+    state: &GuiState,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> El {
+    let Some(report) = &state.optimizations else {
+        return col().gap(10.0).child(
+            text(
+                "No optimization scan results yet. Click Refresh to inspect system optimizations.",
+            )
+            .key("opt-empty")
+            .font(type_::BODY)
+            .color(t.text_secondary),
+        );
+    };
+
+    let command_count = report
+        .recommendations
+        .iter()
+        .filter(|r| matches!(r.action, OptimizationAction::Command { .. }))
+        .count();
+    let advisory_count = report.recommendations.len().saturating_sub(command_count);
+    let summary_text = format!(
+        "Recommendations: {} ({} actionable, {} advisory) • Rules scanned: {} ({} ms)",
+        report.recommendations.len(),
+        command_count,
+        advisory_count,
+        report.scanned_rules,
+        report.duration_ms
+    );
+
+    let mut container = col().gap(12.0).child(
+        col()
+            .key("opt-summary")
+            .role("region")
+            .label(summary_text.clone())
+            .w_full()
+            .padding(12.0)
+            .radius(radius::MD)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .child(
+                text(summary_text)
+                    .key("opt-summary-text")
+                    .font(type_::BODY)
+                    .color(t.text),
+            ),
+    );
+
+    if let Some(last_res) = &state.last_opt_result {
+        let result_color = match last_res.outcome {
+            OptimizationOutcome::Failed => tok::accent(2, true),
+            OptimizationOutcome::Attention | OptimizationOutcome::Unavailable => {
+                tok::accent(3, true)
+            }
+            OptimizationOutcome::Applied => tok::accent(1, true),
+            _ => t.text_secondary,
+        };
+        let result_msg = format!(
+            "Last Result — {} ({:?}): {}",
+            last_res.title, last_res.outcome, last_res.detail
+        );
+        container = container.child(
+            col()
+                .key("opt-last-result")
+                .role("status")
+                .label(result_msg.clone())
+                .w_full()
+                .padding(10.0)
+                .radius(radius::SM)
+                .fill(t.card)
+                .border(1.0, result_color)
+                .child(
+                    text(result_msg)
+                        .key("opt-last-result-text")
+                        .font(type_::LABEL)
+                        .color(result_color)
+                        .wrap(),
+                ),
+        );
+    }
+
+    if let Some(pending) = &state.pending_opt_confirm {
+        let on_confirm = handlers.on_confirm_apply_opt;
+        let on_cancel = handlers.on_cancel_apply_opt;
+        let (cmd_line, elev_note) = match &pending.action {
+            OptimizationAction::Command {
+                program,
+                args,
+                requires_elevation,
+            } => (
+                format_opt_command(program, args),
+                if requires_elevation.is_some() {
+                    "Administrator elevation will be requested after confirmation."
+                } else {
+                    "Runs as current user without elevation."
+                },
+            ),
+            OptimizationAction::Advisory { .. } => {
+                (String::new(), "Advisory only; manual steps required.")
+            }
+        };
+        let confirm_desc = format!(
+            "Explicit Consent Required: Apply \"{}\" — command `{cmd_line}`. {elev_note}",
+            pending.title
+        );
+        container = container.child(
+            col()
+                .key("opt-confirm-box")
+                .role("region")
+                .label(confirm_desc.clone())
+                .w_full()
+                .padding(14.0)
+                .gap(8.0)
+                .radius(radius::MD)
+                .fill(accent.alpha(0.10))
+                .border(1.5, accent)
+                .child(
+                    text("Confirm Optimization Execution")
+                        .key("opt-confirm-title")
+                        .font(type_::SECTION)
+                        .color(t.text),
+                )
+                .child(
+                    text(confirm_desc)
+                        .key("opt-confirm-desc")
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .key("opt-confirm-actions")
+                        .w_full()
+                        .justify_end()
+                        .gap(8.0)
+                        .child(
+                            row()
+                                .key("opt-confirm-apply")
+                                .role("button")
+                                .label("Confirm & Apply")
+                                .focusable(true)
+                                .h(32.0)
+                                .px(14.0)
+                                .center_y()
+                                .radius(radius::SM)
+                                .fill(accent.alpha(0.28))
+                                .border(1.0, accent)
+                                .hover_fill(accent.alpha(0.38))
+                                .on_press(move |s: &mut S| on_confirm(s))
+                                .child(
+                                    text("Confirm & Apply")
+                                        .key("opt-confirm-apply-label")
+                                        .font(type_::LABEL)
+                                        .color(t.text),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .key("opt-confirm-cancel")
+                                .role("button")
+                                .label("Cancel")
+                                .focusable(true)
+                                .h(32.0)
+                                .px(14.0)
+                                .center_y()
+                                .radius(radius::SM)
+                                .fill(t.control_track)
+                                .border(1.0, t.card_border)
+                                .hover_fill(t.hover)
+                                .on_press(move |s: &mut S| on_cancel(s))
+                                .child(
+                                    text("Cancel")
+                                        .key("opt-confirm-cancel-label")
+                                        .font(type_::LABEL)
+                                        .color(t.text_secondary),
+                                ),
+                        ),
+                ),
+        );
+    }
+
+    if report.recommendations.is_empty() {
+        return container.child(
+            text("No optimization recommendations detected for this host.")
+                .key("opt-empty")
+                .font(type_::BODY)
+                .color(t.text_secondary),
+        );
+    }
+
+    let on_select_opt = handlers.on_select_opt;
+    let selected_id = state.selected_optimization().map(|r| r.id.as_str());
+    let mut list_col = col().key("opt-list").w_full().gap(6.0);
+
+    for (idx, rec) in report.recommendations.iter().enumerate() {
+        let is_selected = selected_id == Some(rec.id.as_str());
+        let severity_label = format_opt_severity(rec.severity);
+        let severity_color = match rec.severity {
+            OptimizationSeverity::Critical => tok::accent(2, true),
+            OptimizationSeverity::Warning => tok::accent(3, true),
+            OptimizationSeverity::Info => accent,
+        };
+        let action_badge = match &rec.action {
+            OptimizationAction::Command {
+                requires_elevation: Some(_),
+                ..
+            } => "[Admin]",
+            OptimizationAction::Command {
+                requires_elevation: None,
+                ..
+            } => "[Command]",
+            OptimizationAction::Advisory { .. } => "[Advisory]",
+        };
+        let badge_line = format!("[{severity_label}] {:?} • {action_badge}", rec.category);
+        let a11y = format!("{badge_line} {}", rec.title);
+        let rec_id = rec.id.clone();
+
+        list_col = list_col.child(
+            col()
+                .key(format!("opt-item-{idx}"))
+                .role("listitem")
+                .label(a11y)
+                .focusable(true)
+                .w_full()
+                .padding(12.0)
+                .gap(4.0)
+                .radius(radius::SM)
+                .fill(if is_selected {
+                    accent.alpha(0.10)
+                } else {
+                    t.card
+                })
+                .border(1.0, if is_selected { accent } else { t.card_border })
+                .hover_fill(t.hover)
+                .on_press(move |s: &mut S| on_select_opt(s, rec_id.clone()))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            text(rec.title.clone())
+                                .key(format!("opt-item-{idx}-title"))
+                                .font(type_::BODY)
+                                .color(t.text)
+                                .wrap(),
+                        )
+                        .child(
+                            text(badge_line)
+                                .key(format!("opt-item-{idx}-badge"))
+                                .font(type_::LABEL)
+                                .color(severity_color),
+                        ),
+                ),
+        );
+    }
+
+    container = container.child(list_col);
+
+    if let Some(rec) = state.selected_optimization() {
+        let on_request_apply = handlers.on_request_apply_opt;
+        let action_badge = match &rec.action {
+            OptimizationAction::Command {
+                requires_elevation: Some(_),
+                ..
+            } => "[Admin]",
+            OptimizationAction::Command {
+                requires_elevation: None,
+                ..
+            } => "[Command]",
+            OptimizationAction::Advisory { .. } => "[Advisory]",
+        };
+        let meta_line = format!(
+            "[{}] {:?} • Risk: {:?} • Reversible: {} • {action_badge}",
+            format_opt_severity(rec.severity),
+            rec.category,
+            rec.risk,
+            if rec.reversible { "Yes" } else { "No" }
+        );
+        let evidence_text = if rec.summary.evidence.is_empty() {
+            "None".to_string()
+        } else {
+            rec.summary
+                .evidence
+                .iter()
+                .map(|item| format!("• {item}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let rollback_text = rec
+            .summary
+            .rollback_note
+            .as_deref()
+            .unwrap_or("No additional rollback note provided.");
+
+        let mut detail = col()
+            .key("opt-detail")
+            .role("region")
+            .label(format!(
+                "{} — Root Cause: {} Evidence: {} Why It Matters: {} Expected Outcome: {}",
+                rec.title,
+                rec.summary.root_cause,
+                evidence_text,
+                rec.summary.why_it_matters,
+                rec.summary.expected_outcome
+            ))
+            .w_full()
+            .padding(14.0)
+            .gap(10.0)
+            .radius(radius::MD)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .child(
+                text(rec.title.clone())
+                    .key("opt-detail-title")
+                    .font(type_::SECTION)
+                    .color(t.text)
+                    .wrap(),
+            )
+            .child(
+                text(meta_line)
+                    .key("opt-detail-meta")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
+            )
+            .child(opt_summary_block(
+                "opt-detail-root-cause",
+                "Root Cause",
+                &rec.summary.root_cause,
+                t,
+            ))
+            .child(opt_summary_block(
+                "opt-detail-evidence",
+                "Evidence",
+                &evidence_text,
+                t,
+            ))
+            .child(opt_summary_block(
+                "opt-detail-why",
+                "Why It Matters",
+                &rec.summary.why_it_matters,
+                t,
+            ))
+            .child(opt_summary_block(
+                "opt-detail-outcome",
+                "Expected Outcome",
+                &rec.summary.expected_outcome,
+                t,
+            ))
+            .child(opt_summary_block(
+                "opt-detail-rollback",
+                "Rollback Note",
+                rollback_text,
+                t,
+            ));
+
+        match &rec.action {
+            OptimizationAction::Command {
+                program,
+                args,
+                requires_elevation,
+            } => {
+                let cmd_display = format_opt_command(program, args);
+                let elev_hint = if requires_elevation.is_some() {
+                    "Requires Administrator Privileges (Explicit Consent + Elevation Prompt)"
+                } else {
+                    "User-level Command (Explicit Consent Required)"
+                };
+                let apply_id = rec.id.clone();
+                detail = detail
+                    .child(
+                        col()
+                            .key("opt-detail-command")
+                            .w_full()
+                            .padding(10.0)
+                            .gap(4.0)
+                            .radius(radius::SM)
+                            .fill(t.control_track)
+                            .border(1.0, t.card_border)
+                            .child(
+                                text("Exact Command")
+                                    .key("opt-detail-command-title")
+                                    .font(type_::LABEL)
+                                    .color(t.text),
+                            )
+                            .child(
+                                text(cmd_display)
+                                    .key("opt-detail-command-text")
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary)
+                                    .wrap(),
+                            )
+                            .child(
+                                text(elev_hint)
+                                    .key("opt-detail-command-elev")
+                                    .font(type_::LABEL)
+                                    .color(t.text_secondary)
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        row().w_full().justify_end().child(
+                            row()
+                                .key("opt-apply-btn")
+                                .role("button")
+                                .label("Apply Optimization")
+                                .focusable(true)
+                                .h(32.0)
+                                .px(14.0)
+                                .center_y()
+                                .radius(radius::SM)
+                                .fill(accent.alpha(0.24))
+                                .border(1.0, accent)
+                                .hover_fill(accent.alpha(0.34))
+                                .on_press(move |s: &mut S| on_request_apply(s, apply_id.clone()))
+                                .child(
+                                    text("Apply Optimization")
+                                        .key("opt-apply-btn-label")
+                                        .font(type_::LABEL)
+                                        .color(t.text),
+                                ),
+                        ),
+                    );
+            }
+            OptimizationAction::Advisory {
+                manual_steps,
+                docs_hint,
+            } => {
+                let steps_text = if manual_steps.is_empty() {
+                    "No manual steps listed.".to_string()
+                } else {
+                    manual_steps
+                        .iter()
+                        .enumerate()
+                        .map(|(i, step)| format!("{}. {step}", i + 1))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                let mut advisory_box = col()
+                    .key("opt-detail-advisory")
+                    .w_full()
+                    .padding(10.0)
+                    .gap(4.0)
+                    .radius(radius::SM)
+                    .fill(t.control_track)
+                    .border(1.0, t.card_border)
+                    .child(
+                        text("Manual Steps (Advisory — Never Auto-Executed)")
+                            .key("opt-detail-advisory-title")
+                            .font(type_::LABEL)
+                            .color(t.text),
+                    )
+                    .child(
+                        text(steps_text)
+                            .key("opt-detail-advisory-steps")
+                            .font(type_::BODY)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    );
+                if let Some(hint) = docs_hint {
+                    advisory_box = advisory_box.child(
+                        text(hint.clone())
+                            .key("opt-detail-advisory-docs")
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    );
+                }
+                detail = detail.child(advisory_box);
+            }
+        }
+
+        container = container.child(detail);
+    }
+
+    container
+}
+
+fn opt_summary_block(key: &str, heading: &str, body: &str, t: Theme) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .gap(2.0)
+        .child(
+            text(heading)
+                .key(format!("{key}-title"))
+                .font(type_::LABEL)
+                .color(t.text),
+        )
+        .child(
+            text(body)
+                .key(format!("{key}-body"))
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+}
+
 fn render_logs<S: 'static>(
     state: &GuiState,
     t: Theme,
@@ -2681,6 +3549,7 @@ mod tests {
         gui.elevation_prompt = Some(GuiElevationPrompt {
             items: Vec::new(),
             elevated_items: Vec::new(),
+            optimization: None,
             mode: DeletionMode::Trash,
             password_supported: true,
             error: Some("Sorry, try again.".to_string()),
@@ -2742,5 +3611,65 @@ mod tests {
         assert_eq!(gui.diagnostic_logs.len(), 2);
         assert!(!gui.busy);
         assert_eq!(gui.status_message, "Refreshed");
+    }
+
+    #[test]
+    fn refresh_snapshot_preserves_optimizations_selection_and_pending_confirm() {
+        let backend = broomie_core::MockCoreBackend::new();
+        let mut gui = GuiState::from_backend(&backend);
+        let rec = OptimizationRecommendation {
+            id: "opt.test.cmd".to_string(),
+            title: "Test Command Optimization".to_string(),
+            category: broomie_core::OptimizationCategory::System,
+            severity: OptimizationSeverity::Warning,
+            risk: broomie_core::OptimizationRisk::Safe,
+            summary: broomie_core::OptimizationSummary {
+                root_cause: "Root".to_string(),
+                evidence: vec!["Ev".to_string()],
+                why_it_matters: "Why".to_string(),
+                expected_outcome: "Outcome".to_string(),
+                rollback_note: None,
+            },
+            action: OptimizationAction::Command {
+                program: "echo".to_string(),
+                args: vec!["ok".to_string()],
+                requires_elevation: None,
+            },
+            reversible: true,
+        };
+        let report = broomie_core::OptimizationReport {
+            recommendations: vec![rec.clone()],
+            scanned_rules: 1,
+            duration_ms: 5,
+        };
+        gui.apply_event(CoreEvent::OptimizationsReady(report.clone()));
+        assert_eq!(
+            gui.request_apply_optimization("opt.test.cmd"),
+            GuiOptimizeAction::NeedsConfirmation
+        );
+
+        // Unrelated section refresh with `optimizations: None` must preserve everything.
+        let mut unrelated_snapshot = GuiState::from_backend(&backend);
+        unrelated_snapshot.status_message = "Dashboard refreshed".to_string();
+        apply_refresh_snapshot(&mut gui, unrelated_snapshot, true);
+
+        assert!(gui.optimizations.is_some());
+        assert_eq!(gui.selected_opt_id.as_deref(), Some("opt.test.cmd"));
+        assert_eq!(
+            gui.pending_opt_confirm.as_ref().map(|r| r.id.as_str()),
+            Some("opt.test.cmd")
+        );
+
+        // Optimize refresh containing the same recommendation keeps selection and pending_opt_confirm.
+        let mut opt_snapshot = GuiState::from_backend(&backend);
+        opt_snapshot.optimizations = Some(report);
+        opt_snapshot.status_message = "Optimize refreshed".to_string();
+        apply_refresh_snapshot(&mut gui, opt_snapshot, true);
+
+        assert_eq!(gui.selected_opt_id.as_deref(), Some("opt.test.cmd"));
+        assert_eq!(
+            gui.pending_opt_confirm.as_ref().map(|r| r.id.as_str()),
+            Some("opt.test.cmd")
+        );
     }
 }

@@ -1,211 +1,425 @@
+use broomie_core::cleaners::{CleanItem, CleanerCategory};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wrap};
 
-use crate::app::AppState;
-use crate::components::widgets::{checkbox_span, format_bytes, risk_badge};
+use crate::app::{AppState, FocusPane};
+use crate::components::widgets::{
+    checkbox_span_with, format_bytes, format_category_label, format_elevation_tool_label,
+    format_method_label, fractional_bar, glyphs, render_inline_search_bar, risk_badge,
+};
 use crate::i18n::tr;
+use crate::theme::ThemePalette;
 
-/// Renders `[2] Cleaner`: System, Browser, App & Privacy cleaner tree/list with checkboxes,
-/// risk badges, elevation lock badges, and live safety preview panel.
+/// Renders `[2] Cleaner`: grouped category list with subtotals, inline `/search`,
+/// fixed-width columns + 8-level size bars, and responsive scrollable Inspector.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
-    let palette = state.palette();
+    if area.width < 4 || area.height < 4 {
+        state.list_body_area = Rect::default();
+        return;
+    }
 
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(8), Constraint::Length(2)])
-        .split(area);
+    let show_split_inspector = state.last_layout_tier.shows_inspector();
+    if !show_split_inspector {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_inspector_pane(frame, area, state, true);
+        } else {
+            render_list_pane(frame, area, state);
+        }
+        return;
+    }
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-        .split(rows[0]);
+        .split(area);
 
-    let items = state.cleaner_items();
-    let items_len = items.len();
-    let list_items: Vec<ListItem<'_>> = items
-        .iter()
-        .map(|item| {
-            let is_sel = state.selected_item_ids.contains(&item.id);
-            let is_locked = item.requires_elevation.is_some();
-            let admin_tag = if is_locked {
-                Span::styled(
-                    " [Admin]",
-                    Style::default()
-                        .fg(palette.warning)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::raw("")
-            };
-            let active_tag = if !item.active_pids.is_empty() {
-                Span::styled(" [ACTIVE] ", Style::default().fg(palette.danger))
-            } else {
-                Span::raw("")
-            };
-            ListItem::new(Line::from(vec![
-                checkbox_span(is_sel, is_locked, &palette),
-                risk_badge(item.risk, &palette),
-                Span::raw(" "),
-                Span::styled(
-                    format!("[{:?}] ", item.category),
-                    Style::default().fg(palette.info),
-                ),
-                Span::raw(item.label.clone()),
-                admin_tag,
-                active_tag,
-                Span::styled(
-                    format!(" ({})", format_bytes(item.size_bytes)),
-                    palette.muted_style(),
-                ),
-            ]))
-        })
-        .collect();
+    render_list_pane(frame, cols[0], state);
+    render_inspector_pane(frame, cols[1], state, false);
+}
+
+fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let g = glyphs(state.icon_set);
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_count = state.cleaner_total_count();
+
+    let (items_len, sel_count, sel_bytes, max_size, grouped_rows, row_map, item_to_row) = {
+        let items = state.cleaner_items();
+        let items_len = items.len();
+        let mut sel_count = 0usize;
+        let mut sel_bytes = 0u64;
+        let mut max_size = 1u64;
+        for item in &items {
+            max_size = max_size.max(item.size_bytes);
+            if state.selected_item_ids.contains(&item.id) {
+                sel_count += 1;
+                sel_bytes = sel_bytes.saturating_add(item.size_bytes);
+            }
+        }
+
+        let inner_w = area.width.saturating_sub(2) as usize;
+        let content_w = inner_w.saturating_sub(2); // highlight_symbol "▶ "
+
+        let mut list_items = Vec::new();
+        let mut row_map: Vec<Option<usize>> = Vec::new();
+        let mut item_to_row: Vec<usize> = vec![0; items_len];
+
+        let categories = [
+            CleanerCategory::System,
+            CleanerCategory::Browser,
+            CleanerCategory::App,
+            CleanerCategory::Privacy,
+        ];
+        let mut cursor = 0usize;
+        for cat in categories {
+            let start = cursor;
+            while cursor < items_len && items[cursor].category == cat {
+                cursor += 1;
+            }
+            if cursor == start {
+                continue;
+            }
+            let slice = &items[start..cursor];
+            let cat_bytes: u64 = slice
+                .iter()
+                .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+            let header_text = format!(
+                " {} {} — {} {} • {}",
+                g.expanded,
+                format_category_label(cat, state.language),
+                slice.len(),
+                tr(state.language, "dash.items"),
+                format_bytes(cat_bytes),
+            );
+            list_items.push(ListItem::new(Line::from(Span::styled(
+                truncate_chars(&header_text, inner_w),
+                Style::default()
+                    .fg(palette.accent_secondary)
+                    .bg(palette.surface)
+                    .add_modifier(Modifier::BOLD),
+            ))));
+            row_map.push(None);
+
+            for (local_idx, item) in slice.iter().enumerate() {
+                let item_idx = start + local_idx;
+                item_to_row[item_idx] = list_items.len();
+                row_map.push(Some(item_idx));
+                list_items.push(build_cleaner_row(
+                    item, max_size, content_w, state, &palette,
+                ));
+            }
+        }
+
+        (
+            items_len,
+            sel_count,
+            sel_bytes,
+            max_size,
+            list_items,
+            row_map,
+            item_to_row,
+        )
+    };
+    let _ = max_size;
+    state.cleaner_row_map = row_map;
+
+    let title = format!(
+        " {} ({items_len}) · {}: {sel_count} ({}) ",
+        tr(state.language, "cleaner.items_title"),
+        tr(state.language, "cleaner.selected"),
+        format_bytes(sel_bytes),
+    );
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
 
     let list_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(palette.focused_border_style())
+        .border_style(border_style)
         .style(palette.base_style())
-        .title(Line::from(Span::styled(
-            format!(
-                " {} ({items_len}) ",
-                tr(state.language, "cleaner.items_title"),
-            ),
-            palette.title_style(),
-        )));
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = list_block.inner(area);
+    frame.render_widget(list_block, area);
 
-    // Preview panel lines computed before mutably borrowing `state`
-    let preview_lines = items
-        .get(state.cleaner_selected.min(items_len.saturating_sub(1)))
-        .map(|item| {
-            let mut lines = vec![
-                Line::from(vec![
-                    Span::styled("ID: ", palette.muted_style()),
-                    Span::raw(item.id.clone()),
-                ]),
-                Line::from(vec![
-                    Span::styled(
-                        format!("{}: ", tr(state.language, "cleaner.path")),
-                        palette.muted_style(),
-                    ),
-                    Span::raw(item.path.display().to_string()),
-                ]),
-                Line::from(vec![
-                    Span::styled(
-                        format!("{}: ", tr(state.language, "cleaner.size")),
-                        palette.muted_style(),
-                    ),
-                    Span::styled(
-                        format!(
-                            "{} ({} {}: {})",
-                            format_bytes(item.size_bytes),
-                            item.file_count,
-                            tr(state.language, "cleaner.files"),
-                            item.cleaner_id
-                        ),
-                        Style::default().fg(palette.warning),
-                    ),
-                ]),
-                Line::from(vec![
-                    Span::styled(
-                        format!("{}: ", tr(state.language, "cleaner.risk")),
-                        palette.muted_style(),
-                    ),
-                    risk_badge(item.risk, &palette),
-                ]),
-                Line::from(vec![
-                    Span::styled(
-                        format!("{}: ", tr(state.language, "cleaner.method")),
-                        palette.muted_style(),
-                    ),
-                    Span::raw(format!("{:?}", item.method)),
-                ]),
-            ];
-            if let Some(plan) = &item.requires_elevation {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "{}: {}",
-                        tr(state.language, "cleaner.elevation_required"),
-                        plan.display_command()
-                    ),
-                    Style::default()
-                        .fg(palette.warning)
-                        .add_modifier(Modifier::BOLD),
-                )));
-            }
-            if !item.active_pids.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "{}: PIDs {:?}",
-                        tr(state.language, "cleaner.active_guard"),
-                        item.active_pids
-                    ),
-                    Style::default().fg(palette.danger),
-                )));
-            }
-            if let Some(notes) = &item.notes {
-                lines.push(Line::from(vec![
-                    Span::styled("Notes: ", palette.muted_style()),
-                    Span::raw(notes.clone()),
-                ]));
-            }
-            lines
-        });
-    drop(items);
-
-    if items_len == 0 {
-        let inner = list_block.inner(cols[0]);
+    if inner.width == 0 || inner.height == 0 {
         state.list_body_area = Rect::default();
-        state.cleaner_list_state.select(None);
-        frame.render_widget(list_block, cols[0]);
-        frame.render_widget(
-            Paragraph::new(tr(state.language, "cleaner.no_scan")).style(palette.muted_style()),
-            inner,
-        );
-    } else {
-        state.list_body_area = list_block.inner(cols[0]);
-        let selected_idx = state.cleaner_selected.min(items_len - 1);
-        let mut list_state = std::mem::take(&mut state.cleaner_list_state);
-        list_state.select(Some(selected_idx));
-        let list = List::new(list_items)
-            .block(list_block)
-            .highlight_style(palette.highlight_style())
-            .highlight_symbol("▶ ");
-        frame.render_stateful_widget(list, cols[0], &mut list_state);
-        state.cleaner_list_state = list_state;
+        return;
     }
 
-    // Preview panel
+    let list_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            items_len,
+            total_count,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if items_len == 0 {
+        state.list_body_area = Rect::default();
+        state.cleaner_list_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "cleaner.no_scan"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            list_area,
+        );
+    } else {
+        state.list_body_area = list_area;
+        let selected_idx = state.cleaner_selected.min(items_len - 1);
+        let visual_row = item_to_row.get(selected_idx).copied().unwrap_or(0);
+        let mut list_state = std::mem::take(&mut state.cleaner_list_state);
+        list_state.select(Some(visual_row));
+        let list = List::new(grouped_rows)
+            .highlight_style(palette.highlight_style())
+            .highlight_symbol("▶ ");
+        frame.render_stateful_widget(list, list_area, &mut list_state);
+        state.cleaner_list_state = list_state;
+    }
+}
+
+fn build_cleaner_row(
+    item: &CleanItem,
+    max_size: u64,
+    content_w: usize,
+    state: &AppState,
+    palette: &ThemePalette,
+) -> ListItem<'static> {
+    let is_sel = state.selected_item_ids.contains(&item.id);
+    let is_locked = item.requires_elevation.is_some();
+    let check_span = checkbox_span_with(is_sel, is_locked, state.icon_set, palette);
+    let risk = risk_badge(item.risk, palette);
+    let risk_w = risk.width();
+    let risk_pad = 10usize.saturating_sub(risk_w);
+
+    let bar_w = if content_w >= 66 {
+        8usize
+    } else if content_w >= 52 {
+        5usize
+    } else {
+        0usize
+    };
+    let size_str = format!("{:>9}", format_bytes(item.size_bytes));
+    let ratio = if max_size > 0 {
+        (item.size_bytes as f64 / max_size as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bar_str = fractional_bar(ratio, bar_w, state.icon_set);
+    let right_w = 1 + size_str.chars().count() + if bar_w > 0 { 1 + bar_w } else { 0 };
+
+    let active_tag_w = if !item.active_pids.is_empty() { 4 } else { 0 };
+    let fixed_left_w = check_span.width() + 10 + 1 + active_tag_w;
+    let label_avail = content_w
+        .saturating_sub(fixed_left_w)
+        .saturating_sub(right_w)
+        .max(6);
+    let label_trim = truncate_chars(&item.label, label_avail);
+    let label_pad = content_w.saturating_sub(fixed_left_w + label_trim.chars().count() + right_w);
+
+    let mut spans = vec![check_span, risk, Span::raw(" ".repeat(risk_pad + 1))];
+    if !item.active_pids.is_empty() {
+        spans.push(Span::styled(
+            "[!] ",
+            Style::default()
+                .fg(palette.danger)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    spans.push(Span::styled(label_trim, Style::default().fg(palette.fg)));
+    if label_pad > 0 {
+        spans.push(Span::raw(" ".repeat(label_pad)));
+    }
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(size_str, palette.muted_style()));
+    if bar_w > 0 {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(bar_str, Style::default().fg(palette.accent)));
+    }
+    ListItem::new(Line::from(spans))
+}
+
+fn render_inspector_pane(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    compact_fullscreen: bool,
+) {
+    let palette = state.palette();
+    let is_focused = state.focus_pane == FocusPane::Inspector;
+    let border_style = if is_focused {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+
+    let title = if compact_fullscreen {
+        format!(
+            " {} · {} ",
+            tr(state.language, "cleaner.preview_title"),
+            tr(state.language, "cleaner.back_list_hint")
+        )
+    } else {
+        format!(" {} ", tr(state.language, "cleaner.preview_title"))
+    };
+
     let preview_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(palette.border_style())
+        .border_style(border_style)
         .style(palette.base_style())
-        .title(Line::from(Span::styled(
-            format!(" {} ", tr(state.language, "cleaner.preview_title")),
-            palette.title_style(),
-        )));
-    let preview_inner = preview_block.inner(cols[1]);
-    frame.render_widget(preview_block, cols[1]);
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let preview_inner = preview_block.inner(area);
+    frame.render_widget(preview_block, area);
 
-    if let Some(lines) = preview_lines {
-        frame.render_widget(
-            Paragraph::new(lines).wrap(Wrap { trim: false }),
-            preview_inner,
-        );
-    } else {
-        frame.render_widget(
-            Paragraph::new(tr(state.language, "cleaner.no_scan")).style(palette.muted_style()),
-            preview_inner,
-        );
+    if preview_inner.width == 0 || preview_inner.height == 0 {
+        return;
     }
 
-    let hint = Paragraph::new(Line::from(Span::styled(
-        tr(state.language, "cleaner.select_hint"),
-        palette.muted_style(),
-    )));
-    frame.render_widget(hint, rows[1]);
+    let items = state.cleaner_items();
+    let Some(item) = items
+        .get(state.cleaner_selected.min(items.len().saturating_sub(1)))
+        .copied()
+    else {
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "cleaner.no_scan"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            preview_inner,
+        );
+        return;
+    };
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("ID: ", palette.muted_style()),
+            Span::raw(item.id.clone()),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "cleaner.category")),
+                palette.muted_style(),
+            ),
+            Span::styled(
+                format_category_label(item.category, state.language),
+                Style::default().fg(palette.info),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "cleaner.path")),
+                palette.muted_style(),
+            ),
+            Span::raw(item.path.display().to_string()),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "cleaner.size")),
+                palette.muted_style(),
+            ),
+            Span::styled(
+                format!(
+                    "{} ({} {}: {})",
+                    format_bytes(item.size_bytes),
+                    item.file_count,
+                    tr(state.language, "cleaner.files"),
+                    item.cleaner_id
+                ),
+                Style::default().fg(palette.warning),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "cleaner.risk")),
+                palette.muted_style(),
+            ),
+            risk_badge(item.risk, &palette),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "cleaner.method")),
+                palette.muted_style(),
+            ),
+            Span::raw(format_method_label(&item.method, state.language)),
+        ]),
+    ];
+
+    if let Some(plan) = &item.requires_elevation {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} ({}): {}",
+                tr(state.language, "cleaner.elevation_required"),
+                format_elevation_tool_label(plan.tool),
+                plan.display_command()
+            ),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    if !item.active_pids.is_empty() {
+        let pids_str = item
+            .active_pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{}: PIDs {pids_str}",
+                tr(state.language, "cleaner.active_guard")
+            ),
+            Style::default().fg(palette.danger),
+        )));
+    }
+    if let Some(notes) = &item.notes {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "cleaner.notes")),
+                palette.muted_style(),
+            ),
+            Span::raw(notes.clone()),
+        ]));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((state.inspector_scroll, 0))
+            .wrap(Wrap { trim: false }),
+        preview_inner,
+    );
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
 }

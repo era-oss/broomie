@@ -1,94 +1,125 @@
+use std::collections::HashMap;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Cell, List, ListItem, Paragraph, Row, Table};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Cell, List, ListItem, Paragraph, Row, Table, Wrap,
+};
 
-use crate::app::{AppState, DiskSubView};
-use crate::components::widgets::format_bytes;
+use crate::app::{AppState, DiskSubView, DupeListRow, FocusPane};
+use crate::components::widgets::{
+    checkbox_span_with, format_bytes, fractional_bar, glyphs, render_inline_search_bar,
+    render_subview_strip,
+};
 use crate::i18n::tr;
+use crate::theme::ThemePalette;
 
-/// Renders `[4] Disk`: `ncdu`-style Disk Tree drill-down + Large/Old Files + BLAKE3 Duplicates & Hygiene.
+/// Renders `[4] Disk`: 1-row borderless subview strip, `ncdu`-style Disk Tree with breadcrumb & `..`,
+/// Large/Old Files with threshold badge & Inspector, and interactive BLAKE3 Duplicates & Hygiene.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
-    let palette = state.palette();
+    if area.width < 4 || area.height < 4 {
+        state.list_body_area = Rect::default();
+        state.hygiene_body_area = Rect::default();
+        return;
+    }
 
+    let palette = state.palette();
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(8),
-            Constraint::Length(2),
-        ])
+        .constraints([Constraint::Length(1), Constraint::Min(3)])
         .split(area);
 
-    // Subview tabs
-    let sub_tabs = [
-        (DiskSubView::Tree, tr(state.language, "disk.tree")),
-        (DiskSubView::LargeOld, tr(state.language, "disk.large_old")),
-        (
-            DiskSubView::Duplicates,
-            tr(state.language, "disk.duplicates"),
-        ),
+    let sub_labels = [
+        tr(state.language, "disk.sub_tree"),
+        tr(state.language, "disk.sub_large"),
+        tr(state.language, "disk.sub_dupes"),
     ];
-    let sub_block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(palette.border_style())
-        .style(palette.base_style());
-    let sub_inner = sub_block.inner(rows[0]);
-    let mut sub_spans = Vec::new();
-    let mut cursor_x = sub_inner.x;
-    state.subview_bar_areas.clear();
-    for (idx, (sub, label)) in sub_tabs.into_iter().enumerate() {
-        let text = format!(" {label} ");
-        let w = text.chars().count() as u16;
-        if cursor_x < sub_inner.right() && sub_inner.height > 0 {
-            let vis_w = w.min(sub_inner.right().saturating_sub(cursor_x));
-            if vis_w > 0 {
-                state
-                    .subview_bar_areas
-                    .push((idx, Rect::new(cursor_x, sub_inner.y, vis_w, 1)));
-            }
+    let active_idx = match state.disk_subview {
+        DiskSubView::Tree => 0,
+        DiskSubView::LargeOld => 1,
+        DiskSubView::Duplicates => 2,
+    };
+
+    let right_badge = match state.disk_subview {
+        DiskSubView::LargeOld => {
+            let threshold_str = format_threshold_label(state.large_threshold_mb());
+            Some(Span::styled(
+                format!(" >= {threshold_str} [m] "),
+                palette.pill_accent_style(),
+            ))
         }
-        cursor_x = cursor_x.saturating_add(w + 2);
-        let style = if sub == state.disk_subview {
-            Style::default()
-                .fg(palette.highlight_fg)
-                .bg(palette.accent_secondary)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            palette.muted_style()
-        };
-        sub_spans.push(Span::styled(text, style));
-        sub_spans.push(Span::raw("  "));
-    }
-    frame.render_widget(
-        Paragraph::new(Line::from(sub_spans)).block(sub_block),
+        DiskSubView::Duplicates => state.duplicates.as_ref().map(|r| {
+            Span::styled(
+                format!(" {} ", format_bytes(r.total_wasted_bytes)),
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            )
+        }),
+        DiskSubView::Tree => None,
+    };
+
+    let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
+    render_subview_strip(
+        frame,
         rows[0],
+        &sub_labels,
+        active_idx,
+        right_badge,
+        &palette,
+        &mut subview_areas,
     );
+    state.subview_bar_areas = subview_areas;
 
     match state.disk_subview {
         DiskSubView::Tree => render_disk_tree(frame, rows[1], state),
         DiskSubView::LargeOld => render_large_old(frame, rows[1], state),
         DiskSubView::Duplicates => render_duplicates(frame, rows[1], state),
     }
+}
 
-    let hint_key = if state.disk_subview == DiskSubView::LargeOld {
-        "disk.large_subview_hint"
+fn should_show_split_inspector(area: Rect, state: &AppState) -> (bool, bool) {
+    let term_w = state.last_terminal_width.max(area.width);
+    if term_w >= 136 {
+        (true, false)
+    } else if state.focus_pane == FocusPane::Inspector {
+        if term_w >= 100 {
+            (true, false)
+        } else {
+            (false, true)
+        }
     } else {
-        "disk.subview_hint"
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            tr(state.language, hint_key),
-            palette.muted_style(),
-        ))),
-        rows[2],
-    );
+        (false, false)
+    }
 }
 
 fn render_disk_tree(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let (split_inspector, compact_inspector) = should_show_split_inspector(area, state);
+    if compact_inspector {
+        state.list_body_area = Rect::default();
+        render_tree_inspector(frame, area, state, true);
+        return;
+    }
+
+    if split_inspector {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .split(area);
+        render_tree_master(frame, cols[0], state);
+        render_tree_inspector(frame, cols[1], state, false);
+    } else {
+        render_tree_master(frame, area, state);
+    }
+}
+
+fn render_tree_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
+    let g = glyphs(state.icon_set);
+    let searching = state.search_active || !state.search_input.value().is_empty();
+
     let title = if let Some(node) = state.current_disk_node() {
         format!(
             " {} — {} ({}) ",
@@ -100,76 +131,142 @@ fn render_disk_tree(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         format!(" {} ", tr(state.language, "disk.tree"))
     };
 
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(palette.focused_border_style())
+        .border_style(border_style)
         .style(palette.base_style())
         .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
 
     let Some(node) = state.current_disk_node() else {
-        let inner = block.inner(area);
         state.list_body_area = Rect::default();
         state.disk_tree_table_state.select(None);
-        frame.render_widget(block, area);
         frame.render_widget(
-            Paragraph::new("No disk tree scanned yet. Press [s] to analyze.")
-                .style(palette.muted_style()),
+            Paragraph::new(tr(state.language, "disk.tree_empty"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
             inner,
         );
         return;
     };
 
-    let total = node.size_bytes.max(1);
     let node_path_disp = node.path.display().to_string();
+    let total = node.size_bytes.max(1);
     let node_size = node.size_bytes;
     let node_files = node.file_count;
-    let table_rows: Vec<Row<'_>> = state
-        .filtered_disk_children()
-        .iter()
-        .map(|child| {
-            let pct = (child.size_bytes as f64 / total as f64) * 100.0;
-            let bar_len = ((pct / 100.0) * 16.0).round() as usize;
-            let bar = format!(
-                "[{}{}] {:5.1}%",
-                "#".repeat(bar_len),
-                " ".repeat(16usize.saturating_sub(bar_len)),
-                pct
-            );
-            let kind = if child.is_dir { "/" } else { "" };
-            Row::new(vec![
-                Cell::from(format!("{}{}", child.name, kind)),
-                Cell::from(format_bytes(child.size_bytes)),
-                Cell::from(bar),
-                Cell::from(format!("{} files", child.file_count)),
-            ])
-        })
-        .collect();
-    let row_count = table_rows.len();
+    let total_children = state.disk_tree_total_count();
+    let has_parent = !state.disk_breadcrumb.is_empty();
 
+    // Optional clickable breadcrumb bar + optional inline search bar
+    let mut body_area = inner;
+    if body_area.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(body_area);
+        render_breadcrumb_bar(frame, chunks[0], state, &palette);
+        body_area = chunks[1];
+    }
+    if searching && body_area.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(body_area);
+        let matched = state.filtered_disk_children().len();
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            matched,
+            total_children,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        body_area = chunks[1];
+    }
+
+    let bar_w = if body_area.width >= 60 { 10 } else { 6 };
+    let mut table_rows: Vec<Row<'_>> = Vec::new();
+    if has_parent {
+        table_rows.push(Row::new(vec![
+            Cell::from(Span::styled(
+                format!("{} ..", g.folder),
+                Style::default()
+                    .fg(palette.accent_secondary)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Cell::from("—"),
+            Cell::from(Span::styled(
+                tr(state.language, "disk.parent_dir"),
+                palette.muted_style(),
+            )),
+            Cell::from(""),
+        ]));
+    }
+
+    for child in state.filtered_disk_children() {
+        let ratio = (child.size_bytes as f64 / total as f64).clamp(0.0, 1.0);
+        let pct = ratio * 100.0;
+        let bar = fractional_bar(ratio, bar_w, state.icon_set);
+        let kind = if child.is_dir { "/" } else { "" };
+        let icon = if child.is_dir { g.folder } else { g.file };
+        let bar_color = if pct >= 50.0 {
+            palette.warning
+        } else {
+            palette.accent
+        };
+        table_rows.push(Row::new(vec![
+            Cell::from(format!("{icon} {}{}", child.name, kind)),
+            Cell::from(format!("{:>9}", format_bytes(child.size_bytes))),
+            Cell::from(Line::from(vec![
+                Span::styled(bar, Style::default().fg(bar_color)),
+                Span::styled(format!(" {:5.1}%", pct), palette.muted_style()),
+            ])),
+            Cell::from(format!(
+                "{} {}",
+                child.file_count,
+                tr(state.language, "cleaner.files")
+            )),
+        ]));
+    }
+
+    let row_count = table_rows.len();
     if row_count == 0 {
-        let inner = block.inner(area);
         state.list_body_area = Rect::default();
         state.disk_tree_table_state.select(None);
-        frame.render_widget(block, area);
         frame.render_widget(
             Paragraph::new(format!(
-                "Leaf node: {} ({}, {} files)",
+                "{} ({}, {} {})",
                 node_path_disp,
                 format_bytes(node_size),
-                node_files
-            )),
-            inner,
+                node_files,
+                tr(state.language, "cleaner.files")
+            ))
+            .wrap(Wrap { trim: false }),
+            body_area,
         );
         return;
     }
 
-    let inner = block.inner(area);
     state.list_body_area = Rect::new(
-        inner.x,
-        inner.y.saturating_add(1),
-        inner.width,
-        inner.height.saturating_sub(1),
+        body_area.x,
+        body_area.y.saturating_add(1),
+        body_area.width,
+        body_area.height.saturating_sub(1),
     );
     let selected_idx = state.disk_selected.min(row_count - 1);
 
@@ -179,17 +276,241 @@ fn render_disk_tree(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         table_rows,
         [
             Constraint::Percentage(38),
-            Constraint::Length(12),
-            Constraint::Length(26),
-            Constraint::Min(12),
+            Constraint::Length(11),
+            Constraint::Length((bar_w + 8) as u16),
+            Constraint::Min(10),
         ],
     )
-    .header(Row::new(vec!["Entry", "Size", "Usage", "Files"]).style(palette.title_style()))
-    .block(block)
+    .header(
+        Row::new(vec![
+            "Entry",
+            tr(state.language, "cleaner.size"),
+            "Usage",
+            tr(state.language, "cleaner.files"),
+        ])
+        .style(palette.title_style()),
+    )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, area, &mut table_state);
+    frame.render_stateful_widget(table, body_area, &mut table_state);
     state.disk_tree_table_state = table_state;
+}
+
+fn render_breadcrumb_bar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    palette: &ThemePalette,
+) {
+    state.disk_breadcrumb_areas.clear();
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let mut spans = Vec::new();
+    let mut cursor_x = area.x;
+    let max_x = area.right();
+
+    let root_label = format!(" {} ", tr(state.language, "disk.root_label"));
+    let root_w = Span::raw(root_label.as_str()).width() as u16;
+    let root_vis = root_w.min(max_x.saturating_sub(cursor_x));
+    if root_vis > 0 {
+        state
+            .disk_breadcrumb_areas
+            .push((0, Rect::new(cursor_x, area.y, root_vis, 1)));
+        cursor_x = cursor_x.saturating_add(root_vis);
+        let style = if state.disk_breadcrumb.is_empty() {
+            palette.pill_secondary_style()
+        } else {
+            Style::default()
+                .fg(palette.info)
+                .add_modifier(Modifier::BOLD)
+        };
+        spans.push(Span::styled(root_label, style));
+    }
+
+    let total_segs = state.disk_breadcrumb.len();
+    for (idx, seg) in state.disk_breadcrumb.iter().enumerate() {
+        if cursor_x.saturating_add(3) >= max_x {
+            break;
+        }
+        spans.push(Span::styled(" › ", palette.subtle_border_style()));
+        cursor_x = cursor_x.saturating_add(3);
+
+        let text = format!(" {seg} ");
+        let w = Span::raw(text.as_str()).width() as u16;
+        let vis = w.min(max_x.saturating_sub(cursor_x));
+        if vis == 0 {
+            break;
+        }
+        state
+            .disk_breadcrumb_areas
+            .push((idx + 1, Rect::new(cursor_x, area.y, vis, 1)));
+        cursor_x = cursor_x.saturating_add(vis);
+        let style = if idx + 1 == total_segs {
+            palette.pill_secondary_style()
+        } else {
+            palette.muted_style()
+        };
+        spans.push(Span::styled(text, style));
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(palette.surface_style()),
+        area,
+    );
+}
+
+fn render_tree_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    compact_fullscreen: bool,
+) {
+    let palette = state.palette();
+    let is_focused = state.focus_pane == FocusPane::Inspector;
+    let border_style = if is_focused {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let title = if compact_fullscreen {
+        format!(
+            " {} · {} ",
+            tr(state.language, "disk.sub_tree"),
+            tr(state.language, "cleaner.back_list_hint")
+        )
+    } else {
+        format!(" {} ", tr(state.language, "cleaner.preview_title"))
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let Some(parent) = state.current_disk_node() else {
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "disk.tree_empty"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    };
+
+    let has_parent = !state.disk_breadcrumb.is_empty();
+    let children = state.filtered_disk_children();
+    let total_rows = if has_parent {
+        children.len() + 1
+    } else {
+        children.len()
+    };
+    if total_rows == 0 {
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "cleaner.no_selection")).style(palette.muted_style()),
+            inner,
+        );
+        return;
+    }
+
+    let idx = state.disk_selected.min(total_rows - 1);
+    let lines = if has_parent && idx == 0 {
+        vec![
+            Line::from(Span::styled(
+                tr(state.language, "disk.parent_dir"),
+                Style::default()
+                    .fg(palette.accent_secondary)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "cleaner.path")),
+                    palette.muted_style(),
+                ),
+                Span::raw(parent.path.display().to_string()),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "disk.exact_size")),
+                    palette.muted_style(),
+                ),
+                Span::raw(format!(
+                    "{} ({} B)",
+                    format_bytes(parent.size_bytes),
+                    parent.size_bytes
+                )),
+            ]),
+        ]
+    } else {
+        let child_idx = if has_parent { idx - 1 } else { idx };
+        let child = children[child_idx];
+        let pct = (child.size_bytes as f64 / parent.size_bytes.max(1) as f64) * 100.0;
+        let kind = if child.is_dir {
+            tr(state.language, "disk.kind_dir")
+        } else {
+            tr(state.language, "disk.kind_file")
+        };
+        vec![
+            Line::from(vec![
+                Span::styled("Name: ", palette.muted_style()),
+                Span::styled(
+                    child.name.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" ({kind})"), palette.muted_style()),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "cleaner.path")),
+                    palette.muted_style(),
+                ),
+                Span::raw(child.path.display().to_string()),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "disk.exact_size")),
+                    palette.muted_style(),
+                ),
+                Span::styled(
+                    format!(
+                        "{} ({} B)",
+                        format_bytes(child.size_bytes),
+                        child.size_bytes
+                    ),
+                    Style::default().fg(palette.warning),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "disk.pct_parent")),
+                    palette.muted_style(),
+                ),
+                Span::styled(format!("{pct:.2}%"), Style::default().fg(palette.accent)),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "cleaner.files")),
+                    palette.muted_style(),
+                ),
+                Span::raw(child.file_count.to_string()),
+            ]),
+        ]
+    };
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((state.inspector_scroll, 0))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 fn format_threshold_label(mb: u64) -> String {
@@ -201,69 +522,149 @@ fn format_threshold_label(mb: u64) -> String {
 }
 
 fn render_large_old(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let (split_inspector, compact_inspector) = should_show_split_inspector(area, state);
+    if compact_inspector {
+        state.list_body_area = Rect::default();
+        render_large_inspector(frame, area, state, true);
+        return;
+    }
+
+    if split_inspector {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .split(area);
+        render_large_master(frame, cols[0], state);
+        render_large_inspector(frame, cols[1], state, false);
+    } else {
+        render_large_master(frame, area, state);
+    }
+}
+
+fn render_large_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
     let threshold_str = format_threshold_label(state.large_threshold_mb());
-    let rows: Vec<Row<'_>> = state
-        .filtered_large_files()
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_count = state.large_files.len();
+
+    let (sel_count, sel_bytes) = {
+        let mut c = 0usize;
+        let mut b = 0u64;
+        for entry in &state.large_files {
+            if state.selected_large_paths.contains(&entry.path) {
+                c += 1;
+                b = b.saturating_add(entry.size_bytes);
+            }
+        }
+        (c, b)
+    };
+
+    let filtered = state.filtered_large_files();
+    let row_count = filtered.len();
+    let max_size = filtered
+        .iter()
+        .map(|e| e.size_bytes)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
+    let bar_w = if area.width >= 76 { 8 } else { 5 };
+    let rows: Vec<Row<'_>> = filtered
         .iter()
         .map(|entry| {
             let is_sel = state.selected_large_paths.contains(&entry.path);
-            let check_cell = if is_sel {
-                Cell::from(Span::styled(
-                    "[✓]",
-                    Style::default()
-                        .fg(palette.success)
-                        .add_modifier(Modifier::BOLD),
-                ))
+            let check_cell = Cell::from(Line::from(checkbox_span_with(
+                is_sel,
+                false,
+                state.icon_set,
+                &palette,
+            )));
+            let age_style = if entry.age_days >= 90 {
+                Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD)
+            } else if entry.age_days >= 30 {
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD)
             } else {
-                Cell::from(Span::styled("[ ]", palette.muted_style()))
+                palette.muted_style()
             };
+            let ratio = (entry.size_bytes as f64 / max_size as f64).clamp(0.0, 1.0);
+            let bar = fractional_bar(ratio, bar_w, state.icon_set);
             Row::new(vec![
                 check_cell,
-                Cell::from(format_bytes(entry.size_bytes)),
-                Cell::from(format!("{}d", entry.age_days)),
+                Cell::from(format!("{:>9}", format_bytes(entry.size_bytes))),
+                Cell::from(Span::styled(bar, Style::default().fg(palette.accent))),
+                Cell::from(Span::styled(format!("{:>4}d", entry.age_days), age_style)),
                 Cell::from(entry.path.display().to_string()),
             ])
         })
         .collect();
-    let row_count = rows.len();
-    let sel_count = state.selected_large_paths.len();
-    let sel_suffix = if sel_count > 0 {
-        format!(", {sel_count} selected")
+
+    let title = format!(
+        " {} (>= {threshold_str}) ({row_count}) · {}: {sel_count} ({}) ",
+        tr(state.language, "disk.large_old"),
+        tr(state.language, "cleaner.selected"),
+        format_bytes(sel_bytes),
+    );
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
     } else {
-        String::new()
+        palette.border_style()
     };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(palette.focused_border_style())
+        .border_style(border_style)
         .style(palette.base_style())
-        .title(Line::from(Span::styled(
-            format!(" Large/Old (>= {threshold_str}) — [m] Cycle ({row_count}{sel_suffix}) "),
-            palette.title_style(),
-        )));
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let table_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            row_count,
+            total_count,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
 
     if row_count == 0 {
-        let inner = block.inner(area);
         state.list_body_area = Rect::default();
         state.disk_large_table_state.select(None);
-        frame.render_widget(block, area);
         frame.render_widget(
-            Paragraph::new(
-                "No large/old files loaded. Press [s] to scan or [m] to cycle threshold.",
-            )
-            .style(palette.muted_style()),
-            inner,
+            Paragraph::new(tr(state.language, "disk.large_empty"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            table_area,
         );
         return;
     }
 
-    let inner = block.inner(area);
     state.list_body_area = Rect::new(
-        inner.x,
-        inner.y.saturating_add(1),
-        inner.width,
-        inner.height.saturating_sub(1),
+        table_area.x,
+        table_area.y.saturating_add(1),
+        table_area.width,
+        table_area.height.saturating_sub(1),
     );
     let selected_idx = state.disk_selected.min(row_count - 1);
 
@@ -273,114 +674,455 @@ fn render_large_old(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         rows,
         [
             Constraint::Length(4),
-            Constraint::Length(12),
-            Constraint::Length(8),
-            Constraint::Min(20),
+            Constraint::Length(10),
+            Constraint::Length((bar_w + 1) as u16),
+            Constraint::Length(6),
+            Constraint::Min(16),
         ],
     )
-    .header(Row::new(vec!["", "Size", "Age", "Path"]).style(palette.title_style()))
-    .block(block)
+    .header(
+        Row::new(vec![
+            "",
+            tr(state.language, "cleaner.size"),
+            "",
+            tr(state.language, "disk.age_days"),
+            tr(state.language, "cleaner.path"),
+        ])
+        .style(palette.title_style()),
+    )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, area, &mut table_state);
+    frame.render_stateful_widget(table, table_area, &mut table_state);
     state.disk_large_table_state = table_state;
 }
 
-fn render_duplicates(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+fn render_large_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    compact_fullscreen: bool,
+) {
     let palette = state.palette();
+    let is_focused = state.focus_pane == FocusPane::Inspector;
+    let border_style = if is_focused {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let title = if compact_fullscreen {
+        format!(
+            " {} · {} ",
+            tr(state.language, "disk.large_old"),
+            tr(state.language, "cleaner.back_list_hint")
+        )
+    } else {
+        format!(" {} ", tr(state.language, "cleaner.preview_title"))
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let entries = state.filtered_large_files();
+    let Some(entry) = entries
+        .get(state.disk_selected.min(entries.len().saturating_sub(1)))
+        .copied()
+    else {
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "disk.large_empty"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    };
+
+    let age_color = if entry.age_days >= 90 {
+        palette.danger
+    } else if entry.age_days >= 30 {
+        palette.warning
+    } else {
+        palette.fg_muted
+    };
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "cleaner.path")),
+                palette.muted_style(),
+            ),
+            Span::raw(entry.path.display().to_string()),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "disk.exact_size")),
+                palette.muted_style(),
+            ),
+            Span::styled(
+                format!(
+                    "{} ({} B)",
+                    format_bytes(entry.size_bytes),
+                    entry.size_bytes
+                ),
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "disk.age_days")),
+                palette.muted_style(),
+            ),
+            Span::styled(
+                format!("{}d", entry.age_days),
+                Style::default().fg(age_color).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "disk.modified")),
+                palette.muted_style(),
+            ),
+            Span::raw(entry.modified_at.format("%Y-%m-%d %H:%M").to_string()),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            tr(state.language, "disk.trash_safety_note"),
+            Style::default().fg(palette.success),
+        )),
+    ];
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((state.inspector_scroll, 0))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn render_duplicates(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let is_compact = !state.last_layout_tier.shows_inspector();
+    if is_compact {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_hygiene_pane(frame, area, state, true);
+        } else {
+            state.hygiene_body_area = Rect::default();
+            render_dupes_pane(frame, area, state);
+        }
+        return;
+    }
+
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
         .split(area);
 
+    render_dupes_pane(frame, cols[0], state);
+    render_hygiene_pane(frame, cols[1], state, false);
+}
+
+fn render_dupes_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let g = glyphs(state.icon_set);
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_groups = state.duplicates_total_count();
+    let matched_groups = state.filtered_duplicate_groups().len();
+
+    // Precompute unselected copy counts per group so protected copy markers are clear
+    let mut unselected_counts: HashMap<String, usize> = HashMap::new();
+    let mut selected_counts: HashMap<String, usize> = HashMap::new();
+    let mut sel_dupe_bytes = 0u64;
+    if let Some(report) = &state.duplicates {
+        for group in &report.groups {
+            let mut unsel = 0usize;
+            let mut sel = 0usize;
+            for p in &group.paths {
+                if state.selected_dupe_paths.contains(p) {
+                    sel += 1;
+                    sel_dupe_bytes = sel_dupe_bytes.saturating_add(group.file_size);
+                } else {
+                    unsel += 1;
+                }
+            }
+            unselected_counts.insert(group.hash_hex.clone(), unsel);
+            selected_counts.insert(group.hash_hex.clone(), sel);
+        }
+    }
+
+    let rows = state.flattened_dupe_rows();
+    let row_count = rows.len();
+    let sel_dupe_count = state.selected_dupe_paths.len();
+    let dup_title = if sel_dupe_count > 0 {
+        format!(
+            " {} ({matched_groups}) · {}: {sel_dupe_count} ({}) ",
+            tr(state.language, "disk.duplicates"),
+            tr(state.language, "cleaner.selected"),
+            format_bytes(sel_dupe_bytes),
+        )
+    } else {
+        format!(
+            " {} ({matched_groups}) ",
+            tr(state.language, "disk.duplicates")
+        )
+    };
+
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
     let dup_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(palette.focused_border_style())
+        .border_style(border_style)
         .style(palette.base_style())
-        .title(Line::from(Span::styled(
-            format!(" {} ", tr(state.language, "disk.duplicates")),
-            palette.title_style(),
-        )));
+        .title(Line::from(Span::styled(dup_title, palette.title_style())));
+    let inner = dup_block.inner(area);
+    frame.render_widget(dup_block, area);
 
-    let items: Vec<ListItem<'_>> = state
-        .filtered_duplicate_groups()
-        .iter()
-        .map(|g| {
-            let short_hash: String = g.hash_hex.chars().take(10).collect();
-            let first_path = g
-                .paths
-                .first()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!("[{short_hash}] "),
-                    Style::default().fg(palette.info),
-                ),
-                Span::raw(format!(
-                    "{} x{} (wasted {}) ",
-                    format_bytes(g.file_size),
-                    g.paths.len(),
-                    format_bytes(g.wasted_bytes)
-                )),
-                Span::styled(first_path, palette.muted_style()),
-            ]))
-        })
-        .collect();
-    if !items.is_empty() {
-        state.list_body_area = dup_block.inner(cols[0]);
-        let selected_idx = state.disk_selected.min(items.len() - 1);
-        let mut list_state = std::mem::take(&mut state.disk_dupes_list_state);
-        list_state.select(Some(selected_idx));
-        let list = List::new(items)
-            .block(dup_block)
-            .highlight_style(palette.highlight_style())
-            .highlight_symbol("▶ ");
-        frame.render_stateful_widget(list, cols[0], &mut list_state);
-        state.disk_dupes_list_state = list_state;
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let list_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            matched_groups,
+            total_groups,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        chunks[1]
     } else {
-        let inner = dup_block.inner(cols[0]);
+        inner
+    };
+
+    if row_count == 0 {
         state.list_body_area = Rect::default();
         state.disk_dupes_list_state.select(None);
-        frame.render_widget(dup_block, cols[0]);
         frame.render_widget(
-            Paragraph::new("No duplicate groups found yet. Press [s] to scan.")
-                .style(palette.muted_style()),
-            inner,
+            Paragraph::new(tr(state.language, "disk.dupes_empty"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            list_area,
         );
+        return;
     }
+
+    let list_items: Vec<ListItem<'_>> = rows
+        .into_iter()
+        .map(|row| match row {
+            DupeListRow::GroupHeader {
+                hash_hex,
+                file_size,
+                copy_count,
+                wasted_bytes,
+                first_path,
+                expanded,
+            } => {
+                let arrow = if expanded { g.expanded } else { g.collapsed };
+                let short_hash: String = hash_hex.chars().take(10).collect();
+                let sel_in_grp = selected_counts.get(&hash_hex).copied().unwrap_or(0);
+                let mut spans = vec![
+                    Span::styled(
+                        format!("{arrow} [{short_hash}] "),
+                        Style::default()
+                            .fg(palette.info)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(format!(
+                        "{} x{copy_count} ({}) ",
+                        format_bytes(file_size),
+                        format_bytes(wasted_bytes)
+                    )),
+                ];
+                if sel_in_grp > 0 {
+                    spans.push(Span::styled(
+                        format!("[{sel_in_grp} sel] "),
+                        Style::default()
+                            .fg(palette.success)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                spans.push(Span::styled(
+                    first_path.display().to_string(),
+                    palette.muted_style(),
+                ));
+                ListItem::new(Line::from(spans))
+            }
+            DupeListRow::FileCopy {
+                hash_hex,
+                path,
+                copy_index,
+                ..
+            } => {
+                let is_sel = state.selected_dupe_paths.contains(&path);
+                let unsel_left = unselected_counts.get(&hash_hex).copied().unwrap_or(1);
+                let is_protected_keep = !is_sel && (unsel_left <= 1 || copy_index == 0);
+                let mut spans = vec![
+                    Span::raw("  "),
+                    checkbox_span_with(is_sel, false, state.icon_set, &palette),
+                ];
+                if is_protected_keep {
+                    spans.push(Span::styled(
+                        format!("{} ", tr(state.language, "disk.dupe_keep_tag")),
+                        Style::default()
+                            .fg(palette.info)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                spans.push(Span::styled(
+                    path.display().to_string(),
+                    if is_sel {
+                        Style::default().fg(palette.warning)
+                    } else {
+                        Style::default().fg(palette.fg)
+                    },
+                ));
+                ListItem::new(Line::from(spans))
+            }
+        })
+        .collect();
+
+    state.list_body_area = list_area;
+    let selected_idx = state.disk_selected.min(row_count - 1);
+    let mut list_state = std::mem::take(&mut state.disk_dupes_list_state);
+    list_state.select(Some(selected_idx));
+    let list = List::new(list_items)
+        .highlight_style(palette.highlight_style())
+        .highlight_symbol("▶ ");
+    frame.render_stateful_widget(list, list_area, &mut list_state);
+    state.disk_dupes_list_state = list_state;
+}
+
+fn render_hygiene_pane(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_fullscreen: bool,
+) {
+    let palette = state.palette();
+    let is_focused = state.focus_pane == FocusPane::Inspector;
+    let border_style = if is_focused {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+
+    let sel_hyg = state.selected_hygiene_paths.len();
+    let title = if compact_fullscreen {
+        format!(
+            " {} ({sel_hyg}) · {} ",
+            tr(state.language, "disk.empty_broken"),
+            tr(state.language, "cleaner.back_list_hint")
+        )
+    } else if sel_hyg > 0 {
+        format!(
+            " {} · {}: {sel_hyg} ",
+            tr(state.language, "disk.empty_broken"),
+            tr(state.language, "cleaner.selected")
+        )
+    } else {
+        format!(" {} ", tr(state.language, "disk.empty_broken"))
+    };
 
     let hyg_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(palette.border_style())
+        .border_style(border_style)
         .style(palette.base_style())
-        .title(Line::from(Span::styled(
-            format!(" {} ", tr(state.language, "disk.empty_broken")),
-            palette.title_style(),
-        )));
-    let hyg_inner = hyg_block.inner(cols[1]);
-    frame.render_widget(hyg_block, cols[1]);
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let hyg_inner = hyg_block.inner(area);
+    frame.render_widget(hyg_block, area);
 
-    if let Some(hyg) = &state.hygiene {
-        let mut lines = vec![
-            Line::from(Span::styled(
-                format!("Empty Dirs: {}", hyg.empty_dirs.len()),
+    if hyg_inner.width == 0 || hyg_inner.height == 0 {
+        state.hygiene_body_area = Rect::default();
+        return;
+    }
+
+    let (empty_count, broken_count) = state
+        .hygiene
+        .as_ref()
+        .map(|h| (h.empty_dirs.len(), h.broken_symlinks.len()))
+        .unwrap_or((0, 0));
+
+    let list_area = if hyg_inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(hyg_inner);
+        let summary_line = Line::from(vec![
+            Span::styled(
+                format!("Empty Dirs: {empty_count}"),
                 Style::default().fg(palette.warning),
-            )),
-            Line::from(Span::styled(
-                format!("Broken Symlinks: {}", hyg.broken_symlinks.len()),
+            ),
+            Span::styled("  •  ", palette.subtle_border_style()),
+            Span::styled(
+                format!("Broken Symlinks: {broken_count}"),
                 Style::default().fg(palette.danger),
-            )),
-            Line::from(""),
-        ];
-        for p in hyg.empty_dirs.iter().take(5) {
-            lines.push(Line::from(format!("  [empty] {}", p.display())));
-        }
-        for p in hyg.broken_symlinks.iter().take(5) {
-            lines.push(Line::from(format!("  [broken] {}", p.display())));
-        }
-        frame.render_widget(Paragraph::new(lines), hyg_inner);
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(summary_line), chunks[0]);
+        chunks[1]
+    } else {
+        hyg_inner
+    };
+
+    let items: Vec<ListItem<'_>> = state
+        .hygiene_entries()
+        .into_iter()
+        .map(|(is_broken, path)| {
+            let is_sel = state.selected_hygiene_paths.contains(path);
+            let (tag, tag_color) = if is_broken {
+                (tr(state.language, "disk.broken_link_tag"), palette.danger)
+            } else {
+                (tr(state.language, "disk.empty_dir_tag"), palette.warning)
+            };
+            ListItem::new(Line::from(vec![
+                checkbox_span_with(is_sel, false, state.icon_set, &palette),
+                Span::styled(format!("{tag} "), Style::default().fg(tag_color)),
+                Span::styled(path.display().to_string(), Style::default().fg(palette.fg)),
+            ]))
+        })
+        .collect();
+
+    if items.is_empty() {
+        state.hygiene_body_area = Rect::default();
+        state.hygiene_list_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "disk.hygiene_empty"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            list_area,
+        );
+    } else {
+        state.hygiene_body_area = list_area;
+        let selected_idx = state.hygiene_selected.min(items.len() - 1);
+        let mut list_state = std::mem::take(&mut state.hygiene_list_state);
+        list_state.select(Some(selected_idx));
+        let list = List::new(items)
+            .highlight_style(palette.highlight_style())
+            .highlight_symbol("▶ ");
+        frame.render_stateful_widget(list, list_area, &mut list_state);
+        state.hygiene_list_state = list_state;
     }
 }

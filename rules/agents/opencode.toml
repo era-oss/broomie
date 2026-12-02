@@ -1,0 +1,17 @@
+id = "agent.opencode"
+name = "OpenCode Caches"
+description = "OpenCode CLI and TUI cache directories"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["opencode"]
+
+[[targets]]
+label = "OpenCode Caches"
+paths = [
+  "$XDG_CACHE_HOME/opencode",
+  "~/.cache/opencode",
+  "~/Library/Caches/opencode",
+  "%LOCALAPPDATA%/opencode/cache",
+]
+risk = "Safe"

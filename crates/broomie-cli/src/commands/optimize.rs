@@ -1,0 +1,452 @@
+use std::io::Write;
+use std::sync::Arc;
+
+use broomie_core::platform::{
+    ElevationCredential, ElevationPassword, PlatformProfile, PrivilegeLevel,
+};
+use broomie_core::{
+    BroomieError, CoreBackend, CoreCommand, CoreEvent, OptimizationAction, OptimizationApplyResult,
+    OptimizationRecommendation, OptimizationReport,
+};
+use miette::{IntoDiagnostic, miette};
+
+use crate::cli::{OptimizeApplyArgs, OptimizeArgs, OptimizeSubcommand};
+use crate::commands::{ConfirmPolicy, PasswordPolicy, run_command, run_command_core};
+use crate::output::write_json;
+
+const MAX_AUTH_ATTEMPTS: usize = 3;
+
+/// Runs `broomie optimize` (scan) or `broomie optimize apply <ID>`.
+pub async fn run(
+    args: OptimizeArgs,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    password_policy: &PasswordPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    match args.command {
+        None => run_scan(args.json, backend, out).await,
+        Some(OptimizeSubcommand::Apply(apply_args)) => {
+            run_apply(apply_args, backend, confirm, password_policy, out).await
+        }
+    }
+}
+
+async fn run_scan(
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let events = run_command(backend, CoreCommand::ScanOptimizations).await?;
+    let report = extract_optimization_report(events)?;
+    if json {
+        return write_json(out, &report);
+    }
+
+    write_scan_human(out, &report)
+}
+
+async fn run_apply(
+    args: OptimizeApplyArgs,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    password_policy: &PasswordPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    if args.password_stdin && !args.yes && !args.dry_run {
+        return Err(miette!(
+            "--password-stdin requires -y/--yes because stdin is consumed for the password"
+        ));
+    }
+
+    let scan_events = run_command(backend, CoreCommand::ScanOptimizations).await?;
+    let report = extract_optimization_report(scan_events)?;
+    let available_ids: Vec<String> = report
+        .recommendations
+        .iter()
+        .map(|r| r.id.clone())
+        .collect();
+
+    let rec = report
+        .recommendations
+        .into_iter()
+        .find(|r| r.id == args.id)
+        .ok_or_else(|| {
+            if available_ids.is_empty() {
+                miette!(
+                    "optimization '{}' not found (no actionable recommendations detected)",
+                    args.id
+                )
+            } else {
+                miette!(
+                    "optimization '{}' not found; available IDs: {}",
+                    args.id,
+                    available_ids.join(", ")
+                )
+            }
+        })?;
+
+    match &rec.action {
+        OptimizationAction::Advisory {
+            manual_steps,
+            docs_hint,
+        } => {
+            let events = run_command(
+                backend,
+                CoreCommand::ApplyOptimization {
+                    recommendation: rec.clone(),
+                    dry_run: args.dry_run,
+                    credential: ElevationCredential::NativePrompt,
+                },
+            )
+            .await?;
+            let result = extract_apply_result(events)?;
+            if args.json {
+                return write_json(out, &result);
+            }
+            write_advisory_human(out, &rec, manual_steps, docs_hint.as_deref(), &result)
+        }
+        OptimizationAction::Command {
+            program,
+            args: cmd_args,
+            requires_elevation,
+        } => {
+            let cmd_display = format_command(program, cmd_args);
+            let is_elevated = requires_elevation.is_some();
+
+            if !args.dry_run && !args.yes {
+                write_pre_apply_summary(&mut std::io::stderr(), &rec, &cmd_display, is_elevated)?;
+                let elev_note = if is_elevated { " [Admin Required]" } else { "" };
+                let prompt = format!(
+                    "Proceed to apply optimization '{}' (`{}`){}?",
+                    rec.id, cmd_display, elev_note
+                );
+                if !confirm.confirm_action(&prompt, "optimization apply")? {
+                    return Err(miette!("optimization aborted by user"));
+                }
+            }
+
+            let profile_info = backend.profile();
+            let apply_events =
+                if is_elevated && profile_info.privilege == PrivilegeLevel::User && !args.dry_run {
+                    execute_elevated_optimization(
+                        backend,
+                        password_policy,
+                        rec.clone(),
+                        args.elevate,
+                        args.password_stdin,
+                        &profile_info,
+                    )
+                    .await?
+                } else {
+                    run_command(
+                        backend,
+                        CoreCommand::ApplyOptimization {
+                            recommendation: rec.clone(),
+                            dry_run: args.dry_run,
+                            credential: ElevationCredential::NativePrompt,
+                        },
+                    )
+                    .await?
+                };
+
+            let result = extract_apply_result(apply_events)?;
+            if args.json {
+                return write_json(out, &result);
+            }
+
+            write_apply_result_human(out, &rec, &result)
+        }
+    }
+}
+
+async fn execute_elevated_optimization(
+    backend: &Arc<dyn CoreBackend>,
+    password_policy: &PasswordPolicy,
+    recommendation: OptimizationRecommendation,
+    elevate_flag: bool,
+    password_stdin_flag: bool,
+    profile: &PlatformProfile,
+) -> miette::Result<Vec<CoreEvent>> {
+    if !profile.supports_password_elevation() {
+        let mut err = std::io::stderr();
+        if writeln!(
+            err,
+            "Requesting administrator privileges via system prompt for optimization '{}'...",
+            recommendation.id
+        )
+        .is_err()
+        {
+            // Non-fatal stderr notice failure; proceed with native elevation prompt.
+        }
+        return run_command(
+            backend,
+            CoreCommand::ApplyOptimization {
+                recommendation,
+                dry_run: false,
+                credential: ElevationCredential::NativePrompt,
+            },
+        )
+        .await;
+    }
+
+    if password_stdin_flag {
+        let stdin_policy = match password_policy {
+            PasswordPolicy::Interactive => PasswordPolicy::Stdin,
+            other => other.clone(),
+        };
+        let pwd = stdin_policy.read_stdin_password()?;
+        return run_command_core(
+            backend,
+            CoreCommand::ApplyOptimization {
+                recommendation,
+                dry_run: false,
+                credential: ElevationCredential::Password(pwd),
+            },
+        )
+        .await
+        .map_err(miette::Report::new);
+    }
+
+    if backend.has_passwordless_elevation() {
+        match run_command_core(
+            backend,
+            CoreCommand::ApplyOptimization {
+                recommendation: recommendation.clone(),
+                dry_run: false,
+                credential: ElevationCredential::Password(ElevationPassword::new(String::new())),
+            },
+        )
+        .await
+        {
+            Ok(events) => return Ok(events),
+            Err(BroomieError::ElevationAuthFailed(_)) => {
+                // Cached/passwordless sudo unavailable or expired; fall through to interactive prompt.
+            }
+            Err(err) => return Err(miette::Report::new(err)),
+        }
+    }
+
+    if password_policy.is_interactive() {
+        let prompt = format!(
+            "[sudo] Admin password for optimization '{}': ",
+            recommendation.id
+        );
+        for attempt in 0..MAX_AUTH_ATTEMPTS {
+            let policy = password_policy.clone();
+            let prompt_owned = prompt.clone();
+            let pwd = tokio::task::spawn_blocking(move || policy.prompt_password(&prompt_owned))
+                .await
+                .into_diagnostic()??;
+
+            match run_command_core(
+                backend,
+                CoreCommand::ApplyOptimization {
+                    recommendation: recommendation.clone(),
+                    dry_run: false,
+                    credential: ElevationCredential::Password(pwd),
+                },
+            )
+            .await
+            {
+                Ok(events) => return Ok(events),
+                Err(BroomieError::ElevationAuthFailed(msg)) => {
+                    if attempt + 1 < MAX_AUTH_ATTEMPTS {
+                        let mut err = std::io::stderr();
+                        if writeln!(err, "Authentication failed ({msg}); please try again.")
+                            .is_err()
+                        {
+                            // Non-fatal stderr notice failure; continue retry loop.
+                        }
+                    } else {
+                        return Err(miette!(
+                            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts: {msg}"
+                        ));
+                    }
+                }
+                Err(err) => return Err(miette::Report::new(err)),
+            }
+        }
+        return Err(miette!(
+            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts"
+        ));
+    }
+
+    if elevate_flag {
+        return Err(miette!(
+            "--elevate requires an interactive terminal or --password-stdin"
+        ));
+    }
+
+    Err(miette!(
+        "optimization '{}' requires administrator privileges; run in an interactive terminal or use --password-stdin -y",
+        recommendation.id
+    ))
+}
+
+fn extract_optimization_report(events: Vec<CoreEvent>) -> miette::Result<OptimizationReport> {
+    events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::OptimizationsReady(report) => Some(report),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit OptimizationsReady event"))
+}
+
+fn extract_apply_result(events: Vec<CoreEvent>) -> miette::Result<OptimizationApplyResult> {
+    events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::OptimizationApplied(result) => Some(result),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit OptimizationApplied event"))
+}
+
+fn format_command(program: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        program.to_string()
+    } else {
+        format!("{program} {}", args.join(" "))
+    }
+}
+
+fn write_four_part_summary(
+    out: &mut dyn Write,
+    rec: &OptimizationRecommendation,
+) -> miette::Result<()> {
+    writeln!(out, "  Root Cause:       {}", rec.summary.root_cause).into_diagnostic()?;
+    writeln!(out, "  Evidence:").into_diagnostic()?;
+    if rec.summary.evidence.is_empty() {
+        writeln!(out, "    - (none)").into_diagnostic()?;
+    } else {
+        for item in &rec.summary.evidence {
+            writeln!(out, "    - {item}").into_diagnostic()?;
+        }
+    }
+    writeln!(out, "  Why It Matters:   {}", rec.summary.why_it_matters).into_diagnostic()?;
+    writeln!(out, "  Expected Outcome: {}", rec.summary.expected_outcome).into_diagnostic()?;
+    if let Some(rollback) = &rec.summary.rollback_note {
+        writeln!(out, "  Rollback Note:    {rollback}").into_diagnostic()?;
+    }
+    Ok(())
+}
+
+fn write_scan_human(out: &mut dyn Write, report: &OptimizationReport) -> miette::Result<()> {
+    writeln!(
+        out,
+        "System Optimizations ({} recommendation(s), {} rules scanned in {}ms)",
+        report.recommendations.len(),
+        report.scanned_rules,
+        report.duration_ms
+    )
+    .into_diagnostic()?;
+
+    if report.recommendations.is_empty() {
+        writeln!(out, "(no actionable optimizations detected)").into_diagnostic()?;
+        return Ok(());
+    }
+
+    for rec in &report.recommendations {
+        writeln!(out).into_diagnostic()?;
+        writeln!(out, "[{:?}] {}", rec.severity, rec.title).into_diagnostic()?;
+        writeln!(out, "  ID:               {}", rec.id).into_diagnostic()?;
+        writeln!(
+            out,
+            "  Category / Risk:  {:?} / {:?} (reversible: {})",
+            rec.category,
+            rec.risk,
+            if rec.reversible { "yes" } else { "no" }
+        )
+        .into_diagnostic()?;
+        write_four_part_summary(out, rec)?;
+
+        match &rec.action {
+            OptimizationAction::Command {
+                program,
+                args,
+                requires_elevation,
+            } => {
+                let cmd = format_command(program, args);
+                let admin_tag = if requires_elevation.is_some() {
+                    " [Admin Required]"
+                } else {
+                    ""
+                };
+                writeln!(out, "  Action:           Command: {cmd}{admin_tag}").into_diagnostic()?;
+            }
+            OptimizationAction::Advisory {
+                manual_steps,
+                docs_hint,
+            } => {
+                writeln!(out, "  Action:           Advisory — Manual Steps:").into_diagnostic()?;
+                for (idx, step) in manual_steps.iter().enumerate() {
+                    writeln!(out, "    {}. {step}", idx + 1).into_diagnostic()?;
+                }
+                if let Some(hint) = docs_hint {
+                    writeln!(out, "  Docs Hint:        {hint}").into_diagnostic()?;
+                }
+            }
+        }
+        writeln!(
+            out,
+            "  Apply Hint:       Run: broomie optimize apply {}",
+            rec.id
+        )
+        .into_diagnostic()?;
+    }
+
+    Ok(())
+}
+
+fn write_pre_apply_summary(
+    err: &mut dyn Write,
+    rec: &OptimizationRecommendation,
+    cmd_display: &str,
+    is_elevated: bool,
+) -> miette::Result<()> {
+    writeln!(err, "[{:?}] {} ({})", rec.severity, rec.title, rec.id).into_diagnostic()?;
+    write_four_part_summary(err, rec)?;
+    let admin_tag = if is_elevated { " [Admin Required]" } else { "" };
+    writeln!(err, "  Exact Command:    {cmd_display}{admin_tag}").into_diagnostic()?;
+    err.flush().into_diagnostic()?;
+    Ok(())
+}
+
+fn write_advisory_human(
+    out: &mut dyn Write,
+    rec: &OptimizationRecommendation,
+    manual_steps: &[String],
+    docs_hint: Option<&str>,
+    result: &OptimizationApplyResult,
+) -> miette::Result<()> {
+    writeln!(out, "[{:?}] {} ({})", rec.severity, rec.title, rec.id).into_diagnostic()?;
+    write_four_part_summary(out, rec)?;
+    writeln!(out, "  Manual Steps:").into_diagnostic()?;
+    for (idx, step) in manual_steps.iter().enumerate() {
+        writeln!(out, "    {}. {step}", idx + 1).into_diagnostic()?;
+    }
+    if let Some(hint) = docs_hint {
+        writeln!(out, "  Docs Hint:        {hint}").into_diagnostic()?;
+    }
+    writeln!(out, "  Outcome:          {:?}", result.outcome).into_diagnostic()?;
+    writeln!(out, "  Detail:           {}", result.detail).into_diagnostic()?;
+    Ok(())
+}
+
+fn write_apply_result_human(
+    out: &mut dyn Write,
+    rec: &OptimizationRecommendation,
+    result: &OptimizationApplyResult,
+) -> miette::Result<()> {
+    let mode_tag = if result.dry_run { " (dry-run)" } else { "" };
+    writeln!(out, "Optimization Result").into_diagnostic()?;
+    writeln!(out, "-------------------").into_diagnostic()?;
+    writeln!(out, "ID:               {}", result.id).into_diagnostic()?;
+    writeln!(out, "Title:            {}", result.title).into_diagnostic()?;
+    writeln!(out, "Outcome:          {:?}{mode_tag}", result.outcome).into_diagnostic()?;
+    writeln!(out, "Detail:           {}", result.detail).into_diagnostic()?;
+    writeln!(out, "Expected Outcome: {}", rec.summary.expected_outcome).into_diagnostic()?;
+    Ok(())
+}

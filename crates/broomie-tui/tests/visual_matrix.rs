@@ -1,0 +1,745 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+
+use broomie_core::analyzer::LargeOldFilter;
+use broomie_core::monitor::HealthGrade;
+use broomie_core::platform::ElevationCredential;
+use broomie_core::{
+    CoreBackend, CoreCommand, CoreEvent, Language, MockCoreBackend, OptimizationAction,
+    OptimizationOutcome, ScanProfile, ThemeKind,
+};
+use broomie_tui::{
+    Action, AppState, ConfirmAction, ConfirmModal, DiskSubView, ElevationModal, ElevationTarget,
+    FocusPane, LayoutTier, RadarSubView, StatusLevel, TabId, ThemePalette, ToolsSubView, TuiEffect,
+    map_key_event, render_app,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
+use ratatui::style::Color;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+const VIEWPORTS: [(u16, u16); 3] = [(80, 24), (120, 35), (160, 45)];
+
+const FORBIDDEN_DEBUG_STRINGS: &[&str] = &[
+    "Linux(",
+    "Windows {",
+    "MacOs {",
+    "CliCommand {",
+    "FileDelete",
+    ":[3000",
+    "SystemdUser",
+    "XdgAutostart",
+    "OptimizationCategory::",
+    "OptimizationSeverity::",
+    "OptimizationRisk::",
+    "HealthGrade::",
+];
+
+fn buffer_to_string(buf: &Buffer) -> String {
+    let area = buf.area;
+    let mut out = String::new();
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn draw_to_string(state: &mut AppState, width: u16, height: u16) -> (Buffer, String) {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).expect("create TestBackend terminal");
+    terminal
+        .draw(|frame| render_app(frame, state))
+        .expect("draw must not fail");
+    let buf = terminal.backend().buffer().clone();
+    let txt = buffer_to_string(&buf);
+    (buf, txt)
+}
+
+async fn dispatch_into_state(
+    backend: &Arc<dyn CoreBackend>,
+    state: &mut AppState,
+    cmd: CoreCommand,
+) -> Result<(), broomie_core::BroomieError> {
+    let (tx, mut rx) = mpsc::channel(64);
+    let cancel = CancellationToken::new();
+    let res = backend.execute(cmd, tx, cancel).await;
+    while let Ok(evt) = rx.try_recv() {
+        state.apply_event(evt);
+    }
+    res
+}
+
+async fn run_effects(
+    backend: &Arc<dyn CoreBackend>,
+    state: &mut AppState,
+    effects: Vec<TuiEffect>,
+) -> Vec<Result<(), broomie_core::BroomieError>> {
+    let mut results = Vec::new();
+    for effect in effects {
+        if let TuiEffect::DispatchCore(cmd) = effect {
+            results.push(dispatch_into_state(backend, state, cmd).await);
+        }
+    }
+    results
+}
+
+async fn populated_state_with(backend: Arc<dyn CoreBackend>) -> (Arc<dyn CoreBackend>, AppState) {
+    let mut state = AppState::new(
+        backend.profile(),
+        backend.config(),
+        backend.paths(),
+        Some(TabId::Dashboard),
+    );
+    let cmds = vec![
+        CoreCommand::DetectPlatform,
+        CoreCommand::SampleResources,
+        CoreCommand::ScanCleaners {
+            profile: ScanProfile::Deep,
+            filter: None,
+            idle_days_override: None,
+            include_recent_projects: true,
+        },
+        CoreCommand::ScanAgents,
+        CoreCommand::ScanDisk {
+            root: backend.paths().home,
+            max_depth: Some(3),
+        },
+        CoreCommand::FindLargeOld {
+            root: backend.paths().home,
+            filter: LargeOldFilter {
+                min_size_bytes: 1024,
+                min_age_days: Some(30),
+                top: 10,
+            },
+        },
+        CoreCommand::FindDuplicates {
+            root: backend.paths().home,
+            min_size_bytes: 1024,
+            include_empty_broken: true,
+        },
+        CoreCommand::GenerateJunkReport { since_hours: 24 },
+        CoreCommand::ListAuditLogs { limit: 20 },
+        CoreCommand::FindAppRemnants { app_filter: None },
+        CoreCommand::ListStartup,
+        CoreCommand::ScanOptimizations,
+        CoreCommand::ListDiagnosticLogs { limit: 50 },
+    ];
+    for cmd in cmds {
+        dispatch_into_state(&backend, &mut state, cmd)
+            .await
+            .unwrap();
+    }
+    (backend, state)
+}
+
+fn assert_chrome_geometry(state: &AppState, width: u16) {
+    assert_eq!(
+        state.tab_bar_areas.len(),
+        9,
+        "all 9 tabs must have hit areas at width={width}"
+    );
+    if width >= 120 {
+        assert_eq!(state.last_layout_tier, LayoutTier::Wide);
+        let first_x = state.tab_bar_areas[0].1.x;
+        let mut prev_y: Option<u16> = None;
+        for (tab, rect) in &state.tab_bar_areas {
+            assert_eq!(
+                rect.x, first_x,
+                "rail tab {tab:?} must share x={first_x} at width={width}"
+            );
+            if let Some(py) = prev_y {
+                assert!(
+                    rect.y > py,
+                    "rail tab {tab:?} y={} must increase above prev_y={py}",
+                    rect.y
+                );
+            }
+            prev_y = Some(rect.y);
+        }
+    } else {
+        assert_eq!(state.last_layout_tier, LayoutTier::Compact);
+        let first_y = state.tab_bar_areas[0].1.y;
+        let mut prev_x: Option<u16> = None;
+        for (tab, rect) in &state.tab_bar_areas {
+            assert_eq!(
+                rect.y, first_y,
+                "header tab {tab:?} must share y={first_y} at width={width}"
+            );
+            if let Some(px) = prev_x {
+                assert!(
+                    rect.x > px,
+                    "header tab {tab:?} x={} must increase after prev_x={px}",
+                    rect.x
+                );
+            }
+            prev_x = Some(rect.x);
+        }
+    }
+}
+
+fn assert_no_debug_leaks(txt: &str, context: &str) {
+    for needle in FORBIDDEN_DEBUG_STRINGS {
+        assert!(
+            !txt.contains(needle),
+            "Raw Rust Debug leak `{needle}` found in {context}:\n{txt}"
+        );
+    }
+}
+
+fn srgb_channel_to_linear(c: u8) -> f64 {
+    let s = f64::from(c) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(color: Color) -> f64 {
+    match color {
+        Color::Rgb(r, g, b) => {
+            0.2126 * srgb_channel_to_linear(r)
+                + 0.7152 * srgb_channel_to_linear(g)
+                + 0.0722 * srgb_channel_to_linear(b)
+        }
+        other => panic!("Expected Color::Rgb for luminance calculation, got {other:?}"),
+    }
+}
+
+fn wcag_contrast_ratio(a: Color, b: Color) -> f64 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[tokio::test]
+async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
+    let mock_empty = MockCoreBackend::new();
+    let mut empty_state = AppState::new(
+        mock_empty.profile(),
+        mock_empty.config(),
+        mock_empty.paths(),
+        Some(TabId::Dashboard),
+    );
+    let (_backend, mut pop_state) = populated_state_with(Arc::new(MockCoreBackend::new())).await;
+
+    for lang in [Language::En, Language::Vi] {
+        empty_state.language = lang;
+        pop_state.language = lang;
+
+        for &(w, h) in &VIEWPORTS {
+            // Empty state across all 9 tabs + subviews
+            for tab in TabId::ALL {
+                empty_state.active_tab = tab;
+                empty_state.focus_pane = FocusPane::Master;
+                match tab {
+                    TabId::Disk => {
+                        for sub in [
+                            DiskSubView::Tree,
+                            DiskSubView::LargeOld,
+                            DiskSubView::Duplicates,
+                        ] {
+                            empty_state.disk_subview = sub;
+                            let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
+                            assert_chrome_geometry(&empty_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("empty {tab:?}/{sub:?} {lang:?} {w}x{h}"),
+                            );
+                        }
+                    }
+                    TabId::JunkRadar => {
+                        for sub in [
+                            RadarSubView::Writers,
+                            RadarSubView::Growth,
+                            RadarSubView::Audit,
+                        ] {
+                            empty_state.radar_subview = sub;
+                            let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
+                            assert_chrome_geometry(&empty_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("empty {tab:?}/{sub:?} {lang:?} {w}x{h}"),
+                            );
+                        }
+                    }
+                    TabId::Tools => {
+                        for sub in [
+                            ToolsSubView::Apps,
+                            ToolsSubView::Startup,
+                            ToolsSubView::Optimize,
+                            ToolsSubView::Settings,
+                        ] {
+                            empty_state.tools_subview = sub;
+                            let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
+                            assert_chrome_geometry(&empty_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("empty {tab:?}/{sub:?} {lang:?} {w}x{h}"),
+                            );
+                        }
+                    }
+                    _ => {
+                        let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
+                        assert_chrome_geometry(&empty_state, w);
+                        assert_no_debug_leaks(&txt, &format!("empty {tab:?} {lang:?} {w}x{h}"));
+                    }
+                }
+            }
+
+            // Populated state across all 9 tabs + subviews + floating Toasts
+            pop_state.dismiss_toasts();
+            pop_state.push_toast(StatusLevel::Info, "matrix", "Matrix status toast");
+            pop_state.push_toast(StatusLevel::Warning, "matrix", "Matrix warning toast");
+
+            for tab in TabId::ALL {
+                pop_state.active_tab = tab;
+                pop_state.focus_pane = FocusPane::Master;
+                match tab {
+                    TabId::Disk => {
+                        for sub in [
+                            DiskSubView::Tree,
+                            DiskSubView::LargeOld,
+                            DiskSubView::Duplicates,
+                        ] {
+                            pop_state.disk_subview = sub;
+                            let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
+                            assert_chrome_geometry(&pop_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("pop {tab:?}/{sub:?} {lang:?} {w}x{h}"),
+                            );
+                        }
+                    }
+                    TabId::JunkRadar => {
+                        for sub in [
+                            RadarSubView::Writers,
+                            RadarSubView::Growth,
+                            RadarSubView::Audit,
+                        ] {
+                            pop_state.radar_subview = sub;
+                            let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
+                            assert_chrome_geometry(&pop_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("pop {tab:?}/{sub:?} {lang:?} {w}x{h}"),
+                            );
+                        }
+                    }
+                    TabId::Tools => {
+                        for sub in [
+                            ToolsSubView::Apps,
+                            ToolsSubView::Startup,
+                            ToolsSubView::Optimize,
+                            ToolsSubView::Settings,
+                        ] {
+                            pop_state.tools_subview = sub;
+                            let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
+                            assert_chrome_geometry(&pop_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("pop {tab:?}/{sub:?} {lang:?} {w}x{h}"),
+                            );
+                        }
+                    }
+                    _ => {
+                        let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
+                        assert_chrome_geometry(&pop_state, w);
+                        assert_no_debug_leaks(&txt, &format!("pop {tab:?} {lang:?} {w}x{h}"));
+
+                        // Regression guard: Monitor at 80x24 MUST render visible Top Processes rows
+                        if tab == TabId::Monitor && w == 80 && h == 24 {
+                            let expected_hdr = match lang {
+                                Language::En => "Top Processes",
+                                Language::Vi => "Tiến trình hàng đầu",
+                            };
+                            assert!(
+                                txt.contains(expected_hdr),
+                                "Monitor 80x24 missing `{expected_hdr}`:\n{txt}"
+                            );
+                            let procs = pop_state.filtered_top_processes();
+                            assert!(
+                                !procs.is_empty(),
+                                "MockCoreBackend should populate top_processes"
+                            );
+                            assert!(
+                                txt.contains(&procs[0].name),
+                                "Monitor 80x24 must render visible process `{}`:\n{txt}",
+                                procs[0].name
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Active Modals across all 3 viewports in both EN & VI
+            pop_state.active_tab = TabId::Tools;
+            pop_state.tools_subview = ToolsSubView::Optimize;
+
+            // ConfirmModal
+            pop_state.confirm_modal = Some(ConfirmModal {
+                title: "Confirm Optimization".to_string(),
+                message: "Reclaim Unused Storage Blocks Now\nCommand: sudo fstrim -av".to_string(),
+                action: ConfirmAction::CleanSelected,
+            });
+            let (_buf, confirm_txt) = draw_to_string(&mut pop_state, w, h);
+            assert_no_debug_leaks(&confirm_txt, &format!("ConfirmModal {lang:?} {w}x{h}"));
+            pop_state.confirm_modal = None;
+
+            // ElevationModal (for Optimization)
+            let elevated_rec = pop_state
+                .optimizations
+                .as_ref()
+                .unwrap()
+                .recommendations
+                .iter()
+                .find(|r| {
+                    matches!(
+                        &r.action,
+                        OptimizationAction::Command {
+                            requires_elevation: Some(_),
+                            ..
+                        }
+                    )
+                })
+                .cloned()
+                .expect("fixture elevated optimization");
+            if let OptimizationAction::Command {
+                requires_elevation: Some(plan),
+                ..
+            } = &elevated_rec.action
+            {
+                let pwd_ok = pop_state.profile.supports_password_elevation()
+                    && plan.sudo_stdin_command().is_some();
+                pop_state.elevation_modal = Some(ElevationModal::for_optimization(
+                    elevated_rec.clone(),
+                    plan.clone(),
+                    pwd_ok,
+                ));
+                let (_buf, elev_txt) = draw_to_string(&mut pop_state, w, h);
+                assert_no_debug_leaks(&elev_txt, &format!("ElevationModal {lang:?} {w}x{h}"));
+                pop_state.elevation_modal = None;
+            }
+
+            // CommandPalette
+            pop_state.apply_action(Action::OpenCommandPalette);
+            let (_buf, pal_txt) = draw_to_string(&mut pop_state, w, h);
+            assert_no_debug_leaks(&pal_txt, &format!("CommandPalette {lang:?} {w}x{h}"));
+            pop_state.command_palette = None;
+
+            // HelpOverlay
+            pop_state.show_help = true;
+            let (_buf, help_txt) = draw_to_string(&mut pop_state, w, h);
+            assert_no_debug_leaks(&help_txt, &format!("HelpOverlay {lang:?} {w}x{h}"));
+            pop_state.show_help = false;
+        }
+    }
+}
+
+#[test]
+fn phase_d_wcag_luminance_contrast_audit_all_seven_themes() {
+    let themes = [
+        ThemeKind::Adaptive,
+        ThemeKind::Catppuccin,
+        ThemeKind::TokyoNight,
+        ThemeKind::Gruvbox,
+        ThemeKind::Dracula,
+        ThemeKind::Nord,
+        ThemeKind::HighContrast,
+    ];
+
+    for kind in themes {
+        let p = ThemePalette::from_kind(kind);
+        if kind == ThemeKind::Adaptive {
+            assert_ne!(
+                p.surface,
+                Color::Reset,
+                "Adaptive surface must be opaque (!= Color::Reset)"
+            );
+            assert_ne!(
+                p.surface_elevated,
+                Color::Reset,
+                "Adaptive surface_elevated must be opaque (!= Color::Reset)"
+            );
+            continue;
+        }
+
+        let min_ratio = if kind == ThemeKind::HighContrast {
+            7.0
+        } else {
+            4.5
+        };
+
+        let pairs = [
+            ("fg/bg", p.fg, p.bg),
+            ("on_accent/accent", p.on_accent, p.accent),
+            (
+                "on_accent_secondary/accent_secondary",
+                p.on_accent_secondary,
+                p.accent_secondary,
+            ),
+            ("on_warning/warning", p.on_warning, p.warning),
+            ("on_danger/danger", p.on_danger, p.danger),
+            ("on_success/success", p.on_success, p.success),
+        ];
+
+        for (name, fg, bg) in pairs {
+            let ratio = wcag_contrast_ratio(fg, bg);
+            assert!(
+                ratio >= min_ratio,
+                "Theme {kind:?} pair {name} contrast {ratio:.2}:1 is below {min_ratio:.1}:1"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase_d_optimize_flow_consent_elevation_retry_and_advisory() {
+    let backend: Arc<dyn CoreBackend> =
+        Arc::new(MockCoreBackend::new().with_elevation_password("opensesame"));
+    let mut state = AppState::new(
+        backend.profile(),
+        backend.config(),
+        backend.paths(),
+        Some(TabId::Dashboard),
+    );
+
+    // Entering Dashboard initially triggers SampleResources + ScanOptimizations so badges populate
+    let init_effects = state.apply_action(Action::SelectTab(TabId::Dashboard));
+    assert!(
+        init_effects
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ScanOptimizations)))
+    );
+    run_effects(&backend, &mut state, init_effects).await;
+    assert!(state.optimizations.is_some());
+
+    // Navigating to Tools -> Optimize triggers ScanOptimizations & renders 4 mandatory inspector sections
+    let tools_effects = state.apply_action(Action::SelectTab(TabId::Tools));
+    assert!(
+        tools_effects
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ScanOptimizations)))
+    );
+    run_effects(&backend, &mut state, tools_effects).await;
+    state.tools_subview = ToolsSubView::Optimize;
+    state.tools_selected = 0;
+
+    // Verify EN inspector renders Root Cause / Evidence / Why It Matters / Expected Outcome
+    state.language = Language::En;
+    let (_buf_en, txt_en) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_en.contains("[WARN]"));
+    assert!(txt_en.contains("[Admin]"));
+    assert!(txt_en.contains("Root Cause"));
+    assert!(txt_en.contains("Evidence"));
+    assert!(txt_en.contains("Why It Matters"));
+    assert!(txt_en.contains("Expected Outcome"));
+    assert!(txt_en.contains("Rollback / Safety Note"));
+    assert!(txt_en.contains("fstrim -av"));
+    // Verify KeycapBar shows Optimize verbs
+    assert!(txt_en.contains("[Enter]"));
+    assert!(txt_en.contains("Apply"));
+
+    // Verify VI localized inspector headers
+    state.language = Language::Vi;
+    let (_buf_vi, txt_vi) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_vi.contains("Nguyên nhân"));
+    assert!(txt_vi.contains("Bằng chứng"));
+    assert!(txt_vi.contains("Tại sao cần xử lý"));
+    assert!(txt_vi.contains("Kết quả kỳ vọng"));
+    assert!(txt_vi.contains("Lưu ý an toàn"));
+    state.language = Language::En;
+
+    // 1. Elevated Command rule (`opt.storage.fstrim_now`): Enter opens ConfirmModal -> Confirm opens ElevationModal
+    let enter_key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let act_enter = map_key_event(enter_key, &state);
+    assert_eq!(act_enter, Action::EnterItem);
+    let eff = state.apply_action(act_enter);
+    assert!(
+        eff.is_empty(),
+        "Enter must open ConfirmModal, never execute directly"
+    );
+    let confirm = state.confirm_modal.as_ref().expect("ConfirmModal opened");
+    assert!(matches!(
+        confirm.action,
+        ConfirmAction::ApplyOptimization(_)
+    ));
+    assert!(confirm.message.contains("fstrim -av"));
+
+    // Confirm -> opens ElevationModal with ElevationTarget::Optimize
+    let eff_confirm = state.apply_action(Action::Confirm);
+    assert!(
+        eff_confirm.is_empty(),
+        "Elevated rule must open ElevationModal first"
+    );
+    let modal = state
+        .elevation_modal
+        .as_ref()
+        .expect("ElevationModal opened");
+    assert!(matches!(modal.target, ElevationTarget::Optimize(_)));
+    assert!(modal.password_supported);
+    assert!(modal.entering_password);
+
+    // Wrong password retry flow
+    for ch in "wrongpass".chars() {
+        let act = map_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &state);
+        state.apply_action(act);
+    }
+    let wrong_eff = state.apply_action(Action::SubmitElevationPassword);
+    assert!(wrong_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ApplyOptimization {
+            credential: ElevationCredential::Password(_),
+            ..
+        })
+    )));
+    let results = run_effects(&backend, &mut state, wrong_eff).await;
+    assert!(results.iter().any(|r| r.is_err()));
+    let modal_after_wrong = state
+        .elevation_modal
+        .as_ref()
+        .expect("ElevationModal stays open after wrong password");
+    assert_eq!(modal_after_wrong.attempts, 1);
+    assert!(!modal_after_wrong.submitting);
+    assert!(modal_after_wrong.error_message.is_some());
+    assert!(modal_after_wrong.entering_password);
+
+    // Right password succeeds, closes ElevationModal, pushes Success Toast
+    state.dismiss_toasts();
+    for ch in "opensesame".chars() {
+        let act = map_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &state);
+        state.apply_action(act);
+    }
+    let right_eff = state.apply_action(Action::SubmitElevationPassword);
+    let results = run_effects(&backend, &mut state, right_eff).await;
+    assert!(results.iter().all(|r| r.is_ok()));
+    assert!(state.elevation_modal.is_none());
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.level == StatusLevel::Success && t.message.contains("fstrim"))
+    );
+
+    // 2. Non-elevated Command rule (`opt.system.user_cache_tune`): `a` opens ConfirmModal -> Confirm dispatches ApplyOptimization directly
+    state.tools_selected = 1;
+    let act_a = map_key_event(
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        &state,
+    );
+    state.apply_action(act_a);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::ApplyOptimization(r)) if r.id == "opt.system.user_cache_tune"
+    ));
+    let eff_user = state.apply_action(Action::Confirm);
+    assert!(state.elevation_modal.is_none());
+    assert!(eff_user.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ApplyOptimization {
+            dry_run: false,
+            credential: ElevationCredential::NativePrompt,
+            ..
+        })
+    )));
+    run_effects(&backend, &mut state, eff_user).await;
+
+    // 3. Advisory rule (`opt.storage.vm_discard_advisory`): Enter NEVER executes or opens ConfirmModal, pushes Info Toast; `y` copies steps
+    state.tools_selected = 2;
+    state.dismiss_toasts();
+    let eff_adv = state.apply_action(Action::EnterItem);
+    assert!(eff_adv.is_empty());
+    assert!(state.confirm_modal.is_none());
+    assert!(state.elevation_modal.is_none());
+    assert!(state.toasts.iter().any(|t| t.level == StatusLevel::Info));
+
+    let act_y = map_key_event(
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        &state,
+    );
+    let eff_copy = state.apply_action(act_y);
+    assert!(eff_copy.iter().any(|e| matches!(
+        e,
+        TuiEffect::CopyClipboard(s) if s.contains("1. Enable")
+    )));
+
+    // 4. Failed OptimizationOutcome logs to diagnostic_logs + pushes Error toast
+    state.diagnostic_logs.clear();
+    state.apply_event(CoreEvent::OptimizationApplied(
+        broomie_core::OptimizationApplyResult {
+            id: "opt.fail.test".to_string(),
+            title: "Test Failing Rule".to_string(),
+            outcome: OptimizationOutcome::Failed,
+            detail: "exit status 1".to_string(),
+            dry_run: false,
+        },
+    ));
+    assert_eq!(state.diagnostic_logs.len(), 1);
+    assert_eq!(state.diagnostic_logs[0].source, "opt.fail.test");
+    assert!(state.toasts.iter().any(|t| t.level == StatusLevel::Error));
+}
+
+#[tokio::test]
+async fn phase_d_system_health_score_displays_across_dashboard_monitor_and_hud() {
+    let (_backend, mut state) = populated_state_with(Arc::new(MockCoreBackend::new())).await;
+    let health = state
+        .system_health_score()
+        .expect("health score computed when resources exist");
+    let expected_badge = format!("{}/100", health.score);
+
+    // Dashboard displays Health: XX/100
+    state.active_tab = TabId::Dashboard;
+    let (_buf_dash, txt_dash) = draw_to_string(&mut state, 120, 35);
+    assert!(
+        txt_dash.contains("Health:") && txt_dash.contains(&expected_badge),
+        "Dashboard must show Health: {expected_badge}:\n{txt_dash}"
+    );
+
+    // Monitor header summary displays Health: XX/100
+    state.active_tab = TabId::Monitor;
+    let (_buf_mon, txt_mon) = draw_to_string(&mut state, 120, 35);
+    assert!(
+        txt_mon.contains("Health:") && txt_mon.contains(&expected_badge),
+        "Monitor must show Health: {expected_badge}:\n{txt_mon}"
+    );
+
+    // Mini-HUD shows Health: XX/100 on Medium/Wide (120 cols) and omits it on Compact (80 cols)
+    assert!(
+        txt_mon.contains(&format!("Health: {expected_badge}")),
+        "Medium/Wide Mini-HUD must include Health badge"
+    );
+    state.active_tab = TabId::Cleaner;
+    let (_buf_120, txt_120) = draw_to_string(&mut state, 120, 35);
+    assert!(
+        txt_120.contains(&format!("Health: {expected_badge}")),
+        "Wide Mini-HUD must include Health: {expected_badge} even on Cleaner tab:\n{txt_120}"
+    );
+    let (_buf_80, txt_80) = draw_to_string(&mut state, 80, 24);
+    assert!(
+        !txt_80.contains("Health:"),
+        "Compact 80-col Mini-HUD should omit Health badge to stay crisp:\n{txt_80}"
+    );
+
+    // Force a Critical health score via low disk free space (< 30 GiB) + high CPU/RAM load
+    if let Some(res) = state.resources.as_mut() {
+        res.cpu_total_percent = 96.0;
+        res.mem_used_bytes = (res.mem_total_bytes * 95) / 100;
+        if let Some(disk) = res.disks.first_mut() {
+            disk.total_bytes = 200 * 1024 * 1024 * 1024;
+            disk.available_bytes = 5 * 1024 * 1024 * 1024;
+        }
+    }
+    let crit_health = state.system_health_score().unwrap();
+    assert_eq!(crit_health.grade, HealthGrade::Critical);
+    state.active_tab = TabId::Dashboard;
+    let (_buf_crit, txt_crit) = draw_to_string(&mut state, 120, 35);
+    assert!(txt_crit.contains(&format!("{}/100 (Critical)", crit_health.score)));
+}

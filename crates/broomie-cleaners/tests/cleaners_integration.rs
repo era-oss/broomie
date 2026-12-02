@@ -138,8 +138,8 @@ async fn embedded_rules_load_and_user_overrides_work() {
     let builtin_rules = load_rules(&paths).expect("load builtin rules");
     assert_eq!(
         builtin_rules.len(),
-        13,
-        "expected 6 browsers + 6 apps + 1 agent caches"
+        22,
+        "expected 6 browsers + 9 apps + 7 agent rules"
     );
 
     let ids: Vec<&str> = builtin_rules.iter().map(|r| r.id.as_str()).collect();
@@ -156,7 +156,16 @@ async fn embedded_rules_load_and_user_overrides_work() {
         "app.slack",
         "app.discord",
         "app.spotify",
+        "app.cloud_office",
+        "app.virtualization",
+        "app.editors_gaming",
         "agent.caches",
+        "agent.claude",
+        "agent.codex",
+        "agent.opencode",
+        "agent.copilot",
+        "agent.orca",
+        "agent.devin",
     ] {
         assert!(ids.contains(&expected), "missing rule {expected}");
     }
@@ -206,7 +215,7 @@ paths = ["~/.cache/my-custom-app"]
     write_bytes(&paths.home.join(".cache/my-custom-app/data.bin"), b"abcdef");
 
     let merged = load_rules(&paths).expect("load merged rules");
-    assert_eq!(merged.len(), 14);
+    assert_eq!(merged.len(), 23);
     let ff = merged
         .iter()
         .find(|r| r.id == "browser.firefox")
@@ -760,13 +769,20 @@ async fn system_and_dev_cleaners_and_registry_filters_work() {
         .scan(&ctx, &cancel)
         .await
         .expect("common");
-    assert_eq!(common_items.len(), 3);
+    assert_eq!(common_items.len(), 4);
     assert!(
         !common_items
             .iter()
             .any(|item| item.path.ends_with("Trash/info")),
         "Trash/info must not be targeted via FileDelete/Trash"
     );
+    let trash_item = common_items
+        .iter()
+        .find(|item| item.label == "Empty User Trash")
+        .expect("empty trash item");
+    assert_eq!(trash_item.risk, RiskLevel::Moderate);
+    assert!(!trash_item.selected_by_default);
+    assert!(matches!(trash_item.method, CleanMethod::CliCommand { .. }));
     assert_eq!(
         RustDevCleaner
             .scan(&ctx, &cancel)
@@ -978,10 +994,11 @@ async fn cancellation_excludes_jvm_dotnet_composer_and_cross_os_modules() {
 #[test]
 fn docker_full_and_granular_prune_options_and_deduplication() {
     use broomie_cleaners::dev::docker::{
-        DOCKER_BUILDER_PRUNE_ID, DOCKER_CONTAINER_PRUNE_ID, DOCKER_IMAGE_PRUNE_ID,
-        DOCKER_SYSTEM_PRUNE_ID, DOCKER_VOLUME_PRUNE_ID, PODMAN_CONTAINER_PRUNE_ID,
-        PODMAN_IMAGE_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, PODMAN_VOLUME_PRUNE_ID, build_docker_items,
-        build_podman_items, conflicting_prune_item_ids, deduplicate_overlapping_prune_items,
+        DOCKER_BUILDER_ALL_PRUNE_ID, DOCKER_BUILDER_PRUNE_ID, DOCKER_CONTAINER_PRUNE_ID,
+        DOCKER_DANGLING_IMAGE_PRUNE_ID, DOCKER_IMAGE_PRUNE_ID, DOCKER_SYSTEM_PRUNE_ID,
+        DOCKER_VOLUME_PRUNE_ID, PODMAN_CONTAINER_PRUNE_ID, PODMAN_IMAGE_PRUNE_ID,
+        PODMAN_SYSTEM_PRUNE_ID, PODMAN_VOLUME_PRUNE_ID, build_docker_items, build_podman_items,
+        conflicting_prune_item_ids, deduplicate_overlapping_prune_items,
         parse_docker_system_df_breakdown,
     };
 
@@ -1011,9 +1028,16 @@ fn docker_full_and_granular_prune_options_and_deduplication() {
     assert_eq!(podman_bd.containers_bytes, 50_000_000);
     assert_eq!(podman_bd.volumes_bytes, 300_000_000);
 
-    // Docker emits 1 full prune + 4 granular options
+    // Docker emits 1 full prune + 6 granular options (indices 0..=4 preserved for TUI compatibility)
     let mut docker_items = build_docker_items(&breakdown);
-    assert_eq!(docker_items.len(), 5);
+    assert_eq!(docker_items.len(), 7);
+    assert_eq!(docker_items[0].id, DOCKER_SYSTEM_PRUNE_ID);
+    assert_eq!(docker_items[1].id, DOCKER_BUILDER_PRUNE_ID);
+    assert_eq!(docker_items[2].id, DOCKER_IMAGE_PRUNE_ID);
+    assert_eq!(docker_items[3].id, DOCKER_CONTAINER_PRUNE_ID);
+    assert_eq!(docker_items[4].id, DOCKER_VOLUME_PRUNE_ID);
+    assert_eq!(docker_items[5].id, DOCKER_BUILDER_ALL_PRUNE_ID);
+    assert_eq!(docker_items[6].id, DOCKER_DANGLING_IMAGE_PRUNE_ID);
 
     let full = docker_items
         .iter()
@@ -1071,7 +1095,14 @@ fn docker_full_and_granular_prune_options_and_deduplication() {
 
     // Mutual exclusion rules: volumes remain independent from system prune
     assert!(conflicting_prune_item_ids(DOCKER_SYSTEM_PRUNE_ID).contains(&DOCKER_BUILDER_PRUNE_ID));
+    assert!(
+        conflicting_prune_item_ids(DOCKER_SYSTEM_PRUNE_ID).contains(&DOCKER_BUILDER_ALL_PRUNE_ID)
+    );
     assert!(conflicting_prune_item_ids(DOCKER_SYSTEM_PRUNE_ID).contains(&DOCKER_IMAGE_PRUNE_ID));
+    assert!(
+        conflicting_prune_item_ids(DOCKER_SYSTEM_PRUNE_ID)
+            .contains(&DOCKER_DANGLING_IMAGE_PRUNE_ID)
+    );
     assert!(
         conflicting_prune_item_ids(DOCKER_SYSTEM_PRUNE_ID).contains(&DOCKER_CONTAINER_PRUNE_ID)
     );

@@ -10,11 +10,13 @@ use broomie_core::cleaners::{
 };
 use broomie_core::monitor::{
     AgentNode, AgentState, AgentTreeSnapshot, JunkReport, ReapReport, ResourceSnapshot,
+    SystemHealthScore,
 };
 use broomie_core::platform::{ElevationPlan, OsKind, PlatformProfile, PrivilegeLevel};
 use broomie_core::{
     BroomieConfig, CleanSummary, CoreBackend, CoreEvent, DeletionMode, DiagnosticCounts,
-    DiagnosticEntry, DiagnosticLevel, ScanProfile, ScanSummary,
+    DiagnosticEntry, DiagnosticLevel, OptimizationAction, OptimizationApplyResult,
+    OptimizationOutcome, OptimizationRecommendation, OptimizationReport, ScanProfile, ScanSummary,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -67,12 +69,13 @@ pub enum GuiSection {
     Monitor,
     Agents,
     JunkRadar,
+    Optimize,
     Logs,
 }
 
 impl GuiSection {
     /// Ordered list of all GUI navigation sections.
-    pub const ALL: [GuiSection; 8] = [
+    pub const ALL: [GuiSection; 9] = [
         GuiSection::Dashboard,
         GuiSection::Cleaner,
         GuiSection::DevCaches,
@@ -80,6 +83,7 @@ impl GuiSection {
         GuiSection::Monitor,
         GuiSection::Agents,
         GuiSection::JunkRadar,
+        GuiSection::Optimize,
         GuiSection::Logs,
     ];
 
@@ -93,6 +97,7 @@ impl GuiSection {
             Self::Monitor => "Monitor",
             Self::Agents => "Agents",
             Self::JunkRadar => "Junk Radar",
+            Self::Optimize => "Optimize",
             Self::Logs => "Error Logs",
         }
     }
@@ -107,6 +112,7 @@ impl GuiSection {
             Self::Monitor => "nav-monitor",
             Self::Agents => "nav-agents",
             Self::JunkRadar => "nav-junk-radar",
+            Self::Optimize => "nav-optimize",
             Self::Logs => "nav-logs",
         }
     }
@@ -135,6 +141,7 @@ pub struct FlatAgentRow {
 pub struct GuiElevationPrompt {
     pub items: Vec<CleanItem>,
     pub elevated_items: Vec<(CleanItem, ElevationPlan)>,
+    pub optimization: Option<OptimizationRecommendation>,
     pub mode: DeletionMode,
     pub password_supported: bool,
     pub error: Option<String>,
@@ -148,6 +155,23 @@ pub enum GuiCleanAction {
     NothingSelected,
     Ready(Vec<CleanItem>),
     NeedsElevation,
+}
+
+/// Decision returned by [`GuiState::request_apply_optimization`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuiOptimizeAction {
+    NotFound,
+    AdvisoryOnly,
+    NeedsConfirmation,
+}
+
+/// Outcome returned by [`GuiState::confirm_pending_optimization`].
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum GuiOptimizeConfirmOutcome {
+    NonePending,
+    NeedsElevation,
+    Ready(OptimizationRecommendation),
 }
 
 /// UI-framework-agnostic state model synchronized from `broomie-core` [`CoreEvent`]s.
@@ -168,6 +192,10 @@ pub struct GuiState {
     pub large_files: Vec<LargeFileEntry>,
     pub large_min_size_mb: u64,
     pub selected_large_paths: BTreeSet<PathBuf>,
+    pub optimizations: Option<OptimizationReport>,
+    pub selected_opt_id: Option<String>,
+    pub pending_opt_confirm: Option<OptimizationRecommendation>,
+    pub last_opt_result: Option<OptimizationApplyResult>,
     pub diagnostic_logs: Vec<DiagnosticEntry>,
     pub log_filter: GuiLogFilter,
     pub selected_log_id: Option<u64>,
@@ -198,6 +226,10 @@ impl GuiState {
             large_files: Vec::new(),
             large_min_size_mb: 50,
             selected_large_paths: BTreeSet::new(),
+            optimizations: None,
+            selected_opt_id: None,
+            pending_opt_confirm: None,
+            last_opt_result: None,
             diagnostic_logs: Vec::new(),
             log_filter: GuiLogFilter::default(),
             selected_log_id: None,
@@ -519,6 +551,89 @@ impl GuiState {
                 );
                 self.busy = false;
             }
+            CoreEvent::OptimizationsReady(report) => {
+                let keep_selected = self
+                    .selected_opt_id
+                    .as_ref()
+                    .is_some_and(|id| report.recommendations.iter().any(|r| &r.id == id));
+                if !keep_selected {
+                    self.selected_opt_id = report.recommendations.first().map(|r| r.id.clone());
+                }
+                if let Some(pending) = &self.pending_opt_confirm
+                    && !report.recommendations.iter().any(|r| r.id == pending.id)
+                {
+                    self.pending_opt_confirm = None;
+                }
+                self.status_message = format!(
+                    "Optimization scan complete: {} recommendation(s) ({} rules scanned)",
+                    report.recommendations.len(),
+                    report.scanned_rules
+                );
+                self.optimizations = Some(report);
+                self.busy = false;
+            }
+            CoreEvent::OptimizationApplied(res) => {
+                self.pending_opt_confirm = None;
+                self.elevation_prompt = None;
+                match res.outcome {
+                    OptimizationOutcome::Applied => {
+                        self.push_toast(
+                            GuiToastLevel::Success,
+                            "Optimize",
+                            format!("{}: {}", res.title, res.detail),
+                            None,
+                        );
+                    }
+                    OptimizationOutcome::DryRun => {
+                        self.push_toast(
+                            GuiToastLevel::Info,
+                            "Optimize",
+                            format!("Dry-run: {} — {}", res.title, res.detail),
+                            None,
+                        );
+                    }
+                    OptimizationOutcome::Unchanged | OptimizationOutcome::Skipped => {
+                        self.push_toast(
+                            GuiToastLevel::Info,
+                            "Optimize",
+                            format!("{}: {}", res.title, res.detail),
+                            None,
+                        );
+                    }
+                    OptimizationOutcome::Attention | OptimizationOutcome::Unavailable => {
+                        self.push_toast(
+                            GuiToastLevel::Warn,
+                            "Optimize",
+                            format!("{}: {}", res.title, res.detail),
+                            None,
+                        );
+                    }
+                    OptimizationOutcome::Failed => {
+                        let entry = self.make_diagnostic(
+                            DiagnosticLevel::Error,
+                            "broomie_gui::optimize",
+                            format!("Optimization '{}' failed: {}", res.title, res.detail),
+                            Some(format!(
+                                "id={}\noutcome={:?}\ndry_run={}\ndetail={}",
+                                res.id, res.outcome, res.dry_run, res.detail
+                            )),
+                        );
+                        self.push_diagnostic(entry, false);
+                        self.push_toast(
+                            GuiToastLevel::Error,
+                            "Optimize",
+                            format!("Failed: {} — {}", res.title, res.detail),
+                            None,
+                        );
+                    }
+                }
+                self.status_message = format!(
+                    "Optimization {} ({:?}): {}",
+                    res.title, res.outcome, res.detail
+                );
+                self.last_opt_result = Some(res);
+                self.busy = false;
+            }
             CoreEvent::Error(msg) => {
                 if let Some(prompt) = &mut self.elevation_prompt
                     && prompt.submitting
@@ -647,6 +762,7 @@ impl GuiState {
             | GuiSection::Monitor
             | GuiSection::Agents
             | GuiSection::JunkRadar
+            | GuiSection::Optimize
             | GuiSection::Logs => Vec::new(),
         };
         deduplicate_overlapping_prune_items(&mut items);
@@ -679,6 +795,7 @@ impl GuiState {
             self.elevation_prompt = Some(GuiElevationPrompt {
                 items,
                 elevated_items,
+                optimization: None,
                 mode,
                 password_supported: self.profile.supports_password_elevation(),
                 error: None,
@@ -707,6 +824,7 @@ impl GuiState {
         self.elevation_prompt = Some(GuiElevationPrompt {
             items: vec![item.clone()],
             elevated_items: vec![(item, plan)],
+            optimization: None,
             mode,
             password_supported: self.profile.supports_password_elevation(),
             error: None,
@@ -714,6 +832,103 @@ impl GuiState {
             submitting: false,
         });
         true
+    }
+
+    /// Computes a deterministic 0–100 [`SystemHealthScore`] from [`Self::resources`] and
+    /// coding-agent anomalies (`zombie + orphan + runaway`).
+    pub fn health_score(&self) -> Option<SystemHealthScore> {
+        let res = self.resources.as_ref()?;
+        let anomalies = self
+            .agents
+            .as_ref()
+            .map(|ag| ag.zombie_count + ag.orphan_count + ag.runaway_count)
+            .unwrap_or(0);
+        Some(res.health_score(anomalies))
+    }
+
+    /// Selects an optimization recommendation by `id` for detail inspection.
+    pub fn select_optimization(&mut self, id: &str) {
+        self.selected_opt_id = Some(id.to_string());
+        if self
+            .pending_opt_confirm
+            .as_ref()
+            .is_some_and(|pending| pending.id != id)
+        {
+            self.pending_opt_confirm = None;
+        }
+    }
+
+    /// Returns the currently selected [`OptimizationRecommendation`], falling back to the first
+    /// scanned recommendation when no explicit selection is active.
+    pub fn selected_optimization(&self) -> Option<&OptimizationRecommendation> {
+        let report = self.optimizations.as_ref()?;
+        if let Some(id) = &self.selected_opt_id
+            && let Some(found) = report.recommendations.iter().find(|r| &r.id == id)
+        {
+            return Some(found);
+        }
+        report.recommendations.first()
+    }
+
+    /// Initiates the explicit-consent gate for an optimization recommendation without executing it.
+    pub fn request_apply_optimization(&mut self, id: &str) -> GuiOptimizeAction {
+        let Some(rec) = self
+            .optimizations
+            .as_ref()
+            .and_then(|report| report.recommendations.iter().find(|r| r.id == id))
+            .cloned()
+        else {
+            return GuiOptimizeAction::NotFound;
+        };
+
+        self.selected_opt_id = Some(rec.id.clone());
+        match &rec.action {
+            OptimizationAction::Advisory { .. } => {
+                self.pending_opt_confirm = None;
+                GuiOptimizeAction::AdvisoryOnly
+            }
+            OptimizationAction::Command { .. } => {
+                self.pending_opt_confirm = Some(rec);
+                GuiOptimizeAction::NeedsConfirmation
+            }
+        }
+    }
+
+    /// Confirms the currently pending optimization after explicit user consent, opening
+    /// [`Self::elevation_prompt`] when admin privileges are required on a `User` profile.
+    pub fn confirm_pending_optimization(&mut self) -> GuiOptimizeConfirmOutcome {
+        let Some(rec) = self.pending_opt_confirm.clone() else {
+            return GuiOptimizeConfirmOutcome::NonePending;
+        };
+
+        let OptimizationAction::Command {
+            requires_elevation, ..
+        } = &rec.action
+        else {
+            self.pending_opt_confirm = None;
+            return GuiOptimizeConfirmOutcome::NonePending;
+        };
+
+        if requires_elevation.is_some() && self.profile.privilege == PrivilegeLevel::User {
+            self.elevation_prompt = Some(GuiElevationPrompt {
+                items: Vec::new(),
+                elevated_items: Vec::new(),
+                optimization: Some(rec),
+                mode: DeletionMode::Permanent,
+                password_supported: self.profile.supports_password_elevation(),
+                error: None,
+                attempts: 0,
+                submitting: false,
+            });
+            GuiOptimizeConfirmOutcome::NeedsElevation
+        } else {
+            GuiOptimizeConfirmOutcome::Ready(rec)
+        }
+    }
+
+    /// Cancels any pending optimization confirmation without executing it.
+    pub fn cancel_pending_optimization(&mut self) {
+        self.pending_opt_confirm = None;
     }
 
     /// Closes any active elevation prompt without authenticating.

@@ -1,14 +1,250 @@
-use broomie_core::Language;
-use broomie_core::cleaners::{ProjectActivityStatus, RiskLevel};
-use broomie_core::monitor::AgentState;
+use broomie_core::analyzer::{AppSource, RemnantKind, StartupBackend};
+use broomie_core::cleaners::{CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel};
+use broomie_core::monitor::{AgentRole, AgentState, HealthGrade};
+use broomie_core::platform::{ElevationTool, LinuxDistro, OsKind, PrivilegeLevel};
+use broomie_core::{
+    DeletionMode, IconSet, Language, OptimizationCategory, OptimizationRisk, OptimizationSeverity,
+    ScanProfile,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Sparkline};
 
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
+
+/// Three-tier responsive layout classification based on terminal width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayoutTier {
+    #[default]
+    Compact, // < 100 cols
+    Medium, // 100..=119 cols
+    Wide,   // >= 120 cols (Hybrid Left Rail!)
+}
+
+impl LayoutTier {
+    /// Classifies a terminal width into [`LayoutTier`].
+    pub fn from_width(width: u16) -> Self {
+        if width >= 120 {
+            Self::Wide
+        } else if width >= 100 {
+            Self::Medium
+        } else {
+            Self::Compact
+        }
+    }
+
+    /// Returns `true` when the Hybrid Left Rail sidebar is active (`width >= 120`).
+    pub fn is_rail(self) -> bool {
+        matches!(self, Self::Wide)
+    }
+
+    /// Returns `true` when split master-detail inspector panes should be shown (`width >= 100`).
+    pub fn shows_inspector(self) -> bool {
+        matches!(self, Self::Medium | Self::Wide)
+    }
+
+    /// Returns `true` for wide multi-column layouts (`width >= 120` tier / `>= 136` cols check).
+    pub fn shows_wide_inspector(self) -> bool {
+        matches!(self, Self::Wide)
+    }
+}
+
+/// Fixed-width icon glyph set for tabs, status indicators, and checkboxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Glyphs {
+    // 9 tabs
+    pub dashboard: &'static str,
+    pub cleaner: &'static str,
+    pub dev: &'static str,
+    pub disk: &'static str,
+    pub monitor: &'static str,
+    pub agents: &'static str,
+    pub radar: &'static str,
+    pub tools: &'static str,
+    pub logs: &'static str,
+    // Status & UI
+    pub ok: &'static str,
+    pub warn: &'static str,
+    pub error: &'static str,
+    pub info: &'static str,
+    pub lock: &'static str,
+    pub active: &'static str,
+    pub search: &'static str,
+    pub trash: &'static str,
+    pub folder: &'static str,
+    pub file: &'static str,
+    pub arrow: &'static str,
+    pub expanded: &'static str,
+    pub collapsed: &'static str,
+    pub rail_bar: &'static str,
+    // Checkboxes
+    pub checked: &'static str,
+    pub unchecked: &'static str,
+    pub admin_mark: &'static str,
+}
+
+const NERD_FONT_GLYPHS: Glyphs = Glyphs {
+    dashboard: "󰕮",
+    cleaner: "󰃢",
+    dev: "󰆧",
+    disk: "󰋊",
+    monitor: "󰍛",
+    agents: "󰚩",
+    radar: "󰐷",
+    tools: "󰒓",
+    logs: "󰌱",
+    ok: "✓",
+    warn: "▲",
+    error: "✖",
+    info: "ℹ",
+    lock: "󰌾",
+    active: "●",
+    search: "󰍉",
+    trash: "󰩺",
+    folder: "󰉋",
+    file: "󰈔",
+    arrow: "▸",
+    expanded: "▾",
+    collapsed: "▸",
+    rail_bar: "▌",
+    checked: "[✓]",
+    unchecked: "[ ]",
+    admin_mark: "󰌾",
+};
+
+const UNICODE_SAFE_GLYPHS: Glyphs = Glyphs {
+    dashboard: "◈",
+    cleaner: "✦",
+    dev: "⌘",
+    disk: "◔",
+    monitor: "▤",
+    agents: "◎",
+    radar: "◉",
+    tools: "⚙",
+    logs: "≡",
+    ok: "✓",
+    warn: "▲",
+    error: "✖",
+    info: "ℹ",
+    lock: "⛨",
+    active: "●",
+    search: "/",
+    trash: "×",
+    folder: "▸",
+    file: "·",
+    arrow: "▸",
+    expanded: "▾",
+    collapsed: "▸",
+    rail_bar: "▌",
+    checked: "[✓]",
+    unchecked: "[ ]",
+    admin_mark: "A",
+};
+
+const ASCII_GLYPHS: Glyphs = Glyphs {
+    dashboard: "#",
+    cleaner: "*",
+    dev: ">",
+    disk: "%",
+    monitor: "=",
+    agents: "@",
+    radar: "~",
+    tools: "+",
+    logs: "!",
+    ok: "+",
+    warn: "!",
+    error: "x",
+    info: "i",
+    lock: "A",
+    active: "*",
+    search: "/",
+    trash: "x",
+    folder: "+",
+    file: "-",
+    arrow: ">",
+    expanded: "v",
+    collapsed: ">",
+    rail_bar: "|",
+    checked: "[x]",
+    unchecked: "[ ]",
+    admin_mark: "A",
+};
+
+/// Returns the [`Glyphs`] table for the requested [`IconSet`].
+pub fn glyphs(set: IconSet) -> Glyphs {
+    match set {
+        IconSet::NerdFont => NERD_FONT_GLYPHS,
+        IconSet::UnicodeSafe => UNICODE_SAFE_GLYPHS,
+        IconSet::Ascii => ASCII_GLYPHS,
+    }
+}
+
+/// Human-readable name for [`IconSet`].
+pub fn icon_set_name(set: IconSet) -> &'static str {
+    match set {
+        IconSet::NerdFont => "NerdFont",
+        IconSet::UnicodeSafe => "Unicode",
+        IconSet::Ascii => "ASCII",
+    }
+}
+
+/// Cycles to the next [`IconSet`].
+pub fn next_icon_set(current: IconSet) -> IconSet {
+    match current {
+        IconSet::NerdFont => IconSet::UnicodeSafe,
+        IconSet::UnicodeSafe => IconSet::Ascii,
+        IconSet::Ascii => IconSet::NerdFont,
+    }
+}
+
+/// Renders an 8-level fractional horizontal progress bar of exact character width `width`.
+pub fn fractional_bar(ratio: f64, width: usize, icon_set: IconSet) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let clamped = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if matches!(icon_set, IconSet::Ascii) {
+        let filled = ((clamped * width as f64).round() as usize).min(width);
+        let mut out = String::with_capacity(width);
+        for _ in 0..filled {
+            out.push('#');
+        }
+        for _ in filled..width {
+            out.push('-');
+        }
+        return out;
+    }
+
+    const BLOCKS: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
+    let total_eighths = ((clamped * (width as f64) * 8.0).round() as usize).min(width * 8);
+    let full = total_eighths / 8;
+    let rem = total_eighths % 8;
+
+    let mut out = String::with_capacity(width * 3);
+    for _ in 0..full {
+        out.push('█');
+    }
+    if full < width {
+        if rem > 0 {
+            out.push(BLOCKS[rem]);
+            for _ in (full + 1)..width {
+                out.push(' ');
+            }
+        } else {
+            for _ in full..width {
+                out.push(' ');
+            }
+        }
+    }
+    out
+}
 
 /// Formats a byte count into human-readable SI/IEC units.
 pub fn format_bytes(bytes: u64) -> String {
@@ -27,6 +263,26 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KiB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+/// Formats a byte count compactly for rail badges and dense telemetry bars (e.g. `4.2G`, `512M`).
+pub fn format_compact_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    const TIB: f64 = GIB * 1024.0;
+    let b = bytes as f64;
+    if b >= TIB {
+        format!("{:.1}T", b / TIB)
+    } else if b >= GIB {
+        format!("{:.1}G", b / GIB)
+    } else if b >= MIB {
+        format!("{:.0}M", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0}K", b / KIB)
+    } else {
+        format!("{bytes}B")
     }
 }
 
@@ -137,7 +393,7 @@ pub fn render_sparkline_card(
     title: &str,
     summary_text: &str,
     data: &[u64],
-    accent: ratatui::style::Color,
+    accent: Color,
     palette: &ThemePalette,
 ) {
     let block = Block::default()
@@ -178,29 +434,160 @@ pub fn render_sparkline_card(
     frame.render_widget(sparkline, chunks[1]);
 }
 
-/// Renders a stylized checkbox prefix for selectable tree/list rows.
-pub fn checkbox_span(selected: bool, locked: bool, palette: &ThemePalette) -> Span<'static> {
+/// Renders a fixed-width checkbox prefix using the active [`IconSet`] so columns never jitter.
+pub fn checkbox_span_with(
+    selected: bool,
+    locked: bool,
+    icon_set: IconSet,
+    palette: &ThemePalette,
+) -> Span<'static> {
+    let g = glyphs(icon_set);
     match (selected, locked) {
         (true, true) => Span::styled(
-            "[✓]🔒",
+            format!("{}{}", g.checked, g.admin_mark),
             Style::default()
                 .fg(palette.warning)
                 .add_modifier(Modifier::BOLD),
         ),
         (false, true) => Span::styled(
-            "[🔒] ",
+            format!("[{}] ", g.admin_mark),
             Style::default()
                 .fg(palette.warning)
                 .add_modifier(Modifier::BOLD),
         ),
         (true, false) => Span::styled(
-            "[✓] ",
+            format!("{} ", g.checked),
             Style::default()
                 .fg(palette.success)
                 .add_modifier(Modifier::BOLD),
         ),
-        (false, false) => Span::styled("[ ] ", Style::default().fg(palette.fg_muted)),
+        (false, false) => Span::styled(
+            format!("{} ", g.unchecked),
+            Style::default().fg(palette.fg_muted),
+        ),
     }
+}
+
+/// Backward-compatible checkbox helper using [`IconSet::NerdFont`].
+pub fn checkbox_span(selected: bool, locked: bool, palette: &ThemePalette) -> Span<'static> {
+    checkbox_span_with(selected, locked, IconSet::NerdFont, palette)
+}
+
+/// Renders a clean 1-row borderless subview strip with clickable tab areas and optional right badge.
+pub fn render_subview_strip(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    labels: &[&str],
+    active_idx: usize,
+    right_badge: Option<Span<'static>>,
+    palette: &ThemePalette,
+    areas_out: &mut Vec<(usize, Rect)>,
+) {
+    areas_out.clear();
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let badge_w = right_badge.as_ref().map_or(0, |s| s.width() as u16);
+    let left_limit = if badge_w > 0 && area.width > badge_w + 6 {
+        area.right().saturating_sub(badge_w + 1)
+    } else {
+        area.right()
+    };
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut cursor_x = area.x;
+
+    for (idx, label) in labels.iter().enumerate() {
+        if cursor_x >= left_limit {
+            break;
+        }
+        let text = format!(" {label} ");
+        let w = Span::raw(text.as_str()).width() as u16;
+        let visible_w = w.min(left_limit.saturating_sub(cursor_x));
+        if visible_w == 0 {
+            break;
+        }
+        areas_out.push((idx, Rect::new(cursor_x, area.y, visible_w, 1)));
+        cursor_x = cursor_x.saturating_add(visible_w);
+
+        let style = if idx == active_idx {
+            palette.pill_secondary_style()
+        } else {
+            palette.muted_style()
+        };
+        spans.push(Span::styled(text, style));
+
+        if idx + 1 < labels.len() && cursor_x.saturating_add(3) <= left_limit {
+            spans.push(Span::styled(" │ ", palette.subtle_border_style()));
+            cursor_x = cursor_x.saturating_add(3);
+        }
+    }
+
+    if let Some(badge) = right_badge
+        && area.width > badge_w + 4
+    {
+        let pad = left_limit.saturating_sub(cursor_x) as usize;
+        if pad > 0 {
+            spans.push(Span::raw(" ".repeat(pad)));
+        }
+        spans.push(badge);
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(palette.base_style()),
+        area,
+    );
+}
+
+/// Renders a crisp 1-row inline `/search` bar with live cursor, `(matched/total)` count, and `[Esc] Clear`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_inline_search_bar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    query: &str,
+    active: bool,
+    matched: usize,
+    total: usize,
+    icon_set: IconSet,
+    lang: Language,
+    palette: &ThemePalette,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let g = glyphs(icon_set);
+    let cursor = if active { "_" } else { "" };
+    let count_badge = format!("({matched}/{total})");
+    let clear_hint = tr(lang, "search.clear_hint");
+
+    let spans = vec![
+        Span::styled(
+            format!(" {} /", g.search),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            query.to_string(),
+            Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            cursor,
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(count_badge, Style::default().fg(palette.info)),
+        Span::raw("  "),
+        Span::styled(clear_hint, palette.muted_style()),
+    ];
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(palette.surface_style()),
+        area,
+    );
 }
 
 /// Returns a centered [`Rect`] sized by percentages of `area`.
@@ -221,4 +608,280 @@ pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vertical[1])[1]
+}
+
+// ---------------------------------------------------------------------------
+// Human-readable enum/value formatters (no `{:?}` leaks!)
+// ---------------------------------------------------------------------------
+
+pub fn format_os_label(os: &OsKind) -> String {
+    match os {
+        OsKind::Linux(distro) => match distro {
+            LinuxDistro::Arch => "Arch Linux".to_string(),
+            LinuxDistro::Omarchy => "Omarchy".to_string(),
+            LinuxDistro::Debian => "Debian".to_string(),
+            LinuxDistro::Ubuntu => "Ubuntu".to_string(),
+            LinuxDistro::Fedora => "Fedora".to_string(),
+            LinuxDistro::NixOs => "NixOS".to_string(),
+            LinuxDistro::OpenSuse => "openSUSE".to_string(),
+            LinuxDistro::Alpine => "Alpine Linux".to_string(),
+            LinuxDistro::Other(name) => name.clone(),
+        },
+        OsKind::MacOs { version } => {
+            if version.is_empty() {
+                "macOS".to_string()
+            } else {
+                format!("macOS {version}")
+            }
+        }
+        OsKind::Windows { build } => {
+            if build.is_empty() {
+                "Windows".to_string()
+            } else {
+                format!("Windows {build}")
+            }
+        }
+    }
+}
+
+pub fn format_privilege_label(priv_level: PrivilegeLevel, lang: Language) -> &'static str {
+    match (priv_level, lang) {
+        (PrivilegeLevel::User, Language::En) => "Standard User",
+        (PrivilegeLevel::User, Language::Vi) => "Người dùng thường",
+        (PrivilegeLevel::Root, Language::En) => "Root (Elevated)",
+        (PrivilegeLevel::Root, Language::Vi) => "Root (Quản trị)",
+        (PrivilegeLevel::Administrator, Language::En) => "Administrator",
+        (PrivilegeLevel::Administrator, Language::Vi) => "Quản trị viên",
+    }
+}
+
+pub fn format_category_label(cat: CleanerCategory, lang: Language) -> &'static str {
+    match (cat, lang) {
+        (CleanerCategory::System, Language::En) => "System",
+        (CleanerCategory::System, Language::Vi) => "Hệ thống",
+        (CleanerCategory::Browser, Language::En) => "Browser",
+        (CleanerCategory::Browser, Language::Vi) => "Trình duyệt",
+        (CleanerCategory::App, Language::En) => "Application",
+        (CleanerCategory::App, Language::Vi) => "Ứng dụng",
+        (CleanerCategory::DevGlobal, Language::En) => "Dev Toolchain",
+        (CleanerCategory::DevGlobal, Language::Vi) => "Công cụ Dev",
+        (CleanerCategory::DevProject, Language::En) => "Project Artifact",
+        (CleanerCategory::DevProject, Language::Vi) => "Thư mục dự án",
+        (CleanerCategory::Privacy, Language::En) => "Privacy",
+        (CleanerCategory::Privacy, Language::Vi) => "Riêng tư",
+        (CleanerCategory::AiAgent, Language::En) => "AI Agent",
+        (CleanerCategory::AiAgent, Language::Vi) => "AI Agent",
+        (CleanerCategory::Remnant, Language::En) => "App Remnant",
+        (CleanerCategory::Remnant, Language::Vi) => "Dữ liệu thừa",
+        (CleanerCategory::Duplicate, Language::En) => "Duplicate",
+        (CleanerCategory::Duplicate, Language::Vi) => "Trùng lặp",
+        (CleanerCategory::Disk, Language::En) => "Disk",
+        (CleanerCategory::Disk, Language::Vi) => "Ổ đĩa",
+    }
+}
+
+pub fn format_method_label(method: &CleanMethod, lang: Language) -> String {
+    match method {
+        CleanMethod::FileDelete => match lang {
+            Language::En => "Move to Trash / Delete".to_string(),
+            Language::Vi => "Chuyển Thùng rác / Xóa".to_string(),
+        },
+        CleanMethod::CliCommand { program, .. } => match lang {
+            Language::En => format!("CLI command ({program})"),
+            Language::Vi => format!("Lệnh CLI ({program})"),
+        },
+        CleanMethod::SqliteVacuum => "SQLite VACUUM".to_string(),
+        CleanMethod::SqliteDomainPrune { tables, .. } => match lang {
+            Language::En => format!("SQLite domain prune ({} tables)", tables.len()),
+            Language::Vi => format!("Lọc miền SQLite ({} bảng)", tables.len()),
+        },
+    }
+}
+
+pub fn format_profile_label(profile: ScanProfile, lang: Language) -> &'static str {
+    match (profile, lang) {
+        (ScanProfile::Quick, Language::En) => "Quick",
+        (ScanProfile::Quick, Language::Vi) => "Nhanh",
+        (ScanProfile::Dev, Language::En) => "Developer",
+        (ScanProfile::Dev, Language::Vi) => "Nhà phát triển",
+        (ScanProfile::Deep, Language::En) => "Deep",
+        (ScanProfile::Deep, Language::Vi) => "Quét sâu",
+    }
+}
+
+pub fn format_mode_label(mode: DeletionMode, lang: Language) -> &'static str {
+    match (mode, lang) {
+        (DeletionMode::DryRun, Language::En) => "Dry Run",
+        (DeletionMode::DryRun, Language::Vi) => "Chạy thử",
+        (DeletionMode::Trash, Language::En) => "Trash",
+        (DeletionMode::Trash, Language::Vi) => "Thùng rác",
+        (DeletionMode::Permanent, Language::En) => "Permanent",
+        (DeletionMode::Permanent, Language::Vi) => "Xóa vĩnh viễn",
+        (DeletionMode::Shred, Language::En) => "Shred",
+        (DeletionMode::Shred, Language::Vi) => "Hủy an toàn",
+    }
+}
+
+pub fn format_elevation_tool_label(tool: ElevationTool) -> &'static str {
+    match tool {
+        ElevationTool::Pkexec => "pkexec",
+        ElevationTool::Sudo => "sudo",
+        ElevationTool::Osascript => "osascript",
+        ElevationTool::WindowsUac => "Windows UAC",
+    }
+}
+
+pub fn format_ports_label(ports: &[u16]) -> String {
+    if ports.is_empty() {
+        "—".to_string()
+    } else {
+        ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+pub fn format_pids_label(pids: &[u32]) -> String {
+    if pids.is_empty() {
+        "—".to_string()
+    } else {
+        pids.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+pub fn format_app_source_label(source: AppSource) -> &'static str {
+    match source {
+        AppSource::Pacman => "pacman",
+        AppSource::Apt => "APT",
+        AppSource::Dnf => "DNF",
+        AppSource::Flatpak => "Flatpak",
+        AppSource::Brew => "Homebrew",
+        AppSource::MacAppBundle => "macOS App",
+        AppSource::WindowsUninstall => "Windows Registry",
+        AppSource::Other => "Desktop / Other",
+    }
+}
+
+pub fn format_remnant_kind_label(kind: RemnantKind, lang: Language) -> &'static str {
+    match (kind, lang) {
+        (RemnantKind::Config, Language::En) => "Config",
+        (RemnantKind::Config, Language::Vi) => "Cấu hình",
+        (RemnantKind::Cache, Language::En) => "Cache",
+        (RemnantKind::Cache, Language::Vi) => "Bộ nhớ đệm",
+        (RemnantKind::Data, Language::En) => "Data",
+        (RemnantKind::Data, Language::Vi) => "Dữ liệu",
+        (RemnantKind::Log, Language::En) => "Log",
+        (RemnantKind::Log, Language::Vi) => "Nhật ký",
+        (RemnantKind::LaunchAgent, Language::En) => "LaunchAgent",
+        (RemnantKind::LaunchAgent, Language::Vi) => "LaunchAgent",
+    }
+}
+
+pub fn format_startup_backend_label(backend: StartupBackend, lang: Language) -> &'static str {
+    match (backend, lang) {
+        (StartupBackend::SystemdUser, Language::En) => "systemd --user",
+        (StartupBackend::SystemdUser, Language::Vi) => "systemd --user",
+        (StartupBackend::XdgAutostart, Language::En) => "XDG Autostart",
+        (StartupBackend::XdgAutostart, Language::Vi) => "XDG Tự khởi động",
+        (StartupBackend::LaunchAgent, Language::En) => "LaunchAgent",
+        (StartupBackend::LaunchAgent, Language::Vi) => "LaunchAgent",
+        (StartupBackend::WindowsRunKey, Language::En) => "Windows Run Key",
+        (StartupBackend::WindowsRunKey, Language::Vi) => "Khóa Run Windows",
+        (StartupBackend::WindowsStartupFolder, Language::En) => "Startup Folder",
+        (StartupBackend::WindowsStartupFolder, Language::Vi) => "Thư mục Startup",
+    }
+}
+
+pub fn format_agent_role_label(role: AgentRole, lang: Language) -> &'static str {
+    match (role, lang) {
+        (AgentRole::Harness, Language::En) => "Agent Harness",
+        (AgentRole::Harness, Language::Vi) => "Agent chính",
+        (AgentRole::McpServer, Language::En) => "MCP Server",
+        (AgentRole::McpServer, Language::Vi) => "Máy chủ MCP",
+        (AgentRole::HeadlessBrowser, Language::En) => "Headless Browser",
+        (AgentRole::HeadlessBrowser, Language::Vi) => "Trình duyệt ẩn",
+        (AgentRole::Lsp, Language::En) => "Language Server",
+        (AgentRole::Lsp, Language::Vi) => "Máy chủ LSP",
+        (AgentRole::DevServer, Language::En) => "Dev Server",
+        (AgentRole::DevServer, Language::Vi) => "Máy chủ Dev",
+        (AgentRole::Helper, Language::En) => "Helper",
+        (AgentRole::Helper, Language::Vi) => "Tiến trình phụ",
+    }
+}
+
+/// Human-readable localized label for [`OptimizationCategory`] (zero `{:?}` leaks).
+pub fn format_optimization_category_label(
+    cat: OptimizationCategory,
+    lang: Language,
+) -> &'static str {
+    match (cat, lang) {
+        (OptimizationCategory::Storage, Language::En) => "Storage",
+        (OptimizationCategory::Storage, Language::Vi) => "Lưu trữ",
+        (OptimizationCategory::Filesystem, Language::En) => "Filesystem",
+        (OptimizationCategory::Filesystem, Language::Vi) => "Hệ thống tệp",
+        (OptimizationCategory::Virtualization, Language::En) => "Virtualization",
+        (OptimizationCategory::Virtualization, Language::Vi) => "Ảo hóa",
+        (OptimizationCategory::System, Language::En) => "System",
+        (OptimizationCategory::System, Language::Vi) => "Hệ thống",
+        (OptimizationCategory::Memory, Language::En) => "Memory",
+        (OptimizationCategory::Memory, Language::Vi) => "Bộ nhớ",
+        (OptimizationCategory::Container, Language::En) => "Container",
+        (OptimizationCategory::Container, Language::Vi) => "Container",
+        (OptimizationCategory::Developer, Language::En) => "Developer",
+        (OptimizationCategory::Developer, Language::Vi) => "Lập trình",
+    }
+}
+
+/// Human-readable localized label for [`OptimizationRisk`].
+pub fn format_optimization_risk_label(risk: OptimizationRisk, lang: Language) -> &'static str {
+    match (risk, lang) {
+        (OptimizationRisk::Safe, Language::En) => "Safe",
+        (OptimizationRisk::Safe, Language::Vi) => "An toàn",
+        (OptimizationRisk::Moderate, Language::En) => "Moderate",
+        (OptimizationRisk::Moderate, Language::Vi) => "Trung bình",
+        (OptimizationRisk::Caution, Language::En) => "Caution",
+        (OptimizationRisk::Caution, Language::Vi) => "Thận trọng",
+    }
+}
+
+/// Compact severity badge tag for [`OptimizationSeverity`].
+pub fn format_optimization_severity_tag(sev: OptimizationSeverity) -> &'static str {
+    match sev {
+        OptimizationSeverity::Critical => "[CRIT]",
+        OptimizationSeverity::Warning => "[WARN]",
+        OptimizationSeverity::Info => "[INFO]",
+    }
+}
+
+/// Semantic style for a [`HealthGrade`] badge.
+pub fn health_grade_style(grade: HealthGrade, palette: &ThemePalette) -> Style {
+    match grade {
+        HealthGrade::Healthy => Style::default()
+            .fg(palette.success)
+            .add_modifier(Modifier::BOLD),
+        HealthGrade::Fair => Style::default()
+            .fg(palette.info)
+            .add_modifier(Modifier::BOLD),
+        HealthGrade::Warning => Style::default()
+            .fg(palette.warning)
+            .add_modifier(Modifier::BOLD),
+        HealthGrade::Critical => Style::default()
+            .fg(palette.danger)
+            .add_modifier(Modifier::BOLD),
+    }
+}
+
+/// Localized label for a [`HealthGrade`] (zero `{:?}` leaks).
+pub fn format_health_grade_label(grade: HealthGrade, lang: Language) -> &'static str {
+    match grade {
+        HealthGrade::Healthy => tr(lang, "health.healthy"),
+        HealthGrade::Fair => tr(lang, "health.fair"),
+        HealthGrade::Warning => tr(lang, "health.warning"),
+        HealthGrade::Critical => tr(lang, "health.critical"),
+    }
 }

@@ -5,76 +5,105 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use throbber_widgets_tui::{BRAILLE_SIX, Throbber, WhichUse};
 
-use crate::app::{AppState, StatusLevel, TabId};
-use crate::components::widgets::format_bytes;
+use crate::app::{AppState, DiskSubView, FocusPane, StatusLevel, TabId, ToolsSubView};
+use crate::components::widgets::{
+    Glyphs, format_bytes, format_compact_bytes, format_os_label, glyphs, health_grade_style,
+    icon_set_name,
+};
 use crate::i18n::tr;
 use crate::theme::{ThemePalette, theme_name};
 
-/// Renders the persistent header (app title + 9 tab buttons + throbber/search indicator).
-pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+fn tab_icon(g: &Glyphs, tab: TabId) -> &'static str {
+    match tab {
+        TabId::Dashboard => g.dashboard,
+        TabId::Cleaner => g.cleaner,
+        TabId::DevCaches => g.dev,
+        TabId::Disk => g.disk,
+        TabId::Monitor => g.monitor,
+        TabId::Agents => g.agents,
+        TabId::JunkRadar => g.radar,
+        TabId::Tools => g.tools,
+        TabId::Logs => g.logs,
+    }
+}
+
+fn tab_short_key(tab: TabId) -> &'static str {
+    match tab {
+        TabId::Dashboard => "tab.short.dashboard",
+        TabId::Cleaner => "tab.short.cleaner",
+        TabId::DevCaches => "tab.short.dev_caches",
+        TabId::Disk => "tab.short.disk",
+        TabId::Monitor => "tab.short.monitor",
+        TabId::Agents => "tab.short.agents",
+        TabId::JunkRadar => "tab.short.junk_radar",
+        TabId::Tools => "tab.short.tools",
+        TabId::Logs => "tab.short.logs",
+    }
+}
+
+fn truncate_to_width(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Renders the vertical Hybrid Left Rail sidebar (used when terminal width `>= 120` cols).
+pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    state.tab_bar_areas.clear();
+    if area.width < 4 || area.height < 4 {
+        return;
+    }
+
     let palette = state.palette();
+    let g = glyphs(state.icon_set);
+
     let block = Block::default()
-        .borders(Borders::BOTTOM)
+        .borders(Borders::RIGHT)
         .border_type(BorderType::Plain)
         .border_style(palette.border_style())
         .style(palette.base_style());
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if inner.height == 0 {
+    if inner.width == 0 || inner.height == 0 {
         return;
     }
 
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(inner);
-
-    // Top row: brand + platform + theme + busy throbber / search box
-    let top_cols = Layout::default()
+    // Row 0: Brand pill + busy throbber if active
+    let brand_row = Rect::new(inner.x, inner.y, inner.width, 1);
+    let brand_cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(20), Constraint::Length(28)])
-        .split(rows[0]);
+        .constraints([Constraint::Length(9), Constraint::Min(1)])
+        .split(brand_row);
 
-    let brand_line = Line::from(vec![
-        Span::styled(
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
             " broomie ",
-            Style::default()
-                .fg(palette.highlight_fg)
-                .bg(palette.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            format!(
-                "{} ({}) · {}",
-                state.profile.hostname,
-                state.profile.arch,
-                theme_name(state.theme_kind)
-            ),
-            palette.muted_style(),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(brand_line), top_cols[0]);
+            palette.pill_accent_style(),
+        ))),
+        brand_cols[0],
+    );
 
-    if state.search_active {
-        let filter_text = format!("/{}_", state.search_input.value());
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                filter_text,
-                Style::default()
-                    .fg(palette.warning)
-                    .add_modifier(Modifier::BOLD),
-            ))),
-            top_cols[1],
-        );
-    } else if state.is_busy {
+    if state.is_busy && brand_cols[1].width >= 3 {
         let label = state
             .busy_label
             .clone()
             .unwrap_or_else(|| tr(state.language, "status.scanning").to_string());
         let throbber = Throbber::default()
-            .label(label)
+            .label(truncate_to_width(
+                &label,
+                brand_cols[1].width.saturating_sub(3) as usize,
+            ))
             .style(Style::default().fg(palette.info))
             .throbber_style(
                 Style::default()
@@ -83,41 +112,340 @@ pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             )
             .throbber_set(BRAILLE_SIX)
             .use_type(WhichUse::Spin);
-        frame.render_stateful_widget(throbber, top_cols[1], &mut state.throbber_state);
-    } else if !state.search_input.value().is_empty() {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!("Filter: {}", state.search_input.value()),
-                Style::default().fg(palette.info),
-            ))),
-            top_cols[1],
+        frame.render_stateful_widget(throbber, brand_cols[1], &mut state.throbber_state);
+    }
+
+    // Row 1: OS + arch subtitle (clean human label, no {:?})
+    if inner.height >= 2 {
+        let os_line = truncate_to_width(
+            &format!(
+                " {} · {}",
+                format_os_label(&state.profile.os),
+                state.profile.arch
+            ),
+            inner.width as usize,
         );
-    } else {
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                tr(state.language, "status.ready"),
-                palette.muted_style(),
-            ))),
-            top_cols[1],
+            Paragraph::new(Line::from(Span::styled(os_line, palette.muted_style()))),
+            Rect::new(inner.x, inner.y + 1, inner.width, 1),
         );
     }
 
-    // Second row: clickable 1-9 tab bar (responsive to narrow widths such as 80 cols)
+    // Row 2: Hairline separator
+    if inner.height >= 3 {
+        let sep = "─".repeat(inner.width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(sep, palette.subtle_border_style()))),
+            Rect::new(inner.x, inner.y + 2, inner.width, 1),
+        );
+    }
+
+    // Rows 3..12: 9 stacked navigation tabs with badges
+    let cleaner_bytes: u64 = if state.scan_summary.is_some() {
+        state
+            .cleaner_items()
+            .iter()
+            .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes))
+    } else {
+        0
+    };
+    let dev_bytes: u64 = if state.scan_summary.is_some() {
+        state
+            .dev_items()
+            .iter()
+            .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes))
+    } else {
+        0
+    };
+    let anomalies = state
+        .agents
+        .as_ref()
+        .map(|a| a.zombie_count + a.orphan_count + a.runaway_count)
+        .unwrap_or(0);
+    let opt_count = state.optimizations_total_count();
+
+    let footer_rows_reserved: u16 = if inner.height >= 15 { 2 } else { 1 };
+    let max_tab_y = inner.bottom().saturating_sub(footer_rows_reserved);
+
+    for (idx, tab) in TabId::ALL.into_iter().enumerate() {
+        let y = inner.y.saturating_add(3 + idx as u16);
+        if y >= max_tab_y {
+            break;
+        }
+        let row_rect = Rect::new(inner.x, y, inner.width, 1);
+        state.tab_bar_areas.push((tab, row_rect));
+
+        let is_active = tab == state.active_tab;
+        let icon = tab_icon(&g, tab);
+        let label = tr(state.language, tab.i18n_key());
+
+        let badge: Option<(String, Style)> = match tab {
+            TabId::Cleaner if cleaner_bytes > 0 => Some((
+                format_compact_bytes(cleaner_bytes),
+                if is_active {
+                    Style::default().fg(palette.highlight_fg)
+                } else {
+                    Style::default().fg(palette.info)
+                },
+            )),
+            TabId::DevCaches if dev_bytes > 0 => Some((
+                format_compact_bytes(dev_bytes),
+                if is_active {
+                    Style::default().fg(palette.highlight_fg)
+                } else {
+                    Style::default().fg(palette.info)
+                },
+            )),
+            TabId::Agents if anomalies > 0 => Some((
+                format!("!{anomalies}"),
+                if is_active {
+                    palette.pill_danger_style()
+                } else {
+                    Style::default()
+                        .fg(palette.danger)
+                        .add_modifier(Modifier::BOLD)
+                },
+            )),
+            TabId::Tools if opt_count > 0 => Some((
+                format!("*{opt_count}"),
+                if is_active {
+                    Style::default().fg(palette.highlight_fg)
+                } else {
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD)
+                },
+            )),
+            TabId::Logs if state.unread_error_count > 0 => Some((
+                format!("{}{}", g.active, state.unread_error_count),
+                if is_active {
+                    palette.pill_danger_style()
+                } else {
+                    Style::default()
+                        .fg(palette.danger)
+                        .add_modifier(Modifier::BOLD)
+                },
+            )),
+            _ => None,
+        };
+
+        let badge_w = badge
+            .as_ref()
+            .map_or(0, |(text, _)| Span::raw(text.as_str()).width() + 1);
+        let prefix = if is_active {
+            format!("{} {} ", g.rail_bar, icon)
+        } else {
+            format!("  {} ", icon)
+        };
+        let prefix_w = Span::raw(prefix.as_str()).width();
+        let avail_label = (inner.width as usize)
+            .saturating_sub(prefix_w)
+            .saturating_sub(badge_w);
+        let label_trimmed = truncate_to_width(label, avail_label);
+        let label_w = Span::raw(label_trimmed.as_str()).width();
+        let pad_w = (inner.width as usize).saturating_sub(prefix_w + label_w + badge_w);
+
+        let row_style = if is_active {
+            palette.highlight_style()
+        } else {
+            Style::default().fg(palette.fg)
+        };
+
+        let mut spans = Vec::new();
+        if is_active {
+            spans.push(Span::styled(
+                format!("{} ", g.rail_bar),
+                Style::default()
+                    .fg(palette.accent)
+                    .bg(palette.highlight_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(format!("{icon} {label_trimmed}"), row_style));
+        } else {
+            spans.push(Span::styled(
+                format!("  {icon} "),
+                Style::default().fg(palette.fg_muted),
+            ));
+            spans.push(Span::styled(label_trimmed, row_style));
+        }
+        if pad_w > 0 {
+            spans.push(Span::styled(" ".repeat(pad_w), row_style));
+        }
+        if let Some((badge_text, badge_style)) = badge {
+            spans.push(Span::styled(badge_text, badge_style));
+            if is_active {
+                spans.push(Span::styled(" ", row_style));
+            } else {
+                spans.push(Span::raw(" "));
+            }
+        }
+
+        frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
+    }
+
+    // Bottom rail status: theme, language, icon set (+ dirty marker if unsaved)
+    if inner.height >= 14 {
+        let bottom_y = inner.bottom().saturating_sub(1);
+        let lang_code = match state.language {
+            broomie_core::Language::En => "EN",
+            broomie_core::Language::Vi => "VI",
+        };
+        let dirty = if state.config_dirty { "*" } else { "" };
+        let status_text = truncate_to_width(
+            &format!(
+                " {} · {}{} · {}",
+                theme_name(state.theme_kind),
+                lang_code,
+                dirty,
+                icon_set_name(state.icon_set)
+            ),
+            inner.width as usize,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(status_text, palette.muted_style()))),
+            Rect::new(inner.x, bottom_y, inner.width, 1),
+        );
+
+        if inner.height >= 15 && (state.search_active || !state.search_input.value().is_empty()) {
+            let search_line = truncate_to_width(
+                &format!(" {} /{}", g.search, state.search_input.value()),
+                inner.width as usize,
+            );
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    search_line,
+                    Style::default().fg(palette.warning),
+                ))),
+                Rect::new(inner.x, bottom_y.saturating_sub(1), inner.width, 1),
+            );
+        }
+    }
+}
+
+/// Renders the compact 2-row top header (used when terminal width `< 120` cols).
+pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     state.tab_bar_areas.clear();
-    let available_width = rows[1].width;
-    let logs_badge = if state.unread_error_count > 0 {
-        format!("({})", state.unread_error_count)
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let palette = state.palette();
+    let g = glyphs(state.icon_set);
+
+    let (top_row_opt, tab_row) = if area.height >= 2 {
+        (
+            Some(Rect::new(area.x, area.y, area.width, 1)),
+            Rect::new(area.x, area.y + 1, area.width, 1),
+        )
+    } else {
+        (None, Rect::new(area.x, area.y, area.width, 1))
+    };
+
+    if let Some(top_row) = top_row_opt {
+        let right_w = 24u16.min(top_row.width / 2);
+        let top_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(10), Constraint::Length(right_w)])
+            .split(top_row);
+
+        let brand_line = Line::from(vec![
+            Span::styled(" broomie ", palette.pill_accent_style()),
+            Span::raw(" "),
+            Span::styled(
+                format!(
+                    "{} ({}) · {}",
+                    format_os_label(&state.profile.os),
+                    state.profile.arch,
+                    theme_name(state.theme_kind)
+                ),
+                palette.muted_style(),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(brand_line), top_cols[0]);
+
+        if state.search_active {
+            let filter_text = format!("{} /{}_", g.search, state.search_input.value());
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    filter_text,
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                top_cols[1],
+            );
+        } else if state.is_busy {
+            let label = state
+                .busy_label
+                .clone()
+                .unwrap_or_else(|| tr(state.language, "status.scanning").to_string());
+            let throbber = Throbber::default()
+                .label(label)
+                .style(Style::default().fg(palette.info))
+                .throbber_style(
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .throbber_set(BRAILLE_SIX)
+                .use_type(WhichUse::Spin);
+            frame.render_stateful_widget(throbber, top_cols[1], &mut state.throbber_state);
+        } else if !state.search_input.value().is_empty() {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    format!("{} /{}", g.search, state.search_input.value()),
+                    Style::default().fg(palette.info),
+                ))),
+                top_cols[1],
+            );
+        } else {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    tr(state.language, "status.ready"),
+                    palette.muted_style(),
+                ))),
+                top_cols[1],
+            );
+        }
+    }
+
+    // Tab row: dynamically choose localized full labels vs localized short labels
+    let available_width = tab_row.width as usize;
+    let anomalies = state
+        .agents
+        .as_ref()
+        .map(|a| a.zombie_count + a.orphan_count + a.runaway_count)
+        .unwrap_or(0);
+    let agents_badge = if anomalies > 0 {
+        format!("!{anomalies}")
     } else {
         String::new()
     };
+    let logs_badge = if state.unread_error_count > 0 {
+        format!("{}{}", g.active, state.unread_error_count)
+    } else {
+        String::new()
+    };
+    let opt_count = state.optimizations_total_count();
+    let tools_badge = if opt_count > 0 {
+        format!("*{opt_count}")
+    } else {
+        String::new()
+    };
+
+    let tab_badge = |t: TabId| -> &str {
+        match t {
+            TabId::Agents => agents_badge.as_str(),
+            TabId::Tools => tools_badge.as_str(),
+            TabId::Logs => logs_badge.as_str(),
+            _ => "",
+        }
+    };
+
     let full_labels: Vec<String> = TabId::ALL
         .iter()
         .map(|t| {
-            let suffix = if *t == TabId::Logs {
-                logs_badge.as_str()
-            } else {
-                ""
-            };
+            let suffix = tab_badge(*t);
             format!(
                 " [{}] {}{} ",
                 t.index() + 1,
@@ -126,143 +454,198 @@ pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             )
         })
         .collect();
-    let full_total: usize = full_labels.iter().map(|s| s.chars().count() + 1).sum();
-    let tight_labels: Vec<String> = TabId::ALL
+    let full_sum_w: usize = full_labels
+        .iter()
+        .map(|s| Span::raw(s.as_str()).width())
+        .sum();
+    let full_spaced_w = full_sum_w + TabId::ALL.len().saturating_sub(1);
+
+    let short_labels: Vec<String> = TabId::ALL
         .iter()
         .map(|t| {
-            let suffix = if *t == TabId::Logs {
-                logs_badge.as_str()
-            } else {
-                ""
-            };
-            format!("{}:{}{}", t.index() + 1, compact_tab_label(*t), suffix)
+            let suffix = tab_badge(*t);
+            format!(
+                "{}:{}{}",
+                t.index() + 1,
+                tr(state.language, tab_short_key(*t)),
+                suffix
+            )
         })
         .collect();
-    let tight_total: usize = tight_labels.iter().map(|s| s.chars().count() + 1).sum();
+    let short_sum_w: usize = short_labels
+        .iter()
+        .map(|s| Span::raw(s.as_str()).width())
+        .sum();
+    let short_spaced_w = short_sum_w + TabId::ALL.len().saturating_sub(1);
 
-    let (labels, sep) = if available_width >= 105 && full_total <= available_width as usize {
+    let (labels, sep) = if full_spaced_w <= available_width {
         (full_labels, " ")
-    } else if available_width >= 105
-        && full_labels.iter().map(|s| s.chars().count()).sum::<usize>() <= available_width as usize
-    {
+    } else if full_sum_w <= available_width {
         (full_labels, "")
-    } else if tight_total <= available_width as usize {
-        (tight_labels, " ")
+    } else if short_spaced_w <= available_width {
+        (short_labels, " ")
     } else {
-        (tight_labels, "")
+        (short_labels, "")
     };
 
     let mut tab_spans: Vec<Span<'static>> = Vec::new();
-    let mut cursor_x = rows[1].x;
-    let max_x = rows[1].right();
+    let mut cursor_x = tab_row.x;
+    let max_x = tab_row.right();
     for (tab, text) in TabId::ALL.into_iter().zip(labels) {
         if cursor_x >= max_x {
             break;
         }
-        let char_w = text.chars().count() as u16;
-        let visible_w = char_w.min(max_x.saturating_sub(cursor_x));
+        let disp_w = Span::raw(text.as_str()).width() as u16;
+        let visible_w = disp_w.min(max_x.saturating_sub(cursor_x));
         if visible_w == 0 {
             break;
         }
-        let tab_rect = Rect::new(cursor_x, rows[1].y, visible_w, 1);
-        state.tab_bar_areas.push((tab, tab_rect));
-        cursor_x = cursor_x.saturating_add(char_w + sep.len() as u16);
+        let rect = Rect::new(cursor_x, tab_row.y, visible_w, 1);
+        state.tab_bar_areas.push((tab, rect));
+        cursor_x = cursor_x.saturating_add(disp_w + sep.len() as u16);
 
+        let has_alert = (tab == TabId::Logs && state.unread_error_count > 0)
+            || (tab == TabId::Agents && anomalies > 0);
         let style = if tab == state.active_tab {
-            Style::default()
-                .fg(palette.highlight_fg)
-                .bg(palette.accent)
-                .add_modifier(Modifier::BOLD)
-        } else if tab == TabId::Logs && state.unread_error_count > 0 {
+            palette.pill_accent_style()
+        } else if has_alert {
             Style::default()
                 .fg(palette.danger)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(palette.fg_muted)
+            palette.muted_style()
         };
         tab_spans.push(Span::styled(text, style));
         if !sep.is_empty() {
             tab_spans.push(Span::raw(sep));
         }
     }
-    frame.render_widget(Paragraph::new(Line::from(tab_spans)), rows[1]);
+    frame.render_widget(Paragraph::new(Line::from(tab_spans)), tab_row);
 }
 
-fn compact_tab_label(tab: TabId) -> &'static str {
-    match tab {
-        TabId::Dashboard => "Dash",
-        TabId::Cleaner => "Clean",
-        TabId::DevCaches => "Dev",
-        TabId::Disk => "Disk",
-        TabId::Monitor => "Mon",
-        TabId::Agents => "Agent",
-        TabId::JunkRadar => "Radar",
-        TabId::Tools => "Tools",
-        TabId::Logs => "Logs",
-    }
+/// Renders the persistent header (compatibility entry point forwarding to [`render_top_header`]).
+pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    render_top_header(frame, area, state);
 }
 
-/// Renders the persistent footer Mini-HUD (`CPU % | RAM | Net ↓↑ | Disk Free | Orphan Badge`)
-/// plus active status banner and keybind hints.
-pub fn render_mini_hud(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let palette = state.palette();
-    let block = Block::default()
-        .borders(Borders::TOP)
-        .border_type(BorderType::Plain)
-        .border_style(palette.border_style())
-        .style(palette.base_style());
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    if inner.height == 0 {
+/// Renders the 2-row adaptive Footer: Row 1 Telemetry Bar + Row 2 Context-Sensitive KeycapBar.
+pub fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    if area.width == 0 || area.height == 0 {
         return;
     }
 
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(inner);
-
-    let hud_line = build_mini_hud_line(state, &palette);
-    frame.render_widget(Paragraph::new(hud_line), rows[0]);
-
-    let bottom_line = if let Some(banner) = &state.status_banner {
-        let color = match banner.level {
-            StatusLevel::Info => palette.info,
-            StatusLevel::Success => palette.success,
-            StatusLevel::Warning => palette.warning,
-            StatusLevel::Error => palette.danger,
-        };
-        Line::from(vec![
-            Span::styled(" ● ", Style::default().fg(color)),
-            Span::styled(banner.message.clone(), Style::default().fg(color)),
-        ])
+    let palette = state.palette();
+    let rows = if area.height >= 2 {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .split(area)
     } else {
-        Line::from(Span::styled(
-            tr(state.language, "hud.help_hint"),
-            palette.muted_style(),
-        ))
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1)])
+            .split(area)
     };
-    frame.render_widget(Paragraph::new(bottom_line), rows[1]);
+
+    // Row 1: Telemetry Bar + right-aligned Selected / Status Banner
+    let row0 = rows[0];
+    let left_spans = build_telemetry_spans(state, &palette, row0.width);
+    let right_span = build_footer_right_span(state, &palette);
+
+    if let Some(right) = right_span {
+        let right_w = right.width() as u16;
+        let left_w = Line::from(left_spans.clone()).width() as u16;
+        if row0.width > right_w + 4 && left_w + 1 + right_w <= row0.width {
+            let pad = row0.width.saturating_sub(left_w + right_w) as usize;
+            let mut combined = left_spans;
+            combined.push(Span::raw(" ".repeat(pad)));
+            combined.push(right);
+            frame.render_widget(
+                Paragraph::new(Line::from(combined)).style(palette.base_style()),
+                row0,
+            );
+        } else if row0.width > right_w + 16 {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Min(10), Constraint::Length(right_w)])
+                .split(row0);
+            frame.render_widget(
+                Paragraph::new(Line::from(left_spans)).style(palette.base_style()),
+                cols[0],
+            );
+            frame.render_widget(
+                Paragraph::new(Line::from(right)).style(palette.base_style()),
+                cols[1],
+            );
+        } else {
+            frame.render_widget(
+                Paragraph::new(Line::from(left_spans)).style(palette.base_style()),
+                row0,
+            );
+        }
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(left_spans)).style(palette.base_style()),
+            row0,
+        );
+    }
+
+    // Row 2: Context-Sensitive KeycapBar
+    if rows.len() >= 2 {
+        let keycap_line = build_keycap_bar(state, &palette, rows[1].width);
+        frame.render_widget(
+            Paragraph::new(keycap_line).style(palette.base_style()),
+            rows[1],
+        );
+    }
 }
 
-fn build_mini_hud_line(state: &AppState, palette: &ThemePalette) -> Line<'static> {
+/// Backward-compatible alias for [`render_footer`].
+pub fn render_mini_hud(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    render_footer(frame, area, state);
+}
+
+fn build_telemetry_spans(
+    state: &AppState,
+    palette: &ThemePalette,
+    width: u16,
+) -> Vec<Span<'static>> {
+    let compact = width < 100;
+    let compact_units = width < 136;
     let (cpu_str, ram_str, net_str, disk_str) = if let Some(res) = &state.resources {
-        let cpu = format!("{:.1}%", res.cpu_total_percent);
-        let ram = format!(
-            "{}/{}",
-            format_bytes(res.mem_used_bytes),
-            format_bytes(res.mem_total_bytes)
-        );
+        let cpu = if compact {
+            format!("{:.0}%", res.cpu_total_percent)
+        } else {
+            format!("{:.1}%", res.cpu_total_percent)
+        };
+        let ram = if compact_units {
+            format!(
+                "{}/{}",
+                format_compact_bytes(res.mem_used_bytes),
+                format_compact_bytes(res.mem_total_bytes)
+            )
+        } else {
+            format!(
+                "{}/{}",
+                format_bytes(res.mem_used_bytes),
+                format_bytes(res.mem_total_bytes)
+            )
+        };
         let net = format!(
             "↓{} ↑{}",
-            format_bytes(res.net_rx_bytes_per_sec as u64),
-            format_bytes(res.net_tx_bytes_per_sec as u64)
+            format_compact_bytes(res.net_rx_bytes_per_sec as u64),
+            format_compact_bytes(res.net_tx_bytes_per_sec as u64)
         );
         let free = res
             .disks
             .first()
-            .map(|d| format_bytes(d.available_bytes))
+            .map(|d| {
+                if compact_units {
+                    format_compact_bytes(d.available_bytes)
+                } else {
+                    format_bytes(d.available_bytes)
+                }
+            })
             .unwrap_or_else(|| "—".to_string());
         (cpu, ram, net, free)
     } else {
@@ -280,28 +663,27 @@ fn build_mini_hud_line(state: &AppState, palette: &ThemePalette) -> Line<'static
         .map(|a| a.zombie_count + a.orphan_count + a.runaway_count)
         .unwrap_or(0);
 
-    let orphan_span = if anomalies > 0 {
+    let agent_span = if anomalies > 0 {
         Span::styled(
-            format!(" {}: {anomalies} ", tr(state.language, "hud.orphans")),
-            Style::default()
-                .fg(palette.highlight_fg)
-                .bg(palette.warning)
-                .add_modifier(Modifier::BOLD),
+            format!(" {} !{anomalies} ", tr(state.language, "hud.agents")),
+            palette.pill_danger_style(),
         )
     } else {
         Span::styled(
             format!(
-                " {}: {} ",
-                tr(state.language, "hud.orphans"),
+                "{} {}",
+                tr(state.language, "hud.agents"),
                 tr(state.language, "hud.clean")
             ),
             Style::default().fg(palette.success),
         )
     };
 
-    Line::from(vec![
+    let sep = Span::styled(" │ ", palette.subtle_border_style());
+
+    let mut spans = vec![
         Span::styled(
-            format!(" {}: ", tr(state.language, "hud.cpu")),
+            format!(" {} ", tr(state.language, "hud.cpu")),
             palette.muted_style(),
         ),
         Span::styled(
@@ -310,25 +692,299 @@ fn build_mini_hud_line(state: &AppState, palette: &ThemePalette) -> Line<'static
                 .fg(palette.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" | ", palette.muted_style()),
+        sep.clone(),
+    ];
+
+    if !compact && let Some(health) = state.system_health_score() {
+        spans.push(Span::styled(
+            format!("{}: ", tr(state.language, "hud.health")),
+            palette.muted_style(),
+        ));
+        spans.push(Span::styled(
+            format!("{}/100", health.score),
+            health_grade_style(health.grade, palette),
+        ));
+        spans.push(sep.clone());
+    }
+
+    spans.extend([
         Span::styled(
-            format!("{}: ", tr(state.language, "hud.ram")),
+            format!("{} ", tr(state.language, "hud.ram")),
             palette.muted_style(),
         ),
         Span::styled(ram_str, Style::default().fg(palette.info)),
-        Span::styled(" | ", palette.muted_style()),
-        Span::styled(
-            format!("{}: ", tr(state.language, "hud.net")),
+        sep.clone(),
+    ]);
+
+    if !compact {
+        spans.push(Span::styled(
+            format!("{} ", tr(state.language, "hud.net")),
             palette.muted_style(),
-        ),
-        Span::styled(net_str, Style::default().fg(palette.accent_secondary)),
-        Span::styled(" | ", palette.muted_style()),
-        Span::styled(
-            format!("{}: ", tr(state.language, "hud.disk_free")),
-            palette.muted_style(),
-        ),
-        Span::styled(disk_str, Style::default().fg(palette.success)),
-        Span::styled(" | ", palette.muted_style()),
-        orphan_span,
-    ])
+        ));
+        spans.push(Span::styled(
+            net_str,
+            Style::default().fg(palette.accent_secondary),
+        ));
+        spans.push(sep.clone());
+    }
+
+    spans.push(Span::styled(
+        format!("{} ", tr(state.language, "hud.disk_free")),
+        palette.muted_style(),
+    ));
+    spans.push(Span::styled(disk_str, Style::default().fg(palette.success)));
+    spans.push(sep);
+    spans.push(agent_span);
+    spans
+}
+
+fn build_footer_right_span(state: &AppState, palette: &ThemePalette) -> Option<Span<'static>> {
+    if let Some(banner) = &state.status_banner {
+        let g = glyphs(state.icon_set);
+        let color = match banner.level {
+            StatusLevel::Info => palette.info,
+            StatusLevel::Success => palette.success,
+            StatusLevel::Warning => palette.warning,
+            StatusLevel::Error => palette.danger,
+        };
+        return Some(Span::styled(
+            format!("{} {} ", g.active, banner.message),
+            Style::default().fg(color),
+        ));
+    }
+
+    let (sel_count, sel_bytes) = selected_summary_for_tab(state);
+    if sel_count > 0 {
+        return Some(Span::styled(
+            format!(
+                " {}: {} ({}) ",
+                tr(state.language, "hud.selected"),
+                sel_count,
+                format_compact_bytes(sel_bytes)
+            ),
+            palette.pill_accent_style(),
+        ));
+    }
+
+    None
+}
+
+fn selected_summary_for_tab(state: &AppState) -> (usize, u64) {
+    match state.active_tab {
+        TabId::Cleaner => {
+            let mut count = 0usize;
+            let mut bytes = 0u64;
+            for item in state.cleaner_items() {
+                if state.selected_item_ids.contains(&item.id) {
+                    count += 1;
+                    bytes = bytes.saturating_add(item.size_bytes);
+                }
+            }
+            (count, bytes)
+        }
+        TabId::DevCaches => {
+            let mut count = 0usize;
+            let mut bytes = 0u64;
+            for item in state.dev_items() {
+                if state.selected_item_ids.contains(&item.id) {
+                    count += 1;
+                    bytes = bytes.saturating_add(item.size_bytes);
+                }
+            }
+            (count, bytes)
+        }
+        TabId::Disk if state.disk_subview == DiskSubView::LargeOld => {
+            let mut count = 0usize;
+            let mut bytes = 0u64;
+            for entry in &state.large_files {
+                if state.selected_large_paths.contains(&entry.path) {
+                    count += 1;
+                    bytes = bytes.saturating_add(entry.size_bytes);
+                }
+            }
+            (count, bytes)
+        }
+        TabId::Disk if state.disk_subview == DiskSubView::Duplicates => {
+            let mut count = state.selected_hygiene_paths.len();
+            let mut bytes = 0u64;
+            if let Some(report) = &state.duplicates {
+                for g in &report.groups {
+                    for p in &g.paths {
+                        if state.selected_dupe_paths.contains(p) {
+                            count += 1;
+                            bytes = bytes.saturating_add(g.file_size);
+                        }
+                    }
+                }
+            }
+            (count, bytes)
+        }
+        TabId::Dashboard => {
+            if let Some(summary) = &state.scan_summary {
+                let count = state.selected_item_ids.len();
+                (count, summary.selected_bytes)
+            } else {
+                (0, 0)
+            }
+        }
+        _ => (0, 0),
+    }
+}
+
+fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Line<'static> {
+    if width < 10 {
+        return Line::default();
+    }
+
+    let hints: Vec<(&'static str, &'static str)> = if state.focus_pane == FocusPane::Inspector {
+        if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::Duplicates {
+            vec![
+                ("Space", "key.select"),
+                ("c", "key.trash"),
+                ("j/k", "key.scroll"),
+                ("w", "key.dupes"),
+            ]
+        } else {
+            vec![("j/k", "key.scroll"), ("w", "key.master")]
+        }
+    } else {
+        match state.active_tab {
+            TabId::Dashboard => vec![
+                ("j/k", "key.scroll"),
+                ("Enter", "key.open"),
+                ("s", "key.scan"),
+                ("c", "key.clean"),
+                ("Ctrl+P", "key.palette"),
+            ],
+            TabId::Cleaner | TabId::DevCaches => vec![
+                ("Space", "key.select"),
+                ("a", "key.safe"),
+                ("c", "key.clean"),
+                ("e", "key.admin"),
+                ("s", "key.scan"),
+                ("w", "key.inspector"),
+                ("/", "key.filter"),
+            ],
+            TabId::Disk => match state.disk_subview {
+                DiskSubView::Tree => vec![
+                    ("Enter", "key.open"),
+                    ("Bksp", "key.up"),
+                    ("h/l", "key.subview"),
+                    ("s", "key.scan"),
+                    ("/", "key.filter"),
+                ],
+                DiskSubView::LargeOld => vec![
+                    ("Space", "key.select"),
+                    ("c", "key.trash"),
+                    ("m", "key.threshold"),
+                    ("h/l", "key.subview"),
+                    ("s", "key.scan"),
+                    ("w", "key.inspector"),
+                ],
+                DiskSubView::Duplicates => vec![
+                    ("Enter", "key.open"),
+                    ("Space", "key.select"),
+                    ("c", "key.trash"),
+                    ("w", "key.hygiene"),
+                    ("h/l", "key.subview"),
+                    ("s", "key.scan"),
+                ],
+            },
+            TabId::Monitor => vec![
+                ("o", "key.sort"),
+                ("j/k", "key.scroll"),
+                ("r", "key.refresh"),
+                ("/", "key.filter"),
+                ("Ctrl+P", "key.palette"),
+            ],
+            TabId::Agents => vec![
+                ("x", "key.kill"),
+                ("X", "key.force_tree"),
+                ("z", "key.parent"),
+                ("R", "key.orphans"),
+                ("w", "key.inspector"),
+                ("s", "key.scan"),
+            ],
+            TabId::JunkRadar => vec![
+                ("n", "key.snapshot"),
+                ("i", "key.timer_on"),
+                ("u", "key.timer_off"),
+                ("h/l", "key.subview"),
+                ("w", "key.inspector"),
+                ("s", "key.refresh"),
+            ],
+            TabId::Tools => match state.tools_subview {
+                ToolsSubView::Apps => vec![
+                    ("Enter", "key.clean"),
+                    ("w", "key.inspector"),
+                    ("h/l", "key.subview"),
+                    ("s", "key.refresh"),
+                    ("/", "key.filter"),
+                ],
+                ToolsSubView::Startup => vec![
+                    ("Space", "key.toggle"),
+                    ("h/l", "key.subview"),
+                    ("s", "key.refresh"),
+                ],
+                ToolsSubView::Optimize => vec![
+                    ("Enter", "key.apply"),
+                    ("y", "key.copy"),
+                    ("w", "key.inspector"),
+                    ("s", "key.scan"),
+                    ("h/l", "key.subview"),
+                    ("/", "key.filter"),
+                ],
+                ToolsSubView::Settings => vec![
+                    ("Enter", "key.change"),
+                    ("S", "key.save"),
+                    ("t", "key.theme"),
+                    ("L", "key.lang"),
+                    ("I", "key.icons"),
+                ],
+            },
+            TabId::Logs => vec![
+                ("f", "key.log_filter"),
+                ("y", "key.copy_report"),
+                ("x", "key.clear"),
+                ("w", "key.inspector"),
+                ("r", "key.reload"),
+                ("/", "key.filter"),
+            ],
+        }
+    };
+
+    let help_key = "[?]";
+    let help_verb = tr(state.language, "key.help");
+    let help_w = Span::raw(help_key).width() + 1 + Span::raw(help_verb).width();
+
+    let keycap_style = Style::default()
+        .fg(palette.accent)
+        .bg(palette.surface)
+        .add_modifier(Modifier::BOLD);
+
+    let mut spans = vec![Span::raw(" ")];
+    let mut used_w = 1usize;
+    let max_w = width as usize;
+
+    for (key, verb_key) in hints {
+        let key_pill = format!("[{key}]");
+        let verb = tr(state.language, verb_key);
+        let item_w = Span::raw(key_pill.as_str()).width() + 1 + Span::raw(verb).width() + 2;
+        if used_w + item_w + help_w + 1 > max_w {
+            break;
+        }
+        spans.push(Span::styled(key_pill, keycap_style));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(verb, palette.muted_style()));
+        spans.push(Span::raw("  "));
+        used_w += item_w;
+    }
+
+    if used_w + help_w <= max_w {
+        spans.push(Span::styled(help_key, keycap_style));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(help_verb, palette.muted_style()));
+    }
+
+    Line::from(spans)
 }

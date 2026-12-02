@@ -11,8 +11,8 @@ Cross-platform Rust system & developer-cache cleaner, real-time resource monitor
 - **Resource Monitor & Mini-HUD**: Live CPU (total & per-core), RAM/Swap, Network RX/TX, Disk space/I/O, Top Processes, and best-effort temperature/GPU telemetry.
 - **Coding Agent Zombie Reaper**: Process tree grouping by agent harness, CWD/Git branch/port enrichment, 4-state anomaly detection (`Active`, `TrueZombie`, `OrphanedHelper`, `Runaway`), safe parent `SIGCHLD`/kill reaping, tree kill, and self-protection.
 - **Junk Radar**: Live per-process disk-write velocity + SQLite directory growth snapshots (`telemetry.db`) with `table`/`json`/`md` reporting and opt-in background timer.
-- **Extended Analyzer Suite**: Interactive disk tree (`ncdu`-style), large/old file finder, 2-phase BLAKE3 duplicate finder, empty dir & broken symlink hygiene, deep app uninstaller & remnants, and startup manager.
-- **Safe Read-Only MCP Server**: `broomie mcp` over stdio JSON-RPC exposing `broomie_system_health`, `broomie_scan_junk`, `broomie_list_agents`, and `broomie_junk_report`.
+- **Extended Analyzer & Optimization Suite**: Interactive disk tree (`ncdu`-style), large/old file finder, 2-phase BLAKE3 duplicate finder, empty dir & broken symlink hygiene, deep app uninstaller & remnants, startup manager, and an extensible **System Optimization Engine** (`broomie optimize` / `broomie optimize apply`) with root-cause/evidence summaries and consent-gated execution.
+- **Safe Read-Only MCP Server**: `broomie mcp` over stdio JSON-RPC exposing 6 read-only tools: `broomie_system_health` (with 0–100 `health_score`), `broomie_scan_junk`, `broomie_list_agents`, `broomie_junk_report`, `find_large_files`, and `scan_optimizations`.
 
 ## Workspace Crates
 
@@ -21,11 +21,11 @@ Cross-platform Rust system & developer-cache cleaner, real-time resource monitor
 | `broomie-platform` | Layer 0 | OS/distro/toolchain detection, `StandardPaths`, `ElevationPlan`, process inspection & signaling |
 | `broomie-storage` | Layer 0 | Bundled SQLite (`rusqlite`) audit log and Junk Radar time-series snapshots |
 | `broomie-cleaners` | Layer 1 | `CleanerModule` trait, `CleanerRegistry`, TOML rule engine, system/dev/privacy cleaners |
-| `broomie-monitor` | Layer 1 | Resource telemetry, Coding Agent Reaper, and Junk Radar |
+| `broomie-monitor` | Layer 1 | Resource telemetry, `SystemHealthScore`, Coding Agent Reaper, and Junk Radar |
 | `broomie-analyzer` | Layer 1 | Disk space tree, large/old files, BLAKE3 duplicates, remnants, startup entries |
-| `broomie-core` | Layer 2 | UI-agnostic async `CoreCommand`/`CoreEvent` bus, `SafetyGuard`, config & profiles |
-| `broomie-mcp` | Layer 3 | Safe read-only stdio MCP server |
-| `broomie-tui` | Layer 3 | 8-tab `ratatui` TUI with Vim/mouse navigation, command palette, i18n, and themes |
+| `broomie-core` | Layer 2 | UI-agnostic async `CoreCommand`/`CoreEvent` bus, `SafetyGuard`, optimization engine, config & profiles |
+| `broomie-mcp` | Layer 3 | Safe read-only stdio MCP server (6 tools) |
+| `broomie-tui` | Layer 3 | 9-tab Hybrid Rail `ratatui` TUI with Vim/mouse navigation, command palette, i18n, 7 themes & `IconSet` |
 | `broomie-gui` | Layer 3 | Native GPU desktop UI via `anomalyco/rune` wired to `broomie-core` |
 | `broomie-cli` | Layer 3 | `broomie` binary (default TUI + CLI subcommands + `--json` + `mcp`) |
 
@@ -41,6 +41,11 @@ broomie clean --elevate
 
 # Non-interactive elevated clean reading the sudo password from stdin
 printf '%s\n' "$SUDO_PASS" | broomie clean --elevate -y --password-stdin --json
+
+# Scan host-specific system optimizations, apply with confirmation, or inspect audit history
+broomie optimize
+broomie optimize apply <ID>
+broomie history
 
 # Run formatting, clippy, TOML & typo checks
 mise run check

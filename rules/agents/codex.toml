@@ -1,0 +1,13 @@
+id = "agent.codex"
+name = "OpenAI Codex CLI Caches"
+description = "Codex CLI logs and temporary scratch caches (preserves sessions, sqlite, and memories)"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["codex", "codex-cli"]
+
+[[targets]]
+label = "Codex CLI Logs & Temp Caches"
+paths = ["~/.codex/log", "~/.codex/tmp"]
+risk = "Safe"
+notes = "Preserves ~/.codex/sessions, sqlite, and memories"

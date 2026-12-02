@@ -1,15 +1,90 @@
+use std::collections::HashSet;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
 use async_trait::async_trait;
 use broomie_platform::{DevToolchain, PlatformProfile, SupportStatus};
 use tokio_util::sync::CancellationToken;
 
-use crate::dev::{DevTargetSpec, scan_dev_targets};
+use crate::dev::{DevTargetSpec, resolve_env_override_paths, scan_dev_targets};
 use crate::error::CleanerError;
+use crate::fs_util::{
+    emit_progress, is_excluded, is_protected_cleaner_target, list_processes_blocking_safe,
+    make_item_id, matching_process_pids, measure_path, run_blocking_scan,
+};
 use crate::traits::{
-    CleanItem, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
+    CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
 };
 
-/// Global Go toolchain cache cleaner (`go-build`, `GOMODCACHE`, `golangci-lint`).
+const GO_CACHE_README_SIGNATURE: &str =
+    "This directory holds cached build artifacts from the Go build system";
+
+/// Global Go toolchain cache cleaner (`go-build`, scattered `gocache-*`/`go-build-*`, `GOMODCACHE`, `golangci-lint`).
 pub struct GoDevCleaner;
+
+/// Returns `true` if `dir/README` contains the official Go build cache signature.
+pub fn has_go_cache_readme_signature(dir: &Path) -> bool {
+    let readme = dir.join("README");
+    let Ok(mut file) = std::fs::File::open(readme) else {
+        return false;
+    };
+    let mut buf = [0u8; 1024];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&buf[..n]);
+    text.contains(GO_CACHE_README_SIGNATURE)
+}
+
+/// Returns `true` if `dir` is a verified Go build cache directory containing both the official
+/// `README` signature and at least one 2-character hex bucket subdirectory (`00`..`ff`).
+pub fn is_verified_go_build_cache(dir: &Path) -> bool {
+    if !dir.is_dir() || !has_go_cache_readme_signature(dir) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        name_str.len() == 2
+            && name_str.bytes().all(|b| b.is_ascii_hexdigit())
+            && entry.file_type().is_ok_and(|ft| ft.is_dir())
+    })
+}
+
+fn collect_scattered_go_caches(paths: &broomie_platform::StandardPaths) -> Vec<PathBuf> {
+    let mut cache_parents = Vec::new();
+    for tmpl in ["$XDG_CACHE_HOME", "~/.cache", "~/Library/Caches"] {
+        if let Some(p) = paths.expand_template(tmpl)
+            && p.is_dir()
+            && !cache_parents.contains(&p)
+        {
+            cache_parents.push(p);
+        }
+    }
+
+    let mut found = Vec::new();
+    for parent in cache_parents {
+        let Ok(entries) = std::fs::read_dir(&parent) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("gocache-") || name.starts_with("go-build-")) {
+                continue;
+            }
+            let candidate = entry.path();
+            if is_verified_go_build_cache(&candidate) {
+                found.push(candidate);
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
 
 #[async_trait]
 impl CleanerModule for GoDevCleaner {
@@ -52,13 +127,6 @@ impl CleanerModule for GoDevCleaner {
                 notes: None,
             },
             DevTargetSpec {
-                label: "Go Module Cache (GOMODCACHE)",
-                env_overrides: &[("GOMODCACHE", ""), ("GOPATH", "pkg/mod")],
-                templates: &["~/go/pkg/mod"],
-                risk: RiskLevel::Moderate,
-                notes: Some("Requires re-downloading Go modules on next build"),
-            },
-            DevTargetSpec {
                 label: "golangci-lint Cache",
                 env_overrides: &[("GOLANGCI_LINT_CACHE", "")],
                 templates: &[
@@ -71,7 +139,7 @@ impl CleanerModule for GoDevCleaner {
             },
         ];
 
-        scan_dev_targets(
+        let mut items = scan_dev_targets(
             "dev.go",
             CleanerCategory::DevGlobal,
             &["go", "gopls", "golangci-lint"],
@@ -79,6 +147,139 @@ impl CleanerModule for GoDevCleaner {
             ctx,
             cancel,
         )
-        .await
+        .await?;
+
+        let procs = list_processes_blocking_safe(ctx.inspector)?;
+        let active_pids = matching_process_pids(
+            &procs,
+            &[
+                "go".to_string(),
+                "gopls".to_string(),
+                "golangci-lint".to_string(),
+            ],
+        );
+
+        let paths = ctx.paths.clone();
+        let excludes = ctx.excludes.to_vec();
+        let cancel_bg = cancel.clone();
+        let mut seen: HashSet<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
+
+        let (extra_items, extra_files, extra_bytes) = run_blocking_scan(move || {
+            let mut extra = Vec::new();
+            let mut total_files = 0u64;
+            let mut total_bytes = 0u64;
+
+            // 1. Scattered custom Go build caches (`gocache-*`, `go-build-*`) verified via README + hex buckets.
+            for cache_dir in collect_scattered_go_caches(&paths) {
+                if cancel_bg.is_cancelled() {
+                    return Err(CleanerError::Cancelled);
+                }
+                if !seen.insert(cache_dir.clone())
+                    || is_excluded(&cache_dir, &excludes)
+                    || is_protected_cleaner_target(&cache_dir)
+                {
+                    continue;
+                }
+                let (size_bytes, file_count) = measure_path(&cache_dir, &cancel_bg)?;
+                if size_bytes == 0 && file_count == 0 {
+                    continue;
+                }
+                total_files = total_files.saturating_add(file_count);
+                total_bytes = total_bytes.saturating_add(size_bytes);
+
+                let selected_by_default = active_pids.is_empty();
+                let mut notes = Some("Verified scattered Go build cache (README + hex buckets)".to_string());
+                if !active_pids.is_empty() {
+                    notes = Some(format!(
+                        "Verified scattered Go build cache; Active process guard: {} running process(es) detected",
+                        active_pids.len()
+                    ));
+                }
+
+                extra.push(CleanItem {
+                    id: make_item_id("dev.go", &cache_dir.to_string_lossy()),
+                    cleaner_id: "dev.go".to_string(),
+                    label: "Go Scattered Build Cache".to_string(),
+                    allowed_root: cache_dir.parent().map(Path::to_path_buf),
+                    path: cache_dir,
+                    size_bytes,
+                    file_count,
+                    category: CleanerCategory::DevGlobal,
+                    risk: RiskLevel::Safe,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default,
+                    requires_elevation: None,
+                    active_pids: active_pids.clone(),
+                    activity: None,
+                    notes,
+                });
+            }
+
+            // 2. GOMODCACHE cleaned via `go clean -modcache` so read-only module dirs clean cleanly.
+            let mut mod_candidates = Vec::new();
+            mod_candidates.extend(resolve_env_override_paths("GOMODCACHE", "", &paths.home));
+            mod_candidates.extend(resolve_env_override_paths("GOPATH", "pkg/mod", &paths.home));
+            if let Some(default_mod) = paths.expand_template("~/go/pkg/mod")
+                && std::fs::symlink_metadata(&default_mod).is_ok()
+            {
+                mod_candidates.push(default_mod);
+            }
+
+            for mod_dir in mod_candidates {
+                if cancel_bg.is_cancelled() {
+                    return Err(CleanerError::Cancelled);
+                }
+                if !seen.insert(mod_dir.clone())
+                    || is_excluded(&mod_dir, &excludes)
+                    || is_protected_cleaner_target(&mod_dir)
+                {
+                    continue;
+                }
+                let (size_bytes, file_count) = measure_path(&mod_dir, &cancel_bg)?;
+                if size_bytes == 0 && file_count == 0 {
+                    continue;
+                }
+                total_files = total_files.saturating_add(file_count);
+                total_bytes = total_bytes.saturating_add(size_bytes);
+
+                let mut notes = "Runs `go clean -modcache` to remove read-only module cache; requires re-downloading modules on next build".to_string();
+                if !active_pids.is_empty() {
+                    notes.push_str(&format!(
+                        "; Active process guard: {} running process(es) detected",
+                        active_pids.len()
+                    ));
+                }
+
+                extra.push(CleanItem {
+                    id: make_item_id("dev.go", &mod_dir.to_string_lossy()),
+                    cleaner_id: "dev.go".to_string(),
+                    label: "Go Module Cache (GOMODCACHE)".to_string(),
+                    path: mod_dir,
+                    allowed_root: None,
+                    size_bytes,
+                    file_count,
+                    category: CleanerCategory::DevGlobal,
+                    risk: RiskLevel::Moderate,
+                    method: CleanMethod::CliCommand {
+                        program: "go".to_string(),
+                        args: vec!["clean".to_string(), "-modcache".to_string()],
+                    },
+                    selected_by_default: false,
+                    requires_elevation: None,
+                    active_pids: active_pids.clone(),
+                    activity: None,
+                    notes: Some(notes),
+                });
+            }
+
+            Ok((extra, total_files, total_bytes))
+        })
+        .await?;
+
+        if extra_files > 0 || extra_bytes > 0 {
+            emit_progress(ctx, "dev.go", extra_files, extra_bytes);
+        }
+        items.extend(extra_items);
+        Ok(items)
     }
 }

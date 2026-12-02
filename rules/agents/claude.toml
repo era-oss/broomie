@@ -1,0 +1,13 @@
+id = "agent.claude"
+name = "Claude Code Caches"
+description = "Claude Code debug logs, shell snapshots, and statsig caches (preserves projects, plans, tasks, plugins, and skills)"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["claude", "claude-code"]
+
+[[targets]]
+label = "Claude Code Debug Logs & Shell Snapshots"
+paths = ["~/.claude/debug", "~/.claude/shell-snapshots", "~/.claude/statsig"]
+risk = "Safe"
+notes = "Preserves ~/.claude/projects, plans, tasks, plugins, and skills"

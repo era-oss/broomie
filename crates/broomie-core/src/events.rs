@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 use crate::diagnostics::DiagnosticEntry;
 use crate::error::BroomieError;
+use crate::optimizer::{OptimizationApplyResult, OptimizationRecommendation, OptimizationReport};
 
 /// Summary emitted after a cleaner scan completes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +127,13 @@ pub enum CoreCommand {
         remnants_only: bool,
         mode: DeletionMode,
     },
+    ScanOptimizations,
+    ApplyOptimization {
+        recommendation: OptimizationRecommendation,
+        dry_run: bool,
+        #[serde(skip)]
+        credential: ElevationCredential,
+    },
     SaveConfig(BroomieConfig),
 }
 
@@ -172,6 +180,8 @@ pub enum CoreEvent {
         apps: Vec<InstalledApp>,
         remnants: Vec<AppRemnant>,
     },
+    OptimizationsReady(OptimizationReport),
+    OptimizationApplied(OptimizationApplyResult),
     ConfigUpdated(BroomieConfig),
     Error(String),
 }

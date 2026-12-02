@@ -11,10 +11,13 @@ use broomie_analyzer::uninstaller::{
     parse_macos_info_plist, parse_pacman_qi, parse_rpm_qa,
 };
 use broomie_analyzer::{
-    AnalyzerError, AppRemnant, AppSource, DiskTreeNode, DuplicateReport, HygieneScanReport,
-    InstalledApp, LargeOldFilter, RemnantKind, StartupBackend, StartupEntry, find_app_remnants,
-    find_duplicates, find_empty_and_broken, find_large_old_files, list_startup_entries,
-    scan_disk_tree, set_startup_enabled,
+    AnalyzerError, ApfsCloneInfo, ApfsCloneTracker, AppRemnant, AppSource, ConfigReference,
+    DiskTreeNode, DuplicateReport, HiddenSpaceInsight, HygieneScanReport, InstalledApp,
+    LargeOldFilter, RemnantKind, StartupBackend, StartupEntry, collect_hidden_space_insights,
+    find_app_remnants, find_duplicates, find_empty_and_broken, find_large_old_files,
+    is_system_scoped_path, list_startup_entries, matches_bundle_id_dot_boundary,
+    official_uninstaller_warning, parse_lsbom_paths, scan_config_references, scan_disk_tree,
+    set_startup_enabled,
 };
 use broomie_platform::{LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths};
 use tempfile::tempdir;
@@ -602,4 +605,465 @@ fn disk_tree_follows_symlinked_root_dir_and_systemd_skips_masked_devnull() {
     let profile = synthetic_profile(OsKind::Linux(LinuxDistro::Arch));
     let entries = list_startup_entries(&profile, &paths).unwrap();
     assert!(!entries.iter().any(|e| e.id == "masked.service"));
+}
+
+#[test]
+fn group_containers_and_macos_remnants_enforce_strict_dot_boundary() {
+    // Unit boundary assertions
+    assert!(matches_bundle_id_dot_boundary("com.foo.bar", "com.foo.bar"));
+    assert!(matches_bundle_id_dot_boundary(
+        "group.com.foo.bar",
+        "com.foo.bar"
+    ));
+    assert!(matches_bundle_id_dot_boundary(
+        "UBF8T346G9.com.foo.bar",
+        "com.foo.bar"
+    ));
+    assert!(matches_bundle_id_dot_boundary(
+        "group.com.foo.bar.shared",
+        "com.foo.bar"
+    ));
+    assert!(matches_bundle_id_dot_boundary(
+        "com.foo.bar.savedState",
+        "com.foo.bar"
+    ));
+    assert!(!matches_bundle_id_dot_boundary(
+        "com.foo.barbaz",
+        "com.foo.bar"
+    ));
+    assert!(!matches_bundle_id_dot_boundary(
+        "group.com.foo.barbaz",
+        "com.foo.bar"
+    ));
+    assert!(!matches_bundle_id_dot_boundary(
+        "mycom.foo.bar",
+        "com.foo.bar"
+    ));
+    assert!(!matches_bundle_id_dot_boundary("com.foo", "com.foo.bar"));
+
+    let tmp = tempdir().unwrap();
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+
+    // Matching installed com.foo.bar in Group Containers -> must be skipped when app_filter is None.
+    write_bytes(
+        &tmp.path()
+            .join("Library/Group Containers/group.com.foo.bar/db.sqlite"),
+        b"installed",
+    );
+    // Similar-prefix sibling/unrelated app com.foo.barbaz -> MUST NOT match com.foo.bar!
+    write_bytes(
+        &tmp.path()
+            .join("Library/Group Containers/group.com.foo.barbaz/db.sqlite"),
+        b"orphan",
+    );
+    // Expanded macOS remnant locations
+    write_bytes(
+        &tmp.path()
+            .join("Library/Containers/com.orphan.app/Data/state.bin"),
+        b"1234",
+    );
+    write_bytes(
+        &tmp.path().join("Library/WebKit/com.orphan.app/WebsiteData"),
+        b"1234",
+    );
+    write_bytes(
+        &tmp.path()
+            .join("Library/HTTPStorages/com.orphan.app.binarycookies"),
+        b"1234",
+    );
+    write_bytes(
+        &tmp.path()
+            .join("Library/Saved Application State/com.orphan.app.savedState/data.plist"),
+        b"1234",
+    );
+    write_bytes(
+        &tmp.path()
+            .join("Library/Application Scripts/com.orphan.app/run.scpt"),
+        b"1234",
+    );
+    write_bytes(
+        &tmp.path()
+            .join("Library/Preferences/ByHost/com.orphan.app.A1B2C3D4.plist"),
+        b"1234",
+    );
+
+    let installed = vec![InstalledApp {
+        name: "FooBar".to_string(),
+        identifier: "com.foo.bar".to_string(),
+        version: Some("1.0".to_string()),
+        install_path: None,
+        estimated_size_bytes: None,
+        source: AppSource::MacAppBundle,
+    }];
+
+    // Unmatched scan: group.com.foo.bar is protected, group.com.foo.barbaz + com.orphan.app are surfaced.
+    let unmatched = find_app_remnants(&paths, &installed, None).unwrap();
+    assert!(
+        !unmatched
+            .iter()
+            .any(|r| r.path.ends_with("group.com.foo.bar"))
+    );
+    assert!(
+        unmatched
+            .iter()
+            .any(|r| r.path.ends_with("group.com.foo.barbaz"))
+    );
+    assert!(unmatched.iter().any(|r| {
+        r.path.to_string_lossy().contains("Library/Containers/")
+            && r.path.ends_with("com.orphan.app")
+    }));
+    assert!(
+        unmatched
+            .iter()
+            .any(|r| r.path.to_string_lossy().contains("Library/WebKit/"))
+    );
+    assert!(
+        unmatched
+            .iter()
+            .any(|r| r.path.to_string_lossy().contains("Library/HTTPStorages/"))
+    );
+    assert!(unmatched.iter().any(|r| {
+        r.path
+            .to_string_lossy()
+            .contains("Library/Saved Application State/")
+    }));
+    assert!(unmatched.iter().any(|r| {
+        r.path
+            .to_string_lossy()
+            .contains("Library/Application Scripts/")
+    }));
+    assert!(unmatched.iter().any(|r| {
+        r.path
+            .to_string_lossy()
+            .contains("Library/Preferences/ByHost/")
+    }));
+
+    // Filtered scan for com.foo.bar: matches group.com.foo.bar ONLY, never group.com.foo.barbaz!
+    let filtered = find_app_remnants(&paths, &[], Some("com.foo.bar")).unwrap();
+    assert!(
+        filtered
+            .iter()
+            .any(|r| r.path.ends_with("group.com.foo.bar"))
+    );
+    assert!(
+        !filtered
+            .iter()
+            .any(|r| r.path.ends_with("group.com.foo.barbaz"))
+    );
+}
+
+#[test]
+fn sibling_bundle_id_and_channel_protection_guards_shared_remnants() {
+    let tmp = tempdir().unwrap();
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+
+    // Shared remnants + channel-specific remnants for `AcmeNote` and `AcmeNote Beta`
+    write_bytes(
+        &tmp.path()
+            .join("Library/Application Support/AcmeNote/shared.db"),
+        b"keep",
+    );
+    write_bytes(
+        &tmp.path()
+            .join("Library/Application Support/AcmeNote Beta/beta.db"),
+        b"beta",
+    );
+    write_bytes(
+        &tmp.path()
+            .join("Library/Group Containers/group.com.acme.note/shared.dat"),
+        b"keep",
+    );
+    write_bytes(
+        &tmp.path()
+            .join("Library/Group Containers/group.com.acme.note.beta/beta.dat"),
+        b"beta",
+    );
+    write_bytes(
+        &tmp.path().join("Library/Preferences/com.acme.note.plist"),
+        b"keep",
+    );
+    write_bytes(
+        &tmp.path()
+            .join("Library/Preferences/com.acme.note.beta.plist"),
+        b"beta",
+    );
+
+    // `AcmeNote` is still installed while `AcmeNote Beta` is being uninstalled.
+    let installed = vec![
+        InstalledApp {
+            name: "AcmeNote".to_string(),
+            identifier: "com.acme.note".to_string(),
+            version: Some("2.0".to_string()),
+            install_path: None,
+            estimated_size_bytes: None,
+            source: AppSource::MacAppBundle,
+        },
+        InstalledApp {
+            name: "AcmeNote Beta".to_string(),
+            identifier: "com.acme.note.beta".to_string(),
+            version: Some("2.1-beta".to_string()),
+            install_path: None,
+            estimated_size_bytes: None,
+            source: AppSource::MacAppBundle,
+        },
+    ];
+
+    // Filtering by bundle ID `com.acme.note.beta` must keep beta-specific remnants
+    // and EXCLUDE shared `com.acme.note` / `group.com.acme.note`!
+    let by_bundle = find_app_remnants(&paths, &installed, Some("com.acme.note.beta")).unwrap();
+    assert!(
+        by_bundle
+            .iter()
+            .any(|r| r.path.ends_with("group.com.acme.note.beta"))
+    );
+    assert!(
+        by_bundle
+            .iter()
+            .any(|r| r.path.ends_with("com.acme.note.beta.plist"))
+    );
+    assert!(
+        !by_bundle
+            .iter()
+            .any(|r| r.path.ends_with("group.com.acme.note"))
+    );
+    assert!(
+        !by_bundle
+            .iter()
+            .any(|r| r.path.ends_with("com.acme.note.plist"))
+    );
+
+    // Filtering by name `AcmeNote Beta` must keep `AcmeNote Beta` and exclude shared `AcmeNote`.
+    let by_name = find_app_remnants(&paths, &installed, Some("AcmeNote Beta")).unwrap();
+    assert!(by_name.iter().any(|r| r.path.ends_with("AcmeNote Beta")));
+    assert!(!by_name.iter().any(|r| r.path.ends_with("AcmeNote")));
+
+    // Reverse check: `Firefox Nightly` is installed while `Firefox` is targeted by name `Firefox`.
+    // Must NOT include `Firefox Nightly` remnants!
+    write_bytes(
+        &tmp.path()
+            .join("Library/Application Support/Firefox/profiles.ini"),
+        b"ff",
+    );
+    write_bytes(
+        &tmp.path()
+            .join("Library/Application Support/Firefox Nightly/profiles.ini"),
+        b"ffn",
+    );
+    let ff_installed = vec![InstalledApp {
+        name: "Firefox Nightly".to_string(),
+        identifier: "org.mozilla.nightly".to_string(),
+        version: None,
+        install_path: None,
+        estimated_size_bytes: None,
+        source: AppSource::MacAppBundle,
+    }];
+    let ff_remnants = find_app_remnants(&paths, &ff_installed, Some("Firefox")).unwrap();
+    assert!(ff_remnants.iter().any(|r| r.path.ends_with("Firefox")));
+    assert!(
+        !ff_remnants
+            .iter()
+            .any(|r| r.path.ends_with("Firefox Nightly"))
+    );
+}
+
+#[test]
+fn official_uninstaller_warning_flags_edr_mdm_and_ignores_normal_apps() {
+    assert!(official_uninstaller_warning("CrowdStrike Falcon", None).is_some());
+    assert!(official_uninstaller_warning("Falcon", Some("com.crowdstrike.falcon.App")).is_some());
+    assert!(
+        official_uninstaller_warning("SentinelOne", Some("com.sentinelone.sentinel-agent"))
+            .is_some()
+    );
+    assert!(official_uninstaller_warning("Jamf Connect", Some("com.jamf.connect")).is_some());
+    assert!(official_uninstaller_warning("ESET Endpoint Security", None).is_some());
+    assert!(
+        official_uninstaller_warning("GlobalProtect", Some("com.paloaltonetworks.GlobalProtect"))
+            .is_some()
+    );
+    assert!(official_uninstaller_warning("Cisco Secure Client", None).is_some());
+    assert!(official_uninstaller_warning("Malwarebytes", None).is_some());
+    assert!(official_uninstaller_warning("Little Snitch", Some("at.obdev.littlesnitch")).is_some());
+
+    // Normal apps and word-boundary lookalikes must return None.
+    assert!(official_uninstaller_warning("Firefox", Some("org.mozilla.firefox")).is_none());
+    assert!(official_uninstaller_warning("VLC", Some("org.videolan.vlc")).is_none());
+    assert!(official_uninstaller_warning("Preset Studio", Some("com.example.preset")).is_none());
+    assert!(official_uninstaller_warning("Reset Tool", Some("com.example.reset")).is_none());
+
+    let edr_app = InstalledApp {
+        name: "CrowdStrike Falcon".to_string(),
+        identifier: "com.crowdstrike.falcon".to_string(),
+        version: None,
+        install_path: None,
+        estimated_size_bytes: None,
+        source: AppSource::MacAppBundle,
+    };
+    assert!(edr_app.official_uninstaller_warning().is_some());
+}
+
+#[test]
+fn scan_config_references_detects_tokens_without_exposing_secrets() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+
+    let secret_val = "sk-live-super-secret-value-DO-NOT-LEAK";
+    write_bytes(
+        &home.join(".zshrc"),
+        format!(
+            "# shell config\nexport FOO_API_KEY=\"{secret_val}\"\nexport PATH=\"/Applications/GhostApp.app/Contents/MacOS:$PATH\"\nalias google=echo\n"
+        )
+        .as_bytes(),
+    );
+    write_bytes(
+        &home.join(".claude/settings.json"),
+        format!(
+            "{{\n  \"mcpServers\": {{\n    \"ghost\": {{\n      \"command\": \"/usr/local/bin/ghostapp-mcp\",\n      \"env\": {{ \"TOKEN\": \"{secret_val}\" }}\n    }}\n  }}\n}}\n"
+        )
+        .as_bytes(),
+    );
+    write_bytes(
+        &home.join(".codex/config.toml"),
+        b"[mcp_servers.oldtool]\ncommand = \"com.example.ghostapp\"\n",
+    );
+
+    let tokens = vec![
+        "GhostApp".to_string(),
+        "com.example.ghostapp".to_string(),
+        "go".to_string(),
+    ];
+    let refs: Vec<ConfigReference> = scan_config_references(home, &tokens);
+
+    // Must detect line 3 in .zshrc, line 4 in .claude/settings.json, line 2 in .codex/config.toml.
+    assert!(refs.iter().any(|r| {
+        r.file == home.join(".zshrc") && r.line == 3 && r.matched_token == "GhostApp"
+    }));
+    assert!(refs.iter().any(|r| {
+        r.file == home.join(".claude/settings.json") && r.line == 4 && r.matched_token == "GhostApp"
+    }));
+    assert!(refs.iter().any(|r| {
+        r.file == home.join(".codex/config.toml")
+            && r.line == 2
+            && r.matched_token == "com.example.ghostapp"
+    }));
+    // "go" must NOT match "google" on line 4 of .zshrc.
+    assert!(!refs.iter().any(|r| r.matched_token == "go"));
+
+    // Verify serialized output never contains raw secrets or line content.
+    let json = serde_json::to_string(&refs).unwrap();
+    assert!(!json.contains(secret_val));
+    assert!(!json.contains("FOO_API_KEY"));
+
+    // Verify bounded 512 KiB read: content past 512 KiB is not scanned.
+    let mut huge = vec![b' '; 520 * 1024];
+    huge.extend_from_slice(b"\nexport PATH=\"/opt/BeyondLimitApp/bin:$PATH\"\n");
+    write_bytes(&home.join(".bashrc"), &huge);
+    let huge_refs = scan_config_references(home, &["BeyondLimitApp".to_string()]);
+    assert!(huge_refs.is_empty());
+}
+
+#[test]
+fn hidden_space_insights_surfaces_heavy_dirs_and_old_downloads() {
+    let tmp = tempdir().unwrap();
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+
+    // Old vs recent downloads
+    let old_dl = tmp.path().join("Downloads/old-iso.img");
+    let new_dl = tmp.path().join("Downloads/fresh.zip");
+    write_bytes(&old_dl, &vec![1u8; 8192]);
+    write_bytes(&new_dl, &vec![2u8; 16384]);
+    let old_time = SystemTime::now() - Duration::from_secs(120 * 86_400);
+    File::options()
+        .write(true)
+        .open(&old_dl)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    // Mock heavy directories
+    write_bytes(
+        &tmp.path()
+            .join("Library/Developer/Xcode/DerivedData/MyApp/build.o"),
+        &vec![3u8; 8192],
+    );
+    write_bytes(
+        &tmp.path()
+            .join("Library/Application Support/MobileSync/Backup/device1/Manifest.db"),
+        &vec![4u8; 4096],
+    );
+    write_bytes(&tmp.path().join("OrbStack/data/disk.img"), &vec![5u8; 4096]);
+    write_bytes(
+        &tmp.path().join(".local/share/Steam/steamapps/game.pak"),
+        &vec![6u8; 4096],
+    );
+    write_bytes(
+        &tmp.path()
+            .join(".local/share/mise/installs/node/22/bin/node"),
+        &vec![7u8; 4096],
+    );
+
+    let insights: Vec<HiddenSpaceInsight> = collect_hidden_space_insights(&paths);
+    assert!(insights.iter().any(|i| i.id == "old_downloads_90d"));
+    assert!(insights.iter().any(|i| i.id == "xcode_derived_data"));
+    assert!(insights.iter().any(|i| i.id == "ios_backups"));
+    assert!(insights.iter().any(|i| i.id == "orbstack_data"));
+    assert!(insights.iter().any(|i| i.id == "steam_library"));
+    assert!(insights.iter().any(|i| i.id == "mise_installs"));
+    for insight in &insights {
+        assert!(insight.size_bytes > 0);
+        assert!(!insight.hint.is_empty());
+    }
+    // Sorted descending by size_bytes
+    for pair in insights.windows(2) {
+        assert!(pair[0].size_bytes >= pair[1].size_bytes);
+    }
+}
+
+#[test]
+fn system_scoped_paths_lsbom_parser_and_apfs_clone_tracker() {
+    assert!(is_system_scoped_path(&PathBuf::from(
+        "/Library/LaunchDaemons/com.vendor.daemon.plist"
+    )));
+    assert!(is_system_scoped_path(&PathBuf::from(
+        "/Library/PrivilegedHelperTools/com.vendor.helper"
+    )));
+    assert!(!is_system_scoped_path(&PathBuf::from(
+        "/Users/alice/Library/LaunchAgents/com.vendor.agent.plist"
+    )));
+
+    let rem = AppRemnant {
+        app_name: "[system] com.vendor.helper".to_string(),
+        path: PathBuf::from("/Library/PrivilegedHelperTools/com.vendor.helper"),
+        size_bytes: 1024,
+        kind: RemnantKind::Data,
+    };
+    assert!(rem.is_system_scoped());
+
+    let bom_out =
+        ".\n./Applications/Foo.app\n./Library/LaunchDaemons/com.foo.plist\n./bad/../escape\n";
+    let parsed = parse_lsbom_paths(bom_out, 10);
+    assert_eq!(
+        parsed,
+        vec![
+            PathBuf::from("/Applications/Foo.app"),
+            PathBuf::from("/Library/LaunchDaemons/com.foo.plist"),
+        ]
+    );
+
+    let mut tracker = ApfsCloneTracker::new();
+    let clone = ApfsCloneInfo {
+        clone_id: 42,
+        shares_all_blocks: true,
+    };
+    assert!(!tracker.is_duplicate_full_clone(1, clone));
+    assert!(tracker.is_duplicate_full_clone(1, clone));
+    // Different device does not collide
+    assert!(!tracker.is_duplicate_full_clone(2, clone));
+    // Partial clone (EF_SHARES_ALL_BLOCKS unset) is never suppressed
+    assert!(!tracker.is_duplicate_full_clone(
+        1,
+        ApfsCloneInfo {
+            clone_id: 42,
+            shares_all_blocks: false,
+        }
+    ));
 }

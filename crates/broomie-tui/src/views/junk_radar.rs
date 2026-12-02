@@ -2,112 +2,153 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table};
+use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, Wrap};
 
-use crate::app::{AppState, RadarSubView};
-use crate::components::widgets::{format_bytes, format_rate, format_signed_bytes};
+use crate::app::{AppState, FocusPane, RadarSubView};
+use crate::components::widgets::{
+    format_bytes, format_rate, format_signed_bytes, fractional_bar, render_inline_search_bar,
+    render_subview_strip,
+};
 use crate::i18n::tr;
+use crate::theme::ThemePalette;
 
-/// Renders `[7] Junk Radar`: Live Top Disk Writers + Historical Directory Growth + Audit History.
+/// Renders `[7] Junk Radar`: 1-row borderless subview strip + Timer badge,
+/// inline `/search`, fractional write-rate bars, semantic Growth/Audit coloring,
+/// and responsive scrollable Inspector.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
-    let palette = state.palette();
+    if area.width < 4 || area.height < 4 {
+        state.list_body_area = Rect::default();
+        return;
+    }
 
+    let palette = state.palette();
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(8),
-            Constraint::Length(2),
-        ])
+        .constraints([Constraint::Length(1), Constraint::Min(3)])
         .split(area);
 
-    let sub_tabs = [
-        (RadarSubView::Writers, tr(state.language, "radar.writers")),
-        (RadarSubView::Growth, tr(state.language, "radar.growth")),
-        (RadarSubView::Audit, tr(state.language, "radar.audit")),
+    let sub_labels = [
+        tr(state.language, "radar.sub_writers"),
+        tr(state.language, "radar.sub_growth"),
+        tr(state.language, "radar.sub_audit"),
     ];
-    let sub_block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(palette.border_style())
-        .style(palette.base_style());
-    let sub_inner = sub_block.inner(rows[0]);
-    let mut sub_spans = Vec::new();
-    let mut cursor_x = sub_inner.x;
-    state.subview_bar_areas.clear();
-    for (idx, (sub, label)) in sub_tabs.into_iter().enumerate() {
-        let text = format!(" {label} ");
-        let w = text.chars().count() as u16;
-        if cursor_x < sub_inner.right() && sub_inner.height > 0 {
-            let vis_w = w.min(sub_inner.right().saturating_sub(cursor_x));
-            if vis_w > 0 {
-                state
-                    .subview_bar_areas
-                    .push((idx, Rect::new(cursor_x, sub_inner.y, vis_w, 1)));
-            }
-        }
-        cursor_x = cursor_x.saturating_add(w + 2);
-        let style = if sub == state.radar_subview {
-            Style::default()
-                .fg(palette.highlight_fg)
-                .bg(palette.accent_secondary)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            palette.muted_style()
-        };
-        sub_spans.push(Span::styled(text, style));
-        sub_spans.push(Span::raw("  "));
-    }
-    if let Some(timer) = &state.radar_timer {
-        sub_spans.push(Span::styled(
-            format!(
-                "  Timer: {} ({})",
-                if timer.installed { "ON" } else { "OFF" },
-                timer.backend
-            ),
-            palette.muted_style(),
-        ));
-    }
+    let active_idx = match state.radar_subview {
+        RadarSubView::Writers => 0,
+        RadarSubView::Growth => 1,
+        RadarSubView::Audit => 2,
+    };
 
-    frame.render_widget(
-        Paragraph::new(Line::from(sub_spans)).block(sub_block),
+    let term_w = state.last_terminal_width.max(area.width);
+    let right_badge = Some(match &state.radar_timer {
+        Some(timer) if timer.installed => {
+            let label = if term_w >= 115 {
+                format!(" Timer: ON ({}) ", timer.backend)
+            } else {
+                " Timer: ON ".to_string()
+            };
+            Span::styled(label, palette.pill_success_style())
+        }
+        Some(timer) => {
+            let label = if term_w >= 115 {
+                format!(" Timer: OFF ({}) ", timer.backend)
+            } else {
+                " Timer: OFF ".to_string()
+            };
+            Span::styled(label, palette.muted_style())
+        }
+        None => Span::styled(" Timer: OFF ", palette.muted_style()),
+    });
+
+    let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
+    render_subview_strip(
+        frame,
         rows[0],
+        &sub_labels,
+        active_idx,
+        right_badge,
+        &palette,
+        &mut subview_areas,
     );
+    state.subview_bar_areas = subview_areas;
 
     match state.radar_subview {
         RadarSubView::Writers => render_writers(frame, rows[1], state),
         RadarSubView::Growth => render_growth(frame, rows[1], state),
         RadarSubView::Audit => render_audit(frame, rows[1], state),
     }
+}
 
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            tr(state.language, "radar.hint"),
-            palette.muted_style(),
-        ))),
-        rows[2],
-    );
+fn should_show_inspector(area: Rect, state: &AppState) -> (bool, bool) {
+    let term_w = state.last_terminal_width.max(area.width);
+    if term_w >= 136 {
+        (true, false)
+    } else if state.focus_pane == FocusPane::Inspector {
+        if term_w >= 100 {
+            (true, false)
+        } else {
+            (false, true)
+        }
+    } else {
+        (false, false)
+    }
 }
 
 fn render_writers(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let (split_inspector, compact_inspector) = should_show_inspector(area, state);
+    if compact_inspector {
+        state.list_body_area = Rect::default();
+        render_writers_inspector(frame, area, state, true);
+        return;
+    }
+
+    if split_inspector {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(area);
+        render_writers_master(frame, cols[0], state);
+        render_writers_inspector(frame, cols[1], state, false);
+    } else {
+        render_writers_master(frame, area, state);
+    }
+}
+
+fn render_writers_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_count = state
+        .junk_report
+        .as_ref()
+        .map_or(0, |r| r.top_writers.len());
+
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(palette.focused_border_style())
+        .border_style(border_style)
         .style(palette.base_style())
         .title(Line::from(Span::styled(
             format!(" {} ", tr(state.language, "radar.writers")),
             palette.title_style(),
         )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
 
     if state.junk_report.is_none() {
-        let inner = block.inner(area);
         state.list_body_area = Rect::default();
         state.radar_writers_table_state.select(None);
-        frame.render_widget(block, area);
         frame.render_widget(
-            Paragraph::new("No Junk Radar report loaded. Press [s] to generate.")
+            Paragraph::new(tr(state.language, "radar.empty_report"))
+                .wrap(Wrap { trim: false })
                 .style(palette.muted_style()),
             inner,
         );
@@ -115,65 +156,250 @@ fn render_writers(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     }
 
     let writers = state.filtered_writers();
+    let matched_count = writers.len();
+    let max_peak = writers
+        .iter()
+        .map(|w| w.peak_rate_bytes_per_sec)
+        .fold(1.0_f64, f64::max);
+
+    let bar_w = if inner.width < 68 { 6 } else { 10 };
     let rows: Vec<Row<'_>> = writers
         .iter()
         .map(|w| {
+            let ratio = (w.peak_rate_bytes_per_sec / max_peak).clamp(0.0, 1.0);
+            let bar = fractional_bar(ratio, bar_w, state.icon_set);
+            let bar_color = if ratio >= 0.75 {
+                palette.danger
+            } else if ratio >= 0.4 {
+                palette.warning
+            } else {
+                palette.info
+            };
+            let rate_cell = Line::from(vec![
+                Span::styled(bar, Style::default().fg(bar_color)),
+                Span::raw(" "),
+                Span::raw(format_rate(w.peak_rate_bytes_per_sec)),
+            ]);
             Row::new(vec![
                 Cell::from(w.app_group.clone()),
                 Cell::from(w.process_name.clone()),
                 Cell::from(format_bytes(w.total_written_bytes)),
-                Cell::from(format_rate(w.peak_rate_bytes_per_sec)),
+                Cell::from(rate_cell),
                 Cell::from(w.sample_count.to_string()),
             ])
         })
         .collect();
 
-    let inner = block.inner(area);
+    let table_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            matched_count,
+            total_count,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
+
     let mut table_state = std::mem::take(&mut state.radar_writers_table_state);
     if rows.is_empty() {
         state.list_body_area = Rect::default();
         table_state.select(None);
-    } else {
-        state.list_body_area = Rect::new(
-            inner.x,
-            inner.y.saturating_add(1),
-            inner.width,
-            inner.height.saturating_sub(1),
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "radar.empty_report"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            table_area,
         );
-        table_state.select(Some(state.radar_selected.min(rows.len() - 1)));
+        state.radar_writers_table_state = table_state;
+        return;
     }
+
+    state.list_body_area = Rect::new(
+        table_area.x,
+        table_area.y.saturating_add(1),
+        table_area.width,
+        table_area.height.saturating_sub(1),
+    );
+    table_state.select(Some(state.radar_selected.min(rows.len() - 1)));
+
     let table = Table::new(
         rows,
         [
-            Constraint::Length(16),
-            Constraint::Percentage(28),
             Constraint::Length(14),
-            Constraint::Length(16),
-            Constraint::Min(10),
+            Constraint::Min(14),
+            Constraint::Length(12),
+            Constraint::Length((bar_w + 13) as u16),
+            Constraint::Length(8),
         ],
     )
     .header(
         Row::new(vec!["Group", "Process", "Written", "Peak Rate", "Samples"])
             .style(palette.title_style()),
     )
-    .block(block)
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, area, &mut table_state);
+    frame.render_stateful_widget(table, table_area, &mut table_state);
     state.radar_writers_table_state = table_state;
 }
 
-fn render_growth(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+fn render_writers_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    compact_back_hint: bool,
+) {
     let palette = state.palette();
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(state.language, "radar.inspector_title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let writers = state.filtered_writers();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    if let Some(w) = writers.get(state.radar_selected.min(writers.len().saturating_sub(1))) {
+        let max_peak = writers
+            .iter()
+            .map(|x| x.peak_rate_bytes_per_sec)
+            .fold(1.0_f64, f64::max);
+        let ratio = (w.peak_rate_bytes_per_sec / max_peak).clamp(0.0, 1.0);
+        lines.extend([
+            Line::from(vec![
+                Span::styled("App Group:    ", palette.muted_style()),
+                Span::styled(
+                    w.app_group.clone(),
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("Process:      ", palette.muted_style()),
+                Span::raw(w.process_name.clone()),
+            ]),
+            Line::from(vec![
+                Span::styled("Total Write:  ", palette.muted_style()),
+                Span::styled(
+                    format_bytes(w.total_written_bytes),
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("Peak Rate:    ", palette.muted_style()),
+                Span::raw(format!(
+                    "{}  {}",
+                    fractional_bar(ratio, 12, state.icon_set),
+                    format_rate(w.peak_rate_bytes_per_sec)
+                )),
+            ]),
+            Line::from(vec![
+                Span::styled("Samples:      ", palette.muted_style()),
+                Span::raw(w.sample_count.to_string()),
+            ]),
+        ]);
+        if let Some(report) = &state.junk_report {
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("Window Start: ", palette.muted_style()),
+                Span::raw(report.since.format("%Y-%m-%d %H:%M UTC").to_string()),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("Generated:    ", palette.muted_style()),
+                Span::raw(report.generated_at.format("%Y-%m-%d %H:%M UTC").to_string()),
+            ]));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "radar.empty_report"),
+            palette.muted_style(),
+        )));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((state.inspector_scroll, 0))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn render_growth(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let (split_inspector, compact_inspector) = should_show_inspector(area, state);
+    if compact_inspector {
+        state.list_body_area = Rect::default();
+        render_growth_inspector(frame, area, state, true);
+        return;
+    }
+
+    if split_inspector {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(area);
+        render_growth_master(frame, cols[0], state);
+        render_growth_inspector(frame, cols[1], state, false);
+    } else {
+        render_growth_master(frame, area, state);
+    }
+}
+
+fn render_growth_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_count = state.junk_report.as_ref().map_or(0, |r| r.dir_growth.len());
+
     let total_txt = state
         .junk_report
         .as_ref()
         .map(|r| format_signed_bytes(r.total_growth_bytes))
         .unwrap_or_else(|| "—".to_string());
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(palette.focused_border_style())
+        .border_style(border_style)
         .style(palette.base_style())
         .title(Line::from(Span::styled(
             format!(
@@ -182,26 +408,72 @@ fn render_growth(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             ),
             palette.title_style(),
         )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
 
     if state.junk_report.is_none() {
-        let inner = block.inner(area);
         state.list_body_area = Rect::default();
         state.radar_growth_table_state.select(None);
-        frame.render_widget(block, area);
         frame.render_widget(
-            Paragraph::new("No directory growth snapshots recorded yet."),
+            Paragraph::new(tr(state.language, "radar.empty_growth"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
             inner,
         );
         return;
     }
 
     let growth = state.filtered_growth();
+    let matched_count = growth.len();
+
+    let table_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            matched_count,
+            total_count,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if growth.is_empty() {
+        state.list_body_area = Rect::default();
+        state.radar_growth_table_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "radar.empty_growth"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            table_area,
+        );
+        return;
+    }
+
     let rows: Vec<Row<'_>> = growth
         .iter()
         .map(|g| {
+            let delta_style = growth_delta_style(g.delta_bytes, &palette);
             Row::new(vec![
                 Cell::from(g.category.clone()),
-                Cell::from(format_signed_bytes(g.delta_bytes)),
+                Cell::from(Span::styled(
+                    format_signed_bytes(g.delta_bytes),
+                    delta_style,
+                )),
                 Cell::from(format_bytes(g.baseline_bytes)),
                 Cell::from(format_bytes(g.current_bytes)),
                 Cell::from(g.dir_path.clone()),
@@ -209,20 +481,15 @@ fn render_growth(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         })
         .collect();
 
-    let inner = block.inner(area);
     let mut table_state = std::mem::take(&mut state.radar_growth_table_state);
-    if rows.is_empty() {
-        state.list_body_area = Rect::default();
-        table_state.select(None);
-    } else {
-        state.list_body_area = Rect::new(
-            inner.x,
-            inner.y.saturating_add(1),
-            inner.width,
-            inner.height.saturating_sub(1),
-        );
-        table_state.select(Some(state.radar_selected.min(rows.len() - 1)));
-    }
+    state.list_body_area = Rect::new(
+        table_area.x,
+        table_area.y.saturating_add(1),
+        table_area.width,
+        table_area.height.saturating_sub(1),
+    );
+    table_state.select(Some(state.radar_selected.min(rows.len() - 1)));
+
     let table = Table::new(
         rows,
         [
@@ -230,7 +497,7 @@ fn render_growth(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             Constraint::Length(14),
             Constraint::Length(12),
             Constraint::Length(12),
-            Constraint::Min(20),
+            Constraint::Min(18),
         ],
     )
     .header(
@@ -243,58 +510,207 @@ fn render_growth(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         ])
         .style(palette.title_style()),
     )
-    .block(block)
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, area, &mut table_state);
+    frame.render_stateful_widget(table, table_area, &mut table_state);
     state.radar_growth_table_state = table_state;
 }
 
-fn render_audit(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+fn render_growth_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    compact_back_hint: bool,
+) {
     let palette = state.palette();
-    let rows: Vec<Row<'_>> = state
-        .filtered_audit_logs()
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(state.language, "radar.inspector_title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let growth = state.filtered_growth();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    if let Some(g) = growth.get(state.radar_selected.min(growth.len().saturating_sub(1))) {
+        let delta_style = growth_delta_style(g.delta_bytes, &palette);
+        lines.extend([
+            Line::from(vec![
+                Span::styled("Category: ", palette.muted_style()),
+                Span::styled(
+                    g.category.clone(),
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("Delta:    ", palette.muted_style()),
+                Span::styled(format_signed_bytes(g.delta_bytes), delta_style),
+            ]),
+            Line::from(vec![
+                Span::styled("Baseline: ", palette.muted_style()),
+                Span::raw(format_bytes(g.baseline_bytes)),
+            ]),
+            Line::from(vec![
+                Span::styled("Current:  ", palette.muted_style()),
+                Span::raw(format_bytes(g.current_bytes)),
+            ]),
+            Line::from(""),
+            Line::from(Span::styled("Directory:", palette.title_style())),
+            Line::from(g.dir_path.clone()),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("Captured: ", palette.muted_style()),
+                Span::raw(format!(
+                    "{} → {}",
+                    g.baseline_at.format("%Y-%m-%d %H:%M"),
+                    g.current_at.format("%Y-%m-%d %H:%M")
+                )),
+            ]),
+        ]);
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "radar.empty_growth"),
+            palette.muted_style(),
+        )));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((state.inspector_scroll, 0))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn render_audit(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let (split_inspector, compact_inspector) = should_show_inspector(area, state);
+    if compact_inspector {
+        state.list_body_area = Rect::default();
+        render_audit_inspector(frame, area, state, true);
+        return;
+    }
+
+    if split_inspector {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(area);
+        render_audit_master(frame, cols[0], state);
+        render_audit_inspector(frame, cols[1], state, false);
+    } else {
+        render_audit_master(frame, area, state);
+    }
+}
+
+fn render_audit_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_count = state.audit_logs.len();
+    let filtered = state.filtered_audit_logs();
+    let row_count = filtered.len();
+
+    let rows: Vec<Row<'_>> = filtered
         .iter()
         .map(|log| {
+            let outcome_style = audit_outcome_style(&log.outcome, &palette);
             Row::new(vec![
                 Cell::from(log.timestamp.format("%Y-%m-%d %H:%M").to_string()),
                 Cell::from(log.cleaner_id.clone()),
                 Cell::from(log.deletion_mode.clone()),
-                Cell::from(log.outcome.clone()),
+                Cell::from(Span::styled(log.outcome.clone(), outcome_style)),
                 Cell::from(format_bytes(log.size_bytes)),
                 Cell::from(log.path.clone()),
             ])
         })
         .collect();
-    let row_count = rows.len();
+    drop(filtered);
+
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(palette.focused_border_style())
+        .border_style(border_style)
         .style(palette.base_style())
         .title(Line::from(Span::styled(
             format!(" {} ({row_count}) ", tr(state.language, "radar.audit")),
             palette.title_style(),
         )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let table_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            row_count,
+            total_count,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
 
     if row_count == 0 {
-        let inner = block.inner(area);
         state.list_body_area = Rect::default();
         state.radar_audit_table_state.select(None);
-        frame.render_widget(block, area);
         frame.render_widget(
-            Paragraph::new("No audit records found yet.").style(palette.muted_style()),
-            inner,
+            Paragraph::new(tr(state.language, "radar.empty_audit"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            table_area,
         );
         return;
     }
 
-    let inner = block.inner(area);
     state.list_body_area = Rect::new(
-        inner.x,
-        inner.y.saturating_add(1),
-        inner.width,
-        inner.height.saturating_sub(1),
+        table_area.x,
+        table_area.y.saturating_add(1),
+        table_area.width,
+        table_area.height.saturating_sub(1),
     );
     let selected_idx = state.radar_selected.min(row_count - 1);
 
@@ -304,20 +720,159 @@ fn render_audit(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         rows,
         [
             Constraint::Length(16),
-            Constraint::Length(16),
+            Constraint::Length(15),
             Constraint::Length(10),
             Constraint::Length(10),
             Constraint::Length(11),
-            Constraint::Min(18),
+            Constraint::Min(14),
         ],
     )
     .header(
         Row::new(vec!["Time", "Cleaner", "Mode", "Outcome", "Size", "Path"])
             .style(palette.title_style()),
     )
-    .block(block)
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, area, &mut table_state);
+    frame.render_stateful_widget(table, table_area, &mut table_state);
     state.radar_audit_table_state = table_state;
+}
+
+fn render_audit_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(state.language, "radar.inspector_title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let logs = state.filtered_audit_logs();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    if let Some(log) = logs.get(state.radar_selected.min(logs.len().saturating_sub(1))) {
+        let outcome_style = audit_outcome_style(&log.outcome, &palette);
+        lines.extend([
+            Line::from(vec![
+                Span::styled("Outcome:   ", palette.muted_style()),
+                Span::styled(log.outcome.clone(), outcome_style),
+            ]),
+            Line::from(vec![
+                Span::styled("Cleaner:   ", palette.muted_style()),
+                Span::styled(log.cleaner_id.clone(), Style::default().fg(palette.accent)),
+            ]),
+            Line::from(vec![
+                Span::styled("Mode:      ", palette.muted_style()),
+                Span::raw(log.deletion_mode.clone()),
+            ]),
+            Line::from(vec![
+                Span::styled("Risk:      ", palette.muted_style()),
+                Span::raw(log.risk_level.clone()),
+            ]),
+            Line::from(vec![
+                Span::styled("Size:      ", palette.muted_style()),
+                Span::raw(format_bytes(log.size_bytes)),
+            ]),
+            Line::from(vec![
+                Span::styled("Timestamp: ", palette.muted_style()),
+                Span::raw(log.timestamp.to_rfc3339()),
+            ]),
+            Line::from(vec![
+                Span::styled("Session:   ", palette.muted_style()),
+                Span::raw(log.session_id.clone()),
+            ]),
+            Line::from(""),
+            Line::from(Span::styled("Full Path:", palette.title_style())),
+            Line::from(log.path.clone()),
+        ]);
+        if let Some(err) = &log.error_msg
+            && !err.trim().is_empty()
+        {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Error:",
+                Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(Span::styled(
+                err.clone(),
+                Style::default().fg(palette.danger),
+            )));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "radar.empty_audit"),
+            palette.muted_style(),
+        )));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((state.inspector_scroll, 0))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn growth_delta_style(delta_bytes: i64, palette: &ThemePalette) -> Style {
+    const FIFTY_MIB: i64 = 50 * 1024 * 1024;
+    if delta_bytes >= FIFTY_MIB {
+        Style::default()
+            .fg(palette.danger)
+            .add_modifier(Modifier::BOLD)
+    } else if delta_bytes > 0 {
+        Style::default()
+            .fg(palette.warning)
+            .add_modifier(Modifier::BOLD)
+    } else if delta_bytes < 0 {
+        Style::default().fg(palette.success)
+    } else {
+        Style::default().fg(palette.fg_muted)
+    }
+}
+
+fn audit_outcome_style(outcome: &str, palette: &ThemePalette) -> Style {
+    match outcome {
+        "Deleted" | "Trashed" => Style::default()
+            .fg(palette.success)
+            .add_modifier(Modifier::BOLD),
+        "Skipped" => Style::default()
+            .fg(palette.warning)
+            .add_modifier(Modifier::BOLD),
+        "Failed" => Style::default()
+            .fg(palette.danger)
+            .add_modifier(Modifier::BOLD),
+        "DryRun" => Style::default()
+            .fg(palette.info)
+            .add_modifier(Modifier::BOLD),
+        _ => Style::default().fg(palette.fg),
+    }
 }

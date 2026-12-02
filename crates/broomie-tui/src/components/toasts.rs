@@ -7,6 +7,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 use crate::app::{AppState, StatusLevel};
+use crate::components::widgets::glyphs;
+use crate::i18n::tr;
 
 /// Maximum number of floating toast cards rendered simultaneously.
 pub const MAX_VISIBLE_TOASTS: usize = 3;
@@ -14,7 +16,7 @@ pub const MAX_VISIBLE_TOASTS: usize = 3;
 /// Maximum number of active toasts retained in the queue.
 pub const MAX_QUEUED_TOASTS: usize = 5;
 
-/// Floating toast notification rendered in the top-right corner of the TUI.
+/// Floating toast notification rendered in the bottom-right corner above the 2-row footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToastNotification {
     pub id: u64,
@@ -34,7 +36,8 @@ pub fn toast_ttl(level: StatusLevel) -> Duration {
     }
 }
 
-/// Renders up to [`MAX_VISIBLE_TOASTS`] rounded-border floating toast cards in the top-right corner.
+/// Renders up to [`MAX_VISIBLE_TOASTS`] rounded-border floating toast cards anchored at the
+/// bottom-right immediately above the 2-row footer.
 ///
 /// Clears [`AppState::toast_areas`] and records the clickable rectangle of each rendered card.
 /// Callers must skip invoking this when a modal overlay is active.
@@ -46,30 +49,49 @@ pub fn render_toasts(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     }
 
     let palette = state.palette();
-    let toast_w = 54u16.min(area.width.saturating_sub(4));
+    let g = glyphs(state.icon_set);
+    let toast_w = if area.width < 100 {
+        36u16.min(area.width.saturating_sub(2))
+    } else {
+        52u16.min(area.width.saturating_sub(4))
+    };
     if toast_w < 16 {
         return;
     }
 
-    let x = area.right().saturating_sub(toast_w).saturating_sub(1);
-    let mut y = area.y.saturating_add(3);
-    let max_y = area.bottom().saturating_sub(3);
+    let max_stack_h = area.height.saturating_sub(4);
+    if max_stack_h < 4 {
+        return;
+    }
 
+    let mut visible: Vec<(&ToastNotification, u16)> = Vec::new();
+    let mut stack_height: u16 = 0;
     for toast in state.toasts.iter().take(MAX_VISIBLE_TOASTS) {
         let card_h: u16 = if toast.level == StatusLevel::Error {
             5
         } else {
             4
         };
-        if y.saturating_add(card_h) > max_y {
+        if stack_height.saturating_add(card_h) > max_stack_h {
             break;
         }
+        stack_height = stack_height.saturating_add(card_h);
+        visible.push((toast, card_h));
+    }
 
-        let (color, icon) = match toast.level {
-            StatusLevel::Error => (palette.danger, "✖ ERROR"),
-            StatusLevel::Warning => (palette.warning, "⚠ WARN"),
-            StatusLevel::Success => (palette.success, "✓ OK"),
-            StatusLevel::Info => (palette.info, "ℹ INFO"),
+    if visible.is_empty() {
+        return;
+    }
+
+    let x = area.right().saturating_sub(toast_w).saturating_sub(1);
+    let mut y = area.bottom().saturating_sub(2).saturating_sub(stack_height);
+
+    for (toast, card_h) in visible {
+        let (color, icon_label) = match toast.level {
+            StatusLevel::Error => (palette.danger, format!("{} ERROR", g.error)),
+            StatusLevel::Warning => (palette.warning, format!("{} WARN", g.warn)),
+            StatusLevel::Success => (palette.success, format!("{} OK", g.ok)),
+            StatusLevel::Info => (palette.info, format!("{} INFO", g.info)),
         };
 
         let repeat_badge = if toast.repeat_count > 1 {
@@ -79,7 +101,7 @@ pub fn render_toasts(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         };
 
         let max_title_chars = toast_w.saturating_sub(4) as usize;
-        let raw_title = format!("{icon} · {}{repeat_badge}", toast.source);
+        let raw_title = format!("{icon_label} · {}{repeat_badge}", toast.source);
         let title_text = truncate_chars(&raw_title, max_title_chars);
 
         let rect = Rect::new(x, y, toast_w, card_h);
@@ -89,7 +111,7 @@ pub fn render_toasts(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(color))
-            .style(palette.surface_style())
+            .style(palette.elevated_surface_style())
             .title(Line::from(Span::styled(
                 format!(" {title_text} "),
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
@@ -100,11 +122,11 @@ pub fn render_toasts(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
         let mut body_lines = vec![Line::from(Span::styled(
             toast.message.clone(),
-            Style::default().fg(palette.fg),
+            Style::default().fg(palette.surface_fg()),
         ))];
         if toast.level == StatusLevel::Error {
             body_lines.push(Line::from(Span::styled(
-                "Press [9] for Logs",
+                tr(state.language, "toast.press_9_logs"),
                 palette.muted_style(),
             )));
         }
@@ -112,7 +134,7 @@ pub fn render_toasts(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         frame.render_widget(
             Paragraph::new(body_lines)
                 .wrap(Wrap { trim: true })
-                .style(palette.surface_style()),
+                .style(palette.elevated_surface_style()),
             inner,
         );
 

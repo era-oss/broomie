@@ -5,10 +5,18 @@ use ratatui::style::{Color, Modifier, Style};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemePalette {
     pub kind: ThemeKind,
+    // Surfaces
     pub bg: Color,
     pub surface: Color,
+    pub surface_elevated: Color,
+    pub scrim: Color,
+    // Borders
     pub border: Color,
+    pub border_subtle: Color,
     pub border_focused: Color,
+    pub border_warning: Color,
+    pub border_danger: Color,
+    // Foreground & semantic colors
     pub fg: Color,
     pub fg_muted: Color,
     pub accent: Color,
@@ -17,8 +25,15 @@ pub struct ThemePalette {
     pub warning: Color,
     pub danger: Color,
     pub info: Color,
+    // List/table row selection
     pub highlight_bg: Color,
     pub highlight_fg: Color,
+    // Contrast-safe inks for text placed directly on bright fills
+    pub on_accent: Color,
+    pub on_accent_secondary: Color,
+    pub on_warning: Color,
+    pub on_danger: Color,
+    pub on_success: Color,
 }
 
 impl ThemePalette {
@@ -28,9 +43,14 @@ impl ThemePalette {
             ThemeKind::Adaptive => Self {
                 kind,
                 bg: Color::Reset,
-                surface: Color::Reset,
+                surface: Color::Black,
+                surface_elevated: Color::DarkGray,
+                scrim: Color::Black,
                 border: Color::DarkGray,
+                border_subtle: Color::DarkGray,
                 border_focused: Color::Cyan,
+                border_warning: Color::Yellow,
+                border_danger: Color::Red,
                 fg: Color::Reset,
                 fg_muted: Color::Gray,
                 accent: Color::Cyan,
@@ -41,13 +61,23 @@ impl ThemePalette {
                 info: Color::LightCyan,
                 highlight_bg: Color::Cyan,
                 highlight_fg: Color::Black,
+                on_accent: Color::Black,
+                on_accent_secondary: Color::White,
+                on_warning: Color::Black,
+                on_danger: Color::White,
+                on_success: Color::Black,
             },
             ThemeKind::Catppuccin => Self {
                 kind,
                 bg: Color::Rgb(30, 30, 46),                  // Mocha Base
                 surface: Color::Rgb(49, 50, 68),             // Surface0
+                surface_elevated: Color::Rgb(69, 71, 90),    // Surface1
+                scrim: Color::Rgb(17, 17, 27),               // Crust
                 border: Color::Rgb(88, 91, 112),             // Surface2
+                border_subtle: Color::Rgb(69, 71, 90),       // Surface1
                 border_focused: Color::Rgb(137, 180, 250),   // Blue
+                border_warning: Color::Rgb(249, 226, 175),   // Yellow
+                border_danger: Color::Rgb(243, 139, 168),    // Red
                 fg: Color::Rgb(205, 214, 244),               // Text
                 fg_muted: Color::Rgb(166, 173, 200),         // Subtext0
                 accent: Color::Rgb(203, 166, 247),           // Mauve
@@ -58,30 +88,50 @@ impl ThemePalette {
                 info: Color::Rgb(137, 220, 235),             // Sky
                 highlight_bg: Color::Rgb(69, 71, 90),        // Surface1
                 highlight_fg: Color::Rgb(205, 214, 244),     // Text
+                on_accent: Color::Rgb(17, 17, 27),           // Crust
+                on_accent_secondary: Color::Rgb(17, 17, 27), // Crust
+                on_warning: Color::Rgb(17, 17, 27),          // Crust
+                on_danger: Color::Rgb(17, 17, 27),           // Crust
+                on_success: Color::Rgb(17, 17, 27),          // Crust
             },
             ThemeKind::TokyoNight => Self {
                 kind,
-                bg: Color::Rgb(26, 27, 38),      // Storm/Night BG
-                surface: Color::Rgb(36, 40, 59), // BG Highlight
-                border: Color::Rgb(65, 72, 104), // Terminal Black
+                bg: Color::Rgb(26, 27, 38),               // Storm/Night BG
+                surface: Color::Rgb(36, 40, 59),          // BG Highlight
+                surface_elevated: Color::Rgb(47, 51, 77), // Elevated Surface
+                scrim: Color::Rgb(16, 17, 26),            // Scrim
+                border: Color::Rgb(65, 72, 104),          // Terminal Black
+                border_subtle: Color::Rgb(51, 57, 84),    // Subtle Border
                 border_focused: Color::Rgb(122, 162, 247), // Blue
-                fg: Color::Rgb(192, 202, 245),   // FG
-                fg_muted: Color::Rgb(169, 177, 214), // FG Dark
-                accent: Color::Rgb(187, 154, 247), // Magenta
+                border_warning: Color::Rgb(224, 175, 104), // Yellow
+                border_danger: Color::Rgb(247, 118, 142), // Red
+                fg: Color::Rgb(192, 202, 245),            // FG
+                fg_muted: Color::Rgb(169, 177, 214),      // FG Dark
+                accent: Color::Rgb(187, 154, 247),        // Magenta
                 accent_secondary: Color::Rgb(125, 207, 255), // Cyan
-                success: Color::Rgb(158, 206, 106), // Green
-                warning: Color::Rgb(224, 175, 104), // Yellow
-                danger: Color::Rgb(247, 118, 142), // Red
-                info: Color::Rgb(125, 207, 255), // Cyan
-                highlight_bg: Color::Rgb(51, 70, 124), // Selection
-                highlight_fg: Color::Rgb(192, 202, 245), // FG
+                success: Color::Rgb(158, 206, 106),       // Green
+                warning: Color::Rgb(224, 175, 104),       // Yellow
+                danger: Color::Rgb(247, 118, 142),        // Red
+                info: Color::Rgb(125, 207, 255),          // Cyan
+                highlight_bg: Color::Rgb(51, 70, 124),    // Selection
+                highlight_fg: Color::Rgb(224, 230, 255),  // Bright FG
+                on_accent: Color::Rgb(26, 27, 38),        // Dark Ink
+                on_accent_secondary: Color::Rgb(26, 27, 38), // Dark Ink
+                on_warning: Color::Rgb(26, 27, 38),       // Dark Ink
+                on_danger: Color::Rgb(26, 27, 38),        // Dark Ink
+                on_success: Color::Rgb(26, 27, 38),       // Dark Ink
             },
             ThemeKind::Gruvbox => Self {
                 kind,
                 bg: Color::Rgb(40, 40, 40),                  // Dark0
                 surface: Color::Rgb(60, 56, 54),             // Dark1
+                surface_elevated: Color::Rgb(80, 73, 69),    // Dark2
+                scrim: Color::Rgb(29, 32, 33),               // Dark0 Hard
                 border: Color::Rgb(102, 92, 84),             // Dark3
+                border_subtle: Color::Rgb(80, 73, 69),       // Dark2
                 border_focused: Color::Rgb(250, 189, 47),    // Bright Yellow
+                border_warning: Color::Rgb(250, 189, 47),    // Bright Yellow
+                border_danger: Color::Rgb(251, 73, 52),      // Bright Red
                 fg: Color::Rgb(235, 219, 178),               // Light1
                 fg_muted: Color::Rgb(168, 153, 132),         // Gray
                 accent: Color::Rgb(254, 128, 25),            // Bright Orange
@@ -92,6 +142,92 @@ impl ThemePalette {
                 info: Color::Rgb(131, 165, 152),             // Bright Aqua
                 highlight_bg: Color::Rgb(80, 73, 69),        // Dark2
                 highlight_fg: Color::Rgb(251, 241, 199),     // Light0
+                on_accent: Color::Rgb(29, 32, 33),           // Dark0 Hard
+                on_accent_secondary: Color::Rgb(29, 32, 33), // Dark0 Hard
+                on_warning: Color::Rgb(29, 32, 33),          // Dark0 Hard
+                on_danger: Color::Rgb(29, 32, 33),           // Dark0 Hard
+                on_success: Color::Rgb(29, 32, 33),          // Dark0 Hard
+            },
+            ThemeKind::Dracula => Self {
+                kind,
+                bg: Color::Rgb(40, 42, 54),      // Background #282A36
+                surface: Color::Rgb(52, 55, 70), // Surface
+                surface_elevated: Color::Rgb(68, 71, 90), // Current Line #44475A
+                scrim: Color::Rgb(25, 26, 33),   // Scrim
+                border: Color::Rgb(98, 114, 164), // Comment #6272A4
+                border_subtle: Color::Rgb(68, 71, 90), // Current Line
+                border_focused: Color::Rgb(189, 147, 249), // Purple
+                border_warning: Color::Rgb(241, 250, 140), // Yellow
+                border_danger: Color::Rgb(255, 85, 85), // Red
+                fg: Color::Rgb(248, 248, 242),   // Foreground #F8F8F2
+                fg_muted: Color::Rgb(164, 176, 219), // Readable Muted
+                accent: Color::Rgb(189, 147, 249), // Purple #BD93F9
+                accent_secondary: Color::Rgb(139, 233, 253), // Cyan #8BE9FD
+                success: Color::Rgb(80, 250, 123), // Green #50FA7B
+                warning: Color::Rgb(241, 250, 140), // Yellow #F1FA8C
+                danger: Color::Rgb(255, 85, 85), // Red #FF5555
+                info: Color::Rgb(139, 233, 253), // Cyan #8BE9FD
+                highlight_bg: Color::Rgb(68, 71, 90), // Current Line
+                highlight_fg: Color::Rgb(248, 248, 242), // Foreground
+                on_accent: Color::Rgb(25, 26, 33), // Dark Ink
+                on_accent_secondary: Color::Rgb(25, 26, 33), // Dark Ink
+                on_warning: Color::Rgb(25, 26, 33), // Dark Ink
+                on_danger: Color::Rgb(25, 26, 33), // Dark Ink
+                on_success: Color::Rgb(25, 26, 33), // Dark Ink
+            },
+            ThemeKind::Nord => Self {
+                kind,
+                bg: Color::Rgb(46, 52, 64),                // nord0 #2E3440
+                surface: Color::Rgb(59, 66, 82),           // nord1 #3B4252
+                surface_elevated: Color::Rgb(67, 76, 94),  // nord2 #434C5E
+                scrim: Color::Rgb(32, 36, 44),             // Deep Polar Night
+                border: Color::Rgb(76, 86, 106),           // nord3 #4C566A
+                border_subtle: Color::Rgb(67, 76, 94),     // nord2
+                border_focused: Color::Rgb(136, 192, 208), // nord8 #88C0D0
+                border_warning: Color::Rgb(235, 203, 139), // nord13 #EBCB8B
+                border_danger: Color::Rgb(224, 118, 126),  // Brightened nord11
+                fg: Color::Rgb(236, 239, 244),             // nord6 #ECEFF4
+                fg_muted: Color::Rgb(176, 185, 204),       // Readable Frost Muted
+                accent: Color::Rgb(136, 192, 208),         // nord8 #88C0D0
+                accent_secondary: Color::Rgb(129, 161, 193), // nord9 #81A1C1
+                success: Color::Rgb(163, 190, 140),        // nord14 #A3BE8C
+                warning: Color::Rgb(235, 203, 139),        // nord13 #EBCB8B
+                danger: Color::Rgb(224, 118, 126),         // Brightened nord11
+                info: Color::Rgb(143, 188, 187),           // nord7 #8FBCBB
+                highlight_bg: Color::Rgb(67, 76, 94),      // nord2
+                highlight_fg: Color::Rgb(236, 239, 244),   // nord6
+                on_accent: Color::Rgb(24, 28, 36),         // Polar Dark Ink
+                on_accent_secondary: Color::Rgb(24, 28, 36), // Polar Dark Ink
+                on_warning: Color::Rgb(24, 28, 36),        // Polar Dark Ink
+                on_danger: Color::Rgb(24, 28, 36),         // Polar Dark Ink
+                on_success: Color::Rgb(24, 28, 36),        // Polar Dark Ink
+            },
+            ThemeKind::HighContrast => Self {
+                kind,
+                bg: Color::Rgb(0, 0, 0),                   // Pure Black
+                surface: Color::Rgb(16, 16, 20),           // Near-Black Surface
+                surface_elevated: Color::Rgb(28, 28, 36),  // Elevated Surface
+                scrim: Color::Rgb(0, 0, 0),                // Pure Black
+                border: Color::Rgb(210, 210, 210),         // Bright Border
+                border_subtle: Color::Rgb(140, 140, 140),  // Subtle High-Contrast Border
+                border_focused: Color::Rgb(0, 255, 255),   // Cyan
+                border_warning: Color::Rgb(255, 255, 0),   // Yellow
+                border_danger: Color::Rgb(255, 96, 96),    // Bright Red
+                fg: Color::Rgb(255, 255, 255),             // Pure White
+                fg_muted: Color::Rgb(208, 208, 208),       // Light Gray (>=10:1)
+                accent: Color::Rgb(0, 255, 255),           // Cyan
+                accent_secondary: Color::Rgb(255, 255, 0), // Yellow
+                success: Color::Rgb(0, 255, 0),            // Lime Green
+                warning: Color::Rgb(255, 255, 0),          // Yellow
+                danger: Color::Rgb(255, 96, 96),           // Bright Red (>=7:1 on black)
+                info: Color::Rgb(128, 255, 255),           // Light Cyan
+                highlight_bg: Color::Rgb(255, 255, 0),     // Yellow Selection
+                highlight_fg: Color::Rgb(0, 0, 0),         // Black Text
+                on_accent: Color::Rgb(0, 0, 0),            // Black Ink
+                on_accent_secondary: Color::Rgb(0, 0, 0),  // Black Ink
+                on_warning: Color::Rgb(0, 0, 0),           // Black Ink
+                on_danger: Color::Rgb(0, 0, 0),            // Black Ink
+                on_success: Color::Rgb(0, 0, 0),           // Black Ink
             },
         }
     }
@@ -100,12 +236,31 @@ impl ThemePalette {
         Style::default().fg(self.fg).bg(self.bg)
     }
 
+    /// Foreground color guaranteed to contrast cleanly on [`Self::surface`] and [`Self::surface_elevated`].
+    pub fn surface_fg(&self) -> Color {
+        if self.fg == Color::Reset {
+            Color::White
+        } else {
+            self.fg
+        }
+    }
+
     pub fn surface_style(&self) -> Style {
-        Style::default().fg(self.fg).bg(self.surface)
+        Style::default().fg(self.surface_fg()).bg(self.surface)
+    }
+
+    pub fn elevated_surface_style(&self) -> Style {
+        Style::default()
+            .fg(self.surface_fg())
+            .bg(self.surface_elevated)
     }
 
     pub fn border_style(&self) -> Style {
         Style::default().fg(self.border)
+    }
+
+    pub fn subtle_border_style(&self) -> Style {
+        Style::default().fg(self.border_subtle)
     }
 
     pub fn focused_border_style(&self) -> Style {
@@ -128,6 +283,41 @@ impl ThemePalette {
             .fg(self.highlight_fg)
             .add_modifier(Modifier::BOLD)
     }
+
+    pub fn pill_accent_style(&self) -> Style {
+        Style::default()
+            .fg(self.on_accent)
+            .bg(self.accent)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn pill_secondary_style(&self) -> Style {
+        Style::default()
+            .fg(self.on_accent_secondary)
+            .bg(self.accent_secondary)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn pill_warning_style(&self) -> Style {
+        Style::default()
+            .fg(self.on_warning)
+            .bg(self.warning)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn pill_danger_style(&self) -> Style {
+        Style::default()
+            .fg(self.on_danger)
+            .bg(self.danger)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn pill_success_style(&self) -> Style {
+        Style::default()
+            .fg(self.on_success)
+            .bg(self.success)
+            .add_modifier(Modifier::BOLD)
+    }
 }
 
 /// Cycles to the next [`ThemeKind`].
@@ -136,7 +326,10 @@ pub fn next_theme(current: ThemeKind) -> ThemeKind {
         ThemeKind::Adaptive => ThemeKind::Catppuccin,
         ThemeKind::Catppuccin => ThemeKind::TokyoNight,
         ThemeKind::TokyoNight => ThemeKind::Gruvbox,
-        ThemeKind::Gruvbox => ThemeKind::Adaptive,
+        ThemeKind::Gruvbox => ThemeKind::Dracula,
+        ThemeKind::Dracula => ThemeKind::Nord,
+        ThemeKind::Nord => ThemeKind::HighContrast,
+        ThemeKind::HighContrast => ThemeKind::Adaptive,
     }
 }
 
@@ -147,5 +340,8 @@ pub fn theme_name(kind: ThemeKind) -> &'static str {
         ThemeKind::Catppuccin => "Catppuccin",
         ThemeKind::TokyoNight => "TokyoNight",
         ThemeKind::Gruvbox => "Gruvbox",
+        ThemeKind::Dracula => "Dracula",
+        ThemeKind::Nord => "Nord",
+        ThemeKind::HighContrast => "HighContrast",
     }
 }

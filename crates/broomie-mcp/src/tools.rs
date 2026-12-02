@@ -3,9 +3,13 @@ use std::sync::Arc;
 
 use broomie_core::analyzer::{LargeFileEntry, LargeOldFilter};
 use broomie_core::cleaners::CleanItem;
-use broomie_core::monitor::{AgentNode, AgentState, JunkReport, ResourceSnapshot};
+use broomie_core::monitor::{
+    AgentNode, AgentState, JunkReport, ResourceSnapshot, SystemHealthScore,
+};
 use broomie_core::platform::PlatformProfile;
-use broomie_core::{BroomieError, CoreBackend, CoreCommand, CoreEvent, ScanProfile, ScanSummary};
+use broomie_core::{
+    BroomieError, CoreBackend, CoreCommand, CoreEvent, OptimizationReport, ScanProfile, ScanSummary,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
@@ -19,13 +23,14 @@ pub const TOOL_SCAN_JUNK: &str = "broomie_scan_junk";
 pub const TOOL_LIST_AGENTS: &str = "broomie_list_agents";
 pub const TOOL_JUNK_REPORT: &str = "broomie_junk_report";
 pub const TOOL_FIND_LARGE_FILES: &str = "find_large_files";
+pub const TOOL_SCAN_OPTIMIZATIONS: &str = "scan_optimizations";
 
 const DEFAULT_MIN_SIZE_MB: u64 = 100;
 const DEFAULT_TOP_FILES: usize = 25;
 const MAX_TOP_FILES: u64 = 200;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 
-/// Returns the 5 read-only MCP tool descriptors for `tools/list`.
+/// Returns the 6 read-only MCP tool descriptors for `tools/list`.
 pub fn list_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
@@ -111,6 +116,15 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: TOOL_SCAN_OPTIMIZATIONS.to_string(),
+            description: "Inspect the host for system/storage optimization recommendations with root cause, evidence, impact, and expected outcome (read-only; never applies changes).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -153,8 +167,9 @@ pub(crate) async fn call_tool_rpc_cancellable(
         TOOL_LIST_AGENTS => handle_list_agents(arguments, backend, cancel).await,
         TOOL_JUNK_REPORT => handle_junk_report(arguments, backend, cancel).await,
         TOOL_FIND_LARGE_FILES => handle_find_large_files(arguments, backend, cancel).await,
+        TOOL_SCAN_OPTIMIZATIONS => handle_scan_optimizations(arguments, backend, cancel).await,
         other => Ok(CallToolResult::err_message(format!(
-            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}."
+            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}."
         ))),
     }
 }
@@ -190,6 +205,7 @@ struct SystemHealthOutput {
     platform: PlatformProfile,
     resources: ResourceSnapshot,
     alerts: Vec<String>,
+    health_score: SystemHealthScore,
 }
 
 async fn handle_system_health(
@@ -212,7 +228,8 @@ async fn handle_system_health(
         })
         .unwrap_or_else(|| backend.profile());
 
-    let resource_events = run_command(backend, CoreCommand::SampleResources, cancel).await?;
+    let resource_events =
+        run_command(backend, CoreCommand::SampleResources, cancel.clone()).await?;
     let resources = resource_events
         .into_iter()
         .find_map(|ev| match ev {
@@ -221,11 +238,32 @@ async fn handle_system_health(
         })
         .ok_or(McpError::MissingEvent("ResourceTick"))?;
 
+    let anomalies = match run_command(backend, CoreCommand::ScanAgents, cancel).await {
+        Ok(events) => events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::AgentTick(snap) => {
+                    Some(snap.zombie_count + snap.orphan_count + snap.runaway_count)
+                }
+                _ => None,
+            })
+            .unwrap_or(0),
+        Err(McpError::Core(BroomieError::Cancelled)) => {
+            return Err(McpError::Core(BroomieError::Cancelled));
+        }
+        Err(err) => {
+            tracing::debug!(%err, "agent scan unavailable while computing health_score");
+            0
+        }
+    };
+
     let alerts = compute_health_alerts(&resources);
+    let health_score = resources.health_score(anomalies);
     let output = SystemHealthOutput {
         platform,
         resources,
         alerts,
+        health_score,
     };
     Ok(CallToolResult::ok_json(&output)?)
 }
@@ -615,6 +653,29 @@ async fn handle_find_large_files(
         files,
     };
     Ok(CallToolResult::ok_json(&output)?)
+}
+
+async fn handle_scan_optimizations(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    if !arguments.is_empty() {
+        return Ok(CallToolResult::err_message(format!(
+            "{TOOL_SCAN_OPTIMIZATIONS} does not accept arguments"
+        )));
+    }
+
+    let events = run_command(backend, CoreCommand::ScanOptimizations, cancel).await?;
+    let report: OptimizationReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::OptimizationsReady(report) => Some(report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("OptimizationsReady"))?;
+
+    Ok(CallToolResult::ok_json(&report)?)
 }
 
 #[cfg(test)]

@@ -4,11 +4,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::dev::{DevTargetSpec, scan_dev_targets};
 use crate::error::CleanerError;
+use crate::fs_util::is_program_in_path;
 use crate::traits::{
-    CleanItem, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
+    CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
 };
 
-/// Global Python ecosystem cache cleaner (pip, uv, poetry, conda).
+/// Global Python ecosystem cache cleaner (pip, uv, poetry, conda/micromamba).
 pub struct PythonDevCleaner;
 
 #[async_trait]
@@ -17,7 +18,8 @@ impl CleanerModule for PythonDevCleaner {
         CleanerMeta {
             id: "dev.python".to_string(),
             name: "Python Package Caches".to_string(),
-            description: "pip, uv, poetry, and conda package download caches".to_string(),
+            description: "pip, uv, poetry, conda, and micromamba package download caches"
+                .to_string(),
             category: CleanerCategory::DevGlobal,
             risk: RiskLevel::Safe,
         }
@@ -32,7 +34,8 @@ impl CleanerModule for PythonDevCleaner {
             DevToolchain::Conda,
         ]
         .into_iter()
-        .any(|tc| profile.has_toolchain(tc));
+        .any(|tc| profile.has_toolchain(tc))
+            || is_program_in_path("micromamba");
 
         if has_any {
             SupportStatus::Supported
@@ -48,66 +51,120 @@ impl CleanerModule for PythonDevCleaner {
         ctx: &ScanContext<'_>,
         cancel: &CancellationToken,
     ) -> Result<Vec<CleanItem>, CleanerError> {
-        let specs = [
-            DevTargetSpec {
-                label: "pip Wheel & HTTP Cache",
-                env_overrides: &[("PIP_CACHE_DIR", "")],
-                templates: &[
-                    "$XDG_CACHE_HOME/pip",
-                    "~/Library/Caches/pip",
-                    "%LOCALAPPDATA%/pip/Cache",
-                ],
-                risk: RiskLevel::Safe,
-                notes: None,
-            },
-            DevTargetSpec {
-                label: "uv Package Cache",
-                env_overrides: &[("UV_CACHE_DIR", "")],
-                templates: &[
-                    "$XDG_CACHE_HOME/uv",
-                    "~/Library/Caches/uv",
-                    "%LOCALAPPDATA%/uv/cache",
-                ],
-                risk: RiskLevel::Safe,
-                notes: None,
-            },
-            DevTargetSpec {
-                label: "Poetry Cache",
-                env_overrides: &[("POETRY_CACHE_DIR", "")],
-                templates: &[
-                    "$XDG_CACHE_HOME/pypoetry",
-                    "~/Library/Caches/pypoetry",
-                    "%LOCALAPPDATA%/pypoetry/Cache",
-                ],
-                risk: RiskLevel::Safe,
-                notes: None,
-            },
-            DevTargetSpec {
-                label: "Conda Package Cache",
-                env_overrides: &[("CONDA_PKGS_DIRS", "")],
-                templates: &[
-                    "~/.conda/pkgs",
-                    "~/miniconda3/pkgs",
-                    "~/anaconda3/pkgs",
-                    "~/miniforge3/pkgs",
-                    "~/mambaforge/pkgs",
-                    "~/micromamba/pkgs",
-                    "%LOCALAPPDATA%/miniconda3/pkgs",
-                    "%LOCALAPPDATA%/anaconda3/pkgs",
-                ],
-                risk: RiskLevel::Moderate,
-                notes: Some("Conda package tarballs and extracted cache"),
-            },
-        ];
-
-        scan_dev_targets(
+        let pip_specs = [DevTargetSpec {
+            label: "pip Wheel & HTTP Cache",
+            env_overrides: &[("PIP_CACHE_DIR", "")],
+            templates: &[
+                "$XDG_CACHE_HOME/pip",
+                "~/Library/Caches/pip",
+                "%LOCALAPPDATA%/pip/Cache",
+            ],
+            risk: RiskLevel::Safe,
+            notes: None,
+        }];
+        let mut items = scan_dev_targets(
             "dev.python",
             CleanerCategory::DevGlobal,
-            &["pip", "pip3", "uv", "poetry", "conda"],
-            &specs,
+            &["pip", "pip3"],
+            &pip_specs,
             ctx,
             cancel,
         )
-        .await
+        .await?;
+
+        let uv_specs = [DevTargetSpec {
+            label: "uv Package Cache",
+            env_overrides: &[("UV_CACHE_DIR", "")],
+            templates: &[
+                "$XDG_CACHE_HOME/uv",
+                "~/Library/Caches/uv",
+                "%LOCALAPPDATA%/uv/cache",
+            ],
+            risk: RiskLevel::Safe,
+            notes: None,
+        }];
+        let mut uv_items = scan_dev_targets(
+            "dev.python",
+            CleanerCategory::DevGlobal,
+            &["uv"],
+            &uv_specs,
+            ctx,
+            cancel,
+        )
+        .await?;
+        if ctx.profile.has_toolchain(DevToolchain::Uv) {
+            for item in &mut uv_items {
+                item.method = CleanMethod::CliCommand {
+                    program: "uv".to_string(),
+                    args: vec!["cache".to_string(), "clean".to_string()],
+                };
+                item.allowed_root = None;
+                let base_note = "Uses `uv cache clean` so active uv environments remain intact";
+                item.notes = Some(match item.notes.take() {
+                    Some(existing) => format!("{base_note}; {existing}"),
+                    None => base_note.to_string(),
+                });
+            }
+        }
+        items.extend(uv_items);
+
+        let poetry_specs = [DevTargetSpec {
+            label: "Poetry Cache",
+            env_overrides: &[("POETRY_CACHE_DIR", "")],
+            templates: &[
+                "$XDG_CACHE_HOME/pypoetry",
+                "~/Library/Caches/pypoetry",
+                "%LOCALAPPDATA%/pypoetry/Cache",
+            ],
+            risk: RiskLevel::Safe,
+            notes: None,
+        }];
+        items.extend(
+            scan_dev_targets(
+                "dev.python",
+                CleanerCategory::DevGlobal,
+                &["poetry"],
+                &poetry_specs,
+                ctx,
+                cancel,
+            )
+            .await?,
+        );
+
+        let conda_specs = [DevTargetSpec {
+            label: "Conda / Micromamba Package Cache",
+            env_overrides: &[("CONDA_PKGS_DIRS", ""), ("MAMBA_ROOT_PREFIX", "pkgs")],
+            templates: &[
+                "~/.conda/pkgs",
+                "~/miniconda3/pkgs",
+                "~/anaconda3/pkgs",
+                "~/miniforge3/pkgs",
+                "~/mambaforge/pkgs",
+                "~/micromamba/pkgs",
+                "$XDG_DATA_HOME/mamba/pkgs",
+                "~/.local/share/mamba/pkgs",
+                "$XDG_CACHE_HOME/mamba",
+                "~/Library/Caches/mamba",
+                "$XDG_CACHE_HOME/micromamba",
+                "~/Library/Caches/micromamba",
+                "%LOCALAPPDATA%/miniconda3/pkgs",
+                "%LOCALAPPDATA%/anaconda3/pkgs",
+            ],
+            risk: RiskLevel::Moderate,
+            notes: Some("Conda and micromamba package tarballs and extracted cache"),
+        }];
+        items.extend(
+            scan_dev_targets(
+                "dev.python",
+                CleanerCategory::DevGlobal,
+                &["conda", "micromamba", "mamba"],
+                &conda_specs,
+                ctx,
+                cancel,
+            )
+            .await?,
+        );
+
+        Ok(items)
     }
 }

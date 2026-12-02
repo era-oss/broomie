@@ -1,26 +1,10 @@
 id = "agent.caches"
-name = "AI Coding Agent Caches"
-description = "Caches, debug logs, and headless browser artifacts from AI coding agents"
+name = "AI Agent Headless Browser & MCP Caches"
+description = "Headless browser and npx MCP temporary caches spawned by AI coding agents"
 category = "AiAgent"
 risk = "Moderate"
 os = ["linux", "macos", "windows"]
-process_names = ["claude", "codex", "opencode", "aider", "goose"]
-
-[[targets]]
-label = "Claude Code Debug Logs & Shell Snapshots"
-paths = ["~/.claude/debug", "~/.claude/shell-snapshots", "~/.claude/statsig"]
-risk = "Safe"
-
-[[targets]]
-label = "OpenCode & Codex Caches"
-paths = [
-  "$XDG_CACHE_HOME/opencode",
-  "~/.codex/log",
-  "~/.codex/tmp",
-  "~/Library/Caches/opencode",
-  "%LOCALAPPDATA%/opencode/cache",
-]
-risk = "Safe"
+process_names = ["chrome-headless", "headless_shell", "mcp-server"]
 
 [[targets]]
 label = "Agent Headless Browser & MCP Temp Caches"

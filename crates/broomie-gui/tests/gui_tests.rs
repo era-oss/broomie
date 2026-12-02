@@ -8,19 +8,19 @@ use broomie_core::cleaners::dev::docker::{
     DOCKER_CONTAINER_PRUNE_ID, DOCKER_IMAGE_PRUNE_ID, DOCKER_SYSTEM_PRUNE_ID,
 };
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
-use broomie_core::monitor::{ReapAction, ReapReport, TimerStatus};
+use broomie_core::monitor::{HealthGrade, ReapAction, ReapReport, TimerStatus};
 use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, OsKind, PlatformProfile,
     PrivilegeLevel, StandardPaths,
 };
 use broomie_core::{
     BroomieConfig, BroomieError, CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand,
-    CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, MockCoreBackend, ScanProfile,
-    ScanSummary,
+    CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, MockCoreBackend,
+    OptimizationApplyResult, OptimizationOutcome, ScanProfile, ScanSummary,
 };
 use broomie_gui::{
-    GUI_LARGE_FILE_THRESHOLDS_MB, GuiAdapter, GuiCleanAction, GuiError, GuiLogFilter, GuiSection,
-    GuiState, GuiToastLevel,
+    GUI_LARGE_FILE_THRESHOLDS_MB, GuiAdapter, GuiCleanAction, GuiError, GuiLogFilter,
+    GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToastLevel,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -90,6 +90,18 @@ async fn adapter_refreshes_all_gui_sections_with_mock_backend() {
     assert_eq!(state.section, GuiSection::Disk);
     assert!(state.disk_tree.is_some());
     assert!(!state.large_files.is_empty());
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Optimize)
+        .await
+        .expect("refresh optimize");
+    assert_eq!(state.section, GuiSection::Optimize);
+    assert!(
+        state
+            .optimizations
+            .as_ref()
+            .is_some_and(|r| !r.recommendations.is_empty())
+    );
 
     adapter
         .refresh_section(&mut state, GuiSection::Logs)
@@ -870,6 +882,183 @@ async fn logs_section_diagnostics_dedup_filters_and_toasts() {
     assert_eq!(state.toasts[5].message, "msg-7");
 }
 
+#[tokio::test]
+async fn optimize_explicit_consent_advisory_and_elevation_password_flow() {
+    let backend: Arc<dyn CoreBackend> =
+        Arc::new(MockCoreBackend::new().with_elevation_password("secret"));
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Optimize)
+        .await
+        .expect("refresh optimize");
+    assert_eq!(state.section, GuiSection::Optimize);
+    let report = state.optimizations.as_ref().expect("optimization report");
+    assert_eq!(report.recommendations.len(), 3);
+    assert_eq!(
+        state.selected_opt_id.as_deref(),
+        Some("opt.storage.fstrim_now")
+    );
+
+    // Advisory item cannot be auto-applied and never sets pending_opt_confirm.
+    assert_eq!(
+        state.request_apply_optimization("opt.storage.vm_discard_advisory"),
+        GuiOptimizeAction::AdvisoryOnly
+    );
+    assert!(state.pending_opt_confirm.is_none());
+    assert!(matches!(
+        state.confirm_pending_optimization(),
+        GuiOptimizeConfirmOutcome::NonePending
+    ));
+
+    // Missing ID returns NotFound.
+    assert_eq!(
+        state.request_apply_optimization("opt.does.not.exist"),
+        GuiOptimizeAction::NotFound
+    );
+
+    // Non-elevated command requires explicit consent, then Ready without elevation prompt.
+    assert_eq!(
+        state.request_apply_optimization("opt.system.user_cache_tune"),
+        GuiOptimizeAction::NeedsConfirmation
+    );
+    assert!(state.pending_opt_confirm.is_some());
+    state.cancel_pending_optimization();
+    assert!(state.pending_opt_confirm.is_none());
+
+    assert_eq!(
+        state.request_apply_optimization("opt.system.user_cache_tune"),
+        GuiOptimizeAction::NeedsConfirmation
+    );
+    let user_rec = match state.confirm_pending_optimization() {
+        GuiOptimizeConfirmOutcome::Ready(rec) => rec,
+        other => panic!("expected Ready for non-elevated command, got {other:?}"),
+    };
+    assert!(state.elevation_prompt.is_none());
+    adapter
+        .apply_optimization(
+            &mut state,
+            user_rec,
+            false,
+            ElevationCredential::NativePrompt,
+        )
+        .await
+        .expect("apply non-elevated optimization");
+    assert!(state.pending_opt_confirm.is_none());
+    let last_res = state.last_opt_result.as_ref().expect("last_opt_result");
+    assert_eq!(last_res.outcome, OptimizationOutcome::Applied);
+
+    // Elevated command: explicit consent -> NeedsElevation -> wrong password fails -> right password applies!
+    assert_eq!(
+        state.request_apply_optimization("opt.storage.fstrim_now"),
+        GuiOptimizeAction::NeedsConfirmation
+    );
+    assert!(matches!(
+        state.confirm_pending_optimization(),
+        GuiOptimizeConfirmOutcome::NeedsElevation
+    ));
+    let prompt = state
+        .elevation_prompt
+        .as_ref()
+        .expect("elevation prompt opened for elevated optimization");
+    assert!(prompt.password_supported);
+    let elevated_rec = prompt
+        .optimization
+        .clone()
+        .expect("optimization attached to elevation prompt");
+
+    if let Some(prompt) = &mut state.elevation_prompt {
+        prompt.submitting = true;
+    }
+    let err = adapter
+        .apply_optimization(
+            &mut state,
+            elevated_rec.clone(),
+            false,
+            ElevationCredential::Password(ElevationPassword::new("wrong".to_string())),
+        )
+        .await
+        .expect_err("wrong password must fail");
+    assert!(matches!(err, GuiError::ElevationAuthFailed(_)));
+    let prompt = state
+        .elevation_prompt
+        .as_ref()
+        .expect("prompt remains open after wrong password");
+    assert!(!prompt.submitting);
+    assert_eq!(prompt.attempts, 1);
+    assert!(prompt.error.is_some());
+    assert!(state.status_message.starts_with("Authentication failed:"));
+
+    if let Some(prompt) = &mut state.elevation_prompt {
+        prompt.submitting = true;
+    }
+    adapter
+        .apply_optimization(
+            &mut state,
+            elevated_rec,
+            false,
+            ElevationCredential::Password(ElevationPassword::new("secret".to_string())),
+        )
+        .await
+        .expect("correct password applies optimization");
+    assert!(state.elevation_prompt.is_none());
+    assert!(state.pending_opt_confirm.is_none());
+    assert!(!state.busy);
+    let last_res = state.last_opt_result.as_ref().expect("last_opt_result");
+    assert_eq!(last_res.id, "opt.storage.fstrim_now");
+    assert_eq!(last_res.outcome, OptimizationOutcome::Applied);
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.level == GuiToastLevel::Success && t.source == "Optimize")
+    );
+
+    // Failed outcome records diagnostic log and error toast.
+    let before_errors = state.diagnostic_counts().errors;
+    state.apply_event(CoreEvent::OptimizationApplied(OptimizationApplyResult {
+        id: "opt.storage.fstrim_now".to_string(),
+        title: "Reclaim Unused Storage Blocks Now (fstrim -av)".to_string(),
+        outcome: OptimizationOutcome::Failed,
+        detail: "exit status 1".to_string(),
+        dry_run: false,
+    }));
+    assert_eq!(state.diagnostic_counts().errors, before_errors + 1);
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.level == GuiToastLevel::Error && t.source == "Optimize")
+    );
+}
+
+#[tokio::test]
+async fn health_score_returns_deterministic_score_on_populated_state() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+
+    assert!(state.health_score().is_none());
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Dashboard)
+        .await
+        .expect("refresh dashboard");
+
+    let score_a = state.health_score().expect("health score populated");
+    let score_b = state.health_score().expect("health score deterministic");
+    assert_eq!(score_a, score_b);
+    assert!(score_a.score <= 100);
+    assert_eq!(score_a.factors.len(), 5);
+
+    let res = state.resources.as_ref().expect("resources");
+    let ag = state.agents.as_ref().expect("agents");
+    let anomalies = ag.zombie_count + ag.orphan_count + ag.runaway_count;
+    assert_eq!(score_a, res.health_score(anomalies));
+    assert_eq!(score_a.grade, HealthGrade::from_score(score_a.score));
+}
+
 #[cfg(feature = "rune-ui")]
 mod rune_headless_tests {
     use super::*;
@@ -914,6 +1103,9 @@ mod rune_headless_tests {
             .refresh_section(&mut state, GuiSection::Disk)
             .await?;
         adapter
+            .refresh_section(&mut state, GuiSection::Optimize)
+            .await?;
+        adapter
             .refresh_section(&mut state, GuiSection::Logs)
             .await?;
         state.section = GuiSection::Dashboard;
@@ -940,11 +1132,16 @@ mod rune_headless_tests {
         assert!(rt.find("action-refresh").is_some());
         assert!(rt.find("dashboard-metrics").is_some());
         assert!(rt.find("metric-reclaimable").is_some());
+        assert!(rt.find("metric-health").is_some());
         assert!(rt.find("metric-cpu-ram").is_some());
         assert!(rt.find("metric-agents").is_some());
         assert!(rt.find("metric-junk-growth").is_some());
 
         let dashboard_labels = collect_a11y_labels(&rt);
+        assert!(
+            dashboard_labels.iter().any(|l| l.contains("Health:")),
+            "expected Health score in dashboard labels: {dashboard_labels:?}"
+        );
         assert!(
             dashboard_labels.iter().any(|l| l.contains("CPU 23.5%")),
             "expected CPU metric in dashboard labels: {dashboard_labels:?}"
@@ -990,6 +1187,7 @@ mod rune_headless_tests {
         rt.pointer_up(x, y);
         rt.frame(0.0);
         assert_eq!(rt.state.section, GuiSection::Monitor);
+        assert!(rt.find("monitor-health").is_some());
         assert!(rt.find("monitor-cpu").is_some());
         assert!(rt.find("monitor-ram").is_some());
         assert!(rt.find("disk-0").is_some());
@@ -1199,5 +1397,86 @@ mod rune_headless_tests {
         rt.pointer_up(fx, fy);
         rt.frame(0.0);
         assert_eq!(rt.state.selected_large_paths.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn headless_rune_runtime_renders_optimize_detail_consent_and_elevation() {
+        let mut state = build_populated_state()
+            .await
+            .expect("build populated state");
+        state.section = GuiSection::Optimize;
+
+        let mut rt = new_headless_runtime(state, (1280.0, 960.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("opt-summary").is_some());
+        assert!(rt.find("opt-item-0").is_some());
+        assert!(rt.find("opt-item-1").is_some());
+        assert!(rt.find("opt-item-2").is_some());
+        assert!(rt.find("opt-detail").is_some());
+        assert!(rt.find("opt-detail-root-cause").is_some());
+        assert!(rt.find("opt-detail-evidence").is_some());
+        assert!(rt.find("opt-detail-why").is_some());
+        assert!(rt.find("opt-detail-outcome").is_some());
+        assert!(rt.find("opt-detail-rollback").is_some());
+        assert!(rt.find("opt-apply-btn").is_some());
+        assert!(rt.find("opt-confirm-box").is_none());
+
+        let opt_labels = collect_a11y_labels(&rt);
+        assert!(
+            opt_labels.iter().any(|l| l.contains("Root Cause:")),
+            "expected 4-part summary in opt-detail accessibility labels"
+        );
+        assert!(
+            opt_labels.iter().any(|l| l.contains("[Admin]")),
+            "expected [Admin] badge in Optimize labels"
+        );
+        assert!(
+            opt_labels.iter().any(|l| l.contains("[Advisory]")),
+            "expected [Advisory] badge in Optimize labels"
+        );
+
+        // Select advisory item (opt-item-2) -> manual steps render and no apply button.
+        let (ax, ay) = rt.find("opt-item-2").expect("opt-item-2");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(1.0);
+        assert_eq!(
+            rt.state.selected_opt_id.as_deref(),
+            Some("opt.storage.vm_discard_advisory")
+        );
+        assert!(rt.find("opt-detail-advisory").is_some());
+        assert!(rt.find("opt-apply-btn").is_none());
+
+        // Select elevated command item (opt-item-0) -> click Apply -> explicit consent box opens.
+        let (cx, cy) = rt.find("opt-item-0").expect("opt-item-0");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0);
+        assert!(rt.find("opt-apply-btn").is_some());
+
+        let (bx, by) = rt.find("opt-apply-btn").expect("opt-apply-btn");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0);
+        assert!(rt.state.pending_opt_confirm.is_some());
+        assert!(rt.find("opt-confirm-box").is_some());
+        assert!(rt.find("opt-confirm-apply").is_some());
+        assert!(rt.find("opt-confirm-cancel").is_some());
+
+        // Click Confirm & Apply -> opens shared elevation modal for elevated optimization!
+        let (kx, ky) = rt.find("opt-confirm-apply").expect("opt-confirm-apply");
+        rt.pointer_down(kx, ky);
+        rt.pointer_up(kx, ky);
+        rt.frame(1.0);
+        assert!(
+            rt.state
+                .elevation_prompt
+                .as_ref()
+                .is_some_and(|p| p.optimization.is_some())
+        );
+        assert!(rt.find("elevation-modal").is_some());
+        assert!(rt.find("elevation-password-input").is_some());
+        assert!(rt.find("elevation-submit-password").is_some());
     }
 }

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
+use broomie_platform::StandardPaths;
 use chrono::{DateTime, Utc};
 use jwalk::WalkDir;
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,156 @@ pub struct LargeFileEntry {
     pub age_days: u64,
     /// Last modification timestamp.
     pub modified_at: DateTime<Utc>,
+}
+
+/// High-value heavy directory or storage bucket surfaced for user review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenSpaceInsight {
+    /// Stable identifier for this insight category.
+    pub id: String,
+    /// Human-readable display label.
+    pub label: String,
+    /// Directory path on disk.
+    pub path: PathBuf,
+    /// Physical disk usage in bytes.
+    pub size_bytes: u64,
+    /// Actionable guidance for reviewing or reclaiming space safely.
+    pub hint: String,
+}
+
+/// APFS clone metadata returned for copy-on-write files on macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApfsCloneInfo {
+    /// APFS clone/data-stream identifier (`ATTR_CMNEXT_CLONEID`).
+    pub clone_id: u64,
+    /// Whether `EF_SHARES_ALL_BLOCKS` is set (file shares all data blocks with a clone).
+    pub shares_all_blocks: bool,
+}
+
+/// Tracks seen APFS full-block clones `(dev, clone_id)` so subsequent unmutated clones
+/// do not inflate physical or apparent disk usage.
+#[derive(Debug, Default)]
+pub struct ApfsCloneTracker {
+    seen_clones: HashSet<(u64, u64)>,
+}
+
+impl ApfsCloneTracker {
+    /// Creates an empty clone tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if `info` represents a clone sharing all blocks with a previously seen
+    /// file on the same device (`dev`).
+    pub fn is_duplicate_full_clone(&mut self, dev: u64, info: ApfsCloneInfo) -> bool {
+        info.shares_all_blocks
+            && info.clone_id != 0
+            && !self.seen_clones.insert((dev, info.clone_id))
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_apfs {
+    use std::ffi::{CString, c_char, c_int, c_ulong, c_void};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    use super::ApfsCloneInfo;
+
+    const ATTR_BIT_MAP_COUNT: u16 = 5;
+    const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+    const ATTR_CMNEXT_CLONEID: u32 = 0x0000_0100;
+    const ATTR_CMNEXT_EXT_FLAGS: u32 = 0x0000_0200;
+    const FSOPT_NOFOLLOW: c_ulong = 0x0000_0001;
+    const FSOPT_ATTR_CMN_EXTENDED: c_ulong = 0x0000_0020;
+    const EF_SHARES_ALL_BLOCKS: u64 = 0x0000_0040;
+
+    #[repr(C)]
+    struct AttrList {
+        bitmapcount: u16,
+        reserved: u16,
+        commonattr: u32,
+        volattr: u32,
+        dirattr: u32,
+        fileattr: u32,
+        forkattr: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct AttributeSet {
+        commonattr: u32,
+        volattr: u32,
+        dirattr: u32,
+        fileattr: u32,
+        forkattr: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct CloneAttrBuf {
+        length: u32,
+        returned: AttributeSet,
+        clone_id: u64,
+        ext_flags: u64,
+    }
+
+    unsafe extern "C" {
+        fn getattrlist(
+            path: *const c_char,
+            attr_list: *mut c_void,
+            attr_buf: *mut c_void,
+            attr_buf_size: usize,
+            options: c_ulong,
+        ) -> c_int;
+    }
+
+    /// Queries APFS `ATTR_CMNEXT_CLONEID` and `ATTR_CMNEXT_EXT_FLAGS` via `getattrlist`.
+    /// Returns `None` on non-APFS volumes or when the filesystem does not support clone IDs.
+    pub fn query_apfs_clone_info(path: &Path) -> Option<ApfsCloneInfo> {
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut attr_list = AttrList {
+            bitmapcount: ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: ATTR_CMN_RETURNED_ATTRS,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS,
+        };
+        let mut buf = CloneAttrBuf::default();
+
+        // SAFETY: `c_path` is NUL-terminated; `attr_list` is initialized with `ATTR_BIT_MAP_COUNT`;
+        // `buf` is zero-initialized `CloneAttrBuf` whose exact byte size is passed as `attr_buf_size`.
+        let rc = unsafe {
+            getattrlist(
+                c_path.as_ptr(),
+                (&raw mut attr_list).cast::<c_void>(),
+                (&raw mut buf).cast::<c_void>(),
+                std::mem::size_of::<CloneAttrBuf>(),
+                FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED,
+            )
+        };
+
+        if rc != 0 || (buf.length as usize) < std::mem::size_of::<CloneAttrBuf>() {
+            return None;
+        }
+        let required_bits = ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS;
+        if (buf.returned.forkattr & required_bits) != required_bits || buf.clone_id == 0 {
+            return None;
+        }
+
+        Some(ApfsCloneInfo {
+            clone_id: buf.clone_id,
+            shares_all_blocks: (buf.ext_flags & EF_SHARES_ALL_BLOCKS) != 0,
+        })
+    }
+}
+
+/// Queries APFS clone metadata (`ATTR_CMNEXT_CLONEID` / `EF_SHARES_ALL_BLOCKS`) for `path` on macOS.
+#[cfg(target_os = "macos")]
+pub fn query_apfs_clone_info(path: &Path) -> Option<ApfsCloneInfo> {
+    macos_apfs::query_apfs_clone_info(path)
 }
 
 #[derive(Debug)]
@@ -220,6 +371,8 @@ pub fn scan_disk_tree(
     let mut max_kept_depth = 0usize;
     #[cfg(unix)]
     let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
+    #[cfg(target_os = "macos")]
+    let mut clone_tracker = ApfsCloneTracker::new();
 
     for entry_res in walker {
         if cancel.is_cancelled() {
@@ -258,8 +411,24 @@ pub fn scan_disk_tree(
                 }
             }
         }
-        let phys = if is_dir { 0 } else { physical_size(&meta) };
-        let apparent = if is_dir { 0 } else { meta.len() };
+        let raw_phys = if is_dir { 0 } else { physical_size(&meta) };
+        let raw_apparent = if is_dir { 0 } else { meta.len() };
+        #[cfg(target_os = "macos")]
+        let (phys, apparent) = {
+            use std::os::unix::fs::MetadataExt;
+            if !is_dir
+                && raw_phys > 0
+                && meta.is_file()
+                && let Some(clone_info) = query_apfs_clone_info(&path)
+                && clone_tracker.is_duplicate_full_clone(meta.dev(), clone_info)
+            {
+                (0, 0)
+            } else {
+                (raw_phys, raw_apparent)
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (phys, apparent) = (raw_phys, raw_apparent);
         let mod_at = modified_utc(&meta);
 
         if depth <= keep_limit {
@@ -506,4 +675,233 @@ pub fn find_large_old_files(
     });
     matches.truncate(filter.top);
     Ok(matches)
+}
+
+fn is_real_home_dir(home: &Path) -> bool {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .is_some_and(|real| real == home)
+}
+
+fn measure_dir_physical_bytes(root: &Path, min_age_days: Option<u64>) -> u64 {
+    if !root.is_dir() {
+        return 0;
+    }
+
+    let now = Utc::now();
+    #[cfg(unix)]
+    let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
+    #[cfg(target_os = "macos")]
+    let mut clone_tracker = ApfsCloneTracker::new();
+
+    let mut total: u64 = 0;
+    for entry_res in WalkDir::new(root).skip_hidden(false).follow_links(false) {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+
+        if let Some(min_days) = min_age_days {
+            let Some(mod_at) = modified_utc(&meta) else {
+                continue;
+            };
+            let age_days = now
+                .signed_duration_since(mod_at)
+                .num_days()
+                .max(0)
+                .cast_unsigned();
+            if age_days < min_days {
+                continue;
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 && !seen_hardlinks.insert((meta.dev(), meta.ino())) {
+                continue;
+            }
+        }
+
+        let phys = physical_size(&meta);
+        if phys == 0 {
+            continue;
+        }
+
+        #[cfg(target_os = "macos")]
+        if meta.is_file() {
+            use std::os::unix::fs::MetadataExt;
+            let entry_path = entry.path();
+            if let Some(clone_info) = query_apfs_clone_info(&entry_path)
+                && clone_tracker.is_duplicate_full_clone(meta.dev(), clone_info)
+            {
+                continue;
+            }
+        }
+
+        total = total.saturating_add(phys);
+    }
+    total
+}
+
+/// Pure read-only helper surfacing high-value heavy directories that exist under `paths`:
+/// `Old Downloads 90d+`, `Xcode DerivedData/Simulators`, `iOS Backups`, `Docker/OrbStack Data`,
+/// `Steam Library`, and `mise installs`.
+pub fn collect_hidden_space_insights(paths: &StandardPaths) -> Vec<HiddenSpaceInsight> {
+    let mut insights = Vec::new();
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+
+    // 1. Old Downloads (90+ days untouched)
+    let downloads = paths.home.join("Downloads");
+    if downloads.is_dir() {
+        let old_bytes = measure_dir_physical_bytes(&downloads, Some(90));
+        if old_bytes > 0 {
+            insights.push(HiddenSpaceInsight {
+                id: "old_downloads_90d".to_string(),
+                label: "Old Downloads (90d+)".to_string(),
+                path: downloads,
+                size_bytes: old_bytes,
+                hint: "Files in Downloads untouched for 90+ days; review old installers, archives, and disk images.".to_string(),
+            });
+        }
+    }
+
+    // 2. High-value heavy directories
+    let mut candidates: Vec<(&str, &str, PathBuf, &str)> = vec![
+        (
+            "xcode_derived_data",
+            "Xcode DerivedData",
+            paths.home.join("Library/Developer/Xcode/DerivedData"),
+            "Xcode build intermediates; safe to clean stale project build caches when Xcode is closed.",
+        ),
+        (
+            "xcode_simulators",
+            "Xcode Simulators",
+            paths.home.join("Library/Developer/CoreSimulator/Devices"),
+            "iOS/tvOS/watchOS simulator device volumes; prune unavailable runtimes with 'xcrun simctl delete unavailable'.",
+        ),
+        (
+            "xcode_simulator_caches",
+            "Xcode Simulator Caches",
+            paths.home.join("Library/Developer/CoreSimulator/Caches"),
+            "Xcode CoreSimulator dyld and runtime caches; clean safely when simulators are stopped.",
+        ),
+        (
+            "ios_backups",
+            "iOS Backups",
+            paths
+                .home
+                .join("Library/Application Support/MobileSync/Backup"),
+            "Local iPhone/iPad device backups; remove obsolete device backups via Finder or Apple Devices.",
+        ),
+        (
+            "orbstack_data",
+            "OrbStack Data",
+            paths.home.join("OrbStack"),
+            "OrbStack Linux VM and container storage; reclaim space via 'orb' or 'docker system prune'.",
+        ),
+        (
+            "orbstack_state",
+            "OrbStack State",
+            paths.home.join(".orbstack"),
+            "OrbStack VM disk images and state; inspect unused volumes and images before pruning.",
+        ),
+        (
+            "docker_data",
+            "Docker Data",
+            paths.home.join("Library/Containers/com.docker.docker/Data"),
+            "Docker Desktop VM disk images and container layers; prune unused data with 'docker system prune'.",
+        ),
+        (
+            "docker_data",
+            "Docker Data",
+            paths.home.join(".local/share/docker"),
+            "Rootless Docker images, containers, and volumes; prune unused data with 'docker system prune'.",
+        ),
+        (
+            "docker_data",
+            "Docker Data",
+            paths.home.join("AppData/Local/Docker"),
+            "Docker Desktop WSL/VM disk images; prune unused data with 'docker system prune'.",
+        ),
+        (
+            "steam_library",
+            "Steam Library",
+            paths.home.join("Library/Application Support/Steam"),
+            "Installed Steam games and shader caches; uninstall unused titles from the Steam client.",
+        ),
+        (
+            "steam_library",
+            "Steam Library",
+            paths.home.join(".local/share/Steam"),
+            "Installed Steam games, Proton prefixes, and shader caches; uninstall unused titles from Steam.",
+        ),
+        (
+            "steam_library",
+            "Steam Library",
+            paths.home.join(".steam/steam"),
+            "Installed Steam games, Proton prefixes, and shader caches; uninstall unused titles from Steam.",
+        ),
+        (
+            "steam_library",
+            "Steam Library",
+            paths.home.join("AppData/Local/Steam"),
+            "Steam local library and caches; uninstall unused titles from the Steam client.",
+        ),
+        (
+            "mise_installs",
+            "mise installs",
+            paths.home.join(".local/share/mise/installs"),
+            "Installed mise toolchains and runtime versions; prune unused versions with 'mise prune'.",
+        ),
+    ];
+
+    if is_real_home_dir(&paths.home)
+        && let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    {
+        candidates.push((
+            "mise_installs",
+            "mise installs",
+            xdg_data.join("mise/installs"),
+            "Installed mise toolchains and runtime versions; prune unused versions with 'mise prune'.",
+        ));
+    }
+
+    for (id, label, path, hint) in candidates {
+        if !path.is_dir() {
+            continue;
+        }
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !visited_dirs.insert(canonical) {
+            continue;
+        }
+        let size_bytes = measure_dir_physical_bytes(&path, None);
+        if size_bytes == 0 {
+            continue;
+        }
+        insights.push(HiddenSpaceInsight {
+            id: id.to_string(),
+            label: label.to_string(),
+            path,
+            size_bytes,
+            hint: hint.to_string(),
+        });
+    }
+
+    insights.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    insights
 }

@@ -6,7 +6,8 @@ use broomie_core::platform::{LinuxDistro, OsKind, PlatformProfile, PrivilegeLeve
 use broomie_core::{BroomieConfig, CoreBackend, MockCoreBackend, RealCoreBackend};
 use broomie_mcp::{
     MCP_PROTOCOL_VERSION, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS,
-    TOOL_SCAN_JUNK, TOOL_SYSTEM_HEALTH, error_codes, handle_json_rpc_line, run_reader_writer,
+    TOOL_SCAN_JUNK, TOOL_SCAN_OPTIMIZATIONS, TOOL_SYSTEM_HEALTH, error_codes, handle_json_rpc_line,
+    run_reader_writer,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -89,7 +90,7 @@ async fn initialize_ping_and_notifications() {
 }
 
 #[tokio::test]
-async fn tools_list_exposes_only_five_read_only_tools() {
+async fn tools_list_exposes_only_six_read_only_tools() {
     let backend = mock_backend();
 
     let resp = rpc(
@@ -105,7 +106,7 @@ async fn tools_list_exposes_only_five_read_only_tools() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools should be an array");
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
 
     let names: HashSet<&str> = tools
         .iter()
@@ -119,14 +120,38 @@ async fn tools_list_exposes_only_five_read_only_tools() {
             TOOL_LIST_AGENTS,
             TOOL_JUNK_REPORT,
             TOOL_FIND_LARGE_FILES,
+            TOOL_SCAN_OPTIMIZATIONS,
         ])
     );
+
+    for name in &names {
+        let lower = name.to_ascii_lowercase();
+        assert!(
+            !lower.contains("apply")
+                && !lower.contains("clean")
+                && !lower.contains("reap")
+                && !lower.contains("delete")
+                && !lower.contains("shred")
+                && !lower.contains("uninstall"),
+            "read-only tools/list must never expose destructive/apply tool `{name}`"
+        );
+    }
 
     for tool in tools {
         assert!(tool["description"].as_str().is_some_and(|d| !d.is_empty()));
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     }
+
+    let scan_opt = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_SCAN_OPTIMIZATIONS)
+        .expect("scan_optimizations descriptor");
+    assert_eq!(
+        scan_opt["description"],
+        "Inspect the host for system/storage optimization recommendations with root cause, evidence, impact, and expected outcome (read-only; never applies changes)."
+    );
+    assert_eq!(scan_opt["inputSchema"]["properties"], json!({}));
 
     let find_large = tools
         .iter()
@@ -175,6 +200,33 @@ async fn tool_system_health_returns_platform_resources_and_alerts() {
     assert!(payload["resources"]["cpu_total_percent"].as_f64().is_some());
     assert!(payload["resources"]["mem_total_bytes"].as_u64().is_some());
     assert!(payload["alerts"].is_array());
+
+    let health_score = &payload["health_score"];
+    assert!(health_score.is_object(), "expected health_score object");
+    let score = health_score["score"]
+        .as_u64()
+        .expect("health_score.score should be integer");
+    assert!(score <= 100, "score must be 0..=100, got {score}");
+    assert!(
+        matches!(
+            health_score["grade"].as_str(),
+            Some("Healthy" | "Fair" | "Warning" | "Critical")
+        ),
+        "unexpected health_score.grade: {:?}",
+        health_score["grade"]
+    );
+    let factors = health_score["factors"]
+        .as_array()
+        .expect("health_score.factors should be an array");
+    assert_eq!(factors.len(), 5);
+    for factor in factors {
+        assert!(factor["name"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(factor["score"].as_u64().is_some());
+        assert!(factor["max_score"].as_u64().is_some());
+        assert!(factor["status"].as_str().is_some());
+        assert!(factor["detail"].as_str().is_some());
+    }
+    assert!(health_score["warnings"].is_array());
 }
 
 #[tokio::test]
@@ -493,7 +545,7 @@ async fn run_reader_writer_streams_newline_delimited_json_rpc() {
     assert_eq!(r2["id"], 2);
     assert_eq!(r2["result"], json!({}));
     assert_eq!(r3["id"], 3);
-    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(5));
+    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(6));
 }
 
 fn collect_tree_snapshot(
@@ -725,5 +777,155 @@ async fn tool_find_large_files_real_read_only_backend_creates_zero_files() {
     assert_eq!(
         before_snapshot, after_snapshot,
         "read-only find_large_files must create, modify, or delete 0 files/dirs"
+    );
+}
+
+#[tokio::test]
+async fn tool_scan_optimizations_returns_structured_recommendations_with_four_summary_fields() {
+    let backend = mock_backend();
+
+    let resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 90,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SCAN_OPTIMIZATIONS,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(resp["result"]["isError"], false);
+    let payload: Value = serde_json::from_str(
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid JSON optimization report");
+
+    assert!(payload["scanned_rules"].as_u64().unwrap_or(0) > 0);
+    assert!(payload["duration_ms"].as_u64().is_some());
+    let recs = payload["recommendations"]
+        .as_array()
+        .expect("recommendations array");
+    assert!(
+        !recs.is_empty(),
+        "mock backend should return optimization recommendations"
+    );
+
+    for rec in recs {
+        assert!(rec["id"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(rec["title"].as_str().is_some_and(|s| !s.is_empty()));
+        let summary = &rec["summary"];
+        assert!(
+            summary["root_cause"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "missing root_cause in {rec}"
+        );
+        assert!(
+            summary["evidence"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty()),
+            "missing evidence in {rec}"
+        );
+        assert!(
+            summary["why_it_matters"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "missing why_it_matters in {rec}"
+        );
+        assert!(
+            summary["expected_outcome"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "missing expected_outcome in {rec}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tool_scan_optimizations_real_read_only_backend_creates_zero_files() {
+    // 1. RealCoreBackend::new_read_only() works cleanly and returns a valid OptimizationReport.
+    let read_only_backend: Arc<dyn CoreBackend> =
+        Arc::new(RealCoreBackend::new_read_only().expect("construct read-only RealCoreBackend"));
+
+    let ro_resp = rpc(
+        &read_only_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 91,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SCAN_OPTIMIZATIONS,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ro_resp["result"]["isError"], false);
+    let ro_payload: Value = serde_json::from_str(
+        ro_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid JSON report from RealCoreBackend::new_read_only");
+    assert!(ro_payload["recommendations"].is_array());
+    assert!(ro_payload["scanned_rules"].as_u64().is_some());
+    assert!(ro_payload["duration_ms"].as_u64().is_some());
+
+    // 2. Isolated temp home with read-only RealCoreBackend creates 0 files or directories.
+    let tmp = TempDir::new().expect("tempdir");
+    let before_snapshot = collect_tree_snapshot(tmp.path()).expect("snapshot before");
+    assert!(before_snapshot.is_empty());
+
+    let isolated_backend: Arc<dyn CoreBackend> = Arc::new(
+        RealCoreBackend::with_context(
+            broomie_core::platform::PlatformProfile::detect(),
+            StandardPaths::for_home(tmp.path().to_path_buf()),
+            BroomieConfig::default(),
+            None,
+        )
+        .expect("construct isolated RealCoreBackend")
+        .with_read_only(true),
+    );
+
+    let iso_opt_resp = rpc(
+        &isolated_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 92,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SCAN_OPTIMIZATIONS,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(iso_opt_resp["result"]["isError"], false);
+
+    let iso_health_resp = rpc(
+        &isolated_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 93,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SYSTEM_HEALTH,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(iso_health_resp["result"]["isError"], false);
+
+    let after_snapshot = collect_tree_snapshot(tmp.path()).expect("snapshot after");
+    assert!(
+        after_snapshot.is_empty(),
+        "read-only scan_optimizations and broomie_system_health must create 0 files/dirs in temp home, found: {after_snapshot:?}"
     );
 }

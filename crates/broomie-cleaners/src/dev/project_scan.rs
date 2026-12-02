@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,15 +12,18 @@ use jwalk::WalkDirGeneric;
 use rayon::prelude::*;
 use tokio_util::sync::CancellationToken;
 
+use crate::dev::go::has_go_cache_readme_signature;
 use crate::error::CleanerError;
 use crate::fs_util::{
-    is_excluded, list_processes_blocking_safe, make_item_id, measure_path, normalize_proc_token,
-    run_blocking_scan,
+    is_excluded, is_protected_cleaner_target, list_processes_blocking_safe, make_item_id,
+    measure_path, normalize_proc_token, run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, CleanerProgress,
     ProjectActivityStatus, RiskLevel, ScanContext,
 };
+
+const CACHEDIR_TAG_PREFIX: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
 const PRUNED_DIRS: &[&str] = &[
     ".git",
@@ -55,6 +59,15 @@ const PRUNED_DIRS: &[&str] = &[
     ".pytest_cache",
     ".mypy_cache",
     ".ruff_cache",
+    ".moon",
+    ".zig-cache",
+    "zig-out",
+    ".terragrunt-cache",
+    ".dart_tool",
+    ".angular",
+    ".svelte-kit",
+    ".astro",
+    ".gocache",
 ];
 
 const BUILD_PROCESS_NAMES: &[&str] = &[
@@ -74,6 +87,8 @@ const BUILD_PROCESS_NAMES: &[&str] = &[
     "tsc",
     "esbuild",
     "webpack",
+    "moon",
+    "ng",
     "python",
     "python3",
     "pytest",
@@ -93,6 +108,11 @@ const BUILD_PROCESS_NAMES: &[&str] = &[
     "php",
     "go",
     "gopls",
+    "zig",
+    "dart",
+    "flutter",
+    "terragrunt",
+    "terraform",
     "ccache",
     "clang",
     "gcc",
@@ -183,7 +203,23 @@ impl CleanerModule for HomeProjectScanner {
         let cancel_bg = cancel.clone();
 
         run_blocking_scan(move || {
-            let artifacts = collect_project_artifacts(&scan_root, &excludes, &cancel_bg)?;
+            let mut artifacts = collect_project_artifacts(&scan_root, &excludes, &cancel_bg)?;
+
+            for wt_rel in [".claude/worktrees", ".codex/worktrees"] {
+                if cancel_bg.is_cancelled() {
+                    return Err(CleanerError::Cancelled);
+                }
+                let wt_root = scan_root.join(wt_rel);
+                if wt_root.is_dir() && !is_excluded(&wt_root, &excludes) {
+                    artifacts.extend(collect_project_artifacts(&wt_root, &excludes, &cancel_bg)?);
+                }
+            }
+
+            let mut seen_artifacts = HashSet::new();
+            artifacts.retain(|a| {
+                !is_protected_cleaner_target(&a.artifact_path)
+                    && seen_artifacts.insert(a.artifact_path.clone())
+            });
 
             if cancel_bg.is_cancelled() {
                 return Err(CleanerError::Cancelled);
@@ -336,6 +372,10 @@ fn collect_project_artifacts(
             let mut has_jvm = false;
             let mut has_composer = false;
             let mut has_csproj = false;
+            let mut has_zig = false;
+            let mut has_dart = false;
+            let mut has_angular = false;
+            let mut has_cachedir_tag = false;
             let mut manifests = Vec::new();
 
             for child in children.iter().flatten() {
@@ -362,6 +402,24 @@ fn collect_project_artifacts(
                             has_composer = true;
                             manifests.push(child.path());
                         }
+                        "build.zig" | "build.zig.zon" => {
+                            has_zig = true;
+                            manifests.push(child.path());
+                        }
+                        "pubspec.yaml" => {
+                            has_dart = true;
+                            manifests.push(child.path());
+                        }
+                        "terragrunt.hcl" => {
+                            manifests.push(child.path());
+                        }
+                        "angular.json" => {
+                            has_angular = true;
+                            manifests.push(child.path());
+                        }
+                        "CACHEDIR.TAG" => {
+                            has_cachedir_tag = true;
+                        }
                         other if other.ends_with(".csproj") => {
                             has_csproj = true;
                             manifests.push(child.path());
@@ -369,6 +427,25 @@ fn collect_project_artifacts(
                         _ => {}
                     }
                 }
+            }
+
+            if dir_path != root_owned
+                && has_cachedir_tag
+                && !is_protected_cleaner_target(dir_path)
+                && is_valid_cachedir_tag(&dir_path.join("CACHEDIR.TAG"))
+            {
+                if let Ok(mut guard) = collected_cb.lock() {
+                    guard.push(DetectedArtifact {
+                        project_dir: dir_path.parent().unwrap_or(&root_owned).to_path_buf(),
+                        artifact_path: dir_path.to_path_buf(),
+                        label: "Standard Cache Directory (CACHEDIR.TAG)".to_string(),
+                        manifest_paths: manifests,
+                    });
+                }
+                for child in children.iter_mut().flatten() {
+                    child.read_children = None;
+                }
+                return;
             }
 
             if has_python && python_root_state.is_none() {
@@ -382,26 +459,57 @@ fn collect_project_artifacts(
                     continue;
                 }
                 let child_path = child.path();
-                if is_excluded(&child_path, &excludes_owned) {
+                if is_excluded(&child_path, &excludes_owned)
+                    || is_protected_cleaner_target(&child_path)
+                {
                     child.read_children = None;
                     continue;
                 }
 
                 let name = child.file_name().to_string_lossy().into_owned();
                 let mut artifact_label: Option<&'static str> = None;
+                let mut artifact_path_override: Option<PathBuf> = None;
                 let mut artifact_project_dir = dir_path.to_path_buf();
 
                 if has_cargo && name == "target" {
                     artifact_label = Some("Rust target");
                 } else if has_node
-                    && matches!(name.as_str(), "node_modules" | ".next" | ".turbo" | ".vite")
+                    && matches!(
+                        name.as_str(),
+                        "node_modules" | ".next" | ".turbo" | ".vite" | ".svelte-kit" | ".astro"
+                    )
                 {
                     artifact_label = Some(match name.as_str() {
                         "node_modules" => "Node dependencies",
                         ".next" => "Next.js build cache",
                         ".turbo" => "Turborepo cache",
+                        ".svelte-kit" => "SvelteKit build cache",
+                        ".astro" => "Astro build cache",
                         _ => "Vite cache",
                     });
+                } else if (has_node || has_angular)
+                    && name == ".angular"
+                    && child_path.join("cache").is_dir()
+                {
+                    artifact_label = Some("Angular CLI cache");
+                    artifact_path_override = Some(child_path.join("cache"));
+                } else if name == ".moon" && child_path.join("cache").is_dir() {
+                    artifact_label = Some("Moonrepo build cache");
+                    artifact_path_override = Some(child_path.join("cache"));
+                } else if has_zig && matches!(name.as_str(), ".zig-cache" | "zig-out") {
+                    artifact_label = Some(if name == ".zig-cache" {
+                        "Zig build cache"
+                    } else {
+                        "Zig build output"
+                    });
+                } else if has_dart && name == ".dart_tool" {
+                    artifact_label = Some("Dart/Flutter tool cache");
+                } else if name == ".terragrunt-cache" {
+                    artifact_label = Some("Terragrunt cache");
+                } else if (name == ".gocache" || name == "gocache")
+                    && has_go_cache_readme_signature(&child_path)
+                {
+                    artifact_label = Some("Go build cache");
                 } else if has_python
                     && matches!(
                         name.as_str(),
@@ -420,12 +528,23 @@ fn collect_project_artifacts(
                     artifact_label = Some("Composer vendor");
                 } else if has_csproj && matches!(name.as_str(), "bin" | "obj") {
                     artifact_label = Some(".NET build output");
+                } else if name.starts_with('.')
+                    && !PRUNED_DIRS.contains(&name.as_str())
+                    && !matches!(
+                        name.as_str(),
+                        ".claude" | ".codex" | ".gemini" | ".vscode" | ".idea" | ".cursor"
+                    )
+                    && child_path.join("CACHEDIR.TAG").is_file()
+                    && is_valid_cachedir_tag(&child_path.join("CACHEDIR.TAG"))
+                {
+                    artifact_label = Some("Standard Cache Directory (CACHEDIR.TAG)");
                 }
 
                 if let Some(label) = artifact_label {
+                    let target_path = artifact_path_override.unwrap_or(child_path);
                     local_detected.push(DetectedArtifact {
                         project_dir: artifact_project_dir,
-                        artifact_path: child_path,
+                        artifact_path: target_path,
                         label: label.to_string(),
                         manifest_paths: manifests.clone(),
                     });
@@ -471,6 +590,18 @@ fn should_prune_dir(path: &Path, name: &str) -> bool {
     PRUNED_DIRS.contains(&name)
 }
 
+/// Validates the standard `CACHEDIR.TAG` signature (`Signature: 8a477f597d28d172789f06886806bc55`).
+pub fn is_valid_cachedir_tag(tag_path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(tag_path) else {
+        return false;
+    };
+    let mut buf = [0u8; 64];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    buf[..n].starts_with(CACHEDIR_TAG_PREFIX)
+}
+
 fn is_workspace_root_dir(dir: &Path) -> bool {
     const WORKSPACE_MANIFESTS: &[&str] = &[
         "Cargo.toml",
@@ -483,6 +614,11 @@ fn is_workspace_root_dir(dir: &Path) -> bool {
         "pom.xml",
         "build.gradle",
         "build.gradle.kts",
+        "build.zig",
+        "build.zig.zon",
+        "pubspec.yaml",
+        "terragrunt.hcl",
+        "angular.json",
     ];
     WORKSPACE_MANIFESTS.iter().any(|m| dir.join(m).is_file())
 }

@@ -7,18 +7,18 @@ use tokio_util::sync::CancellationToken;
 
 use crate::dev::{
     AiDevCleaner, DockerDevCleaner, GoDevCleaner, HomeProjectScanner, JvmMobileDevCleaner,
-    NodeDevCleaner, OtherLangsDevCleaner, PythonDevCleaner, RustDevCleaner,
+    MiseDevCleaner, NodeDevCleaner, OtherLangsDevCleaner, PythonDevCleaner, RustDevCleaner,
 };
 use crate::error::CleanerError;
 use crate::privacy::{BrowserPrivacyCleaner, SqliteVacuumCleaner};
 use crate::rule_engine::{RuleCleaner, load_rules};
-use crate::system::CommonSystemCleaner;
 #[cfg(target_os = "linux")]
 use crate::system::LinuxSystemCleaner;
 #[cfg(target_os = "macos")]
 use crate::system::MacosSystemCleaner;
 #[cfg(target_os = "windows")]
 use crate::system::WindowsSystemCleaner;
+use crate::system::{CommonSystemCleaner, InstallerCleaner};
 use crate::traits::{CleanItem, CleanerModule, ScanContext, ScanFilter};
 
 /// Registry of built-in and rule-driven [`CleanerModule`] implementations.
@@ -47,6 +47,7 @@ impl CleanerRegistry {
 
         // System cleaners (compile-time OS gating + runtime PlatformProfile filtering).
         registry.register(Arc::new(CommonSystemCleaner));
+        registry.register(Arc::new(InstallerCleaner));
         #[cfg(target_os = "linux")]
         registry.register(Arc::new(LinuxSystemCleaner));
         #[cfg(target_os = "macos")]
@@ -61,6 +62,7 @@ impl CleanerRegistry {
         registry.register(Arc::new(PythonDevCleaner));
         registry.register(Arc::new(DockerDevCleaner));
         registry.register(Arc::new(JvmMobileDevCleaner));
+        registry.register(Arc::new(MiseDevCleaner));
         registry.register(Arc::new(OtherLangsDevCleaner));
         registry.register(Arc::new(AiDevCleaner));
 

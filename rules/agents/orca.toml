@@ -1,0 +1,16 @@
+id = "agent.orca"
+name = "Orca Agent Caches"
+description = "Orca AppImage and runtime cache artifacts"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["orca", "orca-agent"]
+
+[[targets]]
+label = "Orca AppImage Cache"
+paths = [
+  "~/.cache/orca/appimage",
+  "$XDG_CACHE_HOME/orca/appimage",
+  "~/Library/Caches/orca/appimage",
+]
+risk = "Safe"

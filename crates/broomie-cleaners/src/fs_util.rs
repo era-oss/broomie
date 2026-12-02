@@ -203,6 +203,117 @@ pub fn has_glob_meta(s: &str) -> bool {
     s.contains('*') || s.contains('?') || s.contains('[')
 }
 
+/// Checks whether `program` exists as an executable in `PATH`.
+pub fn is_program_in_path(program: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let full = dir.join(program);
+        if is_executable_file(&full) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            for ext in [".exe", ".cmd", ".bat"] {
+                if dir.join(format!("{program}{ext}")).is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Returns `true` if `path` falls inside a high-risk protected path that cleaners must never
+/// target (Yarn Berry, Jupyter runtime, Homebrew api/bootsnap, AI session/memory/plugin state,
+/// browser MV3 Extension Settings / Service Worker ScriptCache & Database, or EDR/MDM caches).
+pub fn is_protected_cleaner_target(path: &Path) -> bool {
+    let norm = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return false;
+    }
+
+    const PROTECTED_CHAINS: &[&[&str]] = &[
+        &[".yarn", "berry"],
+        &[".jupyter", "runtime"],
+        &["homebrew", "api"],
+        &["homebrew", "bootsnap"],
+        &[".claude", "projects"],
+        &[".claude", "plans"],
+        &[".claude", "tasks"],
+        &[".claude", "plugins"],
+        &[".claude", "skills"],
+        &[".codex", "sessions"],
+        &[".codex", "sqlite"],
+        &[".codex", "memories"],
+        &["devin", "cli"],
+        &[".gemini", "antigravity-cli"],
+        &["service worker", "scriptcache"],
+        &["service worker", "database"],
+    ];
+
+    if PROTECTED_CHAINS
+        .iter()
+        .any(|chain| has_segment_chain(&segs, chain))
+    {
+        return true;
+    }
+
+    for seg in &segs {
+        if *seg == "extension settings"
+            || seg.contains("extension settings")
+            || seg.contains("dev.orbstack")
+            || *seg == "com.apple.e5rt.e5bundlecache"
+            || *seg == "crowdstrike"
+            || *seg == "sentinelone"
+            || *seg == "jamf"
+            || *seg == "eset"
+            || *seg == "globalprotect"
+            || *seg == "cisco"
+            || seg.starts_with("com.crowdstrike.")
+            || seg.starts_with("com.sentinelone.")
+            || seg.starts_with("com.jamf.")
+            || seg.starts_with("com.eset.")
+            || seg.starts_with("com.paloaltonetworks.")
+            || seg.starts_with("com.cisco.")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn has_segment_chain(segs: &[&str], chain: &[&str]) -> bool {
+    if chain.is_empty() || segs.len() < chain.len() {
+        return false;
+    }
+    segs.windows(chain.len()).any(|w| w == chain)
+}
+
 /// Returns `true` if `path` matches any user-configured exclude pattern or path prefix.
 pub fn is_excluded(path: &Path, excludes: &[String]) -> bool {
     let case_insensitive = cfg!(any(target_os = "windows", target_os = "macos"));

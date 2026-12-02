@@ -1,6 +1,8 @@
 pub mod agents;
 pub mod analyze;
 pub mod doctor;
+pub mod history;
+pub mod optimize;
 pub mod radar;
 pub mod scan_clean;
 pub mod tools;
@@ -429,6 +431,10 @@ pub async fn execute_cli_with_policies(
         Some(Commands::Radar(args)) => radar::run_radar(args, &backend, out).await,
         Some(Commands::Startup(args)) => tools::run_startup(args, &backend, out).await,
         Some(Commands::Uninstall(args)) => tools::run_uninstall(args, &backend, confirm, out).await,
+        Some(Commands::Optimize(args)) => {
+            optimize::run(args, &backend, confirm, password, out).await
+        }
+        Some(Commands::History(args)) => history::run(args, &backend, out).await,
     }
 }
 

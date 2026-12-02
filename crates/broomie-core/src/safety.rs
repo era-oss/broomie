@@ -23,9 +23,9 @@ use crate::events::{CleanItemOutcome, CleanSummary};
 
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(300);
-const ELEVATION_VALIDATE_TIMEOUT: Duration = Duration::from_secs(30);
-const ELEVATION_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const ELEVATION_VALIDATE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const ELEVATION_TIMEOUT: Duration = Duration::from_secs(300);
 
 const UNIX_PROTECTED_PREFIXES: &[&str] = &[
     "/bin", "/sbin", "/usr", "/etc", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/System",
@@ -1282,13 +1282,28 @@ fn execute_cli_command(
     path: &Path,
     cancel: &CancellationToken,
 ) -> Result<(), BroomieError> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|source| {
+    run_bounded_cli_command(program, args, DEFAULT_CLI_TIMEOUT, Some(path), cancel).map(|_| ())
+}
+
+pub(crate) fn run_bounded_cli_command(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    error_path: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Result<String, BroomieError> {
+    if cancel.is_cancelled() {
+        return Err(BroomieError::Cancelled);
+    }
+    if program.is_empty() || program.contains('\0') || args.iter().any(|a| a.contains('\0')) {
+        return Err(BroomieError::CommandFailed {
+            program: program.to_string(),
+            reason: "invalid command or NUL byte in argument".to_string(),
+        });
+    }
+
+    let io_err = |source: std::io::Error| {
+        if let Some(path) = error_path {
             BroomieError::Other(
                 SafetyError::Io {
                     path: path.to_path_buf(),
@@ -1296,7 +1311,21 @@ fn execute_cli_command(
                 }
                 .to_string(),
             )
-        })?;
+        } else {
+            BroomieError::CommandFailed {
+                program: program.to_string(),
+                reason: source.to_string(),
+            }
+        }
+    };
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(io_err)?;
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -1327,24 +1356,18 @@ fn execute_cli_command(
                 terminate_child(&mut child);
                 break Err(BroomieError::Cancelled);
             }
-            if started.elapsed() >= DEFAULT_CLI_TIMEOUT {
+            if started.elapsed() >= timeout {
                 terminate_child(&mut child);
                 break Err(BroomieError::CommandFailed {
                     program: program.to_string(),
-                    reason: format!("timed out after {}s", DEFAULT_CLI_TIMEOUT.as_secs()),
+                    reason: format!("timed out after {}s", timeout.as_secs()),
                 });
             }
             match child.try_wait() {
                 Ok(Some(st)) => break Ok(st),
                 Ok(None) => std::thread::sleep(Duration::from_millis(50)),
                 Err(source) => {
-                    break Err(BroomieError::Other(
-                        SafetyError::Io {
-                            path: path.to_path_buf(),
-                            source,
-                        }
-                        .to_string(),
-                    ));
+                    break Err(io_err(source));
                 }
             }
         };
@@ -1355,11 +1378,11 @@ fn execute_cli_command(
     });
 
     let status = status?;
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     if status.success() {
-        Ok(())
+        Ok(stdout)
     } else {
         let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-        let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
         let reason = if !stderr.is_empty() {
             stderr
         } else if !stdout.is_empty() {

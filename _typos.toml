@@ -4,3 +4,4 @@ extend-exclude = ["target/**"]
 [default.extend-words]
 ratatui = "ratatui"
 Ratatui = "Ratatui"
+thay = "thay"

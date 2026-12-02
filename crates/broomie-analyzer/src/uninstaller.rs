@@ -74,6 +74,33 @@ pub struct AppRemnant {
     pub kind: RemnantKind,
 }
 
+impl AppRemnant {
+    /// Returns `true` if this remnant resides in a system-scoped location (e.g. `/Library/LaunchDaemons`).
+    pub fn is_system_scoped(&self) -> bool {
+        is_system_scoped_path(&self.path)
+    }
+}
+
+impl InstalledApp {
+    /// Returns an official-uninstaller warning if this app is vendor-managed security/MDM software.
+    pub fn official_uninstaller_warning(&self) -> Option<&'static str> {
+        official_uninstaller_warning(&self.name, Some(&self.identifier))
+    }
+}
+
+/// A reference to an uninstalled application found inside a shell or AI config file.
+///
+/// Intentionally omits raw line contents so secrets or tokens in config files are never exposed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigReference {
+    /// Path to the config file containing the reference.
+    pub file: PathBuf,
+    /// 1-based line number where the token matched.
+    pub line: usize,
+    /// The matched application token (never the raw line content).
+    pub matched_token: String,
+}
+
 /// Lists installed applications on the host platform.
 pub fn list_installed_apps(
     profile: &PlatformProfile,
@@ -836,7 +863,758 @@ fn is_system_or_self_entry(name: &str) -> bool {
             | "gnupg"
             | "ssh"
             | "git"
+            | ".ds_store"
+            | ".localized"
     ) || lower.starts_with("com.apple.")
+        || lower.starts_with("group.com.apple.")
+        || lower.contains(".com.apple.")
+}
+
+/// Returns `true` if `path` resides in a system-scoped location (such as macOS
+/// `/Library/LaunchDaemons`, `/Library/PrivilegedHelperTools`, `/Library/LaunchAgents`,
+/// or `/private/var/db/receipts`).
+pub fn is_system_scoped_path(path: &Path) -> bool {
+    const SYSTEM_PREFIXES: &[&str] = &[
+        "/Library/LaunchDaemons",
+        "/Library/PrivilegedHelperTools",
+        "/Library/LaunchAgents",
+        "/private/var/db/receipts",
+        "/Library/",
+    ];
+    SYSTEM_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
+fn strip_bundle_entry_suffix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for suffix in [
+        ".savedState",
+        ".savedstate",
+        ".binarycookies",
+        ".plist",
+        ".app",
+        ".desktop",
+        ".exe",
+        ".bom",
+    ] {
+        if let Some(prefix) = trimmed.strip_suffix(suffix) {
+            return prefix;
+        }
+        // Case-insensitive suffix strip for mixed-case extensions.
+        if trimmed.len() > suffix.len() {
+            let split_at = trimmed.len() - suffix.len();
+            if trimmed.is_char_boundary(split_at)
+                && trimmed[split_at..].eq_ignore_ascii_case(suffix)
+            {
+                return &trimmed[..split_at];
+            }
+        }
+    }
+    trimmed
+}
+
+/// Strict dot-boundary matcher for macOS bundle IDs and `Group Containers` entries.
+///
+/// Ensures `com.foo.bar` matches `com.foo.bar`, `group.com.foo.bar`, `TEAMID.com.foo.bar`,
+/// and `com.foo.bar.shared`, while NEVER matching `com.foo.barbaz` or `group.com.foo.barbaz`.
+pub fn matches_bundle_id_dot_boundary(entry_name: &str, bundle_id: &str) -> bool {
+    let entry_clean = strip_bundle_entry_suffix(entry_name).to_ascii_lowercase();
+    let bid_clean = strip_bundle_entry_suffix(bundle_id).to_ascii_lowercase();
+
+    let entry_parts: Vec<&str> = entry_clean.split('.').filter(|s| !s.is_empty()).collect();
+    let bid_parts: Vec<&str> = bid_clean.split('.').filter(|s| !s.is_empty()).collect();
+
+    if entry_parts.is_empty() || bid_parts.is_empty() {
+        return false;
+    }
+    if bid_parts.len() == 1 && bid_parts[0].len() < 2 {
+        return false;
+    }
+
+    entry_parts
+        .windows(bid_parts.len())
+        .any(|win| win == bid_parts.as_slice())
+}
+
+const CHANNEL_SUFFIXES: &[&str] = &[
+    "nightly",
+    "beta",
+    "alpha",
+    "canary",
+    "dev",
+    "insiders",
+    "insider",
+    "preview",
+    "rc",
+    "esr",
+    "next",
+    "edge",
+    "ptb",
+    "staging",
+    "unstable",
+    "snapshot",
+    "techpreview",
+];
+
+fn extract_channel_and_base(raw: &str) -> (String, Vec<String>) {
+    let cleaned = strip_bundle_entry_suffix(raw).to_ascii_lowercase();
+    let mut channels = Vec::new();
+    let mut base_parts = Vec::new();
+
+    for part in cleaned.split(['.', '-', '_', ' ']) {
+        let norm: String = part.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if norm.is_empty() {
+            continue;
+        }
+        if CHANNEL_SUFFIXES.contains(&norm.as_str()) {
+            if !channels.contains(&norm) {
+                channels.push(norm);
+            }
+            continue;
+        }
+
+        // Also handle concatenated channel suffixes like `VSCodeInsiders`.
+        let mut stripped_part = norm.clone();
+        for &ch in CHANNEL_SUFFIXES {
+            if stripped_part.len() > ch.len() + 1
+                && let Some(prefix) = stripped_part.strip_suffix(ch)
+            {
+                stripped_part = prefix.to_string();
+                let ch_str = ch.to_string();
+                if !channels.contains(&ch_str) {
+                    channels.push(ch_str);
+                }
+                break;
+            }
+        }
+        base_parts.push(stripped_part);
+    }
+
+    (base_parts.concat(), channels)
+}
+
+fn strip_trailing_channel_from_bundle_id(bundle_id: &str) -> String {
+    let cleaned = strip_bundle_entry_suffix(bundle_id).to_ascii_lowercase();
+    let parts: Vec<&str> = cleaned.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 3
+        && let Some(&last) = parts.last()
+        && CHANNEL_SUFFIXES.contains(&last)
+    {
+        return parts[..parts.len() - 1].join(".");
+    }
+    cleaned
+}
+
+fn bundle_ids_share_product_prefix(a: &str, b: &str) -> bool {
+    let a_clean = strip_trailing_channel_from_bundle_id(a);
+    let b_clean = strip_trailing_channel_from_bundle_id(b);
+    let a_parts: Vec<&str> = a_clean.split('.').filter(|s| !s.is_empty()).collect();
+    let b_parts: Vec<&str> = b_clean.split('.').filter(|s| !s.is_empty()).collect();
+    if a_parts.len() < 2 || b_parts.len() < 2 {
+        return false;
+    }
+
+    if a_clean == b_clean {
+        return true;
+    }
+
+    let common = a_parts
+        .iter()
+        .zip(b_parts.iter())
+        .take_while(|(x, y)| x == y)
+        .count();
+    if common >= 3 {
+        return true;
+    }
+    if common >= 2 {
+        let a_last = a_parts.last().copied().unwrap_or_default();
+        let b_last = b_parts.last().copied().unwrap_or_default();
+        let (a_base, _) = extract_channel_and_base(a_last);
+        let (b_base, _) = extract_channel_and_base(b_last);
+        if a_base == b_base && a_base.len() >= 2 {
+            return true;
+        }
+        // Handle e.g. `org.mozilla.nightly` vs `org.mozilla.firefox` where one segment is a channel.
+        if CHANNEL_SUFFIXES.contains(&a_last) || CHANNEL_SUFFIXES.contains(&b_last) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_target_installed_app(app: &InstalledApp, filter_raw: &str, filter_norm: &str) -> bool {
+    if app.identifier.eq_ignore_ascii_case(filter_raw) || app.name.eq_ignore_ascii_case(filter_raw)
+    {
+        return true;
+    }
+    if normalize_token(&app.identifier) == filter_norm || normalize_token(&app.name) == filter_norm
+    {
+        return true;
+    }
+    app.install_path
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| {
+            stem.eq_ignore_ascii_case(filter_raw) || normalize_token(stem) == filter_norm
+        })
+}
+
+fn entry_matches_installed_dot_boundary(raw_name: &str, app: &InstalledApp) -> bool {
+    if matches_bundle_id_dot_boundary(raw_name, &app.identifier) {
+        return true;
+    }
+    if !app.identifier.contains('.') && matches_bundle_id_dot_boundary(raw_name, &app.name) {
+        return true;
+    }
+    false
+}
+
+fn is_protected_by_installed_sibling(
+    raw_name: &str,
+    dot_boundary_only: bool,
+    filter_raw: &str,
+    filter_norm: &str,
+    installed: &[InstalledApp],
+) -> bool {
+    let mut target_channels: HashSet<String> = HashSet::new();
+    let (filter_base, filter_ch) = extract_channel_and_base(filter_raw);
+    target_channels.extend(filter_ch);
+
+    let mut target_bundle_ids: Vec<String> = Vec::new();
+    if filter_raw.contains('.') {
+        target_bundle_ids.push(filter_raw.to_string());
+    }
+
+    let mut other_apps: Vec<&InstalledApp> = Vec::new();
+    for app in installed {
+        if is_target_installed_app(app, filter_raw, filter_norm) {
+            let (_, ch) = extract_channel_and_base(&app.name);
+            target_channels.extend(ch);
+            let (_, ch_id) = extract_channel_and_base(&app.identifier);
+            target_channels.extend(ch_id);
+            if app.identifier.contains('.') {
+                target_bundle_ids.push(app.identifier.clone());
+            }
+        } else {
+            other_apps.push(app);
+        }
+    }
+
+    let (entry_base, entry_channels) = extract_channel_and_base(raw_name);
+
+    for other in other_apps {
+        let (other_name_base, other_name_ch) = extract_channel_and_base(&other.name);
+        let (other_id_base, other_id_ch) = extract_channel_and_base(&other.identifier);
+
+        let mut other_channels: HashSet<String> = HashSet::new();
+        other_channels.extend(other_name_ch);
+        other_channels.extend(other_id_ch);
+
+        let same_base_product = (!filter_base.is_empty() && filter_base == other_name_base)
+            || (!filter_base.is_empty() && filter_base == other_id_base);
+        let shared_bundle_prefix = target_bundle_ids
+            .iter()
+            .any(|tbid| bundle_ids_share_product_prefix(tbid, &other.identifier));
+        let is_sibling = same_base_product || shared_bundle_prefix;
+
+        if !is_sibling {
+            continue;
+        }
+
+        let entry_has_target_only_channel = entry_channels
+            .iter()
+            .any(|ch| target_channels.contains(ch) && !other_channels.contains(ch));
+        if entry_has_target_only_channel {
+            continue;
+        }
+
+        let entry_has_other_only_channel = entry_channels
+            .iter()
+            .any(|ch| other_channels.contains(ch) && !target_channels.contains(ch));
+        if entry_has_other_only_channel {
+            return true;
+        }
+
+        let matches_other = if dot_boundary_only {
+            entry_matches_installed_dot_boundary(raw_name, other)
+        } else {
+            let other_name_raw = other.name.to_ascii_lowercase();
+            let other_name_norm = normalize_token(&other.name);
+            let other_id_raw = other.identifier.to_ascii_lowercase();
+            let other_id_norm = normalize_token(&other.identifier);
+            matches_app_filter(raw_name, &other_name_raw, &other_name_norm)
+                || matches_app_filter(raw_name, &other_id_raw, &other_id_norm)
+                || (!other_name_base.is_empty() && entry_base == other_name_base)
+        };
+
+        if matches_other {
+            // If target has a channel qualifier (e.g. `App Beta`) and entry lacks it
+            // (e.g. `App`, `com.acme.app`, `group.com.acme.app`), protect the shared/sibling data.
+            // Also protect if target and sibling are in different channels or share base data.
+            let target_has_exclusive_channel = target_channels
+                .iter()
+                .any(|ch| !other_channels.contains(ch));
+            if target_has_exclusive_channel || other_channels.is_empty() {
+                return true;
+            }
+        }
+
+        // Also protect shared group containers like `group.com.acme.shared` when siblings share prefix.
+        if dot_boundary_only
+            && target_bundle_ids.iter().any(|tbid| {
+                let prefix = strip_trailing_channel_from_bundle_id(tbid);
+                let parts: Vec<&str> = prefix.split('.').collect();
+                parts.len() >= 2
+                    && matches_bundle_id_dot_boundary(raw_name, &parts[..2].join("."))
+                    && !target_bundle_ids
+                        .iter()
+                        .any(|exact| matches_bundle_id_dot_boundary(raw_name, exact))
+            })
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Returns a warning if the application is vendor-managed security, EDR, or MDM software that
+/// should be removed using the vendor's official uninstaller rather than manual file deletion.
+pub fn official_uninstaller_warning(
+    app_name: &str,
+    bundle_id: Option<&str>,
+) -> Option<&'static str> {
+    let name_lower = app_name.to_ascii_lowercase();
+    let bid_lower = bundle_id.unwrap_or_default().to_ascii_lowercase();
+
+    let name_words: Vec<&str> = name_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has_word = |w: &str| name_words.contains(&w);
+    let has_phrase = |p: &str| name_lower.contains(p);
+    let has_bid_prefix = |p: &str| bid_lower.starts_with(p) || bid_lower.contains(p);
+
+    if has_phrase("crowdstrike")
+        || has_bid_prefix("com.crowdstrike.")
+        || (has_word("falcon") && (has_phrase("sensor") || has_bid_prefix("crowdstrike")))
+    {
+        return Some(
+            "CrowdStrike Falcon uses tamper-protected system extensions and MDM profiles; use CrowdStrike's official uninstaller or removal token instead of manual removal.",
+        );
+    }
+    if has_phrase("sentinelone")
+        || has_phrase("sentinelagent")
+        || has_bid_prefix("com.sentinelone.")
+    {
+        return Some(
+            "SentinelOne Endpoint Protection is tamper-protected; use the SentinelOne management console or official uninstaller instead of manual removal.",
+        );
+    }
+    if has_word("jamf")
+        || has_phrase("jamfpro")
+        || has_phrase("jamfconnect")
+        || has_phrase("jamfprotect")
+        || has_bid_prefix("com.jamf.")
+    {
+        return Some(
+            "Jamf MDM/security software is device-managed; use Jamf Pro or the official Jamf uninstaller (`jamf removeFramework`) instead of manual removal.",
+        );
+    }
+    if has_word("eset") || has_bid_prefix("com.eset.") {
+        return Some(
+            "ESET security software installs system extensions and background daemons; use ESET's official uninstaller instead of manual removal.",
+        );
+    }
+    if has_phrase("globalprotect") || has_bid_prefix("com.paloaltonetworks.") {
+        return Some(
+            "Palo Alto GlobalProtect installs network extensions and launch daemons; use the official GlobalProtect installer/uninstaller instead of manual removal.",
+        );
+    }
+    if has_phrase("cisco secure") || has_phrase("anyconnect") || has_bid_prefix("com.cisco.") {
+        return Some(
+            "Cisco Secure / AnyConnect installs network and endpoint extensions; use Cisco's official uninstaller instead of manual removal.",
+        );
+    }
+    if has_phrase("malwarebytes") || has_bid_prefix("com.malwarebytes.") {
+        return Some(
+            "Malwarebytes runs privileged protection services; use Malwarebytes' built-in or official uninstaller instead of manual removal.",
+        );
+    }
+    if has_phrase("little snitch")
+        || has_phrase("littlesnitch")
+        || has_bid_prefix("at.obdev.littlesnitch")
+    {
+        return Some(
+            "Little Snitch uses a macOS Network Extension and system daemon; use the official Little Snitch uninstaller instead of manual removal.",
+        );
+    }
+    if has_word("kandji") || has_bid_prefix("io.kandji.") {
+        return Some(
+            "Kandji MDM agent is device-managed; remove via Kandji MDM instead of manual removal.",
+        );
+    }
+    if has_word("mosyle") || has_bid_prefix("com.mosyle.") {
+        return Some(
+            "Mosyle MDM agent is device-managed; remove via Mosyle MDM instead of manual removal.",
+        );
+    }
+    if has_phrase("carbon black")
+        || has_phrase("carbonblack")
+        || has_bid_prefix("com.vmware.carbonblack")
+        || has_bid_prefix("com.carbonblack.")
+    {
+        return Some(
+            "Carbon Black EDR is tamper-protected; use VMware Carbon Black's official uninstaller instead of manual removal.",
+        );
+    }
+    if has_phrase("microsoft defender")
+        || has_bid_prefix("com.microsoft.wdav")
+        || has_bid_prefix("com.microsoft.intune")
+    {
+        return Some(
+            "Microsoft Defender / Intune installs privileged security extensions; use the vendor's official uninstaller or MDM removal instead of manual removal.",
+        );
+    }
+    if has_word("sophos") || has_bid_prefix("com.sophos.") {
+        return Some(
+            "Sophos security software uses tamper protection and system extensions; use the official Sophos Removal Tool instead of manual removal.",
+        );
+    }
+    if has_word("symantec") || has_bid_prefix("com.symantec.") {
+        return Some(
+            "Symantec Endpoint Protection installs kernel/system extensions; use Symantec's official uninstaller instead of manual removal.",
+        );
+    }
+    if has_word("mcafee") || has_word("trellix") || has_bid_prefix("com.mcafee.") {
+        return Some(
+            "Trellix / McAfee security software uses privileged daemons; use the vendor's official uninstaller instead of manual removal.",
+        );
+    }
+    if has_word("bitdefender") || has_bid_prefix("com.bitdefender.") {
+        return Some(
+            "Bitdefender installs privileged security services; use the official Bitdefender uninstaller instead of manual removal.",
+        );
+    }
+    if has_word("zscaler") || has_bid_prefix("com.zscaler.") {
+        return Some(
+            "Zscaler Client Connector uses network extensions and enterprise policy locks; use Zscaler's official uninstaller instead of manual removal.",
+        );
+    }
+
+    None
+}
+
+const CONFIG_SCAN_REL_PATHS: &[&str] = &[
+    ".zshrc",
+    ".bashrc",
+    ".profile",
+    ".config/fish/config.fish",
+    ".claude/settings.json",
+    ".codex/config.toml",
+    ".cursor/mcp.json",
+    ".gemini/settings.json",
+];
+
+const MAX_CONFIG_SCAN_BYTES: u64 = 512 * 1024;
+
+fn contains_token_with_boundaries(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = haystack_lower[offset..].find(needle_lower) {
+        let start = offset + pos;
+        let end = start + needle_lower.len();
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+/// Scans common shell and AI config files under `home` for references to uninstalled `app_tokens`.
+///
+/// Reads at most 512 KiB per file and reports only `(file, line, matched_token)` without
+/// exposing raw line contents or secrets.
+pub fn scan_config_references(home: &Path, app_tokens: &[String]) -> Vec<ConfigReference> {
+    use std::io::Read;
+
+    let mut clean_tokens: Vec<(String, String)> = Vec::new();
+    let mut seen_lower = HashSet::new();
+    for tok in app_tokens {
+        let trimmed = tok.trim();
+        if trimmed.len() < 2 {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if seen_lower.insert(lower.clone()) {
+            clean_tokens.push((trimmed.to_string(), lower));
+        }
+    }
+    if clean_tokens.is_empty() {
+        return Vec::new();
+    }
+    // Prefer more specific (longer) tokens if multiple match on the same line.
+    clean_tokens.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.1.cmp(&b.1)));
+
+    let mut refs = Vec::new();
+    for rel in CONFIG_SCAN_REL_PATHS {
+        let file_path = home.join(rel);
+        let Ok(file) = std::fs::File::open(&file_path) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_CONFIG_SCAN_BYTES)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            continue;
+        }
+        let content = String::from_utf8_lossy(&buf);
+
+        for (idx, line_text) in content.lines().enumerate() {
+            let line_lower = line_text.to_ascii_lowercase();
+            for (orig_token, lower_token) in &clean_tokens {
+                if contains_token_with_boundaries(&line_lower, lower_token) {
+                    refs.push(ConfigReference {
+                        file: file_path.clone(),
+                        line: idx + 1,
+                        matched_token: orig_token.clone(),
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    refs
+}
+
+/// Parses `lsbom -f -s` output into absolute filesystem paths, bounded to `max_entries`.
+pub fn parse_lsbom_paths(output: &str, max_entries: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw in output.lines() {
+        if out.len() >= max_entries {
+            break;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == "./" {
+            continue;
+        }
+        let rel = trimmed.strip_prefix("./").unwrap_or(trimmed);
+        let rel = rel.strip_prefix('/').unwrap_or(rel);
+        if rel.is_empty()
+            || rel
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            continue;
+        }
+        out.push(PathBuf::from("/").join(rel));
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn run_lsbom_bounded(bom_path: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    const MAX_BOM_BYTES: u64 = 512 * 1024;
+    const BOM_TIMEOUT: Duration = Duration::from_secs(2);
+
+    let mut child = Command::new("lsbom")
+        .args(["-f", "-s"])
+        .arg(bom_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let mut stdout = child.stdout.take()?;
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(MAX_BOM_BYTES).read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + BOM_TIMEOUT;
+    let exited = loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => break true,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+
+    if !exited {
+        let _ = reader_handle.join();
+        return None;
+    }
+
+    let bytes = reader_handle.join().ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn is_safe_bom_remnant_path(path: &Path) -> bool {
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "/Library/Application Support/",
+        "/Library/Caches/",
+        "/Library/Logs/",
+        "/Library/Preferences/",
+        "/Library/LaunchAgents/",
+        "/Library/LaunchDaemons/",
+        "/Library/PrivilegedHelperTools/",
+    ];
+    let Some(prefix) = ALLOWED_PREFIXES.iter().find(|p| path.starts_with(p)) else {
+        return false;
+    };
+    let Ok(rel) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    // Only capture immediate child under the allowed directory (depth 1), never nested sub-files
+    // or the root container itself.
+    rel.components().count() == 1
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn collect_macos_bom_remnants(
+    paths: &StandardPaths,
+    installed: &[InstalledApp],
+    app_filter: Option<&str>,
+    filter_norm: Option<&str>,
+    filter_raw: Option<&str>,
+    installed_tokens: &HashSet<String>,
+    visited_paths: &mut HashSet<PathBuf>,
+    remnants: &mut Vec<AppRemnant>,
+) {
+    if !is_real_home(&paths.home) {
+        return;
+    }
+    let receipts_dir = Path::new("/private/var/db/receipts");
+    let Ok(entries) = std::fs::read_dir(receipts_dir) else {
+        return;
+    };
+
+    let mut scanned_boms = 0usize;
+    for entry in entries.flatten() {
+        if scanned_boms >= 32 {
+            break;
+        }
+        let bom_path = entry.path();
+        if bom_path.extension().and_then(|e| e.to_str()) != Some("bom") {
+            continue;
+        }
+        let Some(stem) = bom_path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.to_ascii_lowercase().starts_with("com.apple.") || is_system_or_self_entry(stem) {
+            continue;
+        }
+
+        if let (Some(raw_filter), Some(fnorm), Some(fraw)) = (app_filter, filter_norm, filter_raw) {
+            let matches_filter = if raw_filter.contains('.') {
+                matches_bundle_id_dot_boundary(stem, raw_filter)
+            } else {
+                matches_app_filter(stem, fraw, fnorm)
+            };
+            if !matches_filter {
+                continue;
+            }
+            if is_protected_by_installed_sibling(stem, true, fraw, fnorm, installed) {
+                continue;
+            }
+        } else {
+            let matches_installed = installed
+                .iter()
+                .any(|app| entry_matches_installed_dot_boundary(stem, app))
+                || extract_app_tokens(stem)
+                    .iter()
+                    .any(|tok| installed_tokens.contains(tok));
+            if matches_installed {
+                continue;
+            }
+        }
+
+        scanned_boms += 1;
+        let Some(lsbom_out) = run_lsbom_bounded(&bom_path) else {
+            continue;
+        };
+        for target_path in parse_lsbom_paths(&lsbom_out, 2000) {
+            if !is_safe_bom_remnant_path(&target_path) || !target_path.exists() {
+                continue;
+            }
+            if !visited_paths.insert(target_path.clone()) {
+                continue;
+            }
+            let Some(raw_name) = target_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if is_system_or_self_entry(raw_name) {
+                continue;
+            }
+            if let (Some(fnorm), Some(fraw)) = (filter_norm, filter_raw)
+                && is_protected_by_installed_sibling(raw_name, false, fraw, fnorm, installed)
+            {
+                continue;
+            }
+            let kind = if target_path.starts_with("/Library/LaunchAgents")
+                || target_path.starts_with("/Library/LaunchDaemons")
+            {
+                RemnantKind::LaunchAgent
+            } else if target_path.starts_with("/Library/Caches") {
+                RemnantKind::Cache
+            } else if target_path.starts_with("/Library/Logs") {
+                RemnantKind::Log
+            } else if target_path.starts_with("/Library/Preferences") {
+                RemnantKind::Config
+            } else {
+                RemnantKind::Data
+            };
+            let size_bytes = entry_size_bytes(&target_path);
+            let base_name = strip_bundle_entry_suffix(raw_name);
+            let app_name = if is_system_scoped_path(&target_path) {
+                format!("[system] {base_name}")
+            } else {
+                base_name.to_string()
+            };
+            remnants.push(AppRemnant {
+                app_name,
+                path: target_path,
+                size_bytes,
+                kind,
+            });
+        }
+    }
 }
 
 fn entry_size_bytes(path: &Path) -> u64 {
@@ -860,57 +1638,126 @@ fn entry_size_bytes(path: &Path) -> u64 {
     total
 }
 
-/// Scans standard XDG, macOS `~/Library/*`, and Windows `AppData/*` locations under `paths` for
-/// directories/files matching `app_filter` or unmatched by `installed` apps.
+/// Scans standard XDG, macOS `~/Library/*` (and system `/Library/LaunchDaemons`,
+/// `/Library/PrivilegedHelperTools` when running against real home), and Windows `AppData/*`
+/// locations under `paths` for directories/files matching `app_filter` or unmatched by `installed` apps.
 pub fn find_app_remnants(
     paths: &StandardPaths,
     installed: &[InstalledApp],
     app_filter: Option<&str>,
 ) -> Result<Vec<AppRemnant>, AnalyzerError> {
-    let candidates = [
+    let library = paths.home.join("Library");
+    let mut candidates = vec![
         (
             parent_or_self_for_app_root(&paths.config_dir),
             RemnantKind::Config,
+            false,
+            false,
         ),
         (
             parent_or_self_for_app_root(&paths.cache_dir),
             RemnantKind::Cache,
+            false,
+            false,
         ),
         (
             parent_or_self_for_app_root(&paths.data_dir),
             RemnantKind::Data,
+            false,
+            false,
         ),
         (
             parent_or_self_for_app_root(&paths.state_dir),
             RemnantKind::Log,
+            false,
+            false,
         ),
         (
-            paths.home.join("Library").join("Application Support"),
+            library.join("Application Support"),
             RemnantKind::Data,
+            false,
+            false,
         ),
+        (library.join("Caches"), RemnantKind::Cache, false, false),
+        (library.join("Logs"), RemnantKind::Log, false, false),
         (
-            paths.home.join("Library").join("Caches"),
-            RemnantKind::Cache,
-        ),
-        (paths.home.join("Library").join("Logs"), RemnantKind::Log),
-        (
-            paths.home.join("Library").join("Preferences"),
+            library.join("Preferences"),
             RemnantKind::Config,
+            false,
+            false,
         ),
         (
-            paths.home.join("Library").join("LaunchAgents"),
+            library.join("Preferences").join("ByHost"),
+            RemnantKind::Config,
+            false,
+            true,
+        ),
+        (
+            library.join("LaunchAgents"),
             RemnantKind::LaunchAgent,
+            false,
+            false,
+        ),
+        (library.join("Containers"), RemnantKind::Data, false, true),
+        (
+            library.join("Group Containers"),
+            RemnantKind::Data,
+            false,
+            true,
+        ),
+        (library.join("WebKit"), RemnantKind::Cache, false, true),
+        (
+            library.join("HTTPStorages"),
+            RemnantKind::Cache,
+            false,
+            true,
+        ),
+        (
+            library.join("Saved Application State"),
+            RemnantKind::Log,
+            false,
+            true,
+        ),
+        (
+            library.join("Application Scripts"),
+            RemnantKind::Data,
+            false,
+            true,
         ),
         (
             paths.home.join("AppData").join("Roaming"),
             RemnantKind::Config,
+            false,
+            false,
         ),
-        (paths.home.join("AppData").join("Local"), RemnantKind::Cache),
+        (
+            paths.home.join("AppData").join("Local"),
+            RemnantKind::Cache,
+            false,
+            false,
+        ),
         (
             paths.home.join("AppData").join("LocalLow"),
             RemnantKind::Data,
+            false,
+            false,
         ),
     ];
+
+    if is_real_home(&paths.home) {
+        candidates.push((
+            PathBuf::from("/Library/LaunchDaemons"),
+            RemnantKind::LaunchAgent,
+            true,
+            false,
+        ));
+        candidates.push((
+            PathBuf::from("/Library/PrivilegedHelperTools"),
+            RemnantKind::Data,
+            true,
+            false,
+        ));
+    }
 
     let installed_tokens = build_installed_token_set(installed);
     let filter_norm = app_filter.map(normalize_token).filter(|s| !s.is_empty());
@@ -922,7 +1769,7 @@ pub fn find_app_remnants(
     let mut visited_paths = HashSet::new();
     let mut remnants = Vec::new();
 
-    for (root, kind) in candidates {
+    for (root, kind, system_scoped, dot_boundary_only) in candidates {
         if !visited_roots.insert(root.clone()) || !root.is_dir() {
             continue;
         }
@@ -942,13 +1789,40 @@ pub fn find_app_remnants(
                 continue;
             }
 
-            let entry_tokens = extract_app_tokens(raw_name);
-
             if let (Some(fnorm), Some(fraw)) = (&filter_norm, &filter_raw) {
-                if !matches_app_filter(raw_name, fraw.as_str(), fnorm.as_str()) {
+                let raw_filter = app_filter.map(str::trim).unwrap_or(fraw.as_str());
+                let matched = if dot_boundary_only && raw_filter.contains('.') {
+                    matches_bundle_id_dot_boundary(raw_name, raw_filter)
+                } else if dot_boundary_only {
+                    matches_bundle_id_dot_boundary(raw_name, fraw.as_str())
+                        || installed.iter().any(|app| {
+                            is_target_installed_app(app, fraw.as_str(), fnorm.as_str())
+                                && entry_matches_installed_dot_boundary(raw_name, app)
+                        })
+                } else {
+                    matches_app_filter(raw_name, fraw.as_str(), fnorm.as_str())
+                };
+                if !matched {
+                    continue;
+                }
+                if is_protected_by_installed_sibling(
+                    raw_name,
+                    dot_boundary_only,
+                    fraw.as_str(),
+                    fnorm.as_str(),
+                    installed,
+                ) {
+                    continue;
+                }
+            } else if dot_boundary_only {
+                let matches_installed = installed
+                    .iter()
+                    .any(|app| entry_matches_installed_dot_boundary(raw_name, app));
+                if matches_installed {
                     continue;
                 }
             } else {
+                let entry_tokens = extract_app_tokens(raw_name);
                 let matches_installed = entry_tokens
                     .iter()
                     .any(|tok| installed_tokens.contains(tok));
@@ -958,12 +1832,17 @@ pub fn find_app_remnants(
             }
 
             let size_bytes = entry_size_bytes(&path);
-            let display_name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(raw_name)
-                .to_string();
+            let stripped = strip_bundle_entry_suffix(raw_name);
+            let base_name = if stripped.is_empty() {
+                raw_name
+            } else {
+                stripped
+            };
+            let display_name = if system_scoped || is_system_scoped_path(&path) {
+                format!("[system] {base_name}")
+            } else {
+                base_name.to_string()
+            };
 
             remnants.push(AppRemnant {
                 app_name: display_name,
@@ -973,6 +1852,18 @@ pub fn find_app_remnants(
             });
         }
     }
+
+    #[cfg(target_os = "macos")]
+    collect_macos_bom_remnants(
+        paths,
+        installed,
+        app_filter,
+        filter_norm.as_deref(),
+        filter_raw.as_deref(),
+        &installed_tokens,
+        &mut visited_paths,
+        &mut remnants,
+    );
 
     remnants.sort_by(|a, b| {
         b.size_bytes

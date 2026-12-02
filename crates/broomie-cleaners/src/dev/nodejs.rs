@@ -77,9 +77,32 @@ impl CleanerModule for NodeDevCleaner {
                 env_overrides: &[("YARN_CACHE_FOLDER", "")],
                 templates: &[
                     "$XDG_CACHE_HOME/yarn",
-                    "~/.yarn/berry/cache",
                     "~/Library/Caches/Yarn",
                     "%LOCALAPPDATA%/Yarn/Cache",
+                ],
+                risk: RiskLevel::Safe,
+                notes: Some("Yarn v1 cache only; Yarn Berry (~/.yarn/berry/cache) is preserved"),
+            },
+            DevTargetSpec {
+                label: "Corepack Cache",
+                env_overrides: &[("COREPACK_HOME", "")],
+                templates: &[
+                    "$XDG_CACHE_HOME/node/corepack",
+                    "~/.cache/node/corepack",
+                    "~/Library/Caches/node/corepack",
+                    "%LOCALAPPDATA%/node/corepack",
+                ],
+                risk: RiskLevel::Safe,
+                notes: None,
+            },
+            DevTargetSpec {
+                label: "Nx Global Cache",
+                env_overrides: &[],
+                templates: &[
+                    "~/.nx/cache",
+                    "~/.nx/workspace-data",
+                    "$XDG_CACHE_HOME/nx",
+                    "~/.cache/nx",
                 ],
                 risk: RiskLevel::Safe,
                 notes: None,
@@ -118,7 +141,7 @@ impl CleanerModule for NodeDevCleaner {
         scan_dev_targets(
             "dev.nodejs",
             CleanerCategory::DevGlobal,
-            &["npm", "pnpm", "yarn", "bun"],
+            &["npm", "pnpm", "yarn", "bun", "corepack", "nx"],
             &specs,
             ctx,
             cancel,

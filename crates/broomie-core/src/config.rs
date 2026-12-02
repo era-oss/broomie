@@ -34,6 +34,18 @@ pub enum ThemeKind {
     Catppuccin,
     TokyoNight,
     Gruvbox,
+    Dracula,
+    Nord,
+    HighContrast,
+}
+
+/// Icon rendering set for the TUI chrome, lists, and indicators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum IconSet {
+    #[default]
+    NerdFont,
+    UnicodeSafe,
+    Ascii,
 }
 
 /// User interface localization language.
@@ -57,6 +69,9 @@ pub struct BroomieConfig {
     pub theme: ThemeKind,
     /// UI language.
     pub lang: Language,
+    /// TUI icon rendering set (`NerdFont`, `UnicodeSafe`, or `Ascii`).
+    #[serde(default)]
+    pub icon_set: IconSet,
     /// Default scan profile when none is specified.
     pub default_profile: ScanProfile,
     /// CPU threshold (%) above which a coding agent is classified as `Runaway`.
@@ -75,6 +90,7 @@ impl Default for BroomieConfig {
             whitelist_domains: Vec::new(),
             theme: ThemeKind::Adaptive,
             lang: Language::En,
+            icon_set: IconSet::NerdFont,
             default_profile: ScanProfile::Quick,
             runaway_cpu_percent: 90.0,
             runaway_rss_mb: 2048,

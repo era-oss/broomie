@@ -9,8 +9,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    emit_progress, expand_glob_path_with_cancel, is_excluded, list_processes_blocking_safe,
-    make_item_id, matching_process_pids, measure_path, run_blocking_scan,
+    emit_progress, expand_glob_path_with_cancel, is_excluded, is_protected_cleaner_target,
+    list_processes_blocking_safe, make_item_id, matching_process_pids, measure_path,
+    run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -18,7 +19,7 @@ use crate::traits::{
 
 static BROWSER_RULES_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../rules/browsers");
 static APP_RULES_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../rules/apps");
-static AGENT_CACHES_TOML: &str = include_str!("../../../rules/agents/caches.toml");
+static AGENT_RULES_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../rules/agents");
 
 /// Declarative TOML rule definition for browser, app, or agent cache cleaners.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,16 +78,20 @@ impl RuleDefinition {
     }
 }
 
-/// Loads all built-in embedded rules (`rules/browsers/*`, `rules/apps/*`, `rules/agents/caches.toml`)
+/// Loads all built-in embedded rules (`rules/browsers/*`, `rules/apps/*`, `rules/agents/*`)
 /// and merges user overrides/custom rules from `paths.broomie_user_rules_dir()`.
 pub fn load_rules(paths: &StandardPaths) -> Result<Vec<RuleDefinition>, CleanerError> {
     let mut by_id: BTreeMap<String, RuleDefinition> = BTreeMap::new();
 
-    for dir in [&BROWSER_RULES_DIR, &APP_RULES_DIR] {
+    for dir in [&BROWSER_RULES_DIR, &APP_RULES_DIR, &AGENT_RULES_DIR] {
         let mut files: Vec<_> = dir.files().collect();
         files.sort_by_key(|f| f.path());
         for file in files {
             if file.path().extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            // `signatures.toml` (at rules/ or rules/agents/) belongs to broomie-monitor.
+            if file.path().file_name().and_then(|n| n.to_str()) == Some("signatures.toml") {
                 continue;
             }
             let content = file.contents_utf8().ok_or_else(|| {
@@ -99,9 +104,6 @@ pub fn load_rules(paths: &StandardPaths) -> Result<Vec<RuleDefinition>, CleanerE
             by_id.insert(rule.id.clone(), rule);
         }
     }
-
-    let agent_caches = RuleDefinition::from_toml_str(AGENT_CACHES_TOML)?;
-    by_id.insert(agent_caches.id.clone(), agent_caches);
 
     let user_dir = paths.broomie_user_rules_dir();
     if user_dir.is_dir() {
@@ -204,11 +206,15 @@ impl CleanerModule for RuleCleaner {
             return Err(CleanerError::Cancelled);
         }
 
-        let active_pids = if self.rule.process_names.is_empty() {
-            Vec::new()
+        let need_procs =
+            !self.rule.process_names.is_empty() || self.rule.category == CleanerCategory::Browser;
+        let (active_pids, live_pids): (Vec<u32>, HashSet<u32>) = if !need_procs {
+            (Vec::new(), HashSet::new())
         } else {
             let procs = list_processes_blocking_safe(ctx.inspector)?;
-            matching_process_pids(&procs, &self.rule.process_names)
+            let matched = matching_process_pids(&procs, &self.rule.process_names);
+            let live = procs.into_iter().map(|p| p.pid).collect();
+            (matched, live)
         };
 
         let rule = self.rule.clone();
@@ -267,7 +273,17 @@ impl CleanerModule for RuleCleaner {
                         if !seen_paths.insert(path.clone()) {
                             continue;
                         }
-                        if is_excluded(&path, &excludes) {
+                        if is_excluded(&path, &excludes) || is_protected_cleaner_target(&path) {
+                            continue;
+                        }
+                        if rule.category == CleanerCategory::Browser
+                            && std::fs::symlink_metadata(path.join("SingletonLock")).is_ok()
+                        {
+                            tracing::debug!(
+                                rule_id = %rule.id,
+                                path = %path.display(),
+                                "skipping directory directly containing Chromium SingletonLock"
+                            );
                             continue;
                         }
 
@@ -279,17 +295,38 @@ impl CleanerModule for RuleCleaner {
                         total_files = total_files.saturating_add(file_count);
                         total_bytes = total_bytes.saturating_add(size_bytes);
 
-                        let selected_by_default =
-                            active_pids.is_empty() && target_risk == RiskLevel::Safe;
+                        let mut item_active_pids = active_pids.clone();
+                        let mut singleton_lock_guard = false;
+                        if rule.category == CleanerCategory::Browser {
+                            let (lock_pids, opaque_lock) =
+                                check_chromium_singleton_lock(&path, &paths, &live_pids);
+                            for pid in lock_pids {
+                                if !item_active_pids.contains(&pid) {
+                                    item_active_pids.push(pid);
+                                }
+                            }
+                            item_active_pids.sort_unstable();
+                            singleton_lock_guard = opaque_lock;
+                        }
+
+                        let selected_by_default = item_active_pids.is_empty()
+                            && !singleton_lock_guard
+                            && target_risk == RiskLevel::Safe;
                         let mut notes = target.notes.clone();
-                        if !active_pids.is_empty() {
+                        if !item_active_pids.is_empty() {
                             let guard_note = format!(
                                 "Active process guard: {} running process(es) detected",
-                                active_pids.len()
+                                item_active_pids.len()
                             );
                             notes = Some(match notes {
                                 Some(existing) => format!("{existing}; {guard_note}"),
                                 None => guard_note,
+                            });
+                        } else if singleton_lock_guard {
+                            let lock_note = "Active Chromium SingletonLock guard detected";
+                            notes = Some(match notes {
+                                Some(existing) => format!("{existing}; {lock_note}"),
+                                None => lock_note.to_string(),
                             });
                         }
 
@@ -308,7 +345,7 @@ impl CleanerModule for RuleCleaner {
                             method: CleanMethod::FileDelete,
                             selected_by_default,
                             requires_elevation: None,
-                            active_pids: active_pids.clone(),
+                            active_pids: item_active_pids,
                             activity: None,
                             notes,
                         });
@@ -326,4 +363,75 @@ impl CleanerModule for RuleCleaner {
 
         Ok(items)
     }
+}
+
+fn check_chromium_singleton_lock(
+    target_path: &Path,
+    paths: &StandardPaths,
+    live_pids: &HashSet<u32>,
+) -> (Vec<u32>, bool) {
+    let mut probe_dirs: Vec<PathBuf> = Vec::new();
+
+    // Check up to 4 ancestor directories of `target_path` (stopping before $HOME).
+    let mut cur = target_path.parent();
+    for _ in 0..4 {
+        let Some(dir) = cur else {
+            break;
+        };
+        if dir == paths.home || dir.parent().is_none() {
+            break;
+        }
+        probe_dirs.push(dir.to_path_buf());
+        cur = dir.parent();
+    }
+
+    // If `target_path` is in `$XDG_CACHE_HOME/<browser>/...`, also check the matching
+    // `$XDG_CONFIG_HOME/<browser>/SingletonLock` directory on Linux.
+    if let (Some(cache_root), Some(config_root)) = (
+        paths.expand_template("$XDG_CACHE_HOME"),
+        paths.expand_template("$XDG_CONFIG_HOME"),
+    ) && let Ok(rel) = target_path.strip_prefix(&cache_root)
+    {
+        let mapped = config_root.join(rel);
+        let mut mcur = mapped.parent();
+        for _ in 0..4 {
+            let Some(dir) = mcur else {
+                break;
+            };
+            if dir == config_root || dir == paths.home {
+                break;
+            }
+            probe_dirs.push(dir.to_path_buf());
+            mcur = dir.parent();
+        }
+    }
+
+    let mut matched_pids = Vec::new();
+    let mut opaque_lock = false;
+
+    for dir in probe_dirs {
+        let lock_path = dir.join("SingletonLock");
+        if std::fs::symlink_metadata(&lock_path).is_err() {
+            continue;
+        }
+        match std::fs::read_link(&lock_path) {
+            Ok(link_target) => {
+                let text = link_target.to_string_lossy();
+                if let Some((_, pid_str)) = text.rsplit_once('-')
+                    && let Ok(pid) = pid_str.trim().parse::<u32>()
+                {
+                    if live_pids.contains(&pid) && !matched_pids.contains(&pid) {
+                        matched_pids.push(pid);
+                    }
+                } else {
+                    opaque_lock = true;
+                }
+            }
+            Err(_) => {
+                opaque_lock = true;
+            }
+        }
+    }
+
+    (matched_pids, opaque_lock)
 }

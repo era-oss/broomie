@@ -9,7 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    emit_progress, expand_glob_path, is_excluded, make_item_id, measure_path, run_blocking_scan,
+    emit_progress, expand_glob_path, is_excluded, is_protected_cleaner_target, make_item_id,
+    measure_path, run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -31,8 +32,9 @@ pub struct MacosCandidate {
     pub notes: Option<String>,
 }
 
-/// Directories under `~/Library/Caches` managed by dedicated browser, app, or dev cleaners
-/// (or Apple system daemons) so `system.macos` does not double-count or bypass active guards.
+/// Directories under `~/Library/Caches` managed by dedicated browser, app, or dev cleaners,
+/// Apple system/CoreML daemons, virtualization containers, or EDR/MDM security tools so
+/// `system.macos` never double-counts, bypasses active guards, or disrupts endpoint security.
 const MACOS_SKIPPED_CACHE_NAMES: &[&str] = &[
     "Homebrew",
     "CloudKit",
@@ -62,13 +64,60 @@ const MACOS_SKIPPED_CACHE_NAMES: &[&str] = &[
     "composer",
     "ccache",
     "opencode",
+    // CoreML compiled bundle cache
+    "com.apple.e5rt.e5bundlecache",
+    // EDR / MDM / endpoint security vendors
+    "CrowdStrike",
+    "SentinelOne",
+    "Jamf",
+    "ESET",
+    "GlobalProtect",
+    "Cisco",
+    // Dedicated app/dev rule caches
+    "com.microsoft.OneDrive",
+    "com.microsoft.OneDriveUpdater",
+    "com.google.drivefs",
+    "com.getdropbox.dropbox",
+    "com.utmapp.UTM",
+    "com.parallels.desktop.console",
+    "com.vmware.fusion",
+    "lima",
+    "com.valvesoftware.steam",
+    "dev.zed.Zed",
+    "com.sublimetext.4",
+    "com.sublimetext.3",
+    "ru.keepcoder.Telegram",
+    "Thunderbird",
+    "copilot",
+    "gh",
+    "mise",
 ];
 
-fn should_skip_macos_library_cache(name: &str) -> bool {
-    name.starts_with("com.apple.")
-        || MACOS_SKIPPED_CACHE_NAMES
-            .iter()
-            .any(|skipped| skipped.eq_ignore_ascii_case(name))
+const MACOS_SKIPPED_CACHE_PREFIXES: &[&str] = &[
+    "com.apple.",
+    "com.crowdstrike.",
+    "com.sentinelone.",
+    "com.jamf.",
+    "com.eset.",
+    "com.paloaltonetworks.",
+    "com.cisco.",
+];
+
+/// Returns `true` if a `~/Library/Caches/<name>` entry must be skipped by `system.macos`.
+pub fn should_skip_macos_library_cache(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("dev.orbstack") {
+        return true;
+    }
+    if MACOS_SKIPPED_CACHE_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    MACOS_SKIPPED_CACHE_NAMES
+        .iter()
+        .any(|skipped| skipped.eq_ignore_ascii_case(name))
 }
 
 /// Builds macOS system cleaner candidates from [`PlatformProfile`] and [`StandardPaths`].
@@ -252,7 +301,10 @@ impl CleanerModule for MacosSystemCleaner {
                 if cancel_bg.is_cancelled() {
                     return Err(CleanerError::Cancelled);
                 }
-                if is_excluded(&cand.path, &excludes) {
+                if is_excluded(&cand.path, &excludes)
+                    || (matches!(cand.method, CleanMethod::FileDelete)
+                        && is_protected_cleaner_target(&cand.path))
+                {
                     continue;
                 }
 

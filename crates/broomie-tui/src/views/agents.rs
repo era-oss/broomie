@@ -1,30 +1,54 @@
-use broomie_core::monitor::AgentNode;
+use broomie_core::Language;
+use broomie_core::monitor::{AgentNode, AgentState};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 use tui_tree_widget::{Tree, TreeItem};
 
-use crate::app::{AppState, agent_node_or_descendant_matches};
-use crate::components::widgets::{agent_state_badge, format_bytes};
+use crate::app::{AppState, FocusPane, agent_node_or_descendant_matches};
+use crate::components::widgets::{
+    agent_state_badge, format_agent_role_label, format_bytes, format_compact_bytes,
+    format_pids_label, format_ports_label, glyphs, render_inline_search_bar,
+};
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
 
 /// Renders `[6] Agents`: Coding Agent Harness tree + MCP/Browser/LSP children,
-/// CWD/Git branch/Port/4-state badge/CPU/RAM, `[k]`/`[K]`/`[z]`/`[R]` reap actions.
+/// inline `/search`, responsive Inspector with anomaly callouts and state-scoped `[x]`/`[X]`/`[z]`/`[R]` hints.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
-    let palette = state.palette();
+    if area.width < 4 || area.height < 4 {
+        state.list_body_area = Rect::default();
+        return;
+    }
 
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(8), Constraint::Length(2)])
-        .split(area);
+    let show_split_inspector = state.last_layout_tier.shows_inspector();
+    if !show_split_inspector {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_inspector_pane(frame, area, state, true);
+        } else {
+            render_tree_pane(frame, area, state);
+        }
+        return;
+    }
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-        .split(rows[0]);
+        .split(area);
+
+    render_tree_pane(frame, cols[0], state);
+    render_inspector_pane(frame, cols[1], state, false);
+}
+
+fn render_tree_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let g = glyphs(state.icon_set);
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_nodes = state.agent_total_count();
+    let matched_nodes = state.flattened_agents().len();
 
     let title = if let Some(snap) = &state.agents {
         format!(
@@ -40,82 +64,230 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         format!(" {} ", tr(state.language, "agents.title"))
     };
 
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+
     let tree_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(palette.focused_border_style())
+        .border_style(border_style)
         .style(palette.base_style())
         .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = tree_block.inner(area);
+    frame.render_widget(tree_block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let body_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            matched_nodes,
+            total_nodes,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
 
     let needle = state.search_input.value().trim().to_ascii_lowercase();
+    let lang = state.language;
     let tree_items = state
         .agents
         .as_ref()
-        .map(|snap| build_agent_tree_items(&snap.roots, &needle, &palette))
+        .map(|snap| build_agent_tree_items(&snap.roots, &needle, lang, &palette))
         .unwrap_or_default();
 
     if tree_items.is_empty() {
-        let inner = tree_block.inner(cols[0]);
         state.list_body_area = Rect::default();
-        frame.render_widget(tree_block, cols[0]);
         frame.render_widget(
-            Paragraph::new(tr(state.language, "agents.empty")).style(palette.muted_style()),
-            inner,
+            Paragraph::new(tr(state.language, "agents.empty"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            body_area,
         );
-    } else {
-        state.list_body_area = tree_block.inner(cols[0]);
-        if let Some((path, _)) = state.selected_agent_tree_path() {
-            state.agent_tree_state.select(path);
-        }
-        if let Ok(tree) = Tree::new(&tree_items) {
-            let tree = tree
-                .block(tree_block)
-                .highlight_style(palette.highlight_style())
-                .highlight_symbol("▶ ");
-            frame.render_stateful_widget(tree, cols[0], &mut state.agent_tree_state);
-        } else {
-            frame.render_widget(tree_block, cols[0]);
-        }
+        return;
     }
 
-    // Inspector pane
+    state.list_body_area = body_area;
+    if let Some((path, _)) = state.selected_agent_tree_path() {
+        state.agent_tree_state.select(path);
+    }
+    if let Ok(tree) = Tree::new(&tree_items) {
+        let highlight_sym = format!("{} ", g.arrow);
+        let tree = tree
+            .highlight_style(palette.highlight_style())
+            .highlight_symbol(&highlight_sym);
+        frame.render_stateful_widget(tree, body_area, &mut state.agent_tree_state);
+    }
+}
+
+fn render_inspector_pane(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let g = glyphs(state.icon_set);
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+
     let detail_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(palette.border_style())
+        .border_style(border_style)
         .style(palette.base_style())
         .title(Line::from(Span::styled(
             format!(" {} ", tr(state.language, "agents.detail")),
             palette.title_style(),
         )));
-    let detail_inner = detail_block.inner(cols[1]);
-    frame.render_widget(detail_block, cols[1]);
+    let detail_inner = detail_block.inner(area);
+    frame.render_widget(detail_block, area);
+
+    if detail_inner.width == 0 || detail_inner.height == 0 {
+        return;
+    }
 
     let flat = state.flattened_agents();
     if let Some((_, node)) = flat.get(state.agent_selected.min(flat.len().saturating_sub(1))) {
-        let mut lines = vec![
+        let role_label = format_agent_role_label(node.role, state.language);
+        let ports_label = format_ports_label(&node.listening_ports);
+
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if compact_back_hint {
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "cleaner.back_list_hint"),
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+        }
+
+        // Anomaly callout banner + state-scoped action hints
+        match node.state {
+            AgentState::TrueZombie => {
+                let msg = match state.language {
+                    Language::En => format!(
+                        " {} TrueZombie — defunct child awaiting parent reap ",
+                        g.error
+                    ),
+                    Language::Vi => format!(
+                        " {} TrueZombie — tiến trình chết chờ tiến trình cha thu hồi ",
+                        g.error
+                    ),
+                };
+                lines.push(Line::from(Span::styled(msg, palette.pill_danger_style())));
+                lines.push(Line::from(Span::styled(
+                    "[z] Reap Parent  [x] Graceful Kill  [X] Force Tree",
+                    Style::default()
+                        .fg(palette.danger)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(""));
+            }
+            AgentState::OrphanedHelper => {
+                let msg = match state.language {
+                    Language::En => format!(" {} OrphanedHelper — parent process exited ", g.warn),
+                    Language::Vi => {
+                        format!(" {} Tiến trình mồ côi — tiến trình cha đã thoát ", g.warn)
+                    }
+                };
+                lines.push(Line::from(Span::styled(msg, palette.pill_warning_style())));
+                lines.push(Line::from(Span::styled(
+                    "[x] Graceful Kill  [X] Force Tree  [R] Reap All Orphans",
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(""));
+            }
+            AgentState::Runaway => {
+                let msg = match state.language {
+                    Language::En => {
+                        format!(" {} Runaway — exceeded CPU/RAM safety threshold ", g.error)
+                    }
+                    Language::Vi => format!(" {} Quá tải — vượt ngưỡng CPU/RAM an toàn ", g.error),
+                };
+                lines.push(Line::from(Span::styled(msg, palette.pill_danger_style())));
+                lines.push(Line::from(Span::styled(
+                    "[x] Graceful Kill  [X] Force Tree  [R] Reap All Orphans",
+                    Style::default()
+                        .fg(palette.danger)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(""));
+            }
+            AgentState::Active => {
+                let msg = match state.language {
+                    Language::En => format!("{} Active — healthy agent process", g.active),
+                    Language::Vi => {
+                        format!("{} Đang chạy — tiến trình hoạt động bình thường", g.active)
+                    }
+                };
+                lines.push(Line::from(Span::styled(
+                    msg,
+                    Style::default()
+                        .fg(palette.success)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "[x] Graceful Kill  [X] Force Tree",
+                    palette.muted_style(),
+                )));
+                lines.push(Line::from(""));
+            }
+        }
+
+        lines.extend([
             Line::from(vec![
-                Span::styled("Harness: ", palette.muted_style()),
-                Span::raw(format!("{} ({:?})", node.harness_id, node.role)),
+                Span::styled("Harness:    ", palette.muted_style()),
+                Span::raw(format!("{} ({role_label})", node.harness_id)),
+            ]),
+            Line::from(vec![
+                Span::styled("Process:    ", palette.muted_style()),
+                Span::styled(
+                    node.name.clone(),
+                    Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+                ),
             ]),
             Line::from(vec![
                 Span::styled("PID / PPID: ", palette.muted_style()),
                 Span::raw(format!(
                     "{} / {}",
                     node.pid,
-                    node.ppid.map_or("?".to_string(), |p| p.to_string())
+                    node.ppid.map_or("—".to_string(), |p| p.to_string())
                 )),
             ]),
             Line::from(vec![
-                Span::styled("State: ", palette.muted_style()),
+                Span::styled("State:      ", palette.muted_style()),
                 agent_state_badge(node.state, &palette),
             ]),
             Line::from(vec![
-                Span::styled("Reason: ", palette.muted_style()),
+                Span::styled("Reason:     ", palette.muted_style()),
                 Span::raw(node.reason.clone()),
             ]),
             Line::from(vec![
-                Span::styled("CWD: ", palette.muted_style()),
+                Span::styled("CWD:        ", palette.muted_style()),
                 Span::raw(
                     node.cwd
                         .as_ref()
@@ -124,7 +296,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 ),
             ]),
             Line::from(vec![
-                Span::styled("Git: ", palette.muted_style()),
+                Span::styled("Git:        ", palette.muted_style()),
                 Span::raw(format!(
                     "{}{}",
                     node.git_branch.as_deref().unwrap_or("—"),
@@ -136,11 +308,11 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 )),
             ]),
             Line::from(vec![
-                Span::styled("Ports: ", palette.muted_style()),
-                Span::raw(format!("{:?}", node.listening_ports)),
+                Span::styled("Ports:      ", palette.muted_style()),
+                Span::raw(ports_label),
             ]),
             Line::from(vec![
-                Span::styled("Resources: ", palette.muted_style()),
+                Span::styled("Resources:  ", palette.muted_style()),
                 Span::raw(format!(
                     "{:.1}% CPU · {} · age {}s",
                     node.cpu_percent,
@@ -148,40 +320,41 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     node.age_secs
                 )),
             ]),
-        ];
+        ]);
+
         if let Some(report) = &state.last_reap_report {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 format!(
-                    "Last Reap: attempted {:?}, reaped {:?}, protected {:?}",
-                    report.attempted_pids, report.reaped_pids, report.skipped_protected_pids
+                    "Last Reap: attempted {}, reaped {}, protected {}",
+                    format_pids_label(&report.attempted_pids),
+                    format_pids_label(&report.reaped_pids),
+                    format_pids_label(&report.skipped_protected_pids),
                 ),
                 Style::default().fg(palette.info),
             )));
         }
+
         frame.render_widget(
-            Paragraph::new(lines).wrap(Wrap { trim: false }),
+            Paragraph::new(lines)
+                .scroll((state.inspector_scroll, 0))
+                .wrap(Wrap { trim: false }),
             detail_inner,
         );
     } else {
         frame.render_widget(
-            Paragraph::new(tr(state.language, "agents.empty")).style(palette.muted_style()),
+            Paragraph::new(tr(state.language, "agents.empty"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
             detail_inner,
         );
     }
-
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            tr(state.language, "agents.actions"),
-            palette.muted_style(),
-        ))),
-        rows[1],
-    );
 }
 
 fn build_agent_tree_items<'a>(
     nodes: &[AgentNode],
     needle: &str,
+    lang: Language,
     palette: &ThemePalette,
 ) -> Vec<TreeItem<'a, u32>> {
     let mut out = Vec::new();
@@ -189,23 +362,24 @@ fn build_agent_tree_items<'a>(
         if !agent_node_or_descendant_matches(node, needle) {
             continue;
         }
-        let children = build_agent_tree_items(&node.children, needle, palette);
+        let children = build_agent_tree_items(&node.children, needle, lang, palette);
         let ports = if node.listening_ports.is_empty() {
             String::new()
         } else {
-            format!(" :{:?}", node.listening_ports)
+            format!(" · :{}", format_ports_label(&node.listening_ports))
         };
+        let role_label = format_agent_role_label(node.role, lang);
         let line = Line::from(vec![
             agent_state_badge(node.state, palette),
             Span::raw(" "),
             Span::styled(format!("{} ", node.name), Style::default().fg(palette.fg)),
             Span::styled(
                 format!(
-                    "(PID {} · {:?} · {:.1}% CPU · {}{})",
+                    "({} · {} · {:.1}% · {}{})",
                     node.pid,
-                    node.role,
+                    role_label,
                     node.cpu_percent,
-                    format_bytes(node.memory_bytes),
+                    format_compact_bytes(node.memory_bytes),
                     ports
                 ),
                 palette.muted_style(),

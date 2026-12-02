@@ -1,0 +1,97 @@
+id = "app.editors_gaming"
+name = "Editors, Steam, Telegram & Thunderbird Caches"
+description = "HTTP, media, and build caches for Steam, Zed, Sublime Text, Telegram, and Thunderbird"
+category = "App"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = [
+  "steam",
+  "steam.exe",
+  "steam_osx",
+  "zed",
+  "zed-editor",
+  "Zed",
+  "sublime_text",
+  "Sublime Text",
+  "sublime_text.exe",
+  "telegram-desktop",
+  "Telegram",
+  "Telegram.exe",
+  "thunderbird",
+  "thunderbird-bin",
+  "thunderbird.exe",
+  "Thunderbird",
+]
+
+[[targets]]
+label = "Steam Web & HTTP Caches"
+paths = [
+  "~/.local/share/Steam/appcache/httpcache",
+  "~/.local/share/Steam/config/htmlcache",
+  "~/.steam/steam/appcache/httpcache",
+  "~/.steam/steam/config/htmlcache",
+  "~/Library/Application Support/Steam/appcache/httpcache",
+  "~/Library/Application Support/Steam/config/htmlcache",
+  "~/Library/Caches/com.valvesoftware.steam",
+  "%LOCALAPPDATA%/Steam/htmlcache",
+]
+risk = "Safe"
+notes = "Steam browser/HTTP caches only; installed games and saves are untouched"
+
+[[targets]]
+label = "Steam Depot Cache"
+paths = [
+  "~/.local/share/Steam/depotcache",
+  "~/.steam/steam/depotcache",
+  "~/Library/Application Support/Steam/depotcache",
+]
+risk = "Moderate"
+notes = "Steam manifest/depot download cache; installed games are untouched"
+
+[[targets]]
+label = "Zed Editor Caches & Logs"
+paths = [
+  "$XDG_CACHE_HOME/zed",
+  "~/.local/share/zed/logs",
+  "~/Library/Caches/dev.zed.Zed",
+  "~/Library/Logs/Zed",
+  "%LOCALAPPDATA%/Zed/logs",
+]
+risk = "Safe"
+
+[[targets]]
+label = "Sublime Text Caches"
+paths = [
+  "$XDG_CACHE_HOME/sublime-text",
+  "$XDG_CACHE_HOME/sublime-text-3",
+  "~/Library/Caches/com.sublimetext.4",
+  "~/Library/Caches/com.sublimetext.3",
+  "%LOCALAPPDATA%/Sublime Text/Cache",
+  "%LOCALAPPDATA%/Sublime Text 3/Cache",
+]
+risk = "Safe"
+
+[[targets]]
+label = "Telegram Media Caches"
+paths = [
+  "~/.local/share/TelegramDesktop/tdata/user_data/cache",
+  "~/.local/share/TelegramDesktop/tdata/user_data/media_cache",
+  "~/Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/appstore/cache",
+  "~/Library/Caches/ru.keepcoder.Telegram",
+  "%APPDATA%/Telegram Desktop/tdata/user_data/cache",
+]
+risk = "Safe"
+notes = "Downloaded media cache only; Telegram login sessions are preserved"
+
+[[targets]]
+label = "Thunderbird Caches"
+paths = [
+  "$XDG_CACHE_HOME/thunderbird/*/cache2",
+  "~/.thunderbird/*/startupCache",
+  "~/Library/Caches/Thunderbird/Profiles/*/cache2",
+  "~/Library/Caches/Thunderbird/Profiles/*/startupCache",
+  "%LOCALAPPDATA%/Thunderbird/Profiles/*/cache2",
+  "%LOCALAPPDATA%/Thunderbird/Profiles/*/startupCache",
+]
+risk = "Safe"
+notes = "HTTP and startup caches only; mail folders and profiles are preserved"

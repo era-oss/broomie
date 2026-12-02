@@ -17,8 +17,12 @@ use crate::traits::{
 pub const DOCKER_SYSTEM_PRUNE_ID: &str = "dev.docker:docker_system_prune";
 /// Item ID for granular Docker BuildKit cache prune (`docker builder prune -f`).
 pub const DOCKER_BUILDER_PRUNE_ID: &str = "dev.docker:docker_builder_prune";
+/// Item ID for aggressive Docker BuildKit cache prune (`docker builder prune -a -f`).
+pub const DOCKER_BUILDER_ALL_PRUNE_ID: &str = "dev.docker:docker_builder_all_prune";
 /// Item ID for granular Docker unused images prune (`docker image prune -a -f`).
 pub const DOCKER_IMAGE_PRUNE_ID: &str = "dev.docker:docker_image_prune";
+/// Item ID for conservative Docker dangling images prune (`docker image prune -f`).
+pub const DOCKER_DANGLING_IMAGE_PRUNE_ID: &str = "dev.docker:docker_dangling_image_prune";
 /// Item ID for granular Docker stopped containers prune (`docker container prune -f`).
 pub const DOCKER_CONTAINER_PRUNE_ID: &str = "dev.docker:docker_container_prune";
 /// Item ID for granular Docker unused volumes prune (`docker volume prune -f`).
@@ -204,12 +208,16 @@ pub fn conflicting_prune_item_ids(selected_id: &str) -> &'static [&'static str] 
     match selected_id {
         DOCKER_SYSTEM_PRUNE_ID => &[
             DOCKER_BUILDER_PRUNE_ID,
+            DOCKER_BUILDER_ALL_PRUNE_ID,
             DOCKER_IMAGE_PRUNE_ID,
+            DOCKER_DANGLING_IMAGE_PRUNE_ID,
             DOCKER_CONTAINER_PRUNE_ID,
         ],
-        DOCKER_BUILDER_PRUNE_ID | DOCKER_IMAGE_PRUNE_ID | DOCKER_CONTAINER_PRUNE_ID => {
-            &[DOCKER_SYSTEM_PRUNE_ID]
-        }
+        DOCKER_BUILDER_PRUNE_ID => &[DOCKER_SYSTEM_PRUNE_ID, DOCKER_BUILDER_ALL_PRUNE_ID],
+        DOCKER_BUILDER_ALL_PRUNE_ID => &[DOCKER_SYSTEM_PRUNE_ID, DOCKER_BUILDER_PRUNE_ID],
+        DOCKER_IMAGE_PRUNE_ID => &[DOCKER_SYSTEM_PRUNE_ID, DOCKER_DANGLING_IMAGE_PRUNE_ID],
+        DOCKER_DANGLING_IMAGE_PRUNE_ID => &[DOCKER_SYSTEM_PRUNE_ID, DOCKER_IMAGE_PRUNE_ID],
+        DOCKER_CONTAINER_PRUNE_ID => &[DOCKER_SYSTEM_PRUNE_ID],
         PODMAN_SYSTEM_PRUNE_ID => &[PODMAN_IMAGE_PRUNE_ID, PODMAN_CONTAINER_PRUNE_ID],
         PODMAN_IMAGE_PRUNE_ID | PODMAN_CONTAINER_PRUNE_ID => &[PODMAN_SYSTEM_PRUNE_ID],
         _ => &[],
@@ -363,12 +371,32 @@ pub fn build_docker_items(breakdown: &DockerDfBreakdown) -> Vec<CleanItem> {
         make_cli_item(
             "docker_volume_prune",
             "Docker Unused Volumes (volume prune)",
-            docker_root,
+            docker_root.clone(),
             breakdown.volumes_bytes,
             RiskLevel::Caution,
             "docker",
             &["volume", "prune", "-f"],
             "Granular prune: executes `docker volume prune -f` (unused local volumes; verify no unmounted data volumes are needed).",
+        ),
+        make_cli_item(
+            "docker_builder_all_prune",
+            "Docker All BuildKit Cache (builder prune -a)",
+            docker_root.clone(),
+            breakdown.build_cache_bytes,
+            RiskLevel::Moderate,
+            "docker",
+            &["builder", "prune", "-a", "-f"],
+            "Granular prune: executes `docker builder prune -a -f` (removes all unused BuildKit cache, including non-dangling layers).",
+        ),
+        make_cli_item(
+            "docker_dangling_image_prune",
+            "Docker Dangling Images (image prune)",
+            docker_root,
+            breakdown.images_bytes,
+            RiskLevel::Safe,
+            "docker",
+            &["image", "prune", "-f"],
+            "Conservative prune: executes `docker image prune -f` (removes untagged dangling images only).",
         ),
     ]
 }

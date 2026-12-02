@@ -1,28 +1,56 @@
+use broomie_core::cleaners::CleanerCategory;
+use broomie_core::monitor::HealthGrade;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Gauge, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 
 use crate::app::AppState;
-use crate::components::widgets::{format_bytes, format_rate, render_sparkline_card};
+use crate::components::widgets::{
+    LayoutTier, format_bytes, format_category_label, format_compact_bytes,
+    format_health_grade_label, format_mode_label, format_os_label, format_privilege_label,
+    format_profile_label, format_rate, fractional_bar, glyphs, health_grade_style,
+    render_sparkline_card,
+};
 use crate::i18n::tr;
 
-/// Renders `[1] Dashboard`: Disk overview, Reclaimable Junk, CPU/RAM/Net mini-cards,
-/// Agent anomaly badge, and Quick Smart Scan prompt.
-pub fn render(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+/// Renders `[1] Dashboard`: responsive multi-tier overview with multi-disk bars,
+/// reclaimable category breakdown, live telemetry, agent health, and interactive Quick Actions.
+pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    if area.width < 4 || area.height < 4 {
+        return;
+    }
+
     let palette = state.palette();
+    let tier = state.last_layout_tier;
+
+    let row_constraints = if tier == LayoutTier::Compact || area.height <= 22 {
+        [
+            Constraint::Length(6),
+            Constraint::Length(5),
+            Constraint::Min(7),
+        ]
+    } else if tier == LayoutTier::Wide && area.height >= 28 {
+        [
+            Constraint::Percentage(40),
+            Constraint::Percentage(28),
+            Constraint::Percentage(32),
+        ]
+    } else {
+        [
+            Constraint::Length(9),
+            Constraint::Length(6),
+            Constraint::Min(7),
+        ]
+    };
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(7),
-            Constraint::Length(7),
-            Constraint::Min(5),
-        ])
+        .constraints(row_constraints)
         .split(area);
 
-    // Top row: Disk Overview | Reclaimable Junk
+    // Top row: System & Disks Overview | Reclaimable Junk & Category Breakdown
     let top_cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -31,7 +59,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     render_disk_overview(frame, top_cols[0], state);
     render_reclaimable_summary(frame, top_cols[1], state);
 
-    // Middle row: CPU mini-card | RAM/Swap | Net mini-card
+    // Middle row: CPU mini-card | RAM & Swap | Net mini-card
     let mid_cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -44,16 +72,27 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let cpu_summary = state
         .resources
         .as_ref()
-        .map(|r| format!("{:.1}%  (Load {:.2})", r.cpu_total_percent, r.load_avg[0]))
-        .unwrap_or_else(|| "Sampling...".to_string());
-    render_sparkline_card(
-        frame,
-        mid_cols[0],
-        &format!(
+        .map(|r| {
+            if mid_cols[0].width < 28 {
+                format!("{:.1}% (L {:.2})", r.cpu_total_percent, r.load_avg[0])
+            } else {
+                format!("{:.1}%  (Load {:.2})", r.cpu_total_percent, r.load_avg[0])
+            }
+        })
+        .unwrap_or_else(|| tr(state.language, "dash.sampling").to_string());
+    let cpu_title = if mid_cols[0].width < 28 {
+        tr(state.language, "hud.cpu").to_string()
+    } else {
+        format!(
             "{} ({})",
             tr(state.language, "dash.telemetry"),
             tr(state.language, "hud.cpu")
-        ),
+        )
+    };
+    render_sparkline_card(
+        frame,
+        mid_cols[0],
+        &cpu_title,
         &cpu_summary,
         &state.cpu_history,
         palette.accent,
@@ -83,10 +122,10 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         &palette,
     );
 
-    // Bottom row: Agent anomaly badge + Quick Actions
+    // Bottom row: Agent Health & Env | Interactive Quick Actions
     let bot_cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
         .split(rows[2]);
 
     render_agent_health_card(frame, bot_cols[0], state);
@@ -107,52 +146,111 @@ fn render_disk_overview(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if inner.height < 2 {
+    if inner.height == 0 || inner.width == 0 {
         return;
     }
 
-    let (label, ratio) = if let Some(res) = &state.resources
-        && let Some(disk) = res.disks.first()
-    {
-        let used = disk.total_bytes.saturating_sub(disk.available_bytes);
-        let r = if disk.total_bytes > 0 {
-            (used as f64 / disk.total_bytes as f64).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let txt = format!(
-            "{} — {} free of {} (R: {} W: {})",
-            disk.mount_point.display(),
-            format_bytes(disk.available_bytes),
-            format_bytes(disk.total_bytes),
-            format_rate(disk.read_bytes_per_sec),
-            format_rate(disk.write_bytes_per_sec),
-        );
-        (txt, r)
-    } else {
-        (
-            format!(
-                "OS: {:?} ({}) · Privilege: {:?}",
-                state.profile.os, state.profile.arch, state.profile.privilege
+    let mut lines = Vec::new();
+    let sys_line = format!(
+        "{} ({}) · {}",
+        format_os_label(&state.profile.os),
+        state.profile.arch,
+        format_privilege_label(state.profile.privilege, state.language)
+    );
+    lines.push(Line::from(Span::styled(
+        truncate_chars(&sys_line, inner.width as usize),
+        palette.muted_style(),
+    )));
+
+    if let Some(health) = state.system_health_score() {
+        let grade_lbl = format_health_grade_label(health.grade, state.language);
+        let h_style = health_grade_style(health.grade, &palette);
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "health.label")),
+                palette.muted_style(),
             ),
-            0.0,
-        )
-    };
+            Span::styled(format!("{}/100 ({grade_lbl})", health.score), h_style),
+        ]));
+        if let Some(first_warn) = health.warnings.first()
+            && inner.height >= 4
+        {
+            let g = glyphs(state.icon_set);
+            let warn_style = if health.grade == HealthGrade::Critical {
+                Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(palette.warning)
+            };
+            let warn_text =
+                truncate_chars(&format!("{} {first_warn}", g.warn), inner.width as usize);
+            lines.push(Line::from(Span::styled(warn_text, warn_style)));
+        }
+    }
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(2),
-            Constraint::Min(0),
-        ])
-        .split(inner);
+    if let Some(res) = &state.resources
+        && !res.disks.is_empty()
+    {
+        let max_disks = (inner.height as usize).saturating_sub(lines.len()).min(4);
+        let bar_w = if inner.width >= 44 {
+            10
+        } else if inner.width >= 30 {
+            6
+        } else {
+            4
+        };
+        for disk in res.disks.iter().take(max_disks) {
+            let used = disk.total_bytes.saturating_sub(disk.available_bytes);
+            let ratio = if disk.total_bytes > 0 {
+                (used as f64 / disk.total_bytes as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let pct = ratio * 100.0;
+            let bar = fractional_bar(ratio, bar_w, state.icon_set);
+            let bar_color = if pct >= 90.0 {
+                palette.danger
+            } else if pct >= 75.0 {
+                palette.warning
+            } else {
+                palette.accent
+            };
 
-    frame.render_widget(Paragraph::new(label), chunks[0]);
-    let gauge = Gauge::default()
-        .gauge_style(Style::default().fg(palette.accent).bg(palette.surface))
-        .ratio(ratio);
-    frame.render_widget(gauge, chunks[1]);
+            let mount = disk.mount_point.display().to_string();
+            let mount_w = if inner.width >= 44 { 10 } else { 6 };
+            let mount_trim = truncate_chars(&mount, mount_w);
+            let size_info = if inner.width >= 48 {
+                format!(
+                    "{} free / {}",
+                    format_compact_bytes(disk.available_bytes),
+                    format_compact_bytes(disk.total_bytes)
+                )
+            } else {
+                format!("{} free", format_compact_bytes(disk.available_bytes))
+            };
+
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{mount_trim:<mount_w$} "),
+                    Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(bar, Style::default().fg(bar_color)),
+                Span::styled(
+                    format!(" {:>5.1}% ", pct),
+                    Style::default().fg(bar_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(size_info, palette.muted_style()),
+            ]));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "dash.sampling"),
+            palette.muted_style(),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_reclaimable_summary(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -169,64 +267,158 @@ fn render_reclaimable_summary(frame: &mut Frame<'_>, area: Rect, state: &AppStat
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let lines = if let Some(summary) = &state.scan_summary {
-        let sel_bytes: u64 = summary
-            .items
-            .iter()
-            .filter(|i| state.selected_item_ids.contains(&i.id))
-            .map(|i| i.size_bytes)
-            .sum();
-        let locked_count = summary
-            .items
-            .iter()
-            .filter(|i| i.requires_elevation.is_some())
-            .count();
-        vec![
-            Line::from(vec![
-                Span::styled(
-                    format!("{}: ", tr(state.language, "dash.total_found")),
-                    palette.muted_style(),
-                ),
-                Span::styled(
-                    format!(
-                        "{} ({} items)",
-                        format_bytes(summary.total_bytes),
-                        summary.items.len()
-                    ),
-                    Style::default()
-                        .fg(palette.warning)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    format!("{}: ", tr(state.language, "dash.selected_clean")),
-                    palette.muted_style(),
-                ),
-                Span::styled(
-                    format_bytes(sel_bytes),
-                    Style::default()
-                        .fg(palette.success)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("  ·  Locked: {locked_count}"),
-                    palette.muted_style(),
-                ),
-            ]),
-            Line::from(Span::styled(
-                format!(
-                    "Profile: {:?} ({} ms)",
-                    summary.profile, summary.duration_ms
-                ),
-                palette.muted_style(),
-            )),
-        ]
-    } else {
-        vec![Line::from(tr(state.language, "cleaner.no_scan"))]
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let Some(summary) = &state.scan_summary else {
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "cleaner.no_scan"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
     };
 
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let sel_bytes: u64 = summary
+        .items
+        .iter()
+        .filter(|i| state.selected_item_ids.contains(&i.id))
+        .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+    let locked_count = summary
+        .items
+        .iter()
+        .filter(|i| i.requires_elevation.is_some())
+        .count();
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "dash.total_found")),
+                palette.muted_style(),
+            ),
+            Span::styled(
+                format!(
+                    "{} ({} {})",
+                    format_bytes(summary.total_bytes),
+                    summary.items.len(),
+                    tr(state.language, "dash.items")
+                ),
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "dash.selected_clean")),
+                palette.muted_style(),
+            ),
+            Span::styled(
+                format_bytes(sel_bytes),
+                Style::default()
+                    .fg(palette.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    " · {}: {locked_count} · {}",
+                    tr(state.language, "dash.locked"),
+                    format_profile_label(summary.profile, state.language)
+                ),
+                palette.muted_style(),
+            ),
+        ]),
+    ];
+
+    // Aggregate bytes across the 5 core categories: System, Browser, App, Dev, AI Agent
+    let mut sys_bytes = 0u64;
+    let mut browser_bytes = 0u64;
+    let mut app_bytes = 0u64;
+    let mut dev_bytes = 0u64;
+    let mut ai_bytes = 0u64;
+    for item in &summary.items {
+        match item.category {
+            CleanerCategory::System | CleanerCategory::Privacy => {
+                sys_bytes = sys_bytes.saturating_add(item.size_bytes);
+            }
+            CleanerCategory::Browser => {
+                browser_bytes = browser_bytes.saturating_add(item.size_bytes);
+            }
+            CleanerCategory::App | CleanerCategory::Remnant => {
+                app_bytes = app_bytes.saturating_add(item.size_bytes);
+            }
+            CleanerCategory::DevGlobal | CleanerCategory::DevProject => {
+                dev_bytes = dev_bytes.saturating_add(item.size_bytes);
+            }
+            CleanerCategory::AiAgent => {
+                ai_bytes = ai_bytes.saturating_add(item.size_bytes);
+            }
+            CleanerCategory::Duplicate | CleanerCategory::Disk => {}
+        }
+    }
+
+    let buckets = [
+        (
+            format_category_label(CleanerCategory::System, state.language),
+            sys_bytes,
+            palette.accent,
+        ),
+        (
+            format_category_label(CleanerCategory::Browser, state.language),
+            browser_bytes,
+            palette.info,
+        ),
+        (
+            format_category_label(CleanerCategory::App, state.language),
+            app_bytes,
+            palette.accent_secondary,
+        ),
+        (
+            format_category_label(CleanerCategory::DevGlobal, state.language),
+            dev_bytes,
+            palette.warning,
+        ),
+        (
+            format_category_label(CleanerCategory::AiAgent, state.language),
+            ai_bytes,
+            palette.success,
+        ),
+    ];
+
+    let max_cat = buckets.iter().map(|(_, b, _)| *b).max().unwrap_or(0).max(1);
+    let remaining_rows = inner.height.saturating_sub(2) as usize;
+    let bar_w = if inner.width >= 42 {
+        10
+    } else if inner.width >= 30 {
+        6
+    } else {
+        4
+    };
+    let label_w = if inner.width >= 42 { 13 } else { 10 };
+
+    // On compact heights show non-zero / top categories first so nothing important vanishes
+    let mut display_buckets: Vec<(&'static str, u64, Color)> = buckets.to_vec();
+    if remaining_rows < display_buckets.len() {
+        display_buckets.sort_by_key(|(_, b, _)| std::cmp::Reverse(*b));
+    }
+
+    for (label, bytes, color) in display_buckets.into_iter().take(remaining_rows) {
+        let ratio = (bytes as f64 / max_cat as f64).clamp(0.0, 1.0);
+        let bar = fractional_bar(ratio, bar_w, state.icon_set);
+        let lbl = truncate_chars(label, label_w);
+        lines.push(Line::from(vec![
+            Span::styled(format!("{lbl:<label_w$} "), palette.muted_style()),
+            Span::styled(bar, Style::default().fg(color)),
+            Span::styled(
+                format!(" {:>8}", format_compact_bytes(bytes)),
+                Style::default().fg(palette.fg),
+            ),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_ram_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -243,40 +435,69 @@ fn render_ram_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if inner.height < 2 {
+    if inner.height < 2 || inner.width == 0 {
         return;
     }
 
-    let (text, ratio) = if let Some(res) = &state.resources {
+    let (text, ratio, swap_text) = if let Some(res) = &state.resources {
         let r = if res.mem_total_bytes > 0 {
             (res.mem_used_bytes as f64 / res.mem_total_bytes as f64).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let t = format!(
-            "{} / {}  (Swap: {})",
-            format_bytes(res.mem_used_bytes),
-            format_bytes(res.mem_total_bytes),
-            format_bytes(res.swap_used_bytes),
-        );
-        (t, r)
+        let t = if inner.width < 26 {
+            format!(
+                "{}/{}",
+                format_compact_bytes(res.mem_used_bytes),
+                format_compact_bytes(res.mem_total_bytes),
+            )
+        } else {
+            format!(
+                "{} / {}",
+                format_bytes(res.mem_used_bytes),
+                format_bytes(res.mem_total_bytes),
+            )
+        };
+        let s = format!("Swap: {}", format_compact_bytes(res.swap_used_bytes));
+        (t, r, s)
     } else {
-        ("Sampling...".to_string(), 0.0)
+        (
+            tr(state.language, "dash.sampling").to_string(),
+            0.0,
+            String::new(),
+        )
     };
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(2),
-            Constraint::Min(0),
-        ])
-        .split(inner);
-    frame.render_widget(Paragraph::new(text), chunks[0]);
-    let gauge = Gauge::default()
-        .gauge_style(Style::default().fg(palette.info).bg(palette.surface))
-        .ratio(ratio);
-    frame.render_widget(gauge, chunks[1]);
+    let pct = ratio * 100.0;
+    let bar_w = (inner.width as usize).saturating_sub(8).clamp(4, 24);
+    let bar = fractional_bar(ratio, bar_w, state.icon_set);
+    let bar_color = if pct >= 88.0 {
+        palette.danger
+    } else if pct >= 70.0 {
+        palette.warning
+    } else {
+        palette.info
+    };
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            text,
+            Style::default()
+                .fg(palette.info)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(vec![
+            Span::styled(bar, Style::default().fg(bar_color)),
+            Span::styled(
+                format!(" {:>4.1}%", pct),
+                Style::default().fg(bar_color).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    if inner.height >= 3 && !swap_text.is_empty() {
+        lines.push(Line::from(Span::styled(swap_text, palette.muted_style())));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_agent_health_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -293,7 +514,11 @@ fn render_agent_health_card(frame: &mut Frame<'_>, area: Rect, state: &AppState)
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let lines = if let Some(agents) = &state.agents {
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let mut lines = if let Some(agents) = &state.agents {
         let anomalies = agents.zombie_count + agents.orphan_count + agents.runaway_count;
         let badge_style = if anomalies > 0 {
             Style::default()
@@ -312,7 +537,9 @@ fn render_agent_health_card(frame: &mut Frame<'_>, area: Rect, state: &AppState)
                 ),
                 Span::styled(
                     format!("{} / {}", agents.active_count, agents.total_agents),
-                    Style::default().fg(palette.success),
+                    Style::default()
+                        .fg(palette.success)
+                        .add_modifier(Modifier::BOLD),
                 ),
             ]),
             Line::from(vec![
@@ -330,18 +557,50 @@ fn render_agent_health_card(frame: &mut Frame<'_>, area: Rect, state: &AppState)
             ]),
         ]
     } else {
-        vec![Line::from(tr(state.language, "agents.empty"))]
+        vec![Line::from(Span::styled(
+            tr(state.language, "agents.empty"),
+            palette.muted_style(),
+        ))]
     };
 
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    // Always render Toolchains & PkgMgrs cleanly so it is never clipped on 80x24
+    let env_line = format!(
+        "{}: {} | {}: {}",
+        tr(state.language, "dash.toolchains"),
+        state.profile.toolchains.len(),
+        tr(state.language, "dash.pkg_mgrs"),
+        state.profile.package_managers.len()
+    );
+    lines.push(Line::from(Span::styled(
+        truncate_chars(&env_line, inner.width as usize),
+        palette.muted_style(),
+    )));
+
+    if let Some(clean) = &state.last_clean_summary {
+        let clean_line = format!(
+            "{} ({}): {} ({} ok, {} skip)",
+            tr(state.language, "dash.last_clean"),
+            format_mode_label(clean.mode, state.language),
+            format_bytes(clean.freed_bytes),
+            clean.succeeded_count,
+            clean.skipped_count
+        );
+        lines.push(Line::from(Span::styled(
+            truncate_chars(&clean_line, inner.width as usize),
+            Style::default().fg(palette.success),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_quick_actions_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+fn render_quick_actions_card(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
+    let g = glyphs(state.icon_set);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(palette.border_style())
+        .border_style(palette.focused_border_style())
         .style(palette.base_style())
         .title(Line::from(Span::styled(
             format!(" {} ", tr(state.language, "dash.quick_actions")),
@@ -350,31 +609,74 @@ fn render_quick_actions_card(frame: &mut Frame<'_>, area: Rect, state: &AppState
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let mut lines = vec![
-        Line::from(Span::styled(
-            tr(state.language, "dash.smart_scan"),
-            Style::default().fg(palette.fg),
-        )),
-        Line::from(Span::styled(
-            format!(
-                "Toolchains: {} | PkgMgrs: {}",
-                state.profile.toolchains.len(),
-                state.profile.package_managers.len()
-            ),
-            palette.muted_style(),
-        )),
-    ];
-    if let Some(clean) = &state.last_clean_summary {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "Last Clean ({:?}): freed {} ({} ok, {} skipped)",
-                clean.mode,
-                format_bytes(clean.freed_bytes),
-                clean.succeeded_count,
-                clean.skipped_count
-            ),
-            Style::default().fg(palette.success),
-        )));
+    if inner.height == 0 || inner.width == 0 {
+        return;
     }
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+
+    let actions = [
+        (tr(state.language, "dash.action_quick_scan"), "[Enter]"),
+        (tr(state.language, "dash.action_dev_scan"), "[3]"),
+        (tr(state.language, "dash.action_disk"), "[4]"),
+        (tr(state.language, "dash.action_agents"), "[6]"),
+    ];
+
+    let selected = state.dashboard_action_selected.min(actions.len() - 1);
+    for (idx, (label, tag)) in actions.iter().enumerate() {
+        let y = inner.y.saturating_add(idx as u16);
+        if y >= inner.bottom() {
+            break;
+        }
+        let row_rect = Rect::new(inner.x, y, inner.width, 1);
+        state.dashboard_action_areas.push((idx, row_rect));
+
+        let is_sel = idx == selected;
+        let prefix = if is_sel {
+            format!("{} ", g.arrow)
+        } else {
+            "  ".to_string()
+        };
+        let tag_w = tag.chars().count();
+        let prefix_w = prefix.chars().count();
+        let avail_label = (inner.width as usize)
+            .saturating_sub(prefix_w)
+            .saturating_sub(tag_w + 2);
+        let label_trim = truncate_chars(label, avail_label);
+        let pad = (inner.width as usize)
+            .saturating_sub(prefix_w + label_trim.chars().count() + tag_w + 1);
+
+        let row_style = if is_sel {
+            palette.highlight_style()
+        } else {
+            Style::default().fg(palette.fg)
+        };
+        let tag_style = if is_sel {
+            palette.highlight_style()
+        } else {
+            palette.muted_style()
+        };
+
+        let spans = vec![
+            Span::styled(prefix, row_style),
+            Span::styled(label_trim, row_style),
+            Span::styled(" ".repeat(pad), row_style),
+            Span::styled(*tag, tag_style),
+            Span::styled(" ", row_style),
+        ];
+        frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
 }

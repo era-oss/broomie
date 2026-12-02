@@ -2,11 +2,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use broomie_platform::{PlatformProfile, StandardPaths, SupportStatus};
+use broomie_platform::{OsKind, PlatformProfile, StandardPaths, SupportStatus};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
-use crate::fs_util::{emit_progress, is_excluded, make_item_id, measure_path, run_blocking_scan};
+use crate::fs_util::{
+    emit_progress, is_excluded, is_protected_cleaner_target, make_item_id, measure_path,
+    run_blocking_scan,
+};
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
 };
@@ -213,6 +216,7 @@ impl CleanerModule for CommonSystemCleaner {
             return Err(CleanerError::Cancelled);
         }
 
+        let profile = ctx.profile.clone();
         let paths = ctx.paths.clone();
         let excludes = ctx.excludes.to_vec();
         let cancel_bg = cancel.clone();
@@ -227,7 +231,7 @@ impl CleanerModule for CommonSystemCleaner {
                 if cancel_bg.is_cancelled() {
                     return Err(CleanerError::Cancelled);
                 }
-                if is_excluded(&cand.path, &excludes) {
+                if is_excluded(&cand.path, &excludes) || is_protected_cleaner_target(&cand.path) {
                     continue;
                 }
                 let (size_bytes, file_count) = measure_path(&cand.path, &cancel_bg)?;
@@ -256,6 +260,12 @@ impl CleanerModule for CommonSystemCleaner {
                 });
             }
 
+            for trash_item in collect_empty_trash_items(&profile, &paths, &excludes, &cancel_bg)? {
+                total_files = total_files.saturating_add(trash_item.file_count);
+                total_bytes = total_bytes.saturating_add(trash_item.size_bytes);
+                items.push(trash_item);
+            }
+
             Ok((items, total_files, total_bytes))
         })
         .await?;
@@ -266,4 +276,160 @@ impl CleanerModule for CommonSystemCleaner {
 
         Ok(items)
     }
+}
+
+fn collect_empty_trash_items(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    excludes: &[String],
+    cancel: &CancellationToken,
+) -> Result<Vec<CleanItem>, CleanerError> {
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+
+    match &profile.os {
+        OsKind::Linux(_) => {
+            let mut trash_roots = Vec::new();
+            for tmpl in ["$XDG_DATA_HOME/Trash", "~/.local/share/Trash"] {
+                if let Some(p) = paths.expand_template(tmpl) {
+                    trash_roots.push(p);
+                }
+            }
+            trash_roots.extend(paths.trash_dirs.iter().cloned());
+
+            for trash_dir in trash_roots {
+                if cancel.is_cancelled() {
+                    return Err(CleanerError::Cancelled);
+                }
+                if !trash_dir.is_dir()
+                    || !seen.insert(trash_dir.clone())
+                    || is_excluded(&trash_dir, excludes)
+                {
+                    continue;
+                }
+
+                let mut subdirs = Vec::new();
+                let mut total_bytes = 0u64;
+                let mut total_files = 0u64;
+                for sub in ["files", "info", "expunged"] {
+                    let sub_path = trash_dir.join(sub);
+                    if sub_path.is_dir() {
+                        let (b, f) = measure_path(&sub_path, cancel)?;
+                        total_bytes = total_bytes.saturating_add(b);
+                        total_files = total_files.saturating_add(f);
+                        subdirs.push(sub_path);
+                    }
+                }
+                if subdirs.is_empty() || (total_bytes == 0 && total_files == 0) {
+                    continue;
+                }
+
+                let mut args: Vec<String> = subdirs
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                args.extend([
+                    "-mindepth".to_string(),
+                    "1".to_string(),
+                    "-delete".to_string(),
+                ]);
+
+                items.push(CleanItem {
+                    id: make_item_id(
+                        "system.common",
+                        &format!("empty_trash:{}", trash_dir.to_string_lossy()),
+                    ),
+                    cleaner_id: "system.common".to_string(),
+                    label: "Empty User Trash".to_string(),
+                    path: trash_dir,
+                    allowed_root: None,
+                    size_bytes: total_bytes,
+                    file_count: total_files,
+                    category: CleanerCategory::System,
+                    risk: RiskLevel::Moderate,
+                    method: CleanMethod::CliCommand {
+                        program: "find".to_string(),
+                        args,
+                    },
+                    selected_by_default: false,
+                    requires_elevation: None,
+                    active_pids: Vec::new(),
+                    activity: None,
+                    notes: Some(
+                        "Empties FreeDesktop Trash ({files,info,expunged}) directly without moving Trash into Trash"
+                            .to_string(),
+                    ),
+                });
+            }
+        }
+        OsKind::MacOs { .. } => {
+            let mut trash_roots = Vec::new();
+            if let Some(p) = paths.expand_template("~/.Trash") {
+                trash_roots.push(p);
+            }
+            trash_roots.extend(paths.trash_dirs.iter().cloned());
+
+            for trash_dir in trash_roots {
+                if cancel.is_cancelled() {
+                    return Err(CleanerError::Cancelled);
+                }
+                if !trash_dir.is_dir()
+                    || !seen.insert(trash_dir.clone())
+                    || is_excluded(&trash_dir, excludes)
+                {
+                    continue;
+                }
+
+                let has_user_entries = std::fs::read_dir(&trash_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|entry| entry.file_name().to_string_lossy() != ".localized");
+                if !has_user_entries {
+                    continue;
+                }
+
+                let (size_bytes, file_count) = measure_path(&trash_dir, cancel)?;
+                if size_bytes == 0 && file_count == 0 {
+                    continue;
+                }
+
+                items.push(CleanItem {
+                    id: make_item_id(
+                        "system.common",
+                        &format!("empty_trash:{}", trash_dir.to_string_lossy()),
+                    ),
+                    cleaner_id: "system.common".to_string(),
+                    label: "Empty User Trash".to_string(),
+                    path: trash_dir.clone(),
+                    allowed_root: None,
+                    size_bytes,
+                    file_count,
+                    category: CleanerCategory::System,
+                    risk: RiskLevel::Moderate,
+                    method: CleanMethod::CliCommand {
+                        program: "find".to_string(),
+                        args: vec![
+                            trash_dir.to_string_lossy().into_owned(),
+                            "-mindepth".to_string(),
+                            "1".to_string(),
+                            "-delete".to_string(),
+                        ],
+                    },
+                    selected_by_default: false,
+                    requires_elevation: None,
+                    active_pids: Vec::new(),
+                    activity: None,
+                    notes: Some(
+                        "Empties ~/.Trash contents directly without moving Trash into Trash"
+                            .to_string(),
+                    ),
+                });
+            }
+        }
+        OsKind::Windows { .. } => {}
+    }
+
+    Ok(items)
 }

@@ -5,138 +5,130 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, Wrap};
 
-use crate::app::{AppState, LogFilter};
+use crate::app::{AppState, FocusPane, LogFilter};
+use crate::components::widgets::{
+    format_os_label, format_privilege_label, glyphs, render_inline_search_bar, render_subview_strip,
+};
 use crate::i18n::tr;
 
-/// Renders `[9] Logs`: live diagnostic/error log viewer, filter bar, detail inspector, and bug report copy.
+/// Renders `[9] Logs`: 1-row borderless filter strip (`All (N) │ Errors (E) │ Warnings (W)`),
+/// inline `/search`, responsive Master-Detail split with `FocusPane` highlight, and scrollable Detail pane.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
-    let palette = state.palette();
-
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(8),
-            Constraint::Length(2),
-        ])
-        .split(area);
-
-    // Top summary + filter pills + log file path bar
-    let counts = state.diagnostic_counts();
-    let bar_block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(palette.border_style())
-        .style(palette.base_style());
-    let bar_inner = bar_block.inner(rows[0]);
-
-    let mut spans = vec![
-        Span::styled(
-            format!(" Errors: {} ", counts.errors),
-            Style::default()
-                .fg(palette.danger)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("|", palette.muted_style()),
-        Span::styled(
-            format!(" Warnings: {} ", counts.warnings),
-            Style::default()
-                .fg(palette.warning)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("|", palette.muted_style()),
-        Span::styled(
-            format!(" Info: {} ", counts.infos),
-            Style::default().fg(palette.info),
-        ),
-        Span::styled("  ", palette.muted_style()),
-    ];
-
-    let mut cursor_x = bar_inner.x.saturating_add(
-        spans
-            .iter()
-            .map(|s| s.content.chars().count() as u16)
-            .sum::<u16>(),
-    );
-    state.subview_bar_areas.clear();
-
-    let filters = [
-        (
-            LogFilter::All,
-            format!("[{}]", tr(state.language, "logs.filter_all")),
-        ),
-        (
-            LogFilter::Errors,
-            format!("[{}]", tr(state.language, "logs.filter_errors")),
-        ),
-        (
-            LogFilter::Warnings,
-            format!("[{}]", tr(state.language, "logs.filter_warnings")),
-        ),
-    ];
-
-    for (idx, (filter, label)) in filters.into_iter().enumerate() {
-        let w = label.chars().count() as u16;
-        if cursor_x < bar_inner.right() && bar_inner.height > 0 {
-            let vis_w = w.min(bar_inner.right().saturating_sub(cursor_x));
-            if vis_w > 0 {
-                state
-                    .subview_bar_areas
-                    .push((idx, Rect::new(cursor_x, bar_inner.y, vis_w, 1)));
-            }
-        }
-        cursor_x = cursor_x.saturating_add(w + 1);
-        let style = if filter == state.log_filter {
-            Style::default()
-                .fg(palette.highlight_fg)
-                .bg(palette.accent_secondary)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            palette.muted_style()
-        };
-        spans.push(Span::styled(label, style));
-        spans.push(Span::raw(" "));
+    if area.width < 4 || area.height < 4 {
+        state.list_body_area = Rect::default();
+        return;
     }
 
-    let log_path = state.paths.broomie_log_file();
-    spans.push(Span::styled(
-        format!("  {}", log_path.display()),
-        palette.muted_style(),
-    ));
+    let palette = state.palette();
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(3)])
+        .split(area);
 
-    frame.render_widget(Paragraph::new(Line::from(spans)).block(bar_block), rows[0]);
-
-    // Split master list & detail inspector
-    let split_dir = if rows[1].width >= 90 {
-        Direction::Horizontal
-    } else {
-        Direction::Vertical
+    let counts = state.diagnostic_counts();
+    let all_label = format!(
+        "{} ({})",
+        tr(state.language, "logs.filter_all"),
+        state.diagnostic_logs.len()
+    );
+    let err_label = format!(
+        "{} ({})",
+        tr(state.language, "logs.filter_errors"),
+        counts.errors
+    );
+    let warn_label = format!(
+        "{} ({})",
+        tr(state.language, "logs.filter_warnings"),
+        counts.warnings
+    );
+    let filter_labels = [all_label.as_str(), err_label.as_str(), warn_label.as_str()];
+    let active_idx = match state.log_filter {
+        LogFilter::All => 0,
+        LogFilter::Errors => 1,
+        LogFilter::Warnings => 2,
     };
-    let panes = Layout::default()
-        .direction(split_dir)
-        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-        .split(rows[1]);
+
+    let log_path = state.paths.broomie_log_file();
+    let log_name = log_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "broomie.log".to_string());
+    let right_badge = Some(Span::styled(format!(" {log_name} "), palette.muted_style()));
+
+    let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
+    render_subview_strip(
+        frame,
+        rows[0],
+        &filter_labels,
+        active_idx,
+        right_badge,
+        &palette,
+        &mut subview_areas,
+    );
+    state.subview_bar_areas = subview_areas;
 
     let filtered = state.filtered_diagnostic_logs();
     let row_count = filtered.len();
+    let selected_idx = if row_count == 0 {
+        0
+    } else {
+        state.logs_selected.min(row_count - 1)
+    };
+    let selected_entry = filtered.get(selected_idx).copied().cloned();
+    drop(filtered);
 
+    let show_split = state.last_layout_tier.shows_inspector();
+    if !show_split {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_detail_pane(frame, rows[1], state, selected_entry.as_ref(), true);
+        } else {
+            render_master_pane(frame, rows[1], state, selected_idx);
+        }
+        return;
+    }
+
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .split(rows[1]);
+
+    render_master_pane(frame, panes[0], state, selected_idx);
+    render_detail_pane(frame, panes[1], state, selected_entry.as_ref(), false);
+}
+
+fn render_master_pane(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    selected_idx: usize,
+) {
+    let palette = state.palette();
+    let g = glyphs(state.icon_set);
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_count = state.diagnostic_logs.len();
+
+    let filtered = state.filtered_diagnostic_logs();
+    let row_count = filtered.len();
     let table_rows: Vec<Row<'_>> = filtered
         .iter()
         .map(|entry| {
             let (lvl_badge, lvl_style) = match entry.level {
                 DiagnosticLevel::Error => (
-                    "[ERR]",
+                    format!("{} ERR", g.error),
                     Style::default()
                         .fg(palette.danger)
                         .add_modifier(Modifier::BOLD),
                 ),
                 DiagnosticLevel::Warn => (
-                    "[WARN]",
+                    format!("{} WRN", g.warn),
                     Style::default()
                         .fg(palette.warning)
                         .add_modifier(Modifier::BOLD),
                 ),
-                DiagnosticLevel::Info => ("[INFO]", Style::default().fg(palette.info)),
+                DiagnosticLevel::Info => {
+                    (format!("{} INF", g.info), Style::default().fg(palette.info))
+                }
             };
             let ts = entry.timestamp.format("%H:%M:%S").to_string();
             let one_line_msg = entry.message.replace(['\n', '\r'], " ");
@@ -148,75 +140,115 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             ])
         })
         .collect();
-
-    let selected_idx = if row_count == 0 {
-        0
-    } else {
-        state.logs_selected.min(row_count - 1)
-    };
-    let selected_entry = filtered.get(selected_idx).copied().cloned();
     drop(filtered);
 
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
     let master_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(palette.focused_border_style())
+        .border_style(border_style)
         .style(palette.base_style())
         .title(Line::from(Span::styled(
             format!(" {} ({row_count}) ", tr(state.language, "logs.title")),
             palette.title_style(),
         )));
+    let inner = master_block.inner(area);
+    frame.render_widget(master_block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let table_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            row_count,
+            total_count,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
 
     if row_count == 0 {
-        let inner = master_block.inner(panes[0]);
         state.list_body_area = Rect::default();
         state.logs_table_state.select(None);
-        frame.render_widget(master_block, panes[0]);
         frame.render_widget(
             Paragraph::new(tr(state.language, "logs.empty"))
                 .wrap(Wrap { trim: false })
                 .style(palette.muted_style()),
-            inner,
+            table_area,
         );
-    } else {
-        let inner = master_block.inner(panes[0]);
-        state.list_body_area = Rect::new(
-            inner.x,
-            inner.y.saturating_add(1),
-            inner.width,
-            inner.height.saturating_sub(1),
-        );
-        let mut table_state = std::mem::take(&mut state.logs_table_state);
-        table_state.select(Some(selected_idx));
-        let table = Table::new(
-            table_rows,
-            [
-                Constraint::Length(7),
-                Constraint::Length(9),
-                Constraint::Length(22),
-                Constraint::Min(16),
-            ],
-        )
-        .header(Row::new(vec!["Level", "Time", "Source", "Message"]).style(palette.title_style()))
-        .block(master_block)
-        .row_highlight_style(palette.highlight_style())
-        .highlight_symbol("▶ ");
-        frame.render_stateful_widget(table, panes[0], &mut table_state);
-        state.logs_table_state = table_state;
+        return;
     }
 
-    // Detail inspector pane
+    state.list_body_area = Rect::new(
+        table_area.x,
+        table_area.y.saturating_add(1),
+        table_area.width,
+        table_area.height.saturating_sub(1),
+    );
+    let mut table_state = std::mem::take(&mut state.logs_table_state);
+    table_state.select(Some(selected_idx));
+    let table = Table::new(
+        table_rows,
+        [
+            Constraint::Length(7),
+            Constraint::Length(9),
+            Constraint::Length(22),
+            Constraint::Min(14),
+        ],
+    )
+    .header(Row::new(vec!["Level", "Time", "Source", "Message"]).style(palette.title_style()))
+    .row_highlight_style(palette.highlight_style())
+    .highlight_symbol("▶ ");
+    frame.render_stateful_widget(table, table_area, &mut table_state);
+    state.logs_table_state = table_state;
+}
+
+fn render_detail_pane(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    selected_entry: Option<&broomie_core::DiagnosticEntry>,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
     let detail_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(palette.border_style())
+        .border_style(border_style)
         .style(palette.base_style())
         .title(Line::from(Span::styled(
             format!(" {} ", tr(state.language, "logs.detail_title")),
             palette.title_style(),
         )));
-    let detail_inner = detail_block.inner(panes[1]);
-    frame.render_widget(detail_block, panes[1]);
+    let detail_inner = detail_block.inner(area);
+    frame.render_widget(detail_block, area);
+
+    if detail_inner.width == 0 || detail_inner.height == 0 {
+        return;
+    }
 
     if let Some(entry) = selected_entry {
         let lvl_style = match entry.level {
@@ -228,7 +260,20 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .add_modifier(Modifier::BOLD),
             DiagnosticLevel::Info => Style::default().fg(palette.info),
         };
-        let mut lines = vec![
+        let os_label = format_os_label(&state.profile.os);
+        let priv_label = format_privilege_label(state.profile.privilege, state.language);
+
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if compact_back_hint {
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "cleaner.back_list_hint"),
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+        }
+        lines.extend([
             Line::from(vec![
                 Span::styled("Timestamp: ", palette.muted_style()),
                 Span::raw(entry.timestamp.to_rfc3339()),
@@ -244,14 +289,14 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             Line::from(vec![
                 Span::styled("Host:      ", palette.muted_style()),
                 Span::raw(format!(
-                    "{:?} / {} ({:?})",
-                    state.profile.os, state.profile.arch, state.profile.privilege
+                    "{os_label} / {} ({priv_label})",
+                    state.profile.arch
                 )),
             ]),
             Line::from(""),
             Line::from(Span::styled("Message:", palette.title_style())),
             Line::from(entry.message.clone()),
-        ];
+        ]);
 
         if let Some(detail) = &entry.detail
             && !detail.trim().is_empty()
@@ -264,21 +309,17 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         }
 
         frame.render_widget(
-            Paragraph::new(lines).wrap(Wrap { trim: false }),
+            Paragraph::new(lines)
+                .scroll((state.inspector_scroll, 0))
+                .wrap(Wrap { trim: false }),
             detail_inner,
         );
     } else {
         frame.render_widget(
-            Paragraph::new(tr(state.language, "logs.no_selection")).style(palette.muted_style()),
+            Paragraph::new(tr(state.language, "logs.no_selection"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
             detail_inner,
         );
     }
-
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            tr(state.language, "logs.hint"),
-            palette.muted_style(),
-        ))),
-        rows[2],
-    );
 }

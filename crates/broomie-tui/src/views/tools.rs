@@ -1,100 +1,120 @@
+use broomie_core::platform::PrivilegeLevel;
+use broomie_core::{OptimizationAction, OptimizationSeverity};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Cell, List, ListItem, Paragraph, Row, Table};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Cell, List, ListItem, Paragraph, Row, Table, Wrap,
+};
 
-use crate::app::{AppState, ToolsSubView};
-use crate::components::widgets::format_bytes;
+use crate::app::{AppState, FocusPane, SETTINGS_COUNT, ToolsSubView};
+use crate::components::widgets::{
+    format_app_source_label, format_bytes, format_optimization_category_label,
+    format_optimization_risk_label, format_optimization_severity_tag, format_profile_label,
+    format_remnant_kind_label, format_startup_backend_label, glyphs, icon_set_name,
+    render_inline_search_bar, render_subview_strip,
+};
 use crate::i18n::{language_name, tr};
 use crate::theme::theme_name;
 
-/// Renders `[8] Tools`: Installed Apps & Remnants + Startup Services + Settings (Theme/Lang/Excludes/Idle).
+/// Renders `[8] Tools`: 1-row borderless subview strip, correlated Installed Apps & App Remnants
+/// with scrollable Inspector, Startup Services with glyphs, and full Settings with Unsaved badge.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
-    let palette = state.palette();
-
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(8),
-            Constraint::Length(2),
-        ])
-        .split(area);
-
-    let sub_tabs = [
-        (ToolsSubView::Apps, tr(state.language, "tools.apps")),
-        (ToolsSubView::Startup, tr(state.language, "tools.startup")),
-        (ToolsSubView::Settings, tr(state.language, "tools.settings")),
-    ];
-    let sub_block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(palette.border_style())
-        .style(palette.base_style());
-    let sub_inner = sub_block.inner(rows[0]);
-    let mut sub_spans = Vec::new();
-    let mut cursor_x = sub_inner.x;
-    state.subview_bar_areas.clear();
-    for (idx, (sub, label)) in sub_tabs.into_iter().enumerate() {
-        let text = format!(" {label} ");
-        let w = text.chars().count() as u16;
-        if cursor_x < sub_inner.right() && sub_inner.height > 0 {
-            let vis_w = w.min(sub_inner.right().saturating_sub(cursor_x));
-            if vis_w > 0 {
-                state
-                    .subview_bar_areas
-                    .push((idx, Rect::new(cursor_x, sub_inner.y, vis_w, 1)));
-            }
-        }
-        cursor_x = cursor_x.saturating_add(w + 2);
-        let style = if sub == state.tools_subview {
-            Style::default()
-                .fg(palette.highlight_fg)
-                .bg(palette.accent_secondary)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            palette.muted_style()
-        };
-        sub_spans.push(Span::styled(text, style));
-        sub_spans.push(Span::raw("  "));
+    if area.width < 4 || area.height < 4 {
+        state.list_body_area = Rect::default();
+        return;
     }
 
-    frame.render_widget(
-        Paragraph::new(Line::from(sub_spans)).block(sub_block),
+    let palette = state.palette();
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(3)])
+        .split(area);
+
+    let opt_count = state.optimizations_total_count();
+    let opt_label = if opt_count > 0 {
+        format!("{} ({opt_count})", tr(state.language, "tools.sub_optimize"))
+    } else {
+        tr(state.language, "tools.sub_optimize").to_string()
+    };
+    let sub_labels = [
+        tr(state.language, "tools.sub_apps"),
+        tr(state.language, "tools.sub_startup"),
+        opt_label.as_str(),
+        tr(state.language, "tools.sub_settings"),
+    ];
+    let active_idx = match state.tools_subview {
+        ToolsSubView::Apps => 0,
+        ToolsSubView::Startup => 1,
+        ToolsSubView::Optimize => 2,
+        ToolsSubView::Settings => 3,
+    };
+
+    let right_badge = if state.config_dirty {
+        Some(Span::styled(
+            format!(" {} ", tr(state.language, "tools.unsaved_short")),
+            palette.pill_warning_style(),
+        ))
+    } else {
+        None
+    };
+
+    let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
+    render_subview_strip(
+        frame,
         rows[0],
+        &sub_labels,
+        active_idx,
+        right_badge,
+        &palette,
+        &mut subview_areas,
     );
+    state.subview_bar_areas = subview_areas;
 
     match state.tools_subview {
         ToolsSubView::Apps => render_apps_and_remnants(frame, rows[1], state),
         ToolsSubView::Startup => render_startup(frame, rows[1], state),
+        ToolsSubView::Optimize => render_optimize(frame, rows[1], state),
         ToolsSubView::Settings => render_settings(frame, rows[1], state),
     }
-
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            tr(state.language, "tools.hint"),
-            palette.muted_style(),
-        ))),
-        rows[2],
-    );
 }
 
 fn render_apps_and_remnants(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
-    let palette = state.palette();
+    let show_split = state.last_layout_tier.shows_inspector();
+    if !show_split {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_remnants_pane(frame, area, state, true);
+        } else {
+            render_apps_pane(frame, area, state);
+        }
+        return;
+    }
+
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(area);
 
-    let rows: Vec<Row<'_>> = state
-        .filtered_installed_apps()
+    render_apps_pane(frame, cols[0], state);
+    render_remnants_pane(frame, cols[1], state, false);
+}
+
+fn render_apps_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_count = state.installed_apps.len();
+
+    let filtered_apps = state.filtered_installed_apps();
+    let row_count = filtered_apps.len();
+    let rows: Vec<Row<'_>> = filtered_apps
         .iter()
         .map(|app| {
             Row::new(vec![
                 Cell::from(app.name.clone()),
                 Cell::from(app.version.clone().unwrap_or_else(|| "—".to_string())),
-                Cell::from(format!("{:?}", app.source)),
+                Cell::from(format_app_source_label(app.source)),
                 Cell::from(
                     app.estimated_size_bytes
                         .map(format_bytes)
@@ -103,98 +123,265 @@ fn render_apps_and_remnants(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
             ])
         })
         .collect();
-    let row_count = rows.len();
+    drop(filtered_apps);
+
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
     let apps_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(palette.focused_border_style())
+        .border_style(border_style)
         .style(palette.base_style())
         .title(Line::from(Span::styled(
             format!(" Installed Apps ({row_count}) "),
             palette.title_style(),
         )));
+    let inner = apps_block.inner(area);
+    frame.render_widget(apps_block, area);
 
-    if row_count == 0 {
-        let inner = apps_block.inner(cols[0]);
+    if inner.width == 0 || inner.height == 0 {
         state.list_body_area = Rect::default();
-        state.tools_apps_table_state.select(None);
-        frame.render_widget(apps_block, cols[0]);
-        frame.render_widget(
-            Paragraph::new("No apps loaded yet. Press [s] to scan.").style(palette.muted_style()),
-            inner,
-        );
-    } else {
-        let inner = apps_block.inner(cols[0]);
-        state.list_body_area = Rect::new(
-            inner.x,
-            inner.y.saturating_add(1),
-            inner.width,
-            inner.height.saturating_sub(1),
-        );
-        let selected_idx = state.tools_selected.min(row_count - 1);
-        let mut table_state = std::mem::take(&mut state.tools_apps_table_state);
-        table_state.select(Some(selected_idx));
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Percentage(40),
-                Constraint::Length(12),
-                Constraint::Length(14),
-                Constraint::Min(10),
-            ],
-        )
-        .header(Row::new(vec!["App", "Version", "Source", "Size"]).style(palette.title_style()))
-        .block(apps_block)
-        .row_highlight_style(palette.highlight_style())
-        .highlight_symbol("▶ ");
-        frame.render_stateful_widget(table, cols[0], &mut table_state);
-        state.tools_apps_table_state = table_state;
+        return;
     }
 
+    let table_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            row_count,
+            total_count,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if row_count == 0 {
+        state.list_body_area = Rect::default();
+        state.tools_apps_table_state.select(None);
+        frame.render_widget(
+            Paragraph::new("No apps loaded yet. Press [s] to scan.")
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            table_area,
+        );
+        return;
+    }
+
+    state.list_body_area = Rect::new(
+        table_area.x,
+        table_area.y.saturating_add(1),
+        table_area.width,
+        table_area.height.saturating_sub(1),
+    );
+    let selected_idx = state.tools_selected.min(row_count - 1);
+    let mut table_state = std::mem::take(&mut state.tools_apps_table_state);
+    table_state.select(Some(selected_idx));
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Min(16),
+            Constraint::Length(10),
+            Constraint::Length(12),
+            Constraint::Length(11),
+        ],
+    )
+    .header(Row::new(vec!["App", "Version", "Source", "Size"]).style(palette.title_style()))
+    .row_highlight_style(palette.highlight_style())
+    .highlight_symbol("▶ ");
+    frame.render_stateful_widget(table, table_area, &mut table_state);
+    state.tools_apps_table_state = table_state;
+}
+
+fn render_remnants_pane(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let selected_app = state.selected_installed_app().cloned();
+    let (matched, others) = state.correlate_app_remnants(selected_app.as_ref());
+
+    let matched_bytes: u64 = matched
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.size_bytes));
+    let other_bytes: u64 = others
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.size_bytes));
+
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
     let rem_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(palette.border_style())
+        .border_style(border_style)
         .style(palette.base_style())
         .title(Line::from(Span::styled(
-            format!(" App Remnants ({}) ", state.app_remnants.len()),
+            format!(
+                " {} ({} · {}) ",
+                tr(state.language, "tools.remnants_title"),
+                state.app_remnants.len(),
+                format_bytes(matched_bytes.saturating_add(other_bytes))
+            ),
             palette.title_style(),
         )));
-    let items: Vec<ListItem<'_>> = state
-        .app_remnants
-        .iter()
-        .map(|r| {
-            ListItem::new(Line::from(vec![
+    let inner = rem_block.inner(area);
+    frame.render_widget(rem_block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    if let Some(app) = &selected_app {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{} ", app.name),
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "({} · {})",
+                    app.identifier,
+                    format_app_source_label(app.source)
+                ),
+                palette.muted_style(),
+            ),
+        ]));
+        if let Some(install_path) = &app.install_path {
+            lines.push(Line::from(vec![
+                Span::styled("Install: ", palette.muted_style()),
+                Span::raw(install_path.display().to_string()),
+            ]));
+        }
+        lines.push(Line::from(""));
+
+        lines.push(Line::from(vec![Span::styled(
+            format!(
+                "{} ({} · {})",
+                tr(state.language, "tools.remnants_for_app"),
+                matched.len(),
+                format_bytes(matched_bytes)
+            ),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        )]));
+        if matched.is_empty() {
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "tools.no_matching_remnants"),
+                palette.muted_style(),
+            )));
+        } else {
+            for r in &matched {
+                let kind_lbl = format_remnant_kind_label(r.kind, state.language);
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("[{kind_lbl}] "),
+                        Style::default()
+                            .fg(palette.warning)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{} ", format_bytes(r.size_bytes)),
+                        Style::default().fg(palette.info),
+                    ),
+                    Span::raw(r.path.display().to_string()),
+                ]));
+            }
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "tools.remnants_enter_hint"),
+                Style::default().fg(palette.success),
+            )));
+        }
+        lines.push(Line::from(""));
+    }
+
+    if !others.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} ({} · {})",
+                tr(state.language, "tools.other_remnants"),
+                others.len(),
+                format_bytes(other_bytes)
+            ),
+            palette.title_style(),
+        )));
+        for r in &others {
+            let kind_lbl = format_remnant_kind_label(r.kind, state.language);
+            lines.push(Line::from(vec![
                 Span::styled(
-                    format!("[{:?}] ", r.kind),
+                    format!("[{kind_lbl}] "),
                     Style::default().fg(palette.warning),
                 ),
-                Span::raw(format!("{} ", r.app_name)),
+                Span::styled(format!("{} ", r.app_name), Style::default().fg(palette.fg)),
                 Span::styled(
                     format!("({}) — {}", format_bytes(r.size_bytes), r.path.display()),
                     palette.muted_style(),
                 ),
-            ]))
-        })
-        .collect();
-    let list = List::new(items).block(rem_block);
-    frame.render_widget(list, cols[1]);
+            ]));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((state.inspector_scroll, 0))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 fn render_startup(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
+    let g = glyphs(state.icon_set);
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_count = state.startup_entries.len();
+
     let rows: Vec<Row<'_>> = state
         .filtered_startup_entries()
         .iter()
         .map(|entry| {
             let status = if entry.enabled {
-                Span::styled("ENABLED", Style::default().fg(palette.success))
+                Span::styled(
+                    format!("{} ON", g.ok),
+                    Style::default()
+                        .fg(palette.success)
+                        .add_modifier(Modifier::BOLD),
+                )
             } else {
-                Span::styled("DISABLED", Style::default().fg(palette.fg_muted))
+                Span::styled(format!("{} OFF", g.unchecked), palette.muted_style())
             };
             Row::new(vec![
                 Cell::from(Line::from(status)),
-                Cell::from(format!("{:?}", entry.backend)),
+                Cell::from(format_startup_backend_label(entry.backend, state.language)),
                 Cell::from(entry.name.clone()),
                 Cell::from(entry.command.clone()),
             ])
@@ -210,26 +397,52 @@ fn render_startup(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             format!(" {} ({row_count}) ", tr(state.language, "tools.startup")),
             palette.title_style(),
         )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let table_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            row_count,
+            total_count,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
 
     if row_count == 0 {
-        let inner = block.inner(area);
         state.list_body_area = Rect::default();
         state.tools_startup_table_state.select(None);
-        frame.render_widget(block, area);
         frame.render_widget(
             Paragraph::new("No startup entries loaded yet. Press [s] to scan.")
+                .wrap(Wrap { trim: false })
                 .style(palette.muted_style()),
-            inner,
+            table_area,
         );
         return;
     }
 
-    let inner = block.inner(area);
     state.list_body_area = Rect::new(
-        inner.x,
-        inner.y.saturating_add(1),
-        inner.width,
-        inner.height.saturating_sub(1),
+        table_area.x,
+        table_area.y.saturating_add(1),
+        table_area.width,
+        table_area.height.saturating_sub(1),
     );
     let selected_idx = state.tools_selected.min(row_count - 1);
 
@@ -239,32 +452,61 @@ fn render_startup(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         rows,
         [
             Constraint::Length(10),
-            Constraint::Length(16),
-            Constraint::Percentage(28),
-            Constraint::Min(24),
+            Constraint::Length(18),
+            Constraint::Percentage(26),
+            Constraint::Min(20),
         ],
     )
     .header(Row::new(vec!["State", "Backend", "Service", "Command"]).style(palette.title_style()))
-    .block(block)
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, area, &mut table_state);
+    frame.render_stateful_widget(table, table_area, &mut table_state);
     state.tools_startup_table_state = table_state;
 }
 
 fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
+    let title = if state.config_dirty {
+        format!(
+            " {} · {} ",
+            tr(state.language, "tools.settings"),
+            tr(state.language, "tools.unsaved_short")
+        )
+    } else {
+        format!(" {} ", tr(state.language, "tools.settings"))
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(palette.focused_border_style())
         .style(palette.base_style())
-        .title(Line::from(Span::styled(
-            format!(" {} ", tr(state.language, "tools.settings")),
-            palette.title_style(),
-        )));
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
-    state.list_body_area = block.inner(area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let list_area = if state.config_dirty && inner.height >= 3 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![Span::styled(
+                format!(" {} ", tr(state.language, "tools.unsaved_badge")),
+                palette.pill_warning_style(),
+            )])),
+            chunks[0],
+        );
+        chunks[1]
+    } else {
+        inner
+    };
+
+    state.list_body_area = list_area;
     let settings_items = [
         (
             tr(state.language, "tools.theme"),
@@ -277,6 +519,26 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         (
             tr(state.language, "tools.idle_days"),
             format!("{} days", state.config.idle_days),
+        ),
+        (
+            tr(state.language, "tools.icon_set"),
+            icon_set_name(state.icon_set).to_string(),
+        ),
+        (
+            tr(state.language, "tools.default_profile"),
+            format_profile_label(state.config.default_profile, state.language).to_string(),
+        ),
+        (
+            tr(state.language, "tools.runaway_cpu"),
+            format!("{:.0}%", state.config.runaway_cpu_percent),
+        ),
+        (
+            tr(state.language, "tools.runaway_ram"),
+            format!("{} MiB", state.config.runaway_rss_mb),
+        ),
+        (
+            tr(state.language, "tools.radar_interval"),
+            format!("{} min", state.config.radar_interval_minutes),
         ),
         (
             tr(state.language, "tools.excludes"),
@@ -298,12 +560,14 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             },
         ),
     ];
+    debug_assert_eq!(settings_items.len(), SETTINGS_COUNT);
 
+    let key_w = if list_area.width < 58 { 24 } else { 34 };
     let items: Vec<ListItem<'_>> = settings_items
         .iter()
         .map(|(k, v)| {
             ListItem::new(Line::from(vec![
-                Span::styled(format!("{k:<34}: "), palette.muted_style()),
+                Span::styled(format!("{k:<key_w$}: "), palette.muted_style()),
                 Span::styled(
                     v.clone(),
                     Style::default()
@@ -318,9 +582,412 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let mut list_state = std::mem::take(&mut state.tools_settings_list_state);
     list_state.select(Some(selected_idx));
     let list = List::new(items)
-        .block(block)
         .highlight_style(palette.highlight_style())
         .highlight_symbol("▶ ");
-    frame.render_stateful_widget(list, area, &mut list_state);
+    frame.render_stateful_widget(list, list_area, &mut list_state);
     state.tools_settings_list_state = list_state;
+}
+
+fn render_optimize(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let show_split = state.last_layout_tier.shows_inspector();
+    if !show_split {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_optimize_inspector(frame, area, state, true);
+        } else {
+            render_optimize_master(frame, area, state);
+        }
+        return;
+    }
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(area);
+
+    render_optimize_master(frame, cols[0], state);
+    render_optimize_inspector(frame, cols[1], state, false);
+}
+
+fn render_optimize_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_count = state.optimizations_total_count();
+
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+
+    let filtered = state.filtered_optimizations();
+    let row_count = filtered.len();
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let content_w = inner_w.saturating_sub(2);
+
+    let list_items: Vec<ListItem<'_>> = filtered
+        .iter()
+        .map(|rec| {
+            let sev_tag = format_optimization_severity_tag(rec.severity);
+            let sev_style = match rec.severity {
+                OptimizationSeverity::Critical => Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+                OptimizationSeverity::Warning => Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+                OptimizationSeverity::Info => Style::default()
+                    .fg(palette.info)
+                    .add_modifier(Modifier::BOLD),
+            };
+            let cat_lbl = format_optimization_category_label(rec.category, state.language);
+            let (pill_text, pill_style) = match &rec.action {
+                OptimizationAction::Advisory { .. } => {
+                    (" [Advisory] ", palette.pill_secondary_style())
+                }
+                OptimizationAction::Command {
+                    requires_elevation: Some(_),
+                    ..
+                } => (" [Admin] ", palette.pill_warning_style()),
+                OptimizationAction::Command {
+                    requires_elevation: None,
+                    ..
+                } => (" [Auto] ", palette.pill_success_style()),
+            };
+            let fixed_w = sev_tag.chars().count()
+                + 1
+                + cat_lbl.chars().count()
+                + 3
+                + pill_text.chars().count()
+                + 1;
+            let title_avail = content_w.saturating_sub(fixed_w).max(8);
+            let title_trim = truncate_chars(&rec.title, title_avail);
+            ListItem::new(Line::from(vec![
+                Span::styled(sev_tag, sev_style),
+                Span::raw(" "),
+                Span::styled(format!("[{cat_lbl}] "), palette.muted_style()),
+                Span::styled(title_trim, Style::default().fg(palette.fg)),
+                Span::raw(" "),
+                Span::styled(pill_text, pill_style),
+            ]))
+        })
+        .collect();
+    drop(filtered);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(
+                " {} ({row_count}) ",
+                tr(state.language, "tools.optimize_title")
+            ),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let list_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            row_count,
+            total_count,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if row_count == 0 {
+        state.list_body_area = Rect::default();
+        state.tools_optimize_list_state.select(None);
+        let empty_msg = if state.optimizations.is_none() {
+            tr(state.language, "tools.optimize_empty")
+        } else if total_count == 0 {
+            tr(state.language, "tools.optimize_none")
+        } else {
+            tr(state.language, "tools.optimize_no_selection")
+        };
+        frame.render_widget(
+            Paragraph::new(empty_msg)
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            list_area,
+        );
+        return;
+    }
+
+    state.list_body_area = list_area;
+    let selected_idx = state.tools_selected.min(row_count - 1);
+    let mut list_state = std::mem::take(&mut state.tools_optimize_list_state);
+    list_state.select(Some(selected_idx));
+    let list = List::new(list_items)
+        .highlight_style(palette.highlight_style())
+        .highlight_symbol("▶ ");
+    frame.render_stateful_widget(list, list_area, &mut list_state);
+    state.tools_optimize_list_state = list_state;
+}
+
+fn render_optimize_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(state.language, "tools.optimize_inspector")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    let Some(rec) = state.selected_optimization() else {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "tools.optimize_no_selection"),
+            palette.muted_style(),
+        )));
+        frame.render_widget(
+            Paragraph::new(lines)
+                .scroll((state.inspector_scroll, 0))
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    };
+
+    let sev_tag = format_optimization_severity_tag(rec.severity);
+    let sev_style = match rec.severity {
+        OptimizationSeverity::Critical => Style::default()
+            .fg(palette.danger)
+            .add_modifier(Modifier::BOLD),
+        OptimizationSeverity::Warning => Style::default()
+            .fg(palette.warning)
+            .add_modifier(Modifier::BOLD),
+        OptimizationSeverity::Info => Style::default()
+            .fg(palette.info)
+            .add_modifier(Modifier::BOLD),
+    };
+    lines.push(Line::from(vec![
+        Span::styled(format!("{sev_tag} "), sev_style),
+        Span::styled(
+            rec.title.clone(),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    let cat_lbl = format_optimization_category_label(rec.category, state.language);
+    let risk_lbl = format_optimization_risk_label(rec.risk, state.language);
+    let rev_lbl = if rec.reversible {
+        tr(state.language, "opt.yes")
+    } else {
+        tr(state.language, "opt.no")
+    };
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{}: {cat_lbl}  ·  {}: {risk_lbl}  ·  {}: {rev_lbl}",
+            tr(state.language, "opt.category"),
+            tr(state.language, "opt.risk"),
+            tr(state.language, "opt.reversible"),
+        ),
+        palette.muted_style(),
+    )));
+    lines.push(Line::from(""));
+
+    // 1. Root Cause
+    lines.push(Line::from(Span::styled(
+        tr(state.language, "opt.root_cause"),
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::raw(rec.summary.root_cause.clone())));
+    lines.push(Line::from(""));
+
+    // 2. Evidence (bulleted list)
+    lines.push(Line::from(Span::styled(
+        tr(state.language, "opt.evidence"),
+        Style::default()
+            .fg(palette.info)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for ev in &rec.summary.evidence {
+        lines.push(Line::from(vec![
+            Span::styled("  • ", Style::default().fg(palette.info)),
+            Span::raw(ev.clone()),
+        ]));
+    }
+    lines.push(Line::from(""));
+
+    // 3. Why It Matters
+    lines.push(Line::from(Span::styled(
+        tr(state.language, "opt.why_it_matters"),
+        Style::default()
+            .fg(palette.warning)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::raw(rec.summary.why_it_matters.clone())));
+    lines.push(Line::from(""));
+
+    // 4. Expected Outcome
+    lines.push(Line::from(Span::styled(
+        tr(state.language, "opt.expected_outcome"),
+        Style::default()
+            .fg(palette.success)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::raw(rec.summary.expected_outcome.clone())));
+
+    // 5. Rollback / Safety Note (if present)
+    if let Some(rollback) = &rec.summary.rollback_note {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "opt.rollback"),
+            Style::default()
+                .fg(palette.accent_secondary)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::raw(rollback.clone())));
+    }
+
+    // 6. Action (Command preview OR numbered manual steps)
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        tr(state.language, "opt.action"),
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    )));
+    match &rec.action {
+        OptimizationAction::Command {
+            program,
+            args,
+            requires_elevation,
+        } => {
+            let cmd_preview = if let Some(plan) = requires_elevation
+                && state.profile.privilege == PrivilegeLevel::User
+            {
+                plan.display_command()
+            } else if args.is_empty() {
+                program.clone()
+            } else {
+                format!("{program} {}", args.join(" "))
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {}: ", tr(state.language, "opt.command")),
+                    palette.muted_style(),
+                ),
+                Span::styled(
+                    cmd_preview,
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "opt.apply_hint"),
+                Style::default().fg(palette.success),
+            )));
+        }
+        OptimizationAction::Advisory {
+            manual_steps,
+            docs_hint,
+        } => {
+            lines.push(Line::from(Span::styled(
+                format!("{}:", tr(state.language, "opt.manual_steps")),
+                palette.muted_style(),
+            )));
+            for (i, step) in manual_steps.iter().enumerate() {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {}. ", i + 1),
+                        Style::default()
+                            .fg(palette.info)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(step.clone()),
+                ]));
+            }
+            if let Some(hint) = docs_hint {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {}: ", tr(state.language, "opt.docs_hint")),
+                        palette.muted_style(),
+                    ),
+                    Span::styled(hint.clone(), palette.muted_style()),
+                ]));
+            }
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "opt.advisory_note"),
+                Style::default().fg(palette.info),
+            )));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((state.inspector_scroll, 0))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
 }

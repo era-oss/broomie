@@ -4,11 +4,12 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
-use crate::app::AppState;
-use crate::components::widgets::{centered_rect, format_bytes};
+use crate::app::{AppState, ConfirmAction, TabId};
+use crate::components::widgets::{format_bytes, format_elevation_tool_label, glyphs};
 use crate::i18n::tr;
+use crate::theme::ThemePalette;
 
-/// Renders whichever modal or overlay is currently open on top of the active tab.
+/// Renders whichever modal or overlay is currently open on top of a dimmed backdrop scrim.
 pub fn render_active_overlays(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     if state.show_help {
         render_help_overlay(frame, area, state);
@@ -27,62 +28,62 @@ pub fn render_active_overlays(frame: &mut Frame<'_>, area: Rect, state: &mut App
     }
 }
 
+fn apply_backdrop_scrim(frame: &mut Frame<'_>, area: Rect, palette: &ThemePalette) {
+    let buf = frame.buffer_mut();
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            let cell = &mut buf[(x, y)];
+            cell.set_fg(palette.fg_muted);
+            cell.set_bg(palette.scrim);
+            cell.modifier.insert(Modifier::DIM);
+        }
+    }
+}
+
+fn adaptive_modal_rect(area: Rect, percent_x: u16, percent_y: u16, min_w: u16, min_h: u16) -> Rect {
+    if area.width == 0 || area.height == 0 {
+        return Rect::default();
+    }
+    let max_w = if area.width > 4 {
+        area.width.saturating_sub(2)
+    } else {
+        area.width
+    };
+    let max_h = if area.height > 4 {
+        area.height.saturating_sub(2)
+    } else {
+        area.height
+    };
+    let w = ((area.width as u32 * percent_x as u32) / 100) as u16;
+    let h = ((area.height as u32 * percent_y as u32) / 100) as u16;
+    let width = w.max(min_w).min(max_w).max(1);
+    let height = h.max(min_h).min(max_h).max(1);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    Rect::new(x, y, width, height)
+}
+
 fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let Some(modal) = &state.confirm_modal else {
         return;
     };
     let palette = state.palette();
-    let popup = centered_rect(64, 38, area);
+    apply_backdrop_scrim(frame, area, &palette);
+
+    let popup = if matches!(modal.action, ConfirmAction::ApplyOptimization(_)) {
+        adaptive_modal_rect(area, 74, 58, 56, 12)
+    } else {
+        adaptive_modal_rect(area, 64, 42, 54, 10)
+    };
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_type(BorderType::Double)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(palette.warning))
-        .style(palette.surface_style())
+        .style(palette.elevated_surface_style())
         .title(Line::from(Span::styled(
             format!(" {} ", modal.title),
-            Style::default()
-                .fg(palette.warning)
-                .add_modifier(Modifier::BOLD),
-        )));
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(2)])
-        .split(inner);
-
-    let body = Paragraph::new(modal.message.clone())
-        .wrap(Wrap { trim: false })
-        .style(palette.surface_style());
-    frame.render_widget(body, chunks[0]);
-
-    let footer = Paragraph::new(Line::from(Span::styled(
-        tr(state.language, "modal.confirm_hint"),
-        Style::default()
-            .fg(palette.accent)
-            .add_modifier(Modifier::BOLD),
-    )));
-    frame.render_widget(footer, chunks[1]);
-}
-
-fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let Some(modal) = &state.elevation_modal else {
-        return;
-    };
-    let palette = state.palette();
-    let popup = centered_rect(74, 58, area);
-    frame.render_widget(Clear, popup);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Double)
-        .border_style(Style::default().fg(palette.warning))
-        .style(palette.surface_style())
-        .title(Line::from(Span::styled(
-            format!(" {} ", tr(state.language, "modal.elevate_title")),
             Style::default()
                 .fg(palette.warning)
                 .add_modifier(Modifier::BOLD),
@@ -96,11 +97,80 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
+        .constraints([Constraint::Min(2), Constraint::Length(2)])
+        .split(inner);
+
+    let body = Paragraph::new(modal.message.clone())
+        .wrap(Wrap { trim: false })
+        .style(palette.elevated_surface_style());
+    frame.render_widget(body, chunks[0]);
+
+    let footer_line = Line::from(vec![
+        Span::styled(
+            format!(" {} ", tr(state.language, "modal.btn_confirm")),
+            palette.pill_success_style(),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            format!(" {} ", tr(state.language, "modal.btn_cancel")),
+            palette.pill_secondary_style(),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(footer_line)
+            .wrap(Wrap { trim: false })
+            .style(palette.elevated_surface_style()),
+        chunks[1],
+    );
+}
+
+fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let Some(modal) = &state.elevation_modal else {
+        return;
+    };
+    let palette = state.palette();
+    apply_backdrop_scrim(frame, area, &palette);
+
+    let popup = adaptive_modal_rect(area, 76, 64, 72, 18);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(palette.warning))
+        .style(palette.elevated_surface_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(state.language, "modal.elevate_title")),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        )));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let pwd_h: u16 = if modal.password_supported {
+        if inner.height >= 9 { 3 } else { 1 }
+    } else {
+        0
+    };
+    let err_h: u16 = if modal.error_message.is_some() {
+        if inner.height >= 12 { 2 } else { 1 }
+    } else {
+        0
+    };
+    let footer_h: u16 = if inner.height >= 11 { 2 } else { 1 };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(3),
-            Constraint::Length(if modal.password_supported { 3 } else { 0 }),
-            Constraint::Length(if modal.error_message.is_some() { 2 } else { 0 }),
-            Constraint::Length(2),
+            Constraint::Length(pwd_h),
+            Constraint::Length(err_h),
+            Constraint::Length(footer_h),
         ])
         .split(inner);
 
@@ -123,6 +193,7 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         modal.plan.display_command()
     };
 
+    let compact_summary = chunks[0].height <= 6;
     let mut lines = Vec::new();
     if modal.items.len() > 1 {
         lines.push(Line::from(vec![
@@ -141,11 +212,13 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Style::default().add_modifier(Modifier::BOLD),
             ),
         ]));
-        for item in modal.items.iter().take(3) {
+        let g = glyphs(state.icon_set);
+        let max_items = if compact_summary { 1 } else { 3 };
+        for item in modal.items.iter().take(max_items) {
             let lock_prefix = if item.requires_elevation.is_some() {
-                "🔒 "
+                format!("{} ", g.lock)
             } else {
-                ""
+                String::new()
             };
             lines.push(Line::from(vec![
                 Span::styled(
@@ -159,11 +232,11 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 )),
             ]));
         }
-        if modal.items.len() > 3 {
+        if modal.items.len() > max_items {
             lines.push(Line::from(Span::styled(
                 format!(
                     "  ... +{} {}",
-                    modal.items.len() - 3,
+                    modal.items.len() - max_items,
                     tr(state.language, "modal.elevate_more")
                 ),
                 palette.muted_style(),
@@ -182,33 +255,57 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         ]));
     }
 
-    lines.push(Line::from(vec![
-        Span::styled(
-            format!("{}: ", tr(state.language, "modal.elevate_tool")),
-            palette.muted_style(),
-        ),
-        Span::styled(
-            format!("{:?}", modal.plan.tool),
-            Style::default().fg(palette.info),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled(
-            format!("{}: ", tr(state.language, "modal.elevate_reason")),
-            palette.muted_style(),
-        ),
-        Span::raw(modal.plan.description.clone()),
-    ]));
-    lines.push(Line::from(Span::styled(
-        format!("{}:", tr(state.language, "modal.elevate_command")),
-        palette.muted_style(),
-    )));
-    lines.push(Line::from(Span::styled(
-        cmd,
-        Style::default()
-            .fg(palette.accent)
-            .add_modifier(Modifier::BOLD),
-    )));
+    let tool_label = format_elevation_tool_label(modal.plan.tool);
+    if compact_summary {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "modal.elevate_tool")),
+                palette.muted_style(),
+            ),
+            Span::styled(tool_label, Style::default().fg(palette.info)),
+            Span::styled(" · ", palette.muted_style()),
+            Span::raw(modal.plan.description.clone()),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "modal.elevate_command")),
+                palette.muted_style(),
+            ),
+            Span::styled(
+                cmd,
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "modal.elevate_tool")),
+                palette.muted_style(),
+            ),
+            Span::styled(tool_label, Style::default().fg(palette.info)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "modal.elevate_reason")),
+                palette.muted_style(),
+            ),
+            Span::raw(modal.plan.description.clone()),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "modal.elevate_command")),
+                palette.muted_style(),
+            ),
+            Span::styled(
+                cmd,
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
     if !modal.password_supported {
         lines.push(Line::from(Span::styled(
             tr(state.language, "modal.elevate_no_pwd_note"),
@@ -218,28 +315,10 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
     let body = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
-        .style(palette.surface_style());
+        .style(palette.elevated_surface_style());
     frame.render_widget(body, chunks[0]);
 
     if modal.password_supported && chunks[1].height > 0 {
-        let pwd_border = if modal.entering_password && !modal.submitting {
-            palette.focused_border_style()
-        } else {
-            palette.border_style()
-        };
-        let pwd_block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(pwd_border)
-            .style(palette.surface_style())
-            .title(Line::from(Span::styled(
-                format!(" {} ", tr(state.language, "modal.elevate_password_label")),
-                if modal.entering_password {
-                    palette.title_style()
-                } else {
-                    palette.muted_style()
-                },
-            )));
         let pwd_line = if modal.submitting {
             Line::from(Span::styled(
                 tr(state.language, "modal.elevate_authenticating"),
@@ -253,7 +332,9 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             Line::from(vec![
                 Span::styled(
                     masked,
-                    Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(palette.surface_fg())
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     "_",
@@ -268,8 +349,46 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 palette.muted_style(),
             ))
         };
-        let pwd_widget = Paragraph::new(pwd_line).block(pwd_block);
-        frame.render_widget(pwd_widget, chunks[1]);
+
+        if chunks[1].height >= 3 {
+            let pwd_border = if modal.entering_password && !modal.submitting {
+                palette.focused_border_style()
+            } else {
+                palette.border_style()
+            };
+            let pwd_block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(pwd_border)
+                .style(palette.elevated_surface_style())
+                .title(Line::from(Span::styled(
+                    format!(" {} ", tr(state.language, "modal.elevate_password_label")),
+                    if modal.entering_password {
+                        palette.title_style()
+                    } else {
+                        palette.muted_style()
+                    },
+                )));
+            let pwd_widget = Paragraph::new(pwd_line)
+                .block(pwd_block)
+                .style(palette.elevated_surface_style());
+            frame.render_widget(pwd_widget, chunks[1]);
+        } else {
+            let inline_pwd = Line::from(
+                [
+                    vec![Span::styled(
+                        format!("{}: ", tr(state.language, "modal.elevate_password_label")),
+                        palette.title_style(),
+                    )],
+                    pwd_line.spans,
+                ]
+                .concat(),
+            );
+            frame.render_widget(
+                Paragraph::new(inline_pwd).style(palette.elevated_surface_style()),
+                chunks[1],
+            );
+        }
     }
 
     if let Some(err) = &modal.error_message
@@ -288,27 +407,52 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 .fg(palette.danger)
                 .add_modifier(Modifier::BOLD),
         )))
-        .wrap(Wrap { trim: false });
+        .wrap(Wrap { trim: false })
+        .style(palette.elevated_surface_style());
         frame.render_widget(err_para, chunks[2]);
     }
 
-    let hint_key = if modal.submitting {
-        "modal.elevate_submitting_hint"
+    let footer_line = if modal.submitting {
+        Line::from(Span::styled(
+            format!(" {} ", tr(state.language, "modal.elevate_submitting_hint")),
+            palette.pill_warning_style(),
+        ))
     } else if modal.entering_password {
-        "modal.elevate_password_hint"
+        Line::from(vec![
+            Span::styled(" [Enter] Unlock ", palette.pill_success_style()),
+            Span::raw(" "),
+            Span::styled(" [Tab] Options ", palette.pill_secondary_style()),
+            Span::raw(" "),
+            Span::styled(
+                tr(state.language, "modal.elevate_password_hint"),
+                palette.muted_style(),
+            ),
+        ])
     } else if modal.password_supported {
-        "modal.elevate_options_hint"
+        Line::from(vec![
+            Span::styled(" [e] Elevate & Run ", palette.pill_accent_style()),
+            Span::raw(" "),
+            Span::styled(" [y] Copy Command ", palette.pill_secondary_style()),
+            Span::raw(" "),
+            Span::styled(" [p/Tab] Password ", palette.pill_success_style()),
+            Span::raw(" "),
+            Span::styled(" [Esc] Close ", palette.muted_style()),
+        ])
     } else {
-        "modal.elevate_hint"
+        Line::from(vec![
+            Span::styled(" [e] Elevate & Run ", palette.pill_accent_style()),
+            Span::raw(" "),
+            Span::styled(" [y] Copy Command ", palette.pill_secondary_style()),
+            Span::raw(" "),
+            Span::styled(" [Esc] Close ", palette.muted_style()),
+        ])
     };
-    let footer = Paragraph::new(Line::from(Span::styled(
-        tr(state.language, hint_key),
-        Style::default()
-            .fg(palette.success)
-            .add_modifier(Modifier::BOLD),
-    )))
-    .wrap(Wrap { trim: false });
-    frame.render_widget(footer, chunks[3]);
+    frame.render_widget(
+        Paragraph::new(footer_line)
+            .wrap(Wrap { trim: false })
+            .style(palette.elevated_surface_style()),
+        chunks[3],
+    );
 }
 
 fn render_command_palette(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -316,14 +460,16 @@ fn render_command_palette(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
         return;
     };
     let palette = state.palette();
-    let popup = centered_rect(66, 56, area);
+    apply_backdrop_scrim(frame, area, &palette);
+
+    let popup = adaptive_modal_rect(area, 66, 56, 56, 12);
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(palette.focused_border_style())
-        .style(palette.surface_style())
+        .style(palette.elevated_surface_style())
         .title(Line::from(Span::styled(
             format!(" {} ", tr(state.language, "modal.palette_title")),
             palette.title_style(),
@@ -331,33 +477,42 @@ fn render_command_palette(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(2),
-            Constraint::Min(4),
+            Constraint::Min(2),
             Constraint::Length(1),
         ])
         .split(inner);
 
     let input_line = Paragraph::new(Line::from(vec![
         Span::styled("> ", Style::default().fg(palette.accent)),
-        Span::raw(palette_state.input.value().to_string()),
+        Span::styled(
+            palette_state.input.value().to_string(),
+            Style::default().fg(palette.surface_fg()),
+        ),
         Span::styled("_", Style::default().fg(palette.accent)),
-    ]));
+    ]))
+    .style(palette.elevated_surface_style());
     frame.render_widget(input_line, chunks[0]);
 
     let selected_idx = palette_state.selected;
     let filtered = state.filtered_palette_commands();
+    let label_w = inner.width.saturating_sub(12).clamp(16, 36) as usize;
     let items: Vec<ListItem<'_>> = filtered
         .iter()
         .map(|cmd| {
             ListItem::new(Line::from(vec![
                 Span::styled(
-                    format!("{:<32}", cmd.label),
-                    Style::default().fg(palette.fg),
+                    format!("{:<w$}", cmd.label, w = label_w),
+                    Style::default().fg(palette.surface_fg()),
                 ),
-                Span::styled(format!("  {}", cmd.hint), palette.muted_style()),
+                Span::styled(format!(" [{}] ", cmd.hint), palette.pill_secondary_style()),
             ]))
         })
         .collect();
@@ -370,6 +525,7 @@ fn render_command_palette(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
             .select(Some(selected_idx.min(items.len() - 1)));
     }
     let list = List::new(items)
+        .style(palette.elevated_surface_style())
         .highlight_style(palette.highlight_style())
         .highlight_symbol("▶ ");
     frame.render_stateful_widget(list, chunks[1], &mut state.palette_list_state);
@@ -377,93 +533,122 @@ fn render_command_palette(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     let footer = Paragraph::new(Line::from(Span::styled(
         tr(state.language, "modal.palette_hint"),
         palette.muted_style(),
-    )));
+    )))
+    .style(palette.elevated_surface_style());
     frame.render_widget(footer, chunks[2]);
 }
 
 fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let palette = state.palette();
-    let popup = centered_rect(76, 72, area);
+    apply_backdrop_scrim(frame, area, &palette);
+
+    let popup = adaptive_modal_rect(area, 78, 76, 68, 16);
     frame.render_widget(Clear, popup);
+
+    let active_tab_name = tr(state.language, state.active_tab.i18n_key());
+    let active_tab_key = match state.active_tab {
+        TabId::Dashboard => "help.tab_dashboard",
+        TabId::Cleaner => "help.tab_cleaner",
+        TabId::DevCaches => "help.tab_dev",
+        TabId::Disk => "help.tab_disk",
+        TabId::Monitor => "help.tab_monitor",
+        TabId::Agents => "help.tab_agents",
+        TabId::JunkRadar => "help.tab_radar",
+        TabId::Tools => "help.tab_tools",
+        TabId::Logs => "help.tab_logs",
+    };
+
+    let help_lines = vec![
+        Line::from(Span::styled(
+            format!(
+                "{}: {active_tab_name}",
+                tr(state.language, "help.sec_active_tab")
+            ),
+            Style::default()
+                .fg(palette.accent_secondary)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(tr(state.language, active_tab_key)),
+        Line::from(""),
+        Line::from(Span::styled(
+            tr(state.language, "help.sec_global"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(tr(state.language, "help.nav_tabs")),
+        Line::from(tr(state.language, "help.nav_cycle")),
+        Line::from(tr(state.language, "help.nav_move")),
+        Line::from(tr(state.language, "help.nav_subview")),
+        Line::from(tr(state.language, "help.nav_focus")),
+        Line::from(tr(state.language, "help.nav_palette")),
+        Line::from(tr(state.language, "help.nav_search")),
+        Line::from(tr(state.language, "help.nav_prefs")),
+        Line::from(tr(state.language, "help.nav_help")),
+        Line::from(tr(state.language, "help.nav_quit")),
+        Line::from(""),
+        Line::from(Span::styled(
+            tr(state.language, "help.sec_ops"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(tr(state.language, "help.ops_scan")),
+        Line::from(tr(state.language, "help.ops_select")),
+        Line::from(tr(state.language, "help.ops_safe")),
+        Line::from(tr(state.language, "help.ops_clean")),
+        Line::from(tr(state.language, "help.ops_elevate")),
+        Line::from(tr(state.language, "help.ops_elev_modal")),
+        Line::from(tr(state.language, "help.ops_monitor")),
+        Line::from(tr(state.language, "help.ops_radar")),
+        Line::from(tr(state.language, "help.ops_agents")),
+        Line::from(tr(state.language, "help.ops_disk")),
+        Line::from(tr(state.language, "help.ops_logs")),
+        Line::from(tr(state.language, "help.ops_mouse")),
+    ];
+
+    let inner_h = popup.height.saturating_sub(2);
+    let body_h = inner_h.saturating_sub(1) as usize;
+    let total_lines = help_lines.len();
+    let max_scroll = total_lines.saturating_sub(body_h.max(1));
+    let scroll = (state.help_scroll as usize).min(max_scroll);
+    let start_line = scroll.saturating_add(1).min(total_lines.max(1));
+    let end_line = scroll.saturating_add(body_h.max(1)).min(total_lines);
+
+    let title = format!(
+        " {} ({} {start_line}–{end_line} / {total_lines}) ",
+        tr(state.language, "modal.help_title"),
+        tr(state.language, "help.lines_label"),
+    );
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(palette.focused_border_style())
-        .style(palette.surface_style())
-        .title(Line::from(Span::styled(
-            format!(" {} ", tr(state.language, "modal.help_title")),
-            palette.title_style(),
-        )));
+        .style(palette.elevated_surface_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(4), Constraint::Length(1)])
+        .constraints([Constraint::Min(2), Constraint::Length(1)])
         .split(inner);
 
-    let help_lines = vec![
-        Line::from(Span::styled(
-            "Global Navigation",
-            Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  1 - 9            Switch directly between all 9 tabs (9: Logs)"),
-        Line::from("  Tab / Shift+Tab  Next / Previous tab"),
-        Line::from("  j / k / Up / Dn  Move selection down / up"),
-        Line::from("  h / l / Lt / Rt  Switch subview or collapse/expand"),
-        Line::from("  Ctrl+P           Open Command Palette"),
-        Line::from("  /                Filter current view items"),
-        Line::from("  t / L / S        Cycle Theme / Cycle EN-VI / Save Config"),
-        Line::from("  ?                Toggle Help Overlay"),
-        Line::from("  q / Ctrl+C       Quit cleanly (restores terminal)"),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Cleaning, Elevation, Radar & Agents",
-            Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  s / r            Scan / Refresh active tab data"),
-        Line::from(
-            "  Space            Toggle selection (including [🔒] admin items for batch clean)",
-        ),
-        Line::from("  a                Select Safe / Stale non-admin items"),
-        Line::from(
-            "  c                Confirm & Clean selected items (prompts password if admin needed)",
-        ),
-        Line::from(
-            "  e / y            Open Elevation Modal (focused item) / Copy elevation command",
-        ),
-        Line::from(
-            "  Elevation Modal  [Enter] Submit sudo pwd  [Tab] Options  [Ctrl+U] Clear  [Ctrl+E] Native  [Ctrl+Y] Copy",
-        ),
-        Line::from("  Radar [t/i/u]    Take Snapshot / Install Timer / Uninstall Timer"),
-        Line::from(
-            "  Agents [k/K/z/R] Graceful Kill / Force Tree / Reap Parent / Reap All Orphans",
-        ),
-        Line::from(
-            "  Disk Large/Old   [Space] Select  [c] Move to Trash  [m] Cycle size threshold",
-        ),
-        Line::from(
-            "  Logs & Toasts    [h/l/f] Filter  [y] Copy Bug Report  [x] Clear  [d] Dismiss Toasts",
-        ),
-        Line::from("  Mouse            Click tabs/rows/toasts and scroll lists"),
-    ];
-
     let body = Paragraph::new(help_lines)
-        .scroll((state.help_scroll, 0))
+        .scroll((scroll as u16, 0))
         .wrap(Wrap { trim: false })
-        .style(palette.surface_style());
+        .style(palette.elevated_surface_style());
     frame.render_widget(body, chunks[0]);
 
-    let footer = Paragraph::new(Line::from(Span::styled(
-        tr(state.language, "modal.help_close"),
-        Style::default()
-            .fg(palette.success)
-            .add_modifier(Modifier::BOLD),
-    )));
+    let footer = Paragraph::new(Line::from(vec![Span::styled(
+        format!(" {} ", tr(state.language, "modal.help_close")),
+        palette.pill_success_style(),
+    )]))
+    .style(palette.elevated_surface_style());
     frame.render_widget(footer, chunks[1]);
 }

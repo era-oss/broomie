@@ -103,14 +103,14 @@ fn draw_to_string(state: &mut AppState, width: u16, height: u16) -> (Buffer, Str
 async fn render_all_eight_tabs_and_subviews_without_panics() {
     let (_backend, mut state) = populated_mock_state().await;
 
-    // 1. Dashboard + Mini-HUD
+    // 1. Dashboard + Footer Telemetry & Hybrid Rail
     state.active_tab = TabId::Dashboard;
     let (_buf, txt) = draw_to_string(&mut state, 130, 38);
     assert!(txt.contains("broomie"));
     assert!(txt.contains("Dashboard"));
-    assert!(txt.contains("CPU:"));
+    assert!(txt.contains("CPU"));
     assert!(txt.contains("23.5%"));
-    assert!(txt.contains("Orphans: 2"));
+    assert!(txt.contains("Agents !2"));
 
     // 2. Cleaner
     state.active_tab = TabId::Cleaner;
@@ -132,6 +132,7 @@ async fn render_all_eight_tabs_and_subviews_without_panics() {
     let (_buf, txt) = draw_to_string(&mut state, 130, 38);
     assert!(txt.contains("target/"));
     state.disk_subview = DiskSubView::LargeOld;
+    state.dismiss_toasts();
     let (_buf, txt) = draw_to_string(&mut state, 130, 38);
     assert!(txt.contains("archlinux.iso"));
     state.disk_subview = DiskSubView::Duplicates;
@@ -190,8 +191,8 @@ async fn render_all_eight_tabs_and_subviews_without_panics() {
     .await;
     state.active_tab = TabId::Logs;
     let (_buf, txt) = draw_to_string(&mut state, 130, 38);
-    assert!(txt.contains("Errors:"));
-    assert!(txt.contains("Warnings:"));
+    assert!(txt.contains("Errors ("));
+    assert!(txt.contains("Warnings ("));
     assert!(txt.contains("broomie_core::safety"));
 }
 
@@ -246,7 +247,9 @@ async fn render_all_modals_and_overlays() {
 }
 
 #[tokio::test]
-async fn render_i18n_en_and_vi_and_all_four_themes() {
+async fn render_i18n_en_and_vi_and_all_seven_themes() {
+    use ratatui::style::Color;
+
     let (_backend, mut state) = populated_mock_state().await;
 
     // EN -> VI toggle
@@ -257,22 +260,38 @@ async fn render_i18n_en_and_vi_and_all_four_themes() {
 
     state.apply_action(Action::CycleLanguage);
     assert_eq!(state.language, Language::Vi);
+    assert!(state.config_dirty);
     let (_buf, vi_txt) = draw_to_string(&mut state, 130, 38);
     assert!(vi_txt.contains("Tổng quan"));
     assert!(vi_txt.contains("Dọn rác"));
     assert!(vi_txt.contains("Giám sát"));
     assert!(vi_txt.contains("Công cụ"));
 
-    // All 4 themes
+    // All 7 themes (including opaque Adaptive surfaces)
     for theme in [
         ThemeKind::Adaptive,
         ThemeKind::Catppuccin,
         ThemeKind::TokyoNight,
         ThemeKind::Gruvbox,
+        ThemeKind::Dracula,
+        ThemeKind::Nord,
+        ThemeKind::HighContrast,
     ] {
         state.theme_kind = theme;
         let (buf, txt) = draw_to_string(&mut state, 120, 36);
         let palette = state.palette();
+        assert_ne!(
+            palette.surface,
+            Color::Reset,
+            "surface must be opaque for {:?}",
+            theme
+        );
+        assert_ne!(
+            palette.surface_elevated,
+            Color::Reset,
+            "surface_elevated must be opaque for {:?}",
+            theme
+        );
         assert_eq!(buf[(0, 0)].bg, palette.accent);
         assert_eq!(buf[(119, 0)].bg, palette.bg);
         assert!(txt.contains(broomie_tui::theme_name(theme)));
@@ -386,17 +405,24 @@ async fn key_and_mouse_actions_drive_state_and_headless_clipboard_fallback() {
     state.apply_action(map_mouse_event(mouse_click));
     assert_eq!(state.active_tab, TabId::Agents);
 
-    // Agents keys: `k` -> ReapSelected, `K` -> ForceTreeKill, `z` -> ReapParent, `R` -> ReapAllOrphans
+    // Agents keys: `k` -> MoveUp (safe navigation!), `x` -> ReapSelected, `X` -> ForceTreeKill, `z` -> ReapParent, `R` -> ReapAllOrphans
     assert_eq!(
         map_key_event(
             KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::MoveUp
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
             &state
         ),
         Action::ReapSelected
     );
     assert_eq!(
         map_key_event(
-            KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT),
             &state
         ),
         Action::ForceTreeKill
@@ -644,17 +670,18 @@ async fn agents_child_filter_keeps_tree_inspector_and_reap_synchronized() {
         Some((vec![3110, 3188], false))
     );
 
-    // Render and confirm tree highlight + inspector pane both show `mcp-server-fs` (PID 3188)
+    // Render and confirm tree highlight + inspector pane both show `mcp-server-fs` (PID 3188) without `{:?}` leaks
     let (_buf, txt) = draw_to_string(&mut state, 130, 38);
     assert_eq!(state.agent_tree_state.selected(), &[3110, 3188]);
     assert!(txt.contains("mcp-server-fs"));
     assert!(txt.contains("3188"));
-    assert!(txt.contains("[3901]"));
+    assert!(txt.contains("3901"));
+    assert!(!txt.contains("[3901]"));
     assert!(!txt.contains("chromium-headless"));
 
-    // Pressing `k` targets PID 3188 (`mcp-server-fs`), NOT PID 3110
-    let k_key = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
-    state.apply_action(map_key_event(k_key, &state));
+    // Pressing `x` targets PID 3188 (`mcp-server-fs`), while `k` moves selection up safely
+    let x_key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+    state.apply_action(map_key_event(x_key, &state));
     assert!(matches!(
         state.confirm_modal.as_ref().map(|m| &m.action),
         Some(ConfirmAction::ReapAgent(ReapAction::GracefulKill {
@@ -963,9 +990,10 @@ async fn concurrent_busy_ops_clamped_shrink_mouse_scroll_and_80_col_tabs() {
     assert!(offset > 0, "list must scroll when last item is selected");
     let body = state.list_body_area;
     state.apply_action(Action::MouseClick(body.x + 1, body.y));
+    let expected_item = state.cleaner_row_map[offset].unwrap();
     assert_eq!(
-        state.cleaner_selected, offset,
-        "clicking top visible row after scroll must select `offset`, not 0"
+        state.cleaner_selected, expected_item,
+        "clicking top visible row after scroll must select mapped item at `offset`, not 0"
     );
 
     // Clicking inside right-hand inspector pane must not alter selection
@@ -1026,6 +1054,7 @@ async fn concurrent_busy_ops_clamped_shrink_mouse_scroll_and_80_col_tabs() {
 #[tokio::test]
 async fn elevation_password_masking_and_shortcut_isolation() {
     let (_backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
     state.apply_action(Action::SelectTab(TabId::Cleaner));
     let journal_idx = state
         .cleaner_items()
@@ -1148,10 +1177,10 @@ async fn elevation_wrong_and_right_password_mixed_batch_flow() {
     assert!(state.selected_item_ids.contains(&normal_id));
     assert!(state.selected_item_ids.contains(&locked_id));
 
-    // Render Cleaner list and verify both `[✓] ` and `[✓]🔒` + `[Admin]` appear
-    let (_buf, cleaner_txt) = draw_to_string(&mut state, 120, 36);
-    assert!(cleaner_txt.contains("[✓]🔒"));
-    assert!(cleaner_txt.contains("[Admin]"));
+    // Render Cleaner list and verify both `[✓] ` and `[✓]󰌾` + `[e] Admin` appear
+    let (_buf, cleaner_txt) = draw_to_string(&mut state, 145, 36);
+    assert!(cleaner_txt.contains("[✓]󰌾"));
+    assert!(cleaner_txt.contains("[e] Admin"));
 
     // TriggerClean -> ConfirmModal notes elevated count in EN & VI
     state.apply_action(Action::TriggerClean);
@@ -1532,9 +1561,9 @@ async fn logs_tab_navigation_badge_filtering_search_copy_and_clear() {
     );
     assert_eq!(state.unread_error_count, 1);
 
-    // 80-col header renders red bold unread badge `9:Logs(1)`
+    // 80-col header renders red bold unread badge `9:Logs●1`
     let (buf, txt80) = draw_to_string(&mut state, 80, 24);
-    assert!(txt80.contains("9:Logs(1)"));
+    assert!(txt80.contains("9:Logs●1"));
     let logs_rect = state
         .tab_bar_areas
         .iter()
@@ -1691,6 +1720,7 @@ async fn floating_toasts_dedup_ttl_dismiss_modal_isolation_and_auto_capture() {
     use broomie_core::{CleanItemOutcome, CleanSummary, CoreEvent, DeletionMode, DiagnosticLevel};
 
     let (_backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
     state.active_tab = TabId::Dashboard;
     state.dismiss_toasts();
 
@@ -1836,8 +1866,10 @@ async fn disk_large_old_thresholds_selection_and_trash_deletion() {
     assert_eq!(state.large_threshold_idx, 0);
     assert_eq!(LARGE_FILE_THRESHOLDS_MB, [50, 100, 500, 1024]);
     let (_buf, txt) = draw_to_string(&mut state, 120, 36);
-    assert!(txt.contains("Large/Old (>= 50 MiB) — [m] Cycle"));
-    assert!(txt.contains("Space: Select | c: Trash | m: Threshold"));
+    assert!(txt.contains(">= 50 MiB [m]"));
+    assert!(txt.contains("[Space] Select"));
+    assert!(txt.contains("[c] Trash"));
+    assert!(txt.contains("[m] Threshold"));
     assert!(txt.contains("[ ]"));
 
     for expected_mb in [100u64, 500, 1024, 50] {
@@ -1925,4 +1957,851 @@ async fn disk_large_old_thresholds_selection_and_trash_deletion() {
     assert!(!state.large_files.iter().any(|f| f.path == iso_path));
     assert!(state.large_files.iter().any(|f| f.path == vm_path));
     assert!(!state.selected_large_paths.contains(&iso_path));
+}
+
+#[tokio::test]
+async fn phase_a_hybrid_rail_keycap_bar_icon_set_focus_and_keybinding_fixes() {
+    use broomie_core::{CoreEvent, DiagnosticEntry, DiagnosticLevel, IconSet};
+    use broomie_tui::{FocusPane, LayoutTier, ProcessSort, fractional_bar, glyphs};
+
+    let (backend, mut state) = populated_mock_state().await;
+
+    // 1. JunkRadar `t` cycles Theme everywhere; `n` captures Snapshot
+    state.apply_action(Action::SelectTab(TabId::JunkRadar));
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::CycleTheme
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::TakeSnapshot
+    );
+    state.apply_action(Action::CycleTheme);
+    assert_eq!(state.theme_kind, ThemeKind::Catppuccin);
+    assert!(state.config_dirty);
+    let save_effects = state.apply_action(Action::SaveConfig);
+    if let Some(TuiEffect::DispatchCore(cmd)) = save_effects.into_iter().next() {
+        dispatch_into_state(&backend, &mut state, cmd).await;
+    }
+    assert!(!state.config_dirty);
+
+    // 2. IconSet cycling (`I`), fractional_bar widths, and glyph sets
+    assert_eq!(state.icon_set, IconSet::NerdFont);
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::CycleIconSet
+    );
+    state.apply_action(Action::CycleIconSet);
+    assert_eq!(state.icon_set, IconSet::UnicodeSafe);
+    state.apply_action(Action::CycleIconSet);
+    assert_eq!(state.icon_set, IconSet::Ascii);
+    assert_eq!(fractional_bar(0.5, 10, IconSet::Ascii), "#####-----");
+    assert_eq!(
+        fractional_bar(0.5, 10, IconSet::NerdFont).chars().count(),
+        10
+    );
+    assert_eq!(
+        fractional_bar(0.75, 8, IconSet::UnicodeSafe)
+            .chars()
+            .count(),
+        8
+    );
+    assert_eq!(glyphs(IconSet::Ascii).rail_bar, "|");
+    state.apply_action(Action::CycleIconSet);
+    assert_eq!(state.icon_set, IconSet::NerdFont);
+
+    // 3. `w` toggles FocusPane::Master <-> Inspector and scrolls inspector_scroll
+    state.apply_action(Action::SelectTab(TabId::Cleaner));
+    assert_eq!(state.focus_pane, FocusPane::Master);
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::ToggleFocusPane
+    );
+    state.apply_action(Action::ToggleFocusPane);
+    assert_eq!(state.focus_pane, FocusPane::Inspector);
+    let before_sel = state.cleaner_selected;
+    state.apply_action(Action::MoveDown);
+    assert_eq!(state.cleaner_selected, before_sel);
+    assert_eq!(state.inspector_scroll, 1);
+    state.apply_action(Action::MoveUp);
+    assert_eq!(state.inspector_scroll, 0);
+    state.apply_action(Action::ToggleFocusPane);
+    assert_eq!(state.focus_pane, FocusPane::Master);
+
+    // 4. `o` on Monitor cycles ProcessSort
+    state.apply_action(Action::SelectTab(TabId::Monitor));
+    assert_eq!(state.process_sort, ProcessSort::Cpu);
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::SortProcesses
+    );
+    state.apply_action(Action::SortProcesses);
+    assert_eq!(state.process_sort, ProcessSort::Memory);
+    state.apply_action(Action::SortProcesses);
+    assert_eq!(state.process_sort, ProcessSort::Pid);
+    state.apply_action(Action::SortProcesses);
+    assert_eq!(state.process_sort, ProcessSort::Cpu);
+
+    // 5. Hybrid Rail (>= 120) vs Compact Top Header (< 120), EN & VI at 80x24 with badges & KeycapBar
+    state.push_diagnostic(
+        DiagnosticEntry {
+            id: 777,
+            timestamp: Utc::now(),
+            level: DiagnosticLevel::Error,
+            source: "test".to_string(),
+            message: "err".to_string(),
+            detail: None,
+        },
+        false,
+    );
+    state.apply_action(Action::SelectTab(TabId::Dashboard));
+    let (_buf130, txt130) = draw_to_string(&mut state, 130, 38);
+    assert_eq!(state.last_layout_tier, LayoutTier::Wide);
+    assert_eq!(state.tab_bar_areas.len(), 9);
+    assert!(txt130.contains("▌"));
+    assert!(txt130.contains("!2"));
+    assert!(txt130.contains("●1"));
+    assert!(txt130.contains("[?] Help"));
+
+    // Click rail tab item (Tools)
+    let tools_rail_rect = state
+        .tab_bar_areas
+        .iter()
+        .find(|(t, _)| *t == TabId::Tools)
+        .unwrap()
+        .1;
+    assert!(tools_rail_rect.width < 22);
+    state.apply_action(Action::MouseClick(tools_rail_rect.x + 1, tools_rail_rect.y));
+    assert_eq!(state.active_tab, TabId::Tools);
+
+    // Compact 80x24 in EN and VI: all 9 tabs fit, Agents !2 + Logs ●1 + [?] Help visible
+    state.language = Language::En;
+    state.active_tab = TabId::Cleaner;
+    let (_buf80_en, txt80_en) = draw_to_string(&mut state, 80, 24);
+    assert_eq!(state.last_layout_tier, LayoutTier::Compact);
+    assert_eq!(state.tab_bar_areas.len(), 9);
+    assert!(state.tab_bar_areas.iter().all(|(_, r)| r.x + r.width <= 80));
+    assert!(txt80_en.contains("6:Agent!2"));
+    assert!(txt80_en.contains("9:Logs●1"));
+    assert!(txt80_en.contains("[?] Help"));
+
+    state.language = Language::Vi;
+    let (_buf80_vi, txt80_vi) = draw_to_string(&mut state, 80, 24);
+    assert_eq!(state.tab_bar_areas.len(), 9);
+    assert!(state.tab_bar_areas.iter().all(|(_, r)| r.x + r.width <= 80));
+    assert!(txt80_vi.contains("1:Tổng"));
+    assert!(txt80_vi.contains("6:Agent!2"));
+    assert!(txt80_vi.contains("9:Nhật●1"));
+    assert!(txt80_vi.contains("[?] Trợ giúp"));
+
+    // ConfigUpdated clears config_dirty
+    state.config_dirty = true;
+    state.apply_event(CoreEvent::ConfigUpdated(state.config.clone()));
+    assert!(!state.config_dirty);
+}
+
+#[tokio::test]
+async fn phase_b_dashboard_interactive_quick_actions_and_no_debug_leaks() {
+    use broomie_core::{CleanSummary, DeletionMode};
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.active_tab = TabId::Dashboard;
+    state.last_clean_summary = Some(CleanSummary {
+        session_id: "dash-test".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 512 * 1024 * 1024,
+        succeeded_count: 3,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: Vec::new(),
+    });
+
+    // Render at 80x24: Toolchains and Last Clean must not be clipped; no {:?} debug leaks
+    let (_buf80, txt80) = draw_to_string(&mut state, 80, 24);
+    assert!(txt80.contains("Toolchains:"));
+    assert!(txt80.contains("Last Clean"));
+    assert!(txt80.contains("Trash"));
+    assert!(!txt80.contains("Linux("));
+    assert!(!txt80.contains("DryRun"));
+    assert!(!txt80.contains("FileDelete"));
+
+    // Render at 130x38 & 160x45: multi-disk percentage + category breakdown visible
+    let (_buf130, txt130) = draw_to_string(&mut state, 130, 38);
+    assert!(txt130.contains('%'));
+    assert!(txt130.contains("System"));
+    assert!(txt130.contains("Browser"));
+    assert!(txt130.contains("Dev Toolchain"));
+    assert!(txt130.contains("AI Agent"));
+    assert!(!txt130.contains("Linux("));
+    assert_eq!(state.dashboard_action_areas.len(), 4);
+
+    // Quick Action 0 (Enter) -> Quick Scan
+    assert_eq!(state.dashboard_action_selected, 0);
+    let effects0 = state.apply_action(Action::EnterItem);
+    assert!(matches!(
+        effects0.as_slice(),
+        [TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
+            profile: ScanProfile::Quick,
+            ..
+        })]
+    ));
+
+    // j moves to 1 (Enter) -> Dev Scan
+    state.apply_action(Action::MoveDown);
+    assert_eq!(state.dashboard_action_selected, 1);
+    let effects1 = state.apply_action(Action::EnterItem);
+    assert!(matches!(
+        effects1.as_slice(),
+        [TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
+            profile: ScanProfile::Dev,
+            ..
+        })]
+    ));
+
+    // j moves to 2 (Enter) -> switch to TabId::Disk + scan
+    state.apply_action(Action::MoveDown);
+    assert_eq!(state.dashboard_action_selected, 2);
+    let effects2 = state.apply_action(Action::EnterItem);
+    assert_eq!(state.active_tab, TabId::Disk);
+    assert!(
+        effects2
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ScanDisk { .. })))
+    );
+
+    // Return to Dashboard, mouse click Quick Action 3 -> switch to TabId::Agents + scan
+    state.apply_action(Action::SelectTab(TabId::Dashboard));
+    let _ = draw_to_string(&mut state, 130, 38);
+    let action3_rect = state
+        .dashboard_action_areas
+        .iter()
+        .find(|(idx, _)| *idx == 3)
+        .unwrap()
+        .1;
+    let effects3 = state.apply_action(Action::MouseClick(action3_rect.x + 1, action3_rect.y));
+    assert_eq!(state.dashboard_action_selected, 3);
+    assert_eq!(state.active_tab, TabId::Agents);
+    assert!(
+        effects3
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ScanAgents)))
+    );
+}
+
+#[tokio::test]
+async fn phase_b_cleaner_grouping_subtotals_search_and_responsive_inspector() {
+    use broomie_tui::FocusPane;
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.apply_action(Action::SelectTab(TabId::Cleaner));
+
+    // Wide render: category headers with subtotals, Selected in title, no {:?} debug strings
+    let (_buf130, txt130) = draw_to_string(&mut state, 130, 38);
+    assert!(txt130.contains("System —"));
+    assert!(txt130.contains("Browser —"));
+    assert!(txt130.contains("Selected:"));
+    assert!(txt130.contains("Move to Trash / Delete"));
+    assert!(!txt130.contains("FileDelete"));
+    assert!(!txt130.contains("CliCommand"));
+
+    // Clicking row 0 (category header) must not select anything; clicking row 1 selects item 0
+    state.cleaner_selected = 1;
+    let body = state.list_body_area;
+    state.apply_action(Action::MouseClick(body.x + 1, body.y));
+    assert_eq!(state.cleaner_selected, 1);
+    state.apply_action(Action::MouseClick(body.x + 1, body.y + 1));
+    assert_eq!(state.cleaner_selected, 0);
+
+    // Inline search bar renders with (matched/total)
+    state.apply_action(Action::OpenSearch);
+    for ch in "firefox".chars() {
+        let act = map_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &state);
+        state.apply_action(act);
+    }
+    let (_buf_s, txt_s) = draw_to_string(&mut state, 130, 38);
+    assert!(txt_s.contains("/firefox"));
+    let expected_badge = format!(
+        "({}/{})",
+        state.cleaner_items().len(),
+        state.cleaner_total_count()
+    );
+    assert_eq!(state.cleaner_items().len(), 2);
+    assert!(txt_s.contains(&expected_badge));
+    state.apply_action(Action::Cancel);
+    state.apply_action(Action::Cancel);
+
+    // Compact 80x24: master list only, `w` switches to scrollable Inspector, `Esc` returns
+    let (_buf80, txt80) = draw_to_string(&mut state, 80, 24);
+    assert!(!txt80.contains("Item Inspector & Safety Preview"));
+    state.apply_action(Action::ToggleFocusPane);
+    assert_eq!(state.focus_pane, FocusPane::Inspector);
+    let (_buf80_insp, txt80_insp) = draw_to_string(&mut state, 80, 24);
+    assert!(txt80_insp.contains("Item Inspector & Safety Preview"));
+    assert!(txt80_insp.contains("[w/Esc] Back to List"));
+    state.apply_action(Action::MoveDown);
+    assert_eq!(state.inspector_scroll, 1);
+    state.apply_action(Action::Cancel);
+    assert_eq!(state.focus_pane, FocusPane::Master);
+}
+
+#[tokio::test]
+async fn phase_b_dev_caches_grouping_and_wide_inspector() {
+    use broomie_tui::FocusPane;
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.apply_action(Action::SelectTab(TabId::DevCaches));
+
+    // At 142x38 (>= 136 cols): Inspector auto-opens alongside grouped list
+    let (_buf142, txt142) = draw_to_string(&mut state, 142, 38);
+    assert!(txt142.contains("Global Toolchain Caches —"));
+    assert!(txt142.contains("$HOME Project Artifacts —"));
+    assert!(txt142.contains("Dev Cache Inspector"));
+    assert!(txt142.contains("Selected:"));
+    assert!(!txt142.contains("DevGlobal"));
+    assert!(!txt142.contains("DevProject"));
+
+    // At 80x24 (< 136 cols): Inspector hidden until `w` toggles it
+    let (_buf80, txt80) = draw_to_string(&mut state, 80, 24);
+    assert!(!txt80.contains("Dev Cache Inspector"));
+    state.apply_action(Action::ToggleFocusPane);
+    assert_eq!(state.focus_pane, FocusPane::Inspector);
+    let (_buf80_insp, txt80_insp) = draw_to_string(&mut state, 80, 24);
+    assert!(txt80_insp.contains("Dev Cache Inspector"));
+}
+
+#[tokio::test]
+async fn phase_b_disk_tree_parent_row_and_duplicates_hygiene_safety_invariant() {
+    use broomie_core::analyzer::{DuplicateGroup, DuplicateReport, HygieneScanReport};
+    use broomie_core::cleaners::CleanMethod;
+    use broomie_core::{CleanItemOutcome, CleanSummary, CoreEvent, DeletionMode};
+    use broomie_tui::FocusPane;
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.apply_action(Action::SelectTab(TabId::Disk));
+
+    // 1. Disk Tree: drill down -> `..` parent row appears, child shows `% of parent`, Enter on `..` pops breadcrumb
+    state.dismiss_toasts();
+    state.disk_subview = DiskSubView::Tree;
+    state.disk_selected = 0;
+    state.apply_action(Action::EnterItem);
+    assert_eq!(state.disk_breadcrumb, vec!["target".to_string()]);
+    let (_buf_tree0, txt_tree0) = draw_to_string(&mut state, 142, 38);
+    assert!(txt_tree0.contains(".. (Parent Directory)"));
+    assert!(!txt_tree0.contains("[#"));
+    if state.disk_tree_selectable_len() > 1 {
+        state.apply_action(Action::MoveDown);
+        let (_buf_tree1, txt_tree1) = draw_to_string(&mut state, 142, 38);
+        assert!(txt_tree1.contains("% of parent"));
+    }
+    state.disk_selected = 0;
+    state.apply_action(Action::EnterItem);
+    assert!(state.disk_breadcrumb.is_empty());
+
+    // 2. Duplicates & Hygiene interactive upgrade + strict safety invariant
+    state.disk_subview = DiskSubView::Duplicates;
+    let home = state.paths.home.clone();
+    let copy1 = home.join("dup/copy1.bin");
+    let copy2 = home.join("dup/copy2.bin");
+    let hash = "a1b2c3d4e5f60708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20".to_string();
+    state.duplicates = Some(DuplicateReport {
+        scanned_files: 120,
+        groups: vec![DuplicateGroup {
+            hash_hex: hash.clone(),
+            file_size: 4 * 1024 * 1024,
+            paths: vec![copy1.clone(), copy2.clone()],
+            wasted_bytes: 4 * 1024 * 1024,
+        }],
+        total_wasted_bytes: 4 * 1024 * 1024,
+    });
+    let mut empty_dirs = Vec::new();
+    for i in 0..6 {
+        empty_dirs.push(home.join(format!("empty-{i}")));
+    }
+    let broken_link = home.join("broken-link");
+    state.hygiene = Some(HygieneScanReport {
+        empty_dirs: empty_dirs.clone(),
+        broken_symlinks: vec![broken_link.clone()],
+    });
+    state.disk_selected = 0;
+
+    // Collapsed initially; Enter expands the duplicate group
+    assert!(!state.expanded_dupe_groups.contains(&hash));
+    state.apply_action(Action::EnterItem);
+    assert!(state.expanded_dupe_groups.contains(&hash));
+    assert_eq!(state.flattened_dupe_rows().len(), 3); // 1 header + 2 copies
+
+    // Render and confirm ALL 6 empty dirs + 1 broken symlink appear (no .take(5) cap!)
+    let (_buf_dup, txt_dup) = draw_to_string(&mut state, 140, 38);
+    assert!(txt_dup.contains("▾ [a1b2c3d4e5]"));
+    assert!(txt_dup.contains("[Keep]"));
+    assert!(txt_dup.contains("empty-5"));
+    assert!(txt_dup.contains("broken-link"));
+
+    // Select copy1 (index 1) -> allowed
+    state.apply_action(Action::MoveDown);
+    assert_eq!(state.disk_selected, 1);
+    state.apply_action(Action::ToggleSelect);
+    assert!(state.selected_dupe_paths.contains(&copy1));
+
+    // Attempt to select copy2 (index 2, last remaining unselected copy!) -> REFUSED with Warning Toast
+    state.apply_action(Action::MoveDown);
+    assert_eq!(state.disk_selected, 2);
+    state.apply_action(Action::ToggleSelect);
+    assert!(
+        !state.selected_dupe_paths.contains(&copy2),
+        "must refuse selecting last remaining copy in duplicate group"
+    );
+    assert_eq!(
+        state.status_banner.as_ref().unwrap().level,
+        StatusLevel::Warning
+    );
+    assert!(
+        state
+            .status_banner
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("Must keep at least 1 copy")
+    );
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.message.contains("Must keep at least 1 copy"))
+    );
+
+    // Focus Hygiene right pane via `w`, navigate down to empty-1, and select it
+    state.apply_action(Action::ToggleFocusPane);
+    assert_eq!(state.focus_pane, FocusPane::Inspector);
+    state.apply_action(Action::MoveDown);
+    assert_eq!(state.hygiene_selected, 1);
+    state.apply_action(Action::ToggleSelect);
+    assert!(state.selected_hygiene_paths.contains(&empty_dirs[1]));
+
+    // TriggerClean (`c`) -> ConfirmModal -> Confirm -> CleanItems Trash
+    state.apply_action(Action::TriggerClean);
+    let modal = state.confirm_modal.as_ref().unwrap();
+    assert_eq!(modal.action, ConfirmAction::CleanDuplicatesAndHygiene);
+    let effects = state.apply_action(Action::Confirm);
+    match effects.as_slice() {
+        [
+            TuiEffect::DispatchCore(CoreCommand::CleanItems {
+                items,
+                mode: DeletionMode::Trash,
+                allow_active: false,
+            }),
+        ] => {
+            assert_eq!(items.len(), 2);
+            assert!(items.iter().all(|i| i.method == CleanMethod::FileDelete));
+            assert!(items.iter().any(|i| i.path == copy1));
+            assert!(items.iter().any(|i| i.path == empty_dirs[1]));
+        }
+        other => panic!("expected CleanItems Trash, got {other:?}"),
+    }
+
+    // CleanCompleted prunes deleted dupe copy (dropping group < 2 copies) & deleted hygiene path
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "dupe-hyg-clean".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 4 * 1024 * 1024,
+        succeeded_count: 2,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: vec![
+            CleanItemOutcome {
+                item_id: format!("duplicate:a1b2c3d4e5f6:{}", copy1.display()),
+                path: copy1.clone(),
+                size_bytes: 4 * 1024 * 1024,
+                outcome: "Trashed".to_string(),
+                error: None,
+            },
+            CleanItemOutcome {
+                item_id: format!("hygiene:{}", empty_dirs[1].display()),
+                path: empty_dirs[1].clone(),
+                size_bytes: 0,
+                outcome: "Trashed".to_string(),
+                error: None,
+            },
+        ],
+    }));
+
+    assert!(state.selected_dupe_paths.is_empty());
+    assert!(state.selected_hygiene_paths.is_empty());
+    assert!(state.duplicates.as_ref().unwrap().groups.is_empty());
+    assert_eq!(state.duplicates.as_ref().unwrap().total_wasted_bytes, 0);
+    assert!(
+        !state
+            .hygiene
+            .as_ref()
+            .unwrap()
+            .empty_dirs
+            .contains(&empty_dirs[1])
+    );
+}
+
+#[tokio::test]
+async fn phase_c_monitor_80x24_processes_sort_and_scroll() {
+    let (_backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.apply_action(Action::SelectTab(TabId::Monitor));
+
+    // Populate 16 CPU cores and multiple processes to test multi-column meter grid + process scrolling
+    {
+        let res = state.resources.as_mut().unwrap();
+        res.cpu_per_core = (0..16).map(|i| (i as f32) * 6.0).collect();
+        res.top_processes = vec![
+            broomie_core::monitor::TopProcessEntry {
+                pid: 420,
+                name: "alpha-low-cpu".to_string(),
+                cpu_percent: 5.0,
+                mem_bytes: 900 * 1024 * 1024,
+                disk_write_bytes_per_sec: 1024.0,
+            },
+            broomie_core::monitor::TopProcessEntry {
+                pid: 105,
+                name: "beta-high-cpu".to_string(),
+                cpu_percent: 88.5,
+                mem_bytes: 120 * 1024 * 1024,
+                disk_write_bytes_per_sec: 4096.0,
+            },
+            broomie_core::monitor::TopProcessEntry {
+                pid: 250,
+                name: "gamma-mid-cpu".to_string(),
+                cpu_percent: 42.0,
+                mem_bytes: 400 * 1024 * 1024,
+                disk_write_bytes_per_sec: 2048.0,
+            },
+        ];
+    }
+
+    // On 80x24, Top Processes must be visible with CPU ▼ sort indicator and beta-high-cpu first
+    let (_buf80, txt80) = draw_to_string(&mut state, 80, 24);
+    assert!(txt80.contains("Top Processes"));
+    assert!(txt80.contains("CPU ▼"));
+    assert!(txt80.contains("beta-high-cpu"));
+    assert!(txt80.contains("alpha-low-cpu"));
+    assert!(txt80.contains("gamma-mid-cpu"));
+    assert!(txt80.contains("Disk Space & I/O"));
+    assert_eq!(state.filtered_top_processes()[0].pid, 105);
+
+    // j/k and MouseScroll move monitor_selected
+    state.apply_action(Action::MoveDown);
+    assert_eq!(state.monitor_selected, 1);
+    state.apply_action(Action::MouseScroll(1));
+    assert_eq!(state.monitor_selected, 2);
+    state.apply_action(Action::MoveUp);
+    assert_eq!(state.monitor_selected, 1);
+
+    // `o` cycles Cpu -> Memory (RAM ▼) -> Pid (PID ▲) -> Cpu
+    let sort_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(sort_act, Action::SortProcesses);
+    state.apply_action(sort_act);
+    assert_eq!(state.process_sort, broomie_tui::ProcessSort::Memory);
+    assert_eq!(state.filtered_top_processes()[0].pid, 420);
+    let (_buf_ram, txt_ram) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_ram.contains("RAM ▼"));
+
+    state.apply_action(Action::SortProcesses);
+    assert_eq!(state.process_sort, broomie_tui::ProcessSort::Pid);
+    assert_eq!(state.filtered_top_processes()[0].pid, 105);
+    let (_buf_pid, txt_pid) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_pid.contains("PID ▲"));
+}
+
+#[tokio::test]
+async fn phase_c_agents_preserve_collapsed_state_and_zero_debug_leaks() {
+    let (_backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.apply_action(Action::SelectTab(TabId::Agents));
+
+    // Render and verify zero `{:?}` leaks (no `[3901]`, no `McpServer`, no `HeadlessBrowser`)
+    state.apply_action(Action::MoveDown); // select mcp-server-fs (PID 3188)
+    let (_buf, txt) = draw_to_string(&mut state, 130, 38);
+    assert!(!txt.contains("[3901]"));
+    assert!(!txt.contains("McpServer"));
+    assert!(!txt.contains("HeadlessBrowser"));
+    assert!(txt.contains("MCP Server"));
+    assert!(txt.contains("3901"));
+
+    // Select root `claude` (3110) and collapse it via `h` (`MoveLeft`)
+    state.apply_action(Action::MoveUp);
+    assert_eq!(state.agent_selected, 0);
+    state.apply_action(Action::MoveLeft);
+    assert!(!state.agent_tree_state.opened().contains(&vec![3110]));
+    // Children of collapsed 3110 are hidden from flattened navigation
+    assert!(state.flattened_agents().iter().all(|(_, n)| n.pid != 3188));
+
+    // Subsequent AgentTick with the same tree + a new parent node preserves 3110 collapsed
+    // while auto-expanding the newly seen parent PID 5000.
+    let mut snap = state.agents.clone().unwrap();
+    snap.roots.push(AgentNode {
+        pid: 5000,
+        ppid: Some(1),
+        pgid: Some(5000),
+        harness_id: "codex".to_string(),
+        name: "codex".to_string(),
+        role: AgentRole::Harness,
+        state: AgentState::Active,
+        reason: "Running".to_string(),
+        cwd: None,
+        git_branch: None,
+        is_git_worktree: false,
+        listening_ports: Vec::new(),
+        cpu_percent: 2.0,
+        memory_bytes: 64 * 1024 * 1024,
+        age_secs: 10,
+        children: vec![AgentNode {
+            pid: 5001,
+            ppid: Some(5000),
+            pgid: Some(5000),
+            harness_id: "codex".to_string(),
+            name: "codex-helper".to_string(),
+            role: AgentRole::Helper,
+            state: AgentState::OrphanedHelper,
+            reason: "Helper".to_string(),
+            cwd: None,
+            git_branch: None,
+            is_git_worktree: false,
+            listening_ports: Vec::new(),
+            cpu_percent: 0.5,
+            memory_bytes: 16 * 1024 * 1024,
+            age_secs: 5,
+            children: Vec::new(),
+        }],
+    });
+    state.apply_event(broomie_core::CoreEvent::AgentTick(snap));
+    assert!(
+        !state.agent_tree_state.opened().contains(&vec![3110]),
+        "collapsed node must stay collapsed across AgentTick"
+    );
+    assert!(
+        state.agent_tree_state.opened().contains(&vec![5000]),
+        "newly seen parent node must auto-expand on AgentTick"
+    );
+}
+
+#[tokio::test]
+async fn phase_c_junk_radar_timer_badge_growth_audit_and_keys() {
+    let (_backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.apply_action(Action::SelectTab(TabId::JunkRadar));
+    state.radar_timer = Some(broomie_core::monitor::TimerStatus {
+        installed: true,
+        backend: "systemd-user".to_string(),
+        unit_path: None,
+        interval_minutes: Some(60),
+        detail: "active".to_string(),
+    });
+
+    // At 80x24 (<115 cols), compact `Timer: ON` badge fits cleanly without clipping
+    let (_buf80, txt80) = draw_to_string(&mut state, 80, 24);
+    assert!(txt80.contains("Timer: ON"));
+    assert!(txt80.contains("Disk Writers"));
+
+    // `n` dispatches TakeJunkSnapshot and `t` cycles Theme (never colliding)
+    let n_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(n_act, Action::TakeSnapshot);
+    let effects = state.apply_action(n_act);
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::TakeJunkSnapshot)))
+    );
+
+    let t_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(t_act, Action::CycleTheme);
+    state.apply_action(t_act);
+    assert_eq!(state.theme_kind, ThemeKind::Catppuccin);
+
+    // Growth empty state includes `[n]` hint; Audit renders wide inspector
+    state.radar_subview = RadarSubView::Audit;
+    let (_buf_wide, txt_wide) = draw_to_string(&mut state, 140, 38);
+    assert!(txt_wide.contains("Radar Detail Inspector"));
+    assert!(txt_wide.contains("Trashed"));
+
+    state.junk_report = None;
+    state.radar_subview = RadarSubView::Growth;
+    let (_buf_empty, txt_empty) = draw_to_string(&mut state, 100, 30);
+    assert!(txt_empty.contains("[n]"));
+}
+
+#[tokio::test]
+async fn phase_c_tools_apps_correlation_and_settings_icon_set_dirty() {
+    let (_backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.apply_action(Action::SelectTab(TabId::Tools));
+    state.tools_subview = ToolsSubView::Apps;
+
+    // Add a remnant correlated to `Slack` (`com.slack.Slack`) and verify correlation + zero {:?}
+    state.app_remnants.push(broomie_core::analyzer::AppRemnant {
+        app_name: "Slack".to_string(),
+        path: PathBuf::from("/home/mock-user/.config/Slack"),
+        size_bytes: 32 * 1024 * 1024,
+        kind: broomie_core::analyzer::RemnantKind::Config,
+    });
+    state.tools_selected = 1; // Slack
+    let (_buf, txt) = draw_to_string(&mut state, 130, 38);
+    assert!(txt.contains("Matched Remnants for Selected App"));
+    assert!(txt.contains("/home/mock-user/.config/Slack"));
+    assert!(txt.contains("32.0 MiB"));
+    assert!(txt.contains("[Config]"));
+    assert!(txt.contains("pacman"));
+    assert!(!txt.contains("Pacman"));
+    assert!(!txt.contains("SystemdUser"));
+    state.tools_subview = ToolsSubView::Startup;
+    let (_buf_st, txt_st) = draw_to_string(&mut state, 130, 38);
+    assert!(txt_st.contains("systemd --user"));
+    assert!(!txt_st.contains("SystemdUser"));
+    assert!(!txt_st.contains("XdgAutostart"));
+
+    // Settings: cycle IconSet at index 3 -> sets config_dirty & renders Unsaved badge
+    state.tools_subview = ToolsSubView::Settings;
+    state.config_dirty = false;
+    state.settings_selected = 3; // Icon Set
+    let before_icon = state.icon_set;
+    state.apply_action(Action::EnterItem);
+    assert_ne!(state.icon_set, before_icon);
+    assert_eq!(state.config.icon_set, state.icon_set);
+    assert!(state.config_dirty);
+    let (_buf_set, txt_set) = draw_to_string(&mut state, 130, 38);
+    assert!(txt_set.contains("Unsaved changes"));
+    assert!(txt_set.contains("Runaway Agent CPU Threshold"));
+}
+
+#[tokio::test]
+async fn phase_c_logs_detail_scroll_and_zero_debug_leaks() {
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.apply_action(Action::SelectTab(TabId::Logs));
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::ListDiagnosticLogs { limit: 200 },
+    )
+    .await;
+
+    // Add a long multi-line detail entry to verify scrolling
+    state.push_diagnostic(
+        broomie_core::DiagnosticEntry {
+            id: 999,
+            timestamp: Utc::now(),
+            level: broomie_core::DiagnosticLevel::Error,
+            source: "broomie_tui::scroll_test".to_string(),
+            message: "Long stack detail".to_string(),
+            detail: Some(
+                (1..=25)
+                    .map(|i| format!("detail-line-{i:02}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        },
+        false,
+    );
+    state.logs_selected = 0;
+
+    let (_buf_top, txt_top) = draw_to_string(&mut state, 120, 24);
+    assert!(!txt_top.contains("Linux("));
+    assert!(!txt_top.contains("(User)"));
+    assert!(txt_top.contains("detail-line-01"));
+
+    // Focus Detail pane with `w` and scroll down with `j`
+    state.apply_action(Action::ToggleFocusPane);
+    assert_eq!(state.focus_pane, broomie_tui::FocusPane::Inspector);
+    for _ in 0..8 {
+        state.apply_action(Action::MoveDown);
+    }
+    assert_eq!(state.inspector_scroll, 8);
+    let (_buf_scrolled, txt_scrolled) = draw_to_string(&mut state, 120, 24);
+    assert!(txt_scrolled.contains("detail-line-12"));
+}
+
+#[tokio::test]
+async fn phase_c_bottom_right_toasts_and_modal_backdrop_scrim_rounded() {
+    let (_backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.active_tab = TabId::Dashboard;
+
+    // Push toast and render at 80x24: must anchor bottom-right immediately above 2-row footer (y <= 22)
+    state.push_toast(StatusLevel::Error, "core", "Disk scan warning");
+    let (_buf_toast, txt_toast) = draw_to_string(&mut state, 80, 24);
+    assert_eq!(state.toast_areas.len(), 1);
+    let rect = state.toast_areas[0].1;
+    assert_eq!(
+        rect.y + rect.height,
+        22,
+        "toast must sit right above 2-row footer on 80x24"
+    );
+    assert!(rect.width <= 36, "toast width must be <=36 on <100 cols");
+    assert!(rect.x + rect.width <= 80);
+    assert!(txt_toast.contains("Press [9] for Logs"));
+
+    // ConfirmModal applies backdrop scrim (Modifier::DIM + palette.scrim bg) and Rounded borders (`╭`)
+    state.confirm_modal = Some(ConfirmModal {
+        title: "Confirm Action".to_string(),
+        message: "Clean selected?".to_string(),
+        action: ConfirmAction::CleanSelected,
+    });
+    let (buf_modal, txt_modal) = draw_to_string(&mut state, 80, 24);
+    let palette = state.palette();
+    // Top-left cell (0,0) is outside modal popup -> must have backdrop scrim applied
+    assert!(
+        buf_modal[(0, 0)]
+            .modifier
+            .contains(ratatui::style::Modifier::DIM)
+    );
+    assert_eq!(buf_modal[(0, 0)].bg, palette.scrim);
+    assert!(txt_modal.contains('╭'));
+    assert!(txt_modal.contains("Confirm (Enter)"));
+    assert!(txt_modal.contains("Cancel (Esc)"));
+    state.confirm_modal = None;
+
+    // ElevationModal fits cleanly on 80x24 without clipping password or footer hints
+    let locked_item = state
+        .scan_summary
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .find(|i| i.requires_elevation.is_some())
+        .unwrap()
+        .clone();
+    let plan = locked_item.requires_elevation.clone().unwrap();
+    state.elevation_modal = Some(ElevationModal::for_single(locked_item, plan, true));
+    let (_buf_elev, txt_elev) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_elev.contains("Elevation Required"));
+    assert!(txt_elev.contains("Admin Password"));
+    assert!(txt_elev.contains("[Enter] Unlock"));
+    state.elevation_modal = None;
+
+    // Help overlay displays scroll range `(Lines X–Y / Z)` and Active Tab section
+    state.show_help = true;
+    let (_buf_help, txt_help) = draw_to_string(&mut state, 100, 26);
+    assert!(txt_help.contains("Lines 1–"));
+    assert!(txt_help.contains("Active Tab: Dashboard"));
 }

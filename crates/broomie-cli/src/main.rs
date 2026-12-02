@@ -1075,4 +1075,430 @@ mod tests {
         let val_fb: serde_json::Value = serde_json::from_slice(&out_fb).expect("valid json");
         assert_eq!(val_fb["failed_count"], 0);
     }
+
+    #[tokio::test]
+    async fn optimize_scan_human_and_json() {
+        let backend = mock_backend();
+
+        let cli_human = Cli::try_parse_from(["broomie", "optimize"]).expect("parse");
+        let mut out_human = Vec::new();
+        execute_cli(cli_human, backend.clone(), &mut out_human)
+            .await
+            .expect("optimize scan human");
+        let text = String::from_utf8(out_human).expect("utf8");
+        assert!(text.contains("System Optimizations"));
+        assert!(text.contains("opt.storage.fstrim_now"));
+        assert!(text.contains("opt.system.user_cache_tune"));
+        assert!(text.contains("opt.storage.vm_discard_advisory"));
+        assert!(text.contains("Root Cause:"));
+        assert!(text.contains("Evidence:"));
+        assert!(text.contains("Why It Matters:"));
+        assert!(text.contains("Expected Outcome:"));
+        assert!(text.contains("Rollback Note:"));
+        assert!(text.contains("[Admin Required]"));
+        assert!(text.contains("Advisory — Manual Steps:"));
+        assert!(text.contains("Run: broomie optimize apply opt.storage.fstrim_now"));
+
+        let cli_json = Cli::try_parse_from(["broomie", "optimize", "--json"]).expect("parse");
+        let mut out_json = Vec::new();
+        execute_cli(cli_json, backend, &mut out_json)
+            .await
+            .expect("optimize scan json");
+        let val: serde_json::Value = serde_json::from_slice(&out_json).expect("valid json");
+        let recs = val["recommendations"].as_array().expect("recommendations");
+        assert_eq!(recs.len(), 3);
+        assert!(val["scanned_rules"].as_u64().unwrap_or(0) > 0);
+    }
+
+    #[tokio::test]
+    async fn optimize_apply_non_elevated_confirm_and_abort_and_not_found() {
+        let backend = mock_backend();
+
+        // Unknown ID lists available IDs
+        let cli_missing = Cli::try_parse_from(["broomie", "optimize", "apply", "opt.unknown.rule"])
+            .expect("parse");
+        let mut out_missing = Vec::new();
+        let err_missing = execute_cli_with_confirm(
+            cli_missing,
+            backend.clone(),
+            &ConfirmPolicy::AlwaysYes,
+            &mut out_missing,
+        )
+        .await
+        .expect_err("unknown rule must fail");
+        let missing_msg = err_missing.to_string();
+        assert!(missing_msg.contains("not found"));
+        assert!(missing_msg.contains("opt.storage.fstrim_now"));
+
+        // Non-interactive without -y refuses
+        let cli_refuse =
+            Cli::try_parse_from(["broomie", "optimize", "apply", "opt.system.user_cache_tune"])
+                .expect("parse");
+        let mut out_refuse = Vec::new();
+        let err_refuse = execute_cli_with_confirm(
+            cli_refuse,
+            backend.clone(),
+            &ConfirmPolicy::RefuseNonInteractive,
+            &mut out_refuse,
+        )
+        .await
+        .expect_err("must refuse non-interactive without -y");
+        assert!(err_refuse.to_string().contains("refusing non-interactive"));
+
+        // Declining confirmation aborts cleanly
+        let cli_abort =
+            Cli::try_parse_from(["broomie", "optimize", "apply", "opt.system.user_cache_tune"])
+                .expect("parse");
+        let mut out_abort = Vec::new();
+        let err_abort = execute_cli_with_confirm(
+            cli_abort,
+            backend.clone(),
+            &ConfirmPolicy::AlwaysNo,
+            &mut out_abort,
+        )
+        .await
+        .expect_err("AlwaysNo must abort");
+        assert!(err_abort.to_string().contains("aborted"));
+
+        // Confirming succeeds in human and JSON modes
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let cli_yes = Cli::try_parse_from([
+            "broomie",
+            "optimize",
+            "apply",
+            "opt.system.user_cache_tune",
+            "--json",
+        ])
+        .expect("parse");
+        let mut out_yes = Vec::new();
+        execute_cli_with_confirm(
+            cli_yes,
+            backend,
+            &ConfirmPolicy::CaptureYes(captured.clone()),
+            &mut out_yes,
+        )
+        .await
+        .expect("AlwaysYes/CaptureYes succeeds");
+        let val: serde_json::Value = serde_json::from_slice(&out_yes).expect("pure json");
+        assert_eq!(val["id"], "opt.system.user_cache_tune");
+        assert_eq!(val["outcome"], "Applied");
+        assert_eq!(val["dry_run"], false);
+
+        let prompts = captured.lock().expect("lock");
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("opt.system.user_cache_tune"));
+        assert!(prompts[0].contains("fc-cache -f"));
+    }
+
+    #[tokio::test]
+    async fn optimize_apply_elevated_retry_password_stdin_dry_run_and_native_prompt() {
+        // 1. Wrong -> right password retry + pure JSON stdout + confirmation note
+        let backend: Arc<dyn CoreBackend> =
+            Arc::new(MockCoreBackend::new().with_elevation_password("hunter2"));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let cli_retry = Cli::try_parse_from([
+            "broomie",
+            "optimize",
+            "apply",
+            "opt.storage.fstrim_now",
+            "--elevate",
+            "--json",
+        ])
+        .expect("parse");
+        let mut out_retry = Vec::new();
+        execute_cli_with_policies(
+            cli_retry,
+            backend.clone(),
+            &ConfirmPolicy::CaptureYes(captured.clone()),
+            &PasswordPolicy::scripted(["wrong-pass", "hunter2"]),
+            &mut out_retry,
+        )
+        .await
+        .expect("retry should succeed on second attempt");
+        let val_retry: serde_json::Value =
+            serde_json::from_slice(&out_retry).expect("stdout must stay pure JSON");
+        assert_eq!(val_retry["id"], "opt.storage.fstrim_now");
+        assert_eq!(val_retry["outcome"], "Applied");
+        assert_eq!(val_retry["dry_run"], false);
+        let prompts = captured.lock().expect("lock").clone();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("[Admin Required]"));
+
+        // 2. Three wrong passwords fails cleanly
+        let cli_fail3 = Cli::try_parse_from([
+            "broomie",
+            "optimize",
+            "apply",
+            "opt.storage.fstrim_now",
+            "-y",
+        ])
+        .expect("parse");
+        let mut out_fail3 = Vec::new();
+        let err_fail3 = execute_cli_with_policies(
+            cli_fail3,
+            backend.clone(),
+            &ConfirmPolicy::AlwaysYes,
+            &PasswordPolicy::scripted(["bad1", "bad2", "bad3"]),
+            &mut out_fail3,
+        )
+        .await
+        .expect_err("3 wrong passwords must fail");
+        assert!(err_fail3.to_string().contains("3 attempts"));
+        assert!(out_fail3.is_empty());
+
+        // 3. --password-stdin requires -y unless --dry-run
+        let cli_stdin_no_y = Cli::try_parse_from([
+            "broomie",
+            "optimize",
+            "apply",
+            "opt.storage.fstrim_now",
+            "--password-stdin",
+        ])
+        .expect("parse");
+        let mut out_stdin_no_y = Vec::new();
+        let err_stdin_no_y = execute_cli_with_policies(
+            cli_stdin_no_y,
+            backend.clone(),
+            &ConfirmPolicy::AlwaysYes,
+            &PasswordPolicy::from_stdin("hunter2\n"),
+            &mut out_stdin_no_y,
+        )
+        .await
+        .expect_err("must require -y");
+        assert!(
+            err_stdin_no_y
+                .to_string()
+                .contains("--password-stdin requires -y/--yes")
+        );
+
+        // 4. --password-stdin -y succeeds in single attempt
+        let cli_stdin_ok = Cli::try_parse_from([
+            "broomie",
+            "optimize",
+            "apply",
+            "opt.storage.fstrim_now",
+            "--password-stdin",
+            "-y",
+            "--json",
+        ])
+        .expect("parse");
+        let mut out_stdin_ok = Vec::new();
+        execute_cli_with_policies(
+            cli_stdin_ok,
+            backend.clone(),
+            &ConfirmPolicy::RefuseNonInteractive,
+            &PasswordPolicy::from_stdin("hunter2\r\n"),
+            &mut out_stdin_ok,
+        )
+        .await
+        .expect("password-stdin -y succeeds");
+        let val_stdin: serde_json::Value = serde_json::from_slice(&out_stdin_ok).expect("json");
+        assert_eq!(val_stdin["outcome"], "Applied");
+
+        // 5. --dry-run skips both confirmation and password prompt
+        let cli_dry = Cli::try_parse_from([
+            "broomie",
+            "optimize",
+            "apply",
+            "opt.storage.fstrim_now",
+            "--dry-run",
+            "--json",
+        ])
+        .expect("parse");
+        let mut out_dry = Vec::new();
+        execute_cli_with_policies(
+            cli_dry,
+            backend.clone(),
+            &ConfirmPolicy::RefuseNonInteractive,
+            &PasswordPolicy::scripted(Vec::<String>::new()),
+            &mut out_dry,
+        )
+        .await
+        .expect("dry-run must skip both confirmation and password prompt");
+        let val_dry: serde_json::Value = serde_json::from_slice(&out_dry).expect("json");
+        assert_eq!(val_dry["outcome"], "DryRun");
+        assert_eq!(val_dry["dry_run"], true);
+
+        // 6. Non-interactive without --password-stdin rejects elevated rule
+        let cli_nonint = Cli::try_parse_from([
+            "broomie",
+            "optimize",
+            "apply",
+            "opt.storage.fstrim_now",
+            "--elevate",
+            "-y",
+        ])
+        .expect("parse");
+        let mut out_nonint = Vec::new();
+        let err_nonint = execute_cli_with_policies(
+            cli_nonint,
+            backend,
+            &ConfirmPolicy::AlwaysYes,
+            &PasswordPolicy::NonInteractive,
+            &mut out_nonint,
+        )
+        .await
+        .expect_err("non-interactive elevated apply without --password-stdin must fail");
+        assert!(
+            err_nonint
+                .to_string()
+                .contains("--elevate requires an interactive terminal or --password-stdin")
+        );
+
+        // 7. NativePrompt profile dispatches NativePrompt without password prompt
+        let win_profile = PlatformProfile {
+            os: OsKind::Windows {
+                build: "26100".to_string(),
+            },
+            arch: "x86_64".to_string(),
+            hostname: "win-mock".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: vec![ElevationTool::WindowsUac],
+        };
+        let native_mock = Arc::new(NativePromptMockBackend::new(win_profile));
+        let native_backend: Arc<dyn CoreBackend> = native_mock.clone();
+        let cli_native = Cli::try_parse_from([
+            "broomie",
+            "optimize",
+            "apply",
+            "opt.storage.fstrim_now",
+            "-y",
+            "--json",
+        ])
+        .expect("parse");
+        let mut out_native = Vec::new();
+        execute_cli_with_policies(
+            cli_native,
+            native_backend,
+            &ConfirmPolicy::AlwaysYes,
+            &PasswordPolicy::scripted(Vec::<String>::new()),
+            &mut out_native,
+        )
+        .await
+        .expect("native prompt profile dispatches NativePrompt");
+        let cmds = native_mock.take_commands();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            CoreCommand::ApplyOptimization {
+                credential: ElevationCredential::NativePrompt,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn optimize_apply_advisory_returns_attention_without_executing() {
+        let backend = mock_backend();
+
+        let cli_json = Cli::try_parse_from([
+            "broomie",
+            "optimize",
+            "apply",
+            "opt.storage.vm_discard_advisory",
+            "--json",
+        ])
+        .expect("parse");
+        let mut out_json = Vec::new();
+        execute_cli_with_policies(
+            cli_json,
+            backend.clone(),
+            &ConfirmPolicy::RefuseNonInteractive,
+            &PasswordPolicy::NonInteractive,
+            &mut out_json,
+        )
+        .await
+        .expect("advisory should not prompt or execute");
+        let val: serde_json::Value = serde_json::from_slice(&out_json).expect("pure json");
+        assert_eq!(val["id"], "opt.storage.vm_discard_advisory");
+        assert_eq!(val["outcome"], "Attention");
+
+        let cli_human = Cli::try_parse_from([
+            "broomie",
+            "optimize",
+            "apply",
+            "opt.storage.vm_discard_advisory",
+        ])
+        .expect("parse");
+        let mut out_human = Vec::new();
+        execute_cli_with_policies(
+            cli_human,
+            backend,
+            &ConfirmPolicy::RefuseNonInteractive,
+            &PasswordPolicy::NonInteractive,
+            &mut out_human,
+        )
+        .await
+        .expect("advisory human output");
+        let text = String::from_utf8(out_human).expect("utf8");
+        assert!(text.contains("Root Cause:"));
+        assert!(text.contains("Why It Matters:"));
+        assert!(text.contains("Expected Outcome:"));
+        assert!(text.contains("Manual Steps:"));
+        assert!(text.contains("1."));
+        assert!(text.contains("Attention"));
+    }
+
+    #[tokio::test]
+    async fn history_human_and_json_and_records_optimization_audit() {
+        let backend: Arc<dyn CoreBackend> =
+            Arc::new(MockCoreBackend::new().with_elevation_password("hunter2"));
+
+        // Apply an optimization first so we also see Optimize audit entries in history
+        let cli_apply = Cli::try_parse_from([
+            "broomie",
+            "optimize",
+            "apply",
+            "opt.storage.fstrim_now",
+            "--password-stdin",
+            "-y",
+            "--json",
+        ])
+        .expect("parse");
+        let mut out_apply = Vec::new();
+        execute_cli_with_policies(
+            cli_apply,
+            backend.clone(),
+            &ConfirmPolicy::AlwaysYes,
+            &PasswordPolicy::from_stdin("hunter2\n"),
+            &mut out_apply,
+        )
+        .await
+        .expect("apply optimization");
+
+        let cli_human =
+            Cli::try_parse_from(["broomie", "history", "--limit", "10"]).expect("parse");
+        let mut out_human = Vec::new();
+        execute_cli(cli_human, backend.clone(), &mut out_human)
+            .await
+            .expect("history human");
+        let text = String::from_utf8(out_human).expect("utf8");
+        assert!(text.contains("Audit History"));
+        assert!(text.contains("TIMESTAMP"));
+        assert!(text.contains("MODE"));
+        assert!(text.contains("OUTCOME"));
+        assert!(text.contains("SIZE"));
+        assert!(text.contains("CLEANER/RULE"));
+        assert!(text.contains("PATH"));
+        assert!(text.contains("opt.storage.fstrim_now"));
+        assert!(text.contains("Optimize"));
+
+        let cli_json =
+            Cli::try_parse_from(["broomie", "history", "--limit", "5", "--json"]).expect("parse");
+        let mut out_json = Vec::new();
+        execute_cli(cli_json, backend, &mut out_json)
+            .await
+            .expect("history json");
+        let arr: serde_json::Value = serde_json::from_slice(&out_json).expect("valid json");
+        let records = arr.as_array().expect("json array");
+        assert!(!records.is_empty());
+        assert!(records.len() <= 5);
+        assert_eq!(records[0]["cleaner_id"], "opt.storage.fstrim_now");
+        assert_eq!(records[0]["deletion_mode"], "Optimize");
+        assert_eq!(records[0]["outcome"], "Applied");
+    }
 }

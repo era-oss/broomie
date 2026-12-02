@@ -24,9 +24,9 @@ use broomie_monitor::{
     capture_hot_dir_snapshots, install_radar_timer, scan_agent_tree, uninstall_radar_timer,
 };
 use broomie_platform::{
-    DevToolchain, ElevationCredential, ElevationPlan, ElevationRunner, ElevationTool, LinuxDistro,
-    OsKind, PackageManager, PlatformProfile, PrivilegeLevel, ProcessInspector, ProcessSignaler,
-    StandardPaths, SysProcessBackend, SystemElevationRunner,
+    DevToolchain, ElevationCredential, ElevationExecOutcome, ElevationPlan, ElevationRunner,
+    ElevationTool, LinuxDistro, OsKind, PackageManager, PlatformProfile, PrivilegeLevel,
+    ProcessInspector, ProcessSignaler, StandardPaths, SysProcessBackend, SystemElevationRunner,
 };
 use broomie_storage::{AuditRecord, DirGrowthRecord, ProcessWriteSummary, StorageDb};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -41,7 +41,15 @@ use crate::error::BroomieError;
 use crate::events::{
     CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent, ScanSummary,
 };
-use crate::safety::{SafetyGuard, clean_item_from_remnant};
+use crate::optimizer::{
+    OptimizationAction, OptimizationApplyResult, OptimizationCategory, OptimizationOutcome,
+    OptimizationRecommendation, OptimizationRegistry, OptimizationReport, OptimizationRisk,
+    OptimizationSeverity, OptimizationSummary, OptimizeContext,
+};
+use crate::safety::{
+    DEFAULT_CLI_TIMEOUT, ELEVATION_TIMEOUT, ELEVATION_VALIDATE_TIMEOUT, SafetyGuard,
+    clean_item_from_remnant, run_bounded_cli_command,
+};
 
 type MonitorReq = tokio::sync::oneshot::Sender<Result<ResourceSnapshot, BroomieError>>;
 
@@ -875,6 +883,78 @@ impl CoreBackend for RealCoreBackend {
                 Ok(())
             }
 
+            CoreCommand::ScanOptimizations => {
+                let profile = self.profile.clone();
+                let paths = self.paths.clone();
+                let report = tokio::task::spawn_blocking(move || {
+                    let ctx = OptimizeContext {
+                        profile: &profile,
+                        paths: &paths,
+                    };
+                    OptimizationRegistry::with_builtins().scan(&ctx)
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("optimization scan join error: {e}")))?;
+                Self::emit(&events, CoreEvent::OptimizationsReady(report)).await;
+                Ok(())
+            }
+
+            CoreCommand::ApplyOptimization {
+                recommendation,
+                dry_run,
+                credential,
+            } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+
+                if matches!(recommendation.action, OptimizationAction::Advisory { .. }) {
+                    let result = OptimizationApplyResult {
+                        id: recommendation.id,
+                        title: recommendation.title,
+                        outcome: OptimizationOutcome::Attention,
+                        detail: "Advisory optimization requires manual steps; not executed automatically."
+                            .to_string(),
+                        dry_run,
+                    };
+                    Self::emit(&events, CoreEvent::OptimizationApplied(result)).await;
+                    return Ok(());
+                }
+
+                let profile = self.profile.clone();
+                let storage = self.storage.clone();
+                let elevation_runner = self.elevation_runner.clone();
+                let cancel_bg = cancel.clone();
+
+                let res = tokio::task::spawn_blocking(
+                    move || -> Result<OptimizationApplyResult, BroomieError> {
+                        execute_optimization_command(
+                            &recommendation,
+                            dry_run,
+                            &credential,
+                            profile.privilege,
+                            elevation_runner.as_ref(),
+                            storage.as_deref(),
+                            &cancel_bg,
+                        )
+                    },
+                )
+                .await
+                .map_err(|e| BroomieError::Other(format!("apply optimization join error: {e}")))?;
+
+                match res {
+                    Ok(result) => {
+                        Self::emit(&events, CoreEvent::OptimizationApplied(result)).await;
+                        Ok(())
+                    }
+                    Err(BroomieError::ElevationAuthFailed(msg)) => {
+                        Self::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone())).await;
+                        Err(BroomieError::ElevationAuthFailed(msg))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+
             CoreCommand::SaveConfig(new_cfg) => {
                 let _save_guard = self.config_save_lock.lock().await;
                 let paths = self.paths.clone();
@@ -1147,6 +1227,7 @@ pub struct MockCoreBackend {
     paths: StandardPaths,
     config: RwLock<BroomieConfig>,
     items: Vec<CleanItem>,
+    optimizations: Vec<OptimizationRecommendation>,
     startup: RwLock<Vec<StartupEntry>>,
     apps: Vec<InstalledApp>,
     remnants: Vec<AppRemnant>,
@@ -1187,6 +1268,7 @@ impl MockCoreBackend {
         };
 
         let items = Self::fixture_items(&home, &profile);
+        let optimizations = Self::fixture_optimizations(&profile);
         let startup = vec![
             StartupEntry {
                 id: "syncthing.service".to_string(),
@@ -1286,6 +1368,7 @@ impl MockCoreBackend {
             paths,
             config: RwLock::new(BroomieConfig::default()),
             items,
+            optimizations,
             startup: RwLock::new(startup),
             apps,
             remnants,
@@ -1477,6 +1560,116 @@ impl MockCoreBackend {
                 notes: None,
             },
         ]
+    }
+
+    fn fixture_optimizations(profile: &PlatformProfile) -> Vec<OptimizationRecommendation> {
+        let fstrim_plan = ElevationPlan::for_command(
+            profile,
+            "fstrim",
+            &["-av"],
+            "Run fstrim -av to reclaim unused thin-pool and SSD blocks",
+        );
+        vec![
+            OptimizationRecommendation {
+                id: "opt.storage.fstrim_now".to_string(),
+                title: "Reclaim Unused Storage Blocks Now (fstrim -av)".to_string(),
+                category: OptimizationCategory::Storage,
+                severity: OptimizationSeverity::Warning,
+                risk: OptimizationRisk::Safe,
+                summary: OptimizationSummary {
+                    root_cause: "Discard-capable mounted filesystems have unreclaimed free blocks in SSD FTL / VM thin-pool storage.".to_string(),
+                    evidence: vec![
+                        "Mounted btrfs: / (/dev/sda2)".to_string(),
+                        "Discard-capable device /dev/sda (4294967296 B)".to_string(),
+                        "fstrim.timer is inactive".to_string(),
+                    ],
+                    why_it_matters: "Deleted files leave stale blocks allocated on SSD flash translation layers and hypervisor thin pools until TRIM/UNMAP notifies the underlying storage.".to_string(),
+                    expected_outcome: "Runs `fstrim -av` to immediately reclaim unused blocks back to the SSD or hypervisor thin pool.".to_string(),
+                    rollback_note: Some("Safe and non-destructive to live files; only discards already-deleted free blocks.".to_string()),
+                },
+                action: OptimizationAction::Command {
+                    program: "fstrim".to_string(),
+                    args: vec!["-av".to_string()],
+                    requires_elevation: fstrim_plan,
+                },
+                reversible: false,
+            },
+            OptimizationRecommendation {
+                id: "opt.system.user_cache_tune".to_string(),
+                title: "Refresh User Fontconfig Cache".to_string(),
+                category: OptimizationCategory::System,
+                severity: OptimizationSeverity::Info,
+                risk: OptimizationRisk::Safe,
+                summary: OptimizationSummary {
+                    root_cause: "User fontconfig cache indexes can accumulate stale entries after font package updates.".to_string(),
+                    evidence: vec!["~/.cache/fontconfig contains stale cache indices".to_string()],
+                    why_it_matters: "Stale font caches slow application startup when enumerating installed fonts.".to_string(),
+                    expected_outcome: "Rebuilds the user-level fontconfig cache cleanly without elevated privileges.".to_string(),
+                    rollback_note: Some("Non-destructive user cache rebuild.".to_string()),
+                },
+                action: OptimizationAction::Command {
+                    program: "fc-cache".to_string(),
+                    args: vec!["-f".to_string()],
+                    requires_elevation: None,
+                },
+                reversible: true,
+            },
+            OptimizationRecommendation {
+                id: "opt.storage.vm_discard_advisory".to_string(),
+                title: "Verify Thin-Pool Discard Chain in Proxmox / QEMU-KVM Guest".to_string(),
+                category: OptimizationCategory::Virtualization,
+                severity: OptimizationSeverity::Critical,
+                risk: OptimizationRisk::Safe,
+                summary: OptimizationSummary {
+                    root_cause: "Running inside a Proxmox / QEMU-KVM VM guest where secondary virtual disks may lack hypervisor discard=on.".to_string(),
+                    evidence: vec![
+                        "Hypervisor detected: Proxmox / QEMU-KVM".to_string(),
+                        "Disk /dev/sda (scsi0): discard_max_bytes = 4294967296 bytes".to_string(),
+                        "Disk /dev/sdb (scsi1): discard_max_bytes = 0 bytes".to_string(),
+                    ],
+                    why_it_matters: "Missing discard=on on secondary virtual disks (e.g. scsi1) prevents host thin-pool reclamation and can trigger guest io-error pauses when the host pool fills.".to_string(),
+                    expected_outcome: "Hypervisor thin pool reclaims deleted blocks across all root and data disks.".to_string(),
+                    rollback_note: Some("Read-only advisory; verify VM hardware settings on the Proxmox host.".to_string()),
+                },
+                action: OptimizationAction::Advisory {
+                    manual_steps: vec![
+                        "Enable `Discard` (`discard=on`) and `SSD emulation` on ALL VirtIO SCSI disks (`scsi0`, `scsi1`, etc.) in Proxmox VM Hardware settings.".to_string(),
+                        "Do NOT resize virtual disks while the backing thin pool is full or showing `io-error`.".to_string(),
+                        "Run `sudo fstrim -av` inside the guest after enabling hypervisor discard.".to_string(),
+                    ],
+                    docs_hint: Some("Hypervisor settings live on the host and are never modified from inside the guest.".to_string()),
+                },
+                reversible: true,
+            },
+        ]
+    }
+
+    fn record_optimization_audit(
+        &self,
+        rule_id: &str,
+        command_display: &str,
+        risk: OptimizationRisk,
+        outcome: &str,
+        error_msg: Option<String>,
+    ) {
+        if let Ok(mut logs) = self.audit_logs.write() {
+            let next_id = (logs.len() + 1) as i64;
+            logs.insert(
+                0,
+                AuditRecord {
+                    id: Some(next_id),
+                    session_id: format!("mock-opt-{}", Utc::now().timestamp_millis()),
+                    timestamp: Utc::now(),
+                    cleaner_id: rule_id.to_string(),
+                    path: command_display.to_string(),
+                    size_bytes: 0,
+                    deletion_mode: "Optimize".to_string(),
+                    risk_level: optimization_risk_str(risk).to_string(),
+                    outcome: outcome.to_string(),
+                    error_msg,
+                },
+            );
+        }
     }
 
     fn fixture_resources(&self) -> ResourceSnapshot {
@@ -2290,6 +2483,112 @@ impl CoreBackend for MockCoreBackend {
                 .await;
                 Ok(())
             }
+            CoreCommand::ScanOptimizations => {
+                let report = OptimizationReport {
+                    recommendations: self.optimizations.clone(),
+                    scanned_rules: 7,
+                    duration_ms: 8,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::OptimizationsReady(report)).await;
+                Ok(())
+            }
+            CoreCommand::ApplyOptimization {
+                recommendation,
+                dry_run,
+                credential,
+            } => match &recommendation.action {
+                OptimizationAction::Advisory { .. } => {
+                    RealCoreBackend::emit(
+                            &events,
+                            CoreEvent::OptimizationApplied(OptimizationApplyResult {
+                                id: recommendation.id,
+                                title: recommendation.title,
+                                outcome: OptimizationOutcome::Attention,
+                                detail: "Advisory optimization requires manual steps; not executed automatically."
+                                    .to_string(),
+                                dry_run,
+                            }),
+                        )
+                        .await;
+                    Ok(())
+                }
+                OptimizationAction::Command {
+                    program,
+                    args,
+                    requires_elevation,
+                } => {
+                    let cmd_display = format_optimization_command(program, args);
+                    if dry_run {
+                        self.record_optimization_audit(
+                            &recommendation.id,
+                            &cmd_display,
+                            recommendation.risk,
+                            "DryRun",
+                            None,
+                        );
+                        RealCoreBackend::emit(
+                            &events,
+                            CoreEvent::OptimizationApplied(OptimizationApplyResult {
+                                id: recommendation.id,
+                                title: recommendation.title,
+                                outcome: OptimizationOutcome::DryRun,
+                                detail: format!("Dry-run: would execute `{cmd_display}`"),
+                                dry_run: true,
+                            }),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+
+                    if requires_elevation.is_some()
+                        && self.profile.privilege == PrivilegeLevel::User
+                        && let ElevationCredential::Password(pwd) = &credential
+                    {
+                        let auth_err = if pwd.expose().contains('\0') {
+                            Some("password cannot contain NUL bytes".to_string())
+                        } else if let Some(expected) = &self.expected_elevation_password {
+                            (pwd.expose() != expected).then(|| "Sorry, try again.".to_string())
+                        } else {
+                            (pwd.is_empty() && !self.passwordless_elevation)
+                                .then(|| "no password was provided".to_string())
+                        };
+                        if let Some(msg) = auth_err {
+                            self.diagnostics.record(
+                                DiagnosticLevel::Error,
+                                "broomie_core::elevation",
+                                "Optimization elevation authentication failed",
+                                Some(format!("error={msg}")),
+                            );
+                            RealCoreBackend::emit(
+                                &events,
+                                CoreEvent::ElevationAuthFailed(msg.clone()),
+                            )
+                            .await;
+                            return Err(BroomieError::ElevationAuthFailed(msg));
+                        }
+                    }
+
+                    self.record_optimization_audit(
+                        &recommendation.id,
+                        &cmd_display,
+                        recommendation.risk,
+                        "Applied",
+                        None,
+                    );
+                    RealCoreBackend::emit(
+                        &events,
+                        CoreEvent::OptimizationApplied(OptimizationApplyResult {
+                            id: recommendation.id,
+                            title: recommendation.title,
+                            outcome: OptimizationOutcome::Applied,
+                            detail: format!("Applied `{cmd_display}`"),
+                            dry_run: false,
+                        }),
+                    )
+                    .await;
+                    Ok(())
+                }
+            },
             CoreCommand::SaveConfig(new_cfg) => {
                 if let Ok(mut guard) = self.config.write() {
                     *guard = new_cfg.clone();
@@ -2314,6 +2613,257 @@ impl CoreBackend for MockCoreBackend {
 
     fn has_passwordless_elevation(&self) -> bool {
         self.passwordless_elevation
+    }
+}
+
+fn optimization_risk_str(risk: OptimizationRisk) -> &'static str {
+    match risk {
+        OptimizationRisk::Safe => "Safe",
+        OptimizationRisk::Moderate => "Moderate",
+        OptimizationRisk::Caution => "Caution",
+    }
+}
+
+fn format_optimization_command(program: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        program.to_string()
+    } else {
+        format!("{program} {}", args.join(" "))
+    }
+}
+
+fn record_real_optimization_audit(
+    storage: Option<&StorageDb>,
+    rule_id: &str,
+    command_display: &str,
+    risk: OptimizationRisk,
+    outcome: &str,
+    error_msg: Option<String>,
+) -> Result<(), BroomieError> {
+    let Some(db) = storage else {
+        return Ok(());
+    };
+    let record = AuditRecord {
+        id: None,
+        session_id: format!("opt-{}", Utc::now().timestamp_millis()),
+        timestamp: Utc::now(),
+        cleaner_id: rule_id.to_string(),
+        path: command_display.to_string(),
+        size_bytes: 0,
+        deletion_mode: "Optimize".to_string(),
+        risk_level: optimization_risk_str(risk).to_string(),
+        outcome: outcome.to_string(),
+        error_msg,
+    };
+    db.record_audit(&record)?;
+    Ok(())
+}
+
+fn execute_optimization_command(
+    recommendation: &OptimizationRecommendation,
+    dry_run: bool,
+    credential: &ElevationCredential,
+    privilege: PrivilegeLevel,
+    elevation_runner: &dyn ElevationRunner,
+    storage: Option<&StorageDb>,
+    cancel: &CancellationToken,
+) -> Result<OptimizationApplyResult, BroomieError> {
+    if cancel.is_cancelled() {
+        return Err(BroomieError::Cancelled);
+    }
+
+    let OptimizationAction::Command {
+        program,
+        args,
+        requires_elevation,
+    } = &recommendation.action
+    else {
+        return Ok(OptimizationApplyResult {
+            id: recommendation.id.clone(),
+            title: recommendation.title.clone(),
+            outcome: OptimizationOutcome::Attention,
+            detail: "Advisory optimization requires manual steps; not executed automatically."
+                .to_string(),
+            dry_run,
+        });
+    };
+
+    let cmd_display = format_optimization_command(program, args);
+
+    if dry_run {
+        record_real_optimization_audit(
+            storage,
+            &recommendation.id,
+            &cmd_display,
+            recommendation.risk,
+            "DryRun",
+            None,
+        )?;
+        return Ok(OptimizationApplyResult {
+            id: recommendation.id.clone(),
+            title: recommendation.title.clone(),
+            outcome: OptimizationOutcome::DryRun,
+            detail: format!("Dry-run: would execute `{cmd_display}`"),
+            dry_run: true,
+        });
+    }
+
+    if program.is_empty() || program.contains('\0') || args.iter().any(|a| a.contains('\0')) {
+        let msg = "invalid optimization command or NUL byte in argument".to_string();
+        record_real_optimization_audit(
+            storage,
+            &recommendation.id,
+            &cmd_display,
+            recommendation.risk,
+            "Failed",
+            Some(msg.clone()),
+        )?;
+        return Ok(OptimizationApplyResult {
+            id: recommendation.id.clone(),
+            title: recommendation.title.clone(),
+            outcome: OptimizationOutcome::Failed,
+            detail: msg,
+            dry_run: false,
+        });
+    }
+
+    if let Some(plan) = requires_elevation
+        && privilege == PrivilegeLevel::User
+    {
+        if let ElevationCredential::Password(pwd) = credential {
+            let skip_validate = pwd.is_empty() && elevation_runner.has_cached_or_nopasswd_sudo();
+            if !skip_validate {
+                let is_cancelled = || cancel.is_cancelled();
+                match elevation_runner.validate_password(
+                    pwd,
+                    ELEVATION_VALIDATE_TIMEOUT,
+                    &is_cancelled,
+                ) {
+                    ElevationExecOutcome::Succeeded => {}
+                    ElevationExecOutcome::AuthFailed(msg) => {
+                        record_real_optimization_audit(
+                            storage,
+                            &recommendation.id,
+                            &cmd_display,
+                            recommendation.risk,
+                            "Failed",
+                            Some(msg.clone()),
+                        )?;
+                        return Err(BroomieError::ElevationAuthFailed(msg));
+                    }
+                    ElevationExecOutcome::Failed(msg) => {
+                        if cancel.is_cancelled() {
+                            return Err(BroomieError::Cancelled);
+                        }
+                        record_real_optimization_audit(
+                            storage,
+                            &recommendation.id,
+                            &cmd_display,
+                            recommendation.risk,
+                            "Failed",
+                            Some(msg.clone()),
+                        )?;
+                        return Err(BroomieError::Other(msg));
+                    }
+                }
+            }
+        }
+
+        let is_cancelled = || cancel.is_cancelled();
+        return match elevation_runner.execute(plan, credential, ELEVATION_TIMEOUT, &is_cancelled) {
+            ElevationExecOutcome::Succeeded => {
+                record_real_optimization_audit(
+                    storage,
+                    &recommendation.id,
+                    &cmd_display,
+                    recommendation.risk,
+                    "Applied",
+                    None,
+                )?;
+                Ok(OptimizationApplyResult {
+                    id: recommendation.id.clone(),
+                    title: recommendation.title.clone(),
+                    outcome: OptimizationOutcome::Applied,
+                    detail: format!("Applied elevated command `{cmd_display}`"),
+                    dry_run: false,
+                })
+            }
+            ElevationExecOutcome::AuthFailed(msg) => {
+                record_real_optimization_audit(
+                    storage,
+                    &recommendation.id,
+                    &cmd_display,
+                    recommendation.risk,
+                    "Failed",
+                    Some(msg.clone()),
+                )?;
+                Err(BroomieError::ElevationAuthFailed(msg))
+            }
+            ElevationExecOutcome::Failed(msg) => {
+                if cancel.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                record_real_optimization_audit(
+                    storage,
+                    &recommendation.id,
+                    &cmd_display,
+                    recommendation.risk,
+                    "Failed",
+                    Some(msg.clone()),
+                )?;
+                Ok(OptimizationApplyResult {
+                    id: recommendation.id.clone(),
+                    title: recommendation.title.clone(),
+                    outcome: OptimizationOutcome::Failed,
+                    detail: msg,
+                    dry_run: false,
+                })
+            }
+        };
+    }
+
+    match run_bounded_cli_command(program, args, DEFAULT_CLI_TIMEOUT, None, cancel) {
+        Ok(stdout) => {
+            record_real_optimization_audit(
+                storage,
+                &recommendation.id,
+                &cmd_display,
+                recommendation.risk,
+                "Applied",
+                None,
+            )?;
+            let detail = if stdout.is_empty() {
+                format!("Applied `{cmd_display}`")
+            } else {
+                format!("Applied `{cmd_display}`: {stdout}")
+            };
+            Ok(OptimizationApplyResult {
+                id: recommendation.id.clone(),
+                title: recommendation.title.clone(),
+                outcome: OptimizationOutcome::Applied,
+                detail,
+                dry_run: false,
+            })
+        }
+        Err(BroomieError::Cancelled) => Err(BroomieError::Cancelled),
+        Err(err) => {
+            let msg = err.to_string();
+            record_real_optimization_audit(
+                storage,
+                &recommendation.id,
+                &cmd_display,
+                recommendation.risk,
+                "Failed",
+                Some(msg.clone()),
+            )?;
+            Ok(OptimizationApplyResult {
+                id: recommendation.id.clone(),
+                title: recommendation.title.clone(),
+                outcome: OptimizationOutcome::Failed,
+                detail: msg,
+                dry_run: false,
+            })
+        }
     }
 }
 

@@ -2,6 +2,7 @@ pub mod ai_dev;
 pub mod docker;
 pub mod go;
 pub mod jvm_mobile;
+pub mod mise;
 pub mod nodejs;
 pub mod other_langs;
 pub mod project_scan;
@@ -15,8 +16,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    emit_progress, expand_glob_path_with_cancel, is_excluded, list_processes_blocking_safe,
-    make_item_id, matching_process_pids, measure_path, run_blocking_scan,
+    emit_progress, expand_glob_path_with_cancel, is_excluded, is_protected_cleaner_target,
+    list_processes_blocking_safe, make_item_id, matching_process_pids, measure_path,
+    run_blocking_scan,
 };
 use crate::traits::{CleanItem, CleanMethod, CleanerCategory, RiskLevel, ScanContext};
 
@@ -24,6 +26,7 @@ pub use ai_dev::AiDevCleaner;
 pub use docker::DockerDevCleaner;
 pub use go::GoDevCleaner;
 pub use jvm_mobile::JvmMobileDevCleaner;
+pub use mise::MiseDevCleaner;
 pub use nodejs::NodeDevCleaner;
 pub use other_langs::OtherLangsDevCleaner;
 pub use project_scan::HomeProjectScanner;
@@ -156,7 +159,7 @@ pub(crate) async fn scan_dev_targets(
                 if !seen.insert(path.clone()) {
                     continue;
                 }
-                if is_excluded(&path, &excludes) {
+                if is_excluded(&path, &excludes) || is_protected_cleaner_target(&path) {
                     continue;
                 }
 

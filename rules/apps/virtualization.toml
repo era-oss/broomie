@@ -1,0 +1,60 @@
+id = "app.virtualization"
+name = "Virtualization Tool Caches"
+description = "Temporary caches and logs for UTM, Parallels, VMware, Lima, and Vagrant (never touches VM disk images)"
+category = "App"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = [
+  "UTM",
+  "QEMULauncher",
+  "prl_client_app",
+  "prl_vm_app",
+  "VMware Fusion",
+  "vmware",
+  "vmware-vmx",
+  "limactl",
+  "qemu-system-x86_64",
+  "qemu-system-aarch64",
+  "vagrant",
+]
+
+[[targets]]
+label = "UTM Cache"
+paths = [
+  "~/Library/Containers/com.utmapp.UTM/Data/Library/Caches",
+  "~/Library/Caches/com.utmapp.UTM",
+]
+risk = "Safe"
+notes = "UTM app cache only; VM bundles and disk images are untouched"
+
+[[targets]]
+label = "Parallels Desktop Caches & Logs"
+paths = [
+  "~/Library/Caches/com.parallels.desktop.console",
+  "~/Library/Logs/parallels.log",
+]
+risk = "Safe"
+notes = "Parallels caches and logs only; .pvm virtual machines are untouched"
+
+[[targets]]
+label = "VMware Fusion & Workstation Caches"
+paths = [
+  "$XDG_CACHE_HOME/vmware",
+  "~/Library/Caches/com.vmware.fusion",
+  "~/Library/Logs/VMware Fusion",
+  "%LOCALAPPDATA%/VMware/vmware-ui-logs",
+]
+risk = "Safe"
+notes = "VMware UI caches and logs only; .vmwarevm/.vmdk disk images are untouched"
+
+[[targets]]
+label = "Lima Temporary Cache"
+paths = ["$XDG_CACHE_HOME/lima", "~/.cache/lima", "~/Library/Caches/lima"]
+risk = "Safe"
+notes = "Lima downloader cache only; VM instances and diffdisks are untouched"
+
+[[targets]]
+label = "Vagrant Temporary Files"
+paths = ["~/.vagrant.d/tmp", "%USERPROFILE%/.vagrant.d/tmp"]
+risk = "Safe"
+notes = "Temporary Vagrant scratch directory only; boxes and machine state are untouched"

@@ -8,7 +8,9 @@ use broomie_platform::{
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
-use crate::fs_util::{emit_progress, is_excluded, make_item_id, measure_path, run_blocking_scan};
+use crate::fs_util::{
+    emit_progress, is_excluded, is_program_in_path, make_item_id, measure_path, run_blocking_scan,
+};
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
 };
@@ -34,6 +36,15 @@ pub fn collect_linux_candidates(
     profile: &PlatformProfile,
     paths: &StandardPaths,
 ) -> Vec<LinuxCandidate> {
+    collect_linux_candidates_with_paccache(profile, paths, is_program_in_path("paccache"))
+}
+
+/// Builds Linux system cleaner candidates with explicit `paccache` availability for deterministic testing.
+pub fn collect_linux_candidates_with_paccache(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    has_paccache: bool,
+) -> Vec<LinuxCandidate> {
     if !matches!(profile.os, OsKind::Linux(_)) {
         return Vec::new();
     }
@@ -57,7 +68,7 @@ pub fn collect_linux_candidates(
         candidates.push(LinuxCandidate {
             id_suffix: "journalctl".to_string(),
             label: "systemd Journal Logs (>7d)".to_string(),
-            path: journal_path,
+            path: journal_path.clone(),
             allowed_root: None,
             risk: RiskLevel::Moderate,
             method: CleanMethod::CliCommand {
@@ -66,6 +77,30 @@ pub fn collect_linux_candidates(
             },
             requires_elevation: elevation,
             notes: Some("Uses journalctl --vacuum-time=7d".to_string()),
+        });
+
+        let size_elevation = if needs_elev {
+            ElevationPlan::for_command(
+                profile,
+                "journalctl",
+                &["--vacuum-size=500M"],
+                "Cap systemd journal logs to 500M",
+            )
+        } else {
+            None
+        };
+        candidates.push(LinuxCandidate {
+            id_suffix: "journalctl_size".to_string(),
+            label: "systemd Journal Logs (>500M cap)".to_string(),
+            path: journal_path,
+            allowed_root: None,
+            risk: RiskLevel::Moderate,
+            method: CleanMethod::CliCommand {
+                program: "journalctl".to_string(),
+                args: vec!["--vacuum-size=500M".to_string()],
+            },
+            requires_elevation: size_elevation,
+            notes: Some("Uses journalctl --vacuum-size=500M".to_string()),
         });
     }
 
@@ -106,6 +141,35 @@ pub fn collect_linux_candidates(
     if profile.has_pkg_manager(PackageManager::Pacman) {
         let pkg_cache = PathBuf::from("/var/cache/pacman/pkg");
         if pkg_cache.exists() {
+            if has_paccache {
+                let paccache_elev = if needs_elev {
+                    ElevationPlan::for_command(
+                        profile,
+                        "paccache",
+                        &["-r", "-k", "2"],
+                        "Prune pacman cache keeping 2 recent versions",
+                    )
+                } else {
+                    None
+                };
+                candidates.push(LinuxCandidate {
+                    id_suffix: "paccache".to_string(),
+                    label: "Pacman Cache (keep 2 versions via paccache)".to_string(),
+                    path: pkg_cache.clone(),
+                    allowed_root: None,
+                    risk: RiskLevel::Safe,
+                    method: CleanMethod::CliCommand {
+                        program: "paccache".to_string(),
+                        args: vec!["-r".to_string(), "-k".to_string(), "2".to_string()],
+                    },
+                    requires_elevation: paccache_elev,
+                    notes: Some(
+                        "Conservative prune keeping 2 recent package versions for rollback (paccache -r -k 2)"
+                            .to_string(),
+                    ),
+                });
+            }
+
             let elevation = if needs_elev {
                 ElevationPlan::for_command(
                     profile,

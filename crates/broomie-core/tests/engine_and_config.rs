@@ -11,7 +11,7 @@ use broomie_core::platform::{
 use broomie_core::storage::StorageDb;
 use broomie_core::{
     BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
-    DiagnosticLevel, Language, MockCoreBackend, RealCoreBackend, ScanProfile, ThemeKind,
+    DiagnosticLevel, IconSet, Language, MockCoreBackend, RealCoreBackend, ScanProfile, ThemeKind,
     record_diagnostic,
 };
 use tempfile::TempDir;
@@ -41,6 +41,7 @@ fn broomie_config_defaults_and_roundtrip() {
     let default_cfg = BroomieConfig::load_or_default(&paths).expect("load default");
     assert_eq!(default_cfg.idle_days, 14);
     assert_eq!(default_cfg.theme, ThemeKind::Adaptive);
+    assert_eq!(default_cfg.icon_set, IconSet::NerdFont);
     assert_eq!(default_cfg.lang, Language::En);
     assert_eq!(default_cfg.default_profile, ScanProfile::Quick);
     assert_eq!(default_cfg.runaway_rss_mb, 2048);
@@ -52,6 +53,7 @@ fn broomie_config_defaults_and_roundtrip() {
         whitelist_domains: vec!["github.com".to_string()],
         theme: ThemeKind::Catppuccin,
         lang: Language::Vi,
+        icon_set: IconSet::UnicodeSafe,
         default_profile: ScanProfile::Dev,
         runaway_cpu_percent: 85.0,
         runaway_rss_mb: 4096,
@@ -65,10 +67,49 @@ fn broomie_config_defaults_and_roundtrip() {
     assert_eq!(loaded.whitelist_domains, vec!["github.com".to_string()]);
     assert_eq!(loaded.theme, ThemeKind::Catppuccin);
     assert_eq!(loaded.lang, Language::Vi);
+    assert_eq!(loaded.icon_set, IconSet::UnicodeSafe);
     assert_eq!(loaded.default_profile, ScanProfile::Dev);
     assert!((loaded.runaway_cpu_percent - 85.0).abs() < f32::EPSILON);
     assert_eq!(loaded.runaway_rss_mb, 4096);
     assert_eq!(loaded.radar_interval_minutes, 15);
+}
+
+#[test]
+fn legacy_toml_without_icon_set_defaults_to_nerd_font_and_new_themes_roundtrip() {
+    let legacy_toml = r#"
+idle_days = 21
+excludes = ["*.bak"]
+whitelist_domains = ["example.com"]
+theme = "TokyoNight"
+lang = "Vi"
+default_profile = "Dev"
+runaway_cpu_percent = 80.0
+runaway_rss_mb = 1024
+radar_interval_minutes = 30
+"#;
+    let parsed: BroomieConfig = toml::from_str(legacy_toml).expect("parse legacy config");
+    assert_eq!(parsed.icon_set, IconSet::NerdFont);
+    assert_eq!(parsed.theme, ThemeKind::TokyoNight);
+    assert_eq!(parsed.lang, Language::Vi);
+    assert_eq!(parsed.idle_days, 21);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    for (theme, icon_set) in [
+        (ThemeKind::Dracula, IconSet::NerdFont),
+        (ThemeKind::Nord, IconSet::UnicodeSafe),
+        (ThemeKind::HighContrast, IconSet::Ascii),
+    ] {
+        let cfg = BroomieConfig {
+            theme,
+            icon_set,
+            ..BroomieConfig::default()
+        };
+        cfg.save(&paths).expect("save new theme/icon config");
+        let reloaded = BroomieConfig::load_or_default(&paths).expect("reload new config");
+        assert_eq!(reloaded.theme, theme);
+        assert_eq!(reloaded.icon_set, icon_set);
+    }
 }
 
 #[tokio::test]

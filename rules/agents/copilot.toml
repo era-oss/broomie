@@ -1,0 +1,17 @@
+id = "agent.copilot"
+name = "GitHub Copilot CLI Caches"
+description = "GitHub Copilot CLI and agent cache directories"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["copilot", "copilot-agent", "github-copilot-cli"]
+
+[[targets]]
+label = "GitHub Copilot CLI Cache"
+paths = [
+  "~/.cache/copilot",
+  "$XDG_CACHE_HOME/copilot",
+  "~/Library/Caches/copilot",
+  "%LOCALAPPDATA%/copilot/cache",
+]
+risk = "Safe"
