@@ -1,0 +1,456 @@
+use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
+
+use broomie_platform::ProcessInfo;
+use globset::{Glob, GlobBuilder};
+use jwalk::WalkDir;
+use tokio::runtime::RuntimeFlavor;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::CleanerError;
+use crate::traits::{CleanerProgress, ScanContext};
+
+/// Measures total apparent bytes and file count for `path` without following symlinks.
+pub fn measure_path(path: &Path, cancel: &CancellationToken) -> Result<(u64, u64), CleanerError> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok((0, 0));
+    };
+
+    if !meta.is_dir() {
+        return Ok((meta.len(), 1));
+    }
+
+    let mut total_bytes: u64 = 0;
+    let mut file_count: u64 = 0;
+
+    for entry in WalkDir::new(path)
+        .follow_links(false)
+        .skip_hidden(false)
+        .into_iter()
+        .flatten()
+    {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        let ft = entry.file_type();
+        if ft.is_file() || ft.is_symlink() {
+            file_count += 1;
+            if let Ok(m) = entry.metadata() {
+                total_bytes = total_bytes.saturating_add(m.len());
+            }
+        }
+    }
+
+    Ok((total_bytes, file_count))
+}
+
+/// Expands an already-template-expanded path that may contain glob wildcards (`*`, `?`, `[...]`).
+pub fn expand_glob_path(expanded: &Path) -> Result<Vec<PathBuf>, CleanerError> {
+    expand_glob_path_with_cancel(expanded, &CancellationToken::new())
+}
+
+/// Expands an already-template-expanded path that may contain glob wildcards (`*`, `?`, `[...]`),
+/// aborting early if `cancel` is triggered.
+pub fn expand_glob_path_with_cancel(
+    expanded: &Path,
+    cancel: &CancellationToken,
+) -> Result<Vec<PathBuf>, CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+
+    let text = expanded.to_string_lossy();
+    let glob_check_text = strip_windows_verbatim_prefix(&text);
+    if !has_glob_meta(glob_check_text) {
+        return if std::fs::symlink_metadata(expanded).is_ok() {
+            Ok(vec![expanded.to_path_buf()])
+        } else {
+            Ok(Vec::new())
+        };
+    }
+
+    if glob_check_text.contains("**") {
+        return expand_recursive_glob(expanded, cancel);
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for comp in expanded.components() {
+        match comp {
+            Component::Prefix(prefix) => {
+                if roots.is_empty() {
+                    roots.push(PathBuf::from(prefix.as_os_str()));
+                } else {
+                    for r in &mut roots {
+                        r.push(prefix.as_os_str());
+                    }
+                }
+            }
+            Component::RootDir => {
+                if roots.is_empty() {
+                    roots.push(PathBuf::from(Component::RootDir.as_os_str()));
+                } else {
+                    for r in &mut roots {
+                        r.push(Component::RootDir.as_os_str());
+                    }
+                }
+            }
+            Component::CurDir => {
+                if roots.is_empty() {
+                    roots.push(PathBuf::from("."));
+                }
+            }
+            Component::ParentDir => {
+                if roots.is_empty() {
+                    roots.push(PathBuf::from(".."));
+                } else {
+                    for r in &mut roots {
+                        r.push("..");
+                    }
+                }
+            }
+            Component::Normal(seg) => {
+                if cancel.is_cancelled() {
+                    return Err(CleanerError::Cancelled);
+                }
+                if roots.is_empty() {
+                    roots.push(PathBuf::from("."));
+                }
+                let seg_str = seg.to_string_lossy();
+                if has_glob_meta(&seg_str) {
+                    let matcher = Glob::new(&seg_str)?.compile_matcher();
+                    let mut next_roots = Vec::new();
+                    for root in roots {
+                        let Ok(entries) = std::fs::read_dir(&root) else {
+                            continue;
+                        };
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            if matcher.is_match(name.to_string_lossy().as_ref()) {
+                                next_roots.push(entry.path());
+                            }
+                        }
+                    }
+                    roots = next_roots;
+                } else {
+                    let mut next_roots = Vec::new();
+                    for root in roots {
+                        let candidate = root.join(seg);
+                        if std::fs::symlink_metadata(&candidate).is_ok() {
+                            next_roots.push(candidate);
+                        }
+                    }
+                    roots = next_roots;
+                }
+                if roots.is_empty() {
+                    return Ok(Vec::new());
+                }
+            }
+        }
+    }
+
+    let unique: BTreeSet<PathBuf> = roots.into_iter().collect();
+    Ok(unique.into_iter().collect())
+}
+
+fn expand_recursive_glob(
+    expanded: &Path,
+    cancel: &CancellationToken,
+) -> Result<Vec<PathBuf>, CleanerError> {
+    let mut prefix = PathBuf::new();
+    for comp in expanded.components() {
+        match comp {
+            Component::Normal(seg) if has_glob_meta(&seg.to_string_lossy()) => break,
+            other => prefix.push(other.as_os_str()),
+        }
+    }
+    if prefix.as_os_str().is_empty() {
+        prefix.push(".");
+    }
+    if std::fs::symlink_metadata(&prefix).is_err() {
+        return Ok(Vec::new());
+    }
+
+    let normalized = expanded.to_string_lossy().replace('\\', "/");
+    let matcher = Glob::new(&normalized)?.compile_matcher();
+    let mut results = BTreeSet::new();
+
+    for entry in WalkDir::new(&prefix)
+        .follow_links(false)
+        .skip_hidden(false)
+        .into_iter()
+        .flatten()
+    {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        let p = entry.path();
+        let p_norm = p.to_string_lossy().replace('\\', "/");
+        if matcher.is_match(p_norm.as_str()) {
+            results.insert(p);
+        }
+    }
+
+    Ok(results.into_iter().collect())
+}
+
+fn strip_windows_verbatim_prefix(s: &str) -> &str {
+    s.strip_prefix(r"\\?\")
+        .or_else(|| s.strip_prefix(r"\\.\"))
+        .unwrap_or(s)
+}
+
+pub fn has_glob_meta(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || s.contains('[')
+}
+
+/// Returns `true` if `path` matches any user-configured exclude pattern or path prefix.
+pub fn is_excluded(path: &Path, excludes: &[String]) -> bool {
+    let case_insensitive = cfg!(any(target_os = "windows", target_os = "macos"));
+    let path_norm = path.to_string_lossy().replace('\\', "/");
+    let path_cmp = if case_insensitive {
+        path_norm.to_ascii_lowercase()
+    } else {
+        path_norm.clone()
+    };
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    for raw in excludes {
+        let pat = raw.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        let pat_norm = pat.replace('\\', "/");
+        if has_glob_meta(&pat_norm) {
+            if let Ok(glob) = GlobBuilder::new(&pat_norm)
+                .case_insensitive(case_insensitive)
+                .build()
+            {
+                let matcher = glob.compile_matcher();
+                if matcher.is_match(path_norm.as_str()) || matcher.is_match(file_name.as_str()) {
+                    return true;
+                }
+                if !pat_norm.contains('/')
+                    && path.components().any(|c| {
+                        matches!(c, Component::Normal(seg) if matcher.is_match(seg.to_string_lossy().as_ref()))
+                    })
+                {
+                    return true;
+                }
+            }
+        } else {
+            let pat_path = Path::new(pat);
+            if path == pat_path || path.starts_with(pat_path) {
+                return true;
+            }
+            let pat_cmp = if case_insensitive {
+                pat_norm.to_ascii_lowercase()
+            } else {
+                pat_norm
+            };
+            if path_cmp.contains(pat_cmp.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns PIDs of running processes matching any name in `process_names`.
+pub fn matching_process_pids(processes: &[ProcessInfo], process_names: &[String]) -> Vec<u32> {
+    if process_names.is_empty() {
+        return Vec::new();
+    }
+
+    let targets: Vec<String> = process_names
+        .iter()
+        .map(|n| normalize_proc_token(n))
+        .filter(|n| !n.is_empty())
+        .collect();
+
+    let mut pids = Vec::new();
+    for proc_info in processes {
+        if proc_matches_any(proc_info, &targets) {
+            pids.push(proc_info.pid);
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+fn proc_matches_any(proc_info: &ProcessInfo, targets: &[String]) -> bool {
+    let name_norm = normalize_proc_token(&proc_info.name);
+    if targets.iter().any(|t| t == &name_norm) {
+        return true;
+    }
+
+    if let Some(exe_name) = proc_info
+        .exe
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .map(|n| normalize_proc_token(&n.to_string_lossy()))
+        && targets.iter().any(|t| t == &exe_name)
+    {
+        return true;
+    }
+
+    if let Some(cmd0) = proc_info.cmd.first() {
+        let cmd_base = Path::new(cmd0)
+            .file_name()
+            .map(|n| normalize_proc_token(&n.to_string_lossy()))
+            .unwrap_or_else(|| normalize_proc_token(cmd0));
+        if targets.iter().any(|t| t == &cmd_base) {
+            return true;
+        }
+    }
+
+    false
+}
+
+pub fn normalize_proc_token(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+/// Sends an incremental progress update if a channel sender was provided.
+pub fn emit_progress(ctx: &ScanContext<'_>, module_id: &str, scanned_files: u64, found_bytes: u64) {
+    if let Some(tx) = &ctx.progress_tx
+        && tx
+            .send(CleanerProgress {
+                module_id: module_id.to_string(),
+                scanned_files,
+                found_bytes,
+            })
+            .is_err()
+    {
+        tracing::trace!(module_id, "progress receiver dropped");
+    }
+}
+
+/// Lists running processes without starving Tokio worker threads on multi-threaded runtimes.
+pub(crate) fn list_processes_blocking_safe(
+    inspector: &dyn broomie_platform::ProcessInspector,
+) -> Result<Vec<ProcessInfo>, CleanerError> {
+    let is_multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread);
+    if is_multi_thread {
+        Ok(tokio::task::block_in_place(|| inspector.list_processes())?)
+    } else {
+        Ok(inspector.list_processes()?)
+    }
+}
+
+/// Runs a blocking scan closure on Tokio's blocking pool (`spawn_blocking`).
+pub(crate) async fn run_blocking_scan<F, T>(f: F) -> Result<T, CleanerError>
+where
+    F: FnOnce() -> Result<T, CleanerError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|err| CleanerError::Io(std::io::Error::other(err.to_string())))?
+}
+
+/// Builds a deterministic, collision-resistant item ID from cleaner ID and target path.
+pub fn make_item_id(cleaner_id: &str, suffix: &str) -> String {
+    let mut needs_hash = false;
+    let sanitized: String = suffix
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                needs_hash = true;
+                '_'
+            }
+        })
+        .collect();
+    if needs_hash {
+        let hash = fnv1a_64(suffix.as_bytes());
+        format!("{cleaner_id}:{sanitized}_{hash:016x}")
+    } else {
+        format!("{cleaner_id}:{sanitized}")
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn expand_glob_supports_wildcards_and_recursive_globs() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("profiles/p1/cache2")).expect("mkdir");
+        std::fs::create_dir_all(root.join("profiles/p2/cache2")).expect("mkdir");
+        std::fs::create_dir_all(root.join("deep/a/b/cache")).expect("mkdir");
+
+        let single = expand_glob_path(&root.join("profiles/*/cache2")).expect("single glob");
+        assert_eq!(single.len(), 2);
+
+        let rec = expand_glob_path(&root.join("deep/**/cache")).expect("recursive glob");
+        assert_eq!(rec, vec![root.join("deep/a/b/cache")]);
+
+        let missing = expand_glob_path(&root.join("nonexistent/*/cache")).expect("missing glob");
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn is_excluded_matches_prefix_substring_and_glob() {
+        let excludes = vec![
+            "/tmp/skip-me".to_string(),
+            "*.bak".to_string(),
+            "secret-proj".to_string(),
+        ];
+        assert!(is_excluded(Path::new("/tmp/skip-me/sub"), &excludes));
+        assert!(is_excluded(Path::new("/var/data/file.bak"), &excludes));
+        assert!(is_excluded(
+            Path::new("/home/u/secret-proj/target"),
+            &excludes
+        ));
+        assert!(!is_excluded(
+            Path::new("/home/u/normal-proj/target"),
+            &excludes
+        ));
+        assert!(is_excluded(
+            Path::new("/home/u/secret-proj/target"),
+            &["secret-*".to_string()]
+        ));
+    }
+
+    #[test]
+    fn make_item_id_avoids_collisions_while_preserving_plain_ids() {
+        assert_eq!(
+            make_item_id("dev.docker", "docker_system_prune"),
+            "dev.docker:docker_system_prune"
+        );
+        let id_space = make_item_id("dev.projects", "/home/u/my app/target");
+        let id_under = make_item_id("dev.projects", "/home/u/my_app/target");
+        let id_uni1 = make_item_id("dev.projects", "/home/u/dự_án/target");
+        let id_uni2 = make_item_id("dev.projects", "/home/u/dữ_án/target");
+        assert_ne!(id_space, id_under);
+        assert_ne!(id_uni1, id_uni2);
+    }
+
+    #[test]
+    fn expand_glob_respects_cancellation() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let res = expand_glob_path_with_cancel(&tmp.path().join("**/*"), &cancel);
+        assert!(matches!(res, Err(CleanerError::Cancelled)));
+    }
+}

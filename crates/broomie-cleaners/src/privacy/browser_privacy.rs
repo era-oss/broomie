@@ -1,0 +1,597 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use broomie_platform::{PlatformProfile, SupportStatus};
+use rusqlite::Connection;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::CleanerError;
+use crate::fs_util::{
+    emit_progress, expand_glob_path_with_cancel, is_excluded, list_processes_blocking_safe,
+    make_item_id, matching_process_pids, run_blocking_scan,
+};
+use crate::privacy::sqlite_vacuum::{checkpoint_and_vacuum, db_and_wal_size};
+use crate::traits::{
+    CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
+};
+
+struct PrivacyDbSpec<'a> {
+    label: &'a str,
+    process_names: &'a [&'a str],
+    templates: &'a [&'a str],
+    tables: &'a [&'a str],
+}
+
+const PRIVACY_SPECS: &[PrivacyDbSpec<'_>] = &[
+    PrivacyDbSpec {
+        label: "Firefox Cookies",
+        process_names: &["firefox", "firefox-esr", "firefox.exe", "Firefox"],
+        templates: &[
+            "~/.mozilla/firefox/*/cookies.sqlite",
+            "~/Library/Application Support/Firefox/Profiles/*/cookies.sqlite",
+            "%APPDATA%/Mozilla/Firefox/Profiles/*/cookies.sqlite",
+        ],
+        tables: &["moz_cookies"],
+    },
+    PrivacyDbSpec {
+        label: "Firefox History",
+        process_names: &["firefox", "firefox-esr", "firefox.exe", "Firefox"],
+        templates: &[
+            "~/.mozilla/firefox/*/places.sqlite",
+            "~/Library/Application Support/Firefox/Profiles/*/places.sqlite",
+            "%APPDATA%/Mozilla/Firefox/Profiles/*/places.sqlite",
+        ],
+        tables: &["moz_places"],
+    },
+    PrivacyDbSpec {
+        label: "Chrome/Chromium Cookies",
+        process_names: &[
+            "chrome",
+            "google-chrome",
+            "chrome.exe",
+            "Google Chrome",
+            "chromium",
+            "chromium-browser",
+            "chromium.exe",
+            "Chromium",
+            "brave",
+            "brave-browser",
+            "brave.exe",
+            "Brave Browser",
+        ],
+        templates: &[
+            "$XDG_CONFIG_HOME/google-chrome/*/Cookies",
+            "$XDG_CONFIG_HOME/chromium/*/Cookies",
+            "$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser/*/Cookies",
+            "~/Library/Application Support/Google/Chrome/*/Cookies",
+            "~/Library/Application Support/BraveSoftware/Brave-Browser/*/Cookies",
+            "%LOCALAPPDATA%/Google/Chrome/User Data/*/Cookies",
+            "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/Cookies",
+        ],
+        tables: &["cookies"],
+    },
+    PrivacyDbSpec {
+        label: "Chrome/Chromium History",
+        process_names: &[
+            "chrome",
+            "google-chrome",
+            "chrome.exe",
+            "Google Chrome",
+            "chromium",
+            "chromium-browser",
+            "chromium.exe",
+            "Chromium",
+            "brave",
+            "brave-browser",
+            "brave.exe",
+            "Brave Browser",
+        ],
+        templates: &[
+            "$XDG_CONFIG_HOME/google-chrome/*/History",
+            "$XDG_CONFIG_HOME/chromium/*/History",
+            "$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser/*/History",
+            "~/Library/Application Support/Google/Chrome/*/History",
+            "~/Library/Application Support/BraveSoftware/Brave-Browser/*/History",
+            "%LOCALAPPDATA%/Google/Chrome/User Data/*/History",
+            "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/History",
+        ],
+        tables: &["urls"],
+    },
+];
+
+const DOMAIN_COLUMNS: &[&str] = &[
+    "host",
+    "host_key",
+    "baseDomain",
+    "basedomain",
+    "domain",
+    "origin",
+    "url",
+    "origin_url",
+];
+
+/// Domain-whitelisted browser privacy cleaner emitting [`CleanMethod::SqliteDomainPrune`].
+pub struct BrowserPrivacyCleaner;
+
+/// Deletes rows from `tables` whose domain/host/URL is not in `whitelist_domains`,
+/// without deleting the SQLite database file, and returns reclaimed bytes.
+pub fn execute_sqlite_domain_prune(
+    path: &Path,
+    tables: &[String],
+    whitelist_domains: &[String],
+) -> Result<u64, CleanerError> {
+    if !path.is_file() {
+        return Err(CleanerError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("SQLite database not found: {}", path.display()),
+        )));
+    }
+
+    let before_size = db_and_wal_size(path)?;
+    let normalized_wl: Vec<String> = whitelist_domains
+        .iter()
+        .map(|d| normalize_domain(d))
+        .filter(|d| !d.is_empty())
+        .collect();
+
+    {
+        let mut conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let tx = conn.transaction()?;
+
+        for table in tables {
+            if !table_exists(&tx, table)? {
+                continue;
+            }
+            let Some(col) = find_domain_column(&tx, table)? else {
+                continue;
+            };
+
+            let is_moz_places = table.eq_ignore_ascii_case("moz_places");
+            let is_chrome_urls = table.eq_ignore_ascii_case("urls");
+
+            let bookmarked_place_ids: HashSet<i64> =
+                if is_moz_places && table_exists(&tx, "moz_bookmarks")? {
+                    let mut bm_stmt =
+                        tx.prepare("SELECT DISTINCT fk FROM moz_bookmarks WHERE fk IS NOT NULL")?;
+                    bm_stmt
+                        .query_map([], |row| row.get::<_, i64>(0))?
+                        .filter_map(Result::ok)
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
+
+            let table_ident = quote_ident(table);
+            let col_ident = quote_ident(&col);
+            let has_id_col = table_has_column(&tx, table, "id")?;
+            let select_sql = if has_id_col {
+                format!("SELECT rowid, id, {col_ident} FROM {table_ident}")
+            } else {
+                format!("SELECT rowid, rowid, {col_ident} FROM {table_ident}")
+            };
+
+            let mut to_delete: Vec<(i64, i64)> = Vec::new();
+            {
+                let mut stmt = tx.prepare(&select_sql)?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let rowid: i64 = row.get(0)?;
+                    let id_val: i64 = row.get(1)?;
+                    let val: Option<String> = row.get(2)?;
+
+                    if is_moz_places {
+                        if bookmarked_place_ids.contains(&id_val) {
+                            continue;
+                        }
+                        if val.as_deref().is_some_and(is_internal_browser_url) {
+                            continue;
+                        }
+                    }
+
+                    let host = val.as_deref().map(extract_host).unwrap_or_default();
+                    if !is_domain_whitelisted(&host, &normalized_wl) {
+                        to_delete.push((rowid, id_val));
+                    }
+                }
+            }
+
+            if !to_delete.is_empty() {
+                if is_moz_places {
+                    delete_firefox_place_dependents(&tx, &to_delete)?;
+                } else if is_chrome_urls {
+                    delete_chrome_url_dependents(&tx, &to_delete)?;
+                }
+
+                let delete_sql = format!("DELETE FROM {table_ident} WHERE rowid = ?1");
+                let mut del_stmt = tx.prepare(&delete_sql)?;
+                for (rowid, _) in &to_delete {
+                    del_stmt.execute([rowid])?;
+                }
+            }
+
+            if is_moz_places && table_exists(&tx, "moz_origins")? {
+                prune_orphaned_moz_origins(&tx, &normalized_wl)?;
+            }
+            if is_chrome_urls && table_exists(&tx, "downloads_url_chains")? {
+                prune_url_column_table(&tx, "downloads_url_chains", &normalized_wl)?;
+            }
+        }
+
+        tx.commit()?;
+        checkpoint_and_vacuum(&conn, path)?;
+    }
+
+    let after_size = db_and_wal_size(path)?;
+    Ok(before_size.saturating_sub(after_size))
+}
+
+fn is_internal_browser_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("place:")
+        || lower.starts_with("about:")
+        || lower.starts_with("chrome:")
+        || lower.starts_with("moz-extension:")
+}
+
+fn table_has_column(conn: &Connection, table: &str, col_name: &str) -> Result<bool, CleanerError> {
+    let table_ident = quote_ident(table);
+    let pragma_sql = format!("PRAGMA table_info({table_ident})");
+    let mut stmt = conn.prepare(&pragma_sql)?;
+    let found = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|c| c.eq_ignore_ascii_case(col_name));
+    Ok(found)
+}
+
+fn delete_firefox_place_dependents(
+    conn: &Connection,
+    to_delete: &[(i64, i64)],
+) -> Result<(), CleanerError> {
+    for (dep_table, fk_col) in [
+        ("moz_historyvisits", "place_id"),
+        ("moz_inputhistory", "place_id"),
+        ("moz_places_metadata", "place_id"),
+    ] {
+        if table_exists(conn, dep_table)? && table_has_column(conn, dep_table, fk_col)? {
+            let sql = format!(
+                "DELETE FROM {} WHERE {} = ?1",
+                quote_ident(dep_table),
+                quote_ident(fk_col)
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            for &(_, place_id) in to_delete {
+                stmt.execute([place_id])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prune_orphaned_moz_origins(
+    conn: &Connection,
+    normalized_wl: &[String],
+) -> Result<(), CleanerError> {
+    if !table_has_column(conn, "moz_origins", "host")? {
+        return Ok(());
+    }
+    let has_origin_id = table_has_column(conn, "moz_places", "origin_id")?;
+    let query = if has_origin_id {
+        "SELECT rowid, host FROM moz_origins WHERE id NOT IN (SELECT DISTINCT origin_id FROM moz_places WHERE origin_id IS NOT NULL)"
+    } else {
+        "SELECT rowid, host FROM moz_origins"
+    };
+    let mut rowids = Vec::new();
+    {
+        let mut stmt = conn.prepare(query)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let rowid: i64 = row.get(0)?;
+            let host: Option<String> = row.get(1)?;
+            let extracted = host.as_deref().map(extract_host).unwrap_or_default();
+            if !is_domain_whitelisted(&extracted, normalized_wl) {
+                rowids.push(rowid);
+            }
+        }
+    }
+    if !rowids.is_empty() {
+        let mut del = conn.prepare("DELETE FROM \"moz_origins\" WHERE rowid = ?1")?;
+        for rowid in rowids {
+            del.execute([rowid])?;
+        }
+    }
+    Ok(())
+}
+
+fn delete_chrome_url_dependents(
+    conn: &Connection,
+    to_delete: &[(i64, i64)],
+) -> Result<(), CleanerError> {
+    if table_exists(conn, "visits")? && table_has_column(conn, "visits", "url")? {
+        if table_exists(conn, "visit_source")? && table_has_column(conn, "visit_source", "id")? {
+            let mut vs_stmt = conn.prepare(
+                "DELETE FROM \"visit_source\" WHERE id IN (SELECT id FROM \"visits\" WHERE url = ?1)",
+            )?;
+            for &(_, url_id) in to_delete {
+                vs_stmt.execute([url_id])?;
+            }
+        }
+        let mut v_stmt = conn.prepare("DELETE FROM \"visits\" WHERE url = ?1")?;
+        for &(_, url_id) in to_delete {
+            v_stmt.execute([url_id])?;
+        }
+    }
+    if table_exists(conn, "keyword_search_terms")?
+        && table_has_column(conn, "keyword_search_terms", "url_id")?
+    {
+        let mut kw_stmt = conn.prepare("DELETE FROM \"keyword_search_terms\" WHERE url_id = ?1")?;
+        for &(_, url_id) in to_delete {
+            kw_stmt.execute([url_id])?;
+        }
+    }
+    Ok(())
+}
+
+fn prune_url_column_table(
+    conn: &Connection,
+    table: &str,
+    normalized_wl: &[String],
+) -> Result<(), CleanerError> {
+    if !table_has_column(conn, table, "url")? {
+        return Ok(());
+    }
+    let table_ident = quote_ident(table);
+    let select_sql = format!("SELECT rowid, url FROM {table_ident}");
+    let mut rowids = Vec::new();
+    {
+        let mut stmt = conn.prepare(&select_sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let rowid: i64 = row.get(0)?;
+            let url: Option<String> = row.get(1)?;
+            let host = url.as_deref().map(extract_host).unwrap_or_default();
+            if !is_domain_whitelisted(&host, normalized_wl) {
+                rowids.push(rowid);
+            }
+        }
+    }
+    if !rowids.is_empty() {
+        let delete_sql = format!("DELETE FROM {table_ident} WHERE rowid = ?1");
+        let mut del = conn.prepare(&delete_sql)?;
+        for rowid in rowids {
+            del.execute([rowid])?;
+        }
+    }
+    Ok(())
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, CleanerError> {
+    let exists: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )
+        .ok();
+    Ok(exists.is_some())
+}
+
+fn find_domain_column(conn: &Connection, table: &str) -> Result<Option<String>, CleanerError> {
+    let table_ident = quote_ident(table);
+    let pragma_sql = format!("PRAGMA table_info({table_ident})");
+    let mut stmt = conn.prepare(&pragma_sql)?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .collect();
+
+    for candidate in DOMAIN_COLUMNS {
+        if let Some(found) = cols.iter().find(|c| c.eq_ignore_ascii_case(candidate)) {
+            return Ok(Some(found.clone()));
+        }
+    }
+    Ok(None)
+}
+
+fn quote_ident(ident: &str) -> String {
+    let escaped = ident.replace('"', "\"\"");
+    format!("\"{escaped}\"")
+}
+
+fn normalize_domain(raw: &str) -> String {
+    raw.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+pub(crate) fn extract_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let after_scheme = if let Some((_, rest)) = trimmed.split_once("://") {
+        rest
+    } else {
+        trimmed
+    };
+    let authority = after_scheme
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .trim_start_matches('[')
+            .split(']')
+            .next()
+            .unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    host.trim_start_matches('.').to_ascii_lowercase()
+}
+
+pub(crate) fn is_domain_whitelisted(host: &str, whitelist: &[String]) -> bool {
+    if host.is_empty() || whitelist.is_empty() {
+        return false;
+    }
+    whitelist
+        .iter()
+        .any(|wl| host == wl || host.ends_with(&format!(".{wl}")))
+}
+
+#[async_trait]
+impl CleanerModule for BrowserPrivacyCleaner {
+    fn meta(&self) -> CleanerMeta {
+        CleanerMeta {
+            id: "privacy.browser".to_string(),
+            name: "Browser Privacy (Domain-Whitelisted)".to_string(),
+            description:
+                "Prunes non-whitelisted cookies and history rows in browser SQLite databases"
+                    .to_string(),
+            category: CleanerCategory::Privacy,
+            risk: RiskLevel::Caution,
+        }
+    }
+
+    fn support_status(&self, _profile: &PlatformProfile) -> SupportStatus {
+        SupportStatus::Supported
+    }
+
+    async fn scan(
+        &self,
+        ctx: &ScanContext<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<CleanItem>, CleanerError> {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+
+        let processes = list_processes_blocking_safe(ctx.inspector)?;
+        let paths = ctx.paths.clone();
+        let excludes = ctx.excludes.to_vec();
+        let whitelist_domains = ctx.whitelist_domains.to_vec();
+        let cancel_bg = cancel.clone();
+
+        let (items, total_files, total_bytes) = run_blocking_scan(move || {
+            let mut seen = HashSet::new();
+            let mut items = Vec::new();
+            let mut total_files = 0u64;
+            let mut total_bytes = 0u64;
+
+            for spec in PRIVACY_SPECS {
+                if cancel_bg.is_cancelled() {
+                    return Err(CleanerError::Cancelled);
+                }
+
+                let proc_names: Vec<String> = spec
+                    .process_names
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                let active_pids = matching_process_pids(&processes, &proc_names);
+
+                for template in spec.templates {
+                    let Some(expanded) = paths.expand_template(template) else {
+                        continue;
+                    };
+                    for path in expand_glob_path_with_cancel(&expanded, &cancel_bg)? {
+                        if cancel_bg.is_cancelled() {
+                            return Err(CleanerError::Cancelled);
+                        }
+                        if !path.is_file()
+                            || !seen.insert(path.clone())
+                            || is_excluded(&path, &excludes)
+                        {
+                            continue;
+                        }
+                        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        let size_bytes = meta.len();
+                        if size_bytes == 0 {
+                            continue;
+                        }
+
+                        total_files += 1;
+                        total_bytes = total_bytes.saturating_add(size_bytes);
+
+                        let tables: Vec<String> =
+                            spec.tables.iter().map(|t| (*t).to_string()).collect();
+                        let wl = whitelist_domains.clone();
+                        let notes = if active_pids.is_empty() {
+                            Some(format!(
+                                "Prunes non-whitelisted rows in {:?} (preserving {} whitelisted domain(s))",
+                                tables,
+                                wl.len()
+                            ))
+                        } else {
+                            Some(format!(
+                                "Active process guard: browser running (PIDs: {:?})",
+                                active_pids
+                            ))
+                        };
+
+                        let allowed_root = path.parent().map(PathBuf::from);
+                        items.push(CleanItem {
+                            id: make_item_id("privacy.browser", &path.to_string_lossy()),
+                            cleaner_id: "privacy.browser".to_string(),
+                            label: spec.label.to_string(),
+                            path,
+                            allowed_root,
+                            size_bytes,
+                            file_count: 1,
+                            category: CleanerCategory::Privacy,
+                            risk: RiskLevel::Caution,
+                            method: CleanMethod::SqliteDomainPrune {
+                                tables,
+                                whitelist_domains: wl,
+                            },
+                            selected_by_default: false,
+                            requires_elevation: None,
+                            active_pids: active_pids.clone(),
+                            activity: None,
+                            notes,
+                        });
+                    }
+                }
+            }
+
+            Ok((items, total_files, total_bytes))
+        })
+        .await?;
+
+        if total_files > 0 {
+            emit_progress(ctx, "privacy.browser", total_files, total_bytes);
+        }
+
+        Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domain_extraction_and_whitelist_matching() {
+        assert_eq!(extract_host(".github.com"), "github.com");
+        assert_eq!(
+            extract_host("https://user@docs.github.com:8443/en/page?a=1#top"),
+            "docs.github.com"
+        );
+        assert_eq!(extract_host("http://[::1]:3000/test"), "::1");
+        assert_eq!(extract_host(r"https://evil.com\@github.com/a"), "evil.com");
+
+        let wl = vec![
+            normalize_domain(".github.com"),
+            normalize_domain("Example.COM"),
+        ];
+        assert!(is_domain_whitelisted("github.com", &wl));
+        assert!(is_domain_whitelisted("gist.github.com", &wl));
+        assert!(is_domain_whitelisted("sub.example.com", &wl));
+        assert!(!is_domain_whitelisted("evilgithub.com", &wl));
+        assert!(!is_domain_whitelisted("", &wl));
+    }
+}

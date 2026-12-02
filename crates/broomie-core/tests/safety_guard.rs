@@ -1,0 +1,660 @@
+use std::path::{Path, PathBuf};
+
+use broomie_analyzer::{AppRemnant, LargeFileEntry, RemnantKind};
+use broomie_core::cleaners::{
+    CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
+};
+use broomie_core::platform::{
+    ElevationPlan, ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PlatformProfile,
+    PrivilegeLevel, ProcessInfo, ProcessStatus, StandardPaths,
+};
+use broomie_core::storage::StorageDb;
+use broomie_core::{
+    BroomieError, DeletionMode, SafetyError, SafetyGuard, clean_item_from_duplicate_path,
+    clean_item_from_hygiene_path, clean_item_from_large_file, clean_item_from_remnant,
+};
+use chrono::Utc;
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+fn fake_user_profile() -> PlatformProfile {
+    PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "test-host".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: vec![ElevationTool::Pkexec, ElevationTool::Sudo],
+    }
+}
+
+fn make_file_item(id: &str, path: PathBuf, allowed_root: Option<PathBuf>, size: u64) -> CleanItem {
+    CleanItem {
+        id: id.to_string(),
+        cleaner_id: "test.cleaner".to_string(),
+        label: format!("Test {id}"),
+        path,
+        allowed_root,
+        size_bytes: size,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: true,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    }
+}
+
+#[test]
+fn protected_paths_block_os_home_credentials_git_and_env() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home-user");
+    std::fs::create_dir_all(home.join(".ssh")).expect("mkdir .ssh");
+    std::fs::create_dir_all(home.join(".cache/app")).expect("mkdir cache");
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+    for p in [
+        "/",
+        "/bin",
+        "/bin/sh",
+        "/sbin",
+        "/usr",
+        "/usr/local/bin",
+        "/etc",
+        "/etc/passwd",
+        "/lib",
+        "/lib64",
+        "/boot",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/System",
+        r"C:\Windows",
+        r"C:\Windows\System32",
+        r"C:\Program Files",
+        r"C:\Program Files (x86)\App",
+    ] {
+        assert!(
+            guard.is_protected_path(Path::new(p)),
+            "expected {p} to be protected"
+        );
+    }
+
+    assert!(guard.is_protected_path(&home));
+    assert!(guard.is_protected_path(&home.join(".ssh")));
+    assert!(guard.is_protected_path(&home.join(".ssh/id_ed25519")));
+    assert!(guard.is_protected_path(&home.join(".gnupg")));
+    assert!(guard.is_protected_path(&home.join(".aws/credentials")));
+    assert!(guard.is_protected_path(&home.join("repo/.git")));
+    assert!(guard.is_protected_path(&home.join("repo/.git/config")));
+    assert!(guard.is_protected_path(&home.join("repo/.env")));
+    assert!(guard.is_protected_path(&home.join("repo/.env.local")));
+    assert!(guard.is_protected_path(&home.join(".cache/app/../../.ssh/id_rsa")));
+
+    assert!(!guard.is_protected_path(&home.join(".cache/app")));
+    assert!(!guard.is_protected_path(&home.join("repo/target")));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_escape_rejected_on_direct_and_nested_targets() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_root = home.join(".cache");
+    let outside_dir = tmp.path().join("outside");
+    std::fs::create_dir_all(&cache_root).expect("mkdir cache");
+    std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+    let secret_file = outside_dir.join("secret.txt");
+    std::fs::write(&secret_file, b"keep-me").expect("write secret");
+
+    // 1. Direct symlink pointing outside allowed_root
+    let escaping_link = cache_root.join("escape-link");
+    symlink(&secret_file, &escaping_link).expect("create symlink");
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let err = guard
+        .validate_path(&escaping_link, Some(&cache_root))
+        .expect_err("direct symlink escape must fail");
+    assert!(matches!(err, SafetyError::SymlinkEscape { .. }));
+
+    // execute_clean must return BroomieError::SafetyViolation and leave outside file untouched
+    let inspector = MockProcessBackend::default();
+    let db = StorageDb::open_in_memory().expect("db");
+    let item = make_file_item(
+        "escape",
+        escaping_link.clone(),
+        Some(cache_root.clone()),
+        10,
+    );
+    let res = guard.execute_clean(
+        &[item],
+        DeletionMode::Permanent,
+        false,
+        &inspector,
+        Some(&db),
+        &CancellationToken::new(),
+    );
+    assert!(matches!(res, Err(BroomieError::SafetyViolation(_))));
+    assert!(secret_file.exists());
+
+    // 2. Nested symlink inside a directory during Permanent / Shred cleanup
+    let bad_dir = cache_root.join("nested-bad");
+    std::fs::create_dir_all(bad_dir.join("sub")).expect("mkdir sub");
+    std::fs::write(bad_dir.join("ok.txt"), b"ok").expect("write ok");
+    symlink(&secret_file, bad_dir.join("sub/escape")).expect("nested symlink");
+
+    let bad_dir_item = make_file_item("nested", bad_dir.clone(), Some(cache_root.clone()), 20);
+    let nested_res = guard.execute_clean(
+        &[bad_dir_item],
+        DeletionMode::Shred,
+        false,
+        &inspector,
+        Some(&db),
+        &CancellationToken::new(),
+    );
+    assert!(matches!(nested_res, Err(BroomieError::SafetyViolation(_))));
+    assert!(secret_file.exists());
+    assert_eq!(
+        std::fs::read(&secret_file).expect("read secret"),
+        b"keep-me"
+    );
+
+    // 3. Symlink pointing into protected path (e.g. ~/.ssh)
+    std::fs::create_dir_all(paths.home.join(".ssh")).expect("mkdir ssh");
+    let ssh_link = cache_root.join("ssh-alias");
+    symlink(paths.home.join(".ssh"), &ssh_link).expect("ssh symlink");
+    let prot_err = guard
+        .validate_path(&ssh_link, None)
+        .expect_err("symlink to ~/.ssh must fail");
+    assert!(matches!(prot_err, SafetyError::ProtectedPath { .. }));
+}
+
+#[test]
+fn dry_run_does_not_mutate_and_logs_audit() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_dir = home.join(".cache/app");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir");
+    let target = cache_dir.join("blob.bin");
+    std::fs::write(&target, vec![42_u8; 256]).expect("write");
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let db = StorageDb::open_in_memory().expect("db");
+    let inspector = MockProcessBackend::default();
+
+    let item = make_file_item("dry", target.clone(), Some(cache_dir), 256);
+    let summary = guard
+        .execute_clean(
+            &[item],
+            DeletionMode::DryRun,
+            false,
+            &inspector,
+            Some(&db),
+            &CancellationToken::new(),
+        )
+        .expect("dry run succeeds");
+
+    assert!(target.exists(), "DryRun must never delete target");
+    assert_eq!(summary.mode, DeletionMode::DryRun);
+    assert_eq!(summary.succeeded_count, 1);
+    assert_eq!(summary.freed_bytes, 256);
+    assert_eq!(summary.outcomes[0].outcome, "DryRun");
+
+    let logs = db.list_audit_logs(10).expect("logs");
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].outcome, "DryRun");
+    assert_eq!(logs[0].deletion_mode, "DryRun");
+}
+
+#[test]
+fn active_process_guard_blocks_unless_allowed() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_dir = home.join(".cache/browser");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir");
+    let target = cache_dir.join("cache.dat");
+    std::fs::write(&target, b"browser-data").expect("write");
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let db = StorageDb::open_in_memory().expect("db");
+
+    let inspector = MockProcessBackend::new(
+        vec![ProcessInfo {
+            pid: 4242,
+            ppid: Some(1),
+            pgid: Some(4242),
+            name: "firefox".to_string(),
+            cmd: vec!["firefox".to_string()],
+            exe: None,
+            cwd: None,
+            status: ProcessStatus::Running,
+            cpu_percent: 5.0,
+            memory_bytes: 1024,
+            written_bytes: 0,
+            start_time_secs: 100,
+            run_time_secs: 60,
+            listening_ports: Vec::new(),
+        }],
+        9999,
+    );
+
+    let mut item = make_file_item("active", target.clone(), Some(cache_dir), 12);
+    item.active_pids = vec![4242];
+    item.activity = Some(ProjectActivityStatus::Active { pids: vec![4242] });
+
+    assert!(matches!(
+        guard.check_active_process(&item, &inspector, false),
+        Err(SafetyError::ActiveProcess { .. })
+    ));
+    assert!(guard.check_active_process(&item, &inspector, true).is_ok());
+
+    // execute_clean with allow_active=false skips cleanly and preserves target
+    let skipped_summary = guard
+        .execute_clean(
+            std::slice::from_ref(&item),
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            Some(&db),
+            &CancellationToken::new(),
+        )
+        .expect("execute_clean skips active item");
+    assert_eq!(skipped_summary.skipped_count, 1);
+    assert_eq!(skipped_summary.succeeded_count, 0);
+    assert_eq!(skipped_summary.outcomes[0].outcome, "Skipped");
+    assert!(target.exists());
+
+    // With allow_active=true it cleans the file
+    let cleaned_summary = guard
+        .execute_clean(
+            &[item],
+            DeletionMode::Permanent,
+            true,
+            &inspector,
+            Some(&db),
+            &CancellationToken::new(),
+        )
+        .expect("execute_clean with allow_active=true");
+    assert_eq!(cleaned_summary.succeeded_count, 1);
+    assert!(!target.exists());
+}
+
+#[test]
+fn elevation_required_item_is_skipped_and_batch_continues() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_dir = home.join(".cache");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir");
+    let user_file = cache_dir.join("user-temp.bin");
+    std::fs::write(&user_file, b"temp-123").expect("write");
+
+    let paths = StandardPaths::for_home(home);
+    let profile = fake_user_profile();
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let db = StorageDb::open_in_memory().expect("db");
+    let inspector = MockProcessBackend::default();
+
+    let plan = ElevationPlan::for_command(
+        &profile,
+        "journalctl",
+        &["--vacuum-time=7d"],
+        "Vacuum journal",
+    );
+    let elevated_item = CleanItem {
+        id: "system.linux:journalctl".to_string(),
+        cleaner_id: "system.linux".to_string(),
+        label: "Journal".to_string(),
+        path: PathBuf::from("/var/log/journal"),
+        allowed_root: None,
+        size_bytes: 1024,
+        file_count: 2,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "journalctl".to_string(),
+            args: vec!["--vacuum-time=7d".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: plan,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+    let user_item = make_file_item("user.temp", user_file.clone(), Some(cache_dir), 8);
+
+    let summary = guard
+        .execute_clean(
+            &[elevated_item, user_item],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            Some(&db),
+            &CancellationToken::new(),
+        )
+        .expect("batch continues after skipping elevated item");
+
+    assert_eq!(summary.skipped_count, 1);
+    assert_eq!(summary.succeeded_count, 1);
+    assert_eq!(summary.outcomes[0].outcome, "Skipped");
+    assert_eq!(
+        summary.outcomes[0].error.as_deref(),
+        Some("Requires elevation")
+    );
+    assert_eq!(summary.outcomes[1].outcome, "Deleted");
+    assert!(!user_file.exists());
+
+    let logs = db.list_audit_logs(10).expect("logs");
+    assert_eq!(logs.len(), 2);
+    assert!(
+        logs.iter()
+            .any(|l| l.outcome == "Skipped" && l.error_msg.as_deref() == Some("Requires elevation"))
+    );
+    assert!(logs.iter().any(|l| l.outcome == "Deleted"));
+}
+
+#[test]
+fn trash_permanent_and_shred_modes_work_and_record_audit() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_dir = home.join(".cache/work");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir");
+
+    let perm_dir = cache_dir.join("perm-dir");
+    std::fs::create_dir_all(&perm_dir).expect("mkdir perm");
+    std::fs::write(perm_dir.join("a.txt"), b"permanent").expect("write");
+
+    let shred_file = cache_dir.join("shred.txt");
+    std::fs::write(&shred_file, vec![0x5A_u8; 4096]).expect("write");
+
+    let trash_file = cache_dir.join("trash.txt");
+    std::fs::write(&trash_file, b"move-to-trash").expect("write");
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let db = StorageDb::open_in_memory().expect("db");
+    let inspector = MockProcessBackend::default();
+
+    let perm_sum = guard
+        .execute_clean(
+            &[make_file_item(
+                "perm",
+                perm_dir.clone(),
+                Some(cache_dir.clone()),
+                9,
+            )],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            Some(&db),
+            &CancellationToken::new(),
+        )
+        .expect("permanent delete");
+    assert_eq!(perm_sum.succeeded_count, 1);
+    assert!(!perm_dir.exists());
+
+    let shred_sum = guard
+        .execute_clean(
+            &[make_file_item(
+                "shred",
+                shred_file.clone(),
+                Some(cache_dir.clone()),
+                4096,
+            )],
+            DeletionMode::Shred,
+            false,
+            &inspector,
+            Some(&db),
+            &CancellationToken::new(),
+        )
+        .expect("shred delete");
+    assert_eq!(shred_sum.succeeded_count, 1);
+    assert!(!shred_file.exists());
+
+    // Trash deletion (cleanup from Trash afterward if possible so user trash stays tidy)
+    let trash_sum = guard
+        .execute_clean(
+            &[make_file_item(
+                "trash",
+                trash_file.clone(),
+                Some(cache_dir),
+                13,
+            )],
+            DeletionMode::Trash,
+            false,
+            &inspector,
+            Some(&db),
+            &CancellationToken::new(),
+        )
+        .expect("trash execute_clean");
+
+    if trash_sum.succeeded_count == 1 {
+        assert!(!trash_file.exists());
+        assert_eq!(trash_sum.outcomes[0].outcome, "Trashed");
+        let logs = db.list_audit_logs(10).expect("logs");
+        assert!(logs.iter().any(|l| l.outcome == "Trashed"));
+    } else {
+        // In minimal containers without any trash backend support, outcome is Failed + audited
+        assert_eq!(trash_sum.outcomes[0].outcome, "Failed");
+    }
+}
+
+fn build_sample_cookies_sqlite() -> Vec<u8> {
+    let mut buf = vec![0u8; 8192];
+    let header_0: [u8; 24] = [
+        83, 81, 76, 105, 116, 101, 32, 102, 111, 114, 109, 97, 116, 32, 51, 0, 16, 0, 1, 1, 0, 64,
+        32, 32,
+    ];
+    buf[0..24].copy_from_slice(&header_0);
+    buf[27] = 2;
+    buf[31] = 2;
+    buf[43] = 1;
+    buf[47] = 4;
+    buf[59] = 1;
+    buf[95..101].copy_from_slice(&[2, 0, 46, 153, 176, 13]);
+    buf[104..110].copy_from_slice(&[1, 15, 136, 0, 15, 136]);
+    let schema_rec: [u8; 121] = [
+        118, 1, 7, 23, 35, 35, 1, 129, 51, 116, 97, 98, 108, 101, 109, 111, 122, 95, 99, 111, 111,
+        107, 105, 101, 115, 109, 111, 122, 95, 99, 111, 111, 107, 105, 101, 115, 2, 67, 82, 69, 65,
+        84, 69, 32, 84, 65, 66, 76, 69, 32, 109, 111, 122, 95, 99, 111, 111, 107, 105, 101, 115,
+        32, 40, 105, 100, 32, 73, 78, 84, 69, 71, 69, 82, 32, 80, 82, 73, 77, 65, 82, 89, 32, 75,
+        69, 89, 44, 32, 104, 111, 115, 116, 32, 84, 69, 88, 84, 44, 32, 110, 97, 109, 101, 32, 84,
+        69, 88, 84, 44, 32, 118, 97, 108, 117, 101, 32, 84, 69, 88, 84, 41, 13,
+    ];
+    buf[3976..4097].copy_from_slice(&schema_rec);
+    buf[4100..4110].copy_from_slice(&[3, 15, 122, 0, 15, 213, 15, 171, 15, 122]);
+    let rows_rec: [u8; 134] = [
+        47, 3, 5, 0, 53, 19, 51, 116, 114, 97, 99, 107, 101, 114, 46, 101, 118, 105, 108, 46, 101,
+        120, 97, 109, 112, 108, 101, 117, 105, 100, 100, 114, 111, 112, 95, 116, 114, 97, 99, 107,
+        101, 114, 95, 99, 111, 111, 107, 105, 101, 40, 2, 5, 0, 43, 21, 45, 103, 105, 115, 116, 46,
+        103, 105, 116, 104, 117, 98, 46, 99, 111, 109, 112, 114, 101, 102, 107, 101, 101, 112, 95,
+        103, 105, 115, 116, 95, 99, 111, 111, 107, 105, 101, 41, 1, 5, 0, 35, 27, 49, 46, 103, 105,
+        116, 104, 117, 98, 46, 99, 111, 109, 115, 101, 115, 115, 105, 111, 110, 107, 101, 101, 112,
+        95, 103, 105, 116, 104, 117, 98, 95, 99, 111, 111, 107, 105, 101,
+    ];
+    buf[8058..8192].copy_from_slice(&rows_rec);
+    buf
+}
+
+#[test]
+fn sqlite_domain_prune_preserves_whitelisted_rows() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let profile_dir = home.join(".mozilla/firefox/default");
+    std::fs::create_dir_all(&profile_dir).expect("mkdir");
+    let db_file = profile_dir.join("cookies.sqlite");
+    std::fs::write(&db_file, build_sample_cookies_sqlite()).expect("write sqlite fixture");
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let audit_db = StorageDb::open_in_memory().expect("audit db");
+    let inspector = MockProcessBackend::default();
+
+    let item = CleanItem {
+        id: "privacy.browser:cookies".to_string(),
+        cleaner_id: "privacy.browser".to_string(),
+        label: "Firefox Cookies".to_string(),
+        path: db_file.clone(),
+        allowed_root: Some(profile_dir),
+        size_bytes: std::fs::metadata(&db_file).expect("meta").len(),
+        file_count: 1,
+        category: CleanerCategory::Privacy,
+        risk: RiskLevel::Caution,
+        method: CleanMethod::SqliteDomainPrune {
+            tables: vec!["moz_cookies".to_string()],
+            whitelist_domains: vec!["github.com".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+
+    let summary = guard
+        .execute_clean(
+            &[item],
+            DeletionMode::Trash,
+            false,
+            &inspector,
+            Some(&audit_db),
+            &CancellationToken::new(),
+        )
+        .expect("prune succeeds");
+    assert_eq!(summary.succeeded_count, 1);
+    assert!(db_file.exists(), "DB file itself must not be deleted");
+
+    // `execute_sqlite_domain_prune` runs VACUUM after DELETE, removing pruned text pages.
+    let bytes = std::fs::read(&db_file).expect("read pruned db");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("keep_github_cookie"));
+    assert!(text.contains("keep_gist_cookie"));
+    assert!(!text.contains("tracker.evil.example"));
+    assert!(!text.contains("drop_tracker_cookie"));
+
+    let logs = audit_db.list_audit_logs(10).expect("logs");
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].outcome, "Deleted");
+}
+
+#[test]
+fn sqlite_vacuum_and_cancellation_work() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let db_dir = home.join(".config/app");
+    std::fs::create_dir_all(&db_dir).expect("mkdir");
+    let db_path = db_dir.join("state.sqlite");
+    {
+        let db = StorageDb::open(&db_path).expect("open sqlite");
+        db.record_audit(&broomie_core::storage::AuditRecord {
+            id: None,
+            session_id: "seed".to_string(),
+            timestamp: Utc::now(),
+            cleaner_id: "seed".to_string(),
+            path: "/tmp/seed".to_string(),
+            size_bytes: 100,
+            deletion_mode: "DryRun".to_string(),
+            risk_level: "Safe".to_string(),
+            outcome: "DryRun".to_string(),
+            error_msg: None,
+        })
+        .expect("seed audit");
+    }
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let audit_db = StorageDb::open_in_memory().expect("audit db");
+    let inspector = MockProcessBackend::default();
+
+    let item = CleanItem {
+        id: "privacy.sqlite_vacuum:state".to_string(),
+        cleaner_id: "privacy.sqlite_vacuum".to_string(),
+        label: "Vacuum DB".to_string(),
+        path: db_path.clone(),
+        allowed_root: Some(db_dir),
+        size_bytes: std::fs::metadata(&db_path).expect("meta").len(),
+        file_count: 1,
+        category: CleanerCategory::Privacy,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::SqliteVacuum,
+        selected_by_default: true,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+
+    // Cancelled token aborts before mutating
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let cancel_res = guard.execute_clean(
+        std::slice::from_ref(&item),
+        DeletionMode::Trash,
+        false,
+        &inspector,
+        Some(&audit_db),
+        &cancelled,
+    );
+    assert!(matches!(cancel_res, Err(BroomieError::Cancelled)));
+
+    // Active run vacuums in place and logs audit
+    let sum = guard
+        .execute_clean(
+            &[item],
+            DeletionMode::Trash,
+            false,
+            &inspector,
+            Some(&audit_db),
+            &CancellationToken::new(),
+        )
+        .expect("vacuum succeeds");
+    assert_eq!(sum.succeeded_count, 1);
+    assert!(db_path.is_file());
+}
+
+#[test]
+fn helper_converters_populate_allowed_root_and_fields() {
+    let remnant = AppRemnant {
+        app_name: "legacy".to_string(),
+        path: PathBuf::from("/tmp/u/.config/legacy"),
+        size_bytes: 100,
+        kind: RemnantKind::Config,
+    };
+    let rem_item = clean_item_from_remnant(&remnant);
+    assert_eq!(rem_item.category, CleanerCategory::Remnant);
+    assert_eq!(rem_item.allowed_root, Some(PathBuf::from("/tmp/u/.config")));
+
+    let dup_item =
+        clean_item_from_duplicate_path(Path::new("/tmp/u/dup.bin"), 512, "abcdef1234567890");
+    assert_eq!(dup_item.category, CleanerCategory::Duplicate);
+    assert_eq!(dup_item.allowed_root, Some(PathBuf::from("/tmp/u")));
+
+    let empty_item = clean_item_from_hygiene_path(Path::new("/tmp/u/empty"), false);
+    assert_eq!(empty_item.allowed_root, Some(PathBuf::from("/tmp/u")));
+
+    let broken_item = clean_item_from_hygiene_path(Path::new("/tmp/u/dangling"), true);
+    assert_eq!(broken_item.allowed_root, None);
+
+    let large_item = clean_item_from_large_file(&LargeFileEntry {
+        path: PathBuf::from("/tmp/u/big.iso"),
+        size_bytes: 2048,
+        age_days: 90,
+        modified_at: Utc::now(),
+    });
+    assert_eq!(large_item.category, CleanerCategory::Disk);
+    assert_eq!(large_item.risk, RiskLevel::Caution);
+    assert_eq!(large_item.allowed_root, Some(PathBuf::from("/tmp/u")));
+}

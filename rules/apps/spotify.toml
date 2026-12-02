@@ -1,0 +1,20 @@
+id = "app.spotify"
+name = "Spotify Caches"
+description = "Spotify audio/stream storage cache and browser cache"
+category = "App"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["spotify", "Spotify", "Spotify.exe"]
+
+[[targets]]
+label = "Spotify Cache"
+paths = [
+  "$XDG_CACHE_HOME/spotify/Data",
+  "$XDG_CACHE_HOME/spotify/Browser",
+  "$XDG_CACHE_HOME/spotify/Storage",
+  "~/Library/Caches/com.spotify.client",
+  "~/Library/Application Support/Spotify/PersistentCache",
+  "%LOCALAPPDATA%/Spotify/Storage",
+  "%LOCALAPPDATA%/Spotify/Data",
+]
+risk = "Safe"

@@ -1,0 +1,1444 @@
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use broomie_analyzer::{AppRemnant, LargeFileEntry};
+use broomie_cleaners::{
+    CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
+    execute_sqlite_domain_prune, execute_sqlite_vacuum,
+};
+use broomie_platform::{PrivilegeLevel, ProcessInspector, StandardPaths};
+use broomie_storage::{AuditRecord, StorageDb};
+use chrono::Utc;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::DeletionMode;
+use crate::error::{BroomieError, SafetyError};
+use crate::events::{CleanItemOutcome, CleanSummary};
+
+static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(300);
+
+const UNIX_PROTECTED_PREFIXES: &[&str] = &[
+    "/bin", "/sbin", "/usr", "/etc", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/System",
+];
+
+const WINDOWS_PROTECTED_PREFIXES: &[&str] =
+    &["c:/windows", "c:/program files", "c:/program files (x86)"];
+
+/// Enforces protected paths, symlink containment, active-process guards, privilege checks,
+/// Trash-by-default deletion, and SQLite audit logging.
+#[derive(Debug, Clone)]
+pub struct SafetyGuard {
+    exact_protected: Vec<PathBuf>,
+    prefix_protected: Vec<PathBuf>,
+    win_prefix_protected: Vec<String>,
+    home_dir: PathBuf,
+    home_norm_lower: String,
+    privilege: PrivilegeLevel,
+}
+
+impl SafetyGuard {
+    /// Builds a [`SafetyGuard`] configured for `paths` and `privilege`.
+    pub fn new(paths: &StandardPaths, privilege: PrivilegeLevel) -> Self {
+        let home_norm = lexical_normalize(&paths.home);
+        let home_norm_lower = normalize_slashes_lower(&home_norm);
+        let mut exact_protected = vec![PathBuf::from("/"), home_norm.clone()];
+        if let Ok(canon_home) = std::fs::canonicalize(&paths.home)
+            && canon_home != home_norm
+        {
+            exact_protected.push(canon_home);
+        }
+
+        let mut prefix_protected = Vec::new();
+        for raw in UNIX_PROTECTED_PREFIXES {
+            let p = PathBuf::from(raw);
+            prefix_protected.push(p.clone());
+            if let Ok(canon) = std::fs::canonicalize(&p)
+                && !prefix_protected.contains(&canon)
+            {
+                prefix_protected.push(canon);
+            }
+        }
+
+        for cred in [".ssh", ".gnupg", ".aws"] {
+            let p = home_norm.join(cred);
+            prefix_protected.push(p.clone());
+            if let Ok(canon) = std::fs::canonicalize(&p)
+                && !prefix_protected.contains(&canon)
+            {
+                prefix_protected.push(canon);
+            }
+        }
+
+        let mut win_prefix_protected: Vec<String> = WINDOWS_PROTECTED_PREFIXES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        for var in [
+            "WINDIR",
+            "SystemRoot",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+        ] {
+            if let Some(val) = std::env::var_os(var) {
+                let norm = normalize_slashes_lower(Path::new(&val));
+                if !norm.is_empty() && !win_prefix_protected.contains(&norm) {
+                    win_prefix_protected.push(norm);
+                }
+            }
+        }
+
+        Self {
+            exact_protected,
+            prefix_protected,
+            win_prefix_protected,
+            home_dir: home_norm,
+            home_norm_lower,
+            privilege,
+        }
+    }
+
+    /// Returns the privilege level enforced by this guard.
+    pub fn privilege(&self) -> PrivilegeLevel {
+        self.privilege
+    }
+
+    /// Returns the configured user home directory.
+    pub fn home_dir(&self) -> &Path {
+        &self.home_dir
+    }
+
+    /// Returns `true` if `path` is unconditionally protected from automated or manual cleaning.
+    pub fn is_protected_path(&self, path: &Path) -> bool {
+        if path.as_os_str().is_empty() {
+            return true;
+        }
+
+        // Check normalized Windows-style prefixes (including `\\?\` verbatim UNC paths and
+        // arbitrary drive roots) case-insensitively on all platforms.
+        let slash_norm = normalize_slashes_lower(path);
+        if self.matches_windows_or_case_insensitive_roots(&slash_norm) {
+            return true;
+        }
+
+        let lex = lexical_normalize(path);
+        if self.matches_protected_components(&lex) || self.matches_protected_roots(&lex) {
+            return true;
+        }
+
+        // Also check canonicalized path if the target exists on disk (catches e.g. /private/etc
+        // or symlinked aliases into protected directories).
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            let canon_slash = normalize_slashes_lower(&canon);
+            if self.matches_windows_or_case_insensitive_roots(&canon_slash)
+                || self.matches_protected_components(&canon)
+                || self.matches_protected_roots(&canon)
+            {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn matches_windows_or_case_insensitive_roots(&self, slash_norm: &str) -> bool {
+        for win_prefix in &self.win_prefix_protected {
+            if slash_norm == win_prefix
+                || slash_norm
+                    .strip_prefix(win_prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
+                return true;
+            }
+        }
+
+        // Protect any Windows drive root (`c:`, `c:/`, `d:`, `d:/`, ...).
+        let bytes = slash_norm.as_bytes();
+        if (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+            || (bytes.len() == 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'/')
+        {
+            return true;
+        }
+
+        // On case-insensitive filesystems (Windows & macOS), enforce case-insensitive matching
+        // for home directory and credential directories (`.ssh`, `.gnupg`, `.aws`).
+        if cfg!(any(windows, target_os = "macos")) {
+            if slash_norm == self.home_norm_lower {
+                return true;
+            }
+            for cred in [".ssh", ".gnupg", ".aws"] {
+                let cred_prefix = format!("{}/{cred}", self.home_norm_lower.trim_end_matches('/'));
+                if slash_norm == cred_prefix
+                    || slash_norm
+                        .strip_prefix(&cred_prefix)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                {
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
+    fn matches_protected_components(&self, path: &Path) -> bool {
+        for comp in path.components() {
+            if let Component::Normal(seg) = comp {
+                let s = seg.to_string_lossy();
+                if s.eq_ignore_ascii_case(".git")
+                    || s.eq_ignore_ascii_case(".env")
+                    || (s.len() >= 5
+                        && s.get(..5)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env.")))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn matches_protected_roots(&self, path: &Path) -> bool {
+        if self.exact_protected.iter().any(|p| p == path) {
+            return true;
+        }
+        self.prefix_protected
+            .iter()
+            .any(|prefix| path == prefix || path.starts_with(prefix))
+    }
+
+    /// Validates `target` using `symlink_metadata()`, rejecting protected paths and symlink escapes
+    /// outside `allowed_root`.
+    pub fn validate_path(
+        &self,
+        target: &Path,
+        allowed_root: Option<&Path>,
+    ) -> Result<(), SafetyError> {
+        if self.is_protected_path(target) {
+            return Err(SafetyError::ProtectedPath {
+                path: target.to_path_buf(),
+                reason: "matches protected OS, home, credential, .git, or .env path".to_string(),
+            });
+        }
+
+        let meta = std::fs::symlink_metadata(target).map_err(|source| SafetyError::Io {
+            path: target.to_path_buf(),
+            source,
+        })?;
+
+        let norm_root = allowed_root.map(canonicalize_or_lexical);
+
+        if meta.file_type().is_symlink() {
+            let resolved = resolve_symlink_target(target)?;
+            if self.is_protected_path(&resolved) {
+                return Err(SafetyError::ProtectedPath {
+                    path: resolved,
+                    reason: "symlink resolves into a protected path".to_string(),
+                });
+            }
+            if let Some(ref root) = norm_root
+                && !resolved.starts_with(root)
+            {
+                return Err(SafetyError::SymlinkEscape {
+                    path: target.to_path_buf(),
+                    target: resolved,
+                    allowed_root: root.clone(),
+                });
+            }
+            return Ok(());
+        }
+
+        if let Some(ref root) = norm_root {
+            let resolved = canonicalize_or_lexical(target);
+            if self.is_protected_path(&resolved) {
+                return Err(SafetyError::ProtectedPath {
+                    path: resolved,
+                    reason: "path resolves into a protected path".to_string(),
+                });
+            }
+            if !resolved.starts_with(root) {
+                return Err(SafetyError::SymlinkEscape {
+                    path: target.to_path_buf(),
+                    target: resolved,
+                    allowed_root: root.clone(),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Verifies no active process is using `item` unless `allow_active` is `true`.
+    pub fn check_active_process(
+        &self,
+        item: &CleanItem,
+        inspector: &dyn ProcessInspector,
+        allow_active: bool,
+    ) -> Result<(), SafetyError> {
+        if allow_active {
+            return Ok(());
+        }
+
+        let mut active: Vec<u32> = item
+            .active_pids
+            .iter()
+            .copied()
+            .filter(|&pid| inspector.is_process_alive(pid))
+            .collect();
+
+        if let Some(ProjectActivityStatus::Active { pids }) = &item.activity {
+            for &pid in pids {
+                if inspector.is_process_alive(pid) && !active.contains(&pid) {
+                    active.push(pid);
+                }
+            }
+        }
+
+        if !active.is_empty() {
+            active.sort_unstable();
+            active.dedup();
+            return Err(SafetyError::ActiveProcess {
+                path: item.path.clone(),
+                pids: active,
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Executes cleanup across `items`, enforcing all safety guards and logging every outcome to `storage`.
+    pub fn execute_clean(
+        &self,
+        items: &[CleanItem],
+        mode: DeletionMode,
+        allow_active: bool,
+        inspector: &dyn ProcessInspector,
+        storage: Option<&StorageDb>,
+        cancel: &CancellationToken,
+    ) -> Result<CleanSummary, BroomieError> {
+        self.execute_clean_with_progress(
+            items,
+            mode,
+            allow_active,
+            inspector,
+            storage,
+            cancel,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_clean_with_progress(
+        &self,
+        items: &[CleanItem],
+        mode: DeletionMode,
+        allow_active: bool,
+        inspector: &dyn ProcessInspector,
+        storage: Option<&StorageDb>,
+        cancel: &CancellationToken,
+        progress_cb: Option<&dyn Fn(usize, usize, u64)>,
+    ) -> Result<CleanSummary, BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("clean-{}-{seq}", Utc::now().timestamp_millis());
+        let total = items.len();
+        let mut freed_bytes: u64 = 0;
+        let mut succeeded_count: usize = 0;
+        let mut failed_count: usize = 0;
+        let mut skipped_count: usize = 0;
+        let mut outcomes = Vec::with_capacity(total);
+
+        for (idx, item) in items.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
+
+            if item.requires_elevation.is_some() && self.privilege == PrivilegeLevel::User {
+                let err_msg = "Requires elevation".to_string();
+                self.record_item_audit(
+                    storage,
+                    &session_id,
+                    item,
+                    mode,
+                    "Skipped",
+                    Some(err_msg.clone()),
+                )?;
+                skipped_count += 1;
+                outcomes.push(CleanItemOutcome {
+                    item_id: item.id.clone(),
+                    path: item.path.clone(),
+                    size_bytes: item.size_bytes,
+                    outcome: "Skipped".to_string(),
+                    error: Some(err_msg),
+                });
+                if let Some(cb) = progress_cb {
+                    cb(idx + 1, total, freed_bytes);
+                }
+                continue;
+            }
+
+            if let Err(SafetyError::ActiveProcess { pids, .. }) =
+                self.check_active_process(item, inspector, allow_active)
+            {
+                let err_msg = format!("Active process running (PIDs: {pids:?})");
+                self.record_item_audit(
+                    storage,
+                    &session_id,
+                    item,
+                    mode,
+                    "Skipped",
+                    Some(err_msg.clone()),
+                )?;
+                skipped_count += 1;
+                outcomes.push(CleanItemOutcome {
+                    item_id: item.id.clone(),
+                    path: item.path.clone(),
+                    size_bytes: item.size_bytes,
+                    outcome: "Skipped".to_string(),
+                    error: Some(err_msg),
+                });
+                if let Some(cb) = progress_cb {
+                    cb(idx + 1, total, freed_bytes);
+                }
+                continue;
+            }
+
+            let needs_path_validation = matches!(
+                item.method,
+                CleanMethod::FileDelete
+                    | CleanMethod::SqliteVacuum
+                    | CleanMethod::SqliteDomainPrune { .. }
+            );
+            if needs_path_validation
+                && let Err(err) = self.validate_path(&item.path, item.allowed_root.as_deref())
+            {
+                let err_msg = err.to_string();
+                self.record_item_audit(
+                    storage,
+                    &session_id,
+                    item,
+                    mode,
+                    "Failed",
+                    Some(err_msg.clone()),
+                )?;
+                if matches!(
+                    err,
+                    SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }
+                ) {
+                    return Err(BroomieError::SafetyViolation(err));
+                }
+                failed_count += 1;
+                outcomes.push(CleanItemOutcome {
+                    item_id: item.id.clone(),
+                    path: item.path.clone(),
+                    size_bytes: item.size_bytes,
+                    outcome: "Failed".to_string(),
+                    error: Some(err_msg),
+                });
+                if let Some(cb) = progress_cb {
+                    cb(idx + 1, total, freed_bytes);
+                }
+                continue;
+            }
+
+            if mode == DeletionMode::DryRun {
+                self.record_item_audit(storage, &session_id, item, mode, "DryRun", None)?;
+                succeeded_count += 1;
+                freed_bytes = freed_bytes.saturating_add(item.size_bytes);
+                outcomes.push(CleanItemOutcome {
+                    item_id: item.id.clone(),
+                    path: item.path.clone(),
+                    size_bytes: item.size_bytes,
+                    outcome: "DryRun".to_string(),
+                    error: None,
+                });
+                if let Some(cb) = progress_cb {
+                    cb(idx + 1, total, freed_bytes);
+                }
+                continue;
+            }
+
+            let exec_result: Result<(String, u64), BroomieError> = match &item.method {
+                CleanMethod::FileDelete => match mode {
+                    DeletionMode::Trash => self
+                        .safe_trash_target(&item.path, item.allowed_root.as_deref())
+                        .map(|()| ("Trashed".to_string(), item.size_bytes))
+                        .map_err(safety_to_broomie),
+                    DeletionMode::Permanent => self
+                        .safe_remove_target(&item.path, item.allowed_root.as_deref(), false)
+                        .map(|()| ("Deleted".to_string(), item.size_bytes))
+                        .map_err(safety_to_broomie),
+                    DeletionMode::Shred => self
+                        .safe_remove_target(&item.path, item.allowed_root.as_deref(), true)
+                        .map(|()| ("Deleted".to_string(), item.size_bytes))
+                        .map_err(safety_to_broomie),
+                    DeletionMode::DryRun => unreachable!("handled above"),
+                },
+                CleanMethod::CliCommand { program, args } => {
+                    execute_cli_command(program, args, &item.path, cancel)
+                        .map(|()| ("Deleted".to_string(), item.size_bytes))
+                }
+                CleanMethod::SqliteVacuum => execute_sqlite_vacuum(&item.path)
+                    .map(|reclaimed| ("Deleted".to_string(), reclaimed))
+                    .map_err(|e| {
+                        BroomieError::Other(
+                            SafetyError::InvalidPath {
+                                path: item.path.clone(),
+                                reason: e.to_string(),
+                            }
+                            .to_string(),
+                        )
+                    }),
+                CleanMethod::SqliteDomainPrune {
+                    tables,
+                    whitelist_domains,
+                } => execute_sqlite_domain_prune(&item.path, tables, whitelist_domains)
+                    .map(|reclaimed| ("Deleted".to_string(), reclaimed))
+                    .map_err(|e| {
+                        BroomieError::Other(
+                            SafetyError::InvalidPath {
+                                path: item.path.clone(),
+                                reason: e.to_string(),
+                            }
+                            .to_string(),
+                        )
+                    }),
+            };
+
+            match exec_result {
+                Ok((outcome_label, item_freed)) => {
+                    self.record_item_audit_with_size(
+                        storage,
+                        &session_id,
+                        item,
+                        item_freed,
+                        mode,
+                        &outcome_label,
+                        None,
+                    )?;
+                    succeeded_count += 1;
+                    freed_bytes = freed_bytes.saturating_add(item_freed);
+                    outcomes.push(CleanItemOutcome {
+                        item_id: item.id.clone(),
+                        path: item.path.clone(),
+                        size_bytes: item_freed,
+                        outcome: outcome_label,
+                        error: None,
+                    });
+                }
+                Err(BroomieError::Cancelled) => {
+                    return Err(BroomieError::Cancelled);
+                }
+                Err(BroomieError::SafetyViolation(err)) => {
+                    let err_msg = err.to_string();
+                    self.record_item_audit(
+                        storage,
+                        &session_id,
+                        item,
+                        mode,
+                        "Failed",
+                        Some(err_msg.clone()),
+                    )?;
+                    return Err(BroomieError::SafetyViolation(err));
+                }
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    self.record_item_audit(
+                        storage,
+                        &session_id,
+                        item,
+                        mode,
+                        "Failed",
+                        Some(err_msg.clone()),
+                    )?;
+                    failed_count += 1;
+                    outcomes.push(CleanItemOutcome {
+                        item_id: item.id.clone(),
+                        path: item.path.clone(),
+                        size_bytes: item.size_bytes,
+                        outcome: "Failed".to_string(),
+                        error: Some(err_msg),
+                    });
+                }
+            }
+
+            if let Some(cb) = progress_cb {
+                cb(idx + 1, total, freed_bytes);
+            }
+        }
+
+        Ok(CleanSummary {
+            session_id,
+            mode,
+            freed_bytes,
+            succeeded_count,
+            failed_count,
+            skipped_count,
+            outcomes,
+        })
+    }
+
+    fn record_item_audit(
+        &self,
+        storage: Option<&StorageDb>,
+        session_id: &str,
+        item: &CleanItem,
+        mode: DeletionMode,
+        outcome: &str,
+        error_msg: Option<String>,
+    ) -> Result<(), BroomieError> {
+        self.record_item_audit_with_size(
+            storage,
+            session_id,
+            item,
+            item.size_bytes,
+            mode,
+            outcome,
+            error_msg,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_item_audit_with_size(
+        &self,
+        storage: Option<&StorageDb>,
+        session_id: &str,
+        item: &CleanItem,
+        size_bytes: u64,
+        mode: DeletionMode,
+        outcome: &str,
+        error_msg: Option<String>,
+    ) -> Result<(), BroomieError> {
+        let Some(db) = storage else {
+            return Ok(());
+        };
+        let record = AuditRecord {
+            id: None,
+            session_id: session_id.to_string(),
+            timestamp: Utc::now(),
+            cleaner_id: item.cleaner_id.clone(),
+            path: item.path.to_string_lossy().into_owned(),
+            size_bytes,
+            deletion_mode: deletion_mode_str(mode).to_string(),
+            risk_level: risk_level_str(item.risk).to_string(),
+            outcome: outcome.to_string(),
+            error_msg,
+        };
+        db.record_audit(&record)?;
+        Ok(())
+    }
+
+    fn safe_trash_target(
+        &self,
+        target: &Path,
+        allowed_root: Option<&Path>,
+    ) -> Result<(), SafetyError> {
+        self.validate_path(target, allowed_root)?;
+        let meta = std::fs::symlink_metadata(target).map_err(|source| SafetyError::Io {
+            path: target.to_path_buf(),
+            source,
+        })?;
+        if meta.file_type().is_dir() {
+            let effective_root = allowed_root.unwrap_or(target);
+            self.validate_dir_descendants_safe(target, effective_root)?;
+        }
+        trash::delete(target).map_err(|e| SafetyError::TrashFailed {
+            path: target.to_path_buf(),
+            reason: e.to_string(),
+        })
+    }
+
+    fn validate_dir_descendants_safe(
+        &self,
+        dir: &Path,
+        effective_root: &Path,
+    ) -> Result<(), SafetyError> {
+        let entries = std::fs::read_dir(dir).map_err(|source| SafetyError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|source| SafetyError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+            let child = entry.path();
+            if self.is_protected_path(&child) {
+                return Err(SafetyError::ProtectedPath {
+                    path: child,
+                    reason: "protected entry encountered inside trash target".to_string(),
+                });
+            }
+            let meta = std::fs::symlink_metadata(&child).map_err(|source| SafetyError::Io {
+                path: child.clone(),
+                source,
+            })?;
+            if meta.file_type().is_symlink() {
+                self.validate_path(&child, Some(effective_root))?;
+            } else if meta.file_type().is_dir() {
+                self.validate_dir_descendants_safe(&child, effective_root)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn safe_remove_target(
+        &self,
+        target: &Path,
+        allowed_root: Option<&Path>,
+        shred: bool,
+    ) -> Result<(), SafetyError> {
+        self.validate_path(target, allowed_root)?;
+
+        #[cfg(unix)]
+        {
+            self.safe_remove_target_unix(target, allowed_root, shred)
+        }
+        #[cfg(not(unix))]
+        {
+            self.safe_remove_target_fallback(target, allowed_root, shred)
+        }
+    }
+
+    #[cfg(unix)]
+    fn safe_remove_target_unix(
+        &self,
+        target: &Path,
+        allowed_root: Option<&Path>,
+        shred: bool,
+    ) -> Result<(), SafetyError> {
+        use std::os::fd::AsFd;
+
+        use nix::dir::Dir;
+        use nix::fcntl::{AtFlags, OFlag, openat};
+        use nix::sys::stat::{Mode, SFlag, fstatat};
+        use nix::unistd::{UnlinkatFlags, unlinkat};
+
+        let Some(file_name) = target.file_name() else {
+            return Err(SafetyError::InvalidPath {
+                path: target.to_path_buf(),
+                reason: "target has no file name".to_string(),
+            });
+        };
+        let parent_path = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent_dir = Dir::open(
+            parent_path,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| SafetyError::Io {
+            path: target.to_path_buf(),
+            source: std::io::Error::from(err),
+        })?;
+
+        let st = fstatat(parent_dir.as_fd(), file_name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(
+            |err| SafetyError::Io {
+                path: target.to_path_buf(),
+                source: std::io::Error::from(err),
+            },
+        )?;
+        let kind = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+
+        if kind == SFlag::S_IFLNK {
+            return unlinkat(parent_dir.as_fd(), file_name, UnlinkatFlags::NoRemoveDir).map_err(
+                |err| SafetyError::Io {
+                    path: target.to_path_buf(),
+                    source: std::io::Error::from(err),
+                },
+            );
+        }
+
+        if kind == SFlag::S_IFDIR {
+            let effective_root = allowed_root.unwrap_or(target);
+            let sub_dir = Dir::openat(
+                parent_dir.as_fd(),
+                file_name,
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| SafetyError::Io {
+                path: target.to_path_buf(),
+                source: std::io::Error::from(err),
+            })?;
+            self.safe_remove_dir_recursive_unix(sub_dir, target, effective_root, shred)?;
+            return unlinkat(parent_dir.as_fd(), file_name, UnlinkatFlags::RemoveDir).map_err(
+                |err| SafetyError::Io {
+                    path: target.to_path_buf(),
+                    source: std::io::Error::from(err),
+                },
+            );
+        }
+
+        if shred && kind == SFlag::S_IFREG {
+            let fd = openat(
+                parent_dir.as_fd(),
+                file_name,
+                OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| SafetyError::Io {
+                path: target.to_path_buf(),
+                source: std::io::Error::from(err),
+            })?;
+            shred_open_file(std::fs::File::from(fd), target)?;
+        }
+
+        unlinkat(parent_dir.as_fd(), file_name, UnlinkatFlags::NoRemoveDir).map_err(|err| {
+            SafetyError::Io {
+                path: target.to_path_buf(),
+                source: std::io::Error::from(err),
+            }
+        })
+    }
+
+    #[cfg(unix)]
+    fn safe_remove_dir_recursive_unix(
+        &self,
+        mut dir: nix::dir::Dir,
+        dir_path: &Path,
+        effective_root: &Path,
+        shred: bool,
+    ) -> Result<(), SafetyError> {
+        use std::ffi::OsStr;
+        use std::os::fd::AsFd;
+        use std::os::unix::ffi::OsStrExt;
+
+        use nix::dir::Dir;
+        use nix::fcntl::{AtFlags, OFlag, openat};
+        use nix::sys::stat::{Mode, SFlag, fstatat};
+        use nix::unistd::{UnlinkatFlags, unlinkat};
+
+        let mut names = Vec::new();
+        for entry_res in dir.iter() {
+            let entry = entry_res.map_err(|err| SafetyError::Io {
+                path: dir_path.to_path_buf(),
+                source: std::io::Error::from(err),
+            })?;
+            let bytes = entry.file_name().to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            names.push(entry.file_name().to_owned());
+        }
+
+        for name in names {
+            let child_name = OsStr::from_bytes(name.to_bytes());
+            let child = dir_path.join(child_name);
+            if self.is_protected_path(&child) {
+                return Err(SafetyError::ProtectedPath {
+                    path: child,
+                    reason: "protected entry encountered during recursive removal".to_string(),
+                });
+            }
+
+            let st = fstatat(dir.as_fd(), name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW).map_err(
+                |err| SafetyError::Io {
+                    path: child.clone(),
+                    source: std::io::Error::from(err),
+                },
+            )?;
+            let kind = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+
+            if kind == SFlag::S_IFLNK {
+                // Verify symlink target does not escape effective_root or touch a protected path,
+                // then unlink the symlink itself without following it.
+                self.validate_path(&child, Some(effective_root))?;
+                unlinkat(dir.as_fd(), name.as_c_str(), UnlinkatFlags::NoRemoveDir).map_err(
+                    |err| SafetyError::Io {
+                        path: child,
+                        source: std::io::Error::from(err),
+                    },
+                )?;
+            } else if kind == SFlag::S_IFDIR {
+                let sub_dir = Dir::openat(
+                    dir.as_fd(),
+                    name.as_c_str(),
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|err| SafetyError::Io {
+                    path: child.clone(),
+                    source: std::io::Error::from(err),
+                })?;
+                self.safe_remove_dir_recursive_unix(sub_dir, &child, effective_root, shred)?;
+                unlinkat(dir.as_fd(), name.as_c_str(), UnlinkatFlags::RemoveDir).map_err(
+                    |err| SafetyError::Io {
+                        path: child,
+                        source: std::io::Error::from(err),
+                    },
+                )?;
+            } else {
+                if shred && kind == SFlag::S_IFREG {
+                    let fd = openat(
+                        dir.as_fd(),
+                        name.as_c_str(),
+                        OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|err| SafetyError::Io {
+                        path: child.clone(),
+                        source: std::io::Error::from(err),
+                    })?;
+                    shred_open_file(std::fs::File::from(fd), &child)?;
+                }
+                unlinkat(dir.as_fd(), name.as_c_str(), UnlinkatFlags::NoRemoveDir).map_err(
+                    |err| SafetyError::Io {
+                        path: child,
+                        source: std::io::Error::from(err),
+                    },
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn safe_remove_target_fallback(
+        &self,
+        target: &Path,
+        allowed_root: Option<&Path>,
+        shred: bool,
+    ) -> Result<(), SafetyError> {
+        let meta = std::fs::symlink_metadata(target).map_err(|source| SafetyError::Io {
+            path: target.to_path_buf(),
+            source,
+        })?;
+
+        if meta.file_type().is_symlink() {
+            return remove_symlink(target).map_err(|source| SafetyError::Io {
+                path: target.to_path_buf(),
+                source,
+            });
+        }
+
+        if meta.file_type().is_dir() {
+            let effective_root = allowed_root.unwrap_or(target);
+            self.safe_remove_dir_recursive_fallback(target, effective_root, shred)?;
+            return Ok(());
+        }
+
+        if shred && meta.file_type().is_file() {
+            shred_regular_file(target)?;
+        }
+        std::fs::remove_file(target).map_err(|source| SafetyError::Io {
+            path: target.to_path_buf(),
+            source,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn safe_remove_dir_recursive_fallback(
+        &self,
+        dir: &Path,
+        effective_root: &Path,
+        shred: bool,
+    ) -> Result<(), SafetyError> {
+        let entries = std::fs::read_dir(dir).map_err(|source| SafetyError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+
+        for entry_res in entries {
+            let entry = entry_res.map_err(|source| SafetyError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+            let child = entry.path();
+            if self.is_protected_path(&child) {
+                return Err(SafetyError::ProtectedPath {
+                    path: child,
+                    reason: "protected entry encountered during recursive removal".to_string(),
+                });
+            }
+
+            let meta = std::fs::symlink_metadata(&child).map_err(|source| SafetyError::Io {
+                path: child.clone(),
+                source,
+            })?;
+
+            if meta.file_type().is_symlink() {
+                self.validate_path(&child, Some(effective_root))?;
+                remove_symlink(&child).map_err(|source| SafetyError::Io {
+                    path: child,
+                    source,
+                })?;
+            } else if meta.file_type().is_dir() {
+                self.safe_remove_dir_recursive_fallback(&child, effective_root, shred)?;
+            } else {
+                if shred && meta.file_type().is_file() {
+                    shred_regular_file(&child)?;
+                }
+                std::fs::remove_file(&child).map_err(|source| SafetyError::Io {
+                    path: child,
+                    source,
+                })?;
+            }
+        }
+
+        std::fs::remove_dir(dir).map_err(|source| SafetyError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })
+    }
+}
+
+/// Converts an [`AppRemnant`] into a [`CleanItem`] routed through [`SafetyGuard`].
+pub fn clean_item_from_remnant(remnant: &AppRemnant) -> CleanItem {
+    CleanItem {
+        id: format!("remnant:{}", remnant.path.to_string_lossy()),
+        cleaner_id: "uninstaller.remnant".to_string(),
+        label: format!("{} ({:?})", remnant.app_name, remnant.kind),
+        path: remnant.path.clone(),
+        allowed_root: remnant.path.parent().map(Path::to_path_buf),
+        size_bytes: remnant.size_bytes,
+        file_count: 1,
+        category: CleanerCategory::Remnant,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: Some(format!(
+            "Leftover {:?} data for {}",
+            remnant.kind, remnant.app_name
+        )),
+    }
+}
+
+/// Converts a duplicate file path into a [`CleanItem`] routed through [`SafetyGuard`].
+pub fn clean_item_from_duplicate_path(path: &Path, size_bytes: u64, group_hash: &str) -> CleanItem {
+    let short_hash: String = group_hash.chars().take(12).collect();
+    CleanItem {
+        id: format!("duplicate:{short_hash}:{}", path.to_string_lossy()),
+        cleaner_id: "analyzer.duplicates".to_string(),
+        label: format!(
+            "Duplicate ({short_hash}): {}",
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned())
+        ),
+        path: path.to_path_buf(),
+        allowed_root: path.parent().map(Path::to_path_buf),
+        size_bytes,
+        file_count: 1,
+        category: CleanerCategory::Duplicate,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: Some(format!("BLAKE3 group {group_hash}")),
+    }
+}
+
+/// Converts an empty directory or broken symlink into a [`CleanItem`] routed through [`SafetyGuard`].
+pub fn clean_item_from_hygiene_path(path: &Path, is_broken_symlink: bool) -> CleanItem {
+    let kind = if is_broken_symlink {
+        "Broken Symlink"
+    } else {
+        "Empty Directory"
+    };
+    CleanItem {
+        id: format!("hygiene:{}", path.to_string_lossy()),
+        cleaner_id: "analyzer.hygiene".to_string(),
+        label: format!("{kind}: {}", path.display()),
+        path: path.to_path_buf(),
+        allowed_root: if is_broken_symlink {
+            None
+        } else {
+            path.parent().map(Path::to_path_buf)
+        },
+        size_bytes: 0,
+        file_count: 1,
+        category: CleanerCategory::Disk,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: Some(kind.to_string()),
+    }
+}
+
+/// Converts a [`LargeFileEntry`] into a [`CleanItem`] routed through [`SafetyGuard`].
+pub fn clean_item_from_large_file(entry: &LargeFileEntry) -> CleanItem {
+    CleanItem {
+        id: format!("large_file:{}", entry.path.to_string_lossy()),
+        cleaner_id: "analyzer.large_old".to_string(),
+        label: format!(
+            "Large File ({}d old): {}",
+            entry.age_days,
+            entry
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entry.path.to_string_lossy().into_owned())
+        ),
+        path: entry.path.clone(),
+        allowed_root: entry.path.parent().map(Path::to_path_buf),
+        size_bytes: entry.size_bytes,
+        file_count: 1,
+        category: CleanerCategory::Disk,
+        risk: RiskLevel::Caution,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: Some(format!("Modified at {}", entry.modified_at.to_rfc3339())),
+    }
+}
+
+#[cfg(not(unix))]
+fn remove_symlink(path: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::remove_file(path)
+    }
+    #[cfg(windows)]
+    {
+        if std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false) {
+            return std::fs::remove_dir(path);
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::fs::remove_dir(path)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn safety_to_broomie(err: SafetyError) -> BroomieError {
+    match err {
+        SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. } => {
+            BroomieError::SafetyViolation(err)
+        }
+        other => BroomieError::Other(other.to_string()),
+    }
+}
+
+fn execute_cli_command(
+    program: &str,
+    args: &[String],
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<(), BroomieError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|source| {
+            BroomieError::Other(
+                SafetyError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                }
+                .to_string(),
+            )
+        })?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let started = Instant::now();
+
+    let (status, stdout_bytes, stderr_bytes) = std::thread::scope(|scope| {
+        let out_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stdout_pipe
+                && let Err(err) = r.read_to_end(&mut buf)
+            {
+                tracing::debug!(%err, "failed reading child stdout");
+            }
+            buf
+        });
+        let err_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stderr_pipe
+                && let Err(err) = r.read_to_end(&mut buf)
+            {
+                tracing::debug!(%err, "failed reading child stderr");
+            }
+            buf
+        });
+
+        let wait_res = loop {
+            if cancel.is_cancelled() {
+                terminate_child(&mut child);
+                break Err(BroomieError::Cancelled);
+            }
+            if started.elapsed() >= DEFAULT_CLI_TIMEOUT {
+                terminate_child(&mut child);
+                break Err(BroomieError::CommandFailed {
+                    program: program.to_string(),
+                    reason: format!("timed out after {}s", DEFAULT_CLI_TIMEOUT.as_secs()),
+                });
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(source) => {
+                    break Err(BroomieError::Other(
+                        SafetyError::Io {
+                            path: path.to_path_buf(),
+                            source,
+                        }
+                        .to_string(),
+                    ));
+                }
+            }
+        };
+
+        let out = out_handle.join().unwrap_or_default();
+        let err = err_handle.join().unwrap_or_default();
+        (wait_res, out, err)
+    });
+
+    let status = status?;
+    if status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+        let reason = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("exited with status {status}")
+        };
+        Err(BroomieError::CommandFailed {
+            program: program.to_string(),
+            reason,
+        })
+    }
+}
+
+fn terminate_child(child: &mut std::process::Child) {
+    if let Err(err) = child.kill() {
+        tracing::debug!(%err, "failed to kill timed-out/cancelled child");
+    }
+    if let Err(err) = child.wait() {
+        tracing::debug!(%err, "failed to reap timed-out/cancelled child");
+    }
+}
+
+#[cfg(not(unix))]
+fn shred_regular_file(path: &Path) -> Result<(), SafetyError> {
+    use std::fs::OpenOptions;
+
+    let meta = std::fs::symlink_metadata(path).map_err(|source| SafetyError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(SafetyError::InvalidPath {
+            path: path.to_path_buf(),
+            reason: "cannot shred non-regular file".to_string(),
+        });
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000) prevents opening symlink/junction targets.
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path).map_err(|source| SafetyError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    shred_open_file(file, path)
+}
+
+fn shred_open_file(mut file: std::fs::File, path: &Path) -> Result<(), SafetyError> {
+    let meta = file.metadata().map_err(|source| SafetyError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(SafetyError::InvalidPath {
+            path: path.to_path_buf(),
+            reason: "cannot shred non-regular file".to_string(),
+        });
+    }
+    let len = meta.len();
+
+    if len > 0 {
+        let chunk_ones = [0xAA_u8; 65_536];
+        let chunk_zero = [0x00_u8; 65_536];
+        for pass in [&chunk_ones, &chunk_zero] {
+            file.seek(SeekFrom::Start(0))
+                .map_err(|source| SafetyError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            let mut remaining = len;
+            while remaining > 0 {
+                let to_write = remaining.min(pass.len() as u64) as usize;
+                file.write_all(&pass[..to_write])
+                    .map_err(|source| SafetyError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    })?;
+                remaining -= to_write as u64;
+            }
+            file.flush().map_err(|source| SafetyError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+    file.sync_all().map_err(|source| SafetyError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(())
+}
+
+fn resolve_symlink_target(symlink_path: &Path) -> Result<PathBuf, SafetyError> {
+    if let Ok(canon) = std::fs::canonicalize(symlink_path) {
+        return Ok(canon);
+    }
+    let raw_target = std::fs::read_link(symlink_path).map_err(|source| SafetyError::Io {
+        path: symlink_path.to_path_buf(),
+        source,
+    })?;
+    let combined = if raw_target.is_absolute() {
+        raw_target
+    } else {
+        let parent = symlink_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        canonicalize_with_existing_prefix(parent).join(raw_target)
+    };
+    Ok(canonicalize_with_existing_prefix(&combined))
+}
+
+fn canonicalize_or_lexical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| canonicalize_with_existing_prefix(path))
+}
+
+fn canonicalize_with_existing_prefix(path: &Path) -> PathBuf {
+    let lex = lexical_normalize(path);
+    if let Ok(canon) = std::fs::canonicalize(&lex) {
+        return canon;
+    }
+
+    let mut existing = lex.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(parent) = existing.parent() {
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return lexical_normalize(&out);
+        }
+        existing = parent;
+    }
+    lex
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn normalize_slashes_lower(path: &Path) -> String {
+    let raw_owned = path.to_string_lossy().replace('\\', "/");
+    let raw = if let Some(rest) = raw_owned
+        .strip_prefix("//?/UNC/")
+        .or_else(|| raw_owned.strip_prefix("//?/unc/"))
+    {
+        format!("//{rest}")
+    } else if let Some(rest) = raw_owned.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        raw_owned
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    let has_leading_slash = raw.starts_with('/');
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = parts.last()
+                    && !last.ends_with(':')
+                {
+                    parts.pop();
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if has_leading_slash {
+        format!("/{joined}").to_ascii_lowercase()
+    } else {
+        joined.to_ascii_lowercase()
+    }
+}
+
+fn deletion_mode_str(mode: DeletionMode) -> &'static str {
+    match mode {
+        DeletionMode::DryRun => "DryRun",
+        DeletionMode::Trash => "Trash",
+        DeletionMode::Permanent => "Permanent",
+        DeletionMode::Shred => "Shred",
+    }
+}
+
+fn risk_level_str(risk: RiskLevel) -> &'static str {
+    match risk {
+        RiskLevel::Safe => "Safe",
+        RiskLevel::Moderate => "Moderate",
+        RiskLevel::Caution => "Caution",
+    }
+}

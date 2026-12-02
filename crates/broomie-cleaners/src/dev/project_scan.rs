@@ -1,0 +1,645 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use async_trait::async_trait;
+use broomie_platform::{PlatformProfile, ProcessInfo, SupportStatus};
+use chrono::{DateTime, Utc};
+use jwalk::WalkDirGeneric;
+use rayon::prelude::*;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::CleanerError;
+use crate::fs_util::{
+    is_excluded, list_processes_blocking_safe, make_item_id, measure_path, normalize_proc_token,
+    run_blocking_scan,
+};
+use crate::traits::{
+    CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, CleanerProgress,
+    ProjectActivityStatus, RiskLevel, ScanContext,
+};
+
+const PRUNED_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".cache",
+    ".local",
+    "Library",
+    "AppData",
+    ".Trash",
+    "Trash",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".cargo",
+    ".rustup",
+    ".npm",
+    ".pnpm",
+    ".yarn",
+    ".bun",
+    ".docker",
+    ".ollama",
+    ".mozilla",
+    ".thunderbird",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".next",
+    ".turbo",
+    ".vite",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+];
+
+const BUILD_PROCESS_NAMES: &[&str] = &[
+    "cargo",
+    "rustc",
+    "rust-analyzer",
+    "clippy-driver",
+    "sccache",
+    "node",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "vite",
+    "turbo",
+    "next-server",
+    "tsc",
+    "esbuild",
+    "webpack",
+    "python",
+    "python3",
+    "pytest",
+    "mypy",
+    "ruff",
+    "uv",
+    "poetry",
+    "pip",
+    "pip3",
+    "java",
+    "javac",
+    "gradle",
+    "gradlew",
+    "mvn",
+    "dotnet",
+    "composer",
+    "php",
+    "go",
+    "gopls",
+    "ccache",
+    "clang",
+    "gcc",
+    "make",
+    "cmake",
+    "ninja",
+    "bazel",
+];
+
+#[derive(Debug, Clone)]
+struct DetectedArtifact {
+    project_dir: PathBuf,
+    artifact_path: PathBuf,
+    label: String,
+    manifest_paths: Vec<PathBuf>,
+}
+
+/// Single-pass parallel `$HOME` project artifact scanner (`jwalk` + `rayon`).
+pub struct HomeProjectScanner {
+    root_override: Option<PathBuf>,
+}
+
+impl Default for HomeProjectScanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HomeProjectScanner {
+    /// Creates a scanner that walks `ctx.paths.home`.
+    pub fn new() -> Self {
+        Self {
+            root_override: None,
+        }
+    }
+
+    /// Creates a scanner rooted at `root` (primarily for deterministic tests).
+    pub fn with_root(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root_override: Some(root.into()),
+        }
+    }
+}
+
+#[async_trait]
+impl CleanerModule for HomeProjectScanner {
+    fn meta(&self) -> CleanerMeta {
+        CleanerMeta {
+            id: "dev.projects".to_string(),
+            name: "Project Build & Dependency Artifacts".to_string(),
+            description:
+                "Single-pass $HOME scan for Cargo target/, node_modules/, .venv/, build/, and vendor/"
+                    .to_string(),
+            category: CleanerCategory::DevProject,
+            risk: RiskLevel::Moderate,
+        }
+    }
+
+    fn support_status(&self, _profile: &PlatformProfile) -> SupportStatus {
+        SupportStatus::Supported
+    }
+
+    async fn scan(
+        &self,
+        ctx: &ScanContext<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<CleanItem>, CleanerError> {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        if !ctx.scan_home_projects && self.root_override.is_none() {
+            return Ok(Vec::new());
+        }
+
+        let scan_root = self
+            .root_override
+            .clone()
+            .unwrap_or_else(|| ctx.paths.home.clone());
+        if !scan_root.is_dir() {
+            return Ok(Vec::new());
+        }
+
+        let processes = list_processes_blocking_safe(ctx.inspector)?;
+        let excludes: Vec<String> = ctx.excludes.to_vec();
+        let idle_threshold = ctx.idle_days_threshold;
+        let include_recent = ctx.include_recent_projects;
+        let progress_tx = ctx.progress_tx.clone();
+        let cancel_bg = cancel.clone();
+
+        run_blocking_scan(move || {
+            let artifacts = collect_project_artifacts(&scan_root, &excludes, &cancel_bg)?;
+
+            if cancel_bg.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+
+            let scanned_files_counter = Arc::new(AtomicU64::new(0));
+            let found_bytes_counter = Arc::new(AtomicU64::new(0));
+            let now = Utc::now();
+
+            let results: Vec<Result<Option<CleanItem>, CleanerError>> = artifacts
+                .into_par_iter()
+                .map(|art| {
+                    if cancel_bg.is_cancelled() {
+                        return Err(CleanerError::Cancelled);
+                    }
+                    let (size_bytes, file_count) = measure_path(&art.artifact_path, &cancel_bg)?;
+                    if size_bytes == 0 && file_count == 0 {
+                        return Ok(None);
+                    }
+
+                    let total_files = scanned_files_counter
+                        .fetch_add(file_count, Ordering::Relaxed)
+                        .saturating_add(file_count);
+                    let total_bytes = found_bytes_counter
+                        .fetch_add(size_bytes, Ordering::Relaxed)
+                        .saturating_add(size_bytes);
+                    if let Some(tx) = &progress_tx
+                        && tx
+                            .send(CleanerProgress {
+                                module_id: "dev.projects".to_string(),
+                                scanned_files: total_files,
+                                found_bytes: total_bytes,
+                            })
+                            .is_err()
+                    {
+                        tracing::trace!("progress receiver dropped");
+                    }
+
+                    let active_pids =
+                        find_active_build_pids(&processes, &art.project_dir, &scan_root);
+                    let idle_days = compute_idle_days(
+                        now,
+                        &art.project_dir,
+                        &art.artifact_path,
+                        &art.manifest_paths,
+                    );
+
+                    let (activity, selected_by_default, notes) = if !active_pids.is_empty() {
+                        (
+                            ProjectActivityStatus::Active {
+                                pids: active_pids.clone(),
+                            },
+                            false,
+                            Some(format!(
+                                "Active build process detected (PIDs: {:?})",
+                                active_pids
+                            )),
+                        )
+                    } else if idle_days > idle_threshold {
+                        (
+                            ProjectActivityStatus::Stale { idle_days },
+                            true,
+                            Some(format!(
+                                "Stale project artifact (idle {idle_days}d > {idle_threshold}d threshold)"
+                            )),
+                        )
+                    } else {
+                        (
+                            ProjectActivityStatus::Recent { idle_days },
+                            include_recent,
+                            Some(format!(
+                                "Recent project artifact (idle {idle_days}d <= {idle_threshold}d threshold)"
+                            )),
+                        )
+                    };
+
+                    let project_name = art
+                        .project_dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "project".to_string());
+                    let artifact_name = art
+                        .artifact_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "artifact".to_string());
+
+                    Ok(Some(CleanItem {
+                        id: make_item_id("dev.projects", &art.artifact_path.to_string_lossy()),
+                        cleaner_id: "dev.projects".to_string(),
+                        label: format!("{project_name}/{artifact_name} ({})", art.label),
+                        path: art.artifact_path,
+                        allowed_root: Some(art.project_dir),
+                        size_bytes,
+                        file_count,
+                        category: CleanerCategory::DevProject,
+                        risk: RiskLevel::Moderate,
+                        method: CleanMethod::FileDelete,
+                        selected_by_default,
+                        requires_elevation: None,
+                        active_pids,
+                        activity: Some(activity),
+                        notes,
+                    }))
+                })
+                .collect();
+
+            let mut items = Vec::new();
+            for res in results {
+                if let Some(item) = res? {
+                    items.push(item);
+                }
+            }
+
+            items.sort_by(|a, b| a.path.cmp(&b.path));
+            Ok(items)
+        })
+        .await
+    }
+}
+
+fn collect_project_artifacts(
+    root: &Path,
+    excludes: &[String],
+    cancel: &CancellationToken,
+) -> Result<Vec<DetectedArtifact>, CleanerError> {
+    let collected: Arc<Mutex<Vec<DetectedArtifact>>> = Arc::new(Mutex::new(Vec::new()));
+    let collected_cb = Arc::clone(&collected);
+    let excludes_owned: Vec<String> = excludes.to_vec();
+    let root_owned = root.to_path_buf();
+
+    let walker = WalkDirGeneric::<(Option<PathBuf>, ())>::new(root)
+        .follow_links(false)
+        .skip_hidden(false)
+        .process_read_dir(move |depth, dir_path, python_root_state, children| {
+            // `depth == None` is the synthetic parent callback for `root` itself; never prune `root`.
+            if depth.is_none() {
+                return;
+            }
+            if dir_path != root_owned && is_excluded(dir_path, &excludes_owned) {
+                for child in children.iter_mut().flatten() {
+                    child.read_children = None;
+                }
+                return;
+            }
+
+            let mut has_cargo = false;
+            let mut has_node = false;
+            let mut has_python = false;
+            let mut has_jvm = false;
+            let mut has_composer = false;
+            let mut has_csproj = false;
+            let mut manifests = Vec::new();
+
+            for child in children.iter().flatten() {
+                if child.file_type().is_file() {
+                    let fname = child.file_name().to_string_lossy();
+                    match fname.as_ref() {
+                        "Cargo.toml" => {
+                            has_cargo = true;
+                            manifests.push(child.path());
+                        }
+                        "package.json" => {
+                            has_node = true;
+                            manifests.push(child.path());
+                        }
+                        "pyproject.toml" | "requirements.txt" => {
+                            has_python = true;
+                            manifests.push(child.path());
+                        }
+                        "pom.xml" | "build.gradle" | "build.gradle.kts" => {
+                            has_jvm = true;
+                            manifests.push(child.path());
+                        }
+                        "composer.json" => {
+                            has_composer = true;
+                            manifests.push(child.path());
+                        }
+                        other if other.ends_with(".csproj") => {
+                            has_csproj = true;
+                            manifests.push(child.path());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if has_python && python_root_state.is_none() {
+                *python_root_state = Some(dir_path.to_path_buf());
+            }
+
+            let mut local_detected = Vec::new();
+
+            for child in children.iter_mut().flatten() {
+                if !child.file_type().is_dir() {
+                    continue;
+                }
+                let child_path = child.path();
+                if is_excluded(&child_path, &excludes_owned) {
+                    child.read_children = None;
+                    continue;
+                }
+
+                let name = child.file_name().to_string_lossy().into_owned();
+                let mut artifact_label: Option<&'static str> = None;
+                let mut artifact_project_dir = dir_path.to_path_buf();
+
+                if has_cargo && name == "target" {
+                    artifact_label = Some("Rust target");
+                } else if has_node
+                    && matches!(name.as_str(), "node_modules" | ".next" | ".turbo" | ".vite")
+                {
+                    artifact_label = Some(match name.as_str() {
+                        "node_modules" => "Node dependencies",
+                        ".next" => "Next.js build cache",
+                        ".turbo" => "Turborepo cache",
+                        _ => "Vite cache",
+                    });
+                } else if has_python
+                    && matches!(
+                        name.as_str(),
+                        ".venv" | "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
+                    )
+                {
+                    artifact_label = Some("Python artifact");
+                } else if name == "__pycache__"
+                    && let Some(py_root) = python_root_state.as_ref()
+                {
+                    artifact_label = Some("Python bytecode cache");
+                    artifact_project_dir = py_root.clone();
+                } else if has_jvm && matches!(name.as_str(), "build" | "target") {
+                    artifact_label = Some("JVM build output");
+                } else if has_composer && name == "vendor" {
+                    artifact_label = Some("Composer vendor");
+                } else if has_csproj && matches!(name.as_str(), "bin" | "obj") {
+                    artifact_label = Some(".NET build output");
+                }
+
+                if let Some(label) = artifact_label {
+                    local_detected.push(DetectedArtifact {
+                        project_dir: artifact_project_dir,
+                        artifact_path: child_path,
+                        label: label.to_string(),
+                        manifest_paths: manifests.clone(),
+                    });
+                    // Skip recursion inside matched artifact directories.
+                    child.read_children = None;
+                    continue;
+                }
+
+                if should_prune_dir(&child_path, &name) {
+                    child.read_children = None;
+                }
+            }
+
+            if !local_detected.is_empty()
+                && let Ok(mut guard) = collected_cb.lock()
+            {
+                guard.extend(local_detected);
+            }
+        });
+
+    for entry in walker {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        if let Err(err) = entry {
+            tracing::debug!(error = %err, "skipping unreadable project entry");
+        }
+    }
+
+    let mut out = collected.lock().map(|v| v.clone()).unwrap_or_default();
+    let mut seen = HashSet::new();
+    out.retain(|a| seen.insert(a.artifact_path.clone()));
+    Ok(out)
+}
+
+fn should_prune_dir(path: &Path, name: &str) -> bool {
+    if path == Path::new("/mnt") || path.starts_with("/mnt/") {
+        return true;
+    }
+    if name.starts_with('.') {
+        return true;
+    }
+    PRUNED_DIRS.contains(&name)
+}
+
+fn is_workspace_root_dir(dir: &Path) -> bool {
+    const WORKSPACE_MANIFESTS: &[&str] = &[
+        "Cargo.toml",
+        "package.json",
+        "pnpm-workspace.yaml",
+        "turbo.json",
+        "nx.json",
+        "go.work",
+        "pyproject.toml",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+    ];
+    WORKSPACE_MANIFESTS.iter().any(|m| dir.join(m).is_file())
+}
+
+fn find_active_build_pids(
+    processes: &[ProcessInfo],
+    project_dir: &Path,
+    scan_root: &Path,
+) -> Vec<u32> {
+    let mut pids = Vec::new();
+    for proc_info in processes {
+        if !is_build_process(proc_info) {
+            continue;
+        }
+        let cwd_match = proc_info.cwd.as_deref().is_some_and(|cwd| {
+            cwd == project_dir
+                || cwd.starts_with(project_dir)
+                || (project_dir.starts_with(cwd)
+                    && cwd != scan_root
+                    && cwd.parent().is_some()
+                    && is_workspace_root_dir(cwd))
+        });
+        let exe_match = proc_info
+            .exe
+            .as_deref()
+            .is_some_and(|exe| exe.starts_with(project_dir));
+        let cmd_match = proc_info.cmd.iter().any(|arg| {
+            let p = Path::new(arg);
+            p.is_absolute() && p.starts_with(project_dir)
+        });
+        if cwd_match || exe_match || cmd_match {
+            pids.push(proc_info.pid);
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+fn is_build_process(proc_info: &ProcessInfo) -> bool {
+    let name_norm = normalize_proc_token(&proc_info.name);
+    if BUILD_PROCESS_NAMES.contains(&name_norm.as_str()) {
+        return true;
+    }
+    if let Some(exe_name) = proc_info
+        .exe
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .map(|n| normalize_proc_token(&n.to_string_lossy()))
+        && BUILD_PROCESS_NAMES.contains(&exe_name.as_str())
+    {
+        return true;
+    }
+    if let Some(cmd0) = proc_info.cmd.first() {
+        let base = Path::new(cmd0)
+            .file_name()
+            .map(|n| normalize_proc_token(&n.to_string_lossy()))
+            .unwrap_or_else(|| normalize_proc_token(cmd0));
+        if BUILD_PROCESS_NAMES.contains(&base.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn update_latest(latest: &mut Option<SystemTime>, candidate: SystemTime) {
+    *latest = Some(match *latest {
+        Some(prev) => prev.max(candidate),
+        None => candidate,
+    });
+}
+
+fn scan_recent_mtime_bounded(
+    root: &Path,
+    skip_path: &Path,
+    max_depth: usize,
+    max_entries: usize,
+    latest: &mut Option<SystemTime>,
+) {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut visited = 0usize;
+
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > max_entries {
+                return;
+            }
+            let path = entry.path();
+            if path == skip_path {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_file()
+                && let Ok(mtime) = meta.modified()
+            {
+                update_latest(latest, mtime);
+            }
+            if meta.is_dir()
+                && depth < max_depth
+                && !name_str.starts_with('.')
+                && !PRUNED_DIRS.contains(&name_str.as_ref())
+            {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+}
+
+fn compute_idle_days(
+    now: DateTime<Utc>,
+    project_dir: &Path,
+    artifact_path: &Path,
+    manifest_paths: &[PathBuf],
+) -> u64 {
+    let mut latest: Option<SystemTime> = std::fs::symlink_metadata(artifact_path)
+        .and_then(|m| m.modified())
+        .ok();
+
+    if let Ok(proj_meta) = std::fs::symlink_metadata(project_dir)
+        && let Ok(mtime) = proj_meta.modified()
+    {
+        update_latest(&mut latest, mtime);
+    }
+
+    for manifest in manifest_paths {
+        if let Ok(meta) = std::fs::symlink_metadata(manifest)
+            && let Ok(mtime) = meta.modified()
+        {
+            update_latest(&mut latest, mtime);
+        }
+    }
+
+    // Check immediate files of the artifact dir and bounded shallow source files in project_dir
+    // so active coding in `src/` isn't misclassified as Stale when manifests are older.
+    if let Ok(entries) = std::fs::read_dir(artifact_path) {
+        for entry in entries.flatten().take(64) {
+            if let Ok(meta) = std::fs::symlink_metadata(entry.path())
+                && meta.is_file()
+                && let Ok(mtime) = meta.modified()
+            {
+                update_latest(&mut latest, mtime);
+            }
+        }
+    }
+    scan_recent_mtime_bounded(project_dir, artifact_path, 3, 256, &mut latest);
+
+    let Some(latest_mtime) = latest else {
+        return 0;
+    };
+    let latest_dt: DateTime<Utc> = latest_mtime.into();
+    now.signed_duration_since(latest_dt).num_days().max(0) as u64
+}

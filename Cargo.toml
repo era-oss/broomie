@@ -1,0 +1,113 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/broomie-rs/broomie"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "deny"
+let_underscore_must_use = "deny"
+todo = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+undocumented_unsafe_blocks = "deny"
+
+[workspace.dependencies]
+# Internal workspace crates
+broomie-platform = { path = "crates/broomie-platform" }
+broomie-storage = { path = "crates/broomie-storage" }
+broomie-cleaners = { path = "crates/broomie-cleaners" }
+broomie-monitor = { path = "crates/broomie-monitor" }
+broomie-analyzer = { path = "crates/broomie-analyzer" }
+broomie-core = { path = "crates/broomie-core" }
+broomie-mcp = { path = "crates/broomie-mcp" }
+broomie-tui = { path = "crates/broomie-tui" }
+
+# Serialization & config
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
+include_dir = "0.7.4"
+directories = "6.0.0"
+
+# Async & concurrency
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = "0.7.20"
+async-trait = "0.1.92"
+rayon = "1.12.0"
+jwalk = "0.9.0"
+globset = "0.4.22"
+
+# System, platform & storage
+sysinfo = "0.40.5"
+nix = { version = "0.32.0", features = [
+  "signal",
+  "process",
+  "user",
+  "fs",
+  "dir",
+] }
+windows-sys = { version = "0.101.0", features = [
+  "Win32_Foundation",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Threading",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
+  "Win32_System_Registry",
+  "Win32_UI_Shell",
+  "Win32_Storage_FileSystem",
+  "Win32_Security",
+  "Win32_System_SystemInformation",
+  "Win32_System_Memory",
+] }
+trash = "5.4.0"
+blake3 = "1.8.9"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+chrono = { version = "0.4.45", features = ["serde"] }
+
+# Errors & observability
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+thiserror = "2.0.21"
+miette = "7.6.0"
+
+# TUI & CLI
+ratatui = { version = "0.30.2", features = ["crossterm"] }
+crossterm = "0.29.0"
+tui-tree-widget = "0.24.1"
+tui-input = "0.15.5"
+throbber-widgets-tui = "0.11.1"
+arboard = { version = "3.7.0", features = ["wayland-data-control"] }
+clap = { version = "4.6.10", features = ["derive"] }
+clap_complete = "4.6.12"
+
+# GUI (Phase 5)
+rune = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410", default-features = false }
+
+# Dev / test
+tempfile = "3.27.0"
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

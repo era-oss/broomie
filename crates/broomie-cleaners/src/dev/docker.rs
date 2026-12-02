@@ -1,0 +1,501 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use broomie_platform::{DevToolchain, PlatformProfile, SupportStatus};
+use serde::Deserialize;
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::CleanerError;
+use crate::fs_util::{emit_progress, is_excluded, make_item_id};
+use crate::traits::{
+    CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
+};
+
+/// Item ID for full Docker system prune (`docker system prune -a -f`).
+pub const DOCKER_SYSTEM_PRUNE_ID: &str = "dev.docker:docker_system_prune";
+/// Item ID for granular Docker BuildKit cache prune (`docker builder prune -f`).
+pub const DOCKER_BUILDER_PRUNE_ID: &str = "dev.docker:docker_builder_prune";
+/// Item ID for granular Docker unused images prune (`docker image prune -a -f`).
+pub const DOCKER_IMAGE_PRUNE_ID: &str = "dev.docker:docker_image_prune";
+/// Item ID for granular Docker stopped containers prune (`docker container prune -f`).
+pub const DOCKER_CONTAINER_PRUNE_ID: &str = "dev.docker:docker_container_prune";
+/// Item ID for granular Docker unused volumes prune (`docker volume prune -f`).
+pub const DOCKER_VOLUME_PRUNE_ID: &str = "dev.docker:docker_volume_prune";
+
+/// Item ID for full Podman system prune (`podman system prune -a -f`).
+pub const PODMAN_SYSTEM_PRUNE_ID: &str = "dev.docker:podman_system_prune";
+/// Item ID for granular Podman unused images prune (`podman image prune -a -f`).
+pub const PODMAN_IMAGE_PRUNE_ID: &str = "dev.docker:podman_image_prune";
+/// Item ID for granular Podman stopped containers prune (`podman container prune -f`).
+pub const PODMAN_CONTAINER_PRUNE_ID: &str = "dev.docker:podman_container_prune";
+/// Item ID for granular Podman unused volumes prune (`podman volume prune -f`).
+pub const PODMAN_VOLUME_PRUNE_ID: &str = "dev.docker:podman_volume_prune";
+
+/// Container runtime cleaner (`docker` / `podman` full and granular prune targets).
+pub struct DockerDevCleaner;
+
+/// Per-category reclaimable byte breakdown parsed from `docker/podman system df`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DockerDfBreakdown {
+    pub images_bytes: u64,
+    pub containers_bytes: u64,
+    pub volumes_bytes: u64,
+    pub build_cache_bytes: u64,
+    pub other_bytes: u64,
+}
+
+impl DockerDfBreakdown {
+    /// Bytes reclaimed by `system prune -a -f` (excludes volumes, which require `--volumes`).
+    pub fn system_prune_bytes(&self) -> u64 {
+        self.images_bytes
+            .saturating_add(self.containers_bytes)
+            .saturating_add(self.build_cache_bytes)
+            .saturating_add(self.other_bytes)
+    }
+
+    /// Total reclaimable bytes across all categories, including unused local volumes.
+    pub fn total_bytes(&self) -> u64 {
+        self.system_prune_bytes().saturating_add(self.volumes_bytes)
+    }
+
+    fn add_row(&mut self, kind: &str, bytes: u64) {
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "images" => self.images_bytes = self.images_bytes.saturating_add(bytes),
+            "containers" => self.containers_bytes = self.containers_bytes.saturating_add(bytes),
+            "local volumes" | "volumes" => {
+                self.volumes_bytes = self.volumes_bytes.saturating_add(bytes);
+            }
+            "build cache" => {
+                self.build_cache_bytes = self.build_cache_bytes.saturating_add(bytes);
+            }
+            _ => self.other_bytes = self.other_bytes.saturating_add(bytes),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DockerDfRow {
+    #[serde(default)]
+    reclaimable: String,
+    #[serde(rename = "Type", default)]
+    kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PodmanDfReport {
+    #[serde(default)]
+    images: Option<Vec<PodmanImageRow>>,
+    #[serde(default)]
+    containers: Option<Vec<PodmanContainerRow>>,
+    #[serde(default)]
+    volumes: Option<Vec<PodmanVolumeRow>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PodmanImageRow {
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    containers: u64,
+    #[serde(default)]
+    reclaimable: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PodmanContainerRow {
+    #[serde(default)]
+    size: u64,
+    #[serde(rename = "RWSize", default)]
+    rw_size: Option<u64>,
+    #[serde(default)]
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PodmanVolumeRow {
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    reclaimable_size: Option<u64>,
+    #[serde(default)]
+    links: u64,
+}
+
+/// Parses `docker/podman system df --format '{{json .}}'` output into a per-category breakdown.
+pub fn parse_docker_system_df_breakdown(output: &str) -> DockerDfBreakdown {
+    let trimmed_all = output.trim();
+    if trimmed_all.is_empty() {
+        return DockerDfBreakdown::default();
+    }
+
+    if let Ok(rows) = serde_json::from_str::<Vec<DockerDfRow>>(trimmed_all) {
+        let mut breakdown = DockerDfBreakdown::default();
+        for row in rows {
+            breakdown.add_row(&row.kind, parse_human_size(&row.reclaimable));
+        }
+        return breakdown;
+    }
+
+    if let Ok(report) = serde_json::from_str::<PodmanDfReport>(trimmed_all)
+        && (report.images.is_some() || report.containers.is_some() || report.volumes.is_some())
+    {
+        let mut breakdown = DockerDfBreakdown::default();
+        if let Some(images) = report.images {
+            for img in images {
+                let bytes =
+                    img.reclaimable
+                        .unwrap_or(if img.containers == 0 { img.size } else { 0 });
+                breakdown.images_bytes = breakdown.images_bytes.saturating_add(bytes);
+            }
+        }
+        if let Some(containers) = report.containers {
+            for ctr in containers {
+                if !ctr.status.eq_ignore_ascii_case("running") && !ctr.status.starts_with("Up") {
+                    let bytes = ctr.rw_size.unwrap_or(ctr.size);
+                    breakdown.containers_bytes = breakdown.containers_bytes.saturating_add(bytes);
+                }
+            }
+        }
+        if let Some(volumes) = report.volumes {
+            for vol in volumes {
+                let bytes =
+                    vol.reclaimable_size
+                        .unwrap_or(if vol.links == 0 { vol.size } else { 0 });
+                breakdown.volumes_bytes = breakdown.volumes_bytes.saturating_add(bytes);
+            }
+        }
+        return breakdown;
+    }
+
+    let mut breakdown = DockerDfBreakdown::default();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(row) = serde_json::from_str::<DockerDfRow>(trimmed) {
+            breakdown.add_row(&row.kind, parse_human_size(&row.reclaimable));
+        } else if let Ok(rows) = serde_json::from_str::<Vec<DockerDfRow>>(trimmed) {
+            for row in rows {
+                breakdown.add_row(&row.kind, parse_human_size(&row.reclaimable));
+            }
+        }
+    }
+    breakdown
+}
+
+/// Parses `docker system df --format '{{json .}}'` output into total reclaimable bytes.
+pub fn parse_docker_system_df(output: &str) -> u64 {
+    parse_docker_system_df_breakdown(output).total_bytes()
+}
+
+/// Returns item IDs that are mutually exclusive with `selected_id` so UI selection never
+/// combines a full `system prune` with the granular prunes it already covers.
+///
+/// Unused volume prune remains independent because `system prune -a -f` preserves volumes.
+pub fn conflicting_prune_item_ids(selected_id: &str) -> &'static [&'static str] {
+    match selected_id {
+        DOCKER_SYSTEM_PRUNE_ID => &[
+            DOCKER_BUILDER_PRUNE_ID,
+            DOCKER_IMAGE_PRUNE_ID,
+            DOCKER_CONTAINER_PRUNE_ID,
+        ],
+        DOCKER_BUILDER_PRUNE_ID | DOCKER_IMAGE_PRUNE_ID | DOCKER_CONTAINER_PRUNE_ID => {
+            &[DOCKER_SYSTEM_PRUNE_ID]
+        }
+        PODMAN_SYSTEM_PRUNE_ID => &[PODMAN_IMAGE_PRUNE_ID, PODMAN_CONTAINER_PRUNE_ID],
+        PODMAN_IMAGE_PRUNE_ID | PODMAN_CONTAINER_PRUNE_ID => &[PODMAN_SYSTEM_PRUNE_ID],
+        _ => &[],
+    }
+}
+
+/// Removes redundant granular container-runtime prune items when the corresponding full
+/// `system prune` item is already present in `items`.
+pub fn deduplicate_overlapping_prune_items(items: &mut Vec<CleanItem>) {
+    let has_docker_full = items.iter().any(|i| i.id == DOCKER_SYSTEM_PRUNE_ID);
+    let has_podman_full = items.iter().any(|i| i.id == PODMAN_SYSTEM_PRUNE_ID);
+
+    if has_docker_full {
+        let covered = conflicting_prune_item_ids(DOCKER_SYSTEM_PRUNE_ID);
+        items.retain(|item| !covered.contains(&item.id.as_str()));
+    }
+    if has_podman_full {
+        let covered = conflicting_prune_item_ids(PODMAN_SYSTEM_PRUNE_ID);
+        items.retain(|item| !covered.contains(&item.id.as_str()));
+    }
+}
+
+/// Parses human-readable Docker size strings such as `"1.23GB (45%)"` or `"450MiB"` into bytes.
+pub fn parse_human_size(raw: &str) -> u64 {
+    let head = raw.split('(').next().unwrap_or("").trim();
+    if head.is_empty() || head == "0B" {
+        return 0;
+    }
+
+    let split_idx = head
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(head.len());
+    let (num_str, unit_str) = head.split_at(split_idx);
+    let Ok(val) = num_str.trim().parse::<f64>() else {
+        return 0;
+    };
+
+    let multiplier: f64 = match unit_str.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1.0,
+        "kb" => 1_000.0,
+        "kib" => 1_024.0,
+        "mb" => 1_000_000.0,
+        "mib" => 1_048_576.0,
+        "gb" => 1_000_000_000.0,
+        "gib" => 1_073_741_824.0,
+        "tb" => 1_000_000_000_000.0,
+        "tib" => 1_099_511_627_776.0,
+        _ => 1.0,
+    };
+
+    (val * multiplier).max(0.0) as u64
+}
+
+async fn probe_reclaimable_breakdown(
+    program: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<DockerDfBreakdown>, CleanerError> {
+    let mut cmd = Command::new(program);
+    cmd.args(["system", "df", "--format", "{{json .}}"])
+        .kill_on_drop(true);
+    let fut = cmd.output();
+
+    tokio::select! {
+        () = cancel.cancelled() => Err(CleanerError::Cancelled),
+        res = tokio::time::timeout(Duration::from_secs(3), fut) => match res {
+            Ok(Ok(out)) if out.status.success() => {
+                Ok(Some(parse_docker_system_df_breakdown(&String::from_utf8_lossy(&out.stdout))))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_cli_item(
+    suffix: &str,
+    label: &str,
+    path: PathBuf,
+    size_bytes: u64,
+    risk: RiskLevel,
+    program: &str,
+    args: &[&str],
+    notes: &str,
+) -> CleanItem {
+    CleanItem {
+        id: make_item_id("dev.docker", suffix),
+        cleaner_id: "dev.docker".to_string(),
+        label: label.to_string(),
+        path,
+        allowed_root: None,
+        size_bytes,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk,
+        method: CleanMethod::CliCommand {
+            program: program.to_string(),
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: Some(notes.to_string()),
+    }
+}
+
+/// Builds the full-prune and granular Docker cleanup items for a parsed `docker system df` breakdown.
+pub fn build_docker_items(breakdown: &DockerDfBreakdown) -> Vec<CleanItem> {
+    let docker_root = PathBuf::from("/var/lib/docker");
+    vec![
+        make_cli_item(
+            "docker_system_prune",
+            "Docker Full Prune (Images, Containers & Build Cache)",
+            docker_root.clone(),
+            breakdown.system_prune_bytes(),
+            RiskLevel::Caution,
+            "docker",
+            &["system", "prune", "-a", "-f"],
+            "Full prune (preserves volumes): executes `docker system prune -a -f`. Mutually exclusive with granular builder/image/container prunes.",
+        ),
+        make_cli_item(
+            "docker_builder_prune",
+            "Docker BuildKit Cache (builder prune)",
+            docker_root.clone(),
+            breakdown.build_cache_bytes,
+            RiskLevel::Safe,
+            "docker",
+            &["builder", "prune", "-f"],
+            "Granular prune: executes `docker builder prune -f` (BuildKit build cache only).",
+        ),
+        make_cli_item(
+            "docker_image_prune",
+            "Docker Unused Images (image prune -a)",
+            docker_root.clone(),
+            breakdown.images_bytes,
+            RiskLevel::Moderate,
+            "docker",
+            &["image", "prune", "-a", "-f"],
+            "Granular prune: executes `docker image prune -a -f` (all unused images).",
+        ),
+        make_cli_item(
+            "docker_container_prune",
+            "Docker Stopped Containers (container prune)",
+            docker_root.clone(),
+            breakdown.containers_bytes,
+            RiskLevel::Moderate,
+            "docker",
+            &["container", "prune", "-f"],
+            "Granular prune: executes `docker container prune -f` (stopped containers only).",
+        ),
+        make_cli_item(
+            "docker_volume_prune",
+            "Docker Unused Volumes (volume prune)",
+            docker_root,
+            breakdown.volumes_bytes,
+            RiskLevel::Caution,
+            "docker",
+            &["volume", "prune", "-f"],
+            "Granular prune: executes `docker volume prune -f` (unused local volumes; verify no unmounted data volumes are needed).",
+        ),
+    ]
+}
+
+/// Builds the full-prune and granular Podman cleanup items for a parsed `podman system df` breakdown.
+pub fn build_podman_items(path: PathBuf, breakdown: &DockerDfBreakdown) -> Vec<CleanItem> {
+    vec![
+        make_cli_item(
+            "podman_system_prune",
+            "Podman Full Prune (Images & Containers)",
+            path.clone(),
+            breakdown.system_prune_bytes(),
+            RiskLevel::Caution,
+            "podman",
+            &["system", "prune", "-a", "-f"],
+            "Full prune (preserves volumes): executes `podman system prune -a -f`. Mutually exclusive with granular image/container prunes.",
+        ),
+        make_cli_item(
+            "podman_image_prune",
+            "Podman Unused Images (image prune -a)",
+            path.clone(),
+            breakdown.images_bytes,
+            RiskLevel::Moderate,
+            "podman",
+            &["image", "prune", "-a", "-f"],
+            "Granular prune: executes `podman image prune -a -f` (all unused images).",
+        ),
+        make_cli_item(
+            "podman_container_prune",
+            "Podman Stopped Containers (container prune)",
+            path.clone(),
+            breakdown.containers_bytes,
+            RiskLevel::Moderate,
+            "podman",
+            &["container", "prune", "-f"],
+            "Granular prune: executes `podman container prune -f` (stopped containers only).",
+        ),
+        make_cli_item(
+            "podman_volume_prune",
+            "Podman Unused Volumes (volume prune)",
+            path,
+            breakdown.volumes_bytes,
+            RiskLevel::Caution,
+            "podman",
+            &["volume", "prune", "-f"],
+            "Granular prune: executes `podman volume prune -f` (unused local volumes).",
+        ),
+    ]
+}
+
+#[async_trait]
+impl CleanerModule for DockerDevCleaner {
+    fn meta(&self) -> CleanerMeta {
+        CleanerMeta {
+            id: "dev.docker".to_string(),
+            name: "Docker & Podman Caches".to_string(),
+            description:
+                "Full or granular prune for container images, containers, volumes, and BuildKit cache"
+                    .to_string(),
+            category: CleanerCategory::DevGlobal,
+            risk: RiskLevel::Caution,
+        }
+    }
+
+    fn support_status(&self, profile: &PlatformProfile) -> SupportStatus {
+        if profile.has_toolchain(DevToolchain::Docker)
+            || profile.has_toolchain(DevToolchain::Podman)
+        {
+            SupportStatus::Supported
+        } else {
+            SupportStatus::Unavailable {
+                reason: "Neither docker nor podman detected in PATH".to_string(),
+            }
+        }
+    }
+
+    async fn scan(
+        &self,
+        ctx: &ScanContext<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<CleanItem>, CleanerError> {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+
+        let mut items = Vec::new();
+        let mut total_bytes = 0u64;
+
+        let docker_root = PathBuf::from("/var/lib/docker");
+        if ctx.profile.has_toolchain(DevToolchain::Docker)
+            && !is_excluded(&docker_root, ctx.excludes)
+            && let Some(breakdown) = probe_reclaimable_breakdown("docker", cancel).await?
+            && breakdown.total_bytes() > 0
+        {
+            total_bytes = total_bytes.saturating_add(breakdown.total_bytes());
+            items.extend(
+                build_docker_items(&breakdown)
+                    .into_iter()
+                    .filter(|item| item.size_bytes > 0),
+            );
+        }
+
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+
+        let podman_path = ctx
+            .paths
+            .expand_template("$XDG_DATA_HOME/containers")
+            .unwrap_or_else(|| PathBuf::from("/var/lib/containers"));
+        if ctx.profile.has_toolchain(DevToolchain::Podman)
+            && !is_excluded(&podman_path, ctx.excludes)
+            && let Some(breakdown) = probe_reclaimable_breakdown("podman", cancel).await?
+            && breakdown.total_bytes() > 0
+        {
+            total_bytes = total_bytes.saturating_add(breakdown.total_bytes());
+            items.extend(
+                build_podman_items(podman_path, &breakdown)
+                    .into_iter()
+                    .filter(|item| item.size_bytes > 0),
+            );
+        }
+
+        if !items.is_empty() {
+            emit_progress(ctx, "dev.docker", items.len() as u64, total_bytes);
+        }
+
+        Ok(items)
+    }
+}

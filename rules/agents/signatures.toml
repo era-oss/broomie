@@ -1,0 +1,164 @@
+# Coding Agent Harness & Helper Signatures for `broomie-monitor`
+# Embedded at compile time; user overrides from `~/.config/broomie/rules/agents/signatures.toml`
+# (or `~/.config/broomie/rules/signatures.toml`) are merged by matching `id`.
+
+[[harnesses]]
+id = "claude"
+name = "Claude Code"
+process_names = ["claude", "claude-code"]
+cmd_patterns = ["claude-code", "@anthropic-ai/claude-code"]
+
+[[harnesses]]
+id = "codex"
+name = "OpenAI Codex CLI"
+process_names = ["codex", "codex-cli"]
+cmd_patterns = ["@openai/codex", "codex-cli"]
+
+[[harnesses]]
+id = "opencode"
+name = "OpenCode"
+process_names = ["opencode"]
+cmd_patterns = ["opencode-ai"]
+
+[[harnesses]]
+id = "gemini"
+name = "Gemini CLI"
+process_names = ["gemini", "gemini-cli"]
+cmd_patterns = ["@google/gemini-cli", "gemini-cli"]
+
+[[harnesses]]
+id = "antigravity"
+name = "Antigravity"
+process_names = ["antigravity", "agy", "antigravity-agent"]
+cmd_patterns = ["antigravity-agent"]
+
+[[harnesses]]
+id = "cursor"
+name = "Cursor Agent"
+process_names = ["cursor", "cursor-agent", "cursor-server"]
+cmd_patterns = ["cursor-agent", "cursor-server", ".cursor-server"]
+
+[[harnesses]]
+id = "windsurf"
+name = "Windsurf / Codeium"
+process_names = ["windsurf", "language_server_linux_x64", "codeium"]
+cmd_patterns = ["windsurf", "codeium"]
+
+[[harnesses]]
+id = "aider"
+name = "Aider"
+process_names = ["aider"]
+cmd_patterns = ["aider-chat", "aider --"]
+
+[[harnesses]]
+id = "goose"
+name = "Goose"
+process_names = ["goose", "goose-cli", "goosed"]
+cmd_patterns = ["goose-cli", "goosed", "block/goose"]
+
+[[harnesses]]
+id = "cline"
+name = "Cline"
+process_names = ["cline", "cline-core"]
+cmd_patterns = ["cline-core", "saoudrizwan.claude-dev"]
+
+[[harnesses]]
+id = "roo"
+name = "Roo Code"
+process_names = ["roo", "roo-code"]
+cmd_patterns = ["rooveterinaryinc.roo-cline", "roo-code"]
+
+[[harnesses]]
+id = "amp"
+name = "Sourcegraph Amp"
+process_names = ["amp", "amp-cli"]
+cmd_patterns = ["@sourcegraph/amp", "ampcode"]
+
+[[harnesses]]
+id = "copilot"
+name = "GitHub Copilot CLI"
+process_names = ["copilot", "copilot-agent", "github-copilot-cli"]
+cmd_patterns = ["copilot-agent", "@github/copilot", "copilot-language-server"]
+
+[[harnesses]]
+id = "orca"
+name = "Orca Agent"
+process_names = ["orca", "orca-agent"]
+cmd_patterns = ["orca-agent", "orca-worker"]
+
+# --- Helper Roles ---
+
+[[helpers]]
+id = "mcp.server"
+role = "McpServer"
+process_names = ["mcp-server", "mcp-proxy", "fastmcp"]
+cmd_patterns = [
+  "mcp-server",
+  "modelcontextprotocol",
+  "@modelcontextprotocol/",
+  "fastmcp",
+  "mcp_server",
+]
+
+[[helpers]]
+id = "browser.headless"
+role = "HeadlessBrowser"
+process_names = [
+  "chrome-headless",
+  "headless_shell",
+  "chromium-headless",
+  "playwright",
+  "chromedriver",
+  "geckodriver",
+]
+cmd_patterns = [
+  "--headless",
+  "chrome-headless-shell",
+  "playwright",
+  "puppeteer",
+  "chromedriver",
+  "geckodriver",
+]
+
+[[helpers]]
+id = "lsp.server"
+role = "Lsp"
+process_names = [
+  "rust-analyzer",
+  "typescript-language-server",
+  "pyright-langserver",
+  "basedpyright-langserver",
+  "gopls",
+  "clangd",
+  "lua-language-server",
+  "jdtls",
+  "zls",
+  "taplo-lsp",
+]
+cmd_patterns = [
+  "language-server",
+  "langserver",
+  "rust-analyzer",
+  "gopls",
+  "clangd",
+]
+
+[[helpers]]
+id = "dev.server"
+role = "DevServer"
+process_names = ["vite", "webpack", "next-server", "turbopack"]
+cmd_patterns = [
+  "vite dev",
+  "next dev",
+  "nuxt dev",
+  "astro dev",
+  "webpack serve",
+  "uvicorn",
+  "trunk serve",
+]
+
+[[helpers]]
+id = "agent.helper"
+role = "Helper"
+process_names = ["agent-helper", "sandbox-exec", "bubblewrap", "bwrap"]
+cmd_patterns = ["agent-helper", "pty-host", "tool-runner"]

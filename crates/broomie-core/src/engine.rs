@@ -1,0 +1,2043 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use async_trait::async_trait;
+use broomie_analyzer::{
+    AppRemnant, AppSource, DiskTreeNode, DuplicateGroup, DuplicateReport, HygieneScanReport,
+    InstalledApp, LargeFileEntry, RemnantKind, StartupBackend, StartupEntry, find_app_remnants,
+    find_duplicates, find_empty_and_broken, find_large_old_files, list_installed_apps,
+    list_startup_entries, scan_disk_tree, set_startup_enabled,
+};
+use broomie_cleaners::dev::docker::{
+    DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
+};
+use broomie_cleaners::{
+    CleanItem, CleanMethod, CleanerCategory, CleanerProgress, CleanerRegistry,
+    ProjectActivityStatus, RiskLevel, ScanContext, ScanFilter,
+};
+use broomie_monitor::{
+    AgentNode, AgentReaper, AgentRole, AgentSignatures, AgentState, AgentTreeSnapshot,
+    ClassifierThresholds, DiskStats, IoTracker, JunkReport, OsTimerCommandRunner, ReapAction,
+    ReapReport, ResourceMonitor, ResourceSnapshot, TimerStatus, TopProcessEntry, build_junk_report,
+    capture_hot_dir_snapshots, install_radar_timer, scan_agent_tree, uninstall_radar_timer,
+};
+use broomie_platform::{
+    DevToolchain, ElevationPlan, ElevationTool, LinuxDistro, OsKind, PackageManager,
+    PlatformProfile, PrivilegeLevel, ProcessInspector, ProcessSignaler, StandardPaths,
+    SysProcessBackend,
+};
+use broomie_storage::{AuditRecord, DirGrowthRecord, ProcessWriteSummary, StorageDb};
+use chrono::{Duration as ChronoDuration, Utc};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
+use crate::error::BroomieError;
+use crate::events::{
+    CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent, ScanSummary,
+};
+use crate::safety::{SafetyGuard, clean_item_from_remnant};
+
+type MonitorReq = tokio::sync::oneshot::Sender<Result<ResourceSnapshot, BroomieError>>;
+
+/// Production [`CoreBackend`] wiring `broomie-platform`, `broomie-storage`, `broomie-cleaners`,
+/// `broomie-monitor`, `broomie-analyzer`, and [`SafetyGuard`].
+pub struct RealCoreBackend {
+    profile: PlatformProfile,
+    paths: StandardPaths,
+    config: RwLock<BroomieConfig>,
+    config_save_lock: Arc<tokio::sync::Mutex<()>>,
+    storage: Option<Arc<StorageDb>>,
+    read_only: bool,
+    registry: Arc<CleanerRegistry>,
+    monitor_tx: Mutex<Option<std::sync::mpsc::Sender<MonitorReq>>>,
+    io_tracker: Arc<Mutex<IoTracker>>,
+    inspector: Arc<dyn ProcessInspector>,
+    signaler: Arc<dyn ProcessSignaler>,
+    guard: SafetyGuard,
+}
+
+impl RealCoreBackend {
+    /// Initializes a live [`RealCoreBackend`] using resolved OS paths, detected platform profile,
+    /// persisted `config.toml`, and `telemetry.db`.
+    pub fn new() -> Result<Self, BroomieError> {
+        let paths = StandardPaths::resolve()?;
+        let profile = PlatformProfile::detect();
+        let config = BroomieConfig::load_or_default(&paths)?;
+        let storage = StorageDb::open(&paths.broomie_telemetry_db())?;
+        Self::with_context(profile, paths, config, Some(storage))
+    }
+
+    /// Initializes a strict read-only [`RealCoreBackend`] (for `broomie mcp`) that never creates
+    /// or writes to `telemetry.db` or records process write samples.
+    pub fn new_read_only() -> Result<Self, BroomieError> {
+        let paths = StandardPaths::resolve()?;
+        let profile = PlatformProfile::detect();
+        let config = BroomieConfig::load_or_default(&paths)?;
+        let storage = StorageDb::open_read_only(&paths.broomie_telemetry_db())?;
+        Ok(Self::with_context(profile, paths, config, storage)?.with_read_only(true))
+    }
+
+    /// Constructs a [`RealCoreBackend`] with explicit context (useful for isolated tests).
+    pub fn with_context(
+        profile: PlatformProfile,
+        paths: StandardPaths,
+        config: BroomieConfig,
+        storage: Option<StorageDb>,
+    ) -> Result<Self, BroomieError> {
+        let registry = Arc::new(CleanerRegistry::with_builtins(&paths)?);
+        let guard = SafetyGuard::new(&paths, profile.privilege);
+        let sys = Arc::new(SysProcessBackend::new());
+        Ok(Self {
+            profile,
+            paths,
+            config: RwLock::new(config),
+            config_save_lock: Arc::new(tokio::sync::Mutex::new(())),
+            storage: storage.map(Arc::new),
+            read_only: false,
+            registry,
+            monitor_tx: Mutex::new(None),
+            io_tracker: Arc::new(Mutex::new(IoTracker::new())),
+            inspector: sys.clone(),
+            signaler: sys,
+            guard,
+        })
+    }
+
+    /// Marks this backend as read-only, disabling telemetry writes on `SampleResources`.
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    fn reset_monitor_sender(&self) {
+        if let Ok(mut guard) = self.monitor_tx.lock() {
+            *guard = None;
+        }
+    }
+
+    fn ensure_monitor_sender(&self) -> Result<std::sync::mpsc::Sender<MonitorReq>, BroomieError> {
+        let mut guard = self
+            .monitor_tx
+            .lock()
+            .map_err(|_| BroomieError::Other("monitor channel mutex poisoned".to_string()))?;
+        if let Some(tx) = guard.as_ref() {
+            return Ok(tx.clone());
+        }
+
+        // `ResourceMonitor` owns `sysinfo::Gpus` (which holds a `!Send` NVML handle on Linux),
+        // so it lives exclusively on a dedicated worker thread.
+        let (tx, rx) = std::sync::mpsc::channel::<MonitorReq>();
+        std::thread::Builder::new()
+            .name("broomie-resource-monitor".to_string())
+            .spawn(move || {
+                let mut monitor: Option<ResourceMonitor> = None;
+                while let Ok(reply) = rx.recv() {
+                    let res = match monitor.as_mut() {
+                        Some(m) => Ok(m.sample()),
+                        None => match ResourceMonitor::new() {
+                            Ok(mut m) => {
+                                let snap = m.sample();
+                                monitor = Some(m);
+                                Ok(snap)
+                            }
+                            Err(err) => Err(BroomieError::Monitor(err)),
+                        },
+                    };
+                    if reply.send(res).is_err() {
+                        tracing::debug!("resource monitor caller dropped before reply");
+                    }
+                }
+            })?;
+        *guard = Some(tx.clone());
+        Ok(tx)
+    }
+
+    /// Overrides the process inspector and signaler (e.g. with [`broomie_platform::MockProcessBackend`]).
+    pub fn with_process_backends(
+        mut self,
+        inspector: Arc<dyn ProcessInspector>,
+        signaler: Arc<dyn ProcessSignaler>,
+    ) -> Self {
+        self.inspector = inspector;
+        self.signaler = signaler;
+        self
+    }
+
+    /// Returns a reference to the backing [`StorageDb`], if configured.
+    pub fn storage(&self) -> Option<&StorageDb> {
+        self.storage.as_deref()
+    }
+
+    /// Returns a reference to the [`SafetyGuard`].
+    pub fn safety_guard(&self) -> &SafetyGuard {
+        &self.guard
+    }
+
+    fn read_config(&self) -> BroomieConfig {
+        self.config.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn write_config(&self, new_cfg: BroomieConfig) {
+        if let Ok(mut guard) = self.config.write() {
+            *guard = new_cfg;
+        }
+    }
+
+    fn scan_params(profile: ScanProfile, filter: Option<ScanFilter>) -> (ScanFilter, bool) {
+        match filter {
+            Some(f) => {
+                let scan_home = profile != ScanProfile::Quick
+                    || f.categories
+                        .as_ref()
+                        .is_none_or(|cats| cats.contains(&CleanerCategory::DevProject));
+                (f, scan_home)
+            }
+            None => match profile {
+                ScanProfile::Quick => (
+                    ScanFilter {
+                        categories: Some(vec![
+                            CleanerCategory::System,
+                            CleanerCategory::Browser,
+                            CleanerCategory::App,
+                            CleanerCategory::Privacy,
+                        ]),
+                        only_ids: None,
+                        include_elevation_locked: true,
+                    },
+                    false,
+                ),
+                ScanProfile::Dev => (
+                    ScanFilter {
+                        categories: Some(vec![
+                            CleanerCategory::DevGlobal,
+                            CleanerCategory::DevProject,
+                            CleanerCategory::AiAgent,
+                        ]),
+                        only_ids: None,
+                        include_elevation_locked: false,
+                    },
+                    true,
+                ),
+                ScanProfile::Deep => (
+                    ScanFilter {
+                        categories: None,
+                        only_ids: None,
+                        include_elevation_locked: true,
+                    },
+                    true,
+                ),
+            },
+        }
+    }
+
+    async fn emit(events: &mpsc::Sender<CoreEvent>, event: CoreEvent) {
+        if let Err(err) = events.send(event).await {
+            tracing::debug!(%err, "core event receiver dropped");
+        }
+    }
+}
+
+#[async_trait]
+impl CoreBackend for RealCoreBackend {
+    async fn execute(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        match cmd {
+            CoreCommand::DetectPlatform => {
+                Self::emit(&events, CoreEvent::PlatformDetected(self.profile.clone())).await;
+                Ok(())
+            }
+
+            CoreCommand::ScanCleaners {
+                profile,
+                filter,
+                idle_days_override,
+                include_recent_projects,
+            } => {
+                let started = Instant::now();
+                let cfg = self.read_config();
+                let idle_days = idle_days_override.unwrap_or(cfg.idle_days);
+                let (effective_filter, scan_home_projects) = Self::scan_params(profile, filter);
+
+                let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<CleanerProgress>();
+                let events_fwd = events.clone();
+                let forwarder = tokio::spawn(async move {
+                    while let Some(prog) = prog_rx.recv().await {
+                        if events_fwd
+                            .send(CoreEvent::ScanProgress {
+                                module_id: prog.module_id,
+                                scanned_files: prog.scanned_files,
+                                found_bytes: prog.found_bytes,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+
+                let items = {
+                    let ctx = ScanContext {
+                        profile: &self.profile,
+                        paths: &self.paths,
+                        inspector: self.inspector.as_ref(),
+                        idle_days_threshold: idle_days,
+                        excludes: &cfg.excludes,
+                        whitelist_domains: &cfg.whitelist_domains,
+                        scan_home_projects,
+                        include_recent_projects,
+                        progress_tx: Some(prog_tx),
+                    };
+                    self.registry
+                        .scan_all(&ctx, &effective_filter, &cancel)
+                        .await?
+                };
+
+                if let Err(err) = forwarder.await {
+                    tracing::debug!(%err, "scan progress forwarder ended unexpectedly");
+                }
+
+                let (total_bytes, selected_bytes) = compute_scan_totals(&items);
+                let duration_ms = started.elapsed().as_millis() as u64;
+
+                Self::emit(
+                    &events,
+                    CoreEvent::ScanCompleted(ScanSummary {
+                        profile,
+                        items,
+                        total_bytes,
+                        selected_bytes,
+                        duration_ms,
+                    }),
+                )
+                .await;
+                Ok(())
+            }
+
+            CoreCommand::CleanItems {
+                items,
+                mode,
+                allow_active,
+            } => {
+                let guard = self.guard.clone();
+                let inspector = self.inspector.clone();
+                let storage = self.storage.clone();
+                let cancel_bg = cancel.clone();
+                let events_bg = events.clone();
+
+                let summary = tokio::task::spawn_blocking(move || {
+                    guard.execute_clean_with_progress(
+                        &items,
+                        mode,
+                        allow_active,
+                        inspector.as_ref(),
+                        storage.as_deref(),
+                        &cancel_bg,
+                        Some(&|completed, total, freed_bytes| {
+                            if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
+                                completed,
+                                total,
+                                freed_bytes,
+                            }) {
+                                tracing::trace!(%err, "clean progress event dropped");
+                            }
+                        }),
+                    )
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("clean task join error: {e}")))??;
+
+                Self::emit(&events, CoreEvent::CleanCompleted(summary)).await;
+                Ok(())
+            }
+
+            CoreCommand::RecordElevatedAudit {
+                item,
+                outcome,
+                error,
+            } => {
+                if let Some(db) = self.storage.clone() {
+                    tokio::task::spawn_blocking(move || -> Result<(), BroomieError> {
+                        let record = AuditRecord {
+                            id: None,
+                            session_id: format!("elevated-{}", Utc::now().timestamp_millis()),
+                            timestamp: Utc::now(),
+                            cleaner_id: item.cleaner_id,
+                            path: item.path.to_string_lossy().into_owned(),
+                            size_bytes: item.size_bytes,
+                            deletion_mode: "Elevated".to_string(),
+                            risk_level: format!("{:?}", item.risk),
+                            outcome,
+                            error_msg: error,
+                        };
+                        db.record_audit(&record)?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| BroomieError::Other(format!("audit task join error: {e}")))??;
+                }
+                Ok(())
+            }
+
+            CoreCommand::SampleResources => {
+                let tx = self.ensure_monitor_sender()?;
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                let reply_rx = match tx.send(reply_tx) {
+                    Ok(()) => reply_rx,
+                    Err(send_err) => {
+                        self.reset_monitor_sender();
+                        let fresh_tx = self.ensure_monitor_sender()?;
+                        let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
+                        drop(send_err);
+                        fresh_tx.send(retry_tx).map_err(|_| {
+                            BroomieError::Other(
+                                "resource monitor worker thread terminated".to_string(),
+                            )
+                        })?;
+                        retry_rx
+                    }
+                };
+
+                let snapshot = reply_rx.await.map_err(|_| {
+                    BroomieError::Other("resource monitor reply channel closed".to_string())
+                })??;
+
+                let tracker_arc = self.io_tracker.clone();
+                let inspector = self.inspector.clone();
+                let storage = self.storage.clone();
+                if !self.read_only
+                    && let Some(db) = storage
+                    && let Err(err) = tokio::task::spawn_blocking(move || {
+                        if let Ok(procs) = inspector.list_processes()
+                            && let Ok(mut tracker) = tracker_arc.lock()
+                        {
+                            let samples = tracker.tick(&procs);
+                            if !samples.is_empty()
+                                && let Err(err) = db.record_process_write_samples(&samples)
+                            {
+                                tracing::debug!(%err, "failed to record process write samples");
+                            }
+                        }
+                    })
+                    .await
+                {
+                    tracing::debug!(%err, "io tracker task join error");
+                }
+
+                Self::emit(&events, CoreEvent::ResourceTick(snapshot)).await;
+                Ok(())
+            }
+
+            CoreCommand::ScanAgents => {
+                let cfg = self.read_config();
+                let paths = self.paths.clone();
+                let inspector = self.inspector.clone();
+                let snapshot = tokio::task::spawn_blocking(
+                    move || -> Result<AgentTreeSnapshot, BroomieError> {
+                        let sigs = AgentSignatures::load(&paths)?;
+                        let thresholds = ClassifierThresholds {
+                            runaway_cpu_percent: cfg.runaway_cpu_percent,
+                            runaway_rss_bytes: cfg.runaway_rss_mb.saturating_mul(1024 * 1024),
+                            min_runaway_age_secs: 60,
+                        };
+                        Ok(scan_agent_tree(inspector.as_ref(), &sigs, &thresholds)?)
+                    },
+                )
+                .await
+                .map_err(|e| BroomieError::Other(format!("scan agents join error: {e}")))??;
+                Self::emit(&events, CoreEvent::AgentTick(snapshot)).await;
+                Ok(())
+            }
+
+            CoreCommand::ReapAgents { action, dry_run } => {
+                let cfg = self.read_config();
+                let paths = self.paths.clone();
+                let inspector = self.inspector.clone();
+                let signaler = self.signaler.clone();
+
+                let report =
+                    tokio::task::spawn_blocking(move || -> Result<ReapReport, BroomieError> {
+                        let sigs = AgentSignatures::load(&paths)?;
+                        let thresholds = ClassifierThresholds {
+                            runaway_cpu_percent: cfg.runaway_cpu_percent,
+                            runaway_rss_bytes: cfg.runaway_rss_mb.saturating_mul(1024 * 1024),
+                            min_runaway_age_secs: 60,
+                        };
+                        let snapshot = scan_agent_tree(inspector.as_ref(), &sigs, &thresholds)?;
+                        let reaper = AgentReaper::default();
+                        Ok(reaper.execute(
+                            &action,
+                            &snapshot,
+                            inspector.as_ref(),
+                            signaler.as_ref(),
+                            dry_run,
+                        )?)
+                    })
+                    .await
+                    .map_err(|e| BroomieError::Other(format!("reap task join error: {e}")))??;
+
+                Self::emit(&events, CoreEvent::AgentsReaped(report)).await;
+                Ok(())
+            }
+
+            CoreCommand::ScanDisk { root, max_depth } => {
+                let cancel_bg = cancel.clone();
+                let tree = tokio::task::spawn_blocking(move || {
+                    scan_disk_tree(&root, max_depth, &cancel_bg)
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("disk scan join error: {e}")))??;
+                Self::emit(&events, CoreEvent::DiskTreeReady(tree)).await;
+                Ok(())
+            }
+
+            CoreCommand::FindLargeOld { root, filter } => {
+                let cancel_bg = cancel.clone();
+                let entries = tokio::task::spawn_blocking(move || {
+                    find_large_old_files(&root, &filter, &cancel_bg)
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("large/old join error: {e}")))??;
+                Self::emit(&events, CoreEvent::LargeOldReady(entries)).await;
+                Ok(())
+            }
+
+            CoreCommand::FindDuplicates {
+                root,
+                min_size_bytes,
+                include_empty_broken,
+            } => {
+                let cancel_bg = cancel.clone();
+                let (duplicates, hygiene) = tokio::task::spawn_blocking(
+                    move || -> Result<(DuplicateReport, HygieneScanReport), BroomieError> {
+                        let dupes = find_duplicates(&root, min_size_bytes, &cancel_bg)?;
+                        let hyg = if include_empty_broken {
+                            find_empty_and_broken(&root, &cancel_bg)?
+                        } else {
+                            HygieneScanReport::default()
+                        };
+                        Ok((dupes, hyg))
+                    },
+                )
+                .await
+                .map_err(|e| BroomieError::Other(format!("duplicates join error: {e}")))??;
+
+                Self::emit(
+                    &events,
+                    CoreEvent::DuplicatesReady {
+                        duplicates,
+                        hygiene,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+
+            CoreCommand::TakeJunkSnapshot => {
+                let paths = self.paths.clone();
+                let profile = self.profile.clone();
+                let storage = self.storage.clone();
+
+                let count = tokio::task::spawn_blocking(move || -> Result<usize, BroomieError> {
+                    let snapshots = capture_hot_dir_snapshots(&paths, &profile);
+                    let count = snapshots.len();
+                    if let Some(db) = storage.as_deref() {
+                        let session_id = format!("radar-{}", Utc::now().timestamp_millis());
+                        db.record_dir_snapshots(&session_id, Utc::now(), &snapshots)?;
+                    }
+                    Ok(count)
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("snapshot join error: {e}")))??;
+
+                Self::emit(&events, CoreEvent::JunkSnapshotSaved { count }).await;
+                Ok(())
+            }
+
+            CoreCommand::GenerateJunkReport { since_hours } => {
+                let since = safe_since_timestamp(since_hours);
+                let report = if let Some(db) = self.storage.clone() {
+                    tokio::task::spawn_blocking(move || -> Result<JunkReport, BroomieError> {
+                        Ok(build_junk_report(&db, since, 15)?)
+                    })
+                    .await
+                    .map_err(|e| BroomieError::Other(format!("junk report join error: {e}")))??
+                } else {
+                    JunkReport {
+                        generated_at: Utc::now(),
+                        since,
+                        top_writers: Vec::new(),
+                        dir_growth: Vec::new(),
+                        total_growth_bytes: 0,
+                    }
+                };
+                Self::emit(&events, CoreEvent::JunkReportReady(report)).await;
+                Ok(())
+            }
+
+            CoreCommand::InstallRadarTimer { interval_minutes } => {
+                let profile = self.profile.clone();
+                let paths = self.paths.clone();
+                let status =
+                    tokio::task::spawn_blocking(move || -> Result<TimerStatus, BroomieError> {
+                        let exe =
+                            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("broomie"));
+                        Ok(install_radar_timer(
+                            interval_minutes,
+                            &profile,
+                            &paths,
+                            &exe,
+                            &OsTimerCommandRunner,
+                        )?)
+                    })
+                    .await
+                    .map_err(|e| BroomieError::Other(format!("install timer join error: {e}")))??;
+                Self::emit(&events, CoreEvent::RadarTimerUpdated(status)).await;
+                Ok(())
+            }
+
+            CoreCommand::UninstallRadarTimer => {
+                let profile = self.profile.clone();
+                let paths = self.paths.clone();
+                let status =
+                    tokio::task::spawn_blocking(move || -> Result<TimerStatus, BroomieError> {
+                        Ok(uninstall_radar_timer(
+                            &profile,
+                            &paths,
+                            &OsTimerCommandRunner,
+                        )?)
+                    })
+                    .await
+                    .map_err(|e| {
+                        BroomieError::Other(format!("uninstall timer join error: {e}"))
+                    })??;
+                Self::emit(&events, CoreEvent::RadarTimerUpdated(status)).await;
+                Ok(())
+            }
+
+            CoreCommand::ListAuditLogs { limit } => {
+                let logs = if let Some(db) = self.storage.clone() {
+                    tokio::task::spawn_blocking(
+                        move || -> Result<Vec<AuditRecord>, BroomieError> {
+                            Ok(db.list_audit_logs(limit)?)
+                        },
+                    )
+                    .await
+                    .map_err(|e| BroomieError::Other(format!("audit list join error: {e}")))??
+                } else {
+                    Vec::new()
+                };
+                Self::emit(&events, CoreEvent::AuditLogsReady(logs)).await;
+                Ok(())
+            }
+
+            CoreCommand::ListStartup => {
+                let profile = self.profile.clone();
+                let paths = self.paths.clone();
+                let entries = tokio::task::spawn_blocking(
+                    move || -> Result<Vec<StartupEntry>, BroomieError> {
+                        Ok(list_startup_entries(&profile, &paths)?)
+                    },
+                )
+                .await
+                .map_err(|e| BroomieError::Other(format!("list startup join error: {e}")))??;
+                Self::emit(&events, CoreEvent::StartupListReady(entries)).await;
+                Ok(())
+            }
+
+            CoreCommand::SetStartupEnabled { entry, enabled } => {
+                let entry_id = entry.id.clone();
+                tokio::task::spawn_blocking(move || -> Result<(), BroomieError> {
+                    set_startup_enabled(&entry, enabled)?;
+                    Ok(())
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("set startup join error: {e}")))??;
+                Self::emit(
+                    &events,
+                    CoreEvent::StartupUpdated {
+                        id: entry_id,
+                        enabled,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+
+            CoreCommand::ListInstalledApps => {
+                let profile = self.profile.clone();
+                let paths = self.paths.clone();
+                let apps = tokio::task::spawn_blocking(
+                    move || -> Result<Vec<InstalledApp>, BroomieError> {
+                        Ok(list_installed_apps(&profile, &paths)?)
+                    },
+                )
+                .await
+                .map_err(|e| BroomieError::Other(format!("list apps join error: {e}")))??;
+                Self::emit(
+                    &events,
+                    CoreEvent::UninstallerReady {
+                        apps,
+                        remnants: Vec::new(),
+                    },
+                )
+                .await;
+                Ok(())
+            }
+
+            CoreCommand::FindAppRemnants { app_filter } => {
+                let profile = self.profile.clone();
+                let paths = self.paths.clone();
+                let (apps, remnants) = tokio::task::spawn_blocking(
+                    move || -> Result<(Vec<InstalledApp>, Vec<AppRemnant>), BroomieError> {
+                        let apps = list_installed_apps(&profile, &paths)?;
+                        let remnants = find_app_remnants(&paths, &apps, app_filter.as_deref())?;
+                        Ok((apps, remnants))
+                    },
+                )
+                .await
+                .map_err(|e| BroomieError::Other(format!("find remnants join error: {e}")))??;
+                Self::emit(&events, CoreEvent::UninstallerReady { apps, remnants }).await;
+                Ok(())
+            }
+
+            CoreCommand::UninstallApp {
+                app_identifier,
+                remnants_only,
+                mode,
+            } => {
+                let profile = self.profile.clone();
+                let paths = self.paths.clone();
+                let guard = self.guard.clone();
+                let inspector = self.inspector.clone();
+                let storage = self.storage.clone();
+                let cancel_bg = cancel.clone();
+                let events_bg = events.clone();
+
+                let summary =
+                    tokio::task::spawn_blocking(move || -> Result<CleanSummary, BroomieError> {
+                        let apps = list_installed_apps(&profile, &paths)?;
+                        let remnants =
+                            find_app_remnants(&paths, &apps, Some(app_identifier.as_str()))?;
+
+                        let mut items: Vec<CleanItem> =
+                            remnants.iter().map(clean_item_from_remnant).collect();
+
+                        if !remnants_only
+                            && let Some(app) = apps.iter().find(|a| {
+                                a.identifier.eq_ignore_ascii_case(&app_identifier)
+                                    || a.name.eq_ignore_ascii_case(&app_identifier)
+                            })
+                            && let Some(app_item) = build_app_uninstall_item(app, &profile, &paths)
+                        {
+                            items.push(app_item);
+                        }
+
+                        guard.execute_clean_with_progress(
+                            &items,
+                            mode,
+                            false,
+                            inspector.as_ref(),
+                            storage.as_deref(),
+                            &cancel_bg,
+                            Some(&|completed, total, freed_bytes| {
+                                if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
+                                    completed,
+                                    total,
+                                    freed_bytes,
+                                }) {
+                                    tracing::trace!(%err, "clean progress event dropped");
+                                }
+                            }),
+                        )
+                    })
+                    .await
+                    .map_err(|e| {
+                        BroomieError::Other(format!("uninstall task join error: {e}"))
+                    })??;
+
+                Self::emit(&events, CoreEvent::CleanCompleted(summary)).await;
+                Ok(())
+            }
+
+            CoreCommand::SaveConfig(new_cfg) => {
+                let _save_guard = self.config_save_lock.lock().await;
+                let paths = self.paths.clone();
+                let cfg_to_save = new_cfg.clone();
+                tokio::task::spawn_blocking(move || cfg_to_save.save(&paths))
+                    .await
+                    .map_err(|e| BroomieError::Other(format!("save config join error: {e}")))??;
+                self.write_config(new_cfg.clone());
+                Self::emit(&events, CoreEvent::ConfigUpdated(new_cfg)).await;
+                Ok(())
+            }
+        }
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.profile.clone()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.read_config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.paths.clone()
+    }
+}
+
+fn safe_since_timestamp(since_hours: i64) -> chrono::DateTime<Utc> {
+    let clamped = since_hours.clamp(1, 24 * 365 * 100);
+    let delta =
+        ChronoDuration::try_hours(clamped).unwrap_or_else(|| ChronoDuration::days(365 * 100));
+    Utc::now() - delta
+}
+
+fn compute_scan_totals(items: &[CleanItem]) -> (u64, u64) {
+    let mut covered_ids: HashSet<&str> = HashSet::new();
+    for full_id in [DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID] {
+        if items.iter().any(|i| i.id == full_id) {
+            for &id in conflicting_prune_item_ids(full_id) {
+                covered_ids.insert(id);
+            }
+        }
+    }
+
+    let total_bytes = items
+        .iter()
+        .filter(|i| !covered_ids.contains(i.id.as_str()))
+        .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+    let selected_bytes = items
+        .iter()
+        .filter(|i| i.selected_by_default && !covered_ids.contains(i.id.as_str()))
+        .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+    (total_bytes, selected_bytes)
+}
+
+fn build_app_uninstall_item(
+    app: &InstalledApp,
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+) -> Option<CleanItem> {
+    let needs_elev = profile.privilege == PrivilegeLevel::User;
+    match app.source {
+        AppSource::MacAppBundle => {
+            let install_path = app.install_path.as_ref()?;
+            Some(CleanItem {
+                id: format!("app.bundle:{}", app.identifier),
+                cleaner_id: "uninstaller.app".to_string(),
+                label: format!("Uninstall Application: {}", app.name),
+                path: install_path.clone(),
+                allowed_root: install_path.parent().map(Path::to_path_buf),
+                size_bytes: app.estimated_size_bytes.unwrap_or(0),
+                file_count: 1,
+                category: CleanerCategory::Remnant,
+                risk: RiskLevel::Caution,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: Some("Removes macOS .app bundle".to_string()),
+            })
+        }
+        AppSource::Other => {
+            let install_path = app.install_path.as_ref()?;
+            if !install_path.starts_with(&paths.home) {
+                return None;
+            }
+            Some(CleanItem {
+                id: format!("app.desktop:{}", app.identifier),
+                cleaner_id: "uninstaller.app".to_string(),
+                label: format!("Remove Desktop Entry: {}", app.name),
+                path: install_path.clone(),
+                allowed_root: install_path.parent().map(Path::to_path_buf),
+                size_bytes: app.estimated_size_bytes.unwrap_or(0),
+                file_count: 1,
+                category: CleanerCategory::Remnant,
+                risk: RiskLevel::Moderate,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            })
+        }
+        AppSource::Flatpak => Some(CleanItem {
+            id: format!("app.flatpak:{}", app.identifier),
+            cleaner_id: "uninstaller.app".to_string(),
+            label: format!("Flatpak Uninstall: {}", app.name),
+            path: paths.home.join(".local/share/flatpak"),
+            allowed_root: None,
+            size_bytes: app.estimated_size_bytes.unwrap_or(0),
+            file_count: 1,
+            category: CleanerCategory::Remnant,
+            risk: RiskLevel::Caution,
+            method: CleanMethod::CliCommand {
+                program: "flatpak".to_string(),
+                args: vec![
+                    "uninstall".to_string(),
+                    "-y".to_string(),
+                    app.identifier.clone(),
+                ],
+            },
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: Some(format!("Runs flatpak uninstall -y {}", app.identifier)),
+        }),
+        AppSource::Brew => Some(CleanItem {
+            id: format!("app.brew:{}", app.identifier),
+            cleaner_id: "uninstaller.app".to_string(),
+            label: format!("Homebrew Uninstall: {}", app.name),
+            path: paths.home.join("Library/Caches/Homebrew"),
+            allowed_root: None,
+            size_bytes: app.estimated_size_bytes.unwrap_or(0),
+            file_count: 1,
+            category: CleanerCategory::Remnant,
+            risk: RiskLevel::Caution,
+            method: CleanMethod::CliCommand {
+                program: "brew".to_string(),
+                args: vec!["uninstall".to_string(), app.identifier.clone()],
+            },
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: Some(format!("Runs brew uninstall {}", app.identifier)),
+        }),
+        AppSource::Pacman => {
+            let elevation = if needs_elev {
+                ElevationPlan::for_command(
+                    profile,
+                    "pacman",
+                    &["-Rs", "--noconfirm", &app.identifier],
+                    format!("Uninstall package {}", app.identifier),
+                )
+            } else {
+                None
+            };
+            Some(CleanItem {
+                id: format!("app.pacman:{}", app.identifier),
+                cleaner_id: "uninstaller.app".to_string(),
+                label: format!("Pacman Uninstall: {}", app.name),
+                path: PathBuf::from("/var/lib/pacman"),
+                allowed_root: None,
+                size_bytes: app.estimated_size_bytes.unwrap_or(0),
+                file_count: 1,
+                category: CleanerCategory::Remnant,
+                risk: RiskLevel::Caution,
+                method: CleanMethod::CliCommand {
+                    program: "pacman".to_string(),
+                    args: vec![
+                        "-Rs".to_string(),
+                        "--noconfirm".to_string(),
+                        app.identifier.clone(),
+                    ],
+                },
+                selected_by_default: false,
+                requires_elevation: elevation,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: Some(format!("Runs pacman -Rs --noconfirm {}", app.identifier)),
+            })
+        }
+        AppSource::Apt => {
+            let elevation = if needs_elev {
+                ElevationPlan::for_command(
+                    profile,
+                    "apt-get",
+                    &["remove", "-y", &app.identifier],
+                    format!("Uninstall package {}", app.identifier),
+                )
+            } else {
+                None
+            };
+            Some(CleanItem {
+                id: format!("app.apt:{}", app.identifier),
+                cleaner_id: "uninstaller.app".to_string(),
+                label: format!("APT Uninstall: {}", app.name),
+                path: PathBuf::from("/var/lib/dpkg"),
+                allowed_root: None,
+                size_bytes: app.estimated_size_bytes.unwrap_or(0),
+                file_count: 1,
+                category: CleanerCategory::Remnant,
+                risk: RiskLevel::Caution,
+                method: CleanMethod::CliCommand {
+                    program: "apt-get".to_string(),
+                    args: vec![
+                        "remove".to_string(),
+                        "-y".to_string(),
+                        app.identifier.clone(),
+                    ],
+                },
+                selected_by_default: false,
+                requires_elevation: elevation,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: Some(format!("Runs apt-get remove -y {}", app.identifier)),
+            })
+        }
+        AppSource::Dnf => {
+            let elevation = if needs_elev {
+                ElevationPlan::for_command(
+                    profile,
+                    "dnf",
+                    &["remove", "-y", &app.identifier],
+                    format!("Uninstall package {}", app.identifier),
+                )
+            } else {
+                None
+            };
+            Some(CleanItem {
+                id: format!("app.dnf:{}", app.identifier),
+                cleaner_id: "uninstaller.app".to_string(),
+                label: format!("DNF Uninstall: {}", app.name),
+                path: PathBuf::from("/var/lib/dnf"),
+                allowed_root: None,
+                size_bytes: app.estimated_size_bytes.unwrap_or(0),
+                file_count: 1,
+                category: CleanerCategory::Remnant,
+                risk: RiskLevel::Caution,
+                method: CleanMethod::CliCommand {
+                    program: "dnf".to_string(),
+                    args: vec![
+                        "remove".to_string(),
+                        "-y".to_string(),
+                        app.identifier.clone(),
+                    ],
+                },
+                selected_by_default: false,
+                requires_elevation: elevation,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: Some(format!("Runs dnf remove -y {}", app.identifier)),
+            })
+        }
+        AppSource::WindowsUninstall => None,
+    }
+}
+
+/// Deterministic offline [`CoreBackend`] populated with realistic fixtures for testing TUI, MCP,
+/// CLI, and Rune GUI without touching real host files.
+pub struct MockCoreBackend {
+    profile: PlatformProfile,
+    paths: StandardPaths,
+    config: RwLock<BroomieConfig>,
+    items: Vec<CleanItem>,
+    startup: RwLock<Vec<StartupEntry>>,
+    apps: Vec<InstalledApp>,
+    remnants: Vec<AppRemnant>,
+    audit_logs: RwLock<Vec<AuditRecord>>,
+    timer_status: RwLock<TimerStatus>,
+}
+
+impl Default for MockCoreBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockCoreBackend {
+    /// Creates a deterministic [`MockCoreBackend`] with realistic fixtures for all subsystems.
+    pub fn new() -> Self {
+        let home = PathBuf::from("/home/mock-user");
+        let paths = StandardPaths::for_home(home.clone());
+        let profile = PlatformProfile {
+            os: OsKind::Linux(LinuxDistro::Arch),
+            arch: "x86_64".to_string(),
+            hostname: "broomie-mock".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: Some("Hyprland".to_string()),
+            privilege: PrivilegeLevel::User,
+            package_managers: vec![PackageManager::Pacman, PackageManager::Yay],
+            toolchains: vec![
+                DevToolchain::Rust,
+                DevToolchain::Node,
+                DevToolchain::Python,
+                DevToolchain::Docker,
+            ],
+            elevation_tools: vec![ElevationTool::Pkexec, ElevationTool::Sudo],
+        };
+
+        let items = Self::fixture_items(&home, &profile);
+        let startup = vec![
+            StartupEntry {
+                id: "syncthing.service".to_string(),
+                name: "Syncthing User Service".to_string(),
+                command: "/usr/bin/syncthing serve".to_string(),
+                enabled: true,
+                backend: StartupBackend::SystemdUser,
+                source_path: Some(home.join(".config/systemd/user/syncthing.service")),
+            },
+            StartupEntry {
+                id: "discord".to_string(),
+                name: "Discord".to_string(),
+                command: "/usr/bin/discord --start-minimized".to_string(),
+                enabled: false,
+                backend: StartupBackend::XdgAutostart,
+                source_path: Some(home.join(".config/autostart/discord.desktop")),
+            },
+        ];
+
+        let apps = vec![
+            InstalledApp {
+                name: "Visual Studio Code".to_string(),
+                identifier: "code".to_string(),
+                version: Some("1.96.0".to_string()),
+                install_path: Some(PathBuf::from("/usr/share/code")),
+                estimated_size_bytes: Some(380 * 1024 * 1024),
+                source: AppSource::Pacman,
+            },
+            InstalledApp {
+                name: "Slack".to_string(),
+                identifier: "com.slack.Slack".to_string(),
+                version: Some("4.41.0".to_string()),
+                install_path: None,
+                estimated_size_bytes: Some(240 * 1024 * 1024),
+                source: AppSource::Flatpak,
+            },
+        ];
+
+        let remnants = vec![
+            AppRemnant {
+                app_name: "old-editor".to_string(),
+                path: home.join(".config/old-editor"),
+                size_bytes: 18 * 1024 * 1024,
+                kind: RemnantKind::Config,
+            },
+            AppRemnant {
+                app_name: "legacy-chat".to_string(),
+                path: home.join(".cache/legacy-chat"),
+                size_bytes: 64 * 1024 * 1024,
+                kind: RemnantKind::Cache,
+            },
+        ];
+
+        let audit_logs = vec![AuditRecord {
+            id: Some(1),
+            session_id: "mock-session-0".to_string(),
+            timestamp: Utc::now() - ChronoDuration::hours(2),
+            cleaner_id: "system.common".to_string(),
+            path: home
+                .join(".cache/thumbnails")
+                .to_string_lossy()
+                .into_owned(),
+            size_bytes: 42 * 1024 * 1024,
+            deletion_mode: "Trash".to_string(),
+            risk_level: "Safe".to_string(),
+            outcome: "Trashed".to_string(),
+            error_msg: None,
+        }];
+
+        let timer_status = TimerStatus {
+            installed: false,
+            backend: "systemd-user".to_string(),
+            unit_path: Some(home.join(".config/systemd/user/broomie-radar.timer")),
+            interval_minutes: None,
+            detail: "systemd --user timer not installed".to_string(),
+        };
+
+        Self {
+            profile,
+            paths,
+            config: RwLock::new(BroomieConfig::default()),
+            items,
+            startup: RwLock::new(startup),
+            apps,
+            remnants,
+            audit_logs: RwLock::new(audit_logs),
+            timer_status: RwLock::new(timer_status),
+        }
+    }
+
+    fn fixture_items(home: &Path, profile: &PlatformProfile) -> Vec<CleanItem> {
+        let journal_plan = ElevationPlan::for_command(
+            profile,
+            "journalctl",
+            &["--vacuum-time=7d"],
+            "Vacuum systemd journal logs older than 7 days",
+        );
+        vec![
+            CleanItem {
+                id: "system.common:thumbnails".to_string(),
+                cleaner_id: "system.common".to_string(),
+                label: "Thumbnail Cache".to_string(),
+                path: home.join(".cache/thumbnails"),
+                allowed_root: Some(home.join(".cache")),
+                size_bytes: 48 * 1024 * 1024,
+                file_count: 320,
+                category: CleanerCategory::System,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            },
+            CleanItem {
+                id: "system.linux:journalctl".to_string(),
+                cleaner_id: "system.linux".to_string(),
+                label: "systemd Journal Logs (>7d)".to_string(),
+                path: PathBuf::from("/var/log/journal"),
+                allowed_root: None,
+                size_bytes: 512 * 1024 * 1024,
+                file_count: 24,
+                category: CleanerCategory::System,
+                risk: RiskLevel::Moderate,
+                method: CleanMethod::CliCommand {
+                    program: "journalctl".to_string(),
+                    args: vec!["--vacuum-time=7d".to_string()],
+                },
+                selected_by_default: false,
+                requires_elevation: journal_plan,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: Some("Requires elevation".to_string()),
+            },
+            CleanItem {
+                id: "browser.firefox:cache2".to_string(),
+                cleaner_id: "browser.firefox".to_string(),
+                label: "Firefox Cache2".to_string(),
+                path: home.join(".cache/mozilla/firefox/default/cache2"),
+                allowed_root: Some(home.join(".cache/mozilla/firefox/default")),
+                size_bytes: 195 * 1024 * 1024,
+                file_count: 1420,
+                category: CleanerCategory::Browser,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            },
+            CleanItem {
+                id: "app.vscode:cached_data".to_string(),
+                cleaner_id: "app.vscode".to_string(),
+                label: "VS Code CachedData".to_string(),
+                path: home.join(".config/Code/CachedData"),
+                allowed_root: Some(home.join(".config/Code")),
+                size_bytes: 110 * 1024 * 1024,
+                file_count: 85,
+                category: CleanerCategory::App,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            },
+            CleanItem {
+                id: "privacy.browser:firefox_cookies".to_string(),
+                cleaner_id: "privacy.browser".to_string(),
+                label: "Firefox Cookies".to_string(),
+                path: home.join(".mozilla/firefox/default/cookies.sqlite"),
+                allowed_root: Some(home.join(".mozilla/firefox/default")),
+                size_bytes: 4 * 1024 * 1024,
+                file_count: 1,
+                category: CleanerCategory::Privacy,
+                risk: RiskLevel::Caution,
+                method: CleanMethod::SqliteDomainPrune {
+                    tables: vec!["moz_cookies".to_string()],
+                    whitelist_domains: vec!["github.com".to_string()],
+                },
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: Some("Domain-whitelisted SQLite prune".to_string()),
+            },
+            CleanItem {
+                id: "dev.rust:cargo_cache".to_string(),
+                cleaner_id: "dev.rust".to_string(),
+                label: "Cargo Registry Cache (.crate archives)".to_string(),
+                path: home.join(".cargo/registry/cache"),
+                allowed_root: Some(home.join(".cargo/registry")),
+                size_bytes: 620 * 1024 * 1024,
+                file_count: 740,
+                category: CleanerCategory::DevGlobal,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            },
+            CleanItem {
+                id: "dev.project:stale_rust".to_string(),
+                cleaner_id: "dev.project".to_string(),
+                label: "Rust target/ (stale-app)".to_string(),
+                path: home.join("Projects/stale-app/target"),
+                allowed_root: Some(home.join("Projects/stale-app")),
+                size_bytes: 1_400 * 1024 * 1024,
+                file_count: 9800,
+                category: CleanerCategory::DevProject,
+                risk: RiskLevel::Moderate,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: Some(ProjectActivityStatus::Stale { idle_days: 34 }),
+                notes: Some("[Stale] 34d idle".to_string()),
+            },
+            CleanItem {
+                id: "dev.project:recent_node".to_string(),
+                cleaner_id: "dev.project".to_string(),
+                label: "Node node_modules/ (active-web)".to_string(),
+                path: home.join("Projects/active-web/node_modules"),
+                allowed_root: Some(home.join("Projects/active-web")),
+                size_bytes: 320 * 1024 * 1024,
+                file_count: 14_200,
+                category: CleanerCategory::DevProject,
+                risk: RiskLevel::Moderate,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: Some(ProjectActivityStatus::Recent { idle_days: 2 }),
+                notes: Some("[Recent] 2d idle".to_string()),
+            },
+            CleanItem {
+                id: "ai.agents:claude_logs".to_string(),
+                cleaner_id: "ai.agents".to_string(),
+                label: "Claude Code Debug Logs".to_string(),
+                path: home.join(".claude/debug"),
+                allowed_root: Some(home.join(".claude")),
+                size_bytes: 88 * 1024 * 1024,
+                file_count: 112,
+                category: CleanerCategory::AiAgent,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            },
+        ]
+    }
+
+    fn fixture_resources(&self) -> ResourceSnapshot {
+        ResourceSnapshot {
+            captured_at: Utc::now(),
+            cpu_total_percent: 23.5,
+            cpu_per_core: vec![18.0, 29.0, 21.5, 25.5],
+            load_avg: [1.12, 0.94, 0.81],
+            mem_total_bytes: 16 * 1024 * 1024 * 1024,
+            mem_used_bytes: 6_800 * 1024 * 1024,
+            mem_available_bytes: 9_584 * 1024 * 1024,
+            swap_total_bytes: 4 * 1024 * 1024 * 1024,
+            swap_used_bytes: 128 * 1024 * 1024,
+            net_rx_bytes_per_sec: 145_000.0,
+            net_tx_bytes_per_sec: 32_500.0,
+            net_total_rx_bytes: 2_400_000_000,
+            net_total_tx_bytes: 480_000_000,
+            disks: vec![DiskStats {
+                name: "/dev/nvme0n1p2".to_string(),
+                mount_point: PathBuf::from("/"),
+                total_bytes: 512 * 1024 * 1024 * 1024,
+                available_bytes: 210 * 1024 * 1024 * 1024,
+                read_bytes_per_sec: 2_400_000.0,
+                write_bytes_per_sec: 850_000.0,
+            }],
+            top_processes: vec![
+                TopProcessEntry {
+                    pid: 4201,
+                    name: "rust-analyzer".to_string(),
+                    cpu_percent: 14.2,
+                    mem_bytes: 720 * 1024 * 1024,
+                    disk_write_bytes_per_sec: 120_000.0,
+                },
+                TopProcessEntry {
+                    pid: 3110,
+                    name: "claude".to_string(),
+                    cpu_percent: 6.4,
+                    mem_bytes: 290 * 1024 * 1024,
+                    disk_write_bytes_per_sec: 48_000.0,
+                },
+            ],
+            cpu_temp_celsius: Some(52.4),
+            gpu_temp_celsius: Some(46.0),
+            gpu_usage_percent: Some(11.0),
+        }
+    }
+
+    fn fixture_agents(&self) -> AgentTreeSnapshot {
+        let project_dir = self.paths.home.join("Projects/broomie");
+        AgentTreeSnapshot {
+            captured_at: Utc::now(),
+            roots: vec![
+                AgentNode {
+                    pid: 3110,
+                    ppid: Some(1200),
+                    pgid: Some(3110),
+                    harness_id: "claude".to_string(),
+                    name: "claude".to_string(),
+                    role: AgentRole::Harness,
+                    state: AgentState::Active,
+                    reason: "Active coding agent session".to_string(),
+                    cwd: Some(project_dir.clone()),
+                    git_branch: Some("main".to_string()),
+                    is_git_worktree: false,
+                    listening_ports: Vec::new(),
+                    cpu_percent: 6.4,
+                    memory_bytes: 290 * 1024 * 1024,
+                    age_secs: 900,
+                    children: vec![AgentNode {
+                        pid: 3188,
+                        ppid: Some(3110),
+                        pgid: Some(3110),
+                        harness_id: "claude".to_string(),
+                        name: "mcp-server-fs".to_string(),
+                        role: AgentRole::McpServer,
+                        state: AgentState::Active,
+                        reason: "Child of active harness".to_string(),
+                        cwd: Some(project_dir.clone()),
+                        git_branch: Some("main".to_string()),
+                        is_git_worktree: false,
+                        listening_ports: vec![3901],
+                        cpu_percent: 0.4,
+                        memory_bytes: 48 * 1024 * 1024,
+                        age_secs: 890,
+                        children: Vec::new(),
+                    }],
+                },
+                AgentNode {
+                    pid: 5402,
+                    ppid: Some(1),
+                    pgid: Some(5402),
+                    harness_id: "playwright".to_string(),
+                    name: "chromium-headless".to_string(),
+                    role: AgentRole::HeadlessBrowser,
+                    state: AgentState::OrphanedHelper,
+                    reason: "Reparented to PID 1 with no live harness".to_string(),
+                    cwd: Some(project_dir.clone()),
+                    git_branch: Some("feat/ui".to_string()),
+                    is_git_worktree: true,
+                    listening_ports: vec![9222],
+                    cpu_percent: 1.2,
+                    memory_bytes: 410 * 1024 * 1024,
+                    age_secs: 4200,
+                    children: Vec::new(),
+                },
+                AgentNode {
+                    pid: 6011,
+                    ppid: Some(1),
+                    pgid: Some(6011),
+                    harness_id: "codex".to_string(),
+                    name: "codex".to_string(),
+                    role: AgentRole::Harness,
+                    state: AgentState::Runaway,
+                    reason: "Sustained CPU 97.5% for 640s".to_string(),
+                    cwd: Some(project_dir),
+                    git_branch: Some("main".to_string()),
+                    is_git_worktree: false,
+                    listening_ports: Vec::new(),
+                    cpu_percent: 97.5,
+                    memory_bytes: 1_500 * 1024 * 1024,
+                    age_secs: 640,
+                    children: Vec::new(),
+                },
+            ],
+            total_agents: 4,
+            active_count: 2,
+            zombie_count: 0,
+            orphan_count: 1,
+            runaway_count: 1,
+        }
+    }
+
+    fn fixture_junk_report(&self, since_hours: i64) -> JunkReport {
+        let now = Utc::now();
+        let since = safe_since_timestamp(since_hours);
+        JunkReport {
+            generated_at: now,
+            since,
+            top_writers: vec![
+                ProcessWriteSummary {
+                    app_group: "rust".to_string(),
+                    process_name: "cargo".to_string(),
+                    total_written_bytes: 840 * 1024 * 1024,
+                    peak_rate_bytes_per_sec: 42_000_000.0,
+                    sample_count: 18,
+                },
+                ProcessWriteSummary {
+                    app_group: "browser".to_string(),
+                    process_name: "firefox".to_string(),
+                    total_written_bytes: 210 * 1024 * 1024,
+                    peak_rate_bytes_per_sec: 6_500_000.0,
+                    sample_count: 24,
+                },
+            ],
+            dir_growth: vec![DirGrowthRecord {
+                dir_path: self
+                    .paths
+                    .home
+                    .join(".cache")
+                    .to_string_lossy()
+                    .into_owned(),
+                category: "Cache".to_string(),
+                baseline_bytes: 400 * 1024 * 1024,
+                current_bytes: 720 * 1024 * 1024,
+                delta_bytes: 320 * 1024 * 1024,
+                baseline_at: since,
+                current_at: now,
+            }],
+            total_growth_bytes: 320 * 1024 * 1024,
+        }
+    }
+
+    fn fixture_disk_tree(&self, root: PathBuf) -> DiskTreeNode {
+        DiskTreeNode {
+            name: root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| root.to_string_lossy().into_owned()),
+            path: root.clone(),
+            size_bytes: 2_100 * 1024 * 1024,
+            apparent_bytes: 2_050 * 1024 * 1024,
+            file_count: 12_400,
+            dir_count: 680,
+            is_dir: true,
+            modified_at: Some(Utc::now()),
+            children: vec![
+                DiskTreeNode {
+                    name: "target".to_string(),
+                    path: root.join("target"),
+                    size_bytes: 1_400 * 1024 * 1024,
+                    apparent_bytes: 1_360 * 1024 * 1024,
+                    file_count: 9800,
+                    dir_count: 410,
+                    is_dir: true,
+                    modified_at: Some(Utc::now() - ChronoDuration::days(34)),
+                    children: Vec::new(),
+                },
+                DiskTreeNode {
+                    name: ".cache".to_string(),
+                    path: root.join(".cache"),
+                    size_bytes: 700 * 1024 * 1024,
+                    apparent_bytes: 690 * 1024 * 1024,
+                    file_count: 2600,
+                    dir_count: 270,
+                    is_dir: true,
+                    modified_at: Some(Utc::now()),
+                    children: Vec::new(),
+                },
+            ],
+        }
+    }
+}
+
+#[async_trait]
+impl CoreBackend for MockCoreBackend {
+    async fn execute(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        match cmd {
+            CoreCommand::DetectPlatform => {
+                RealCoreBackend::emit(&events, CoreEvent::PlatformDetected(self.profile.clone()))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ScanCleaners {
+                profile,
+                filter,
+                include_recent_projects,
+                ..
+            } => {
+                let (effective_filter, _) = RealCoreBackend::scan_params(profile, filter);
+                let items: Vec<CleanItem> = self
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        if let Some(cats) = &effective_filter.categories
+                            && !cats.contains(&item.category)
+                        {
+                            return false;
+                        }
+                        if !effective_filter.include_elevation_locked
+                            && item.requires_elevation.is_some()
+                        {
+                            return false;
+                        }
+                        if let Some(ids) = &effective_filter.only_ids
+                            && !ids
+                                .iter()
+                                .any(|id| id == &item.cleaner_id || id == &item.id)
+                        {
+                            return false;
+                        }
+                        include_recent_projects
+                            || !matches!(item.activity, Some(ProjectActivityStatus::Recent { .. }))
+                    })
+                    .cloned()
+                    .collect();
+
+                let (total_bytes, selected_bytes) = compute_scan_totals(&items);
+
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::ScanProgress {
+                        module_id: "mock.scanner".to_string(),
+                        scanned_files: items.iter().map(|i| i.file_count).sum(),
+                        found_bytes: total_bytes,
+                    },
+                )
+                .await;
+
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::ScanCompleted(ScanSummary {
+                        profile,
+                        items,
+                        total_bytes,
+                        selected_bytes,
+                        duration_ms: 12,
+                    }),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::CleanItems { items, mode, .. } => {
+                let session_id = format!("mock-clean-{}", Utc::now().timestamp_millis());
+                let total = items.len();
+                let mut freed_bytes = 0u64;
+                let mut succeeded_count = 0usize;
+                let mut skipped_count = 0usize;
+                let mut outcomes = Vec::with_capacity(total);
+
+                let outcome_label = match mode {
+                    DeletionMode::DryRun => "DryRun",
+                    DeletionMode::Trash => "Trashed",
+                    DeletionMode::Permanent | DeletionMode::Shred => "Deleted",
+                };
+
+                for (idx, item) in items.iter().enumerate() {
+                    if item.requires_elevation.is_some()
+                        && self.profile.privilege == PrivilegeLevel::User
+                    {
+                        skipped_count += 1;
+                        outcomes.push(CleanItemOutcome {
+                            item_id: item.id.clone(),
+                            path: item.path.clone(),
+                            size_bytes: item.size_bytes,
+                            outcome: "Skipped".to_string(),
+                            error: Some("Requires elevation".to_string()),
+                        });
+                    } else {
+                        succeeded_count += 1;
+                        freed_bytes = freed_bytes.saturating_add(item.size_bytes);
+                        outcomes.push(CleanItemOutcome {
+                            item_id: item.id.clone(),
+                            path: item.path.clone(),
+                            size_bytes: item.size_bytes,
+                            outcome: outcome_label.to_string(),
+                            error: None,
+                        });
+                        if let Ok(mut logs) = self.audit_logs.write() {
+                            let next_id = (logs.len() + 1) as i64;
+                            logs.insert(
+                                0,
+                                AuditRecord {
+                                    id: Some(next_id),
+                                    session_id: session_id.clone(),
+                                    timestamp: Utc::now(),
+                                    cleaner_id: item.cleaner_id.clone(),
+                                    path: item.path.to_string_lossy().into_owned(),
+                                    size_bytes: item.size_bytes,
+                                    deletion_mode: format!("{mode:?}"),
+                                    risk_level: format!("{:?}", item.risk),
+                                    outcome: outcome_label.to_string(),
+                                    error_msg: None,
+                                },
+                            );
+                        }
+                    }
+
+                    RealCoreBackend::emit(
+                        &events,
+                        CoreEvent::CleanProgress {
+                            completed: idx + 1,
+                            total,
+                            freed_bytes,
+                        },
+                    )
+                    .await;
+                }
+
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::CleanCompleted(CleanSummary {
+                        session_id,
+                        mode,
+                        freed_bytes,
+                        succeeded_count,
+                        failed_count: 0,
+                        skipped_count,
+                        outcomes,
+                    }),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::RecordElevatedAudit {
+                item,
+                outcome,
+                error,
+            } => {
+                if let Ok(mut logs) = self.audit_logs.write() {
+                    let next_id = (logs.len() + 1) as i64;
+                    logs.insert(
+                        0,
+                        AuditRecord {
+                            id: Some(next_id),
+                            session_id: format!("mock-elevated-{}", Utc::now().timestamp_millis()),
+                            timestamp: Utc::now(),
+                            cleaner_id: item.cleaner_id,
+                            path: item.path.to_string_lossy().into_owned(),
+                            size_bytes: item.size_bytes,
+                            deletion_mode: "Elevated".to_string(),
+                            risk_level: format!("{:?}", item.risk),
+                            outcome,
+                            error_msg: error,
+                        },
+                    );
+                }
+                Ok(())
+            }
+            CoreCommand::SampleResources => {
+                RealCoreBackend::emit(&events, CoreEvent::ResourceTick(self.fixture_resources()))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ScanAgents => {
+                RealCoreBackend::emit(&events, CoreEvent::AgentTick(self.fixture_agents())).await;
+                Ok(())
+            }
+            CoreCommand::ReapAgents { action, dry_run } => {
+                let target_pids = match action {
+                    ReapAction::GracefulKill { pid } | ReapAction::ForceTreeKill { pid } => {
+                        vec![pid]
+                    }
+                    ReapAction::ReapZombieParent { parent_pid, .. } => vec![parent_pid],
+                    ReapAction::ReapAllOrphans { .. } => vec![5402],
+                };
+                let reaped_pids = if dry_run {
+                    Vec::new()
+                } else {
+                    target_pids.clone()
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::AgentsReaped(ReapReport {
+                        dry_run,
+                        attempted_pids: target_pids,
+                        reaped_pids,
+                        skipped_protected_pids: Vec::new(),
+                        failed: Vec::new(),
+                    }),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ScanDisk { root, .. } => {
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::DiskTreeReady(self.fixture_disk_tree(root)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::FindLargeOld { root, filter } => {
+                let mut entries = vec![LargeFileEntry {
+                    path: root.join("iso/archlinux.iso"),
+                    size_bytes: 1_200 * 1024 * 1024,
+                    age_days: 92,
+                    modified_at: Utc::now() - ChronoDuration::days(92),
+                }];
+                entries.retain(|e| {
+                    e.size_bytes >= filter.min_size_bytes
+                        && filter
+                            .min_age_days
+                            .is_none_or(|min_age| e.age_days >= min_age)
+                });
+                entries.truncate(filter.top);
+                RealCoreBackend::emit(&events, CoreEvent::LargeOldReady(entries)).await;
+                Ok(())
+            }
+            CoreCommand::FindDuplicates {
+                root,
+                min_size_bytes,
+                include_empty_broken,
+            } => {
+                let size = min_size_bytes.max(1024 * 1024);
+                let duplicates = DuplicateReport {
+                    scanned_files: 420,
+                    groups: vec![DuplicateGroup {
+                        hash_hex:
+                            "a1b2c3d4e5f60708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+                                .to_string(),
+                        file_size: size,
+                        paths: vec![root.join("copy1.bin"), root.join("copy2.bin")],
+                        wasted_bytes: size,
+                    }],
+                    total_wasted_bytes: size,
+                };
+                let hygiene = if include_empty_broken {
+                    HygieneScanReport {
+                        empty_dirs: vec![root.join("empty-tmp")],
+                        broken_symlinks: vec![root.join("dangling-link")],
+                    }
+                } else {
+                    HygieneScanReport::default()
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::DuplicatesReady {
+                        duplicates,
+                        hygiene,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::TakeJunkSnapshot => {
+                RealCoreBackend::emit(&events, CoreEvent::JunkSnapshotSaved { count: 6 }).await;
+                Ok(())
+            }
+            CoreCommand::GenerateJunkReport { since_hours } => {
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::JunkReportReady(self.fixture_junk_report(since_hours)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::InstallRadarTimer { interval_minutes } => {
+                let status = TimerStatus {
+                    installed: true,
+                    backend: "systemd-user".to_string(),
+                    unit_path: Some(
+                        self.paths
+                            .home
+                            .join(".config/systemd/user/broomie-radar.timer"),
+                    ),
+                    interval_minutes: Some(interval_minutes.max(1)),
+                    detail: format!("Mock installed timer every {}m", interval_minutes.max(1)),
+                };
+                if let Ok(mut guard) = self.timer_status.write() {
+                    *guard = status.clone();
+                }
+                RealCoreBackend::emit(&events, CoreEvent::RadarTimerUpdated(status)).await;
+                Ok(())
+            }
+            CoreCommand::UninstallRadarTimer => {
+                let status = TimerStatus {
+                    installed: false,
+                    backend: "systemd-user".to_string(),
+                    unit_path: Some(
+                        self.paths
+                            .home
+                            .join(".config/systemd/user/broomie-radar.timer"),
+                    ),
+                    interval_minutes: None,
+                    detail: "Mock uninstalled timer".to_string(),
+                };
+                if let Ok(mut guard) = self.timer_status.write() {
+                    *guard = status.clone();
+                }
+                RealCoreBackend::emit(&events, CoreEvent::RadarTimerUpdated(status)).await;
+                Ok(())
+            }
+            CoreCommand::ListAuditLogs { limit } => {
+                let logs = self
+                    .audit_logs
+                    .read()
+                    .map(|g| g.iter().take(limit).cloned().collect())
+                    .unwrap_or_default();
+                RealCoreBackend::emit(&events, CoreEvent::AuditLogsReady(logs)).await;
+                Ok(())
+            }
+            CoreCommand::ListStartup => {
+                let entries = self.startup.read().map(|g| g.clone()).unwrap_or_default();
+                RealCoreBackend::emit(&events, CoreEvent::StartupListReady(entries)).await;
+                Ok(())
+            }
+            CoreCommand::SetStartupEnabled { entry, enabled } => {
+                if let Ok(mut guard) = self.startup.write()
+                    && let Some(item) = guard.iter_mut().find(|s| s.id == entry.id)
+                {
+                    item.enabled = enabled;
+                }
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::StartupUpdated {
+                        id: entry.id,
+                        enabled,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ListInstalledApps => {
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::UninstallerReady {
+                        apps: self.apps.clone(),
+                        remnants: Vec::new(),
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::FindAppRemnants { app_filter } => {
+                let filtered_remnants = if let Some(filter) = app_filter {
+                    let needle = filter.to_ascii_lowercase();
+                    self.remnants
+                        .iter()
+                        .filter(|r| r.app_name.to_ascii_lowercase().contains(&needle))
+                        .cloned()
+                        .collect()
+                } else {
+                    self.remnants.clone()
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::UninstallerReady {
+                        apps: self.apps.clone(),
+                        remnants: filtered_remnants,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::UninstallApp {
+                app_identifier,
+                mode,
+                ..
+            } => {
+                let needle = app_identifier.to_ascii_lowercase();
+                let matching: Vec<&AppRemnant> = self
+                    .remnants
+                    .iter()
+                    .filter(|r| r.app_name.to_ascii_lowercase().contains(&needle))
+                    .collect();
+                let mut freed_bytes = 0u64;
+                let mut outcomes = Vec::new();
+                for r in &matching {
+                    freed_bytes = freed_bytes.saturating_add(r.size_bytes);
+                    outcomes.push(CleanItemOutcome {
+                        item_id: format!("remnant:{}", r.path.to_string_lossy()),
+                        path: r.path.clone(),
+                        size_bytes: r.size_bytes,
+                        outcome: if mode == DeletionMode::DryRun {
+                            "DryRun".to_string()
+                        } else {
+                            "Trashed".to_string()
+                        },
+                        error: None,
+                    });
+                }
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::CleanCompleted(CleanSummary {
+                        session_id: format!("mock-uninstall-{}", Utc::now().timestamp_millis()),
+                        mode,
+                        freed_bytes,
+                        succeeded_count: outcomes.len(),
+                        failed_count: 0,
+                        skipped_count: 0,
+                        outcomes,
+                    }),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::SaveConfig(new_cfg) => {
+                if let Ok(mut guard) = self.config.write() {
+                    *guard = new_cfg.clone();
+                }
+                RealCoreBackend::emit(&events, CoreEvent::ConfigUpdated(new_cfg)).await;
+                Ok(())
+            }
+        }
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.profile.clone()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.config.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.paths.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use broomie_cleaners::dev::docker::{
+        DockerDfBreakdown, build_docker_items, build_podman_items,
+    };
+
+    use super::*;
+
+    #[test]
+    fn compute_scan_totals_deduplicates_docker_and_podman_full_and_granular() {
+        let docker_bd = DockerDfBreakdown {
+            images_bytes: 1_000,
+            containers_bytes: 200,
+            volumes_bytes: 500,
+            build_cache_bytes: 300,
+            other_bytes: 50,
+        };
+        let podman_bd = DockerDfBreakdown {
+            images_bytes: 800,
+            containers_bytes: 100,
+            volumes_bytes: 400,
+            build_cache_bytes: 0,
+            other_bytes: 0,
+        };
+
+        let mut items = build_docker_items(&docker_bd);
+        items.extend(build_podman_items(PathBuf::from("/tmp/podman"), &podman_bd));
+
+        let (total, _selected) = compute_scan_totals(&items);
+        assert_eq!(total, docker_bd.total_bytes() + podman_bd.total_bytes());
+    }
+
+    #[test]
+    fn safe_since_timestamp_clamps_extreme_hours_without_panicking() {
+        let _ = safe_since_timestamp(i64::MAX);
+        let _ = safe_since_timestamp(i64::MIN);
+        let _ = safe_since_timestamp(0);
+    }
+}

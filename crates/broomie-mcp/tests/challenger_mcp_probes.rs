@@ -1,0 +1,462 @@
+use std::future::Future;
+use std::io::Cursor;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use broomie_core::platform::{PlatformProfile, StandardPaths};
+use broomie_core::{
+    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, MockCoreBackend,
+};
+use broomie_mcp::{
+    MAX_JSON_RPC_LINE_BYTES, MCP_PROTOCOL_VERSION, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS,
+    TOOL_SCAN_JUNK, TOOL_SYSTEM_HEALTH, error_codes, handle_json_rpc_line, run_reader_writer,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+fn mock_backend() -> Arc<dyn CoreBackend> {
+    Arc::new(MockCoreBackend::new())
+}
+
+#[tokio::test]
+async fn malformed_json_empty_whitespace_and_non_object_requests() {
+    let backend = mock_backend();
+
+    // 1. Malformed JSON -> -32700 Parse error
+    for raw in ["{broken", r#"{"jsonrpc":"2.0""#, "[,]"] {
+        let resp = handle_json_rpc_line(raw, &backend)
+            .await
+            .expect("malformed JSON must return parse error");
+        let v: Value = serde_json::from_str(&resp).expect("response is valid JSON");
+        assert_eq!(v["error"]["code"], error_codes::PARSE_ERROR);
+        assert_eq!(v["id"], Value::Null);
+    }
+
+    // 2. Empty / whitespace line via handle_json_rpc_line vs run_reader_writer
+    // Direct handle_json_rpc_line receives non-JSON empty string -> Parse error
+    for blank in ["", "   ", "\t\r"] {
+        let resp = handle_json_rpc_line(blank, &backend)
+            .await
+            .expect("empty line to handle_json_rpc_line returns parse error");
+        let v: Value = serde_json::from_str(&resp).expect("valid JSON error");
+        assert_eq!(v["error"]["code"], error_codes::PARSE_ERROR);
+    }
+
+    // Stream server skips empty/whitespace lines without emitting anything
+    let stream_input = "\n   \n\t\n{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}\n   \n";
+    let mut output = Vec::new();
+    run_reader_writer(
+        Cursor::new(stream_input.as_bytes()),
+        &mut output,
+        backend.clone(),
+    )
+    .await
+    .expect("stream should skip blank lines");
+    let text = String::from_utf8(output).expect("utf8");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 1);
+    let pong: Value = serde_json::from_str(lines[0]).expect("pong JSON");
+    assert_eq!(pong["id"], 99);
+    assert_eq!(pong["result"], json!({}));
+
+    // 3. Non-object JSON values & invalid `id` types -> -32600 Invalid Request
+    for non_obj in ["[]", "42", "\"hello\"", "true", "null"] {
+        let resp = handle_json_rpc_line(non_obj, &backend)
+            .await
+            .expect("non-object returns Invalid Request");
+        let v: Value = serde_json::from_str(&resp).expect("valid JSON");
+        assert_eq!(v["error"]["code"], error_codes::INVALID_REQUEST);
+    }
+
+    for bad_id in [
+        r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":[1],"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"notifications/initialized"}"#,
+    ] {
+        let resp = handle_json_rpc_line(bad_id, &backend)
+            .await
+            .expect("bad id type returns Invalid Request");
+        let v: Value = serde_json::from_str(&resp).expect("valid JSON");
+        assert_eq!(v["error"]["code"], error_codes::INVALID_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn notifications_without_id_produce_no_response() {
+    let backend = mock_backend();
+
+    for notif in [
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+        r#"{"jsonrpc":"2.0","method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"broomie_system_health","arguments":{}}}"#,
+    ] {
+        let resp = handle_json_rpc_line(notif, &backend).await;
+        assert!(
+            resp.is_none(),
+            "notification without id `{notif}` must not produce a response, got {resp:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn destructive_tools_and_invalid_arguments_are_rejected() {
+    let backend = mock_backend();
+
+    // Unknown/destructive tool names must be blocked with isError: true
+    for forbidden in [
+        "broomie_clean",
+        "broomie_clean_items",
+        "broomie_reap",
+        "broomie_uninstall",
+        "broomie_shred",
+        "",
+    ] {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": forbidden,
+                "arguments": {}
+            }
+        });
+        let resp_str = handle_json_rpc_line(&req.to_string(), &backend)
+            .await
+            .expect("response");
+        let resp: Value = serde_json::from_str(&resp_str).expect("valid JSON");
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "tool `{forbidden}` must fail"
+        );
+    }
+
+    // Invalid `profile` enum value
+    let bad_profile = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": TOOL_SCAN_JUNK,
+            "arguments": { "profile": "permanent_wipe" }
+        }
+    });
+    let resp: Value = serde_json::from_str(
+        &handle_json_rpc_line(&bad_profile.to_string(), &backend)
+            .await
+            .expect("response"),
+    )
+    .expect("json");
+    assert_eq!(resp["result"]["isError"], true);
+    assert!(
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("Invalid profile"))
+    );
+
+    // Unknown fields rejected (`deny_unknown_fields` / strict argument validation)
+    let extra_arg_scan = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": TOOL_SCAN_JUNK,
+            "arguments": { "profile": "quick", "delete": true }
+        }
+    });
+    let resp_extra: Value = serde_json::from_str(
+        &handle_json_rpc_line(&extra_arg_scan.to_string(), &backend)
+            .await
+            .expect("response"),
+    )
+    .expect("json");
+    assert_eq!(resp_extra["result"]["isError"], true);
+
+    let extra_arg_health = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": TOOL_SYSTEM_HEALTH,
+            "arguments": { "unexpected": 1 }
+        }
+    });
+    let resp_health: Value = serde_json::from_str(
+        &handle_json_rpc_line(&extra_arg_health.to_string(), &backend)
+            .await
+            .expect("response"),
+    )
+    .expect("json");
+    assert_eq!(resp_health["result"]["isError"], true);
+
+    // Invalid `since` window and wrong argument type on `anomalies_only`
+    let bad_since = json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": TOOL_JUNK_REPORT,
+            "arguments": { "since": "99y" }
+        }
+    });
+    let resp_since: Value = serde_json::from_str(
+        &handle_json_rpc_line(&bad_since.to_string(), &backend)
+            .await
+            .expect("response"),
+    )
+    .expect("json");
+    assert_eq!(resp_since["result"]["isError"], true);
+
+    let bad_bool = json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "name": TOOL_LIST_AGENTS,
+            "arguments": { "anomalies_only": "yes" }
+        }
+    });
+    let resp_bool: Value = serde_json::from_str(
+        &handle_json_rpc_line(&bad_bool.to_string(), &backend)
+            .await
+            .expect("response"),
+    )
+    .expect("json");
+    assert_eq!(resp_bool["result"]["isError"], true);
+}
+
+#[tokio::test]
+async fn sequential_multi_message_session_full_handshake_and_all_four_tools() {
+    let backend = mock_backend();
+
+    let session = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": { "name": "challenger", "version": "1.0" }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": TOOL_SYSTEM_HEALTH, "arguments": {} }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": TOOL_SCAN_JUNK, "arguments": { "profile": "dev" } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": TOOL_LIST_AGENTS, "arguments": { "anomalies_only": false } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": TOOL_JUNK_REPORT, "arguments": { "since": "24h" } }
+        })
+        .to_string(),
+    ];
+
+    let input = format!("{}\n", session.join("\n"));
+    let mut output = Vec::new();
+    run_reader_writer(Cursor::new(input.as_bytes()), &mut output, backend)
+        .await
+        .expect("sequential session should succeed");
+
+    let text = String::from_utf8(output).expect("utf8");
+    let responses: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid response JSON line"))
+        .collect();
+
+    // 7 messages sent, 1 notification -> 6 responses expected
+    assert_eq!(responses.len(), 6);
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(
+        responses[0]["result"]["protocolVersion"],
+        MCP_PROTOCOL_VERSION
+    );
+
+    assert_eq!(responses[1]["id"], 2);
+    assert_eq!(
+        responses[1]["result"]["tools"].as_array().map(Vec::len),
+        Some(4)
+    );
+
+    for (idx, expected_id) in [(2, 3), (3, 4), (4, 5), (5, 6)] {
+        assert_eq!(responses[idx]["id"], expected_id);
+        assert_eq!(responses[idx]["result"]["isError"], false);
+        let payload_text = responses[idx]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool content text");
+        let parsed: Value = serde_json::from_str(payload_text).expect("valid JSON tool payload");
+        assert!(parsed.is_object());
+    }
+}
+
+#[tokio::test]
+async fn oversized_frame_and_invalid_utf8_return_parse_error_and_recover() {
+    let backend = mock_backend();
+
+    let oversized = "x".repeat(MAX_JSON_RPC_LINE_BYTES + 128);
+    let mut input = Vec::new();
+    input.extend_from_slice(oversized.as_bytes());
+    input.push(b'\n');
+    input.extend_from_slice(&[0xff, 0xfe, b'\n']);
+    input.extend_from_slice(br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
+    input.push(b'\n');
+
+    let mut output = Vec::new();
+    run_reader_writer(Cursor::new(input), &mut output, backend)
+        .await
+        .expect("stream should recover from oversized and invalid UTF-8 frames");
+
+    let text = String::from_utf8(output).expect("utf8");
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON"))
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["error"]["code"], error_codes::PARSE_ERROR);
+    assert_eq!(lines[1]["error"]["code"], error_codes::PARSE_ERROR);
+    assert_eq!(lines[2]["id"], 7);
+    assert_eq!(lines[2]["result"], json!({}));
+}
+
+struct SlowCancellableBackend {
+    inner: MockCoreBackend,
+}
+
+impl CoreBackend for SlowCancellableBackend {
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BroomieError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            if matches!(cmd, CoreCommand::ScanCleaners { .. }) {
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(BroomieError::Cancelled),
+                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+            }
+            self.inner.execute(cmd, events, cancel).await
+        })
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.inner.profile()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.inner.config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.inner.paths()
+    }
+}
+
+#[tokio::test]
+async fn ping_and_notifications_cancelled_do_not_block_behind_slow_tool_call() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(SlowCancellableBackend {
+        inner: MockCoreBackend::new(),
+    });
+
+    let (client_in, server_in) = tokio::io::duplex(4096);
+    let (server_out, client_out) = tokio::io::duplex(4096);
+
+    let server_handle =
+        tokio::spawn(async move { run_reader_writer(server_in, server_out, backend).await });
+
+    let mut writer = client_in;
+    let mut reader = BufReader::new(client_out);
+
+    // 1. Start slow scan (id: 10)
+    writer
+        .write_all(
+            br#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"broomie_scan_junk","arguments":{"profile":"deep"}}}"#,
+        )
+        .await
+        .expect("write scan");
+    writer.write_all(b"\n").await.expect("nl");
+
+    // 2. Send ping (id: 11) while scan is blocked
+    writer
+        .write_all(br#"{"jsonrpc":"2.0","id":11,"method":"ping"}"#)
+        .await
+        .expect("write ping");
+    writer.write_all(b"\n").await.expect("nl");
+    writer.flush().await.expect("flush");
+
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+        .await
+        .expect("ping must respond immediately without waiting for slow scan")
+        .expect("read ping");
+    let ping_resp: Value = serde_json::from_str(&line).expect("ping json");
+    assert_eq!(ping_resp["id"], 11);
+    assert_eq!(ping_resp["result"], json!({}));
+
+    // 3. Cancel in-flight scan (id: 10)
+    writer
+        .write_all(
+            br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10}}"#,
+        )
+        .await
+        .expect("write cancel");
+    writer.write_all(b"\n").await.expect("nl");
+    writer.flush().await.expect("flush");
+
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+        .await
+        .expect("cancelled scan must finish promptly")
+        .expect("read cancelled scan");
+    let cancel_resp: Value = serde_json::from_str(&line).expect("cancel json");
+    assert_eq!(cancel_resp["id"], 10);
+    assert_eq!(cancel_resp["result"]["isError"], true);
+
+    drop(writer);
+    server_handle
+        .await
+        .expect("join server")
+        .expect("server ok");
+}

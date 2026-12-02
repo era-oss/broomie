@@ -1,0 +1,361 @@
+use std::io::Write;
+use std::sync::Arc;
+
+use broomie_core::cleaners::dev::docker::deduplicate_overlapping_prune_items;
+use broomie_core::cleaners::{CleanItem, CleanerCategory, ProjectActivityStatus, ScanFilter};
+use broomie_core::{
+    CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, ScanProfile, ScanSummary,
+};
+use miette::{IntoDiagnostic, miette};
+
+use crate::cli::{CleanArgs, DevArgs, ScanArgs};
+use crate::commands::{ConfirmPolicy, run_command};
+use crate::output::{format_bytes, truncate, write_json};
+
+pub async fn run_scan(
+    args: ScanArgs,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let profile: ScanProfile = args.profile.into();
+    let events = run_command(
+        backend,
+        CoreCommand::ScanCleaners {
+            profile,
+            filter: None,
+            idle_days_override: None,
+            include_recent_projects: false,
+        },
+    )
+    .await?;
+
+    let summary = extract_scan_summary(events)?;
+    if args.json {
+        return write_json(out, &summary);
+    }
+
+    write_scan_human(out, &summary, "Scan Summary")
+}
+
+pub async fn run_clean(
+    args: CleanArgs,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let mode = if args.dry_run {
+        DeletionMode::DryRun
+    } else if args.shred {
+        DeletionMode::Shred
+    } else if args.permanent {
+        DeletionMode::Permanent
+    } else {
+        DeletionMode::Trash
+    };
+
+    let only_ids: Vec<String> = args
+        .only
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !args.only.is_empty() && only_ids.is_empty() {
+        return Err(miette!(
+            "--only requires at least one non-empty item or cleaner ID"
+        ));
+    }
+
+    let has_only = !only_ids.is_empty();
+    let profile = match args.profile {
+        Some(p) => p.into(),
+        None if has_only => ScanProfile::Deep,
+        None => backend.config().default_profile,
+    };
+
+    let categories_for_explicit_profile =
+        args.profile.map(ScanProfile::from).and_then(|p| match p {
+            ScanProfile::Quick => Some(vec![
+                CleanerCategory::System,
+                CleanerCategory::Browser,
+                CleanerCategory::App,
+                CleanerCategory::Privacy,
+            ]),
+            ScanProfile::Dev => Some(vec![
+                CleanerCategory::DevGlobal,
+                CleanerCategory::DevProject,
+                CleanerCategory::AiAgent,
+            ]),
+            ScanProfile::Deep => None,
+        });
+
+    let filter = if has_only {
+        Some(ScanFilter {
+            categories: categories_for_explicit_profile,
+            only_ids: Some(only_ids),
+            include_elevation_locked: true,
+        })
+    } else {
+        None
+    };
+
+    let scan_events = run_command(
+        backend,
+        CoreCommand::ScanCleaners {
+            profile,
+            filter,
+            idle_days_override: None,
+            include_recent_projects: has_only,
+        },
+    )
+    .await?;
+
+    let scan_summary = extract_scan_summary(scan_events)?;
+    let mut selected_items: Vec<CleanItem> = if has_only {
+        scan_summary.items
+    } else {
+        scan_summary
+            .items
+            .into_iter()
+            .filter(|i| i.selected_by_default)
+            .collect()
+    };
+    deduplicate_overlapping_prune_items(&mut selected_items);
+
+    if mode != DeletionMode::DryRun && !args.yes && !selected_items.is_empty() {
+        let total_bytes: u64 = selected_items
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        let prompt = format!(
+            "Proceed to clean {} item(s) ({}) using {mode:?} mode?",
+            selected_items.len(),
+            format_bytes(total_bytes)
+        );
+        if !confirm.confirm_destructive(&prompt, mode)? {
+            return Err(miette!("clean aborted by user"));
+        }
+    }
+
+    let clean_events = run_command(
+        backend,
+        CoreCommand::CleanItems {
+            items: selected_items,
+            mode,
+            allow_active: false,
+        },
+    )
+    .await?;
+
+    let clean_summary = extract_clean_summary(clean_events)?;
+    if args.json {
+        return write_json(out, &clean_summary);
+    }
+
+    write_clean_human(out, &clean_summary)
+}
+
+pub async fn run_dev(
+    args: DevArgs,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let scan_events = run_command(
+        backend,
+        CoreCommand::ScanCleaners {
+            profile: ScanProfile::Dev,
+            filter: None,
+            idle_days_override: args.idle_days,
+            include_recent_projects: args.all,
+        },
+    )
+    .await?;
+
+    let summary = extract_scan_summary(scan_events)?;
+
+    if !args.clean {
+        if args.json {
+            return write_json(out, &summary);
+        }
+        return write_scan_human(out, &summary, "Developer Cache Scan");
+    }
+
+    let mode = if args.dry_run {
+        DeletionMode::DryRun
+    } else {
+        DeletionMode::Trash
+    };
+
+    let mut selected_items: Vec<CleanItem> = summary
+        .items
+        .into_iter()
+        .filter(|i| i.selected_by_default)
+        .collect();
+    deduplicate_overlapping_prune_items(&mut selected_items);
+
+    if mode != DeletionMode::DryRun && !args.yes && !selected_items.is_empty() {
+        let total_bytes: u64 = selected_items
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        let prompt = format!(
+            "Move {} selected developer cache item(s) ({}) to Trash?",
+            selected_items.len(),
+            format_bytes(total_bytes)
+        );
+        if !confirm.confirm_destructive(&prompt, mode)? {
+            return Err(miette!("dev clean aborted by user"));
+        }
+    }
+
+    let clean_events = run_command(
+        backend,
+        CoreCommand::CleanItems {
+            items: selected_items,
+            mode,
+            allow_active: false,
+        },
+    )
+    .await?;
+
+    let clean_summary = extract_clean_summary(clean_events)?;
+    if args.json {
+        return write_json(out, &clean_summary);
+    }
+
+    write_clean_human(out, &clean_summary)
+}
+
+fn extract_scan_summary(events: Vec<CoreEvent>) -> miette::Result<ScanSummary> {
+    events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::ScanCompleted(summary) => Some(summary),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit ScanCompleted event"))
+}
+
+fn extract_clean_summary(events: Vec<CoreEvent>) -> miette::Result<CleanSummary> {
+    events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::CleanCompleted(summary) => Some(summary),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit CleanCompleted event"))
+}
+
+fn activity_badge(item: &CleanItem) -> String {
+    let mut tags = Vec::new();
+    if let Some(activity) = &item.activity {
+        match activity {
+            ProjectActivityStatus::Stale { idle_days } => tags.push(format!("Stale {idle_days}d")),
+            ProjectActivityStatus::Recent { idle_days } => {
+                tags.push(format!("Recent {idle_days}d"))
+            }
+            ProjectActivityStatus::Active { pids } => tags.push(format!("Active pids={pids:?}")),
+        }
+    }
+    if !item.active_pids.is_empty() {
+        tags.push(format!("Running pids={:?}", item.active_pids));
+    }
+    if item.requires_elevation.is_some() {
+        tags.push("Elevated".to_string());
+    }
+    if tags.is_empty() {
+        "-".to_string()
+    } else {
+        tags.join(", ")
+    }
+}
+
+fn write_scan_human(
+    out: &mut dyn Write,
+    summary: &ScanSummary,
+    heading: &str,
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "{heading} (profile: {:?}, items: {}, total: {}, selected: {}, duration: {}ms)",
+        summary.profile,
+        summary.items.len(),
+        format_bytes(summary.total_bytes),
+        format_bytes(summary.selected_bytes),
+        summary.duration_ms
+    )
+    .into_diagnostic()?;
+
+    if summary.items.is_empty() {
+        writeln!(out, "(no reclaimable items found)").into_diagnostic()?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "{:<3} {:<30} {:<11} {:<8} {:>10}  {:<18}  PATH",
+        "SEL", "ID", "CATEGORY", "RISK", "SIZE", "STATUS"
+    )
+    .into_diagnostic()?;
+
+    for item in &summary.items {
+        let sel = if item.selected_by_default {
+            "[x]"
+        } else {
+            "[ ]"
+        };
+        writeln!(
+            out,
+            "{:<3} {:<30} {:<11} {:<8} {:>10}  {:<18}  {}",
+            sel,
+            truncate(&item.id, 30),
+            format!("{:?}", item.category),
+            format!("{:?}", item.risk),
+            format_bytes(item.size_bytes),
+            truncate(&activity_badge(item), 18),
+            item.path.display()
+        )
+        .into_diagnostic()?;
+    }
+
+    Ok(())
+}
+
+fn write_clean_human(out: &mut dyn Write, summary: &CleanSummary) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Clean Summary (session: {}, mode: {:?}, freed: {}, succeeded: {}, skipped: {}, failed: {})",
+        summary.session_id,
+        summary.mode,
+        format_bytes(summary.freed_bytes),
+        summary.succeeded_count,
+        summary.skipped_count,
+        summary.failed_count
+    )
+    .into_diagnostic()?;
+
+    if summary.outcomes.is_empty() {
+        writeln!(out, "(no items selected for cleaning)").into_diagnostic()?;
+        return Ok(());
+    }
+
+    writeln!(out, "{:<10} {:>10} {:<30} PATH", "OUTCOME", "SIZE", "ID").into_diagnostic()?;
+
+    for o in &summary.outcomes {
+        let err_suffix = o
+            .error
+            .as_deref()
+            .map(|e| format!(" ({e})"))
+            .unwrap_or_default();
+        writeln!(
+            out,
+            "{:<10} {:>10} {:<30} {}{}",
+            o.outcome,
+            format_bytes(o.size_bytes),
+            truncate(&o.item_id, 30),
+            o.path.display(),
+            err_suffix
+        )
+        .into_diagnostic()?;
+    }
+
+    Ok(())
+}

@@ -1,0 +1,16 @@
+/target/
+**/*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+.idea/
+.vscode/
+dist/

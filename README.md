@@ -1,0 +1,53 @@
+# broomie
+
+Cross-platform Rust system & developer-cache cleaner, real-time resource monitor, coding-agent zombie reaper, junk radar, disk/duplicate/uninstaller/startup analyzer, and safe read-only MCP server with a `ratatui` TUI, `clap` CLI, and `anomalyco/rune` desktop GUI readiness.
+
+## Features
+
+- **Cross-Platform Parity**: Linux (Arch/Omarchy, Debian/Ubuntu, Fedora, NixOS, openSUSE, Alpine), macOS, and Windows.
+- **Hybrid Cleaner Engine**: Rust `CleanerModule` trait + declarative TOML rule engine (`rules/browsers/*`, `rules/apps/*`, `rules/agents/*`) with user overrides.
+- **Single-Pass `$HOME` Dev Cache Scanner**: Parallel `jwalk` + `rayon` discovery of `target/`, `node_modules/`, `.venv/`, `build/`, `vendor/`, and more, with 14-day idle staleness classification and active-build protection.
+- **Safety First**: Trash-by-default (`trash` crate), protected path blocklist, symlink-escape guard, active-process guard, SQLite audit log, and per-action privilege elevation (`pkexec`/`sudo`, `osascript`/`sudo`, UAC, or copyable command).
+- **Resource Monitor & Mini-HUD**: Live CPU (total & per-core), RAM/Swap, Network RX/TX, Disk space/I/O, Top Processes, and best-effort temperature/GPU telemetry.
+- **Coding Agent Zombie Reaper**: Process tree grouping by agent harness, CWD/Git branch/port enrichment, 4-state anomaly detection (`Active`, `TrueZombie`, `OrphanedHelper`, `Runaway`), safe parent `SIGCHLD`/kill reaping, tree kill, and self-protection.
+- **Junk Radar**: Live per-process disk-write velocity + SQLite directory growth snapshots (`telemetry.db`) with `table`/`json`/`md` reporting and opt-in background timer.
+- **Extended Analyzer Suite**: Interactive disk tree (`ncdu`-style), large/old file finder, 2-phase BLAKE3 duplicate finder, empty dir & broken symlink hygiene, deep app uninstaller & remnants, and startup manager.
+- **Safe Read-Only MCP Server**: `broomie mcp` over stdio JSON-RPC exposing `broomie_system_health`, `broomie_scan_junk`, `broomie_list_agents`, and `broomie_junk_report`.
+
+## Workspace Crates
+
+| Crate | Layer | Responsibility |
+| :--- | :--- | :--- |
+| `broomie-platform` | Layer 0 | OS/distro/toolchain detection, `StandardPaths`, `ElevationPlan`, process inspection & signaling |
+| `broomie-storage` | Layer 0 | Bundled SQLite (`rusqlite`) audit log and Junk Radar time-series snapshots |
+| `broomie-cleaners` | Layer 1 | `CleanerModule` trait, `CleanerRegistry`, TOML rule engine, system/dev/privacy cleaners |
+| `broomie-monitor` | Layer 1 | Resource telemetry, Coding Agent Reaper, and Junk Radar |
+| `broomie-analyzer` | Layer 1 | Disk space tree, large/old files, BLAKE3 duplicates, remnants, startup entries |
+| `broomie-core` | Layer 2 | UI-agnostic async `CoreCommand`/`CoreEvent` bus, `SafetyGuard`, config & profiles |
+| `broomie-mcp` | Layer 3 | Safe read-only stdio MCP server |
+| `broomie-tui` | Layer 3 | 8-tab `ratatui` TUI with Vim/mouse navigation, command palette, i18n, and themes |
+| `broomie-gui` | Layer 3 | Native GPU desktop UI via `anomalyco/rune` wired to `broomie-core` |
+| `broomie-cli` | Layer 3 | `broomie` binary (default TUI + CLI subcommands + `--json` + `mcp`) |
+
+## Quick Start
+
+```bash
+# Check environment & detected platform capabilities
+cargo run -p broomie-cli -- doctor
+
+# Run formatting, clippy, TOML & typo checks
+mise run check
+
+# Run tests
+cargo test --workspace
+```
+
+## Documentation
+
+- [Architecture Overview](docs/architecture.md)
+- [Safety Model](docs/safety-model.md)
+- [Writing a Cleaner](docs/writing-a-cleaner.md)
+
+## License
+
+Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.

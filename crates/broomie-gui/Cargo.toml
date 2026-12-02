@@ -1,0 +1,34 @@
+[package]
+name = "broomie-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Native GPU desktop UI for broomie built with anomalyco/rune"
+
+[lints]
+workspace = true
+
+[features]
+default = ["rune-ui"]
+rune-ui = ["dep:rune"]
+
+[dependencies]
+broomie-core = { workspace = true }
+rune = { workspace = true, features = [
+  "accessibility",
+  "embedded-fonts",
+  "png",
+], optional = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rune = { workspace = true, features = ["x11"], optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

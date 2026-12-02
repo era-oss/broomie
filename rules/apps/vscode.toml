@@ -1,0 +1,35 @@
+id = "app.vscode"
+name = "VS Code Caches"
+description = "Visual Studio Code cache, CachedData, CachedExtensionVSIXs, and logs"
+category = "App"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["code", "code-oss", "Code", "Code.exe"]
+
+[[targets]]
+label = "VS Code Cache & CachedData"
+paths = [
+  "$XDG_CONFIG_HOME/Code/Cache",
+  "$XDG_CONFIG_HOME/Code/CachedData",
+  "$XDG_CONFIG_HOME/Code/CachedExtensionVSIXs",
+  "$XDG_CONFIG_HOME/Code/Code Cache",
+  "$XDG_CONFIG_HOME/Code/GPUCache",
+  "~/Library/Application Support/Code/Cache",
+  "~/Library/Application Support/Code/CachedData",
+  "~/Library/Application Support/Code/CachedExtensionVSIXs",
+  "~/Library/Caches/com.microsoft.VSCode",
+  "%APPDATA%/Code/Cache",
+  "%APPDATA%/Code/CachedData",
+  "%APPDATA%/Code/CachedExtensionVSIXs",
+  "%APPDATA%/Code/GPUCache",
+]
+risk = "Safe"
+
+[[targets]]
+label = "VS Code Logs"
+paths = [
+  "$XDG_CONFIG_HOME/Code/logs",
+  "~/Library/Application Support/Code/logs",
+  "%APPDATA%/Code/logs",
+]
+risk = "Safe"

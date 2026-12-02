@@ -1,0 +1,28 @@
+[package]
+name = "broomie-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Ratatui 8-tab terminal user interface for broomie"
+
+[lints]
+workspace = true
+
+[dependencies]
+arboard = { workspace = true }
+broomie-core = { workspace = true }
+chrono = { workspace = true }
+crossterm = { workspace = true }
+ratatui = { workspace = true }
+thiserror = { workspace = true }
+throbber-widgets-tui = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tui-input = { workspace = true }
+tui-tree-widget = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

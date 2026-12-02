@@ -1,0 +1,32 @@
+id = "app.cursor"
+name = "Cursor Editor Caches"
+description = "Cursor AI editor Cache, CachedData, GPUCache, and logs"
+category = "App"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["cursor", "Cursor", "Cursor.exe"]
+
+[[targets]]
+label = "Cursor Cache & CachedData"
+paths = [
+  "$XDG_CONFIG_HOME/Cursor/Cache",
+  "$XDG_CONFIG_HOME/Cursor/CachedData",
+  "$XDG_CONFIG_HOME/Cursor/Code Cache",
+  "$XDG_CONFIG_HOME/Cursor/GPUCache",
+  "~/Library/Application Support/Cursor/Cache",
+  "~/Library/Application Support/Cursor/CachedData",
+  "~/Library/Caches/com.todesktop.230313mzl4w4u92",
+  "%APPDATA%/Cursor/Cache",
+  "%APPDATA%/Cursor/CachedData",
+  "%APPDATA%/Cursor/GPUCache",
+]
+risk = "Safe"
+
+[[targets]]
+label = "Cursor Logs"
+paths = [
+  "$XDG_CONFIG_HOME/Cursor/logs",
+  "~/Library/Application Support/Cursor/logs",
+  "%APPDATA%/Cursor/logs",
+]
+risk = "Safe"

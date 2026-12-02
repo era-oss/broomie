@@ -1,0 +1,24 @@
+id = "app.slack"
+name = "Slack Caches"
+description = "Slack Electron HTTP cache, code cache, GPU cache, and logs"
+category = "App"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["slack", "Slack", "slack.exe"]
+
+[[targets]]
+label = "Slack Cache"
+paths = [
+  "$XDG_CONFIG_HOME/Slack/Cache",
+  "$XDG_CONFIG_HOME/Slack/Code Cache",
+  "$XDG_CONFIG_HOME/Slack/GPUCache",
+  "$XDG_CONFIG_HOME/Slack/logs",
+  "~/Library/Application Support/Slack/Cache",
+  "~/Library/Application Support/Slack/Code Cache",
+  "~/Library/Caches/com.tinyspeck.slackmacgap",
+  "%APPDATA%/Slack/Cache",
+  "%APPDATA%/Slack/Code Cache",
+  "%APPDATA%/Slack/GPUCache",
+  "%APPDATA%/Slack/logs",
+]
+risk = "Safe"

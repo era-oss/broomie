@@ -1,0 +1,17 @@
+id = "browser.zen"
+name = "Zen Browser Caches"
+description = "Zen Browser cache2 and startupCache"
+category = "Browser"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["zen", "zen-bin", "zen-browser", "zen.exe", "Zen Browser"]
+
+[[targets]]
+label = "Zen Browser Cache2"
+paths = [
+  "$XDG_CACHE_HOME/zen/*/cache2",
+  "$HOME/.zen/*/startupCache",
+  "~/Library/Caches/zen/Profiles/*/cache2",
+  "%LOCALAPPDATA%/zen/Profiles/*/cache2",
+]
+risk = "Safe"

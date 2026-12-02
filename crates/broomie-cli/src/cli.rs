@@ -1,0 +1,403 @@
+use std::path::PathBuf;
+
+use broomie_core::ScanProfile;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
+
+/// `broomie` — cross-platform system & developer-cache cleaner, resource monitor,
+/// coding-agent zombie reaper, junk radar, analyzer suite, and read-only MCP server.
+#[derive(Debug, Parser)]
+#[command(
+    name = "broomie",
+    version,
+    about = "Cross-platform system/dev cleaner, resource monitor, agent reaper, and junk radar",
+    long_about = None
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+}
+
+/// Top-level CLI subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Inspect detected OS, distro, arch, privilege, package managers, toolchains, and paths
+    Doctor(DoctorArgs),
+    /// Scan for reclaimable caches and junk files without deleting anything
+    Scan(ScanArgs),
+    /// Clean reclaimable items (moves to Trash by default unless --permanent or --shred is set)
+    Clean(CleanArgs),
+    /// Scan and optionally clean developer toolchains and $HOME project build artifacts
+    Dev(DevArgs),
+    /// Analyze disk usage tree and find large/old files
+    Analyze(AnalyzeArgs),
+    /// Find duplicate files (BLAKE3), empty directories, and broken symlinks
+    Dupes(DupesArgs),
+    /// Launch the TUI directly on the live Resource Monitor tab
+    Monitor,
+    /// Inspect or reap coding-agent harness process trees
+    Agents(AgentsArgs),
+    /// Generate a Junk Radar report from recorded telemetry
+    Report(ReportArgs),
+    /// Capture Junk Radar directory snapshots or manage the background timer
+    Radar(RadarArgs),
+    /// List, enable, or disable OS startup apps and user services
+    Startup(StartupArgs),
+    /// List installed apps/remnants or uninstall an application and its leftovers
+    Uninstall(UninstallArgs),
+    /// Run the read-only MCP server over stdio (JSON-RPC 2.0)
+    Mcp,
+    /// Generate shell completion scripts
+    Completions(CompletionsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ProfileArg {
+    Quick,
+    Dev,
+    Deep,
+}
+
+impl From<ProfileArg> for ScanProfile {
+    fn from(value: ProfileArg) -> Self {
+        match value {
+            ProfileArg::Quick => ScanProfile::Quick,
+            ProfileArg::Dev => ScanProfile::Dev,
+            ProfileArg::Deep => ScanProfile::Deep,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct ScanArgs {
+    /// Scan profile scope
+    #[arg(long, value_enum, default_value_t = ProfileArg::Quick)]
+    pub profile: ProfileArg,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CleanArgs {
+    /// Simulate cleaning without modifying files or running destructive commands
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Permanently delete files instead of moving them to Trash
+    #[arg(long, conflicts_with = "shred")]
+    pub permanent: bool,
+    /// Overwrite regular files before permanently deleting them
+    #[arg(long, conflicts_with = "permanent")]
+    pub shred: bool,
+    /// Clean only items matching these item or cleaner IDs (comma-separated or repeated)
+    #[arg(long, value_delimiter = ',')]
+    pub only: Vec<String>,
+    /// Scan profile to use when --only is not specified
+    #[arg(long, value_enum)]
+    pub profile: Option<ProfileArg>,
+    /// Skip interactive confirmation prompt
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DevArgs {
+    /// Idle days threshold before a project artifact is marked [Stale]
+    #[arg(long)]
+    pub idle_days: Option<u64>,
+    /// Include [Recent] projects in addition to [Stale] projects
+    #[arg(long)]
+    pub all: bool,
+    /// Clean selected developer items (Trash by default, or DryRun with --dry-run)
+    #[arg(long)]
+    pub clean: bool,
+    /// Simulate cleaning without deleting any files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip confirmation prompt when --clean is used interactively
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AnalyzeArgs {
+    /// Target directory or file path to analyze (defaults to current working directory)
+    pub path: Option<PathBuf>,
+    /// Maximum number of top entries and large files to display
+    #[arg(long, default_value_t = 20)]
+    pub top: usize,
+    /// Minimum size threshold for large files (e.g., 100M, 1G, 512K)
+    #[arg(long, default_value = "100M", value_parser = parse_human_size)]
+    pub large: u64,
+    /// Optional minimum file age in days
+    #[arg(long)]
+    pub age_days: Option<u64>,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DupesArgs {
+    /// Root path to scan for duplicate files (defaults to current working directory)
+    pub path: Option<PathBuf>,
+    /// Minimum file size to consider for duplicate hashing (e.g., 1M, 512K)
+    #[arg(long, default_value = "1M", value_parser = parse_human_size)]
+    pub min_size: u64,
+    /// Also report empty directories
+    #[arg(long)]
+    pub empty: bool,
+    /// Also report broken symbolic links
+    #[arg(long)]
+    pub broken_symlinks: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentsArgs {
+    #[command(subcommand)]
+    pub command: AgentsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentsSubcommand {
+    /// List detected coding-agent harness trees and their states
+    List {
+        /// Show only anomalous agents (TrueZombie, OrphanedHelper, Runaway)
+        #[arg(long)]
+        anomalies_only: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reap orphaned, zombie, or specified coding-agent processes
+    Reap {
+        /// Optional target PID (reaps all OrphanedHelper processes if omitted)
+        pid: Option<u32>,
+        /// Simulate reaping without sending any OS signals
+        #[arg(long)]
+        dry_run: bool,
+        /// Forcefully terminate (skip graceful SIGTERM wait or force zombie parent kill)
+        #[arg(long)]
+        force: bool,
+        /// Terminate entire descendant process subtree
+        #[arg(long)]
+        tree: bool,
+        /// Allow targeting a PID that is not in the detected coding-agent snapshot
+        #[arg(long)]
+        allow_non_agent: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ReportFormatArg {
+    Table,
+    Json,
+    Md,
+}
+
+#[derive(Debug, Args)]
+pub struct ReportArgs {
+    /// Lookback window (e.g., 24h, 7d, 30d)
+    #[arg(long, default_value = "7d", value_parser = parse_duration_hours)]
+    pub since: i64,
+    /// Output format
+    #[arg(long, value_enum, default_value_t = ReportFormatArg::Table)]
+    pub format: ReportFormatArg,
+}
+
+#[derive(Debug, Args)]
+pub struct RadarArgs {
+    #[command(subcommand)]
+    pub command: RadarSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RadarSubcommand {
+    /// Capture a snapshot of hot directories into telemetry.db
+    Snapshot {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install or uninstall the OS background Junk Radar snapshot timer
+    InstallTimer {
+        /// Snapshot interval in minutes
+        #[arg(long, default_value_t = 60)]
+        interval: u64,
+        /// Uninstall the background timer instead of installing it
+        #[arg(long)]
+        uninstall: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct StartupArgs {
+    #[command(subcommand)]
+    pub command: StartupSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StartupSubcommand {
+    /// List startup applications and user background services
+    List {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable a startup entry by ID
+    Enable {
+        /// Startup entry ID
+        id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable a startup entry by ID
+    Disable {
+        /// Startup entry ID
+        id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct UninstallArgs {
+    /// Application name or identifier to uninstall (lists apps & remnants when omitted)
+    pub app: Option<String>,
+    /// Remove only leftover config/cache/data remnants without uninstalling the package
+    #[arg(long)]
+    pub remnants_only: bool,
+    /// Simulate uninstallation without deleting files or running package uninstallers
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CompletionsArgs {
+    /// Target shell for completion script generation
+    #[arg(value_enum)]
+    pub shell: Shell,
+}
+
+/// Parses human-readable byte sizes such as `1024`, `512K`, `100M`, `1G`, `2GiB`, or `10MB`.
+pub fn parse_human_size(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("size cannot be empty".to_string());
+    }
+
+    let split_idx = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (num_part, unit_part) = trimmed.split_at(split_idx);
+    if num_part.is_empty() {
+        return Err(format!("invalid size '{raw}': missing numeric value"));
+    }
+
+    let value: u64 = num_part
+        .parse()
+        .map_err(|e| format!("invalid size '{raw}': {e}"))?;
+
+    let unit = unit_part.trim().to_ascii_lowercase();
+    let multiplier: u64 = match unit.as_str() {
+        "" | "b" => 1,
+        "k" | "kib" => 1024,
+        "kb" => 1000,
+        "m" | "mib" => 1024 * 1024,
+        "mb" => 1000 * 1000,
+        "g" | "gib" => 1024 * 1024 * 1024,
+        "gb" => 1000 * 1000 * 1000,
+        "t" | "tib" => 1024_u64.pow(4),
+        "tb" => 1000_u64.pow(4),
+        _ => {
+            return Err(format!(
+                "invalid size unit '{unit_part}' in '{raw}'; expected B, K/KiB, M/MiB, G/GiB, or T/TiB"
+            ));
+        }
+    };
+
+    value
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("size '{raw}' overflows u64"))
+}
+
+/// Maximum lookback duration accepted by `--since` (100 years in hours) to avoid chrono overflow.
+pub const MAX_DURATION_HOURS: i64 = 24 * 365 * 100;
+
+/// Parses lookback durations such as `24h`, `7d`, `30d`, or `2w` into whole hours.
+pub fn parse_duration_hours(raw: &str) -> Result<i64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("duration cannot be empty".to_string());
+    }
+
+    let split_idx = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (num_part, unit_part) = trimmed.split_at(split_idx);
+    if num_part.is_empty() {
+        return Err(format!("invalid duration '{raw}': missing numeric value"));
+    }
+
+    let value: i64 = num_part
+        .parse()
+        .map_err(|e| format!("invalid duration '{raw}': {e}"))?;
+    if value <= 0 {
+        return Err(format!("duration '{raw}' must be greater than zero"));
+    }
+
+    let unit = unit_part.trim().to_ascii_lowercase();
+    let hours_per_unit: i64 = match unit.as_str() {
+        "" | "h" | "hr" | "hrs" | "hour" | "hours" => 1,
+        "d" | "day" | "days" => 24,
+        "w" | "wk" | "wks" | "week" | "weeks" => 24 * 7,
+        _ => {
+            return Err(format!(
+                "invalid duration unit '{unit_part}' in '{raw}'; expected h, d, or w (e.g. 24h, 7d, 30d)"
+            ));
+        }
+    };
+
+    let hours = value
+        .checked_mul(hours_per_unit)
+        .ok_or_else(|| format!("duration '{raw}' overflows i64"))?;
+    if hours > MAX_DURATION_HOURS {
+        return Err(format!(
+            "duration '{raw}' exceeds maximum allowed lookback of {MAX_DURATION_HOURS}h (100 years)"
+        ));
+    }
+    Ok(hours)
+}

@@ -1,0 +1,51 @@
+id = "app.jetbrains"
+name = "JetBrains IDEs Caches"
+description = "JetBrains IntelliJ, RustRover, PyCharm, WebStorm, and GoLand caches and logs"
+category = "App"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = [
+  "idea",
+  "rustrover",
+  "pycharm",
+  "webstorm",
+  "goland",
+  "clion",
+  "rider",
+  "datagrip",
+  "phpstorm",
+  "rubymine",
+  "idea64.exe",
+  "rustrover64.exe",
+  "pycharm64.exe",
+  "webstorm64.exe",
+  "goland64.exe",
+  "clion64.exe",
+  "rider64.exe",
+  "datagrip64.exe",
+  "phpstorm64.exe",
+  "rubymine64.exe",
+]
+
+[[targets]]
+label = "JetBrains Caches"
+paths = [
+  "$XDG_CACHE_HOME/JetBrains/*/caches",
+  "$XDG_CACHE_HOME/JetBrains/*/index",
+  "$XDG_CACHE_HOME/JetBrains/*/tmp",
+  "~/Library/Caches/JetBrains/*/caches",
+  "~/Library/Caches/JetBrains/*/index",
+  "~/Library/Caches/JetBrains/*/tmp",
+  "%LOCALAPPDATA%/JetBrains/*/caches",
+  "%LOCALAPPDATA%/JetBrains/*/index",
+]
+risk = "Safe"
+
+[[targets]]
+label = "JetBrains Logs"
+paths = [
+  "$XDG_CACHE_HOME/JetBrains/*/log",
+  "~/Library/Logs/JetBrains/*",
+  "%LOCALAPPDATA%/JetBrains/*/log",
+]
+risk = "Safe"

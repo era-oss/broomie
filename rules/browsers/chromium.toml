@@ -1,0 +1,30 @@
+id = "browser.chromium"
+name = "Chromium Caches"
+description = "Chromium browser cache, code cache, GPU cache, and service worker storage"
+category = "Browser"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["chromium", "chromium-browser", "chromium.exe", "Chromium"]
+
+[[targets]]
+label = "Chromium Cache"
+paths = [
+  "$XDG_CACHE_HOME/chromium/*/Cache",
+  "$XDG_CACHE_HOME/chromium/*/Code Cache",
+  "$XDG_CONFIG_HOME/chromium/*/GPUCache",
+  "~/Library/Caches/Chromium/*/Cache",
+  "~/Library/Application Support/Chromium/*/GPUCache",
+  "%LOCALAPPDATA%/Chromium/User Data/*/Cache",
+  "%LOCALAPPDATA%/Chromium/User Data/*/Code Cache",
+  "%LOCALAPPDATA%/Chromium/User Data/*/GPUCache",
+]
+risk = "Safe"
+
+[[targets]]
+label = "Chromium Service Worker Cache"
+paths = [
+  "$XDG_CONFIG_HOME/chromium/*/Service Worker/CacheStorage",
+  "~/Library/Application Support/Chromium/*/Service Worker/CacheStorage",
+  "%LOCALAPPDATA%/Chromium/User Data/*/Service Worker/CacheStorage",
+]
+risk = "Safe"

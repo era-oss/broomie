@@ -1,0 +1,33 @@
+id = "browser.chrome"
+name = "Google Chrome Caches"
+description = "Google Chrome HTTP cache, code cache, GPU shader cache, and Crashpad reports"
+category = "Browser"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["chrome", "google-chrome", "chrome.exe", "Google Chrome"]
+
+[[targets]]
+label = "Chrome Cache"
+paths = [
+  "$XDG_CACHE_HOME/google-chrome/*/Cache",
+  "$XDG_CACHE_HOME/google-chrome/*/Code Cache",
+  "$XDG_CONFIG_HOME/google-chrome/*/GPUCache",
+  "$XDG_CONFIG_HOME/google-chrome/*/ShaderCache",
+  "~/Library/Caches/Google/Chrome/*/Cache",
+  "~/Library/Caches/Google/Chrome/*/Code Cache",
+  "~/Library/Application Support/Google/Chrome/*/GPUCache",
+  "%LOCALAPPDATA%/Google/Chrome/User Data/*/Cache",
+  "%LOCALAPPDATA%/Google/Chrome/User Data/*/Code Cache",
+  "%LOCALAPPDATA%/Google/Chrome/User Data/*/GPUCache",
+]
+risk = "Safe"
+
+[[targets]]
+label = "Chrome Service Worker & Crashpad"
+paths = [
+  "$XDG_CONFIG_HOME/google-chrome/*/Service Worker/CacheStorage",
+  "$XDG_CONFIG_HOME/google-chrome/Crashpad/completed",
+  "~/Library/Application Support/Google/Chrome/*/Service Worker/CacheStorage",
+  "%LOCALAPPDATA%/Google/Chrome/User Data/*/Service Worker/CacheStorage",
+]
+risk = "Safe"

@@ -1,0 +1,545 @@
+use std::sync::Arc;
+
+use broomie_core::cleaners::CleanItem;
+use broomie_core::monitor::{AgentNode, AgentState, JunkReport, ResourceSnapshot};
+use broomie_core::platform::PlatformProfile;
+use broomie_core::{BroomieError, CoreBackend, CoreCommand, CoreEvent, ScanProfile, ScanSummary};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::McpError;
+use crate::protocol::{CallToolResult, ToolDefinition};
+
+pub const TOOL_SYSTEM_HEALTH: &str = "broomie_system_health";
+pub const TOOL_SCAN_JUNK: &str = "broomie_scan_junk";
+pub const TOOL_LIST_AGENTS: &str = "broomie_list_agents";
+pub const TOOL_JUNK_REPORT: &str = "broomie_junk_report";
+
+/// Returns the 4 read-only MCP tool descriptors for `tools/list`.
+pub fn list_tools() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: TOOL_SYSTEM_HEALTH.to_string(),
+            description: "Inspect detected platform profile, live CPU/RAM/swap/disk/network/temperature telemetry, and threshold-based health alerts (read-only).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: TOOL_SCAN_JUNK.to_string(),
+            description: "Run a read-only scan for reclaimable system, browser, application, developer, and AI-agent caches without deleting any files.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "profile": {
+                        "type": "string",
+                        "enum": ["quick", "dev", "deep"],
+                        "description": "Scan profile scope: 'quick' (system/browser/app/privacy), 'dev' (toolchains/AI/stale projects), or 'deep' (all categories). Defaults to 'quick'."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: TOOL_LIST_AGENTS.to_string(),
+            description: "List detected coding-agent harness process trees and their health classifications (Active, TrueZombie, OrphanedHelper, Runaway) without killing processes.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "anomalies_only": {
+                        "type": "boolean",
+                        "description": "When true, filter output to non-Active anomalies (TrueZombie, OrphanedHelper, Runaway). Defaults to false."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: TOOL_JUNK_REPORT.to_string(),
+            description: "Generate a read-only Junk Radar report showing top disk-writing processes and hot-directory growth over a lookback window.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "since": {
+                        "type": "string",
+                        "enum": ["24h", "7d", "30d"],
+                        "description": "Lookback window for telemetry aggregation ('24h', '7d', or '30d'). Defaults to '7d'."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+    ]
+}
+
+/// Executes a read-only MCP tool by name against `backend`.
+pub async fn call_tool(
+    name: &str,
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+) -> CallToolResult {
+    call_tool_cancellable(name, arguments, backend, CancellationToken::new()).await
+}
+
+/// Executes a read-only MCP tool by name against `backend` with cooperative cancellation.
+pub async fn call_tool_cancellable(
+    name: &str,
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> CallToolResult {
+    if cancel.is_cancelled() {
+        return CallToolResult::err_message("Request cancelled");
+    }
+
+    match name {
+        TOOL_SYSTEM_HEALTH => match handle_system_health(arguments, backend, cancel).await {
+            Ok(res) => res,
+            Err(err) => CallToolResult::err_message(err.to_string()),
+        },
+        TOOL_SCAN_JUNK => match handle_scan_junk(arguments, backend, cancel).await {
+            Ok(res) => res,
+            Err(err) => CallToolResult::err_message(err.to_string()),
+        },
+        TOOL_LIST_AGENTS => match handle_list_agents(arguments, backend, cancel).await {
+            Ok(res) => res,
+            Err(err) => CallToolResult::err_message(err.to_string()),
+        },
+        TOOL_JUNK_REPORT => match handle_junk_report(arguments, backend, cancel).await {
+            Ok(res) => res,
+            Err(err) => CallToolResult::err_message(err.to_string()),
+        },
+        other => CallToolResult::err_message(format!(
+            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}."
+        )),
+    }
+}
+
+async fn run_command(
+    backend: &Arc<dyn CoreBackend>,
+    cmd: CoreCommand,
+    cancel: CancellationToken,
+) -> Result<Vec<CoreEvent>, McpError> {
+    let (tx, mut rx) = mpsc::channel::<CoreEvent>(64);
+
+    let exec_fut = backend.execute(cmd, tx, cancel);
+    let collect_fut = async move {
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        events
+    };
+
+    let (exec_res, events) = tokio::join!(exec_fut, collect_fut);
+    exec_res?;
+    for ev in &events {
+        if let CoreEvent::Error(msg) = ev {
+            return Err(McpError::Core(BroomieError::Other(msg.clone())));
+        }
+    }
+    Ok(events)
+}
+
+#[derive(Debug, Serialize)]
+struct SystemHealthOutput {
+    platform: PlatformProfile,
+    resources: ResourceSnapshot,
+    alerts: Vec<String>,
+}
+
+async fn handle_system_health(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    if !arguments.is_empty() {
+        return Ok(CallToolResult::err_message(
+            "broomie_system_health does not accept arguments",
+        ));
+    }
+
+    let platform_events = run_command(backend, CoreCommand::DetectPlatform, cancel.clone()).await?;
+    let platform = platform_events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::PlatformDetected(profile) => Some(profile),
+            _ => None,
+        })
+        .unwrap_or_else(|| backend.profile());
+
+    let resource_events = run_command(backend, CoreCommand::SampleResources, cancel).await?;
+    let resources = resource_events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::ResourceTick(snap) => Some(snap),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("ResourceTick"))?;
+
+    let alerts = compute_health_alerts(&resources);
+    let output = SystemHealthOutput {
+        platform,
+        resources,
+        alerts,
+    };
+    Ok(CallToolResult::ok_json(&output)?)
+}
+
+fn compute_health_alerts(resources: &ResourceSnapshot) -> Vec<String> {
+    let mut alerts = Vec::new();
+
+    if resources.cpu_total_percent >= 90.0 {
+        alerts.push(format!(
+            "High CPU usage: {:.1}%",
+            resources.cpu_total_percent
+        ));
+    }
+
+    if resources.mem_total_bytes > 0 {
+        let mem_pct = (resources.mem_used_bytes as f64 / resources.mem_total_bytes as f64) * 100.0;
+        if mem_pct >= 90.0 {
+            alerts.push(format!("High memory usage: {mem_pct:.1}%"));
+        }
+    }
+
+    if resources.swap_total_bytes > 0 {
+        let swap_pct =
+            (resources.swap_used_bytes as f64 / resources.swap_total_bytes as f64) * 100.0;
+        if swap_pct >= 80.0 {
+            alerts.push(format!("High swap usage: {swap_pct:.1}%"));
+        }
+    }
+
+    for disk in &resources.disks {
+        if disk.total_bytes > 0 {
+            let free_pct = (disk.available_bytes as f64 / disk.total_bytes as f64) * 100.0;
+            if free_pct < 10.0 {
+                alerts.push(format!(
+                    "Low disk space on {}: {:.1}% free",
+                    disk.mount_point.display(),
+                    free_pct
+                ));
+            }
+        }
+    }
+
+    if let Some(temp) = resources.cpu_temp_celsius
+        && temp >= 85.0
+    {
+        alerts.push(format!("High CPU temperature: {temp:.1}°C"));
+    }
+
+    if let Some(temp) = resources.gpu_temp_celsius
+        && temp >= 85.0
+    {
+        alerts.push(format!("High GPU temperature: {temp:.1}°C"));
+    }
+
+    alerts
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScanJunkArgs {
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ScanJunkOutput {
+    profile: ScanProfile,
+    total_bytes: u64,
+    selected_bytes: u64,
+    duration_ms: u64,
+    item_count: usize,
+    items: Vec<CleanItem>,
+}
+
+async fn handle_scan_junk(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: ScanJunkArgs = match serde_json::from_value(Value::Object(arguments)) {
+        Ok(a) => a,
+        Err(err) => {
+            return Ok(CallToolResult::err_message(format!(
+                "Invalid arguments for {TOOL_SCAN_JUNK}: {err}"
+            )));
+        }
+    };
+
+    let profile = match args.profile.as_deref() {
+        None | Some("quick") => ScanProfile::Quick,
+        Some("dev") => ScanProfile::Dev,
+        Some("deep") => ScanProfile::Deep,
+        Some(other) => {
+            return Ok(CallToolResult::err_message(format!(
+                "Invalid profile '{other}'; expected 'quick', 'dev', or 'deep'"
+            )));
+        }
+    };
+
+    let events = run_command(
+        backend,
+        CoreCommand::ScanCleaners {
+            profile,
+            filter: None,
+            idle_days_override: None,
+            include_recent_projects: false,
+        },
+        cancel,
+    )
+    .await?;
+
+    let summary: ScanSummary = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::ScanCompleted(summary) => Some(summary),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("ScanCompleted"))?;
+
+    let output = ScanJunkOutput {
+        profile: summary.profile,
+        total_bytes: summary.total_bytes,
+        selected_bytes: summary.selected_bytes,
+        duration_ms: summary.duration_ms,
+        item_count: summary.items.len(),
+        items: summary.items,
+    };
+    Ok(CallToolResult::ok_json(&output)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListAgentsArgs {
+    #[serde(default)]
+    anomalies_only: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct ListAgentsOutput {
+    captured_at: Value,
+    anomalies_only: bool,
+    total_agents: usize,
+    active_count: usize,
+    zombie_count: usize,
+    orphan_count: usize,
+    runaway_count: usize,
+    returned_count: usize,
+    roots: Vec<AgentNode>,
+}
+
+async fn handle_list_agents(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: ListAgentsArgs = match serde_json::from_value(Value::Object(arguments)) {
+        Ok(a) => a,
+        Err(err) => {
+            return Ok(CallToolResult::err_message(format!(
+                "Invalid arguments for {TOOL_LIST_AGENTS}: {err}"
+            )));
+        }
+    };
+
+    let anomalies_only = args.anomalies_only.unwrap_or(false);
+    let events = run_command(backend, CoreCommand::ScanAgents, cancel).await?;
+    let snapshot = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::AgentTick(snap) => Some(snap),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("AgentTick"))?;
+
+    let roots = if anomalies_only {
+        filter_anomalous_nodes(snapshot.roots)
+    } else {
+        snapshot.roots
+    };
+
+    let returned_count = count_nodes(&roots);
+    let output = ListAgentsOutput {
+        captured_at: serde_json::to_value(snapshot.captured_at)?,
+        anomalies_only,
+        total_agents: snapshot.total_agents,
+        active_count: snapshot.active_count,
+        zombie_count: snapshot.zombie_count,
+        orphan_count: snapshot.orphan_count,
+        runaway_count: snapshot.runaway_count,
+        returned_count,
+        roots,
+    };
+    Ok(CallToolResult::ok_json(&output)?)
+}
+
+fn filter_anomalous_nodes(nodes: Vec<AgentNode>) -> Vec<AgentNode> {
+    let mut out = Vec::new();
+    for mut node in nodes {
+        let filtered_children = filter_anomalous_nodes(node.children);
+        if node.state != AgentState::Active {
+            node.children = filtered_children;
+            out.push(node);
+        } else {
+            out.extend(filtered_children);
+        }
+    }
+    out
+}
+
+fn count_nodes(nodes: &[AgentNode]) -> usize {
+    nodes.iter().map(|n| 1 + count_nodes(&n.children)).sum()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JunkReportArgs {
+    #[serde(default)]
+    since: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct JunkReportOutput {
+    window: String,
+    since_hours: i64,
+    #[serde(flatten)]
+    report: JunkReport,
+}
+
+async fn handle_junk_report(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: JunkReportArgs = match serde_json::from_value(Value::Object(arguments)) {
+        Ok(a) => a,
+        Err(err) => {
+            return Ok(CallToolResult::err_message(format!(
+                "Invalid arguments for {TOOL_JUNK_REPORT}: {err}"
+            )));
+        }
+    };
+
+    let window = args.since.unwrap_or_else(|| "7d".to_string());
+    let since_hours = match window.as_str() {
+        "24h" => 24,
+        "7d" => 168,
+        "30d" => 720,
+        other => {
+            return Ok(CallToolResult::err_message(format!(
+                "Invalid 'since' window '{other}'; expected '24h', '7d', or '30d'"
+            )));
+        }
+    };
+
+    let events = run_command(
+        backend,
+        CoreCommand::GenerateJunkReport { since_hours },
+        cancel,
+    )
+    .await?;
+    let report = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::JunkReportReady(report) => Some(report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("JunkReportReady"))?;
+
+    let output = JunkReportOutput {
+        window,
+        since_hours,
+        report,
+    };
+    Ok(CallToolResult::ok_json(&output)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use broomie_core::monitor::{AgentRole, DiskStats};
+
+    use super::*;
+
+    fn make_agent(pid: u32, state: AgentState, children: Vec<AgentNode>) -> AgentNode {
+        AgentNode {
+            pid,
+            ppid: Some(1),
+            pgid: Some(pid),
+            harness_id: "claude".to_string(),
+            name: format!("proc-{pid}"),
+            role: AgentRole::Helper,
+            state,
+            reason: "test".to_string(),
+            cwd: None,
+            git_branch: None,
+            is_git_worktree: false,
+            listening_ports: Vec::new(),
+            cpu_percent: 1.0,
+            memory_bytes: 1024,
+            age_secs: 60,
+            children,
+        }
+    }
+
+    #[test]
+    fn filter_anomalous_nodes_promotes_anomalous_children_of_active_parents() {
+        let tree = vec![make_agent(
+            100,
+            AgentState::Active,
+            vec![
+                make_agent(101, AgentState::Active, Vec::new()),
+                make_agent(102, AgentState::TrueZombie, Vec::new()),
+            ],
+        )];
+
+        let filtered = filter_anomalous_nodes(tree);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].pid, 102);
+        assert_eq!(filtered[0].state, AgentState::TrueZombie);
+    }
+
+    #[test]
+    fn compute_health_alerts_flags_thresholds() {
+        let captured_at = serde_json::from_str("\"2026-01-01T00:00:00Z\"").expect("timestamp");
+        let unhealthy = ResourceSnapshot {
+            captured_at,
+            cpu_total_percent: 95.5,
+            cpu_per_core: vec![95.5],
+            load_avg: [4.0, 3.0, 2.0],
+            mem_total_bytes: 1000,
+            mem_used_bytes: 950,
+            mem_available_bytes: 50,
+            swap_total_bytes: 1000,
+            swap_used_bytes: 850,
+            net_rx_bytes_per_sec: 0.0,
+            net_tx_bytes_per_sec: 0.0,
+            net_total_rx_bytes: 0,
+            net_total_tx_bytes: 0,
+            disks: vec![DiskStats {
+                name: "nvme0".to_string(),
+                mount_point: PathBuf::from("/"),
+                total_bytes: 1000,
+                available_bytes: 50,
+                read_bytes_per_sec: 0.0,
+                write_bytes_per_sec: 0.0,
+            }],
+            top_processes: Vec::new(),
+            cpu_temp_celsius: Some(88.0),
+            gpu_temp_celsius: Some(86.0),
+            gpu_usage_percent: None,
+        };
+
+        let alerts = compute_health_alerts(&unhealthy);
+        assert_eq!(alerts.len(), 6);
+    }
+}

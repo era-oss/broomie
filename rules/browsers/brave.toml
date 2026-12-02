@@ -1,0 +1,21 @@
+id = "browser.brave"
+name = "Brave Browser Caches"
+description = "Brave Browser HTTP cache, code cache, and GPU shader cache"
+category = "Browser"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["brave", "brave-browser", "brave.exe", "Brave Browser"]
+
+[[targets]]
+label = "Brave Cache"
+paths = [
+  "$XDG_CACHE_HOME/BraveSoftware/Brave-Browser/*/Cache",
+  "$XDG_CACHE_HOME/BraveSoftware/Brave-Browser/*/Code Cache",
+  "$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser/*/GPUCache",
+  "~/Library/Caches/BraveSoftware/Brave-Browser/*/Cache",
+  "~/Library/Application Support/BraveSoftware/Brave-Browser/*/GPUCache",
+  "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/Cache",
+  "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/Code Cache",
+  "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/GPUCache",
+]
+risk = "Safe"

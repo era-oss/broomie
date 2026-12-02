@@ -1,0 +1,114 @@
+use broomie_platform::StandardPaths;
+use serde::{Deserialize, Serialize};
+
+use crate::error::BroomieError;
+
+/// Preset scan scope for cleaner discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScanProfile {
+    /// Fast scan covering system, browser, app, and privacy caches.
+    Quick,
+    /// Developer-focused scan covering global toolchains, AI agents, and `$HOME` project artifacts.
+    Dev,
+    /// Full scan across all cleaner categories and `$HOME` project artifacts.
+    Deep,
+}
+
+/// Strategy used by [`crate::SafetyGuard`] to clean items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeletionMode {
+    /// Simulate cleaning without mutating any files or running destructive commands.
+    DryRun,
+    /// Move files/directories to the OS Trash (default).
+    Trash,
+    /// Permanently unlink files/directories without using the OS Trash.
+    Permanent,
+    /// Overwrite regular file contents before unlinking.
+    Shred,
+}
+
+/// Color theme preference for the TUI and GUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeKind {
+    Adaptive,
+    Catppuccin,
+    TokyoNight,
+    Gruvbox,
+}
+
+/// User interface localization language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Language {
+    En,
+    Vi,
+}
+
+/// Persistent user configuration loaded from `~/.config/broomie/config.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BroomieConfig {
+    /// Idle days threshold before a dev project artifact directory is classified as `[Stale]`.
+    pub idle_days: u64,
+    /// Glob patterns or path prefixes excluded from scans.
+    pub excludes: Vec<String>,
+    /// Domains preserved during domain-whitelisted browser privacy pruning.
+    pub whitelist_domains: Vec<String>,
+    /// UI color theme.
+    pub theme: ThemeKind,
+    /// UI language.
+    pub lang: Language,
+    /// Default scan profile when none is specified.
+    pub default_profile: ScanProfile,
+    /// CPU threshold (%) above which a coding agent is classified as `Runaway`.
+    pub runaway_cpu_percent: f32,
+    /// Resident memory threshold (MiB) above which a coding agent is classified as `Runaway`.
+    pub runaway_rss_mb: u64,
+    /// Default interval (minutes) for the opt-in Junk Radar background timer.
+    pub radar_interval_minutes: u64,
+}
+
+impl Default for BroomieConfig {
+    fn default() -> Self {
+        Self {
+            idle_days: 14,
+            excludes: Vec::new(),
+            whitelist_domains: Vec::new(),
+            theme: ThemeKind::Adaptive,
+            lang: Language::En,
+            default_profile: ScanProfile::Quick,
+            runaway_cpu_percent: 90.0,
+            runaway_rss_mb: 2048,
+            radar_interval_minutes: 60,
+        }
+    }
+}
+
+impl BroomieConfig {
+    /// Loads configuration from `paths.broomie_config_path()`, or returns defaults if absent.
+    pub fn load_or_default(paths: &StandardPaths) -> Result<Self, BroomieError> {
+        let cfg_path = paths.broomie_config_path();
+        match std::fs::read_to_string(&cfg_path) {
+            Ok(content) => Ok(toml::from_str(&content)?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(BroomieError::Io(err)),
+        }
+    }
+
+    /// Persists this configuration to `paths.broomie_config_path()` atomically via temp file + rename.
+    pub fn save(&self, paths: &StandardPaths) -> Result<(), BroomieError> {
+        use std::io::Write;
+
+        let cfg_path = paths.broomie_config_path();
+        let parent = cfg_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let serialized = toml::to_string_pretty(self)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(serialized.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&cfg_path).map_err(|e| e.error)?;
+        Ok(())
+    }
+}

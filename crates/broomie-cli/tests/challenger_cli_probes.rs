@@ -1,0 +1,245 @@
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+use broomie_core::platform::PlatformProfile;
+use serde_json::Value;
+
+fn broomie_cmd(home: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_broomie"));
+    cmd.env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_STATE_HOME", home.join(".local/state"));
+    cmd
+}
+
+#[test]
+fn doctor_json_emits_pure_json_even_with_trace_logging_and_unwritable_state_dir() {
+    let home = tempfile::tempdir().expect("tempdir");
+
+    // 1. Standard isolated HOME with RUST_LOG=trace
+    let out = broomie_cmd(home.path())
+        .env("RUST_LOG", "trace")
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run broomie doctor --json");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    let parsed: Value =
+        serde_json::from_str(&stdout).expect("stdout must be pure JSON with no log lines");
+    let profile: PlatformProfile =
+        serde_json::from_value(parsed["platform"].clone()).expect("valid PlatformProfile schema");
+    assert!(!profile.arch.is_empty());
+    assert!(!profile.hostname.is_empty());
+
+    // 2. Force log-file fallback to stderr by blocking XDG_STATE_HOME with a regular file
+    let blocked_state = home.path().join("blocked_state_file");
+    std::fs::write(&blocked_state, b"not-a-directory").expect("write blocker");
+    let out_stderr_fallback = Command::new(env!("CARGO_BIN_EXE_broomie"))
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .env("XDG_DATA_HOME", home.path().join(".local/share"))
+        .env("XDG_CACHE_HOME", home.path().join(".cache"))
+        .env("XDG_STATE_HOME", &blocked_state)
+        .env("RUST_LOG", "debug")
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run doctor --json with stderr log fallback");
+    assert!(out_stderr_fallback.status.success());
+    let fallback_stdout = String::from_utf8(out_stderr_fallback.stdout).expect("utf8");
+    let parsed_fallback: Value = serde_json::from_str(&fallback_stdout)
+        .expect("stdout must remain pure JSON even when log file fallback hits stderr");
+    let _: PlatformProfile =
+        serde_json::from_value(parsed_fallback["platform"].clone()).expect("PlatformProfile");
+}
+
+#[test]
+fn non_interactive_clean_without_yes_refuses_permanent_shred_and_trash() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let thumb_dir = home.path().join(".cache/thumbnails");
+    std::fs::create_dir_all(&thumb_dir).expect("create thumb dir");
+    let sample = thumb_dir.join("preserve.png");
+    std::fs::write(&sample, b"precious-bytes").expect("write sample");
+
+    for extra_args in [
+        vec!["clean", "--permanent"],
+        vec!["clean", "--shred"],
+        vec!["clean"],
+        vec!["clean", "--permanent", "--json"],
+    ] {
+        let out = broomie_cmd(home.path())
+            .args(&extra_args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run broomie clean");
+
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for `{extra_args:?}` in non-interactive mode without -y"
+        );
+        assert!(
+            sample.exists(),
+            "file must NOT be deleted by `{extra_args:?}` without -y"
+        );
+        assert_eq!(
+            std::fs::read(&sample).expect("read preserved file"),
+            b"precious-bytes"
+        );
+    }
+}
+
+#[test]
+fn report_since_24h_outputs_valid_json_table_and_markdown() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let cache_dir = home.path().join(".cache");
+    std::fs::create_dir_all(&cache_dir).expect("create cache dir");
+    std::fs::write(cache_dir.join("seed.bin"), vec![7_u8; 4096]).expect("write seed");
+
+    // Capture a real snapshot first so telemetry.db exists and has data
+    let snap_out = broomie_cmd(home.path())
+        .args(["radar", "snapshot", "--json"])
+        .output()
+        .expect("run radar snapshot");
+    assert!(
+        snap_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&snap_out.stderr)
+    );
+    let snap_val: Value =
+        serde_json::from_slice(&snap_out.stdout).expect("snapshot output is pure JSON");
+    assert!(snap_val["snapshot_count"].as_u64().unwrap_or(0) >= 1);
+
+    // 1. --since 24h --format json
+    let json_out = broomie_cmd(home.path())
+        .env("RUST_LOG", "debug")
+        .args(["report", "--since", "24h", "--format", "json"])
+        .output()
+        .expect("run report json");
+    assert!(
+        json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let report_json: Value =
+        serde_json::from_slice(&json_out.stdout).expect("report --format json must be pure JSON");
+    assert!(report_json["generated_at"].as_str().is_some());
+    assert!(report_json["since"].as_str().is_some());
+    assert!(report_json["top_writers"].is_array());
+    assert!(report_json["dir_growth"].is_array());
+    assert!(report_json["total_growth_bytes"].as_i64().is_some());
+
+    // 2. --since 24h --format table
+    let table_out = broomie_cmd(home.path())
+        .args(["report", "--since", "24h", "--format", "table"])
+        .output()
+        .expect("run report table");
+    assert!(table_out.status.success());
+    let table = String::from_utf8(table_out.stdout).expect("utf8 table");
+    assert!(table.contains("Junk Radar Report"));
+    assert!(table.contains("Net Directory Growth:"));
+    assert!(table.contains("== Top Disk Writers =="));
+    assert!(table.contains("== Directory Growth =="));
+
+    // 3. --since 24h --format md
+    let md_out = broomie_cmd(home.path())
+        .args(["report", "--since", "24h", "--format", "md"])
+        .output()
+        .expect("run report md");
+    assert!(md_out.status.success());
+    let md = String::from_utf8(md_out.stdout).expect("utf8 md");
+    assert!(md.contains("# Junk Radar Report"));
+    assert!(md.contains("- **Since:**"));
+    assert!(md.contains("## Top Disk Writers"));
+    assert!(md.contains("## Directory Growth"));
+}
+
+#[test]
+fn non_interactive_dev_clean_and_uninstall_refuse_without_yes() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let proj_dir = home.path().join("myproj");
+    let target_dir = proj_dir.join("target/debug");
+    std::fs::create_dir_all(&target_dir).expect("create target dir");
+    std::fs::write(proj_dir.join("Cargo.toml"), "[package]\nname=\"demo\"\n").expect("manifest");
+    let artifact_file = target_dir.join("demo.bin");
+    std::fs::write(&artifact_file, b"build-bytes").expect("write artifact");
+
+    let dev_out = broomie_cmd(home.path())
+        .args(["dev", "--idle-days", "0", "--all", "--clean"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run dev --clean");
+    assert!(!dev_out.status.success());
+    assert!(
+        artifact_file.exists(),
+        "dev --clean must not delete without -y"
+    );
+
+    let uninst_out = broomie_cmd(home.path())
+        .args(["uninstall", "nonexistent-app"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run uninstall");
+    assert!(!uninst_out.status.success());
+    let stderr = String::from_utf8_lossy(&uninst_out.stderr);
+    assert!(stderr.contains("refusing non-interactive"));
+}
+
+#[test]
+fn mcp_binary_is_strictly_read_only_and_creates_no_db_or_log_files() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let telemetry_db = home.path().join(".local/share/broomie/telemetry.db");
+    let log_file = home.path().join(".local/state/broomie/broomie.log");
+
+    let mut child = broomie_cmd(home.path())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn broomie mcp");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+
+    for req in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"probe","version":"1.0"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"broomie_system_health","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"broomie_system_health","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"broomie_junk_report","arguments":{"since":"24h"}}}"#,
+    ] {
+        writeln!(stdin, "{req}").expect("write mcp req");
+    }
+    stdin.flush().expect("flush");
+    drop(stdin);
+
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    while reader.read_line(&mut line).expect("read stdout") > 0 {
+        lines.push(line.trim().to_string());
+        line.clear();
+    }
+
+    let status = child.wait().expect("wait mcp");
+    assert!(status.success());
+    assert_eq!(lines.len(), 4);
+    for l in &lines {
+        let v: Value = serde_json::from_str(l).expect("valid JSON-RPC line");
+        assert!(v.get("error").is_none(), "unexpected RPC error: {v}");
+    }
+
+    assert!(
+        !telemetry_db.exists(),
+        "broomie mcp must never create telemetry.db on disk"
+    );
+    assert!(
+        !log_file.exists(),
+        "broomie mcp must never create broomie.log on disk"
+    );
+}

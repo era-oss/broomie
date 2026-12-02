@@ -1,0 +1,28 @@
+id = "app.discord"
+name = "Discord Caches"
+description = "Discord Electron HTTP cache, code cache, GPU cache, and logs"
+category = "App"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = [
+  "Discord",
+  "discord",
+  "Discord.exe",
+  "DiscordPTB",
+  "DiscordCanary",
+]
+
+[[targets]]
+label = "Discord Cache"
+paths = [
+  "$XDG_CONFIG_HOME/discord/Cache",
+  "$XDG_CONFIG_HOME/discord/Code Cache",
+  "$XDG_CONFIG_HOME/discord/GPUCache",
+  "~/Library/Application Support/discord/Cache",
+  "~/Library/Application Support/discord/Code Cache",
+  "~/Library/Caches/com.hnc.Discord",
+  "%APPDATA%/discord/Cache",
+  "%APPDATA%/discord/Code Cache",
+  "%APPDATA%/discord/GPUCache",
+]
+risk = "Safe"

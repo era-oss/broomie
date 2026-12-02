@@ -1,0 +1,668 @@
+use std::sync::Arc;
+
+use broomie_core::analyzer::{LargeOldFilter, StartupBackend, StartupEntry};
+use broomie_core::cleaners::{CleanMethod, CleanerCategory};
+use broomie_core::monitor::{AgentState, ReapAction};
+use broomie_core::platform::{
+    DevToolchain, ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PlatformProfile,
+    PrivilegeLevel, ProcessInfo, ProcessStatus, StandardPaths,
+};
+use broomie_core::storage::StorageDb;
+use broomie_core::{
+    BroomieConfig, CoreBackend, CoreCommand, CoreEvent, DeletionMode, Language, MockCoreBackend,
+    RealCoreBackend, ScanProfile, ThemeKind,
+};
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+#[allow(clippy::expect_used)]
+async fn dispatch(backend: &dyn CoreBackend, cmd: CoreCommand) -> Vec<CoreEvent> {
+    let (tx, mut rx) = mpsc::channel(64);
+    let cancel = CancellationToken::new();
+    backend
+        .execute(cmd, tx, cancel)
+        .await
+        .expect("backend command should succeed");
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    events
+}
+
+#[test]
+fn broomie_config_defaults_and_roundtrip() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+
+    let default_cfg = BroomieConfig::load_or_default(&paths).expect("load default");
+    assert_eq!(default_cfg.idle_days, 14);
+    assert_eq!(default_cfg.theme, ThemeKind::Adaptive);
+    assert_eq!(default_cfg.lang, Language::En);
+    assert_eq!(default_cfg.default_profile, ScanProfile::Quick);
+    assert_eq!(default_cfg.runaway_rss_mb, 2048);
+    assert_eq!(default_cfg.radar_interval_minutes, 60);
+
+    let custom = BroomieConfig {
+        idle_days: 30,
+        excludes: vec!["*.keep".to_string()],
+        whitelist_domains: vec!["github.com".to_string()],
+        theme: ThemeKind::Catppuccin,
+        lang: Language::Vi,
+        default_profile: ScanProfile::Dev,
+        runaway_cpu_percent: 85.0,
+        runaway_rss_mb: 4096,
+        radar_interval_minutes: 15,
+    };
+    custom.save(&paths).expect("save config");
+
+    let loaded = BroomieConfig::load_or_default(&paths).expect("reload config");
+    assert_eq!(loaded.idle_days, 30);
+    assert_eq!(loaded.excludes, vec!["*.keep".to_string()]);
+    assert_eq!(loaded.whitelist_domains, vec!["github.com".to_string()]);
+    assert_eq!(loaded.theme, ThemeKind::Catppuccin);
+    assert_eq!(loaded.lang, Language::Vi);
+    assert_eq!(loaded.default_profile, ScanProfile::Dev);
+    assert!((loaded.runaway_cpu_percent - 85.0).abs() < f32::EPSILON);
+    assert_eq!(loaded.runaway_rss_mb, 4096);
+    assert_eq!(loaded.radar_interval_minutes, 15);
+}
+
+#[tokio::test]
+async fn mock_core_backend_executes_all_commands() {
+    let mock = MockCoreBackend::new();
+
+    let evs = dispatch(&mock, CoreCommand::DetectPlatform).await;
+    assert!(matches!(evs.as_slice(), [CoreEvent::PlatformDetected(_)]));
+
+    let scan_evs = dispatch(
+        &mock,
+        CoreCommand::ScanCleaners {
+            profile: ScanProfile::Deep,
+            filter: None,
+            idle_days_override: None,
+            include_recent_projects: true,
+        },
+    )
+    .await;
+    let summary = scan_evs
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::ScanCompleted(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("ScanCompleted emitted");
+    assert!(!summary.items.is_empty());
+
+    let clean_evs = dispatch(
+        &mock,
+        CoreCommand::CleanItems {
+            items: summary.items.clone(),
+            mode: DeletionMode::DryRun,
+            allow_active: false,
+        },
+    )
+    .await;
+    let clean_sum = clean_evs
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::CleanCompleted(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("CleanCompleted emitted");
+    assert_eq!(clean_sum.skipped_count, 1);
+    assert!(clean_sum.succeeded_count >= 1);
+
+    let audit_evs = dispatch(&mock, CoreCommand::ListAuditLogs { limit: 20 }).await;
+    assert!(matches!(
+        audit_evs.as_slice(),
+        [CoreEvent::AuditLogsReady(logs)] if !logs.is_empty()
+    ));
+
+    let res_evs = dispatch(&mock, CoreCommand::SampleResources).await;
+    assert!(matches!(res_evs.as_slice(), [CoreEvent::ResourceTick(_)]));
+
+    let agent_evs = dispatch(&mock, CoreCommand::ScanAgents).await;
+    assert!(matches!(
+        agent_evs.as_slice(),
+        [CoreEvent::AgentTick(snap)] if snap.total_agents >= 3
+    ));
+
+    let reap_evs = dispatch(
+        &mock,
+        CoreCommand::ReapAgents {
+            action: ReapAction::ReapAllOrphans { force: false },
+            dry_run: true,
+        },
+    )
+    .await;
+    assert!(matches!(
+        reap_evs.as_slice(),
+        [CoreEvent::AgentsReaped(rep)] if rep.dry_run
+    ));
+
+    let disk_evs = dispatch(
+        &mock,
+        CoreCommand::ScanDisk {
+            root: mock.paths().home,
+            max_depth: Some(2),
+        },
+    )
+    .await;
+    assert!(matches!(disk_evs.as_slice(), [CoreEvent::DiskTreeReady(_)]));
+
+    let large_evs = dispatch(
+        &mock,
+        CoreCommand::FindLargeOld {
+            root: mock.paths().home,
+            filter: LargeOldFilter {
+                min_size_bytes: 1024,
+                min_age_days: Some(30),
+                top: 10,
+            },
+        },
+    )
+    .await;
+    assert!(matches!(
+        large_evs.as_slice(),
+        [CoreEvent::LargeOldReady(v)] if !v.is_empty()
+    ));
+
+    let dup_evs = dispatch(
+        &mock,
+        CoreCommand::FindDuplicates {
+            root: mock.paths().home,
+            min_size_bytes: 1024,
+            include_empty_broken: true,
+        },
+    )
+    .await;
+    assert!(matches!(
+        dup_evs.as_slice(),
+        [CoreEvent::DuplicatesReady { .. }]
+    ));
+
+    let snap_evs = dispatch(&mock, CoreCommand::TakeJunkSnapshot).await;
+    assert!(matches!(
+        snap_evs.as_slice(),
+        [CoreEvent::JunkSnapshotSaved { count }] if *count > 0
+    ));
+
+    let rep_evs = dispatch(&mock, CoreCommand::GenerateJunkReport { since_hours: 24 }).await;
+    assert!(matches!(
+        rep_evs.as_slice(),
+        [CoreEvent::JunkReportReady(_)]
+    ));
+
+    let timer_on = dispatch(
+        &mock,
+        CoreCommand::InstallRadarTimer {
+            interval_minutes: 30,
+        },
+    )
+    .await;
+    assert!(matches!(
+        timer_on.as_slice(),
+        [CoreEvent::RadarTimerUpdated(t)] if t.installed
+    ));
+
+    let timer_off = dispatch(&mock, CoreCommand::UninstallRadarTimer).await;
+    assert!(matches!(
+        timer_off.as_slice(),
+        [CoreEvent::RadarTimerUpdated(t)] if !t.installed
+    ));
+
+    let startup_evs = dispatch(&mock, CoreCommand::ListStartup).await;
+    let first_startup = match startup_evs.as_slice() {
+        [CoreEvent::StartupListReady(list)] => list[0].clone(),
+        _ => panic!("expected StartupListReady"),
+    };
+    let toggled = dispatch(
+        &mock,
+        CoreCommand::SetStartupEnabled {
+            entry: first_startup,
+            enabled: false,
+        },
+    )
+    .await;
+    assert!(matches!(
+        toggled.as_slice(),
+        [CoreEvent::StartupUpdated { enabled: false, .. }]
+    ));
+
+    let rem_evs = dispatch(
+        &mock,
+        CoreCommand::FindAppRemnants {
+            app_filter: Some("old-editor".to_string()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        rem_evs.as_slice(),
+        [CoreEvent::UninstallerReady { remnants, .. }] if remnants.len() == 1
+    ));
+
+    let uninst_evs = dispatch(
+        &mock,
+        CoreCommand::UninstallApp {
+            app_identifier: "old-editor".to_string(),
+            remnants_only: true,
+            mode: DeletionMode::DryRun,
+        },
+    )
+    .await;
+    assert!(matches!(
+        uninst_evs.as_slice(),
+        [CoreEvent::CleanCompleted(s)] if s.succeeded_count == 1
+    ));
+
+    let mut cfg = mock.config();
+    cfg.lang = Language::Vi;
+    let cfg_evs = dispatch(&mock, CoreCommand::SaveConfig(cfg)).await;
+    assert!(matches!(
+        cfg_evs.as_slice(),
+        [CoreEvent::ConfigUpdated(c)] if c.lang == Language::Vi
+    ));
+    assert_eq!(mock.config().lang, Language::Vi);
+}
+
+#[tokio::test]
+async fn real_core_backend_isolated_end_to_end_flows() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let proj_dir = home.join("Projects/stale-rust");
+    let target_dir = proj_dir.join("target");
+    std::fs::create_dir_all(&target_dir).expect("mkdir target");
+    std::fs::write(proj_dir.join("Cargo.toml"), "[package]\nname = \"stale\"\n")
+        .expect("write cargo");
+    std::fs::write(target_dir.join("artifact.rlib"), vec![7_u8; 4096]).expect("write artifact");
+
+    // Duplicate files & large file in home/Downloads
+    let downloads = home.join("Downloads");
+    std::fs::create_dir_all(&downloads).expect("mkdir downloads");
+    std::fs::write(downloads.join("dup1.bin"), vec![9_u8; 2048]).expect("dup1");
+    std::fs::write(downloads.join("dup2.bin"), vec![9_u8; 2048]).expect("dup2");
+
+    // Startup autostart entry
+    let autostart_dir = home.join(".config/autostart");
+    std::fs::create_dir_all(&autostart_dir).expect("mkdir autostart");
+    let desktop_file = autostart_dir.join("demo.desktop");
+    std::fs::write(
+        &desktop_file,
+        "[Desktop Entry]\nType=Application\nName=DemoApp\nExec=/usr/bin/demo\nHidden=false\n",
+    )
+    .expect("write desktop");
+
+    // App remnant directory
+    let remnant_dir = home.join(".config/GhostApp");
+    std::fs::create_dir_all(&remnant_dir).expect("mkdir remnant");
+    std::fs::write(remnant_dir.join("settings.json"), b"{}").expect("write remnant");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let profile = PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "real-test".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: vec![DevToolchain::Rust],
+        elevation_tools: vec![ElevationTool::Sudo],
+    };
+
+    // MockProcessBackend with a coding agent orphan so ScanAgents/ReapAgents are deterministic
+    let procs = vec![
+        ProcessInfo {
+            pid: 1,
+            ppid: None,
+            pgid: Some(1),
+            name: "systemd".to_string(),
+            cmd: vec!["systemd".to_string()],
+            exe: None,
+            cwd: None,
+            status: ProcessStatus::Sleeping,
+            cpu_percent: 0.0,
+            memory_bytes: 1024,
+            written_bytes: 0,
+            start_time_secs: 1,
+            run_time_secs: 1000,
+            listening_ports: Vec::new(),
+        },
+        ProcessInfo {
+            pid: 7001,
+            ppid: Some(1),
+            pgid: Some(7001),
+            name: "mcp-server".to_string(),
+            cmd: vec!["mcp-server".to_string(), "git".to_string()],
+            exe: None,
+            cwd: Some(proj_dir.clone()),
+            status: ProcessStatus::Sleeping,
+            cpu_percent: 0.2,
+            memory_bytes: 10_000_000,
+            written_bytes: 0,
+            start_time_secs: 10,
+            run_time_secs: 500,
+            listening_ports: Vec::new(),
+        },
+    ];
+    let mock_proc = Arc::new(MockProcessBackend::new(procs, 9999));
+
+    let db = StorageDb::open_in_memory().expect("in-memory db");
+    let backend =
+        RealCoreBackend::with_context(profile, paths.clone(), BroomieConfig::default(), Some(db))
+            .expect("backend init")
+            .with_process_backends(mock_proc.clone(), mock_proc);
+
+    // 1. DetectPlatform + SaveConfig
+    let plat_evs = dispatch(&backend, CoreCommand::DetectPlatform).await;
+    assert!(matches!(
+        plat_evs.as_slice(),
+        [CoreEvent::PlatformDetected(_)]
+    ));
+
+    let mut cfg = backend.config();
+    cfg.idle_days = 10;
+    let cfg_evs = dispatch(&backend, CoreCommand::SaveConfig(cfg)).await;
+    assert!(matches!(cfg_evs.as_slice(), [CoreEvent::ConfigUpdated(_)]));
+    assert!(paths.broomie_config_path().is_file());
+
+    // 2. ScanCleaners (Dev) finds target/ inside temp home
+    let scan_evs = dispatch(
+        &backend,
+        CoreCommand::ScanCleaners {
+            profile: ScanProfile::Dev,
+            filter: None,
+            idle_days_override: Some(0),
+            include_recent_projects: true,
+        },
+    )
+    .await;
+    let scan_sum = scan_evs
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::ScanCompleted(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("ScanCompleted");
+    let target_item = scan_sum
+        .items
+        .iter()
+        .find(|i| i.category == CleanerCategory::DevProject && i.path == target_dir)
+        .cloned()
+        .expect("HomeProjectScanner should find synthetic target/");
+
+    // 3. CleanItems DryRun then Permanent + audit check
+    let dry_evs = dispatch(
+        &backend,
+        CoreCommand::CleanItems {
+            items: vec![target_item.clone()],
+            mode: DeletionMode::DryRun,
+            allow_active: false,
+        },
+    )
+    .await;
+    assert!(matches!(
+        dry_evs.last(),
+        Some(CoreEvent::CleanCompleted(s)) if s.succeeded_count == 1
+    ));
+    assert!(target_dir.exists());
+
+    let clean_evs = dispatch(
+        &backend,
+        CoreCommand::CleanItems {
+            items: vec![target_item.clone()],
+            mode: DeletionMode::Permanent,
+            allow_active: false,
+        },
+    )
+    .await;
+    assert!(matches!(
+        clean_evs.last(),
+        Some(CoreEvent::CleanCompleted(s)) if s.succeeded_count == 1
+    ));
+    assert!(!target_dir.exists());
+
+    // RecordElevatedAudit + ListAuditLogs
+    dispatch(
+        &backend,
+        CoreCommand::RecordElevatedAudit {
+            item: target_item,
+            outcome: "Deleted".to_string(),
+            error: None,
+        },
+    )
+    .await;
+    let audit_evs = dispatch(&backend, CoreCommand::ListAuditLogs { limit: 10 }).await;
+    let logs = match audit_evs.as_slice() {
+        [CoreEvent::AuditLogsReady(l)] => l,
+        _ => panic!("expected AuditLogsReady"),
+    };
+    assert_eq!(logs.len(), 3);
+
+    // 4. Analyzer commands: ScanDisk, FindLargeOld, FindDuplicates
+    let disk_evs = dispatch(
+        &backend,
+        CoreCommand::ScanDisk {
+            root: downloads.clone(),
+            max_depth: Some(2),
+        },
+    )
+    .await;
+    assert!(matches!(
+        disk_evs.as_slice(),
+        [CoreEvent::DiskTreeReady(node)] if node.file_count == 2
+    ));
+
+    let large_evs = dispatch(
+        &backend,
+        CoreCommand::FindLargeOld {
+            root: downloads.clone(),
+            filter: LargeOldFilter {
+                min_size_bytes: 1000,
+                min_age_days: None,
+                top: 5,
+            },
+        },
+    )
+    .await;
+    assert!(matches!(
+        large_evs.as_slice(),
+        [CoreEvent::LargeOldReady(list)] if list.len() == 2
+    ));
+
+    let dup_evs = dispatch(
+        &backend,
+        CoreCommand::FindDuplicates {
+            root: downloads,
+            min_size_bytes: 1000,
+            include_empty_broken: true,
+        },
+    )
+    .await;
+    assert!(matches!(
+        dup_evs.as_slice(),
+        [CoreEvent::DuplicatesReady { duplicates, .. }] if duplicates.groups.len() == 1
+    ));
+
+    // 5. Junk Radar snapshot + report (ensure a hot cache dir exists in isolated home)
+    let paths_cache = home.join(".cache/broomie");
+    std::fs::create_dir_all(&paths_cache).expect("mkdir cache");
+    std::fs::write(paths_cache.join("hot.log"), vec![1_u8; 512]).expect("write hot.log");
+    let snap_evs = dispatch(&backend, CoreCommand::TakeJunkSnapshot).await;
+    assert!(matches!(
+        snap_evs.as_slice(),
+        [CoreEvent::JunkSnapshotSaved { count }] if *count >= 1
+    ));
+    let jrep_evs = dispatch(
+        &backend,
+        CoreCommand::GenerateJunkReport { since_hours: 24 },
+    )
+    .await;
+    assert!(matches!(
+        jrep_evs.as_slice(),
+        [CoreEvent::JunkReportReady(_)]
+    ));
+
+    // 6. Startup list & toggle
+    let st_evs = dispatch(&backend, CoreCommand::ListStartup).await;
+    let entries = match st_evs.as_slice() {
+        [CoreEvent::StartupListReady(v)] => v.clone(),
+        _ => panic!("expected StartupListReady"),
+    };
+    let demo_entry: StartupEntry = entries
+        .into_iter()
+        .find(|e| e.id == "demo" && e.backend == StartupBackend::XdgAutostart)
+        .expect("demo.desktop listed");
+    assert!(demo_entry.enabled);
+    dispatch(
+        &backend,
+        CoreCommand::SetStartupEnabled {
+            entry: demo_entry,
+            enabled: false,
+        },
+    )
+    .await;
+    let desktop_after = std::fs::read_to_string(&desktop_file).expect("read desktop");
+    assert!(desktop_after.contains("Hidden=true"));
+
+    // 7. Uninstaller remnant scan & cleanup (DryRun then Permanent)
+    let rem_evs = dispatch(
+        &backend,
+        CoreCommand::FindAppRemnants {
+            app_filter: Some("GhostApp".to_string()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        rem_evs.as_slice(),
+        [CoreEvent::UninstallerReady { remnants, .. }] if remnants.len() == 1
+    ));
+
+    let uninst_dry = dispatch(
+        &backend,
+        CoreCommand::UninstallApp {
+            app_identifier: "GhostApp".to_string(),
+            remnants_only: true,
+            mode: DeletionMode::DryRun,
+        },
+    )
+    .await;
+    assert!(matches!(
+        uninst_dry.last(),
+        Some(CoreEvent::CleanCompleted(s)) if s.succeeded_count == 1
+    ));
+    assert!(remnant_dir.exists());
+
+    let uninst_real = dispatch(
+        &backend,
+        CoreCommand::UninstallApp {
+            app_identifier: "GhostApp".to_string(),
+            remnants_only: true,
+            mode: DeletionMode::Permanent,
+        },
+    )
+    .await;
+    assert!(matches!(
+        uninst_real.last(),
+        Some(CoreEvent::CleanCompleted(s)) if s.succeeded_count == 1
+    ));
+    assert!(!remnant_dir.exists());
+
+    // 8. Agents scan & reap via MockProcessBackend
+    let agent_evs = dispatch(&backend, CoreCommand::ScanAgents).await;
+    let agent_snap = match agent_evs.as_slice() {
+        [CoreEvent::AgentTick(s)] => s.clone(),
+        _ => panic!("expected AgentTick"),
+    };
+    assert_eq!(agent_snap.orphan_count, 1);
+    assert_eq!(agent_snap.roots[0].state, AgentState::OrphanedHelper);
+
+    let reap_evs = dispatch(
+        &backend,
+        CoreCommand::ReapAgents {
+            action: ReapAction::ReapAllOrphans { force: false },
+            dry_run: false,
+        },
+    )
+    .await;
+    assert!(matches!(
+        reap_evs.as_slice(),
+        [CoreEvent::AgentsReaped(rep)] if rep.reaped_pids == vec![7001]
+    ));
+
+    // 9. SampleResources via dedicated monitor thread
+    let res_evs = dispatch(&backend, CoreCommand::SampleResources).await;
+    assert!(matches!(
+        res_evs.as_slice(),
+        [CoreEvent::ResourceTick(r)] if r.mem_total_bytes > 0
+    ));
+
+    // Clean up unused method check
+    let _ = CleanMethod::FileDelete;
+}
+
+#[tokio::test]
+async fn read_only_backend_and_extreme_since_hours_are_safe() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let paths = StandardPaths::for_home(home);
+    let db_path = paths.broomie_telemetry_db();
+
+    // Seed DB first, then reopen strictly read-only
+    {
+        let rw = StorageDb::open(&db_path).expect("open rw");
+        rw.record_audit(&broomie_core::storage::AuditRecord {
+            id: None,
+            session_id: "seed".to_string(),
+            timestamp: chrono::Utc::now(),
+            cleaner_id: "test".to_string(),
+            path: "/tmp/a".to_string(),
+            size_bytes: 10,
+            deletion_mode: "DryRun".to_string(),
+            risk_level: "Safe".to_string(),
+            outcome: "DryRun".to_string(),
+            error_msg: None,
+        })
+        .expect("seed");
+    }
+
+    let ro_db = StorageDb::open_read_only(&db_path)
+        .expect("open ro")
+        .expect("db exists");
+    let profile = PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "ro-test".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: Vec::new(),
+    };
+    let backend =
+        RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), Some(ro_db))
+            .expect("backend")
+            .with_read_only(true);
+
+    // Extreme since_hours must not panic
+    let rep_evs = dispatch(
+        &backend,
+        CoreCommand::GenerateJunkReport {
+            since_hours: i64::MAX,
+        },
+    )
+    .await;
+    assert!(matches!(
+        rep_evs.as_slice(),
+        [CoreEvent::JunkReportReady(_)]
+    ));
+
+    // SampleResources twice in read-only mode must succeed without writing process samples
+    let _ = dispatch(&backend, CoreCommand::SampleResources).await;
+    let _ = dispatch(&backend, CoreCommand::SampleResources).await;
+}

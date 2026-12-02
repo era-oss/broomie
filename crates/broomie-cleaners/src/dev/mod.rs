@@ -1,0 +1,268 @@
+pub mod ai_dev;
+pub mod docker;
+pub mod go;
+pub mod jvm_mobile;
+pub mod nodejs;
+pub mod other_langs;
+pub mod project_scan;
+pub mod python;
+pub mod rust;
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use tokio_util::sync::CancellationToken;
+
+use crate::error::CleanerError;
+use crate::fs_util::{
+    emit_progress, expand_glob_path_with_cancel, is_excluded, list_processes_blocking_safe,
+    make_item_id, matching_process_pids, measure_path, run_blocking_scan,
+};
+use crate::traits::{CleanItem, CleanMethod, CleanerCategory, RiskLevel, ScanContext};
+
+pub use ai_dev::AiDevCleaner;
+pub use docker::DockerDevCleaner;
+pub use go::GoDevCleaner;
+pub use jvm_mobile::JvmMobileDevCleaner;
+pub use nodejs::NodeDevCleaner;
+pub use other_langs::OtherLangsDevCleaner;
+pub use project_scan::HomeProjectScanner;
+pub use python::PythonDevCleaner;
+pub use rust::RustDevCleaner;
+
+pub(crate) struct DevTargetSpec<'a> {
+    pub label: &'a str,
+    pub env_overrides: &'a [(&'a str, &'a str)],
+    pub templates: &'a [&'a str],
+    pub risk: RiskLevel,
+    pub notes: Option<&'a str>,
+}
+
+struct OwnedDevTarget {
+    label: String,
+    env_overrides: Vec<(String, String)>,
+    templates: Vec<String>,
+    risk: RiskLevel,
+    notes: Option<String>,
+}
+
+fn resolve_env_override_paths(var_name: &str, subpath: &str, home: &Path) -> Vec<PathBuf> {
+    let Some(raw) = std::env::var_os(var_name) else {
+        return Vec::new();
+    };
+    let real_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    resolve_env_override_paths_from_raw(&raw, subpath, home, real_home.as_deref())
+}
+
+fn resolve_env_override_paths_from_raw(
+    raw: &std::ffi::OsStr,
+    subpath: &str,
+    home: &Path,
+    real_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let is_real_home = real_home == Some(home);
+
+    let mut out = Vec::new();
+    for base in std::env::split_paths(raw) {
+        if base.as_os_str().is_empty() || !base.is_absolute() {
+            continue;
+        }
+        // In isolated StandardPaths::for_home(tmp) tests, ignore host env vars outside `tmp`.
+        if !is_real_home && !base.starts_with(home) {
+            continue;
+        }
+        let target = if subpath.is_empty() {
+            base
+        } else {
+            base.join(subpath)
+        };
+        if std::fs::symlink_metadata(&target).is_ok() {
+            out.push(target);
+        }
+    }
+    out
+}
+
+pub(crate) async fn scan_dev_targets(
+    cleaner_id: &str,
+    category: CleanerCategory,
+    process_names: &[&str],
+    specs: &[DevTargetSpec<'_>],
+    ctx: &ScanContext<'_>,
+    cancel: &CancellationToken,
+) -> Result<Vec<CleanItem>, CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+
+    let active_pids = if process_names.is_empty() {
+        Vec::new()
+    } else {
+        let procs = list_processes_blocking_safe(ctx.inspector)?;
+        let names: Vec<String> = process_names.iter().map(|s| (*s).to_string()).collect();
+        matching_process_pids(&procs, &names)
+    };
+
+    let cleaner_id_owned = cleaner_id.to_string();
+    let owned_specs: Vec<OwnedDevTarget> = specs
+        .iter()
+        .map(|s| OwnedDevTarget {
+            label: s.label.to_string(),
+            env_overrides: s
+                .env_overrides
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            templates: s.templates.iter().map(|t| (*t).to_string()).collect(),
+            risk: s.risk,
+            notes: s.notes.map(str::to_string),
+        })
+        .collect();
+    let paths = ctx.paths.clone();
+    let excludes = ctx.excludes.to_vec();
+    let cancel_bg = cancel.clone();
+
+    let (items, total_files, total_bytes) = run_blocking_scan(move || {
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        let mut total_files = 0u64;
+        let mut total_bytes = 0u64;
+
+        for spec in &owned_specs {
+            if cancel_bg.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+
+            let mut candidate_roots: Vec<PathBuf> = Vec::new();
+            for (var_name, subpath) in &spec.env_overrides {
+                candidate_roots.extend(resolve_env_override_paths(var_name, subpath, &paths.home));
+            }
+            for template in &spec.templates {
+                let Some(expanded) = paths.expand_template(template) else {
+                    continue;
+                };
+                candidate_roots.extend(expand_glob_path_with_cancel(&expanded, &cancel_bg)?);
+            }
+
+            for path in candidate_roots {
+                if cancel_bg.is_cancelled() {
+                    return Err(CleanerError::Cancelled);
+                }
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                if is_excluded(&path, &excludes) {
+                    continue;
+                }
+
+                let (size_bytes, file_count) = measure_path(&path, &cancel_bg)?;
+                if size_bytes == 0 && file_count == 0 {
+                    continue;
+                }
+
+                total_files = total_files.saturating_add(file_count);
+                total_bytes = total_bytes.saturating_add(size_bytes);
+
+                let selected_by_default = active_pids.is_empty() && spec.risk == RiskLevel::Safe;
+                let mut notes = spec.notes.clone();
+                if !active_pids.is_empty() {
+                    let guard_note = format!(
+                        "Active process guard: {} running process(es) detected",
+                        active_pids.len()
+                    );
+                    notes = Some(match notes {
+                        Some(existing) => format!("{existing}; {guard_note}"),
+                        None => guard_note,
+                    });
+                }
+
+                let allowed_root = path.parent().map(PathBuf::from);
+                items.push(CleanItem {
+                    id: make_item_id(&cleaner_id_owned, &path.to_string_lossy()),
+                    cleaner_id: cleaner_id_owned.clone(),
+                    label: spec.label.clone(),
+                    path,
+                    allowed_root,
+                    size_bytes,
+                    file_count,
+                    category,
+                    risk: spec.risk,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default,
+                    requires_elevation: None,
+                    active_pids: active_pids.clone(),
+                    activity: None,
+                    notes,
+                });
+            }
+        }
+
+        Ok((items, total_files, total_bytes))
+    })
+    .await?;
+
+    if total_files > 0 || total_bytes > 0 {
+        emit_progress(ctx, cleaner_id, total_files, total_bytes);
+    }
+
+    Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    use super::resolve_env_override_paths_from_raw;
+
+    #[test]
+    fn env_override_resolves_real_home_or_test_subpaths() {
+        let tmp = TempDir::new().expect("tempdir");
+        let custom_cargo = tmp.path().join("custom-cargo");
+        std::fs::create_dir_all(custom_cargo.join("registry/cache")).expect("mkdir");
+
+        // Under test home: accepted
+        let resolved = resolve_env_override_paths_from_raw(
+            custom_cargo.as_os_str(),
+            "registry/cache",
+            tmp.path(),
+            Some(Path::new("/different/real/home")),
+        );
+        assert_eq!(resolved, vec![custom_cargo.join("registry/cache")]);
+
+        // Outside test home when home != real_home: ignored for test isolation
+        let external = TempDir::new().expect("external");
+        std::fs::create_dir_all(external.path().join("registry/cache")).expect("mkdir");
+        let ignored = resolve_env_override_paths_from_raw(
+            external.path().as_os_str(),
+            "registry/cache",
+            tmp.path(),
+            Some(Path::new("/different/real/home")),
+        );
+        assert!(ignored.is_empty());
+
+        // Outside home when home == real_home: accepted
+        let accepted = resolve_env_override_paths_from_raw(
+            external.path().as_os_str(),
+            "registry/cache",
+            tmp.path(),
+            Some(tmp.path()),
+        );
+        assert_eq!(accepted, vec![external.path().join("registry/cache")]);
+
+        // Multi-path list (e.g. CONDA_PKGS_DIRS)
+        let joined = std::env::join_paths([
+            custom_cargo.join("registry/cache"),
+            external.path().join("registry/cache"),
+        ])
+        .unwrap_or_else(|_| OsString::new());
+        let multi = resolve_env_override_paths_from_raw(&joined, "", tmp.path(), Some(tmp.path()));
+        assert_eq!(multi.len(), 2);
+    }
+}

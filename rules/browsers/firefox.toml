@@ -1,0 +1,28 @@
+id = "browser.firefox"
+name = "Firefox Caches"
+description = "Firefox cache2, startupCache, and shader caches"
+category = "Browser"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["firefox", "firefox-esr", "firefox.exe", "Firefox"]
+
+[[targets]]
+label = "Firefox Cache2"
+paths = [
+  "$XDG_CACHE_HOME/mozilla/firefox/*/cache2",
+  "$HOME/.mozilla/firefox/*/startupCache",
+  "~/Library/Caches/Firefox/Profiles/*/cache2",
+  "~/Library/Caches/Firefox/Profiles/*/startupCache",
+  "%LOCALAPPDATA%/Mozilla/Firefox/Profiles/*/cache2",
+  "%LOCALAPPDATA%/Mozilla/Firefox/Profiles/*/startupCache",
+]
+risk = "Safe"
+
+[[targets]]
+label = "Firefox Crash Reports"
+paths = [
+  "$HOME/.mozilla/firefox/Crash Reports/pending",
+  "~/Library/Application Support/Firefox/Crash Reports/pending",
+  "%APPDATA%/Mozilla/Firefox/Crash Reports/pending",
+]
+risk = "Safe"

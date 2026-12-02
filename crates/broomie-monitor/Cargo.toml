@@ -1,0 +1,28 @@
+[package]
+name = "broomie-monitor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Real-time resource telemetry, coding agent zombie reaper, and Junk Radar"
+
+[lints]
+workspace = true
+
+[dependencies]
+broomie-platform = { workspace = true }
+broomie-storage = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sysinfo = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

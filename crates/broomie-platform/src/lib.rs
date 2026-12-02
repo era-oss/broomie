@@ -1,0 +1,203 @@
+//! Platform abstraction layer for `broomie`.
+//!
+//! Provides OS/distro/toolchain detection ([`PlatformProfile`]), OS-standard and template
+//! path resolution ([`StandardPaths`]), per-action privilege elevation ([`ElevationPlan`]),
+//! and cross-platform process inspection/signaling ([`ProcessInspector`], [`ProcessSignaler`]).
+
+pub mod detect;
+pub mod elevation;
+pub mod error;
+pub mod paths;
+pub mod process;
+
+pub use detect::{
+    DevToolchain, ElevationTool, LinuxDistro, OsKind, PackageManager, PlatformProfile,
+    PrivilegeLevel,
+};
+pub use elevation::{ElevationPlan, SupportStatus};
+pub use error::PlatformError;
+pub use paths::StandardPaths;
+pub use process::mock::{MockProcessBackend, RecordedSignal};
+pub use process::{
+    ProcessInfo, ProcessInspector, ProcessSignaler, ProcessStatus, SignalKind, SysProcessBackend,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::process::linux::{parse_proc_net_tcp, parse_proc_stat};
+    use crate::process::macos::parse_lsof_ports;
+    use crate::process::windows::parse_netstat_listening_ports;
+    use crate::process::{
+        ProcessInfo, ProcessInspector, ProcessSignaler, ProcessStatus, SignalKind,
+        SysProcessBackend,
+    };
+    use crate::{MockProcessBackend, RecordedSignal};
+
+    fn make_proc(pid: u32, ppid: Option<u32>, pgid: Option<u32>, name: &str) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            ppid,
+            pgid,
+            name: name.to_string(),
+            cmd: vec![name.to_string()],
+            exe: None,
+            cwd: Some(PathBuf::from("/tmp")),
+            status: ProcessStatus::Sleeping,
+            cpu_percent: 0.0,
+            memory_bytes: 1024,
+            written_bytes: 0,
+            start_time_secs: 100,
+            run_time_secs: 10,
+            listening_ports: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn parse_proc_stat_handles_spaces_and_parens_in_comm() {
+        let line = "4210 (Web Content (1)) Z 1200 4210 1200 0 -1 4194304 0 0 0 0";
+        let stat = parse_proc_stat(line).expect("should parse proc stat");
+        assert_eq!(stat.pid, 4210);
+        assert_eq!(stat.comm, "Web Content (1)");
+        assert_eq!(stat.state, 'Z');
+        assert_eq!(stat.ppid, 1200);
+        assert_eq!(stat.pgid, 4210);
+        assert_eq!(stat.process_status(), ProcessStatus::Zombie);
+    }
+
+    #[test]
+    fn parse_proc_net_tcp_extracts_listening_sockets_only() {
+        let sample = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 98765 1 00000000 100 0 0 10 0
+   1: 0100007F:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 55555 1 00000000 100 0 0 10 0
+   2: 00000000:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 00000000 100 0 0 10 0
+";
+        let map = parse_proc_net_tcp(sample);
+        assert_eq!(map.get(&98765), Some(&3000));
+        assert_eq!(map.get(&12345), Some(&5173));
+        assert!(!map.contains_key(&55555));
+    }
+
+    #[test]
+    fn parse_lsof_and_netstat_ports() {
+        let lsof_out = "\
+p101
+n127.0.0.1:3000
+n[::1]:5173
+p202
+n*:8080
+";
+        let mac_ports = parse_lsof_ports(lsof_out);
+        assert_eq!(mac_ports.get(&101), Some(&vec![3000, 5173]));
+        assert_eq!(mac_ports.get(&202), Some(&vec![8080]));
+
+        let netstat_out = "\
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       700
+  TCP    127.0.0.1:5173         0.0.0.0:0              LISTENING       900
+  TCP    127.0.0.1:5173         127.0.0.1:49999        ESTABLISHED     900
+";
+        let win_ports = parse_netstat_listening_ports(netstat_out);
+        assert_eq!(win_ports.get(&700), Some(&vec![135]));
+        assert_eq!(win_ports.get(&900), Some(&vec![5173]));
+    }
+
+    #[test]
+    fn mock_process_backend_protections_and_tree_kill() {
+        let procs = vec![
+            make_proc(1, None, Some(1), "systemd"),
+            make_proc(100, Some(1), Some(100), "kitty"),
+            make_proc(200, Some(100), Some(200), "zsh"),
+            make_proc(300, Some(200), Some(300), "broomie"),
+            make_proc(400, Some(1), Some(400), "claude"),
+            make_proc(401, Some(400), Some(400), "mcp-server"),
+            make_proc(402, Some(401), Some(400), "chrome-headless"),
+        ];
+        let mock = MockProcessBackend::new(procs, 300);
+
+        let protected = mock.protected_ancestor_pids();
+        assert!(protected.contains(&0));
+        assert!(protected.contains(&1));
+        assert!(protected.contains(&100));
+        assert!(protected.contains(&200));
+        assert!(protected.contains(&300));
+
+        assert!(mock.send_signal(1, SignalKind::SigKill).is_err());
+        assert!(mock.send_signal(200, SignalKind::SigTerm).is_err());
+        assert!(mock.send_signal(300, SignalKind::SigKill).is_err());
+
+        let killed = mock
+            .terminate_tree(400, false)
+            .expect("tree terminate should succeed");
+        assert_eq!(killed, vec![402, 401, 400]);
+        assert!(!mock.is_process_alive(400));
+        assert!(!mock.is_process_alive(401));
+        assert!(!mock.is_process_alive(402));
+
+        let signals = mock.recorded_signals();
+        assert_eq!(
+            signals,
+            vec![
+                RecordedSignal::Pid {
+                    pid: 402,
+                    signal: SignalKind::SigTerm,
+                },
+                RecordedSignal::Pid {
+                    pid: 401,
+                    signal: SignalKind::SigTerm,
+                },
+                RecordedSignal::Pid {
+                    pid: 400,
+                    signal: SignalKind::SigTerm,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sys_process_backend_lists_self_and_ancestors() {
+        let sys = SysProcessBackend::new();
+        let pid = sys.current_pid();
+        assert!(sys.is_process_alive(pid));
+        let procs = sys.list_processes().expect("list_processes should work");
+        assert!(procs.iter().any(|p| p.pid == pid));
+        let protected = sys.protected_ancestor_pids();
+        assert!(protected.contains(&pid));
+        assert!(protected.contains(&1));
+
+        // Second refresh reuses persistent sysinfo::System instance without errors.
+        let procs2 = sys
+            .list_processes()
+            .expect("second list_processes should work");
+        assert!(procs2.iter().any(|p| p.pid == pid));
+
+        // Own PGID and PGID 0/1 must be rejected by send_signal_pgid.
+        assert!(sys.send_signal_pgid(0, SignalKind::SigTerm).is_err());
+        assert!(sys.send_signal_pgid(1, SignalKind::SigTerm).is_err());
+        if let Some(self_pgid) = procs2.iter().find(|p| p.pid == pid).and_then(|p| p.pgid) {
+            assert!(
+                sys.send_signal_pgid(self_pgid, SignalKind::SigTerm)
+                    .is_err(),
+                "must refuse to signal broomie's own PGID {self_pgid}"
+            );
+        }
+    }
+
+    #[test]
+    fn dto_serde_json_roundtrip() {
+        let profile = crate::PlatformProfile::detect();
+        let json = serde_json::to_string(&profile).expect("serialize PlatformProfile");
+        let parsed: crate::PlatformProfile =
+            serde_json::from_str(&json).expect("deserialize PlatformProfile");
+        assert_eq!(parsed.os, profile.os);
+        assert_eq!(parsed.arch, profile.arch);
+
+        let proc_info = make_proc(42, Some(1), Some(42), "node");
+        let pjson = serde_json::to_string(&proc_info).expect("serialize ProcessInfo");
+        let pparsed: ProcessInfo = serde_json::from_str(&pjson).expect("deserialize ProcessInfo");
+        assert_eq!(pparsed.pid, 42);
+        assert_eq!(pparsed.name, "node");
+    }
+}

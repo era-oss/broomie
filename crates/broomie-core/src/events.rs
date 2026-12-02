@@ -1,0 +1,179 @@
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use broomie_analyzer::{
+    AppRemnant, DiskTreeNode, DuplicateReport, HygieneScanReport, InstalledApp, LargeFileEntry,
+    LargeOldFilter, StartupEntry,
+};
+use broomie_cleaners::{CleanItem, ScanFilter};
+use broomie_monitor::{
+    AgentTreeSnapshot, JunkReport, ReapAction, ReapReport, ResourceSnapshot, TimerStatus,
+};
+use broomie_platform::{PlatformProfile, StandardPaths};
+use broomie_storage::AuditRecord;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
+use crate::error::BroomieError;
+
+/// Summary emitted after a cleaner scan completes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanSummary {
+    pub profile: ScanProfile,
+    pub items: Vec<CleanItem>,
+    pub total_bytes: u64,
+    pub selected_bytes: u64,
+    pub duration_ms: u64,
+}
+
+/// Per-item execution result produced by [`crate::SafetyGuard::execute_clean`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanItemOutcome {
+    pub item_id: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub outcome: String,
+    pub error: Option<String>,
+}
+
+/// Summary emitted after a clean batch completes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanSummary {
+    pub session_id: String,
+    pub mode: DeletionMode,
+    pub freed_bytes: u64,
+    pub succeeded_count: usize,
+    pub failed_count: usize,
+    pub skipped_count: usize,
+    pub outcomes: Vec<CleanItemOutcome>,
+}
+
+/// Commands dispatched by UI/CLI/MCP frontends to a [`CoreBackend`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
+pub enum CoreCommand {
+    DetectPlatform,
+    ScanCleaners {
+        profile: ScanProfile,
+        filter: Option<ScanFilter>,
+        idle_days_override: Option<u64>,
+        include_recent_projects: bool,
+    },
+    CleanItems {
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+        allow_active: bool,
+    },
+    RecordElevatedAudit {
+        item: CleanItem,
+        outcome: String,
+        error: Option<String>,
+    },
+    SampleResources,
+    ScanAgents,
+    ReapAgents {
+        action: ReapAction,
+        dry_run: bool,
+    },
+    ScanDisk {
+        root: PathBuf,
+        max_depth: Option<usize>,
+    },
+    FindLargeOld {
+        root: PathBuf,
+        filter: LargeOldFilter,
+    },
+    FindDuplicates {
+        root: PathBuf,
+        min_size_bytes: u64,
+        include_empty_broken: bool,
+    },
+    TakeJunkSnapshot,
+    GenerateJunkReport {
+        since_hours: i64,
+    },
+    InstallRadarTimer {
+        interval_minutes: u64,
+    },
+    UninstallRadarTimer,
+    ListAuditLogs {
+        limit: usize,
+    },
+    ListStartup,
+    SetStartupEnabled {
+        entry: StartupEntry,
+        enabled: bool,
+    },
+    ListInstalledApps,
+    FindAppRemnants {
+        app_filter: Option<String>,
+    },
+    UninstallApp {
+        app_identifier: String,
+        remnants_only: bool,
+        mode: DeletionMode,
+    },
+    SaveConfig(BroomieConfig),
+}
+
+/// Asynchronous events emitted by a [`CoreBackend`] in response to [`CoreCommand`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
+pub enum CoreEvent {
+    PlatformDetected(PlatformProfile),
+    ScanProgress {
+        module_id: String,
+        scanned_files: u64,
+        found_bytes: u64,
+    },
+    ScanCompleted(ScanSummary),
+    CleanProgress {
+        completed: usize,
+        total: usize,
+        freed_bytes: u64,
+    },
+    CleanCompleted(CleanSummary),
+    ResourceTick(ResourceSnapshot),
+    AgentTick(AgentTreeSnapshot),
+    AgentsReaped(ReapReport),
+    DiskTreeReady(DiskTreeNode),
+    LargeOldReady(Vec<LargeFileEntry>),
+    DuplicatesReady {
+        duplicates: DuplicateReport,
+        hygiene: HygieneScanReport,
+    },
+    JunkSnapshotSaved {
+        count: usize,
+    },
+    JunkReportReady(JunkReport),
+    RadarTimerUpdated(TimerStatus),
+    AuditLogsReady(Vec<AuditRecord>),
+    StartupListReady(Vec<StartupEntry>),
+    StartupUpdated {
+        id: String,
+        enabled: bool,
+    },
+    UninstallerReady {
+        apps: Vec<InstalledApp>,
+        remnants: Vec<AppRemnant>,
+    },
+    ConfigUpdated(BroomieConfig),
+    Error(String),
+}
+
+/// UI-agnostic async execution contract implemented by [`crate::RealCoreBackend`] and [`crate::MockCoreBackend`].
+#[async_trait]
+pub trait CoreBackend: Send + Sync {
+    async fn execute(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError>;
+
+    fn profile(&self) -> PlatformProfile;
+    fn config(&self) -> BroomieConfig;
+    fn paths(&self) -> StandardPaths;
+}

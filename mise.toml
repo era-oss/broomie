@@ -1,0 +1,53 @@
+[settings]
+experimental = true
+cargo.binstall = true
+
+[tools]
+rust = "stable"
+"cargo:cargo-binstall" = "latest"
+"cargo:cargo-nextest" = "latest"
+"cargo:bacon" = "latest"
+"cargo:cargo-deny" = "latest"
+"cargo:cargo-audit" = "latest"
+"cargo:cargo-machete" = "latest"
+"cargo:cargo-dist" = "latest"
+"cargo:typos-cli" = "latest"
+taplo = "latest"
+just = "latest"
+
+[env]
+RUST_BACKTRACE = "1"
+RUST_LOG = "broomie=debug"
+
+[tasks.setup]
+description = "Install dev tools and prefetch Rust dependencies"
+run = "mise install && cargo fetch"
+
+[tasks.dev]
+description = "Run Broomie TUI in development mode"
+run = "cargo run -p broomie-cli"
+
+[tasks.doctor]
+description = "Run platform & environment detection diagnostics"
+run = "cargo run -p broomie-cli -- doctor"
+
+[tasks.watch]
+description = "Run bacon background checker"
+run = "bacon"
+
+[tasks.check]
+description = "Run formatting, clippy, TOML lint and typo checks"
+run = """
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+taplo fmt --check
+typos
+"""
+
+[tasks.test]
+description = "Run workspace test suite with cargo-nextest"
+run = "cargo nextest run --workspace"
+
+[tasks.audit]
+description = "Audit dependency licenses and security advisories"
+run = "cargo deny check"

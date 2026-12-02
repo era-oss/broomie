@@ -1,0 +1,16 @@
+id = "browser.safari"
+name = "Safari Caches"
+description = "Safari web cache, favicon cache, and metadata caches on macOS"
+category = "Browser"
+risk = "Safe"
+os = ["macos"]
+process_names = ["Safari", "com.apple.WebKit.WebContent"]
+
+[[targets]]
+label = "Safari Browser Cache"
+paths = [
+  "~/Library/Caches/com.apple.Safari",
+  "~/Library/Caches/com.apple.Safari.SafeBrowsing",
+  "~/Library/Safari/Favicon Cache",
+]
+risk = "Safe"

@@ -1,0 +1,31 @@
+[package]
+name = "broomie-cleaners"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Hybrid modular cleaner system, TOML rule engine, and single-pass dev cache scanner"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+broomie-platform = { workspace = true }
+chrono = { workspace = true }
+globset = { workspace = true }
+include_dir = { workspace = true }
+jwalk = { workspace = true }
+rayon = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
