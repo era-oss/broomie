@@ -3459,3 +3459,473 @@ async fn m2_monitor_hardware_network_and_tools_orphans_outdated_wiring() {
         assert!(!txt.contains("RemnantKind::"));
     }
 }
+
+#[tokio::test]
+async fn m3_disk_tree_dust_nested_bar_mode_toggle_and_scroll() {
+    let (_backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.apply_action(Action::SelectTab(TabId::Disk));
+    state.disk_subview = DiskSubView::Tree;
+
+    assert!(!state.disk_bar_mode);
+    let act_b = map_key_event(
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(act_b, Action::ToggleDiskBarMode);
+
+    // KeycapBar advertises `b Bars/Tree` cleanly at 80x24
+    let (_buf80_tree, txt80_tree) = draw_to_string(&mut state, 80, 24);
+    assert!(
+        txt80_tree.contains("[b] Bars/Tree"),
+        "KeycapBar at 80x24 must show `[b] Bars/Tree`:\n{txt80_tree}"
+    );
+
+    // Toggle into dust-style nested proportional bar mode
+    state.apply_action(act_b);
+    assert!(state.disk_bar_mode);
+    assert!(state.disk_tree_selectable_len() >= 2);
+
+    for (w, h) in [(80, 24), (120, 36)] {
+        let (_buf, txt) = draw_to_string(&mut state, w, h);
+        assert!(
+            txt.contains('█') || txt.contains('▓') || txt.contains('░'),
+            "dust bar mode must render proportional bar glyphs at {w}x{h}:\n{txt}"
+        );
+        assert!(txt.contains("100.0%"), "must show root percentage:\n{txt}");
+        assert!(txt.contains("target"), "must show child directory:\n{txt}");
+        assert!(!txt.contains("NestedBarRow"));
+    }
+
+    // `j`/`k` scrolling works smoothly in bar mode
+    assert_eq!(state.disk_selected, 0);
+    state.apply_action(Action::MoveDown);
+    assert_eq!(state.disk_selected, 1);
+    let (_buf_scrolled, txt_scrolled) = draw_to_string(&mut state, 140, 38);
+    assert!(txt_scrolled.contains("% of parent"));
+    state.apply_action(Action::MoveUp);
+    assert_eq!(state.disk_selected, 0);
+
+    // VI translation also fits cleanly
+    state.language = Language::Vi;
+    let (_buf_vi, txt_vi) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_vi.contains("[b] Thanh/Cây"));
+    state.language = Language::En;
+
+    // Toggle back to normal Tree table mode
+    state.apply_action(Action::ToggleDiskBarMode);
+    assert!(!state.disk_bar_mode);
+}
+
+#[tokio::test]
+async fn m3_disk_media_duplicates_keep_guard_and_trash() {
+    use broomie_core::analyzer::{MediaDuplicateGroup, MediaDuplicateReport, MediaItem, MediaKind};
+    use broomie_core::cleaners::CleanMethod;
+    use broomie_core::{CleanItemOutcome, CleanSummary, DeletionMode};
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.apply_action(Action::SelectTab(TabId::Disk));
+    state.disk_subview = DiskSubView::Duplicates;
+
+    assert!(!state.media_dupe_mode);
+    let act_m = map_key_event(
+        KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(act_m, Action::ToggleMediaDupeMode);
+
+    // First switch into media mode triggers FindMediaDuplicates automatically
+    let effects = state.apply_action(act_m);
+    assert!(state.media_dupe_mode);
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::FindMediaDuplicates {
+            max_hamming_distance: 6,
+            include_video: false,
+            ..
+        })
+    )));
+    for eff in effects {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.media_duplicates.is_some());
+
+    // `r` / `s` re-scans media duplicates and broken files
+    let refresh_effects = state.apply_action(Action::TriggerScan);
+    assert!(refresh_effects.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::FindMediaDuplicates {
+            max_hamming_distance: 6,
+            include_video: false,
+            ..
+        })
+    )));
+    assert!(refresh_effects.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ScanBrokenFiles {
+            check_bad_extensions: true,
+            ..
+        })
+    )));
+
+    // Populate a rich report with Image + Audio groups and verify rendering + keep-guard
+    let home = state.paths.home.clone();
+    let img_keep = home.join("Pictures/shot_master.png");
+    let img_dup = home.join("Pictures/shot_compressed.jpg");
+    let aud_keep = home.join("Music/track.flac");
+    let aud_dup1 = home.join("Music/track_320.mp3");
+    let aud_dup2 = home.join("Music/track_128.mp3");
+
+    state.apply_event(CoreEvent::MediaDuplicatesReady(MediaDuplicateReport {
+        scanned_images: 18,
+        scanned_audio: 9,
+        scanned_video: 0,
+        cache_hits: 14,
+        video_skipped_no_ffmpeg: false,
+        groups: vec![
+            MediaDuplicateGroup {
+                kind: MediaKind::Image,
+                group_key: "dhash:1122334455667788".to_string(),
+                max_hamming_distance: 2,
+                items: vec![
+                    MediaItem {
+                        path: img_keep.clone(),
+                        kind: MediaKind::Image,
+                        size_bytes: 5_200_000,
+                        width: Some(3840),
+                        height: Some(2160),
+                        bitrate: None,
+                        duration_ms: None,
+                        is_lossless: true,
+                        dhash: Some(0x1122_3344_5566_7788),
+                        audio_key: None,
+                        is_recommended_keep: true,
+                    },
+                    MediaItem {
+                        path: img_dup.clone(),
+                        kind: MediaKind::Image,
+                        size_bytes: 900_000,
+                        width: Some(1920),
+                        height: Some(1080),
+                        bitrate: None,
+                        duration_ms: None,
+                        is_lossless: false,
+                        dhash: Some(0x1122_3344_5566_7789),
+                        audio_key: None,
+                        is_recommended_keep: false,
+                    },
+                ],
+                wasted_bytes: 900_000,
+            },
+            MediaDuplicateGroup {
+                kind: MediaKind::Audio,
+                group_key: "artist|track".to_string(),
+                max_hamming_distance: 0,
+                items: vec![
+                    MediaItem {
+                        path: aud_keep.clone(),
+                        kind: MediaKind::Audio,
+                        size_bytes: 28_000_000,
+                        width: None,
+                        height: None,
+                        bitrate: Some(960),
+                        duration_ms: Some(185_000),
+                        is_lossless: true,
+                        dhash: None,
+                        audio_key: Some("artist|track".to_string()),
+                        is_recommended_keep: true,
+                    },
+                    MediaItem {
+                        path: aud_dup1.clone(),
+                        kind: MediaKind::Audio,
+                        size_bytes: 7_400_000,
+                        width: None,
+                        height: None,
+                        bitrate: Some(320),
+                        duration_ms: Some(185_000),
+                        is_lossless: false,
+                        dhash: None,
+                        audio_key: Some("artist|track".to_string()),
+                        is_recommended_keep: false,
+                    },
+                    MediaItem {
+                        path: aud_dup2.clone(),
+                        kind: MediaKind::Audio,
+                        size_bytes: 3_100_000,
+                        width: None,
+                        height: None,
+                        bitrate: Some(128),
+                        duration_ms: Some(185_000),
+                        is_lossless: false,
+                        dhash: None,
+                        audio_key: Some("artist|track".to_string()),
+                        is_recommended_keep: false,
+                    },
+                ],
+                wasted_bytes: 10_500_000,
+            },
+        ],
+        total_wasted_bytes: 11_400_000,
+    }));
+
+    let (_buf, txt) = draw_to_string(&mut state, 140, 38);
+    assert!(txt.contains("[IMG]"), "expected [IMG] tag:\n{txt}");
+    assert!(txt.contains("[AUD]"), "expected [AUD] tag:\n{txt}");
+    assert!(txt.contains("d≤2"), "expected Hamming distance:\n{txt}");
+    assert!(
+        txt.contains("Cache: 14 hits"),
+        "expected cache hits:\n{txt}"
+    );
+    assert!(txt.contains("[Keep]"), "expected [Keep] badge:\n{txt}");
+    assert!(txt.contains("3840x2160"));
+    assert!(txt.contains("lossless"));
+    assert!(txt.contains("320kbps"));
+    assert!(!txt.contains("MediaKind::"));
+
+    // Cursor row 0 = IMG header, row 1 = img_keep ([Keep]), row 2 = img_dup
+    state.media_cursor = 1;
+    state.apply_action(Action::ToggleSelect);
+    assert!(
+        !state.media_selected.contains(&img_keep),
+        "must refuse selecting [Keep] copy"
+    );
+    assert_eq!(
+        state.status_banner.as_ref().unwrap().level,
+        StatusLevel::Warning
+    );
+    assert!(!state.toasts.is_empty());
+
+    // Select non-keep copy (row 2)
+    state.apply_action(Action::MoveDown);
+    assert_eq!(state.media_cursor, 2);
+    state.apply_action(Action::ToggleSelect);
+    assert!(state.media_selected.contains(&img_dup));
+
+    // Select both non-keep audio duplicates (rows 5 & 6) -> allowed while aud_keep stays kept!
+    state.media_cursor = 5;
+    state.apply_action(Action::ToggleSelect);
+    state.media_cursor = 6;
+    state.apply_action(Action::ToggleSelect);
+    assert!(state.media_selected.contains(&aud_dup1));
+    assert!(state.media_selected.contains(&aud_dup2));
+    assert_eq!(state.media_selected.len(), 3);
+
+    // `d` opens ConfirmModal and confirms Trash-by-default CleanItems
+    let act_d = map_key_event(
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(act_d, Action::TriggerClean);
+    state.apply_action(act_d);
+    let modal = state.confirm_modal.as_ref().unwrap();
+    assert_eq!(modal.action, ConfirmAction::CleanDuplicatesAndHygiene);
+
+    let clean_effects = state.apply_action(Action::Confirm);
+    match clean_effects.as_slice() {
+        [
+            TuiEffect::DispatchCore(CoreCommand::CleanItems {
+                items,
+                mode: DeletionMode::Trash,
+                allow_active: false,
+            }),
+        ] => {
+            assert_eq!(items.len(), 3);
+            assert!(items.iter().all(|i| i.method == CleanMethod::FileDelete));
+            assert!(items.iter().any(|i| i.path == img_dup));
+            assert!(!items.iter().any(|i| i.path == img_keep));
+        }
+        other => panic!("expected CleanItems Trash, got {other:?}"),
+    }
+
+    // CleanCompleted prunes trashed copy from media_duplicates and media_selected
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "media-clean".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 900_000,
+        succeeded_count: 1,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: vec![CleanItemOutcome {
+            item_id: format!("duplicate:dhash:1122334455667788:{}", img_dup.display()),
+            path: img_dup.clone(),
+            size_bytes: 900_000,
+            outcome: "Trashed".to_string(),
+            error: None,
+        }],
+    }));
+    assert!(!state.media_selected.contains(&img_dup));
+    assert_eq!(state.media_duplicates.as_ref().unwrap().groups.len(), 1);
+}
+
+#[tokio::test]
+async fn m3_disk_hygiene_broken_files_and_bad_extensions() {
+    use broomie_core::analyzer::{BadExtensionEntry, BrokenFileEntry, BrokenFilesReport};
+    use broomie_tui::FocusPane;
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.apply_action(Action::SelectTab(TabId::Disk));
+    state.disk_subview = DiskSubView::Duplicates;
+
+    // Entering Hygiene pane via `w` when broken_files is unloaded dispatches ScanBrokenFiles
+    let focus_eff = state.apply_action(Action::ToggleFocusPane);
+    assert_eq!(state.focus_pane, FocusPane::Inspector);
+    assert!(focus_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ScanBrokenFiles {
+            check_bad_extensions: true,
+            ..
+        })
+    )));
+    for eff in focus_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.broken_files.is_some());
+
+    let home = state.paths.home.clone();
+    state.apply_event(CoreEvent::BrokenFilesReady(BrokenFilesReport {
+        scanned_files: 88,
+        broken_files: vec![BrokenFileEntry {
+            path: home.join("Docs/corrupt.pdf"),
+            format: "pdf".to_string(),
+            reason: "missing PDF %%EOF trailer".to_string(),
+            size_bytes: 8_192,
+        }],
+        bad_extensions: vec![BadExtensionEntry {
+            path: home.join("Pics/actually_png.jpg"),
+            current_extension: "jpg".to_string(),
+            detected_extension: "png".to_string(),
+            detected_mime: "image/png".to_string(),
+            size_bytes: 24_576,
+        }],
+    }));
+
+    // Compact 80x24 Inspector focus + Wide 140x38 split both render cleanly
+    for (w, h) in [(80, 24), (140, 38)] {
+        let (_buf, txt) = draw_to_string(&mut state, w, h);
+        assert!(
+            txt.contains("Broken Files: 1"),
+            "missing count at {w}x{h}:\n{txt}"
+        );
+        assert!(
+            txt.contains("Bad Extensions: 1"),
+            "missing bad ext count:\n{txt}"
+        );
+        assert!(txt.contains("[Corrupt]"), "missing [Corrupt] tag:\n{txt}");
+        assert!(txt.contains("[PDF]"), "missing [PDF] tag:\n{txt}");
+        assert!(txt.contains("missing PDF %%EOF trailer"));
+        assert!(txt.contains("[BadExt]"), "missing [BadExt] tag:\n{txt}");
+        assert!(txt.contains("jpg -> png (image/png)"));
+        assert!(!txt.contains("BrokenFilesReport"));
+    }
+}
+
+#[tokio::test]
+async fn m3_tools_sentinel_status_and_events_wiring() {
+    use broomie_core::monitor::SentinelStatus;
+    use broomie_core::storage::SentinelEventRecord;
+    use broomie_tui::FocusPane;
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+
+    // Entering TabId::Tools & refreshing (`s`/`r`) dispatch SentinelStatus & ListSentinelEvents
+    let enter_eff = state.apply_action(Action::SelectTab(TabId::Tools));
+    assert!(
+        enter_eff
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::SentinelStatus)))
+    );
+    assert!(enter_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ListSentinelEvents { limit: 20 })
+    )));
+
+    let refresh_eff = state.apply_action(Action::TriggerScan);
+    assert!(
+        refresh_eff
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::SentinelStatus)))
+    );
+    assert!(refresh_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ListSentinelEvents { limit: 20 })
+    )));
+
+    for eff in enter_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.sentinel_status.is_some());
+
+    // Populate Sentinel status and recent uninstalled-app events
+    state.apply_event(CoreEvent::SentinelStatusReady(SentinelStatus {
+        watch_paths: vec![
+            PathBuf::from("/home/tester/.local/share/applications"),
+            PathBuf::from("/home/tester/.local/share/Trash"),
+        ],
+        service_installed: true,
+        backend: "systemd-user".to_string(),
+        unit_path: Some(PathBuf::from(
+            "/home/tester/.config/systemd/user/broomie-sentinel.service",
+        )),
+        detail: "Sentinel active".to_string(),
+    }));
+    state.apply_event(CoreEvent::SentinelEventsReady(vec![SentinelEventRecord {
+        id: Some(1),
+        captured_at: Utc::now(),
+        app_name: "Slack".to_string(),
+        trigger_path: "/home/tester/.local/share/applications/slack.desktop".to_string(),
+        event_kind: "app_removed".to_string(),
+        remnant_count: 3,
+        remnant_bytes: 42 * 1024 * 1024,
+        detail_json: "{}".to_string(),
+        acknowledged: false,
+    }]));
+
+    state.tools_subview = ToolsSubView::Apps;
+    state.focus_pane = FocusPane::Inspector;
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        state.inspector_scroll = 0;
+        let (_buf_wide, txt_wide) = draw_to_string(&mut state, 145, 42);
+        for _ in 0..14 {
+            state.apply_action(Action::MoveDown);
+        }
+        let (_buf_compact, txt_compact) = draw_to_string(&mut state, 80, 24);
+        for (label, txt) in [("145x42", txt_wide), ("80x24", txt_compact)] {
+            match lang {
+                Language::En => {
+                    assert!(
+                        txt.contains("Sentinel Watcher"),
+                        "missing EN Sentinel title at {label}:\n{txt}"
+                    );
+                    assert!(txt.contains("Read-only detector: never auto-deletes"));
+                    assert!(txt.contains("Installed (Opt-in)"));
+                    assert!(txt.contains("2 watched paths"));
+                }
+                Language::Vi => {
+                    assert!(
+                        txt.contains("Giám sát Sentinel"),
+                        "missing VI Sentinel title at {label}:\n{txt}"
+                    );
+                    assert!(txt.contains("Phát hiện chỉ đọc: không bao giờ tự xóa"));
+                    assert!(txt.contains("Đã bật (Tùy chọn)"));
+                    assert!(txt.contains("2 đường dẫn theo dõi"));
+                }
+            }
+            assert!(txt.contains("systemd-user"));
+            assert!(txt.contains("Slack"));
+            assert!(txt.contains("3 "));
+            assert!(txt.contains("42.0 MiB"));
+            assert!(!txt.contains("SentinelStatus"));
+            assert!(!txt.contains("SentinelEventRecord"));
+        }
+    }
+}

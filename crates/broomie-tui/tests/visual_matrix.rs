@@ -37,6 +37,11 @@ const FORBIDDEN_DEBUG_STRINGS: &[&str] = &[
     "OptimizationSeverity::",
     "OptimizationRisk::",
     "HealthGrade::",
+    "MediaKind::",
+    "MediaDuplicateReport",
+    "BrokenFilesReport",
+    "SentinelStatus",
+    "SentinelEventRecord",
 ];
 
 fn buffer_to_string(buf: &Buffer) -> String {
@@ -127,12 +132,23 @@ async fn populated_state_with(backend: Arc<dyn CoreBackend>) -> (Arc<dyn CoreBac
             min_size_bytes: 1024,
             include_empty_broken: true,
         },
+        CoreCommand::FindMediaDuplicates {
+            root: backend.paths().home,
+            max_hamming_distance: 6,
+            include_video: false,
+        },
+        CoreCommand::ScanBrokenFiles {
+            root: backend.paths().home,
+            check_bad_extensions: true,
+        },
         CoreCommand::GenerateJunkReport { since_hours: 24 },
         CoreCommand::ListAuditLogs { limit: 20 },
         CoreCommand::FindAppRemnants { app_filter: None },
         CoreCommand::ScanOrphanedAppData,
         CoreCommand::ScanOutdatedPackages,
         CoreCommand::ListStartup,
+        CoreCommand::SentinelStatus,
+        CoreCommand::ListSentinelEvents { limit: 20 },
         CoreCommand::ScanOptimizations,
         CoreCommand::ListDiagnosticLogs { limit: 50 },
     ];
@@ -322,6 +338,26 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                                 &txt,
                                 &format!("pop {tab:?}/{sub:?} {lang:?} {w}x{h}"),
                             );
+                            if sub == DiskSubView::Tree {
+                                pop_state.disk_bar_mode = true;
+                                let (_buf_bar, txt_bar) = draw_to_string(&mut pop_state, w, h);
+                                assert_chrome_geometry(&pop_state, w);
+                                assert_no_debug_leaks(
+                                    &txt_bar,
+                                    &format!("pop {tab:?}/{sub:?}/bars {lang:?} {w}x{h}"),
+                                );
+                                pop_state.disk_bar_mode = false;
+                            }
+                            if sub == DiskSubView::Duplicates {
+                                pop_state.media_dupe_mode = true;
+                                let (_buf_med, txt_med) = draw_to_string(&mut pop_state, w, h);
+                                assert_chrome_geometry(&pop_state, w);
+                                assert_no_debug_leaks(
+                                    &txt_med,
+                                    &format!("pop {tab:?}/{sub:?}/media {lang:?} {w}x{h}"),
+                                );
+                                pop_state.media_dupe_mode = false;
+                            }
                         }
                     }
                     TabId::JunkRadar => {

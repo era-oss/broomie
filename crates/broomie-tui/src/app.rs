@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,9 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use broomie_core::analyzer::{
-    AppRemnant, ConfigReference, DiskTreeNode, DuplicateGroup, DuplicateReport, HiddenSpaceInsight,
-    HygieneScanReport, InstalledApp, LargeFileEntry, LargeOldFilter, OrphanedAppEntry,
-    OutdatedReport, StartupEntry, official_uninstaller_warning,
+    AppRemnant, BadExtensionEntry, BrokenFileEntry, BrokenFilesReport, ConfigReference,
+    DiskTreeNode, DuplicateGroup, DuplicateReport, HiddenSpaceInsight, HygieneScanReport,
+    InstalledApp, LargeFileEntry, LargeOldFilter, MediaDuplicateGroup, MediaDuplicateReport,
+    MediaItem, MediaKind, NestedBarRow, OrphanedAppEntry, OutdatedReport, StartupEntry,
+    build_nested_bar_rows, official_uninstaller_warning,
 };
 use broomie_core::cleaners::dev::docker::{
     DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
@@ -19,14 +21,16 @@ use broomie_core::cleaners::{
 };
 use broomie_core::monitor::{
     AgentNode, AgentState, AgentTreeSnapshot, HardwareHealthSnapshot, JunkReport,
-    ProcessSocketSummary, ReapAction, ReapReport, ResourceSnapshot, SystemHealthScore, TimerStatus,
-    TopProcessEntry, compute_health_score_with_hardware,
+    ProcessSocketSummary, ReapAction, ReapReport, ResourceSnapshot, SentinelStatus,
+    SystemHealthScore, TimerStatus, TopProcessEntry, compute_health_score_with_hardware,
 };
 use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, PlatformProfile,
     PrivilegeLevel, StandardPaths,
 };
-use broomie_core::storage::{AuditRecord, DirGrowthRecord, ProcessWriteSummary};
+use broomie_core::storage::{
+    AuditRecord, DirGrowthRecord, ProcessWriteSummary, SentinelEventRecord,
+};
 use broomie_core::{
     BroomieConfig, BroomieError, CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
     DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, IconSet, Language, OptimizationAction,
@@ -223,6 +227,23 @@ pub enum DupeListRow {
         file_size: u64,
         copy_index: usize,
         total_copies: usize,
+    },
+}
+
+/// Flattened row for the Perceptual Media Duplicates list in Tab `[4] Disk`.
+#[derive(Debug, Clone)]
+pub enum MediaDupeListRow {
+    GroupHeader {
+        group_key: String,
+        kind: MediaKind,
+        max_hamming_distance: u32,
+        item_count: usize,
+        wasted_bytes: u64,
+        expanded: bool,
+    },
+    MediaFile {
+        group_key: String,
+        item: MediaItem,
     },
 }
 
@@ -629,6 +650,8 @@ enum BusyOp {
     DiskTree,
     DiskLargeOld,
     DiskDuplicates,
+    DiskMediaDuplicates,
+    DiskBrokenFiles,
     AgentsScan,
     Snapshot,
     JunkReport,
@@ -639,6 +662,8 @@ enum BusyOp {
     ToolsOrphans,
     ToolsOutdated,
     ToolsStartup,
+    SentinelStatus,
+    SentinelEvents,
     Optimizations,
     ApplyOptimization,
     Uninstall,
@@ -706,15 +731,22 @@ pub struct AppState {
     pub disk_breadcrumb_areas: Vec<(usize, Rect)>,
     pub disk_selected: usize,
     pub disk_subview: DiskSubView,
+    pub disk_bar_mode: bool,
     pub large_files: Vec<LargeFileEntry>,
     pub large_threshold_idx: usize,
     pub selected_large_paths: HashSet<PathBuf>,
     pub duplicates: Option<DuplicateReport>,
     pub hygiene: Option<HygieneScanReport>,
+    pub broken_files: Option<BrokenFilesReport>,
     pub expanded_dupe_groups: HashSet<String>,
     pub selected_dupe_paths: HashSet<PathBuf>,
     pub selected_hygiene_paths: HashSet<PathBuf>,
     pub hygiene_selected: usize,
+    pub media_duplicates: Option<MediaDuplicateReport>,
+    pub media_dupe_mode: bool,
+    pub media_selected: BTreeSet<PathBuf>,
+    pub media_cursor: usize,
+    pub collapsed_media_groups: HashSet<String>,
 
     pub junk_report: Option<JunkReport>,
     pub audit_logs: Vec<AuditRecord>,
@@ -726,6 +758,8 @@ pub struct AppState {
     pub app_remnants: Vec<AppRemnant>,
     pub orphaned_app_data: Vec<OrphanedAppEntry>,
     pub outdated_report: Option<OutdatedReport>,
+    pub sentinel_status: Option<SentinelStatus>,
+    pub sentinel_events: Vec<SentinelEventRecord>,
     pub last_uninstall_refs: Option<(String, Vec<ConfigReference>, Option<String>)>,
     pub startup_entries: Vec<StartupEntry>,
     pub optimizations: Option<OptimizationReport>,
@@ -749,8 +783,10 @@ pub struct AppState {
     pub dev_table_state: TableState,
     pub dev_list_state: ListState,
     pub disk_tree_table_state: TableState,
+    pub disk_bar_list_state: ListState,
     pub disk_large_table_state: TableState,
     pub disk_dupes_list_state: ListState,
+    pub disk_media_dupes_list_state: ListState,
     pub hygiene_list_state: ListState,
     pub hygiene_body_area: Rect,
     pub radar_writers_table_state: TableState,
@@ -833,15 +869,22 @@ impl AppState {
             disk_breadcrumb_areas: Vec::new(),
             disk_selected: 0,
             disk_subview: DiskSubView::Tree,
+            disk_bar_mode: false,
             large_files: Vec::new(),
             large_threshold_idx: 0,
             selected_large_paths: HashSet::new(),
             duplicates: None,
             hygiene: None,
+            broken_files: None,
             expanded_dupe_groups: HashSet::new(),
             selected_dupe_paths: HashSet::new(),
             selected_hygiene_paths: HashSet::new(),
             hygiene_selected: 0,
+            media_duplicates: None,
+            media_dupe_mode: false,
+            media_selected: BTreeSet::new(),
+            media_cursor: 0,
+            collapsed_media_groups: HashSet::new(),
             junk_report: None,
             audit_logs: Vec::new(),
             radar_timer: None,
@@ -851,6 +894,8 @@ impl AppState {
             app_remnants: Vec::new(),
             orphaned_app_data: Vec::new(),
             outdated_report: None,
+            sentinel_status: None,
+            sentinel_events: Vec::new(),
             last_uninstall_refs: None,
             startup_entries: Vec::new(),
             optimizations: None,
@@ -871,8 +916,10 @@ impl AppState {
             dev_table_state: TableState::default(),
             dev_list_state: ListState::default(),
             disk_tree_table_state: TableState::default(),
+            disk_bar_list_state: ListState::default(),
             disk_large_table_state: TableState::default(),
             disk_dupes_list_state: ListState::default(),
+            disk_media_dupes_list_state: ListState::default(),
             hygiene_list_state: ListState::default(),
             hygiene_body_area: Rect::default(),
             radar_writers_table_state: TableState::default(),
@@ -1357,11 +1404,37 @@ impl AppState {
         if self.current_disk_node().is_none() {
             return 0;
         }
+        if self.disk_bar_mode {
+            return self.disk_nested_bar_rows(12).len();
+        }
         let children_len = self.filtered_disk_children().len();
         if self.disk_breadcrumb.is_empty() {
             children_len
         } else {
             children_len + 1
+        }
+    }
+
+    /// Computes `dust`-style nested proportional bar rows for the active disk tree node.
+    pub fn disk_nested_bar_rows(&self, bar_width: usize) -> Vec<NestedBarRow> {
+        let Some(node) = self.current_disk_node() else {
+            return Vec::new();
+        };
+        let rows = build_nested_bar_rows(node, 4, 48, bar_width);
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            rows
+        } else {
+            rows.into_iter()
+                .filter(|r| {
+                    r.depth == 0
+                        || r.name.to_ascii_lowercase().contains(&needle)
+                        || r.path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                })
+                .collect()
         }
     }
 
@@ -1430,6 +1503,57 @@ impl AppState {
         rows
     }
 
+    /// Returns perceptual media duplicate groups matching the active search query.
+    pub fn filtered_media_duplicate_groups(&self) -> Vec<&MediaDuplicateGroup> {
+        let Some(report) = &self.media_duplicates else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        report
+            .groups
+            .iter()
+            .filter(|g| {
+                needle.is_empty()
+                    || g.group_key.to_ascii_lowercase().contains(&needle)
+                    || g.items.iter().any(|i| {
+                        i.path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                    })
+            })
+            .collect()
+    }
+
+    pub fn media_duplicates_total_count(&self) -> usize {
+        self.media_duplicates.as_ref().map_or(0, |r| r.groups.len())
+    }
+
+    /// Returns the flattened list of perceptual media duplicate group headers and item rows.
+    pub fn flattened_media_dupe_rows(&self) -> Vec<MediaDupeListRow> {
+        let mut rows = Vec::new();
+        for g in self.filtered_media_duplicate_groups() {
+            let expanded = !self.collapsed_media_groups.contains(&g.group_key);
+            rows.push(MediaDupeListRow::GroupHeader {
+                group_key: g.group_key.clone(),
+                kind: g.kind,
+                max_hamming_distance: g.max_hamming_distance,
+                item_count: g.items.len(),
+                wasted_bytes: g.wasted_bytes,
+                expanded,
+            });
+            if expanded {
+                for item in &g.items {
+                    rows.push(MediaDupeListRow::MediaFile {
+                        group_key: g.group_key.clone(),
+                        item: item.clone(),
+                    });
+                }
+            }
+        }
+        rows
+    }
+
     /// Returns all hygiene entries `(is_broken_symlink, &PathBuf)` matching the active search query.
     pub fn hygiene_entries(&self) -> Vec<(bool, &PathBuf)> {
         let Some(hyg) = &self.hygiene else {
@@ -1448,6 +1572,57 @@ impl AppState {
             }
         }
         out
+    }
+
+    /// Returns structurally broken files matching the active search query.
+    pub fn filtered_broken_files(&self) -> Vec<&BrokenFileEntry> {
+        let Some(report) = &self.broken_files else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        report
+            .broken_files
+            .iter()
+            .filter(|e| {
+                needle.is_empty()
+                    || e.path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                    || e.format.to_ascii_lowercase().contains(&needle)
+                    || e.reason.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
+    /// Returns mismatched-extension files matching the active search query.
+    pub fn filtered_bad_extensions(&self) -> Vec<&BadExtensionEntry> {
+        let Some(report) = &self.broken_files else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        report
+            .bad_extensions
+            .iter()
+            .filter(|e| {
+                needle.is_empty()
+                    || e.path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                    || e.current_extension.to_ascii_lowercase().contains(&needle)
+                    || e.detected_extension.to_ascii_lowercase().contains(&needle)
+                    || e.detected_mime.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
+    /// Total number of rows rendered in the Disk Hygiene pane (empty dirs, broken symlinks,
+    /// structurally broken files, and mismatched extensions).
+    pub fn hygiene_display_len(&self) -> usize {
+        self.hygiene_entries().len()
+            + self.filtered_broken_files().len()
+            + self.filtered_bad_extensions().len()
     }
 
     pub fn filtered_writers(&self) -> Vec<&ProcessWriteSummary> {
@@ -1670,10 +1845,20 @@ impl AppState {
         let disk_len = match self.disk_subview {
             DiskSubView::Tree => self.disk_tree_selectable_len(),
             DiskSubView::LargeOld => self.filtered_large_files().len(),
-            DiskSubView::Duplicates => self.flattened_dupe_rows().len(),
+            DiskSubView::Duplicates => {
+                if self.media_dupe_mode {
+                    self.flattened_media_dupe_rows().len()
+                } else {
+                    self.flattened_dupe_rows().len()
+                }
+            }
         };
-        self.disk_selected = clamp_index(self.disk_selected, disk_len);
-        let hygiene_len = self.hygiene_entries().len();
+        if self.disk_subview == DiskSubView::Duplicates && self.media_dupe_mode {
+            self.media_cursor = clamp_index(self.media_cursor, disk_len);
+        } else {
+            self.disk_selected = clamp_index(self.disk_selected, disk_len);
+        }
+        let hygiene_len = self.hygiene_display_len();
         self.hygiene_selected = clamp_index(self.hygiene_selected, hygiene_len);
         let radar_len = match self.radar_subview {
             RadarSubView::Writers => self.filtered_writers().len(),
@@ -1884,7 +2069,41 @@ impl AppState {
                             hyg.broken_symlinks
                                 .retain(|p| !trashed_or_deleted_paths.contains(p));
                         }
+                        if let Some(report) = &mut self.media_duplicates {
+                            for g in &mut report.groups {
+                                g.items
+                                    .retain(|item| !trashed_or_deleted_paths.contains(&item.path));
+                                if !g.items.is_empty()
+                                    && !g.items.iter().any(|i| i.is_recommended_keep)
+                                {
+                                    g.items[0].is_recommended_keep = true;
+                                }
+                                g.wasted_bytes =
+                                    g.items.iter().skip(1).fold(0u64, |acc, item| {
+                                        acc.saturating_add(item.size_bytes)
+                                    });
+                            }
+                            report.groups.retain(|g| g.items.len() >= 2);
+                            report.total_wasted_bytes = report
+                                .groups
+                                .iter()
+                                .fold(0u64, |acc, g| acc.saturating_add(g.wasted_bytes));
+                            let valid_keys: HashSet<&str> =
+                                report.groups.iter().map(|g| g.group_key.as_str()).collect();
+                            self.collapsed_media_groups
+                                .retain(|k| valid_keys.contains(k.as_str()));
+                        }
+                        if let Some(broken) = &mut self.broken_files {
+                            broken
+                                .broken_files
+                                .retain(|e| !trashed_or_deleted_paths.contains(&e.path));
+                            broken
+                                .bad_extensions
+                                .retain(|e| !trashed_or_deleted_paths.contains(&e.path));
+                        }
                         self.selected_dupe_paths
+                            .retain(|p| !trashed_or_deleted_paths.contains(p));
+                        self.media_selected
                             .retain(|p| !trashed_or_deleted_paths.contains(p));
                         self.selected_hygiene_paths
                             .retain(|p| !trashed_or_deleted_paths.contains(p));
@@ -2384,6 +2603,37 @@ impl AppState {
             CoreEvent::ProcessNetworkReady(summaries) => {
                 self.process_network = summaries;
             }
+            CoreEvent::MediaDuplicatesReady(report) => {
+                self.finish_busy(BusyOp::DiskMediaDuplicates);
+                let valid_keys: HashSet<&str> =
+                    report.groups.iter().map(|g| g.group_key.as_str()).collect();
+                let valid_selectable_paths: HashSet<&PathBuf> = report
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.items.iter())
+                    .filter(|item| !item.is_recommended_keep)
+                    .map(|item| &item.path)
+                    .collect();
+                self.collapsed_media_groups
+                    .retain(|k| valid_keys.contains(k.as_str()));
+                self.media_selected
+                    .retain(|p| valid_selectable_paths.contains(p));
+                self.media_duplicates = Some(report);
+                self.clamp_selections();
+            }
+            CoreEvent::BrokenFilesReady(report) => {
+                self.finish_busy(BusyOp::DiskBrokenFiles);
+                self.broken_files = Some(report);
+                self.clamp_selections();
+            }
+            CoreEvent::SentinelEventsReady(events) => {
+                self.finish_busy(BusyOp::SentinelEvents);
+                self.sentinel_events = events;
+            }
+            CoreEvent::SentinelStatusReady(status) => {
+                self.finish_busy(BusyOp::SentinelStatus);
+                self.sentinel_status = Some(status);
+            }
             CoreEvent::ConfigUpdated(cfg) => {
                 self.theme_kind = cfg.theme;
                 self.language = cfg.lang;
@@ -2471,6 +2721,17 @@ impl AppState {
                     FocusPane::Master => FocusPane::Inspector,
                     FocusPane::Inspector => FocusPane::Master,
                 };
+                if self.focus_pane == FocusPane::Inspector
+                    && self.active_tab == TabId::Disk
+                    && self.disk_subview == DiskSubView::Duplicates
+                    && self.broken_files.is_none()
+                {
+                    self.start_busy(BusyOp::DiskBrokenFiles, None);
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanBrokenFiles {
+                        root: self.paths.home.clone(),
+                        check_bad_extensions: true,
+                    }));
+                }
             }
             Action::SortProcesses => {
                 self.process_sort = match self.process_sort {
@@ -2663,8 +2924,8 @@ impl AppState {
             }
             Action::MoveUp => self.move_selection(-1),
             Action::MoveDown => self.move_selection(1),
-            Action::MoveLeft => self.switch_subview(-1),
-            Action::MoveRight => self.switch_subview(1),
+            Action::MoveLeft => effects.extend(self.switch_subview(-1)),
+            Action::MoveRight => effects.extend(self.switch_subview(1)),
             Action::EnterItem => {
                 effects.extend(self.enter_current_item());
             }
@@ -3098,6 +3359,29 @@ impl AppState {
                     },
                 }));
             }
+            Action::ToggleDiskBarMode => {
+                if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::Tree {
+                    self.disk_bar_mode = !self.disk_bar_mode;
+                    self.disk_selected = 0;
+                    self.clamp_selections();
+                }
+            }
+            Action::ToggleMediaDupeMode => {
+                if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::Duplicates {
+                    self.media_dupe_mode = !self.media_dupe_mode;
+                    self.media_cursor = 0;
+                    if self.media_dupe_mode && self.media_duplicates.is_none() {
+                        let scan_label = tr(self.language, "status.scanning").to_string();
+                        self.start_busy(BusyOp::DiskMediaDuplicates, Some(scan_label));
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::FindMediaDuplicates {
+                            root: self.paths.home.clone(),
+                            max_hamming_distance: 6,
+                            include_video: false,
+                        }));
+                    }
+                    self.clamp_selections();
+                }
+            }
             Action::MouseClick(col, row) => {
                 if self.show_help
                     || self.command_palette.is_some()
@@ -3130,8 +3414,9 @@ impl AppState {
                     .subview_bar_areas
                     .iter()
                     .find(|(_, rect)| rect_contains(*rect, col, row))
+                    .map(|(i, r)| (*i, *r))
                 {
-                    self.select_subview_index(*sub_idx);
+                    effects.extend(self.select_subview_index(sub_idx));
                 } else if self.active_tab == TabId::Dashboard
                     && let Some((action_idx, _)) = self
                         .dashboard_action_areas
@@ -3156,7 +3441,7 @@ impl AppState {
                     self.focus_pane = FocusPane::Inspector;
                     let rel = row.saturating_sub(self.hygiene_body_area.y) as usize;
                     let idx = self.hygiene_list_state.offset().saturating_add(rel);
-                    let len = self.hygiene_entries().len();
+                    let len = self.hygiene_display_len();
                     if len > 0 {
                         self.hygiene_selected = idx.min(len - 1);
                     }
@@ -3246,6 +3531,7 @@ impl AppState {
                 self.monitor_selected = 0;
                 self.agent_selected = 0;
                 self.disk_selected = 0;
+                self.media_cursor = 0;
                 self.hygiene_selected = 0;
                 self.radar_selected = 0;
                 self.tools_selected = 0;
@@ -3289,14 +3575,29 @@ impl AppState {
                 let needs_scan = match self.disk_subview {
                     DiskSubView::Tree => self.disk_tree.is_none(),
                     DiskSubView::LargeOld => self.large_files.is_empty(),
-                    DiskSubView::Duplicates => self.duplicates.is_none(),
+                    DiskSubView::Duplicates => {
+                        if self.media_dupe_mode {
+                            self.media_duplicates.is_none()
+                        } else {
+                            self.duplicates.is_none()
+                        }
+                    }
                 };
                 if needs_scan {
                     self.trigger_tab_scan()
                 } else {
-                    vec![TuiEffect::DispatchCore(
+                    let mut effects = Vec::new();
+                    if self.disk_subview == DiskSubView::Duplicates && self.broken_files.is_none() {
+                        self.start_busy(BusyOp::DiskBrokenFiles, None);
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::ScanBrokenFiles {
+                            root: self.paths.home.clone(),
+                            check_bad_extensions: true,
+                        }));
+                    }
+                    effects.push(TuiEffect::DispatchCore(
                         CoreCommand::ListHiddenSpaceInsights,
-                    )]
+                    ));
+                    effects
                 }
             }
             TabId::Agents => {
@@ -3316,12 +3617,16 @@ impl AppState {
                 self.start_busy(BusyOp::ToolsOrphans, None);
                 self.start_busy(BusyOp::ToolsOutdated, None);
                 self.start_busy(BusyOp::ToolsStartup, None);
+                self.start_busy(BusyOp::SentinelStatus, None);
+                self.start_busy(BusyOp::SentinelEvents, None);
                 self.start_busy(BusyOp::Optimizations, None);
                 vec![
                     TuiEffect::DispatchCore(CoreCommand::FindAppRemnants { app_filter: None }),
                     TuiEffect::DispatchCore(CoreCommand::ScanOrphanedAppData),
                     TuiEffect::DispatchCore(CoreCommand::ScanOutdatedPackages),
                     TuiEffect::DispatchCore(CoreCommand::ListStartup),
+                    TuiEffect::DispatchCore(CoreCommand::SentinelStatus),
+                    TuiEffect::DispatchCore(CoreCommand::ListSentinelEvents { limit: 20 }),
                     TuiEffect::DispatchCore(CoreCommand::ScanOptimizations),
                 ]
             }
@@ -3390,12 +3695,34 @@ impl AppState {
                         })]
                     }
                     DiskSubView::Duplicates => {
-                        self.start_busy(BusyOp::DiskDuplicates, Some(scan_label));
-                        vec![TuiEffect::DispatchCore(CoreCommand::FindDuplicates {
-                            root,
-                            min_size_bytes: 1024 * 1024,
-                            include_empty_broken: true,
-                        })]
+                        self.start_busy(BusyOp::DiskBrokenFiles, Some(scan_label.clone()));
+                        if self.media_dupe_mode {
+                            self.start_busy(BusyOp::DiskMediaDuplicates, Some(scan_label));
+                            vec![
+                                TuiEffect::DispatchCore(CoreCommand::FindMediaDuplicates {
+                                    root: root.clone(),
+                                    max_hamming_distance: 6,
+                                    include_video: false,
+                                }),
+                                TuiEffect::DispatchCore(CoreCommand::ScanBrokenFiles {
+                                    root,
+                                    check_bad_extensions: true,
+                                }),
+                            ]
+                        } else {
+                            self.start_busy(BusyOp::DiskDuplicates, Some(scan_label));
+                            vec![
+                                TuiEffect::DispatchCore(CoreCommand::FindDuplicates {
+                                    root: root.clone(),
+                                    min_size_bytes: 1024 * 1024,
+                                    include_empty_broken: true,
+                                }),
+                                TuiEffect::DispatchCore(CoreCommand::ScanBrokenFiles {
+                                    root,
+                                    check_bad_extensions: true,
+                                }),
+                            ]
+                        }
                     }
                 };
                 effects.push(TuiEffect::DispatchCore(
@@ -3429,12 +3756,16 @@ impl AppState {
                     self.start_busy(BusyOp::ToolsOrphans, Some(scan_label.clone()));
                     self.start_busy(BusyOp::ToolsOutdated, Some(scan_label.clone()));
                     self.start_busy(BusyOp::ToolsStartup, Some(scan_label.clone()));
+                    self.start_busy(BusyOp::SentinelStatus, Some(scan_label.clone()));
+                    self.start_busy(BusyOp::SentinelEvents, Some(scan_label.clone()));
                     self.start_busy(BusyOp::Optimizations, Some(scan_label));
                     vec![
                         TuiEffect::DispatchCore(CoreCommand::FindAppRemnants { app_filter: None }),
                         TuiEffect::DispatchCore(CoreCommand::ScanOrphanedAppData),
                         TuiEffect::DispatchCore(CoreCommand::ScanOutdatedPackages),
                         TuiEffect::DispatchCore(CoreCommand::ListStartup),
+                        TuiEffect::DispatchCore(CoreCommand::SentinelStatus),
+                        TuiEffect::DispatchCore(CoreCommand::ListSentinelEvents { limit: 20 }),
                         TuiEffect::DispatchCore(CoreCommand::ScanOptimizations),
                     ]
                 }
@@ -3467,7 +3798,7 @@ impl AppState {
         }
         if self.focus_pane == FocusPane::Inspector {
             if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::Duplicates {
-                let len = self.hygiene_entries().len();
+                let len = self.hygiene_display_len();
                 self.hygiene_selected = shift_index(self.hygiene_selected, delta, len);
                 return;
             }
@@ -3499,12 +3830,17 @@ impl AppState {
                 self.dev_selected = shift_index(self.dev_selected, delta, len);
             }
             TabId::Disk => {
-                let len = match self.disk_subview {
-                    DiskSubView::Tree => self.disk_tree_selectable_len(),
-                    DiskSubView::LargeOld => self.filtered_large_files().len(),
-                    DiskSubView::Duplicates => self.flattened_dupe_rows().len(),
-                };
-                self.disk_selected = shift_index(self.disk_selected, delta, len);
+                if self.disk_subview == DiskSubView::Duplicates && self.media_dupe_mode {
+                    let len = self.flattened_media_dupe_rows().len();
+                    self.media_cursor = shift_index(self.media_cursor, delta, len);
+                } else {
+                    let len = match self.disk_subview {
+                        DiskSubView::Tree => self.disk_tree_selectable_len(),
+                        DiskSubView::LargeOld => self.filtered_large_files().len(),
+                        DiskSubView::Duplicates => self.flattened_dupe_rows().len(),
+                    };
+                    self.disk_selected = shift_index(self.disk_selected, delta, len);
+                }
             }
             TabId::Agents => {
                 let len = self.flattened_agents().len();
@@ -3552,11 +3888,19 @@ impl AppState {
             TabId::Cleaner => self.cleaner_list_state.offset(),
             TabId::DevCaches => self.dev_list_state.offset(),
             TabId::Disk => match self.disk_subview {
-                DiskSubView::Tree => self.disk_tree_table_state.offset(),
+                DiskSubView::Tree => {
+                    if self.disk_bar_mode {
+                        self.disk_bar_list_state.offset()
+                    } else {
+                        self.disk_tree_table_state.offset()
+                    }
+                }
                 DiskSubView::LargeOld => self.disk_large_table_state.offset(),
                 DiskSubView::Duplicates => {
                     if self.focus_pane == FocusPane::Inspector {
                         self.hygiene_list_state.offset()
+                    } else if self.media_dupe_mode {
+                        self.disk_media_dupes_list_state.offset()
                     } else {
                         self.disk_dupes_list_state.offset()
                     }
@@ -3580,9 +3924,10 @@ impl AppState {
         }
     }
 
-    fn select_subview_index(&mut self, idx: usize) {
+    fn select_subview_index(&mut self, idx: usize) -> Vec<TuiEffect> {
         self.focus_pane = FocusPane::Master;
         self.inspector_scroll = 0;
+        let mut effects = Vec::new();
         match self.active_tab {
             TabId::Disk => {
                 let order = [
@@ -3593,6 +3938,14 @@ impl AppState {
                 if let Some(&sub) = order.get(idx) {
                     self.disk_subview = sub;
                     self.disk_selected = 0;
+                    self.media_cursor = 0;
+                    if sub == DiskSubView::Duplicates && self.broken_files.is_none() {
+                        self.start_busy(BusyOp::DiskBrokenFiles, None);
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::ScanBrokenFiles {
+                            root: self.paths.home.clone(),
+                            check_bad_extensions: true,
+                        }));
+                    }
                 }
             }
             TabId::JunkRadar => {
@@ -3627,6 +3980,7 @@ impl AppState {
             }
             _ => {}
         }
+        effects
     }
 
     fn set_selection_index(&mut self, index: usize) {
@@ -3645,13 +3999,20 @@ impl AppState {
                 }
             }
             TabId::Disk => {
-                let len = match self.disk_subview {
-                    DiskSubView::Tree => self.disk_tree_selectable_len(),
-                    DiskSubView::LargeOld => self.filtered_large_files().len(),
-                    DiskSubView::Duplicates => self.flattened_dupe_rows().len(),
-                };
-                if len > 0 {
-                    self.disk_selected = index.min(len - 1);
+                if self.disk_subview == DiskSubView::Duplicates && self.media_dupe_mode {
+                    let len = self.flattened_media_dupe_rows().len();
+                    if len > 0 {
+                        self.media_cursor = index.min(len - 1);
+                    }
+                } else {
+                    let len = match self.disk_subview {
+                        DiskSubView::Tree => self.disk_tree_selectable_len(),
+                        DiskSubView::LargeOld => self.filtered_large_files().len(),
+                        DiskSubView::Duplicates => self.flattened_dupe_rows().len(),
+                    };
+                    if len > 0 {
+                        self.disk_selected = index.min(len - 1);
+                    }
                 }
             }
             TabId::Agents => {
@@ -3709,9 +4070,10 @@ impl AppState {
         }
     }
 
-    fn switch_subview(&mut self, dir: isize) {
+    fn switch_subview(&mut self, dir: isize) -> Vec<TuiEffect> {
         self.focus_pane = FocusPane::Master;
         self.inspector_scroll = 0;
+        let mut effects = Vec::new();
         match self.active_tab {
             TabId::Disk => {
                 let order = [
@@ -3725,6 +4087,14 @@ impl AppState {
                     .unwrap_or(0);
                 self.disk_subview = order[shift_wrap(idx, dir, order.len())];
                 self.disk_selected = 0;
+                self.media_cursor = 0;
+                if self.disk_subview == DiskSubView::Duplicates && self.broken_files.is_none() {
+                    self.start_busy(BusyOp::DiskBrokenFiles, None);
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanBrokenFiles {
+                        root: self.paths.home.clone(),
+                        check_bad_extensions: true,
+                    }));
+                }
             }
             TabId::JunkRadar => {
                 let order = [
@@ -3776,6 +4146,7 @@ impl AppState {
             }
             _ => {}
         }
+        effects
     }
 
     fn enter_current_item(&mut self) -> Vec<TuiEffect> {
@@ -3844,25 +4215,47 @@ impl AppState {
                 }
             }
             TabId::Disk if self.disk_subview == DiskSubView::Tree => {
-                let has_parent = !self.disk_breadcrumb.is_empty();
-                let children = self.filtered_disk_children();
-                let total_len = if has_parent {
-                    children.len() + 1
+                if self.disk_bar_mode {
+                    let rows = self.disk_nested_bar_rows(12);
+                    let idx = clamp_index(self.disk_selected, rows.len());
+                    if let Some(row) = rows.get(idx) {
+                        if row.depth == 0 {
+                            if !self.disk_breadcrumb.is_empty() {
+                                self.disk_breadcrumb.pop();
+                                self.disk_selected = 0;
+                            }
+                        } else if row.is_dir {
+                            let target_path = row.path.clone();
+                            let mut trail = Vec::new();
+                            if let Some(cur) = self.current_disk_node()
+                                && find_relative_breadcrumb(cur, &target_path, &mut trail)
+                            {
+                                self.disk_breadcrumb.extend(trail);
+                                self.disk_selected = 0;
+                            }
+                        }
+                    }
                 } else {
-                    children.len()
-                };
-                let idx = clamp_index(self.disk_selected, total_len);
-                if has_parent && idx == 0 {
-                    self.disk_breadcrumb.pop();
-                    self.disk_selected = 0;
-                } else {
-                    let child_idx = if has_parent { idx - 1 } else { idx };
-                    if let Some(child) = children.get(child_idx)
-                        && child.is_dir
-                    {
-                        let name = child.name.clone();
-                        self.disk_breadcrumb.push(name);
+                    let has_parent = !self.disk_breadcrumb.is_empty();
+                    let children = self.filtered_disk_children();
+                    let total_len = if has_parent {
+                        children.len() + 1
+                    } else {
+                        children.len()
+                    };
+                    let idx = clamp_index(self.disk_selected, total_len);
+                    if has_parent && idx == 0 {
+                        self.disk_breadcrumb.pop();
                         self.disk_selected = 0;
+                    } else {
+                        let child_idx = if has_parent { idx - 1 } else { idx };
+                        if let Some(child) = children.get(child_idx)
+                            && child.is_dir
+                        {
+                            let name = child.name.clone();
+                            self.disk_breadcrumb.push(name);
+                            self.disk_selected = 0;
+                        }
                     }
                 }
                 Vec::new()
@@ -3871,13 +4264,24 @@ impl AppState {
                 if self.disk_subview == DiskSubView::Duplicates
                     && self.focus_pane == FocusPane::Master =>
             {
-                let rows = self.flattened_dupe_rows();
-                let idx = clamp_index(self.disk_selected, rows.len());
-                if let Some(DupeListRow::GroupHeader { hash_hex, .. }) = rows.get(idx) {
-                    if !self.expanded_dupe_groups.remove(hash_hex) {
-                        self.expanded_dupe_groups.insert(hash_hex.clone());
+                if self.media_dupe_mode {
+                    let rows = self.flattened_media_dupe_rows();
+                    let idx = clamp_index(self.media_cursor, rows.len());
+                    if let Some(MediaDupeListRow::GroupHeader { group_key, .. }) = rows.get(idx) {
+                        if !self.collapsed_media_groups.remove(group_key) {
+                            self.collapsed_media_groups.insert(group_key.clone());
+                        }
+                        self.clamp_selections();
                     }
-                    self.clamp_selections();
+                } else {
+                    let rows = self.flattened_dupe_rows();
+                    let idx = clamp_index(self.disk_selected, rows.len());
+                    if let Some(DupeListRow::GroupHeader { hash_hex, .. }) = rows.get(idx) {
+                        if !self.expanded_dupe_groups.remove(hash_hex) {
+                            self.expanded_dupe_groups.insert(hash_hex.clone());
+                        }
+                        self.clamp_selections();
+                    }
                 }
                 Vec::new()
             }
@@ -3999,11 +4403,45 @@ impl AppState {
                         .into_iter()
                         .map(|(_, p)| p.clone())
                         .collect();
-                    let idx = clamp_index(self.hygiene_selected, entries.len());
+                    let total_hyg = self.hygiene_display_len();
+                    let idx = clamp_index(self.hygiene_selected, total_hyg);
                     if let Some(path) = entries.get(idx)
                         && !self.selected_hygiene_paths.remove(path)
                     {
                         self.selected_hygiene_paths.insert(path.clone());
+                    }
+                } else if self.media_dupe_mode {
+                    let rows = self.flattened_media_dupe_rows();
+                    let idx = clamp_index(self.media_cursor, rows.len());
+                    if let Some(MediaDupeListRow::MediaFile { group_key, item }) = rows.get(idx)
+                        && !self.media_selected.remove(&item.path)
+                    {
+                        if item.is_recommended_keep {
+                            self.set_banner(
+                                StatusLevel::Warning,
+                                tr(self.language, "disk.media_keep_protected"),
+                            );
+                        } else {
+                            let unselected_in_group = self
+                                .media_duplicates
+                                .as_ref()
+                                .and_then(|r| r.groups.iter().find(|g| g.group_key == *group_key))
+                                .map(|g| {
+                                    g.items
+                                        .iter()
+                                        .filter(|it| !self.media_selected.contains(&it.path))
+                                        .count()
+                                })
+                                .unwrap_or(0);
+                            if unselected_in_group <= 1 {
+                                self.set_banner(
+                                    StatusLevel::Warning,
+                                    tr(self.language, "disk.dupe_keep_one_warn"),
+                                );
+                            } else {
+                                self.media_selected.insert(item.path.clone());
+                            }
+                        }
                     }
                 } else {
                     let rows = self.flattened_dupe_rows();
@@ -4390,7 +4828,21 @@ impl AppState {
 
     fn selected_dupes_and_hygiene_clean_items(&self) -> Vec<CleanItem> {
         let mut items = Vec::new();
-        if let Some(report) = &self.duplicates {
+        if self.media_dupe_mode {
+            if let Some(report) = &self.media_duplicates {
+                for g in &report.groups {
+                    for item in &g.items {
+                        if !item.is_recommended_keep && self.media_selected.contains(&item.path) {
+                            items.push(clean_item_from_duplicate_path(
+                                &item.path,
+                                item.size_bytes,
+                                &g.group_key,
+                            ));
+                        }
+                    }
+                }
+            }
+        } else if let Some(report) = &self.duplicates {
             for g in &report.groups {
                 for p in &g.paths {
                     if self.selected_dupe_paths.contains(p) {
@@ -4435,6 +4887,26 @@ impl AppState {
             }
         }
     }
+}
+
+fn find_relative_breadcrumb(
+    node: &DiskTreeNode,
+    target_path: &std::path::Path,
+    trail: &mut Vec<String>,
+) -> bool {
+    if node.path == target_path {
+        return true;
+    }
+    for child in &node.children {
+        if child.is_dir {
+            trail.push(child.name.clone());
+            if find_relative_breadcrumb(child, target_path, trail) {
+                return true;
+            }
+            trail.pop();
+        }
+    }
+    false
 }
 
 /// Returns `true` if `node` or any of its descendants matches the lowercased filter `needle`.
@@ -4986,6 +5458,8 @@ enum TaskKind {
     HiddenSpaceInsights,
     DiskLargeOld,
     DiskDuplicates,
+    MediaDuplicates,
+    BrokenFiles,
     AgentsScan,
     Snapshot,
     JunkReport,
@@ -4996,6 +5470,9 @@ enum TaskKind {
     ToolsOrphans,
     ToolsOutdated,
     ToolsStartup,
+    SentinelStatus,
+    SentinelEvents,
+    SentinelService,
     Uninstall,
     StartupToggle,
     ScanOptimizations,
@@ -5021,6 +5498,13 @@ impl TaskKind {
             CoreCommand::ListHiddenSpaceInsights => Self::HiddenSpaceInsights,
             CoreCommand::FindLargeOld { .. } => Self::DiskLargeOld,
             CoreCommand::FindDuplicates { .. } => Self::DiskDuplicates,
+            CoreCommand::FindMediaDuplicates { .. } => Self::MediaDuplicates,
+            CoreCommand::ScanBrokenFiles { .. } => Self::BrokenFiles,
+            CoreCommand::ListSentinelEvents { .. } => Self::SentinelEvents,
+            CoreCommand::SentinelStatus => Self::SentinelStatus,
+            CoreCommand::InstallSentinelService | CoreCommand::UninstallSentinelService => {
+                Self::SentinelService
+            }
             CoreCommand::ScanAgents => Self::AgentsScan,
             CoreCommand::TakeJunkSnapshot => Self::Snapshot,
             CoreCommand::GenerateJunkReport { .. } => Self::JunkReport,
@@ -5052,6 +5536,8 @@ impl TaskKind {
                 | Self::HiddenSpaceInsights
                 | Self::DiskLargeOld
                 | Self::DiskDuplicates
+                | Self::MediaDuplicates
+                | Self::BrokenFiles
                 | Self::AgentsScan
                 | Self::JunkReport
                 | Self::AuditLogs
@@ -5059,6 +5545,8 @@ impl TaskKind {
                 | Self::ToolsOrphans
                 | Self::ToolsOutdated
                 | Self::ToolsStartup
+                | Self::SentinelStatus
+                | Self::SentinelEvents
                 | Self::ScanOptimizations
         )
     }
@@ -5071,6 +5559,8 @@ impl TaskKind {
             Self::DiskTree => Some(BusyOp::DiskTree),
             Self::DiskLargeOld => Some(BusyOp::DiskLargeOld),
             Self::DiskDuplicates => Some(BusyOp::DiskDuplicates),
+            Self::MediaDuplicates => Some(BusyOp::DiskMediaDuplicates),
+            Self::BrokenFiles => Some(BusyOp::DiskBrokenFiles),
             Self::AgentsScan => Some(BusyOp::AgentsScan),
             Self::Snapshot => Some(BusyOp::Snapshot),
             Self::JunkReport => Some(BusyOp::JunkReport),
@@ -5081,6 +5571,8 @@ impl TaskKind {
             Self::ToolsOrphans => Some(BusyOp::ToolsOrphans),
             Self::ToolsOutdated => Some(BusyOp::ToolsOutdated),
             Self::ToolsStartup => Some(BusyOp::ToolsStartup),
+            Self::SentinelStatus => Some(BusyOp::SentinelStatus),
+            Self::SentinelEvents => Some(BusyOp::SentinelEvents),
             Self::Uninstall => Some(BusyOp::Uninstall),
             Self::ScanOptimizations => Some(BusyOp::Optimizations),
             Self::ApplyOptimization => Some(BusyOp::ApplyOptimization),
@@ -5091,6 +5583,7 @@ impl TaskKind {
             | Self::HiddenSpaceInsights
             | Self::ElevatedAudit
             | Self::StartupToggle
+            | Self::SentinelService
             | Self::SaveConfig => None,
         }
     }

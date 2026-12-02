@@ -6,8 +6,10 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod hygiene;
+pub mod media_cache;
 pub mod optimizer;
 pub mod safety;
+pub mod sentinel;
 pub mod slim;
 pub mod smart_care;
 pub mod touchid;
@@ -39,6 +41,7 @@ pub use hygiene::{
     select_hygiene_items, uninstall_hygiene_timer, uninstall_hygiene_timer_with_runner,
     validate_hygiene_profile_name,
 };
+pub use media_cache::StorageMediaHashCache;
 pub use optimizer::{
     BtrfsMountInfo, BtrfsUsageMetrics, LuksDiscardFinding, OptimizationAction,
     OptimizationApplyResult, OptimizationCategory, OptimizationOutcome, OptimizationRecommendation,
@@ -50,6 +53,7 @@ pub use safety::{
     SafetyGuard, clean_item_from_duplicate_path, clean_item_from_hygiene_path,
     clean_item_from_large_file, clean_item_from_remnant,
 };
+pub use sentinel::handle_sentinel_candidate;
 pub use slim::{
     CPU_TYPE_ARM64, CPU_TYPE_X86_64, FAT_MAGIC, FAT_MAGIC_64, MachoSliceInfo, SlimCandidate,
     SlimExecutionPlan, build_slim_execution_plan, parse_macho_fat_slices, reclaimable_x86_64_bytes,

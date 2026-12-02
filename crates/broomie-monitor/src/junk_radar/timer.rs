@@ -169,7 +169,7 @@ pub fn radar_timer_status(profile: &PlatformProfile, paths: &StandardPaths) -> T
     }
 }
 
-fn systemd_user_dir(paths: &StandardPaths) -> PathBuf {
+pub(crate) fn systemd_user_dir(paths: &StandardPaths) -> PathBuf {
     let config_root = if paths.config_dir.file_name().and_then(|n| n.to_str()) == Some("broomie") {
         paths
             .config_dir
@@ -421,7 +421,7 @@ fn parse_launchd_interval(content: &str) -> Option<u64> {
     Some((secs / 60).max(1))
 }
 
-fn validate_no_control_chars(raw: &str) -> Result<(), MonitorError> {
+pub(crate) fn validate_no_control_chars(raw: &str) -> Result<(), MonitorError> {
     if raw.chars().any(|c| c == '\n' || c == '\r' || c == '\0') {
         return Err(MonitorError::InvalidAction(
             "executable path contains invalid control characters".to_string(),
@@ -430,7 +430,7 @@ fn validate_no_control_chars(raw: &str) -> Result<(), MonitorError> {
     Ok(())
 }
 
-fn escape_systemd_exec_arg(raw: &str) -> Result<String, MonitorError> {
+pub(crate) fn escape_systemd_exec_arg(raw: &str) -> Result<String, MonitorError> {
     validate_no_control_chars(raw)?;
     Ok(raw
         .replace('\\', "\\\\")
@@ -438,7 +438,7 @@ fn escape_systemd_exec_arg(raw: &str) -> Result<String, MonitorError> {
         .replace('%', "%%"))
 }
 
-fn escape_xml(raw: &str) -> String {
+pub(crate) fn escape_xml(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

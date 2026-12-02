@@ -31,6 +31,10 @@ pub enum MonitorError {
     #[error("timer command failed: {0}")]
     TimerCommand(String),
 
+    /// Filesystem watcher initialization or monitoring failure.
+    #[error("filesystem watcher error: {0}")]
+    Watcher(#[from] notify::Error),
+
     /// Attempted to target a protected process (PID 0, 1, self, shell, or terminal).
     #[error("refusing to signal protected process PID {0}")]
     ProtectedProcess(u32),

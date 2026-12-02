@@ -237,7 +237,7 @@ fn modified_utc(meta: &Metadata) -> Option<DateTime<Utc>> {
     meta.modified().ok().map(DateTime::<Utc>::from)
 }
 
-fn node_name(path: &Path) -> String {
+pub(crate) fn node_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
@@ -256,7 +256,43 @@ fn is_virtual_pseudo_fs_root(path: &Path) -> bool {
     }
 }
 
-fn configure_walk(
+pub(crate) fn prepare_safe_walk(
+    root: &Path,
+    cancel: &CancellationToken,
+) -> Result<(PathBuf, Metadata, jwalk::WalkDir), AnalyzerError> {
+    if cancel.is_cancelled() {
+        return Err(AnalyzerError::Cancelled);
+    }
+
+    let root_meta = std::fs::metadata(root).map_err(|e| AnalyzerError::InvalidRoot {
+        path: root.to_path_buf(),
+        reason: e.to_string(),
+    })?;
+
+    #[cfg(unix)]
+    let root_dev = {
+        use std::os::unix::fs::MetadataExt;
+        Some(root_meta.dev())
+    };
+    let root_is_symlink = std::fs::symlink_metadata(root)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    let walk_root = if root_is_symlink {
+        std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+    } else {
+        root.to_path_buf()
+    };
+
+    let walker = configure_walk(
+        &walk_root,
+        #[cfg(unix)]
+        root_dev,
+        cancel,
+    );
+    Ok((walk_root, root_meta, walker))
+}
+
+pub(crate) fn configure_walk(
     root: &Path,
     #[cfg(unix)] root_dev: Option<u64>,
     cancel: &CancellationToken,
@@ -296,6 +332,398 @@ fn configure_walk(
         })
 }
 
+/// Flat NTFS Master File Table / USN journal entry used to build a [`DiskTreeNode`] tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MftRecordEntry {
+    /// 48-bit NTFS file reference number (FRN).
+    pub file_ref_number: u64,
+    /// Parent directory's 48-bit file reference number.
+    pub parent_file_ref_number: u64,
+    /// File or directory basename.
+    pub name: String,
+    /// Logical size in bytes (`0` for directories).
+    pub size_bytes: u64,
+    /// Whether this entry is a directory.
+    pub is_dir: bool,
+}
+
+/// Builds a recursive [`DiskTreeNode`] tree from flat NTFS MFT/USN records rooted at `root_frn`.
+///
+/// Uses a `HashSet<u64>` guard to prevent infinite loops on cyclic parent links or duplicate
+/// hardlink FRNs, aggregates `size_bytes`, `apparent_bytes`, `file_count`, and `dir_count`,
+/// and sorts every directory's `children` descending by `size_bytes`. Returns `None` if
+/// `root_frn` is missing from `records`.
+pub fn build_disk_tree_from_mft_records(
+    root_path: &Path,
+    root_frn: u64,
+    records: &[MftRecordEntry],
+) -> Option<DiskTreeNode> {
+    let mut by_frn: HashMap<u64, &MftRecordEntry> = HashMap::with_capacity(records.len());
+    for rec in records {
+        by_frn.entry(rec.file_ref_number).or_insert(rec);
+    }
+
+    if !by_frn.contains_key(&root_frn) {
+        return None;
+    }
+
+    let mut children_by_parent: HashMap<u64, Vec<u64>> = HashMap::new();
+    for rec in records {
+        if rec.file_ref_number == rec.parent_file_ref_number {
+            continue;
+        }
+        children_by_parent
+            .entry(rec.parent_file_ref_number)
+            .or_default()
+            .push(rec.file_ref_number);
+    }
+
+    enum Frame {
+        Enter {
+            frn: u64,
+            path: PathBuf,
+            is_root: bool,
+        },
+        Exit {
+            path: PathBuf,
+            name: String,
+            is_dir: bool,
+            own_size: u64,
+            child_count: usize,
+        },
+    }
+
+    let mut visited: HashSet<u64> = HashSet::with_capacity(by_frn.len());
+    visited.insert(root_frn);
+
+    let mut stack = vec![Frame::Enter {
+        frn: root_frn,
+        path: root_path.to_path_buf(),
+        is_root: true,
+    }];
+    let mut built: Vec<DiskTreeNode> = Vec::new();
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Enter { frn, path, is_root } => {
+                let Some(rec) = by_frn.get(&frn) else {
+                    continue;
+                };
+                let name = if is_root && rec.name.is_empty() {
+                    node_name(root_path)
+                } else {
+                    rec.name.clone()
+                };
+
+                let mut child_frns = Vec::new();
+                if rec.is_dir
+                    && let Some(raw_children) = children_by_parent.get(&frn)
+                {
+                    for &child_frn in raw_children {
+                        if by_frn.contains_key(&child_frn) && visited.insert(child_frn) {
+                            child_frns.push(child_frn);
+                        }
+                    }
+                }
+
+                let child_count = child_frns.len();
+                stack.push(Frame::Exit {
+                    path: path.clone(),
+                    name,
+                    is_dir: rec.is_dir,
+                    own_size: rec.size_bytes,
+                    child_count,
+                });
+
+                for child_frn in child_frns.into_iter().rev() {
+                    if let Some(child_rec) = by_frn.get(&child_frn) {
+                        stack.push(Frame::Enter {
+                            frn: child_frn,
+                            path: path.join(&child_rec.name),
+                            is_root: false,
+                        });
+                    }
+                }
+            }
+            Frame::Exit {
+                path,
+                name,
+                is_dir,
+                own_size,
+                child_count,
+            } => {
+                let split_idx = built.len().saturating_sub(child_count);
+                let mut children = built.split_off(split_idx);
+
+                let (size_bytes, apparent_bytes, file_count, dir_count) = if is_dir {
+                    let mut sz = 0u64;
+                    let mut app = 0u64;
+                    let mut fc = 0u64;
+                    let mut dc = 0u64;
+                    for child in &children {
+                        sz = sz.saturating_add(child.size_bytes);
+                        app = app.saturating_add(child.apparent_bytes);
+                        fc = fc.saturating_add(child.file_count);
+                        dc = dc
+                            .saturating_add(child.dir_count)
+                            .saturating_add(u64::from(child.is_dir));
+                    }
+                    children.sort_by(|a, b| {
+                        b.size_bytes
+                            .cmp(&a.size_bytes)
+                            .then_with(|| b.apparent_bytes.cmp(&a.apparent_bytes))
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                    (sz, app, fc, dc)
+                } else {
+                    (own_size, own_size, 1, 0)
+                };
+
+                built.push(DiskTreeNode {
+                    name,
+                    path,
+                    size_bytes,
+                    apparent_bytes,
+                    file_count,
+                    dir_count,
+                    is_dir,
+                    modified_at: None,
+                    children,
+                });
+            }
+        }
+    }
+
+    built.pop()
+}
+
+#[cfg(target_os = "windows")]
+mod windows_mft {
+    use std::ffi::c_void;
+    use std::path::Path;
+
+    use tokio_util::sync::CancellationToken;
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        FSCTL_ENUM_USN_DATA, FSCTL_GET_NTFS_VOLUME_DATA, MFT_ENUM_DATA_V0, NTFS_VOLUME_DATA_BUFFER,
+        USN_RECORD_V2,
+    };
+
+    use super::{DiskTreeNode, MftRecordEntry, build_disk_tree_from_mft_records, node_name};
+
+    const NTFS_ROOT_FRN: u64 = 5;
+    const FRN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+    struct HandleGuard(HANDLE);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+                // SAFETY: `self.0` is an open Win32 volume handle obtained from `CreateFileW`
+                // and has not yet been closed.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn parse_volume_drive_letter(root: &Path) -> Option<char> {
+        let raw = root.to_str()?;
+        let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let rest = &trimmed[2..];
+            if rest.is_empty() || rest == r"\" || rest == "/" {
+                return Some((bytes[0] as char).to_ascii_uppercase());
+            }
+        }
+        None
+    }
+
+    fn trim_tree_depth(node: &mut DiskTreeNode, depth: usize, max_depth: usize) {
+        if depth >= max_depth {
+            node.children.clear();
+            return;
+        }
+        for child in &mut node.children {
+            trim_tree_depth(child, depth + 1, max_depth);
+        }
+    }
+
+    pub(super) fn try_scan_ntfs_volume(
+        root: &Path,
+        max_depth: Option<usize>,
+        cancel: &CancellationToken,
+    ) -> Option<DiskTreeNode> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let drive = parse_volume_drive_letter(root)?;
+        let volume_path = format!(r"\\.\{drive}:");
+        let mut wide: Vec<u16> = volume_path.encode_utf16().collect();
+        wide.push(0);
+
+        // SAFETY: `wide` is NUL-terminated UTF-16, and all pointer arguments for security
+        // attributes and template handle are null as permitted by `CreateFileW`.
+        let raw_handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw_handle == INVALID_HANDLE_VALUE || raw_handle.is_null() {
+            tracing::debug!(
+                path = %root.display(),
+                "CreateFileW failed for NTFS volume (likely insufficient privileges); falling back"
+            );
+            return None;
+        }
+        let handle = HandleGuard(raw_handle);
+
+        let mut vol_data = NTFS_VOLUME_DATA_BUFFER::default();
+        let mut bytes_returned: u32 = 0;
+        // SAFETY: `handle.0` is a valid volume handle; `vol_data` is sized for
+        // `NTFS_VOLUME_DATA_BUFFER` and `bytes_returned` is valid stack storage.
+        let is_ntfs = unsafe {
+            DeviceIoControl(
+                handle.0,
+                FSCTL_GET_NTFS_VOLUME_DATA,
+                std::ptr::null(),
+                0,
+                (&raw mut vol_data).cast::<c_void>(),
+                std::mem::size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32,
+                &raw mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if is_ntfs == 0 {
+            tracing::debug!(path = %root.display(), "FSCTL_GET_NTFS_VOLUME_DATA failed; not NTFS");
+            return None;
+        }
+
+        let mut enum_data = MFT_ENUM_DATA_V0 {
+            StartFileReferenceNumber: 0,
+            LowUsn: 0,
+            HighUsn: i64::MAX,
+        };
+        // 64 KiB buffer aligned to 8 bytes (`u64`) for `USN_RECORD_V2` reads.
+        let mut aligned_buf = vec![0u64; 8192];
+        let buf_bytes_len = (aligned_buf.len() * std::mem::size_of::<u64>()) as u32;
+        let mut records: Vec<MftRecordEntry> = Vec::new();
+        let mut saw_root = false;
+
+        loop {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let mut returned: u32 = 0;
+            // SAFETY: `enum_data` is initialized `MFT_ENUM_DATA_V0`, `aligned_buf` is
+            // writable for `buf_bytes_len` bytes, and `returned` is valid stack storage.
+            let ok = unsafe {
+                DeviceIoControl(
+                    handle.0,
+                    FSCTL_ENUM_USN_DATA,
+                    (&raw const enum_data).cast::<c_void>(),
+                    std::mem::size_of::<MFT_ENUM_DATA_V0>() as u32,
+                    aligned_buf.as_mut_ptr().cast::<c_void>(),
+                    buf_bytes_len,
+                    &raw mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || returned <= 8 {
+                break;
+            }
+
+            let byte_len = (returned as usize).min(buf_bytes_len as usize);
+            // SAFETY: `aligned_buf` has `byte_len <= aligned_buf.len() * 8` initialized bytes
+            // written by `DeviceIoControl`.
+            let buf: &[u8] =
+                unsafe { std::slice::from_raw_parts(aligned_buf.as_ptr().cast::<u8>(), byte_len) };
+
+            let next_frn = u64::from_le_bytes(buf[..8].try_into().ok()?);
+            let mut offset = 8usize;
+
+            while offset + std::mem::size_of::<USN_RECORD_V2>() <= byte_len {
+                // SAFETY: `offset + size_of::<USN_RECORD_V2>() <= byte_len`, so reading an
+                // unaligned `USN_RECORD_V2` header is within `buf` bounds.
+                let usn_rec = unsafe {
+                    std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<USN_RECORD_V2>())
+                };
+                let rec_len = usn_rec.RecordLength as usize;
+                if rec_len < std::mem::size_of::<USN_RECORD_V2>() || offset + rec_len > byte_len {
+                    break;
+                }
+
+                if usn_rec.MajorVersion == 2 {
+                    let name_offset = usn_rec.FileNameOffset as usize;
+                    let name_bytes = usn_rec.FileNameLength as usize;
+                    if name_offset + name_bytes <= rec_len && name_bytes % 2 == 0 {
+                        let name_slice =
+                            &buf[offset + name_offset..offset + name_offset + name_bytes];
+                        let utf16: Vec<u16> = name_slice
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        let name = String::from_utf16_lossy(&utf16);
+                        let frn = usn_rec.FileReferenceNumber & FRN_MASK;
+                        let parent_frn = usn_rec.ParentFileReferenceNumber & FRN_MASK;
+                        if frn == NTFS_ROOT_FRN {
+                            saw_root = true;
+                        }
+                        records.push(MftRecordEntry {
+                            file_ref_number: frn,
+                            parent_file_ref_number: parent_frn,
+                            name,
+                            size_bytes: 0,
+                            is_dir: (usn_rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
+                        });
+                    }
+                }
+
+                offset += rec_len;
+            }
+
+            if next_frn == enum_data.StartFileReferenceNumber {
+                break;
+            }
+            enum_data.StartFileReferenceNumber = next_frn;
+        }
+
+        if records.is_empty() {
+            tracing::debug!(path = %root.display(), "FSCTL_ENUM_USN_DATA returned empty records; falling back");
+            return None;
+        }
+
+        if !saw_root {
+            records.push(MftRecordEntry {
+                file_ref_number: NTFS_ROOT_FRN,
+                parent_file_ref_number: NTFS_ROOT_FRN,
+                name: node_name(root),
+                size_bytes: 0,
+                is_dir: true,
+            });
+        }
+
+        let mut tree = build_disk_tree_from_mft_records(root, NTFS_ROOT_FRN, &records)?;
+        if let Some(limit) = max_depth {
+            trim_tree_depth(&mut tree, 0, limit);
+        }
+        Some(tree)
+    }
+}
+
 /// Scans `root` in parallel (`jwalk`/`rayon`) and builds a recursive [`DiskTreeNode`] tree
 /// sorted by `size_bytes` descending, respecting `max_depth` and `cancel`.
 pub fn scan_disk_tree(
@@ -305,6 +733,20 @@ pub fn scan_disk_tree(
 ) -> Result<DiskTreeNode, AnalyzerError> {
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(tree) = windows_mft::try_scan_ntfs_volume(root, max_depth, cancel) {
+            return Ok(tree);
+        }
+        if cancel.is_cancelled() {
+            return Err(AnalyzerError::Cancelled);
+        }
+        tracing::debug!(
+            path = %root.display(),
+            "NTFS MFT fast path skipped or failed; falling back to jwalk scanner"
+        );
     }
 
     let root_meta = std::fs::metadata(root).map_err(|e| AnalyzerError::InvalidRoot {

@@ -1,13 +1,16 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use broomie_core::analyzer::{HiddenSpaceInsight, LargeFileEntry, LargeOldFilter};
+use broomie_core::analyzer::{
+    BrokenFilesReport, HiddenSpaceInsight, LargeFileEntry, LargeOldFilter, MediaDuplicateReport,
+};
 use broomie_core::cleaners::CleanItem;
 use broomie_core::monitor::{
     AgentNode, AgentState, HardwareHealthSnapshot, JunkReport, ProcessSocketSummary,
-    ResourceSnapshot, SystemHealthScore, compute_health_score_with_hardware,
+    ResourceSnapshot, SentinelStatus, SystemHealthScore, compute_health_score_with_hardware,
 };
 use broomie_core::platform::PlatformProfile;
+use broomie_core::storage::SentinelEventRecord;
 use broomie_core::{
     BroomieError, CoreBackend, CoreCommand, CoreEvent, OptimizationReport, ScanProfile,
     ScanSummary, SmartCareReport,
@@ -18,7 +21,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::McpError;
-use crate::protocol::{CallToolResult, ToolDefinition};
+use crate::protocol::{CallToolResult, ToolAnnotations, ToolDefinition};
 
 pub const TOOL_SYSTEM_HEALTH: &str = "broomie_system_health";
 pub const TOOL_SCAN_JUNK: &str = "broomie_scan_junk";
@@ -27,23 +30,30 @@ pub const TOOL_JUNK_REPORT: &str = "broomie_junk_report";
 pub const TOOL_FIND_LARGE_FILES: &str = "find_large_files";
 pub const TOOL_SCAN_OPTIMIZATIONS: &str = "scan_optimizations";
 pub const TOOL_SMART_CARE: &str = "broomie_smart_care";
+pub const TOOL_SCAN_MEDIA_DUPLICATES: &str = "scan_media_duplicates";
+pub const TOOL_SCAN_BROKEN_FILES: &str = "scan_broken_files";
 
 const DEFAULT_MIN_SIZE_MB: u64 = 100;
 const DEFAULT_TOP_FILES: usize = 25;
 const MAX_TOP_FILES: u64 = 200;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
+const DEFAULT_MAX_HAMMING_DISTANCE: u32 = 6;
+const MAX_HAMMING_DISTANCE: i64 = 16;
+const DEFAULT_SENTINEL_EVENTS_LIMIT: usize = 10;
 
-/// Returns the 7 read-only MCP tool descriptors for `tools/list`.
+/// Returns the 9 read-only MCP tool descriptors for `tools/list`.
 pub fn list_tools() -> Vec<ToolDefinition> {
+    let ro = ToolAnnotations::read_only();
     vec![
         ToolDefinition {
             name: TOOL_SYSTEM_HEALTH.to_string(),
-            description: "Inspect detected platform profile, live CPU/RAM/swap/disk/network/temperature telemetry, threshold-based health alerts, and hidden disk-space insights (read-only).".to_string(),
+            description: "Inspect detected platform profile, live CPU/RAM/swap/disk/network/temperature telemetry, threshold-based health alerts, hidden disk-space insights, hardware health, process network telemetry, and uninstall sentinel status/events (read-only).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {},
                 "additionalProperties": false
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: TOOL_SCAN_JUNK.to_string(),
@@ -59,6 +69,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: TOOL_LIST_AGENTS.to_string(),
@@ -73,6 +84,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: TOOL_JUNK_REPORT.to_string(),
@@ -88,6 +100,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: TOOL_FIND_LARGE_FILES.to_string(),
@@ -118,6 +131,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: TOOL_SCAN_OPTIMIZATIONS.to_string(),
@@ -127,6 +141,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "properties": {},
                 "additionalProperties": false
             }),
+            annotations: ro.clone(),
         },
         ToolDefinition {
             name: TOOL_SMART_CARE.to_string(),
@@ -136,6 +151,51 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "properties": {},
                 "additionalProperties": false
             }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_SCAN_MEDIA_DUPLICATES.to_string(),
+            description: "Strictly read-only perceptual image/audio/video duplicate scanner (dHash + audio metadata tags + optional ffmpeg CLI frame hashes); returns ranked duplicate groups with highest-quality copy marked is_recommended_keep. Never modifies or deletes files.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Directory to scan (defaults to user home directory)"
+                    },
+                    "max_hamming_distance": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 16,
+                        "description": "Maximum perceptual dHash Hamming distance for image matching, clamped to 0..=16 (default: 6)"
+                    },
+                    "include_video": {
+                        "type": "boolean",
+                        "description": "When true, also compute video frame hashes if ffmpeg is installed (default: false)"
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_SCAN_BROKEN_FILES.to_string(),
+            description: "Strictly read-only detector for structurally corrupted PNG/JPEG/ZIP/PDF files and magic-byte vs file-extension mismatches. Never modifies or deletes files.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Directory to scan (defaults to user home directory)"
+                    },
+                    "check_bad_extensions": {
+                        "type": "boolean",
+                        "description": "When true, also report files whose extension disagrees with their magic-byte signature (default: true)"
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro,
         },
     ]
 }
@@ -181,8 +241,12 @@ pub(crate) async fn call_tool_rpc_cancellable(
         TOOL_FIND_LARGE_FILES => handle_find_large_files(arguments, backend, cancel).await,
         TOOL_SCAN_OPTIMIZATIONS => handle_scan_optimizations(arguments, backend, cancel).await,
         TOOL_SMART_CARE => handle_smart_care(arguments, backend, cancel).await,
+        TOOL_SCAN_MEDIA_DUPLICATES => {
+            handle_scan_media_duplicates(arguments, backend, cancel).await
+        }
+        TOOL_SCAN_BROKEN_FILES => handle_scan_broken_files(arguments, backend, cancel).await,
         other => Ok(CallToolResult::err_message(format!(
-            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}, {TOOL_SMART_CARE}."
+            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}, {TOOL_SMART_CARE}, {TOOL_SCAN_MEDIA_DUPLICATES}, {TOOL_SCAN_BROKEN_FILES}."
         ))),
     }
 }
@@ -222,6 +286,8 @@ struct SystemHealthOutput {
     hidden_space_insights: Vec<HiddenSpaceInsight>,
     hardware_health: Option<HardwareHealthSnapshot>,
     process_network: Vec<ProcessSocketSummary>,
+    sentinel_status: Option<SentinelStatus>,
+    recent_sentinel_events: Vec<SentinelEventRecord>,
 }
 
 async fn run_optional_command<T, F>(
@@ -319,10 +385,37 @@ async fn handle_system_health(
     let process_network = run_optional_command(
         backend,
         CoreCommand::SampleProcessNetwork { top: 10 },
-        cancel,
+        cancel.clone(),
         "process network telemetry",
         |ev| match ev {
             CoreEvent::ProcessNetworkReady(summaries) => Some(summaries),
+            _ => None,
+        },
+    )
+    .await?
+    .unwrap_or_default();
+
+    let sentinel_status = run_optional_command(
+        backend,
+        CoreCommand::SentinelStatus,
+        cancel.clone(),
+        "sentinel status",
+        |ev| match ev {
+            CoreEvent::SentinelStatusReady(status) => Some(status),
+            _ => None,
+        },
+    )
+    .await?;
+
+    let recent_sentinel_events = run_optional_command(
+        backend,
+        CoreCommand::ListSentinelEvents {
+            limit: DEFAULT_SENTINEL_EVENTS_LIMIT,
+        },
+        cancel,
+        "sentinel events",
+        |ev| match ev {
+            CoreEvent::SentinelEventsReady(events) => Some(events),
             _ => None,
         },
     )
@@ -340,6 +433,8 @@ async fn handle_system_health(
         hidden_space_insights,
         hardware_health,
         process_network,
+        sentinel_status,
+        recent_sentinel_events,
     };
     Ok(CallToolResult::ok_json(&output)?)
 }
@@ -616,6 +711,24 @@ async fn handle_junk_report(
     Ok(CallToolResult::ok_json(&output)?)
 }
 
+fn resolve_scan_root(
+    path: Option<String>,
+    backend: &Arc<dyn CoreBackend>,
+    tool_name: &str,
+) -> Result<PathBuf, McpError> {
+    match path {
+        Some(p) => {
+            if p.trim().is_empty() {
+                return Err(McpError::InvalidParams(format!(
+                    "Invalid arguments for {tool_name}: 'path' must not be empty"
+                )));
+            }
+            Ok(PathBuf::from(p))
+        }
+        None => Ok(backend.paths().home),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FindLargeFilesArgs {
@@ -651,17 +764,7 @@ async fn handle_find_large_files(
             ))
         })?;
 
-    let root = match args.path {
-        Some(p) => {
-            if p.trim().is_empty() {
-                return Err(McpError::InvalidParams(format!(
-                    "Invalid arguments for {TOOL_FIND_LARGE_FILES}: 'path' must not be empty"
-                )));
-            }
-            PathBuf::from(p)
-        }
-        None => backend.paths().home,
-    };
+    let root = resolve_scan_root(args.path, backend, TOOL_FIND_LARGE_FILES)?;
 
     let min_size_mb = match args.min_size_mb {
         None => DEFAULT_MIN_SIZE_MB,
@@ -773,6 +876,102 @@ async fn handle_smart_care(
             _ => None,
         })
         .ok_or(McpError::MissingEvent("SmartCareReady"))?;
+
+    Ok(CallToolResult::ok_json(&report)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScanMediaDuplicatesArgs {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    max_hamming_distance: Option<i64>,
+    #[serde(default)]
+    include_video: Option<bool>,
+}
+
+async fn handle_scan_media_duplicates(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: ScanMediaDuplicatesArgs =
+        serde_json::from_value(Value::Object(arguments)).map_err(|err| {
+            McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_SCAN_MEDIA_DUPLICATES}: {err}"
+            ))
+        })?;
+
+    let root = resolve_scan_root(args.path, backend, TOOL_SCAN_MEDIA_DUPLICATES)?;
+    let max_hamming_distance = args
+        .max_hamming_distance
+        .map_or(DEFAULT_MAX_HAMMING_DISTANCE, |v| {
+            v.clamp(0, MAX_HAMMING_DISTANCE) as u32
+        });
+    let include_video = args.include_video.unwrap_or(false);
+
+    let events = run_command(
+        backend,
+        CoreCommand::FindMediaDuplicates {
+            root,
+            max_hamming_distance,
+            include_video,
+        },
+        cancel,
+    )
+    .await?;
+    let report: MediaDuplicateReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::MediaDuplicatesReady(report) => Some(report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("MediaDuplicatesReady"))?;
+
+    Ok(CallToolResult::ok_json(&report)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScanBrokenFilesArgs {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    check_bad_extensions: Option<bool>,
+}
+
+async fn handle_scan_broken_files(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: ScanBrokenFilesArgs =
+        serde_json::from_value(Value::Object(arguments)).map_err(|err| {
+            McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_SCAN_BROKEN_FILES}: {err}"
+            ))
+        })?;
+
+    let root = resolve_scan_root(args.path, backend, TOOL_SCAN_BROKEN_FILES)?;
+    let check_bad_extensions = args.check_bad_extensions.unwrap_or(true);
+
+    let events = run_command(
+        backend,
+        CoreCommand::ScanBrokenFiles {
+            root,
+            check_bad_extensions,
+        },
+        cancel,
+    )
+    .await?;
+    let report: BrokenFilesReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::BrokenFilesReady(report) => Some(report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("BrokenFilesReady"))?;
 
     Ok(CallToolResult::ok_json(&report)?)
 }

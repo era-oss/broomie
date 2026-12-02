@@ -10,8 +10,9 @@ use broomie_core::{
 };
 use broomie_mcp::{
     MAX_JSON_RPC_LINE_BYTES, MCP_PROTOCOL_VERSION, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT,
-    TOOL_LIST_AGENTS, TOOL_SCAN_JUNK, TOOL_SCAN_OPTIMIZATIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH,
-    error_codes, handle_json_rpc_line, run_reader_writer,
+    TOOL_LIST_AGENTS, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES,
+    TOOL_SCAN_OPTIMIZATIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH, error_codes,
+    handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -272,7 +273,7 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
 }
 
 #[tokio::test]
-async fn sequential_multi_message_session_full_handshake_and_all_seven_tools() {
+async fn sequential_multi_message_session_full_handshake_and_all_nine_tools() {
     let backend = mock_backend();
 
     let session = [
@@ -347,6 +348,20 @@ async fn sequential_multi_message_session_full_handshake_and_all_seven_tools() {
             "params": { "name": TOOL_SMART_CARE, "arguments": {} }
         })
         .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": TOOL_SCAN_MEDIA_DUPLICATES, "arguments": { "max_hamming_distance": 6, "include_video": false } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": TOOL_SCAN_BROKEN_FILES, "arguments": { "check_bad_extensions": true } }
+        })
+        .to_string(),
     ];
 
     let input = format!("{}\n", session.join("\n"));
@@ -361,8 +376,8 @@ async fn sequential_multi_message_session_full_handshake_and_all_seven_tools() {
         .map(|l| serde_json::from_str(l).expect("valid response JSON line"))
         .collect();
 
-    // 10 messages sent, 1 notification -> 9 responses expected
-    assert_eq!(responses.len(), 9);
+    // 12 messages sent, 1 notification -> 11 responses expected
+    assert_eq!(responses.len(), 11);
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(
         responses[0]["result"]["protocolVersion"],
@@ -372,10 +387,20 @@ async fn sequential_multi_message_session_full_handshake_and_all_seven_tools() {
     assert_eq!(responses[1]["id"], 2);
     assert_eq!(
         responses[1]["result"]["tools"].as_array().map(Vec::len),
-        Some(7)
+        Some(9)
     );
 
-    for (idx, expected_id) in [(2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9)] {
+    for (idx, expected_id) in [
+        (2, 3),
+        (3, 4),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 8),
+        (8, 9),
+        (9, 10),
+        (10, 11),
+    ] {
         assert_eq!(responses[idx]["id"], expected_id);
         assert_eq!(responses[idx]["result"]["isError"], false);
         let payload_text = responses[idx]["result"]["content"][0]["text"]
@@ -391,6 +416,14 @@ async fn sequential_multi_message_session_full_handshake_and_all_seven_tools() {
             assert!(
                 parsed["process_network"].is_array(),
                 "broomie_system_health must include process_network: {parsed}"
+            );
+            assert!(
+                parsed["sentinel_status"].is_object(),
+                "broomie_system_health must include sentinel_status: {parsed}"
+            );
+            assert!(
+                parsed["recent_sentinel_events"].is_array(),
+                "broomie_system_health must include recent_sentinel_events: {parsed}"
             );
         }
     }
@@ -450,6 +483,8 @@ impl CoreBackend for SlowCancellableBackend {
                     | CoreCommand::SampleHardwareHealth
                     | CoreCommand::SampleProcessNetwork { .. }
                     | CoreCommand::RunSmartCareScan
+                    | CoreCommand::FindMediaDuplicates { .. }
+                    | CoreCommand::ScanBrokenFiles { .. }
             ) {
                 tokio::select! {
                     () = cancel.cancelled() => return Err(BroomieError::Cancelled),
@@ -816,6 +851,65 @@ async fn system_health_honors_cancellation_during_hardware_and_network_sampling(
         tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
             .await
             .expect("cancelled broomie_system_health must finish promptly")
+            .expect("read cancelled response");
+        let resp: Value = serde_json::from_str(&line).expect("cancel json");
+        assert_eq!(resp["id"], case_id);
+        assert_eq!(resp["result"]["isError"], true);
+
+        drop(writer);
+        server_handle
+            .await
+            .expect("join server")
+            .expect("server ok");
+    }
+}
+
+#[tokio::test]
+async fn m3_media_and_broken_tools_support_cancellation_notification() {
+    for (case_id, tool_name) in [
+        (30_u64, TOOL_SCAN_MEDIA_DUPLICATES),
+        (31_u64, TOOL_SCAN_BROKEN_FILES),
+    ] {
+        let backend: Arc<dyn CoreBackend> = Arc::new(SlowCancellableBackend {
+            inner: MockCoreBackend::new(),
+        });
+
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(4096);
+
+        let server_handle =
+            tokio::spawn(async move { run_reader_writer(server_in, server_out, backend).await });
+
+        let mut writer = client_in;
+        let mut reader = BufReader::new(client_out);
+
+        let call_line = json!({
+            "jsonrpc": "2.0",
+            "id": case_id,
+            "method": "tools/call",
+            "params": { "name": tool_name, "arguments": {} }
+        })
+        .to_string();
+        writer.write_all(call_line.as_bytes()).await.expect("write");
+        writer.write_all(b"\n").await.expect("nl");
+
+        let cancel_line = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": case_id }
+        })
+        .to_string();
+        writer
+            .write_all(cancel_line.as_bytes())
+            .await
+            .expect("write cancel");
+        writer.write_all(b"\n").await.expect("nl");
+        writer.flush().await.expect("flush");
+
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+            .await
+            .expect("cancelled M3 tool must finish promptly")
             .expect("read cancelled response");
         let resp: Value = serde_json::from_str(&line).expect("cancel json");
         assert_eq!(resp["id"], case_id);

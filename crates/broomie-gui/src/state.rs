@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use broomie_core::analyzer::{
-    ConfigReference, DiskTreeNode, HiddenSpaceInsight, LargeFileEntry, OrphanedAppEntry,
-    OutdatedReport,
+    BrokenFilesReport, ConfigReference, DiskTreeNode, HiddenSpaceInsight, LargeFileEntry,
+    MediaDuplicateReport, MediaKind, OrphanedAppEntry, OutdatedReport, TreemapRect,
+    compute_squarified_treemap,
 };
 use broomie_core::cleaners::dev::docker::{
     conflicting_prune_item_ids, deduplicate_overlapping_prune_items,
@@ -13,10 +14,11 @@ use broomie_core::cleaners::{
 };
 use broomie_core::monitor::{
     AgentNode, AgentState, AgentTreeSnapshot, HardwareHealthSnapshot, JunkReport,
-    ProcessSocketSummary, ReapReport, ResourceSnapshot, SystemHealthScore,
+    ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus, SystemHealthScore,
     compute_health_score_with_hardware,
 };
 use broomie_core::platform::{ElevationPlan, OsKind, PlatformProfile, PrivilegeLevel};
+use broomie_core::storage::SentinelEventRecord;
 use broomie_core::{
     BroomieConfig, CleanSummary, CoreBackend, CoreEvent, DeletionMode, DiagnosticCounts,
     DiagnosticEntry, DiagnosticLevel, OptimizationAction, OptimizationApplyResult,
@@ -203,6 +205,11 @@ pub struct GuiState {
     pub last_uninstall_refs: Option<(String, Vec<ConfigReference>, Option<String>)>,
     pub large_min_size_mb: u64,
     pub selected_large_paths: BTreeSet<PathBuf>,
+    pub media_duplicates: Option<MediaDuplicateReport>,
+    pub selected_media_paths: BTreeSet<PathBuf>,
+    pub broken_files: Option<BrokenFilesReport>,
+    pub sentinel_status: Option<SentinelStatus>,
+    pub sentinel_events: Vec<SentinelEventRecord>,
     pub optimizations: Option<OptimizationReport>,
     pub selected_opt_id: Option<String>,
     pub pending_opt_confirm: Option<OptimizationRecommendation>,
@@ -245,6 +252,11 @@ impl GuiState {
             last_uninstall_refs: None,
             large_min_size_mb: 50,
             selected_large_paths: BTreeSet::new(),
+            media_duplicates: None,
+            selected_media_paths: BTreeSet::new(),
+            broken_files: None,
+            sentinel_status: None,
+            sentinel_events: Vec::new(),
             optimizations: None,
             selected_opt_id: None,
             pending_opt_confirm: None,
@@ -806,6 +818,39 @@ impl GuiState {
                 self.process_network = summaries;
                 self.busy = false;
             }
+            CoreEvent::MediaDuplicatesReady(report) => {
+                self.status_message = format!(
+                    "Media duplicates: {} group(s) ({} reclaimable across {} image(s), {} audio, {} video)",
+                    report.groups.len(),
+                    format_bytes(report.total_wasted_bytes),
+                    report.scanned_images,
+                    report.scanned_audio,
+                    report.scanned_video
+                );
+                self.media_duplicates = Some(report);
+                self.prune_media_selection();
+                self.busy = false;
+            }
+            CoreEvent::BrokenFilesReady(report) => {
+                self.status_message = format!(
+                    "Integrity scan: {} broken file(s), {} mismatched extension(s) ({} scanned)",
+                    report.broken_files.len(),
+                    report.bad_extensions.len(),
+                    report.scanned_files
+                );
+                self.broken_files = Some(report);
+                self.busy = false;
+            }
+            CoreEvent::SentinelEventsReady(events) => {
+                self.status_message = format!("Sentinel: {} recent event(s)", events.len());
+                self.sentinel_events = events;
+                self.busy = false;
+            }
+            CoreEvent::SentinelStatusReady(status) => {
+                self.status_message = format!("Sentinel ({}): {}", status.backend, status.detail);
+                self.sentinel_status = Some(status);
+                self.busy = false;
+            }
             CoreEvent::Error(msg) => {
                 if let Some(prompt) = &mut self.elevation_prompt
                     && prompt.submitting
@@ -949,6 +994,14 @@ impl GuiState {
         mode: DeletionMode,
     ) -> GuiCleanAction {
         let items = self.selected_items_for_section(section);
+        self.resolve_clean_action(items, mode)
+    }
+
+    fn resolve_clean_action(
+        &mut self,
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+    ) -> GuiCleanAction {
         if items.is_empty() {
             return GuiCleanAction::NothingSelected;
         }
@@ -1160,6 +1213,170 @@ impl GuiState {
                 }
             })
             .collect()
+    }
+
+    /// Computes squarified treemap layout rectangles for [`Self::disk_tree`].
+    ///
+    /// Returns an empty `Vec` when no disk tree has been scanned yet.
+    pub fn disk_treemap_rects(
+        &self,
+        width: f32,
+        height: f32,
+        max_items: usize,
+    ) -> Vec<TreemapRect> {
+        self.disk_tree
+            .as_ref()
+            .map(|tree| compute_squarified_treemap(tree, width, height, max_items))
+            .unwrap_or_default()
+    }
+
+    /// Toggles selection of a perceptual media duplicate `path`, strictly enforcing the
+    /// keep-≥1-copy invariant per [`broomie_core::analyzer::MediaDuplicateGroup`].
+    ///
+    /// Returns `false` and refuses selection if selecting `path` would leave zero unselected
+    /// copies in any group containing `path`, or if `path` is not present in
+    /// [`Self::media_duplicates`].
+    pub fn toggle_media_duplicate_selection(&mut self, path: &Path) -> bool {
+        if self.selected_media_paths.remove(path) {
+            return true;
+        }
+        let Some(report) = &self.media_duplicates else {
+            return false;
+        };
+        let mut found_in_group = false;
+        for group in &report.groups {
+            if group.items.iter().any(|item| item.path == path) {
+                found_in_group = true;
+                let remaining_unselected = group
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        item.path != path && !self.selected_media_paths.contains(&item.path)
+                    })
+                    .count();
+                if remaining_unselected == 0 {
+                    return false;
+                }
+            }
+        }
+        if !found_in_group {
+            return false;
+        }
+        self.selected_media_paths.insert(path.to_path_buf());
+        true
+    }
+
+    /// Returns `true` if `path` is currently selected in [`Self::selected_media_paths`].
+    pub fn is_media_duplicate_selected(&self, path: &Path) -> bool {
+        self.selected_media_paths.contains(path)
+    }
+
+    /// Converts [`Self::selected_media_paths`] into [`RiskLevel::Moderate`] [`CleanItem`]s for
+    /// Trash-by-default deletion, re-verifying the keep-≥1-copy invariant per group so all
+    /// copies of a group can never be returned.
+    pub fn selected_media_clean_items(&self) -> Vec<CleanItem> {
+        let Some(report) = &self.media_duplicates else {
+            return Vec::new();
+        };
+
+        // Re-verify keep-≥1-copy invariant even if `selected_media_paths` was edited directly.
+        let mut protected_keep_paths = BTreeSet::new();
+        for group in &report.groups {
+            let unselected_count = group
+                .items
+                .iter()
+                .filter(|item| !self.selected_media_paths.contains(&item.path))
+                .count();
+            if unselected_count == 0
+                && let Some(keep_item) = group
+                    .items
+                    .iter()
+                    .find(|item| item.is_recommended_keep)
+                    .or_else(|| group.items.first())
+            {
+                protected_keep_paths.insert(keep_item.path.clone());
+            }
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut items = Vec::new();
+        for group in &report.groups {
+            let kind_label = match group.kind {
+                MediaKind::Image => "Image",
+                MediaKind::Audio => "Audio",
+                MediaKind::Video => "Video",
+            };
+            for item in &group.items {
+                if !self.selected_media_paths.contains(&item.path)
+                    || protected_keep_paths.contains(&item.path)
+                    || !seen.insert(item.path.clone())
+                {
+                    continue;
+                }
+                let file_name = item
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| item.path.to_string_lossy().into_owned());
+                items.push(CleanItem {
+                    id: format!("media_duplicate:{}", item.path.to_string_lossy()),
+                    cleaner_id: "analyzer.media_duplicates".to_string(),
+                    label: format!("Media Duplicate ({kind_label}): {file_name}"),
+                    path: item.path.clone(),
+                    allowed_root: item.path.parent().map(Path::to_path_buf),
+                    size_bytes: item.size_bytes,
+                    file_count: 1,
+                    category: CleanerCategory::Duplicate,
+                    risk: RiskLevel::Moderate,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default: false,
+                    requires_elevation: None,
+                    active_pids: Vec::new(),
+                    activity: None,
+                    notes: Some(format!("Group {}", group.group_key)),
+                });
+            }
+        }
+        items
+    }
+
+    /// Initiates Trash-by-default cleaning for selected perceptual media duplicates.
+    pub fn begin_clean_media_duplicates(&mut self, mode: DeletionMode) -> GuiCleanAction {
+        let items = self.selected_media_clean_items();
+        self.resolve_clean_action(items, mode)
+    }
+
+    /// Prunes paths no longer present in [`Self::media_duplicates`] and enforces the
+    /// keep-≥1-copy invariant across every group.
+    pub fn prune_media_selection(&mut self) {
+        let Some(report) = &self.media_duplicates else {
+            self.selected_media_paths.clear();
+            return;
+        };
+        let present: BTreeSet<PathBuf> = report
+            .groups
+            .iter()
+            .flat_map(|g| g.items.iter().map(|i| i.path.clone()))
+            .collect();
+        self.selected_media_paths
+            .retain(|path| present.contains(path));
+
+        for group in &report.groups {
+            let unselected_count = group
+                .items
+                .iter()
+                .filter(|item| !self.selected_media_paths.contains(&item.path))
+                .count();
+            if unselected_count == 0
+                && let Some(keep_item) = group
+                    .items
+                    .iter()
+                    .find(|item| item.is_recommended_keep)
+                    .or_else(|| group.items.first())
+            {
+                self.selected_media_paths.remove(&keep_item.path);
+            }
+        }
     }
 
     /// Records a [`DiagnosticEntry`] into [`Self::diagnostic_logs`], deduplicating by live
@@ -1391,6 +1608,31 @@ impl GuiState {
                 .retain(|entry| !pruned_paths.contains(&entry.path));
             self.selected_large_paths
                 .retain(|path| !pruned_paths.contains(path));
+            self.selected_media_paths
+                .retain(|path| !pruned_paths.contains(path));
+            if let Some(report) = &mut self.media_duplicates {
+                for group in &mut report.groups {
+                    group
+                        .items
+                        .retain(|item| !pruned_paths.contains(&item.path));
+                    if !group.items.is_empty()
+                        && !group.items.iter().any(|item| item.is_recommended_keep)
+                    {
+                        group.items[0].is_recommended_keep = true;
+                    }
+                    group.wasted_bytes = group
+                        .items
+                        .iter()
+                        .filter(|item| !item.is_recommended_keep)
+                        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+                }
+                report.groups.retain(|group| group.items.len() >= 2);
+                report.total_wasted_bytes = report
+                    .groups
+                    .iter()
+                    .fold(0u64, |acc, group| acc.saturating_add(group.wasted_bytes));
+            }
+            self.prune_media_selection();
         }
     }
 

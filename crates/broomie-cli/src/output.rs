@@ -38,6 +38,14 @@ pub fn write_json<T: Serialize>(out: &mut dyn Write, value: &T) -> miette::Resul
     Ok(())
 }
 
+/// Serializes `value` as a single compact JSON line (NDJSON) and flushes `out`.
+pub fn write_json_line<T: Serialize>(out: &mut dyn Write, value: &T) -> miette::Result<()> {
+    let json = serde_json::to_string(value).into_diagnostic()?;
+    writeln!(out, "{json}").into_diagnostic()?;
+    out.flush().into_diagnostic()?;
+    Ok(())
+}
+
 /// Truncates a string to at most `max_chars` characters, appending an ellipsis if truncated.
 pub fn truncate(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {

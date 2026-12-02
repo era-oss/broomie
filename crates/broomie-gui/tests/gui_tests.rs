@@ -1396,6 +1396,178 @@ async fn adapter_dispatches_orphaned_app_data_and_outdated_packages() {
     assert!(state.status_message.contains("Outdated packages: 2"));
 }
 
+#[tokio::test]
+async fn state_disk_treemap_rects_produces_bounded_non_overlapping_rects() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+
+    assert!(state.disk_treemap_rects(680.0, 220.0, 14).is_empty());
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Disk)
+        .await
+        .expect("refresh disk");
+
+    let rects = state.disk_treemap_rects(680.0, 220.0, 14);
+    assert_eq!(rects.len(), 2);
+    for r in &rects {
+        assert!(r.w > 0.0 && r.h > 0.0);
+        assert!(r.x >= -0.01 && r.y >= -0.01);
+        assert!(r.x + r.w <= 680.01 && r.y + r.h <= 220.01);
+        assert!(r.ratio > 0.0 && r.ratio <= 1.0);
+    }
+    for i in 0..rects.len() {
+        for j in (i + 1)..rects.len() {
+            let a = &rects[i];
+            let b = &rects[j];
+            let sep_x = (a.x + a.w) <= b.x + 0.01 || (b.x + b.w) <= a.x + 0.01;
+            let sep_y = (a.y + a.h) <= b.y + 0.01 || (b.y + b.h) <= a.y + 0.01;
+            assert!(sep_x || sep_y, "treemap rects overlap: {a:?} vs {b:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn media_duplicate_selection_and_clean_items_enforce_keep_one_copy_invariant() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend.clone());
+    let mut state = adapter.initial_state();
+    let root = backend.paths().home;
+
+    adapter
+        .scan_media_duplicates(&mut state, root.clone(), 4, true)
+        .await
+        .expect("scan media duplicates");
+
+    let report = state
+        .media_duplicates
+        .as_ref()
+        .expect("media duplicates report");
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(report.groups[0].items.len(), 2);
+    let keep_path = report.groups[0].items[0].path.clone();
+    let dup_path = report.groups[0].items[1].path.clone();
+
+    // Selecting one duplicate copy succeeds.
+    assert!(state.toggle_media_duplicate_selection(&dup_path));
+    assert!(state.is_media_duplicate_selected(&dup_path));
+
+    // Selecting the remaining copy in the group MUST be refused (keep >= 1 copy invariant).
+    assert!(!state.toggle_media_duplicate_selection(&keep_path));
+    assert!(!state.is_media_duplicate_selected(&keep_path));
+
+    let clean_items = state.selected_media_clean_items();
+    assert_eq!(clean_items.len(), 1);
+    assert_eq!(clean_items[0].path, dup_path);
+    assert_eq!(clean_items[0].risk, RiskLevel::Moderate);
+    assert_eq!(clean_items[0].category, CleanerCategory::Duplicate);
+
+    // Even if `selected_media_paths` is forcefully mutated to select ALL items in the group,
+    // `selected_media_clean_items` re-verifies the invariant and refuses to return all copies.
+    state.selected_media_paths.insert(keep_path.clone());
+    let guarded = state.selected_media_clean_items();
+    assert_eq!(guarded.len(), 1);
+    assert_eq!(guarded[0].path, dup_path);
+
+    // Deselecting works unconditionally, and unknown paths are rejected.
+    assert!(state.toggle_media_duplicate_selection(&keep_path));
+    assert!(state.toggle_media_duplicate_selection(&dup_path));
+    assert!(state.selected_media_clean_items().is_empty());
+    assert!(!state.toggle_media_duplicate_selection(&root.join("nonexistent.png")));
+
+    // Cleaning selected duplicate prunes both `selected_media_paths` and `media_duplicates`.
+    assert!(state.toggle_media_duplicate_selection(&dup_path));
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "media-clean".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 1_100_000,
+        succeeded_count: 1,
+        skipped_count: 0,
+        failed_count: 0,
+        outcomes: vec![CleanItemOutcome {
+            item_id: format!("media_duplicate:{}", dup_path.to_string_lossy()),
+            path: dup_path.clone(),
+            size_bytes: 1_100_000,
+            outcome: "Trashed".to_string(),
+            error: None,
+        }],
+    }));
+    assert!(!state.is_media_duplicate_selected(&dup_path));
+    assert!(
+        state
+            .media_duplicates
+            .as_ref()
+            .is_some_and(|r| r.groups.is_empty()),
+        "group with 1 remaining item should be removed after duplicate is trashed"
+    );
+}
+
+#[tokio::test]
+async fn adapter_dispatches_broken_files_sentinel_and_refresh_all() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend.clone());
+    let mut state = adapter.initial_state();
+    let root = backend.paths().home;
+
+    adapter
+        .scan_broken_files(&mut state, root, true)
+        .await
+        .expect("scan broken files");
+    let broken = state.broken_files.as_ref().expect("broken files report");
+    assert_eq!(broken.scanned_files, 64);
+    assert_eq!(broken.broken_files.len(), 1);
+    assert_eq!(broken.bad_extensions.len(), 1);
+    assert!(state.status_message.contains("Integrity scan: 1 broken"));
+
+    adapter
+        .refresh_sentinel(&mut state)
+        .await
+        .expect("refresh sentinel");
+    assert!(
+        state
+            .sentinel_status
+            .as_ref()
+            .is_some_and(|s| !s.service_installed)
+    );
+    assert_eq!(state.sentinel_events.len(), 1);
+    assert_eq!(state.sentinel_events[0].app_name, "Slack");
+
+    adapter
+        .install_sentinel(&mut state)
+        .await
+        .expect("install sentinel");
+    assert!(
+        state
+            .sentinel_status
+            .as_ref()
+            .is_some_and(|s| s.service_installed)
+    );
+
+    adapter
+        .uninstall_sentinel(&mut state)
+        .await
+        .expect("uninstall sentinel");
+    assert!(
+        state
+            .sentinel_status
+            .as_ref()
+            .is_some_and(|s| !s.service_installed)
+    );
+
+    // `refresh_all` preserves current section and populates sentinel status + events.
+    state.section = GuiSection::Monitor;
+    let mut fresh_state = adapter.initial_state();
+    fresh_state.section = GuiSection::Dashboard;
+    adapter
+        .refresh_all(&mut fresh_state)
+        .await
+        .expect("refresh all");
+    assert_eq!(fresh_state.section, GuiSection::Dashboard);
+    assert!(fresh_state.sentinel_status.is_some());
+    assert!(!fresh_state.sentinel_events.is_empty());
+}
+
 #[cfg(feature = "rune-ui")]
 mod rune_headless_tests {
     use super::*;
@@ -2010,5 +2182,178 @@ mod rune_headless_tests {
                 .any(|l| l.contains("node") && l.contains("1 listen")),
             "expected node network summary in labels: {labels:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn headless_rune_runtime_renders_disk_treemap_media_dupes_and_broken_files() {
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend.clone());
+        let mut state = adapter.initial_state();
+        let root = backend.paths().home;
+
+        adapter
+            .refresh_section(&mut state, GuiSection::Disk)
+            .await
+            .expect("refresh disk");
+        adapter
+            .scan_media_duplicates(&mut state, root.clone(), 4, true)
+            .await
+            .expect("scan media duplicates");
+        adapter
+            .scan_broken_files(&mut state, root, true)
+            .await
+            .expect("scan broken files");
+
+        let mut rt = new_headless_runtime(state, (1280.0, 1400.0));
+        rt.frame(0.0);
+
+        // Space Lens / Squarified Treemap
+        assert!(rt.find("disk-treemap").is_some());
+        assert!(rt.find("disk-treemap-canvas").is_some());
+        assert!(rt.find("disk-treemap-tile-0").is_some());
+        assert!(rt.find("disk-treemap-tile-1").is_some());
+
+        // Perceptual Media Duplicates
+        assert!(rt.find("disk-media-dupes").is_some());
+        assert!(rt.find("disk-media-scan-btn").is_some());
+        assert!(rt.find("disk-media-trash-btn").is_some());
+        assert!(rt.find("disk-media-summary").is_some());
+        assert!(rt.find("disk-media-group-0").is_some());
+        assert!(rt.find("disk-media-item-0-0").is_some());
+        assert!(rt.find("disk-media-item-0-1").is_some());
+
+        // Broken Files & Bad Extensions
+        assert!(rt.find("disk-broken-files").is_some());
+        assert!(rt.find("disk-broken-scan-btn").is_some());
+        assert!(rt.find("disk-broken-summary").is_some());
+        assert!(rt.find("disk-broken-file-0").is_some());
+        assert!(rt.find("disk-bad-ext-0").is_some());
+
+        let labels = collect_a11y_labels(&rt);
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.contains("target") && l.contains('%')),
+            "expected treemap tile label with percentage: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.contains("[Keep]")),
+            "expected [Keep] badge on recommended keep copy: {labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.contains("pdf") && l.contains("missing PDF %%EOF trailer")),
+            "expected broken PDF details in labels: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.contains("jpg -> png")),
+            "expected bad extension mismatch in labels: {labels:?}"
+        );
+
+        // Click duplicate item (index 1) -> selects it; then click [Keep] item (index 0) -> guard refuses!
+        let (dx, dy) = rt.find("disk-media-item-0-1").expect("disk-media-item-0-1");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected_media_paths.len(), 1);
+
+        let (kx, ky) = rt.find("disk-media-item-0-0").expect("disk-media-item-0-0");
+        rt.pointer_down(kx, ky);
+        rt.pointer_up(kx, ky);
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected_media_paths.len(), 1);
+        assert!(
+            rt.state
+                .status_message
+                .contains("At least one copy in each duplicate group must be kept")
+        );
+
+        // Click Move Selected to Trash -> prepares 1 item.
+        let (tx, ty) = rt
+            .find("disk-media-trash-btn")
+            .expect("disk-media-trash-btn");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.status_message,
+            "Ready to trash 1 media duplicate(s)"
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_rune_runtime_renders_junk_radar_sentinel_watcher() {
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend);
+        let mut state = adapter.initial_state();
+
+        adapter
+            .refresh_section(&mut state, GuiSection::JunkRadar)
+            .await
+            .expect("refresh junk radar");
+
+        let mut rt = new_headless_runtime(state, (1280.0, 960.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("sentinel-watcher").is_some());
+        assert!(rt.find("sentinel-toggle-btn").is_some());
+        assert!(rt.find("sentinel-notice").is_some());
+        assert!(rt.find("sentinel-status").is_some());
+        assert!(rt.find("sentinel-events").is_some());
+        assert!(rt.find("sentinel-event-0").is_some());
+
+        let labels = collect_a11y_labels(&rt);
+        assert!(
+            labels.iter().any(|l| l
+                .contains("Read-only detector: notifies on uninstalled apps, never auto-deletes")),
+            "expected explicit non-destructive Sentinel notice in labels: {labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.contains("systemd-user") && l.contains("Status: Off")),
+            "expected Sentinel status in labels: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.contains("Slack")
+                && l.contains("2 remnant(s)")
+                && l.contains("18.0 MiB")),
+            "expected Sentinel event details in labels: {labels:?}"
+        );
+
+        // Toggle install button while off -> Installing message.
+        let (bx, by) = rt.find("sentinel-toggle-btn").expect("sentinel-toggle-btn");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.status_message,
+            "Installing opt-in Sentinel service..."
+        );
+
+        // Install via adapter and verify button toggles to Uninstall Service.
+        let mut installed_state = rt.state.clone();
+        adapter
+            .install_sentinel(&mut installed_state)
+            .await
+            .expect("install sentinel");
+        rt.update(move |s, _tx| {
+            *s = installed_state;
+        });
+        rt.frame(0.0);
+
+        let installed_labels = collect_a11y_labels(&rt);
+        assert!(
+            installed_labels
+                .iter()
+                .any(|l| l.contains("Status: Installed")),
+            "expected Installed status after opt-in: {installed_labels:?}"
+        );
+        let (ux, uy) = rt.find("sentinel-toggle-btn").expect("sentinel-toggle-btn");
+        rt.pointer_down(ux, uy);
+        rt.pointer_up(ux, uy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.status_message, "Uninstalling Sentinel service...");
     }
 }

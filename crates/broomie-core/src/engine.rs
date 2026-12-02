@@ -5,11 +5,13 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use broomie_analyzer::{
-    AppRemnant, AppSource, ConfigReference, DiskTreeNode, DuplicateGroup, DuplicateReport,
-    HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry, OrphanedAppEntry,
-    OutdatedPackage, OutdatedReport, RemnantConfidence, RemnantKind, StartupBackend, StartupEntry,
-    collect_hidden_space_insights, collect_outdated_packages, find_app_remnants, find_duplicates,
-    find_empty_and_broken, find_large_old_files, find_orphaned_app_data,
+    AppRemnant, AppSource, BadExtensionEntry, BrokenFileEntry, BrokenFilesReport, ConfigReference,
+    DiskTreeNode, DuplicateGroup, DuplicateReport, HiddenSpaceInsight, HygieneScanReport,
+    InstalledApp, LargeFileEntry, MediaDuplicateGroup, MediaDuplicateReport, MediaItem, MediaKind,
+    OrphanedAppEntry, OutdatedPackage, OutdatedReport, RemnantConfidence, RemnantKind,
+    StartupBackend, StartupEntry, collect_hidden_space_insights, collect_outdated_packages,
+    find_app_remnants, find_broken_and_mismatched_files, find_duplicates, find_empty_and_broken,
+    find_large_old_files, find_media_duplicates, find_orphaned_app_data,
     is_personal_user_data_remnant, list_installed_apps, list_startup_entries,
     official_uninstaller_warning, scan_config_references, scan_disk_tree, set_startup_enabled,
 };
@@ -24,16 +26,19 @@ use broomie_monitor::{
     AgentNode, AgentReaper, AgentRole, AgentSignatures, AgentState, AgentTreeSnapshot,
     BatteryHealth, ClassifierThresholds, DiskSmartHealth, DiskStats, HardwareHealthSnapshot,
     IoTracker, JunkReport, OsTimerCommandRunner, ProcessSocketSummary, ReapAction, ReapReport,
-    ResourceMonitor, ResourceSnapshot, SystemHealthScore, TimerStatus, TopProcessEntry,
-    build_junk_report, capture_hot_dir_snapshots, install_radar_timer, sample_hardware_health,
-    sample_process_network_connections, scan_agent_tree, uninstall_radar_timer,
+    ResourceMonitor, ResourceSnapshot, SentinelStatus, SystemHealthScore, TimerStatus,
+    TopProcessEntry, build_junk_report, capture_hot_dir_snapshots, install_radar_timer,
+    install_sentinel_service, sample_hardware_health, sample_process_network_connections,
+    scan_agent_tree, sentinel_service_status, uninstall_radar_timer, uninstall_sentinel_service,
 };
 use broomie_platform::{
     DevToolchain, ElevationCredential, ElevationExecOutcome, ElevationPlan, ElevationRunner,
     ElevationTool, LinuxDistro, OsKind, PackageManager, PlatformProfile, PrivilegeLevel,
     ProcessInspector, ProcessSignaler, StandardPaths, SysProcessBackend, SystemElevationRunner,
 };
-use broomie_storage::{AuditRecord, DirGrowthRecord, ProcessWriteSummary, StorageDb};
+use broomie_storage::{
+    AuditRecord, DirGrowthRecord, ProcessWriteSummary, SentinelEventRecord, StorageDb,
+};
 use chrono::{Duration as ChronoDuration, Utc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -47,6 +52,7 @@ use crate::events::{
     CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent, ScanSummary,
 };
 use crate::hygiene::{select_hygiene_items, validate_hygiene_profile_name};
+use crate::media_cache::StorageMediaHashCache;
 use crate::optimizer::{
     OptimizationAction, OptimizationApplyResult, OptimizationCategory, OptimizationOutcome,
     OptimizationRecommendation, OptimizationRegistry, OptimizationReport, OptimizationRisk,
@@ -688,6 +694,133 @@ impl CoreBackend for RealCoreBackend {
                     },
                 )
                 .await;
+                Ok(())
+            }
+
+            CoreCommand::FindMediaDuplicates {
+                root,
+                max_hamming_distance,
+                include_video,
+            } => {
+                let storage = if let Some(db) = self.storage.clone() {
+                    Some(db)
+                } else if self.read_only {
+                    StorageDb::open_read_only(&self.paths.broomie_telemetry_db())?.map(Arc::new)
+                } else {
+                    Some(Arc::new(StorageDb::open(
+                        &self.paths.broomie_telemetry_db(),
+                    )?))
+                };
+                let cache = StorageMediaHashCache::new(storage, self.read_only);
+                let cancel_bg = cancel.clone();
+                let report = tokio::task::spawn_blocking(
+                    move || -> Result<MediaDuplicateReport, BroomieError> {
+                        Ok(find_media_duplicates(
+                            &root,
+                            max_hamming_distance,
+                            include_video,
+                            Some(&cache),
+                            &cancel_bg,
+                        )?)
+                    },
+                )
+                .await
+                .map_err(|e| BroomieError::Other(format!("media duplicates join error: {e}")))??;
+
+                Self::emit(&events, CoreEvent::MediaDuplicatesReady(report)).await;
+                Ok(())
+            }
+
+            CoreCommand::ScanBrokenFiles {
+                root,
+                check_bad_extensions,
+            } => {
+                let cancel_bg = cancel.clone();
+                let report = tokio::task::spawn_blocking(
+                    move || -> Result<BrokenFilesReport, BroomieError> {
+                        Ok(find_broken_and_mismatched_files(
+                            &root,
+                            check_bad_extensions,
+                            &cancel_bg,
+                        )?)
+                    },
+                )
+                .await
+                .map_err(|e| BroomieError::Other(format!("broken files join error: {e}")))??;
+
+                Self::emit(&events, CoreEvent::BrokenFilesReady(report)).await;
+                Ok(())
+            }
+
+            CoreCommand::ListSentinelEvents { limit } => {
+                let storage = if let Some(db) = self.storage.clone() {
+                    Some(db)
+                } else {
+                    StorageDb::open_read_only(&self.paths.broomie_telemetry_db())?.map(Arc::new)
+                };
+                let sentinel_events = if let Some(db) = storage {
+                    tokio::task::spawn_blocking(
+                        move || -> Result<Vec<SentinelEventRecord>, BroomieError> {
+                            Ok(db.list_sentinel_events(limit)?)
+                        },
+                    )
+                    .await
+                    .map_err(|e| {
+                        BroomieError::Other(format!("sentinel events join error: {e}"))
+                    })??
+                } else {
+                    Vec::new()
+                };
+                Self::emit(&events, CoreEvent::SentinelEventsReady(sentinel_events)).await;
+                Ok(())
+            }
+
+            CoreCommand::SentinelStatus => {
+                let paths = self.paths.clone();
+                let status = tokio::task::spawn_blocking(move || sentinel_service_status(&paths))
+                    .await
+                    .map_err(|e| BroomieError::Other(format!("sentinel status join error: {e}")))?;
+                Self::emit(&events, CoreEvent::SentinelStatusReady(status)).await;
+                Ok(())
+            }
+
+            CoreCommand::InstallSentinelService => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                let paths = self.paths.clone();
+                let status =
+                    tokio::task::spawn_blocking(move || -> Result<SentinelStatus, BroomieError> {
+                        let exe =
+                            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("broomie"));
+                        Ok(install_sentinel_service(
+                            &paths,
+                            &exe,
+                            &OsTimerCommandRunner,
+                        )?)
+                    })
+                    .await
+                    .map_err(|e| {
+                        BroomieError::Other(format!("install sentinel join error: {e}"))
+                    })??;
+                Self::emit(&events, CoreEvent::SentinelStatusReady(status)).await;
+                Ok(())
+            }
+
+            CoreCommand::UninstallSentinelService => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                let paths = self.paths.clone();
+                let status =
+                    tokio::task::spawn_blocking(move || -> Result<SentinelStatus, BroomieError> {
+                        Ok(uninstall_sentinel_service(&paths, &OsTimerCommandRunner)?)
+                    })
+                    .await
+                    .map_err(|e| {
+                        BroomieError::Other(format!("uninstall sentinel join error: {e}"))
+                    })??;
+                Self::emit(&events, CoreEvent::SentinelStatusReady(status)).await;
                 Ok(())
             }
 
@@ -1701,6 +1834,8 @@ pub struct MockCoreBackend {
     audit_logs: RwLock<Vec<AuditRecord>>,
     diagnostics: DiagnosticLogStore,
     timer_status: RwLock<TimerStatus>,
+    sentinel_status: RwLock<SentinelStatus>,
+    sentinel_events: RwLock<Vec<SentinelEventRecord>>,
     expected_elevation_password: Option<String>,
     passwordless_elevation: bool,
 }
@@ -1813,6 +1948,47 @@ impl MockCoreBackend {
             detail: "systemd --user timer not installed".to_string(),
         };
 
+        let sentinel_status = SentinelStatus {
+            watch_paths: vec![
+                home.join(".local/share/applications"),
+                home.join(".local/share/Trash"),
+            ],
+            service_installed: false,
+            backend: "systemd-user".to_string(),
+            unit_path: Some(home.join(".config/systemd/user/broomie-sentinel.service")),
+            detail: "systemd --user sentinel service not installed".to_string(),
+        };
+
+        let sentinel_events = vec![SentinelEventRecord {
+            id: Some(1),
+            captured_at: Utc::now() - ChronoDuration::minutes(15),
+            app_name: "Slack".to_string(),
+            trigger_path: home
+                .join(".local/share/Trash/files/Slack.desktop")
+                .to_string_lossy()
+                .into_owned(),
+            event_kind: "app_trashed".to_string(),
+            remnant_count: 2,
+            remnant_bytes: 18 * 1024 * 1024,
+            detail_json: serde_json::json!({
+                "trigger_kind": "app_trashed",
+                "remnants": [
+                    {
+                        "path": home.join(".config/Slack").to_string_lossy(),
+                        "size_bytes": 12 * 1024 * 1024,
+                        "kind": "Config"
+                    },
+                    {
+                        "path": home.join(".cache/Slack").to_string_lossy(),
+                        "size_bytes": 6 * 1024 * 1024,
+                        "kind": "Cache"
+                    }
+                ]
+            })
+            .to_string(),
+            acknowledged: false,
+        }];
+
         let diagnostics = DiagnosticLogStore::new(500);
         diagnostics.record(
             DiagnosticLevel::Warn,
@@ -1842,6 +2018,8 @@ impl MockCoreBackend {
             audit_logs: RwLock::new(audit_logs),
             diagnostics,
             timer_status: RwLock::new(timer_status),
+            sentinel_status: RwLock::new(sentinel_status),
+            sentinel_events: RwLock::new(sentinel_events),
             expected_elevation_password: None,
             passwordless_elevation: false,
         }
@@ -2820,6 +2998,152 @@ impl CoreBackend for MockCoreBackend {
                     },
                 )
                 .await;
+                Ok(())
+            }
+            CoreCommand::FindMediaDuplicates {
+                root,
+                max_hamming_distance,
+                include_video,
+            } => {
+                let keep_size = 4_200_000u64;
+                let dup_size = 1_100_000u64;
+                let report = MediaDuplicateReport {
+                    scanned_images: 12,
+                    scanned_audio: 4,
+                    scanned_video: if include_video { 2 } else { 0 },
+                    cache_hits: 3,
+                    video_skipped_no_ffmpeg: false,
+                    groups: vec![MediaDuplicateGroup {
+                        kind: MediaKind::Image,
+                        group_key: "dhash:0f1e2d3c4b5a6978".to_string(),
+                        max_hamming_distance: max_hamming_distance.min(2),
+                        items: vec![
+                            MediaItem {
+                                path: root.join("photo_master.png"),
+                                kind: MediaKind::Image,
+                                size_bytes: keep_size,
+                                width: Some(3840),
+                                height: Some(2160),
+                                bitrate: None,
+                                duration_ms: None,
+                                is_lossless: true,
+                                dhash: Some(0x0f1e_2d3c_4b5a_6978),
+                                audio_key: None,
+                                is_recommended_keep: true,
+                            },
+                            MediaItem {
+                                path: root.join("photo_copy.jpg"),
+                                kind: MediaKind::Image,
+                                size_bytes: dup_size,
+                                width: Some(1920),
+                                height: Some(1080),
+                                bitrate: None,
+                                duration_ms: None,
+                                is_lossless: false,
+                                dhash: Some(0x0f1e_2d3c_4b5a_6979),
+                                audio_key: None,
+                                is_recommended_keep: false,
+                            },
+                        ],
+                        wasted_bytes: dup_size,
+                    }],
+                    total_wasted_bytes: dup_size,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::MediaDuplicatesReady(report)).await;
+                Ok(())
+            }
+            CoreCommand::ScanBrokenFiles {
+                root,
+                check_bad_extensions,
+            } => {
+                let bad_extensions = if check_bad_extensions {
+                    vec![BadExtensionEntry {
+                        path: root.join("actually_png.jpg"),
+                        current_extension: "jpg".to_string(),
+                        detected_extension: "png".to_string(),
+                        detected_mime: "image/png".to_string(),
+                        size_bytes: 24_576,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                let report = BrokenFilesReport {
+                    scanned_files: 64,
+                    broken_files: vec![BrokenFileEntry {
+                        path: root.join("truncated.pdf"),
+                        format: "pdf".to_string(),
+                        reason: "missing PDF %%EOF trailer".to_string(),
+                        size_bytes: 4_096,
+                    }],
+                    bad_extensions,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::BrokenFilesReady(report)).await;
+                Ok(())
+            }
+            CoreCommand::ListSentinelEvents { limit } => {
+                let events_list = self
+                    .sentinel_events
+                    .read()
+                    .map(|g| g.iter().take(limit).cloned().collect())
+                    .unwrap_or_default();
+                RealCoreBackend::emit(&events, CoreEvent::SentinelEventsReady(events_list)).await;
+                Ok(())
+            }
+            CoreCommand::SentinelStatus => {
+                let status = self
+                    .sentinel_status
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| SentinelStatus {
+                        watch_paths: Vec::new(),
+                        service_installed: false,
+                        backend: "systemd-user".to_string(),
+                        unit_path: None,
+                        detail: "mock sentinel status".to_string(),
+                    });
+                RealCoreBackend::emit(&events, CoreEvent::SentinelStatusReady(status)).await;
+                Ok(())
+            }
+            CoreCommand::InstallSentinelService => {
+                let status = SentinelStatus {
+                    watch_paths: vec![
+                        self.paths.home.join(".local/share/applications"),
+                        self.paths.home.join(".local/share/Trash"),
+                    ],
+                    service_installed: true,
+                    backend: "systemd-user".to_string(),
+                    unit_path: Some(
+                        self.paths
+                            .home
+                            .join(".config/systemd/user/broomie-sentinel.service"),
+                    ),
+                    detail: "Mock installed sentinel service".to_string(),
+                };
+                if let Ok(mut guard) = self.sentinel_status.write() {
+                    *guard = status.clone();
+                }
+                RealCoreBackend::emit(&events, CoreEvent::SentinelStatusReady(status)).await;
+                Ok(())
+            }
+            CoreCommand::UninstallSentinelService => {
+                let status = SentinelStatus {
+                    watch_paths: vec![
+                        self.paths.home.join(".local/share/applications"),
+                        self.paths.home.join(".local/share/Trash"),
+                    ],
+                    service_installed: false,
+                    backend: "systemd-user".to_string(),
+                    unit_path: Some(
+                        self.paths
+                            .home
+                            .join(".config/systemd/user/broomie-sentinel.service"),
+                    ),
+                    detail: "Mock uninstalled sentinel service".to_string(),
+                };
+                if let Ok(mut guard) = self.sentinel_status.write() {
+                    *guard = status.clone();
+                }
+                RealCoreBackend::emit(&events, CoreEvent::SentinelStatusReady(status)).await;
                 Ok(())
             }
             CoreCommand::TakeJunkSnapshot => {

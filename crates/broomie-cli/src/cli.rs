@@ -51,6 +51,8 @@ pub enum Commands {
     Report(ReportArgs),
     /// Capture Junk Radar directory snapshots or manage the background timer
     Radar(RadarArgs),
+    /// Run or manage the opt-in Sentinel Trash-Watcher (read-only: never auto-deletes)
+    Sentinel(SentinelArgs),
     /// List, enable, or disable OS startup apps and user services
     Startup(StartupArgs),
     /// List installed apps/remnants or uninstall an application and its leftovers
@@ -331,6 +333,21 @@ pub struct DupesArgs {
     /// Also report broken symbolic links
     #[arg(long)]
     pub broken_symlinks: bool,
+    /// Run perceptual image/audio/video media deduplication
+    #[arg(long)]
+    pub media: bool,
+    /// Maximum perceptual dHash Hamming distance when --media is set
+    #[arg(long, default_value_t = 6)]
+    pub max_distance: u32,
+    /// Also scan video files using external ffmpeg CLI in PATH when --media is set
+    #[arg(long)]
+    pub include_video: bool,
+    /// Scan for structurally broken PNG, JPEG, ZIP, and PDF files
+    #[arg(long)]
+    pub broken_files: bool,
+    /// Scan for files whose extension disagrees with their magic-byte signature
+    #[arg(long)]
+    pub bad_extensions: bool,
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
@@ -417,6 +434,52 @@ pub enum RadarSubcommand {
         /// Uninstall the background timer instead of installing it
         #[arg(long)]
         uninstall: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct SentinelArgs {
+    #[command(subcommand)]
+    pub command: SentinelSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SentinelSubcommand {
+    /// Run the opt-in Sentinel Trash-Watcher in the foreground (read-only: never auto-deletes)
+    Run {
+        /// Disable desktop notifications when uninstalled or trashed apps are detected
+        #[arg(long)]
+        no_notify: bool,
+        /// Output detected events as newline-delimited JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show Sentinel background service status and active watch directories
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recently recorded Sentinel uninstalled-app remnant events
+    Events {
+        /// Maximum number of recent events to display
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install the opt-in OS background service for Sentinel (`broomie sentinel run`)
+    Install {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Uninstall the OS background service for Sentinel
+    Uninstall {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,

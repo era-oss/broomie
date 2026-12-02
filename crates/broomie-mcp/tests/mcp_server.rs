@@ -12,8 +12,8 @@ use broomie_core::{
 };
 use broomie_mcp::{
     MCP_PROTOCOL_VERSION, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS,
-    TOOL_SCAN_JUNK, TOOL_SCAN_OPTIMIZATIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH, error_codes,
-    handle_json_rpc_line, run_reader_writer,
+    TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS,
+    TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH, error_codes, handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -98,7 +98,7 @@ async fn initialize_ping_and_notifications() {
 }
 
 #[tokio::test]
-async fn tools_list_exposes_only_seven_read_only_tools() {
+async fn tools_list_exposes_only_nine_read_only_tools() {
     let backend = mock_backend();
 
     let resp = rpc(
@@ -114,7 +114,7 @@ async fn tools_list_exposes_only_seven_read_only_tools() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools should be an array");
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 9);
 
     let names: HashSet<&str> = tools
         .iter()
@@ -130,6 +130,8 @@ async fn tools_list_exposes_only_seven_read_only_tools() {
             TOOL_FIND_LARGE_FILES,
             TOOL_SCAN_OPTIMIZATIONS,
             TOOL_SMART_CARE,
+            TOOL_SCAN_MEDIA_DUPLICATES,
+            TOOL_SCAN_BROKEN_FILES,
         ])
     );
 
@@ -150,6 +152,9 @@ async fn tools_list_exposes_only_seven_read_only_tools() {
         assert!(tool["description"].as_str().is_some_and(|d| !d.is_empty()));
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(tool["annotations"]["destructiveHint"], false);
+        assert_eq!(tool["annotations"]["idempotentHint"], true);
     }
 
     let scan_opt = tools
@@ -189,6 +194,25 @@ async fn tools_list_exposes_only_seven_read_only_tools() {
     assert_eq!(props["top"]["type"], "integer");
     assert_eq!(props["top"]["minimum"], 1);
     assert_eq!(props["top"]["maximum"], 200);
+
+    let media_dedupe = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_SCAN_MEDIA_DUPLICATES)
+        .expect("scan_media_duplicates descriptor");
+    let media_props = &media_dedupe["inputSchema"]["properties"];
+    assert_eq!(media_props["path"]["type"], "string");
+    assert_eq!(media_props["max_hamming_distance"]["type"], "integer");
+    assert_eq!(media_props["max_hamming_distance"]["minimum"], 0);
+    assert_eq!(media_props["max_hamming_distance"]["maximum"], 16);
+    assert_eq!(media_props["include_video"]["type"], "boolean");
+
+    let broken_files = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_SCAN_BROKEN_FILES)
+        .expect("scan_broken_files descriptor");
+    let broken_props = &broken_files["inputSchema"]["properties"];
+    assert_eq!(broken_props["path"]["type"], "string");
+    assert_eq!(broken_props["check_bad_extensions"]["type"], "boolean");
 }
 
 #[tokio::test]
@@ -285,6 +309,26 @@ async fn tool_system_health_returns_platform_resources_and_alerts() {
         assert!(proc_net["local_ports"].is_array());
         assert!(proc_net["remote_endpoints"].is_array());
     }
+
+    let sentinel_status = &payload["sentinel_status"];
+    assert!(
+        sentinel_status.is_object(),
+        "expected sentinel_status object in {payload}"
+    );
+    assert_eq!(sentinel_status["service_installed"], false);
+    assert!(sentinel_status["watch_paths"].is_array());
+    assert!(
+        sentinel_status["backend"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+
+    let sentinel_events = payload["recent_sentinel_events"]
+        .as_array()
+        .expect("recent_sentinel_events should be an array");
+    assert_eq!(sentinel_events.len(), 1);
+    assert_eq!(sentinel_events[0]["app_name"], "Slack");
+    assert_eq!(sentinel_events[0]["event_kind"], "app_trashed");
 }
 
 #[tokio::test]
@@ -603,7 +647,7 @@ async fn run_reader_writer_streams_newline_delimited_json_rpc() {
     assert_eq!(r2["id"], 2);
     assert_eq!(r2["result"], json!({}));
     assert_eq!(r3["id"], 3);
-    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(7));
+    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(9));
 }
 
 fn collect_tree_snapshot(
@@ -1078,6 +1122,7 @@ struct SystemHealthOverrideBackend {
     inner: MockCoreBackend,
     hw_mode: HardwareOverride,
     fail_network: bool,
+    fail_sentinel: bool,
 }
 
 impl CoreBackend for SystemHealthOverrideBackend {
@@ -1120,6 +1165,12 @@ impl CoreBackend for SystemHealthOverrideBackend {
                 CoreCommand::SampleProcessNetwork { .. } if self.fail_network => {
                     Err(BroomieError::Other("network probe unavailable".to_string()))
                 }
+                CoreCommand::SentinelStatus if self.fail_sentinel => Err(BroomieError::Other(
+                    "sentinel status unavailable".to_string(),
+                )),
+                CoreCommand::ListSentinelEvents { .. } if self.fail_sentinel => Err(
+                    BroomieError::Other("sentinel events unavailable".to_string()),
+                ),
                 other => self.inner.execute(other, events, cancel).await,
             }
         })
@@ -1144,6 +1195,7 @@ async fn tool_system_health_applies_hardware_health_score_and_degrades_gracefull
         inner: MockCoreBackend::new(),
         hw_mode: HardwareOverride::FailingSmart,
         fail_network: false,
+        fail_sentinel: false,
     });
 
     let resp = rpc(
@@ -1184,6 +1236,7 @@ async fn tool_system_health_applies_hardware_health_score_and_degrades_gracefull
         inner: MockCoreBackend::new(),
         hw_mode: HardwareOverride::ErrorOut,
         fail_network: true,
+        fail_sentinel: true,
     });
 
     let degraded_resp = rpc(
@@ -1209,6 +1262,9 @@ async fn tool_system_health_applies_hardware_health_score_and_degrades_gracefull
     assert!(degraded_payload.get("hardware_health").is_some());
     assert!(degraded_payload["hardware_health"].is_null());
     assert_eq!(degraded_payload["process_network"], json!([]));
+    assert!(degraded_payload.get("sentinel_status").is_some());
+    assert!(degraded_payload["sentinel_status"].is_null());
+    assert_eq!(degraded_payload["recent_sentinel_events"], json!([]));
     assert!(degraded_payload["health_score"]["score"].as_u64().is_some());
 }
 
@@ -1325,5 +1381,370 @@ async fn tool_smart_care_real_read_only_backend_creates_zero_files() {
     assert_eq!(
         before_snapshot, after_snapshot,
         "read-only broomie_smart_care must create, modify, or delete 0 files/dirs"
+    );
+}
+
+#[tokio::test]
+async fn tool_scan_media_duplicates_mock_defaults_custom_args_and_clamping() {
+    let backend = mock_backend();
+
+    // Default arguments: path -> home, max_hamming_distance -> 6, include_video -> false
+    let default_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SCAN_MEDIA_DUPLICATES,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(default_resp["result"]["isError"], false);
+    let default_payload: Value = serde_json::from_str(
+        default_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid JSON MediaDuplicateReport");
+    assert_eq!(default_payload["scanned_images"], 12);
+    assert_eq!(default_payload["scanned_audio"], 4);
+    assert_eq!(default_payload["scanned_video"], 0);
+    let groups = default_payload["groups"].as_array().expect("groups array");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["items"][0]["is_recommended_keep"], true);
+    assert_eq!(groups[0]["items"][1]["is_recommended_keep"], false);
+    assert!(
+        groups[0]["items"][0]["path"]
+            .as_str()
+            .is_some_and(|p| p.starts_with(backend.paths().home.to_string_lossy().as_ref()))
+    );
+
+    // Custom path, clamped max_hamming_distance (99 -> 16, -5 -> 0), include_video: true
+    let custom_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SCAN_MEDIA_DUPLICATES,
+                "arguments": {
+                    "path": "/tmp/custom-media",
+                    "max_hamming_distance": 99,
+                    "include_video": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(custom_resp["result"]["isError"], false);
+    let custom_payload: Value = serde_json::from_str(
+        custom_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid JSON MediaDuplicateReport");
+    assert_eq!(custom_payload["scanned_video"], 2);
+    assert_eq!(
+        custom_payload["groups"][0]["items"][0]["path"],
+        "/tmp/custom-media/photo_master.png"
+    );
+
+    let clamped_low_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SCAN_MEDIA_DUPLICATES,
+                "arguments": {
+                    "path": "/tmp/custom-media",
+                    "max_hamming_distance": -5,
+                    "include_video": false
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(clamped_low_resp["result"]["isError"], false);
+    let clamped_low_payload: Value = serde_json::from_str(
+        clamped_low_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid JSON");
+    assert_eq!(clamped_low_payload["groups"][0]["max_hamming_distance"], 0);
+}
+
+#[tokio::test]
+async fn tool_scan_broken_files_mock_defaults_and_custom_args() {
+    let backend = mock_backend();
+
+    // Default arguments: path -> home, check_bad_extensions -> true
+    let default_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 110,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SCAN_BROKEN_FILES,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(default_resp["result"]["isError"], false);
+    let default_payload: Value = serde_json::from_str(
+        default_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid JSON BrokenFilesReport");
+    assert_eq!(default_payload["scanned_files"], 64);
+    assert_eq!(
+        default_payload["broken_files"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        default_payload["bad_extensions"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert!(
+        default_payload["broken_files"][0]["path"]
+            .as_str()
+            .is_some_and(|p| p.starts_with(backend.paths().home.to_string_lossy().as_ref()))
+    );
+
+    // Custom path and check_bad_extensions: false
+    let custom_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 111,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SCAN_BROKEN_FILES,
+                "arguments": {
+                    "path": "/tmp/custom-broken",
+                    "check_bad_extensions": false
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(custom_resp["result"]["isError"], false);
+    let custom_payload: Value = serde_json::from_str(
+        custom_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid JSON BrokenFilesReport");
+    assert_eq!(
+        custom_payload["broken_files"][0]["path"],
+        "/tmp/custom-broken/truncated.pdf"
+    );
+    assert_eq!(custom_payload["bad_extensions"], json!([]));
+}
+
+#[tokio::test]
+async fn tool_media_duplicates_and_broken_files_invalid_args_return_invalid_params() {
+    let backend = mock_backend();
+
+    for (case_id, tool_name, args) in [
+        (120, TOOL_SCAN_MEDIA_DUPLICATES, json!({ "path": "   " })),
+        (121, TOOL_SCAN_MEDIA_DUPLICATES, json!({ "path": 42 })),
+        (
+            122,
+            TOOL_SCAN_MEDIA_DUPLICATES,
+            json!({ "max_hamming_distance": "6" }),
+        ),
+        (
+            123,
+            TOOL_SCAN_MEDIA_DUPLICATES,
+            json!({ "include_video": "yes" }),
+        ),
+        (
+            124,
+            TOOL_SCAN_MEDIA_DUPLICATES,
+            json!({ "delete_duplicates": true }),
+        ),
+        (125, TOOL_SCAN_BROKEN_FILES, json!({ "path": "" })),
+        (126, TOOL_SCAN_BROKEN_FILES, json!({ "path": 99 })),
+        (
+            127,
+            TOOL_SCAN_BROKEN_FILES,
+            json!({ "check_bad_extensions": "true" }),
+        ),
+        (128, TOOL_SCAN_BROKEN_FILES, json!({ "fix": true })),
+    ] {
+        let resp = rpc(
+            &backend,
+            json!({
+                "jsonrpc": "2.0",
+                "id": case_id,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": args
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp["id"], case_id);
+        assert_eq!(
+            resp["error"]["code"],
+            error_codes::INVALID_PARAMS,
+            "expected INVALID_PARAMS for {tool_name} id {case_id}, got {resp}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m3_read_only_tools_and_system_health_isolated_disk_zero_touch() {
+    // 2x2 valid RGB PNG (79 bytes)
+    const SAMPLE_PNG_2X2: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xfd,
+        0xd4, 0x9a, 0x73, 0x00, 0x00, 0x00, 0x16, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60,
+        0x60, 0x60, 0x10, 0x94, 0x65, 0x65, 0x90, 0x67, 0x17, 0x36, 0x50, 0x91, 0x00, 0x00, 0x03,
+        0xfe, 0x00, 0xd9, 0xe7, 0xb5, 0x4e, 0x53, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+        0xae, 0x42, 0x60, 0x82,
+    ];
+
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let sample_dir = tmp.path().join("samples");
+    std::fs::create_dir_all(&sample_dir).expect("create sample dir");
+
+    // Duplicate pair (valid PNG + valid PNG misnamed .jpg, which also triggers bad_extensions)
+    std::fs::write(sample_dir.join("master.png"), SAMPLE_PNG_2X2).expect("write master png");
+    std::fs::write(sample_dir.join("misnamed_copy.jpg"), SAMPLE_PNG_2X2)
+        .expect("write misnamed copy");
+    // Structurally broken PDF (missing %%EOF)
+    std::fs::write(
+        sample_dir.join("broken.pdf"),
+        b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n",
+    )
+    .expect("write broken pdf");
+
+    let before_snapshot = collect_tree_snapshot(tmp.path()).expect("snapshot before");
+    assert!(!paths.config_dir.exists());
+    assert!(!paths.data_dir.exists());
+    assert!(!paths.cache_dir.exists());
+    assert!(!paths.state_dir.exists());
+
+    let isolated_backend: Arc<dyn CoreBackend> = Arc::new(
+        RealCoreBackend::with_context(
+            broomie_core::platform::PlatformProfile::detect(),
+            paths.clone(),
+            BroomieConfig::default(),
+            None,
+        )
+        .expect("construct isolated RealCoreBackend")
+        .with_read_only(true),
+    );
+
+    // 1. scan_media_duplicates
+    let media_resp = rpc(
+        &isolated_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 130,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SCAN_MEDIA_DUPLICATES,
+                "arguments": {
+                    "path": sample_dir.to_string_lossy(),
+                    "max_hamming_distance": 6,
+                    "include_video": false
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(media_resp["result"]["isError"], false);
+    let media_payload: Value = serde_json::from_str(
+        media_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid MediaDuplicateReport JSON");
+    assert_eq!(media_payload["scanned_images"], 2);
+    assert_eq!(media_payload["groups"].as_array().map(Vec::len), Some(1));
+
+    // 2. scan_broken_files
+    let broken_resp = rpc(
+        &isolated_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 131,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SCAN_BROKEN_FILES,
+                "arguments": {
+                    "path": sample_dir.to_string_lossy(),
+                    "check_bad_extensions": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(broken_resp["result"]["isError"], false);
+    let broken_payload: Value = serde_json::from_str(
+        broken_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid BrokenFilesReport JSON");
+    assert_eq!(broken_payload["scanned_files"], 3);
+    assert_eq!(
+        broken_payload["broken_files"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        broken_payload["bad_extensions"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    // 3. broomie_system_health (includes SentinelStatus + ListSentinelEvents)
+    let health_resp = rpc(
+        &isolated_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 132,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SYSTEM_HEALTH,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(health_resp["result"]["isError"], false);
+    let health_payload: Value = serde_json::from_str(
+        health_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid system health JSON");
+    assert!(health_payload["hardware_health"].is_object());
+    assert!(health_payload["process_network"].is_array());
+    assert!(health_payload["sentinel_status"].is_object());
+    assert_eq!(health_payload["recent_sentinel_events"], json!([]));
+
+    // Verify ZERO files/dirs created in config_dir / data_dir / cache_dir / state_dir or anywhere in tmp
+    assert!(!paths.config_dir.exists());
+    assert!(!paths.data_dir.exists());
+    assert!(!paths.cache_dir.exists());
+    assert!(!paths.state_dir.exists());
+    let after_snapshot = collect_tree_snapshot(tmp.path()).expect("snapshot after");
+    assert_eq!(
+        before_snapshot, after_snapshot,
+        "read-only MCP tools must create, modify, or delete 0 files/dirs"
     );
 }

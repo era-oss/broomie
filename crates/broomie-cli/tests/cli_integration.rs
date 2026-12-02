@@ -145,7 +145,7 @@ fn binary_mcp_stdio_initialize_list_and_call() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 9, "expected exactly 9 MCP tools: {tools:?}");
     assert!(
         tools
             .iter()
@@ -163,6 +163,18 @@ fn binary_mcp_stdio_initialize_list_and_call() {
             .iter()
             .any(|t| t["name"].as_str() == Some("broomie_smart_care")),
         "expected broomie_smart_care in tools/list: {tools:?}"
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"].as_str() == Some("scan_media_duplicates")),
+        "expected scan_media_duplicates in tools/list: {tools:?}"
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"].as_str() == Some("scan_broken_files")),
+        "expected scan_broken_files in tools/list: {tools:?}"
     );
 
     // 4. tools/call -> broomie_system_health

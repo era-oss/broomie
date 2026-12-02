@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use broomie_core::analyzer::MediaKind;
 use broomie_core::cleaners::CleanItem;
 use broomie_core::monitor::{
     AgentState, HardwareHealthSnapshot, HealthGrade, ProcessSocketSummary, SystemHealthScore,
@@ -53,6 +54,17 @@ enum GuiWorkerRequest {
         items: Vec<CleanItem>,
         dry_run: bool,
     },
+    ScanMediaDuplicates {
+        root: PathBuf,
+        max_hamming_distance: u32,
+        include_video: bool,
+    },
+    ScanBrokenFiles {
+        root: PathBuf,
+        check_bad_extensions: bool,
+    },
+    InstallSentinel,
+    UninstallSentinel,
 }
 
 struct WorkerCommand {
@@ -99,6 +111,7 @@ impl RefreshCoordinator {
 
 struct RuneAppState {
     gui: GuiState,
+    home_dir: PathBuf,
     coordinator: Arc<RefreshCoordinator>,
     password_edit: TextEdit,
 }
@@ -139,6 +152,21 @@ fn apply_refresh_snapshot(gui: &mut GuiState, snapshot: GuiState, is_latest: boo
     }
     if snapshot.outdated_report.is_some() {
         gui.outdated_report = snapshot.outdated_report;
+    }
+    if let Some(report) = snapshot.media_duplicates {
+        gui.media_duplicates = Some(report);
+        gui.prune_media_selection();
+    }
+    if let Some(report) = snapshot.broken_files {
+        gui.broken_files = Some(report);
+    }
+    let has_fresh_sentinel =
+        snapshot.sentinel_status.is_some() || snapshot.section == GuiSection::JunkRadar;
+    if let Some(status) = snapshot.sentinel_status {
+        gui.sentinel_status = Some(status);
+    }
+    if !snapshot.sentinel_events.is_empty() || has_fresh_sentinel {
+        gui.sentinel_events = snapshot.sentinel_events;
     }
     let present_large: std::collections::BTreeSet<PathBuf> =
         gui.large_files.iter().map(|e| e.path.clone()).collect();
@@ -207,6 +235,11 @@ struct GuiViewHandlers<S: 'static> {
     on_open_logs_from_toast: fn(&mut S, u64),
     on_smart_care_scan: fn(&mut S),
     on_smart_care_apply: fn(&mut S),
+    on_scan_media_duplicates: fn(&mut S),
+    on_toggle_media_duplicate: fn(&mut S, PathBuf),
+    on_clean_media_duplicates: fn(&mut S),
+    on_scan_broken_files: fn(&mut S),
+    on_toggle_sentinel_service: fn(&mut S),
 }
 
 /// Pure Rune view function rendering [`GuiState`] directly (usable in headless [`Runtime`] tests).
@@ -354,6 +387,43 @@ pub fn view_gui(state: &GuiState, _cx: &mut Cx<GuiState>) -> El {
                     s.status_message = "Run Smart Care scan first".to_string();
                 }
             },
+            on_scan_media_duplicates: |s: &mut GuiState| {
+                s.status_message = "Scanning perceptual media duplicates...".to_string();
+            },
+            on_toggle_media_duplicate: |s: &mut GuiState, path| {
+                if !s.toggle_media_duplicate_selection(&path) {
+                    s.status_message =
+                        "At least one copy in each duplicate group must be kept".to_string();
+                }
+            },
+            on_clean_media_duplicates: |s: &mut GuiState| match s
+                .begin_clean_media_duplicates(DeletionMode::Trash)
+            {
+                GuiCleanAction::NothingSelected => {
+                    s.status_message = "No media duplicates selected".to_string();
+                }
+                GuiCleanAction::Ready(items) => {
+                    s.status_message = format!("Ready to trash {} media duplicate(s)", items.len());
+                }
+                GuiCleanAction::NeedsElevation => {
+                    s.status_message = "Administrator elevation required".to_string();
+                }
+            },
+            on_scan_broken_files: |s: &mut GuiState| {
+                s.status_message =
+                    "Scanning files for integrity and extension mismatches...".to_string();
+            },
+            on_toggle_sentinel_service: |s: &mut GuiState| {
+                let installed = s
+                    .sentinel_status
+                    .as_ref()
+                    .is_some_and(|st| st.service_installed);
+                s.status_message = if installed {
+                    "Uninstalling Sentinel service...".to_string()
+                } else {
+                    "Installing opt-in Sentinel service...".to_string()
+                };
+            },
         },
     )
 }
@@ -366,6 +436,7 @@ pub fn new_headless_runtime(state: GuiState, viewport: (f32, f32)) -> Runtime<Gu
 /// Launches the native GPU desktop UI powered by `anomalyco/rune` and wired to `backend`.
 pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
     let adapter = Arc::new(GuiAdapter::new(Arc::clone(&backend)));
+    let home_dir = backend.paths().home;
     let initial_gui = adapter.initial_state();
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkerCommand>();
     let latest_gen = Arc::new(AtomicU64::new(0));
@@ -625,6 +696,87 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
                                 &worker_toasts_active,
                             );
                         }
+                        GuiWorkerRequest::ScanMediaDuplicates {
+                            root,
+                            max_hamming_distance,
+                            include_video,
+                        } => {
+                            shadow_state.media_duplicates = None;
+                            let res = adapter
+                                .scan_media_duplicates_cancellable(
+                                    &mut shadow_state,
+                                    root,
+                                    max_hamming_distance,
+                                    include_video,
+                                    req.cancel.clone(),
+                                )
+                                .await;
+                            let live_entries = drain_live_diagnostics(&mut last_diag_id);
+                            let report = shadow_state.media_duplicates.clone();
+                            apply_smart_care_outcome_to_ui(
+                                res,
+                                report.map(CoreEvent::MediaDuplicatesReady),
+                                live_entries,
+                                &worker_handle,
+                                &worker_toasts_active,
+                            );
+                        }
+                        GuiWorkerRequest::ScanBrokenFiles {
+                            root,
+                            check_bad_extensions,
+                        } => {
+                            shadow_state.broken_files = None;
+                            let res = adapter
+                                .scan_broken_files_cancellable(
+                                    &mut shadow_state,
+                                    root,
+                                    check_bad_extensions,
+                                    req.cancel.clone(),
+                                )
+                                .await;
+                            let live_entries = drain_live_diagnostics(&mut last_diag_id);
+                            let report = shadow_state.broken_files.clone();
+                            apply_smart_care_outcome_to_ui(
+                                res,
+                                report.map(CoreEvent::BrokenFilesReady),
+                                live_entries,
+                                &worker_handle,
+                                &worker_toasts_active,
+                            );
+                        }
+                        GuiWorkerRequest::InstallSentinel => {
+                            shadow_state.sentinel_status = None;
+                            let res = adapter
+                                .install_sentinel_cancellable(&mut shadow_state, req.cancel.clone())
+                                .await;
+                            let live_entries = drain_live_diagnostics(&mut last_diag_id);
+                            let status = shadow_state.sentinel_status.clone();
+                            apply_smart_care_outcome_to_ui(
+                                res,
+                                status.map(CoreEvent::SentinelStatusReady),
+                                live_entries,
+                                &worker_handle,
+                                &worker_toasts_active,
+                            );
+                        }
+                        GuiWorkerRequest::UninstallSentinel => {
+                            shadow_state.sentinel_status = None;
+                            let res = adapter
+                                .uninstall_sentinel_cancellable(
+                                    &mut shadow_state,
+                                    req.cancel.clone(),
+                                )
+                                .await;
+                            let live_entries = drain_live_diagnostics(&mut last_diag_id);
+                            let status = shadow_state.sentinel_status.clone();
+                            apply_smart_care_outcome_to_ui(
+                                res,
+                                status.map(CoreEvent::SentinelStatusReady),
+                                live_entries,
+                                &worker_handle,
+                                &worker_toasts_active,
+                            );
+                        }
                     }
                 }
             });
@@ -640,6 +792,7 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
 
     app.init(move || RuneAppState {
         gui: initial_gui,
+        home_dir,
         coordinator,
         password_edit: TextEdit::default().secure(),
     })
@@ -828,6 +981,31 @@ fn apply_smart_care_outcome_to_ui(
                 app_state.gui.apply_event(CoreEvent::Error(msg));
                 toasts_flag.store(!app_state.gui.toasts.is_empty(), Ordering::Relaxed);
             });
+        }
+    }
+}
+
+fn trigger_clean_media_duplicates(s: &mut RuneAppState) {
+    let mode = DeletionMode::Trash;
+    match s.gui.begin_clean_media_duplicates(mode) {
+        GuiCleanAction::NothingSelected => {
+            s.gui.status_message = "No media duplicates selected".to_string();
+        }
+        GuiCleanAction::NeedsElevation => {
+            clear_password_edit(&mut s.password_edit);
+            s.gui.status_message = "Administrator elevation required".to_string();
+        }
+        GuiCleanAction::Ready(items) => {
+            s.gui.busy = true;
+            s.gui.status_message = format!("Moving {} media duplicate(s) to Trash...", items.len());
+            if let Err(msg) = s
+                .coordinator
+                .enqueue(GuiWorkerRequest::Clean { items, mode })
+            {
+                tracing::debug!(%msg, "gui command worker channel closed");
+                s.gui.busy = false;
+                s.gui.status_message = format!("Error: {msg}");
+            }
         }
     }
 }
@@ -1148,6 +1326,80 @@ fn view_app_state(state: &RuneAppState, _cx: &mut Cx<RuneAppState>) -> El {
                     s.gui.status_message = format!("Error: {msg}");
                 }
             },
+            on_scan_media_duplicates: |s: &mut RuneAppState| {
+                let root = s
+                    .gui
+                    .disk_tree
+                    .as_ref()
+                    .map(|tree| tree.path.clone())
+                    .unwrap_or_else(|| s.home_dir.clone());
+                s.gui.busy = true;
+                s.gui.status_message =
+                    format!("Scanning media duplicates under {}...", root.display());
+                if let Err(msg) = s
+                    .coordinator
+                    .enqueue(GuiWorkerRequest::ScanMediaDuplicates {
+                        root,
+                        max_hamming_distance: 4,
+                        include_video: true,
+                    })
+                {
+                    tracing::debug!(%msg, "gui command worker channel closed");
+                    s.gui.busy = false;
+                    s.gui.status_message = format!("Error: {msg}");
+                }
+            },
+            on_toggle_media_duplicate: |s: &mut RuneAppState, path| {
+                if !s.gui.toggle_media_duplicate_selection(&path) {
+                    s.gui.status_message =
+                        "At least one copy in each duplicate group must be kept".to_string();
+                    s.gui.push_toast(
+                        GuiToastLevel::Warn,
+                        "Media Duplicates",
+                        "At least one copy in each duplicate group must be kept",
+                        None,
+                    );
+                }
+            },
+            on_clean_media_duplicates: trigger_clean_media_duplicates,
+            on_scan_broken_files: |s: &mut RuneAppState| {
+                let root = s
+                    .gui
+                    .disk_tree
+                    .as_ref()
+                    .map(|tree| tree.path.clone())
+                    .unwrap_or_else(|| s.home_dir.clone());
+                s.gui.busy = true;
+                s.gui.status_message = format!("Scanning broken files under {}...", root.display());
+                if let Err(msg) = s.coordinator.enqueue(GuiWorkerRequest::ScanBrokenFiles {
+                    root,
+                    check_bad_extensions: true,
+                }) {
+                    tracing::debug!(%msg, "gui command worker channel closed");
+                    s.gui.busy = false;
+                    s.gui.status_message = format!("Error: {msg}");
+                }
+            },
+            on_toggle_sentinel_service: |s: &mut RuneAppState| {
+                let installed = s
+                    .gui
+                    .sentinel_status
+                    .as_ref()
+                    .is_some_and(|st| st.service_installed);
+                s.gui.busy = true;
+                let req = if installed {
+                    s.gui.status_message = "Uninstalling Sentinel service...".to_string();
+                    GuiWorkerRequest::UninstallSentinel
+                } else {
+                    s.gui.status_message = "Installing opt-in Sentinel service...".to_string();
+                    GuiWorkerRequest::InstallSentinel
+                };
+                if let Err(msg) = s.coordinator.enqueue(req) {
+                    tracing::debug!(%msg, "gui command worker channel closed");
+                    s.gui.busy = false;
+                    s.gui.status_message = format!("Error: {msg}");
+                }
+            },
         },
     )
 }
@@ -1346,7 +1598,7 @@ fn render_main_pane<S: 'static>(
         GuiSection::Disk => render_disk(state, t, accent, handlers),
         GuiSection::Monitor => render_monitor(state, t),
         GuiSection::Agents => render_agents(state, t),
-        GuiSection::JunkRadar => render_junk_radar(state, t),
+        GuiSection::JunkRadar => render_junk_radar(state, t, accent, handlers),
         GuiSection::Optimize => render_optimize(state, t, accent, handlers),
         GuiSection::Logs => render_logs(state, t, accent, handlers),
     };
@@ -2775,9 +3027,172 @@ fn render_agents(state: &GuiState, t: Theme) -> El {
     col().gap(12.0).child(summary).child(table)
 }
 
-fn render_junk_radar(state: &GuiState, t: Theme) -> El {
+fn render_sentinel_card<S: 'static>(
+    state: &GuiState,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> El {
+    let on_toggle_sentinel = handlers.on_toggle_sentinel_service;
+    let installed = state
+        .sentinel_status
+        .as_ref()
+        .is_some_and(|st| st.service_installed);
+    let green = tok::accent(1, true);
+    let btn_label = if installed {
+        "Uninstall Service"
+    } else {
+        "Install Opt-In Service"
+    };
+
+    let toggle_btn = row()
+        .key("sentinel-toggle-btn")
+        .role("button")
+        .label(btn_label)
+        .focusable(true)
+        .h(30.0)
+        .px(12.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(if installed {
+            t.control_track
+        } else {
+            accent.alpha(0.22)
+        })
+        .border(1.0, if installed { t.card_border } else { accent })
+        .hover_fill(if installed {
+            t.hover
+        } else {
+            accent.alpha(0.32)
+        })
+        .on_press(move |s: &mut S| on_toggle_sentinel(s))
+        .child(
+            text(btn_label)
+                .key("sentinel-toggle-btn-label")
+                .font(type_::LABEL)
+                .color(t.text),
+        );
+
+    let status_line = match &state.sentinel_status {
+        Some(status) => {
+            let state_tag = if status.service_installed {
+                "Installed"
+            } else {
+                "Off"
+            };
+            let watch_paths = if status.watch_paths.is_empty() {
+                "none".to_string()
+            } else {
+                status
+                    .watch_paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!(
+                "Status: {state_tag} • Backend: {} • Watch paths: {watch_paths} • {}",
+                status.backend, status.detail
+            )
+        }
+        None => "Status: Off (click Refresh to inspect Sentinel service)".to_string(),
+    };
+
+    let notice = "Read-only detector: notifies on uninstalled apps, never auto-deletes";
+
+    let mut card = col()
+        .key("sentinel-watcher")
+        .role("region")
+        .label(format!(
+            "Sentinel Trash-Watcher (Opt-In, Read-Only) — {notice} | {status_line}"
+        ))
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .radius(radius::MD)
+        .fill(t.card)
+        .border(1.0, if installed { green } else { t.card_border })
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    text("Sentinel Trash-Watcher (Opt-In, Read-Only)")
+                        .key("sentinel-watcher-title")
+                        .font(type_::SECTION)
+                        .color(t.text),
+                )
+                .child(toggle_btn),
+        )
+        .child(
+            text(notice)
+                .key("sentinel-notice")
+                .font(type_::LABEL)
+                .color(green)
+                .wrap(),
+        )
+        .child(
+            text(status_line)
+                .key("sentinel-status")
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+
+    let mut events_col = col().key("sentinel-events").w_full().gap(6.0);
+    if state.sentinel_events.is_empty() {
+        events_col = events_col.child(
+            text("No uninstalled app events captured yet.")
+                .key("sentinel-events-empty")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    } else {
+        for (idx, ev) in state.sentinel_events.iter().enumerate() {
+            let line = format!(
+                "{} [{}] — {} remnant(s) ({}) • {}",
+                ev.app_name,
+                ev.event_kind,
+                ev.remnant_count,
+                format_bytes(ev.remnant_bytes),
+                ev.trigger_path
+            );
+            events_col = events_col.child(
+                col()
+                    .key(format!("sentinel-event-{idx}"))
+                    .role("listitem")
+                    .label(line.clone())
+                    .w_full()
+                    .padding(10.0)
+                    .radius(radius::SM)
+                    .fill(t.control_track)
+                    .border(1.0, t.card_border)
+                    .child(
+                        text(line)
+                            .key(format!("sentinel-event-{idx}-text"))
+                            .font(type_::LABEL)
+                            .color(t.text)
+                            .wrap(),
+                    ),
+            );
+        }
+    }
+
+    card = card.child(events_col);
+    card
+}
+
+fn render_junk_radar<S: 'static>(
+    state: &GuiState,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> El {
+    let sentinel_card = render_sentinel_card(state, t, accent, handlers);
     let Some(report) = &state.junk_report else {
-        return col().gap(10.0).child(
+        return col().gap(12.0).child(sentinel_card).child(
             text("No Junk Radar report generated yet.")
                 .key("junk-empty")
                 .font(type_::BODY)
@@ -2879,9 +3294,549 @@ fn render_junk_radar(state: &GuiState, t: Theme) -> El {
 
     col()
         .gap(12.0)
+        .child(sentinel_card)
         .child(summary)
         .child(writers_col)
         .child(dirs_col)
+}
+
+fn render_disk_treemap(state: &GuiState, t: Theme) -> Option<El> {
+    const TREEMAP_W: f32 = 680.0;
+    const TREEMAP_H: f32 = 220.0;
+    const TREEMAP_MAX_ITEMS: usize = 14;
+
+    let tree = state.disk_tree.as_ref()?;
+    let rects = state.disk_treemap_rects(TREEMAP_W, TREEMAP_H, TREEMAP_MAX_ITEMS);
+    if rects.is_empty() {
+        return None;
+    }
+
+    let mut canvas = el()
+        .key("disk-treemap-canvas")
+        .w(TREEMAP_W)
+        .h(TREEMAP_H)
+        .radius(radius::SM)
+        .fill(t.control_track)
+        .border(1.0, t.card_border)
+        .clip_rounded(radius::SM);
+
+    for (idx, rect) in rects.iter().enumerate() {
+        let tile_color = if rect.name.starts_with("Other (") {
+            t.text_secondary
+        } else {
+            tok::accent(idx % 5, true)
+        };
+        let pct = rect.ratio * 100.0;
+        let size_str = format_bytes(rect.size_bytes);
+        let a11y = format!("{} — {} ({:.1}%)", rect.name, size_str, pct);
+
+        let inset = if rect.w > 4.0 && rect.h > 4.0 {
+            1.0
+        } else {
+            0.0
+        };
+        let tile_x = rect.x + inset;
+        let tile_y = rect.y + inset;
+        let tile_w = (rect.w - inset * 2.0).max(1.0);
+        let tile_h = (rect.h - inset * 2.0).max(1.0);
+
+        let mut tile = col()
+            .key(format!("disk-treemap-tile-{idx}"))
+            .role("listitem")
+            .label(a11y)
+            .absolute(tile_x, tile_y)
+            .w(tile_w)
+            .h(tile_h)
+            .padding(if tile_w >= 56.0 && tile_h >= 34.0 {
+                6.0
+            } else {
+                2.0
+            })
+            .gap(2.0)
+            .radius(radius::SM)
+            .fill(tile_color.alpha(0.24))
+            .border(1.0, tile_color)
+            .clip_rounded(radius::SM);
+
+        if tile_w >= 44.0 && tile_h >= 22.0 {
+            tile = tile.child(
+                text(rect.name.clone())
+                    .key(format!("disk-treemap-tile-{idx}-name"))
+                    .font(type_::LABEL)
+                    .color(t.text)
+                    .truncate(),
+            );
+        }
+        if tile_w >= 64.0 && tile_h >= 40.0 {
+            tile = tile.child(
+                text(format!("{size_str} ({pct:.1}%)"))
+                    .key(format!("disk-treemap-tile-{idx}-size"))
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .truncate(),
+            );
+        }
+
+        canvas = canvas.child(tile);
+    }
+
+    let title = format!(
+        "Space Lens — {} ({} • {} tiles)",
+        tree.name,
+        format_bytes(tree.size_bytes),
+        rects.len()
+    );
+    Some(
+        col()
+            .key("disk-treemap")
+            .role("region")
+            .label(title.clone())
+            .w_full()
+            .padding(12.0)
+            .gap(8.0)
+            .radius(radius::MD)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .child(
+                text(title)
+                    .key("disk-treemap-title")
+                    .font(type_::SECTION)
+                    .color(t.text),
+            )
+            .child(canvas),
+    )
+}
+
+fn format_media_item_meta(item: &broomie_core::analyzer::MediaItem) -> String {
+    let mut parts = vec![format_bytes(item.size_bytes)];
+    if let (Some(w), Some(h)) = (item.width, item.height) {
+        parts.push(format!("{w}x{h}"));
+    }
+    if let Some(bitrate) = item.bitrate {
+        parts.push(format!("{bitrate} kbps"));
+    }
+    if item.is_lossless {
+        parts.push("lossless".to_string());
+    }
+    parts.join(" • ")
+}
+
+fn render_media_duplicates_card<S: 'static>(
+    state: &GuiState,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> El {
+    let on_scan = handlers.on_scan_media_duplicates;
+    let on_toggle = handlers.on_toggle_media_duplicate;
+    let on_trash = handlers.on_clean_media_duplicates;
+    let selected_items = state.selected_media_clean_items();
+    let selected_bytes: u64 = selected_items
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+    let green = tok::accent(1, true);
+
+    let scan_btn = row()
+        .key("disk-media-scan-btn")
+        .role("button")
+        .label("Scan Media")
+        .focusable(true)
+        .h(28.0)
+        .px(10.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(accent.alpha(0.20))
+        .border(1.0, accent)
+        .hover_fill(accent.alpha(0.32))
+        .on_press(move |s: &mut S| on_scan(s))
+        .child(
+            text("Scan Media")
+                .key("disk-media-scan-btn-label")
+                .font(type_::LABEL)
+                .color(t.text),
+        );
+
+    let trash_btn = row()
+        .key("disk-media-trash-btn")
+        .role("button")
+        .label("Move Selected to Trash")
+        .focusable(true)
+        .h(28.0)
+        .px(10.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(if selected_items.is_empty() {
+            t.control_track
+        } else {
+            accent.alpha(0.22)
+        })
+        .border(
+            1.0,
+            if selected_items.is_empty() {
+                t.card_border
+            } else {
+                accent
+            },
+        )
+        .hover_fill(if selected_items.is_empty() {
+            t.hover
+        } else {
+            accent.alpha(0.32)
+        })
+        .on_press(move |s: &mut S| on_trash(s))
+        .child(
+            text("Move Selected to Trash")
+                .key("disk-media-trash-btn-label")
+                .font(type_::LABEL)
+                .color(if selected_items.is_empty() {
+                    t.text_secondary
+                } else {
+                    t.text
+                }),
+        );
+
+    let mut card = col()
+        .key("disk-media-dupes")
+        .role("region")
+        .label("Perceptual Media Duplicates")
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .radius(radius::MD)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    text("Perceptual Media Duplicates")
+                        .key("disk-media-dupes-title")
+                        .font(type_::SECTION)
+                        .color(t.text),
+                )
+                .child(row().center_y().gap(6.0).child(scan_btn).child(trash_btn)),
+        );
+
+    let Some(report) = &state.media_duplicates else {
+        return card.child(
+            text("Scan photos, audio, and video for perceptual duplicates. At least 1 copy per group is always kept.")
+                .key("disk-media-empty")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    };
+
+    let ffmpeg_note = if report.video_skipped_no_ffmpeg {
+        " • video skipped (ffmpeg not in PATH)"
+    } else {
+        ""
+    };
+    let summary_text = format!(
+        "Scanned: {} image(s), {} audio, {} video • Cache hits: {} • {} group(s) • Reclaimable: {} • Selected: {} ({}){ffmpeg_note}",
+        report.scanned_images,
+        report.scanned_audio,
+        report.scanned_video,
+        report.cache_hits,
+        report.groups.len(),
+        format_bytes(report.total_wasted_bytes),
+        selected_items.len(),
+        format_bytes(selected_bytes),
+    );
+    card = card.child(
+        text(summary_text)
+            .key("disk-media-summary")
+            .font(type_::LABEL)
+            .color(t.text_secondary)
+            .wrap(),
+    );
+
+    if report.groups.is_empty() {
+        return card.child(
+            text("No perceptual media duplicates found.")
+                .key("disk-media-none")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+
+    for (g_idx, group) in report.groups.iter().enumerate() {
+        let kind_label = match group.kind {
+            MediaKind::Image => "Image",
+            MediaKind::Audio => "Audio",
+            MediaKind::Video => "Video",
+        };
+        let group_title = format!(
+            "{kind_label} Group {} • {} copies • {} reclaimable (max Δ {})",
+            group.group_key,
+            group.items.len(),
+            format_bytes(group.wasted_bytes),
+            group.max_hamming_distance
+        );
+        let mut group_col = col()
+            .key(format!("disk-media-group-{g_idx}"))
+            .role("region")
+            .label(group_title.clone())
+            .w_full()
+            .padding(10.0)
+            .gap(6.0)
+            .radius(radius::SM)
+            .fill(t.control_track)
+            .border(1.0, t.card_border)
+            .child(
+                text(group_title)
+                    .key(format!("disk-media-group-{g_idx}-title"))
+                    .font(type_::LABEL)
+                    .color(t.text),
+            );
+
+        for (i_idx, item) in group.items.iter().enumerate() {
+            let selected = state.is_media_duplicate_selected(&item.path);
+            let check = if selected { "[x]" } else { "[ ]" };
+            let keep_badge = if item.is_recommended_keep {
+                " [Keep]"
+            } else {
+                ""
+            };
+            let file_name = item
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| item.path.to_string_lossy().into_owned());
+            let title = format!("{check} {file_name}{keep_badge}");
+            let meta = format_media_item_meta(item);
+            let path_text = item.path.to_string_lossy().into_owned();
+            let a11y = format!("{title} ({meta}) {path_text}");
+            let toggle_path = item.path.clone();
+
+            group_col = group_col.child(
+                col()
+                    .key(format!("disk-media-item-{g_idx}-{i_idx}"))
+                    .role("listitem")
+                    .label(a11y)
+                    .focusable(true)
+                    .w_full()
+                    .padding(8.0)
+                    .gap(4.0)
+                    .radius(radius::SM)
+                    .fill(if selected { accent.alpha(0.10) } else { t.card })
+                    .border(
+                        1.0,
+                        if selected {
+                            accent
+                        } else if item.is_recommended_keep {
+                            green
+                        } else {
+                            t.card_border
+                        },
+                    )
+                    .hover_fill(t.hover)
+                    .on_press(move |s: &mut S| on_toggle(s, toggle_path.clone()))
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .center_y()
+                            .gap(8.0)
+                            .child(
+                                text(title)
+                                    .key(format!("disk-media-item-{g_idx}-{i_idx}-label"))
+                                    .font(type_::BODY)
+                                    .color(if item.is_recommended_keep {
+                                        green
+                                    } else {
+                                        t.text
+                                    }),
+                            )
+                            .child(
+                                text(meta)
+                                    .key(format!("disk-media-item-{g_idx}-{i_idx}-meta"))
+                                    .font(type_::LABEL)
+                                    .color(t.text_secondary),
+                            ),
+                    )
+                    .child(
+                        text(path_text)
+                            .key(format!("disk-media-item-{g_idx}-{i_idx}-path"))
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    ),
+            );
+        }
+
+        card = card.child(group_col);
+    }
+
+    card
+}
+
+fn render_broken_files_card<S: 'static>(
+    state: &GuiState,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> El {
+    let on_scan = handlers.on_scan_broken_files;
+    let warn_color = tok::accent(3, true);
+    let err_color = tok::accent(2, true);
+
+    let scan_btn = row()
+        .key("disk-broken-scan-btn")
+        .role("button")
+        .label("Scan Integrity")
+        .focusable(true)
+        .h(28.0)
+        .px(10.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(accent.alpha(0.20))
+        .border(1.0, accent)
+        .hover_fill(accent.alpha(0.32))
+        .on_press(move |s: &mut S| on_scan(s))
+        .child(
+            text("Scan Integrity")
+                .key("disk-broken-scan-btn-label")
+                .font(type_::LABEL)
+                .color(t.text),
+        );
+
+    let mut card = col()
+        .key("disk-broken-files")
+        .role("region")
+        .label("Broken Files & Bad Extensions")
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .radius(radius::MD)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    text("Broken Files & Bad Extensions")
+                        .key("disk-broken-files-title")
+                        .font(type_::SECTION)
+                        .color(t.text),
+                )
+                .child(scan_btn),
+        );
+
+    let Some(report) = &state.broken_files else {
+        return card.child(
+            text("Scan for structurally broken files (PNG, JPEG, ZIP, PDF) and magic-byte extension mismatches.")
+                .key("disk-broken-empty")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    };
+
+    let summary_text = format!(
+        "Scanned {} file(s) • {} broken file(s) • {} mismatched extension(s)",
+        report.scanned_files,
+        report.broken_files.len(),
+        report.bad_extensions.len()
+    );
+    card = card.child(
+        text(summary_text)
+            .key("disk-broken-summary")
+            .font(type_::LABEL)
+            .color(t.text_secondary),
+    );
+
+    if report.broken_files.is_empty() && report.bad_extensions.is_empty() {
+        return card.child(
+            text("No broken files or extension mismatches detected.")
+                .key("disk-broken-none")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+
+    for (idx, entry) in report.broken_files.iter().enumerate() {
+        let title = format!(
+            "[{}] {} ({})",
+            entry.format,
+            entry.reason,
+            format_bytes(entry.size_bytes)
+        );
+        let path_text = entry.path.to_string_lossy().into_owned();
+        let a11y = format!("Broken {title} • {path_text}");
+        card = card.child(
+            col()
+                .key(format!("disk-broken-file-{idx}"))
+                .role("listitem")
+                .label(a11y)
+                .w_full()
+                .padding(10.0)
+                .gap(4.0)
+                .radius(radius::SM)
+                .fill(t.control_track)
+                .border(1.0, err_color)
+                .child(
+                    text(title)
+                        .key(format!("disk-broken-file-{idx}-title"))
+                        .font(type_::BODY)
+                        .color(err_color)
+                        .wrap(),
+                )
+                .child(
+                    text(path_text)
+                        .key(format!("disk-broken-file-{idx}-path"))
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+    }
+
+    for (idx, entry) in report.bad_extensions.iter().enumerate() {
+        let title = format!(
+            "{} -> {} ({}, {})",
+            entry.current_extension,
+            entry.detected_extension,
+            entry.detected_mime,
+            format_bytes(entry.size_bytes)
+        );
+        let path_text = entry.path.to_string_lossy().into_owned();
+        let a11y = format!("Bad extension {title} • {path_text}");
+        card = card.child(
+            col()
+                .key(format!("disk-bad-ext-{idx}"))
+                .role("listitem")
+                .label(a11y)
+                .w_full()
+                .padding(10.0)
+                .gap(4.0)
+                .radius(radius::SM)
+                .fill(t.control_track)
+                .border(1.0, warn_color)
+                .child(
+                    text(title)
+                        .key(format!("disk-bad-ext-{idx}-title"))
+                        .font(type_::BODY)
+                        .color(warn_color)
+                        .wrap(),
+                )
+                .child(
+                    text(path_text)
+                        .key(format!("disk-bad-ext-{idx}-path"))
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+    }
+
+    card
 }
 
 fn render_disk<S: 'static>(
@@ -3029,16 +3984,26 @@ fn render_disk<S: 'static>(
         );
     }
 
+    if let Some(treemap) = render_disk_treemap(state, t) {
+        container = container.child(treemap);
+    }
+
+    let media_card = render_media_duplicates_card(state, t, accent, handlers);
+    let broken_card = render_broken_files_card(state, t, accent, handlers);
+
     if state.disk_tree.is_none()
         && state.large_files.is_empty()
         && state.hidden_space_insights.is_empty()
     {
-        return container.child(
-            text("No disk scan results yet.")
-                .key("disk-empty")
-                .font(type_::BODY)
-                .color(t.text_secondary),
-        );
+        return container
+            .child(
+                text("No disk scan results yet.")
+                    .key("disk-empty")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+            )
+            .child(media_card)
+            .child(broken_card);
     }
 
     let mut large_col = col().key("disk-large-files").w_full().gap(6.0).child(
@@ -3238,7 +4203,7 @@ fn render_disk<S: 'static>(
         container = container.child(dirs_col);
     }
 
-    container
+    container.child(media_card).child(broken_card)
 }
 
 fn render_optimize<S: 'static>(
@@ -4443,5 +5408,128 @@ mod tests {
         assert_eq!(gui.process_network.len(), 1);
         assert_eq!(gui.orphaned_app_data.len(), 1);
         assert!(gui.outdated_report.is_some());
+    }
+
+    #[test]
+    fn refresh_snapshot_preserves_m3_media_broken_and_sentinel() {
+        let backend = broomie_core::MockCoreBackend::new();
+        let mut gui = GuiState::from_backend(&backend);
+
+        let keep_path = PathBuf::from("/tmp/media/keep.png");
+        let dup_path = PathBuf::from("/tmp/media/dup.jpg");
+        let media_report = broomie_core::analyzer::MediaDuplicateReport {
+            scanned_images: 4,
+            scanned_audio: 0,
+            scanned_video: 0,
+            cache_hits: 1,
+            video_skipped_no_ffmpeg: false,
+            groups: vec![broomie_core::analyzer::MediaDuplicateGroup {
+                kind: broomie_core::analyzer::MediaKind::Image,
+                group_key: "dhash:1234".to_string(),
+                max_hamming_distance: 1,
+                items: vec![
+                    broomie_core::analyzer::MediaItem {
+                        path: keep_path.clone(),
+                        kind: broomie_core::analyzer::MediaKind::Image,
+                        size_bytes: 2_000_000,
+                        width: Some(1920),
+                        height: Some(1080),
+                        bitrate: None,
+                        duration_ms: None,
+                        is_lossless: true,
+                        dhash: Some(0x1234),
+                        audio_key: None,
+                        is_recommended_keep: true,
+                    },
+                    broomie_core::analyzer::MediaItem {
+                        path: dup_path.clone(),
+                        kind: broomie_core::analyzer::MediaKind::Image,
+                        size_bytes: 500_000,
+                        width: Some(1280),
+                        height: Some(720),
+                        bitrate: None,
+                        duration_ms: None,
+                        is_lossless: false,
+                        dhash: Some(0x1235),
+                        audio_key: None,
+                        is_recommended_keep: false,
+                    },
+                ],
+                wasted_bytes: 500_000,
+            }],
+            total_wasted_bytes: 500_000,
+        };
+        let broken_report = broomie_core::analyzer::BrokenFilesReport {
+            scanned_files: 10,
+            broken_files: vec![broomie_core::analyzer::BrokenFileEntry {
+                path: PathBuf::from("/tmp/bad.pdf"),
+                format: "pdf".to_string(),
+                reason: "missing %%EOF".to_string(),
+                size_bytes: 128,
+            }],
+            bad_extensions: Vec::new(),
+        };
+        let sentinel_status = broomie_core::monitor::SentinelStatus {
+            watch_paths: vec![PathBuf::from("/tmp/Trash")],
+            service_installed: true,
+            backend: "systemd-user".to_string(),
+            unit_path: None,
+            detail: "installed".to_string(),
+        };
+        let sentinel_event = broomie_core::storage::SentinelEventRecord {
+            id: Some(1),
+            captured_at: chrono::Utc::now(),
+            app_name: "TestApp".to_string(),
+            trigger_path: "/tmp/Trash/TestApp.desktop".to_string(),
+            event_kind: "app_trashed".to_string(),
+            remnant_count: 1,
+            remnant_bytes: 4096,
+            detail_json: "{}".to_string(),
+            acknowledged: false,
+        };
+
+        gui.apply_event(CoreEvent::MediaDuplicatesReady(media_report));
+        assert!(gui.toggle_media_duplicate_selection(&dup_path));
+        gui.apply_event(CoreEvent::BrokenFilesReady(broken_report));
+        gui.apply_event(CoreEvent::SentinelStatusReady(sentinel_status));
+        gui.apply_event(CoreEvent::SentinelEventsReady(vec![sentinel_event]));
+
+        // Unrelated Disk/Dashboard refresh that did not re-run media/broken/sentinel must preserve all.
+        let mut disk_snapshot = GuiState::from_backend(&backend);
+        disk_snapshot.section = GuiSection::Disk;
+        apply_refresh_snapshot(&mut gui, disk_snapshot, true);
+
+        assert!(gui.media_duplicates.is_some());
+        assert!(gui.is_media_duplicate_selected(&dup_path));
+        assert!(!gui.is_media_duplicate_selected(&keep_path));
+        assert!(gui.broken_files.is_some());
+        assert!(
+            gui.sentinel_status
+                .as_ref()
+                .is_some_and(|s| s.service_installed)
+        );
+        assert_eq!(gui.sentinel_events.len(), 1);
+
+        // Fresh JunkRadar snapshot updates sentinel_status and sentinel_events.
+        let mut junk_snapshot = GuiState::from_backend(&backend);
+        junk_snapshot.section = GuiSection::JunkRadar;
+        junk_snapshot.sentinel_status = Some(broomie_core::monitor::SentinelStatus {
+            watch_paths: Vec::new(),
+            service_installed: false,
+            backend: "systemd-user".to_string(),
+            unit_path: None,
+            detail: "uninstalled".to_string(),
+        });
+        junk_snapshot.sentinel_events = Vec::new();
+        apply_refresh_snapshot(&mut gui, junk_snapshot, true);
+
+        assert!(
+            gui.sentinel_status
+                .as_ref()
+                .is_some_and(|s| !s.service_installed)
+        );
+        assert!(gui.sentinel_events.is_empty());
+        assert!(gui.media_duplicates.is_some());
+        assert!(gui.broken_files.is_some());
     }
 }

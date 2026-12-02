@@ -807,7 +807,18 @@ fn selected_summary_for_tab(state: &AppState) -> (usize, u64) {
         TabId::Disk if state.disk_subview == DiskSubView::Duplicates => {
             let mut count = state.selected_hygiene_paths.len();
             let mut bytes = 0u64;
-            if let Some(report) = &state.duplicates {
+            if state.media_dupe_mode {
+                if let Some(report) = &state.media_duplicates {
+                    for g in &report.groups {
+                        for item in &g.items {
+                            if state.media_selected.contains(&item.path) {
+                                count += 1;
+                                bytes = bytes.saturating_add(item.size_bytes);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(report) = &state.duplicates {
                 for g in &report.groups {
                     for p in &g.paths {
                         if state.selected_dupe_paths.contains(p) {
@@ -868,6 +879,7 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
             TabId::Disk => match state.disk_subview {
                 DiskSubView::Tree => vec![
                     ("Enter", "key.open"),
+                    ("b", "key.bars_tree"),
                     ("Bksp", "key.up"),
                     ("h/l", "key.subview"),
                     ("s", "key.scan"),
@@ -882,12 +894,13 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                     ("w", "key.inspector"),
                 ],
                 DiskSubView::Duplicates => vec![
-                    ("Enter", "key.open"),
+                    ("m", "key.media_mode"),
                     ("Space", "key.select"),
-                    ("c", "key.trash"),
+                    (if state.media_dupe_mode { "d" } else { "c" }, "key.trash"),
                     ("w", "key.hygiene"),
-                    ("h/l", "key.subview"),
                     ("s", "key.scan"),
+                    ("Enter", "key.open"),
+                    ("h/l", "key.subview"),
                 ],
             },
             TabId::Monitor => vec![

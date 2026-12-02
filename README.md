@@ -10,21 +10,25 @@ Cross-platform Rust system & developer-cache cleaner, real-time resource monitor
 - **Safety First**: Trash-by-default (`trash` crate), protected path blocklist, symlink-escape guard, fail-closed config/SQLite WAL/active-process guards, SQLite audit log, and per-action privilege elevation (`pkexec`/`sudo` with masked TUI/GUI/CLI password entry or native OS prompt, `osascript`/`sudo`, UAC, or copyable command).
 - **Resource Monitor & Mini-HUD**: Live CPU (total & per-core), RAM/Swap, Network RX/TX, Disk space/I/O, Top Processes, best-effort temperature/GPU telemetry, **hardware S.M.A.R.T. & battery health** (`broomie status` / `--watch`), and **per-process network connections** (active TCP/UDP sockets & endpoints).
 - **Coding Agent Zombie Reaper**: Process tree grouping by agent harness, CWD/Git branch/port enrichment, 4-state anomaly detection (`Active`, `TrueZombie`, `OrphanedHelper`, `Runaway`), safe parent `SIGCHLD`/kill reaping, tree kill, and self-protection.
-- **Junk Radar**: Live per-process disk-write velocity + SQLite directory growth snapshots (`telemetry.db`) with `table`/`json`/`md` reporting and opt-in background timer.
-- **Extended Analyzer, Utilities & Optimization Suite**: Interactive disk tree (`ncdu`-style) with **Hidden-Space Insights**, large/old file finder, 2-phase BLAKE3 duplicate finder, empty dir & broken symlink hygiene, deep app uninstaller with official uninstaller warnings, `--keep-data` preservation, `--orphans` confidence-tagged leftover detection, & post-uninstall config-reference scanning, **Outdated App Hub** (`broomie outdated`), **GitHub release self-update checker** (`broomie update`), startup manager, macOS utilities (`broomie touchid` for `pam_tid.so`, hardened `broomie slim` for Universal `arm64` binary slimming with `ditto --clone` + `xattr` + elevation plans), and a **cross-platform System Optimization Engine** (`broomie optimize` / `broomie optimize apply`, including WSL2/Docker `.vhdx` compaction advisories) with root-cause/evidence summaries and consent-gated execution.
-- **Safe Read-Only MCP Server**: `broomie mcp` over stdio JSON-RPC exposing 7 read-only tools: `broomie_system_health` (with 0–100 `health_score`, `hidden_space_insights`, `hardware_health`, and `process_network`), `broomie_scan_junk`, `broomie_list_agents`, `broomie_junk_report`, `find_large_files`, `scan_optimizations`, and `broomie_smart_care`.
+- **Junk Radar & Opt-In Sentinel Trash-Watcher**: Live per-process disk-write velocity + SQLite directory growth snapshots (`telemetry.db`) with `table`/`json`/`md` reporting and opt-in background timer, plus an opt-in **Sentinel Trash-Watcher Daemon** (`broomie sentinel [run|status|events|install|uninstall]`) using `notify` filesystem watching, OS desktop notifications, and SQLite event history (`telemetry.db`), strictly read-only (notifications and event logging only — never auto-deletes or auto-trashes).
+- **Extended Analyzer, Space Lens, Perceptual Media Dedupe & Optimization Suite**:
+  - **Space Lens & Nested Bar Tree**: Squarified treemap visualization in the Rune GUI (`Disk & Large`) and a `dust`-style nested proportional bar tree (`b` toggle in TUI `4: Disk -> Tree`), backed by a **Windows NTFS `$MFT` fast disk scanner** (`FSCTL_ENUM_USN_DATA` fast path when elevated on NTFS volumes with seamless `jwalk` fallback).
+  - **Exact & Perceptual Media Deduplication**: 2-phase BLAKE3 exact duplicate finder plus **Perceptual Image/Audio/Video Deduplication** (`broomie dupes --media --max-distance <N> --include-video`) with SQLite `media_hashes` persistent caching, `[Keep]` best-quality protection + keep-≥1-copy guard, and optional external `ffmpeg` CLI in `PATH` with zero GPL linking.
+  - **Broken File & Bad-Extension Detector**: `broomie dupes --broken-files --bad-extensions` for structural PNG/JPEG/ZIP/PDF verification and `infer` magic-byte extension mismatch detection, alongside empty dir & broken symlink hygiene and large/old file discovery.
+  - **App Uninstaller, Utilities & Optimization Engine**: Interactive disk tree (`ncdu`-style) with **Hidden-Space Insights**, deep app uninstaller with official uninstaller warnings, `--keep-data` preservation, `--orphans` confidence-tagged leftover detection, & post-uninstall config-reference scanning, **Outdated App Hub** (`broomie outdated`), **GitHub release self-update checker** (`broomie update`), startup manager, macOS utilities (`broomie touchid` for `pam_tid.so`, hardened `broomie slim` for Universal `arm64` binary slimming with `ditto --clone` + `xattr` + elevation plans), and a **cross-platform System Optimization Engine** (`broomie optimize` / `broomie optimize apply`, including WSL2/Docker `.vhdx` compaction advisories) with root-cause/evidence summaries and consent-gated execution.
+- **Safe Read-Only MCP Server**: `broomie mcp` over stdio JSON-RPC exposing 9 strictly read-only tools: `broomie_system_health` (with 0–100 `health_score`, `hidden_space_insights`, `hardware_health`, `process_network`, `sentinel_status`, and `recent_sentinel_events`), `broomie_scan_junk`, `broomie_list_agents`, `broomie_junk_report`, `find_large_files`, `scan_optimizations`, `broomie_smart_care`, `scan_media_duplicates`, and `scan_broken_files`.
 
 ## Workspace Crates
 
 | Crate | Layer | Responsibility |
 | :--- | :--- | :--- |
 | `broomie-platform` | Layer 0 | OS/distro/toolchain detection, `StandardPaths`, `ElevationPlan`, process inspection & signaling |
-| `broomie-storage` | Layer 0 | Bundled SQLite (`rusqlite`) audit log and Junk Radar time-series snapshots |
+| `broomie-storage` | Layer 0 | Bundled SQLite (`rusqlite`) audit log, Junk Radar snapshots, `media_hashes` cache, and Sentinel event history |
 | `broomie-cleaners` | Layer 1 | `CleanerModule` trait, `CleanerRegistry`, TOML rule engine, system/dev/privacy cleaners |
-| `broomie-monitor` | Layer 1 | Resource telemetry, `SystemHealthScore`, Coding Agent Reaper, and Junk Radar |
-| `broomie-analyzer` | Layer 1 | Disk space tree, large/old files, BLAKE3 duplicates, remnants, startup entries |
+| `broomie-monitor` | Layer 1 | Resource telemetry, `SystemHealthScore`, Coding Agent Reaper, Junk Radar, and Sentinel Trash-Watcher |
+| `broomie-analyzer` | Layer 1 | Disk space tree (with Windows NTFS `$MFT` fast path), squarified treemap, large/old files, BLAKE3 & perceptual media duplicates, broken file / bad-extension detector, remnants, startup entries |
 | `broomie-core` | Layer 2 | UI-agnostic async `CoreCommand`/`CoreEvent` bus, `SafetyGuard`, optimization engine, config & profiles |
-| `broomie-mcp` | Layer 3 | Safe read-only stdio MCP server (7 tools) |
+| `broomie-mcp` | Layer 3 | Safe read-only stdio MCP server (9 tools) |
 | `broomie-tui` | Layer 3 | 9-tab Hybrid Rail `ratatui` TUI with Vim/mouse navigation, command palette, i18n, 7 themes & `IconSet` |
 | `broomie-gui` | Layer 3 | Native GPU desktop UI via `anomalyco/rune` wired to `broomie-core` |
 | `broomie-cli` | Layer 3 | `broomie` binary (default TUI + CLI subcommands + `--json` + `mcp`) |
@@ -65,6 +69,10 @@ broomie optimize
 broomie optimize apply <ID>
 broomie touchid status
 broomie slim --dry-run
+broomie dupes ~/Pictures --media --max-distance 6 --include-video
+broomie dupes ~/Downloads --broken-files --bad-extensions
+broomie sentinel status
+broomie sentinel events
 broomie history
 
 # Run formatting, clippy, TOML & typo checks

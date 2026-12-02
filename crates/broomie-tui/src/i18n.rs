@@ -101,6 +101,8 @@ fn tr_en(key: &str) -> &'static str {
         "key.dupes" => "Dupes",
         "key.apply" => "Apply",
         "key.copy" => "Copy",
+        "key.bars_tree" => "Bars/Tree",
+        "key.media_mode" => "Media/Exact",
 
         // Dashboard
         "dash.overview" => "System Overview",
@@ -180,7 +182,20 @@ fn tr_en(key: &str) -> &'static str {
             "No large/old files loaded. Press [s] to scan or [m] to cycle threshold."
         }
         "disk.dupes_empty" => "No duplicate groups found yet. Press [s] to scan.",
+        "disk.media_duplicates" => "Perceptual Media Duplicates",
+        "disk.media_dupes_empty" => {
+            "No perceptual media duplicates found yet. Press [s]/[r] to scan."
+        }
+        "disk.media_keep_protected" => {
+            "Recommended [Keep] copy is protected — must keep at least 1 copy"
+        }
+        "disk.tree_bars_badge" => "Bars",
         "disk.hygiene_empty" => "No empty dirs or broken symlinks.",
+        "disk.broken_files_empty" => {
+            "No empty dirs, broken symlinks, broken files, or bad extensions."
+        }
+        "disk.broken_file_tag" => "[Corrupt]",
+        "disk.bad_ext_tag" => "[BadExt]",
         "disk.dupe_keep_one_warn" => "Must keep at least 1 copy in each duplicate group",
         "disk.dupe_keep_tag" => "[Keep]",
         "disk.trash_safety_note" => "Moved safely to system Trash (recoverable).",
@@ -304,6 +319,13 @@ fn tr_en(key: &str) -> &'static str {
         "tools.outdated_none" => "All checked packages up to date",
         "tools.outdated_checked" => "Checked",
         "tools.more_suffix" => "more",
+        "tools.sentinel_title" => "Sentinel Watcher",
+        "tools.sentinel_readonly" => "Read-only detector: never auto-deletes",
+        "tools.sentinel_installed" => "Installed (Opt-in)",
+        "tools.sentinel_off" => "Off (Opt-in)",
+        "tools.sentinel_watched" => "watched paths",
+        "tools.sentinel_events_empty" => "No uninstalled-app events detected yet.",
+        "tools.sentinel_remnants_unit" => "remnants",
         "tools.theme" => "Color Theme",
         "tools.lang" => "Language",
         "tools.idle_days" => "Stale Project Threshold (days)",
@@ -391,7 +413,7 @@ fn tr_en(key: &str) -> &'static str {
             "  Agents [x/X/z/R] Graceful Kill / Force Tree / Reap Parent / Reap All Orphans"
         }
         "help.ops_disk" => {
-            "  Disk Large/Old   [Space] Select  [c] Move to Trash  [m] Cycle size threshold"
+            "  Disk Tree/Dupes  [b] Bars/Tree  [Space] Select  [c/d] Trash  [m] Threshold/Media"
         }
         "help.ops_logs" => {
             "  Logs & Toasts    [h/l/f] Filter  [y] Copy Bug Report  [x] Clear  [d] Dismiss Toasts"
@@ -447,7 +469,7 @@ fn tr_en(key: &str) -> &'static str {
             "  Space / a / c/e  Toggle / Safe & Stale / Clean / Elevate  [w] Inspector"
         }
         "help.tab_disk" => {
-            "  h/l  View  [Enter/Bksp] Drill  [Space/c] Trash  [m] Threshold  [w] Detail"
+            "  h/l  View  [b] Bars/Tree  [Enter/Bksp] Drill  [Space/c/d] Trash  [m] Mode  [w] Detail"
         }
         "help.tab_monitor" => {
             "  o / j/k / r / /  Sort (CPU/RAM/PID) / Scroll processes / Refresh / Filter"
@@ -571,6 +593,8 @@ fn tr_vi(key: &str) -> &'static str {
         "key.dupes" => "Trùng",
         "key.apply" => "Áp dụng",
         "key.copy" => "Chép",
+        "key.bars_tree" => "Thanh/Cây",
+        "key.media_mode" => "Media/BLAKE3",
 
         // Dashboard
         "dash.overview" => "Tổng quan hệ thống",
@@ -646,7 +670,14 @@ fn tr_vi(key: &str) -> &'static str {
         "disk.tree_empty" => "Chưa quét cây thư mục. Nhấn [s] để phân tích.",
         "disk.large_empty" => "Chưa có tệp lớn/cũ. Nhấn [s] để quét hoặc [m] đổi ngưỡng.",
         "disk.dupes_empty" => "Chưa tìm thấy nhóm tệp trùng. Nhấn [s] để quét.",
+        "disk.media_duplicates" => "Ảnh & Âm thanh trùng (Nhận diện)",
+        "disk.media_dupes_empty" => "Chưa tìm thấy ảnh/âm thanh trùng. Nhấn [s]/[r] để quét.",
+        "disk.media_keep_protected" => "Bản [Giữ] được bảo vệ — phải giữ lại ít nhất 1 bản",
+        "disk.tree_bars_badge" => "Thanh",
         "disk.hygiene_empty" => "Không có thư mục rỗng hay symlink hỏng.",
+        "disk.broken_files_empty" => "Không có thư mục rỗng, symlink hỏng, tệp lỗi hay sai đuôi.",
+        "disk.broken_file_tag" => "[Lỗi tệp]",
+        "disk.bad_ext_tag" => "[Sai đuôi]",
         "disk.dupe_keep_one_warn" => "Phải giữ lại ít nhất 1 bản gốc trong mỗi nhóm trùng",
         "disk.dupe_keep_tag" => "[Giữ]",
         "disk.trash_safety_note" => "Chuyển an toàn vào Thùng rác (có thể khôi phục).",
@@ -772,6 +803,13 @@ fn tr_vi(key: &str) -> &'static str {
         "tools.outdated_none" => "Tất cả gói đã mới nhất",
         "tools.outdated_checked" => "Đã kiểm tra",
         "tools.more_suffix" => "mục nữa",
+        "tools.sentinel_title" => "Giám sát Sentinel",
+        "tools.sentinel_readonly" => "Phát hiện chỉ đọc: không bao giờ tự xóa",
+        "tools.sentinel_installed" => "Đã bật (Tùy chọn)",
+        "tools.sentinel_off" => "Đang tắt (Tùy chọn)",
+        "tools.sentinel_watched" => "đường dẫn theo dõi",
+        "tools.sentinel_events_empty" => "Chưa phát hiện sự kiện gỡ ứng dụng nào.",
+        "tools.sentinel_remnants_unit" => "dữ liệu thừa",
         "tools.theme" => "Giao diện màu",
         "tools.lang" => "Ngôn ngữ",
         "tools.idle_days" => "Ngưỡng dự án cũ (ngày)",
@@ -853,7 +891,7 @@ fn tr_vi(key: &str) -> &'static str {
             "  Agent [x/X/z/R]  Dừng êm / Diệt cả cây / Diệt cha Zombie / Dọn mồ côi"
         }
         "help.ops_disk" => {
-            "  Ổ đĩa Lớn/Cũ     [Space] Chọn  [c] Chuyển Thùng rác  [m] Đổi ngưỡng dung lượng"
+            "  Ổ đĩa Cây/Trùng  [b] Thanh/Cây  [Space] Chọn  [c/d] Thùng rác  [m] Ngưỡng/Media"
         }
         "help.ops_logs" => {
             "  Nhật ký & Toast  [h/l/f] Lọc  [y] Chép Báo lỗi  [x] Xóa  [d] Ẩn Toast"
@@ -909,7 +947,7 @@ fn tr_vi(key: &str) -> &'static str {
         }
         "help.tab_dev" => "  Space / a / c/e  Chọn / An toàn & cũ / Dọn / Nâng quyền  [w] Chi tiết",
         "help.tab_disk" => {
-            "  h/l  Mục  [Enter/Bksp] Mở  [Space/c] Thùng rác  [m] Ngưỡng  [w] Chi tiết"
+            "  h/l  Mục  [b] Thanh/Cây  [Enter/Bksp] Mở  [Space/c/d] Thùng rác  [m] Chế độ  [w] Chi tiết"
         }
         "help.tab_monitor" => {
             "  o / j/k / r / /  Sắp xếp (CPU/RAM/PID) / Cuộn tiến trình / Làm mới / Lọc"

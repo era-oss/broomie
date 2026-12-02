@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use broomie_core::analyzer::LargeOldFilter;
@@ -131,14 +132,15 @@ impl GuiAdapter {
                     .await?;
             }
             GuiSection::JunkRadar => {
-                self.dispatch_command_cancellable(
-                    state,
+                let cmds = [
                     CoreCommand::GenerateJunkReport {
                         since_hours: 24 * 7,
                     },
-                    cancel,
-                )
-                .await?;
+                    CoreCommand::SentinelStatus,
+                    CoreCommand::ListSentinelEvents { limit: 20 },
+                ];
+                self.dispatch_section_commands(state, "Junk Radar", cmds, cancel)
+                    .await?;
             }
             GuiSection::Optimize => {
                 self.dispatch_command_cancellable(state, CoreCommand::ScanOptimizations, cancel)
@@ -314,6 +316,159 @@ impl GuiAdapter {
             cancel,
         )
         .await
+    }
+
+    /// Scans `root` for perceptual media duplicates (image dHash, audio metadata, optional
+    /// video dHash via external `ffmpeg`).
+    pub async fn scan_media_duplicates(
+        &self,
+        state: &mut GuiState,
+        root: PathBuf,
+        max_hamming_distance: u32,
+        include_video: bool,
+    ) -> Result<(), GuiError> {
+        self.scan_media_duplicates_cancellable(
+            state,
+            root,
+            max_hamming_distance,
+            include_video,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Scans `root` for perceptual media duplicates respecting `cancel`.
+    pub async fn scan_media_duplicates_cancellable(
+        &self,
+        state: &mut GuiState,
+        root: PathBuf,
+        max_hamming_distance: u32,
+        include_video: bool,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(
+            state,
+            CoreCommand::FindMediaDuplicates {
+                root,
+                max_hamming_distance,
+                include_video,
+            },
+            cancel,
+        )
+        .await
+    }
+
+    /// Scans `root` for structurally broken files and optional magic-byte extension mismatches.
+    pub async fn scan_broken_files(
+        &self,
+        state: &mut GuiState,
+        root: PathBuf,
+        check_bad_extensions: bool,
+    ) -> Result<(), GuiError> {
+        self.scan_broken_files_cancellable(
+            state,
+            root,
+            check_bad_extensions,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Scans `root` for structurally broken files and extension mismatches respecting `cancel`.
+    pub async fn scan_broken_files_cancellable(
+        &self,
+        state: &mut GuiState,
+        root: PathBuf,
+        check_bad_extensions: bool,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(
+            state,
+            CoreCommand::ScanBrokenFiles {
+                root,
+                check_bad_extensions,
+            },
+            cancel,
+        )
+        .await
+    }
+
+    /// Refreshes Sentinel service status and the 20 most recent read-only Sentinel events.
+    pub async fn refresh_sentinel(&self, state: &mut GuiState) -> Result<(), GuiError> {
+        self.refresh_sentinel_cancellable(state, CancellationToken::new())
+            .await
+    }
+
+    /// Refreshes Sentinel service status and recent events respecting `cancel`.
+    pub async fn refresh_sentinel_cancellable(
+        &self,
+        state: &mut GuiState,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        let cmds = [
+            CoreCommand::SentinelStatus,
+            CoreCommand::ListSentinelEvents { limit: 20 },
+        ];
+        self.dispatch_section_commands(state, "Sentinel", cmds, cancel)
+            .await
+    }
+
+    /// Installs the opt-in read-only Sentinel background watcher service.
+    pub async fn install_sentinel(&self, state: &mut GuiState) -> Result<(), GuiError> {
+        self.install_sentinel_cancellable(state, CancellationToken::new())
+            .await
+    }
+
+    /// Installs the opt-in read-only Sentinel background watcher service respecting `cancel`.
+    pub async fn install_sentinel_cancellable(
+        &self,
+        state: &mut GuiState,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(state, CoreCommand::InstallSentinelService, cancel)
+            .await
+    }
+
+    /// Uninstalls the opt-in Sentinel background watcher service.
+    pub async fn uninstall_sentinel(&self, state: &mut GuiState) -> Result<(), GuiError> {
+        self.uninstall_sentinel_cancellable(state, CancellationToken::new())
+            .await
+    }
+
+    /// Uninstalls the opt-in Sentinel background watcher service respecting `cancel`.
+    pub async fn uninstall_sentinel_cancellable(
+        &self,
+        state: &mut GuiState,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(state, CoreCommand::UninstallSentinelService, cancel)
+            .await
+    }
+
+    /// Refreshes all read-only sections (including Sentinel status and recent events) while
+    /// preserving the caller's active `state.section`.
+    pub async fn refresh_all(&self, state: &mut GuiState) -> Result<(), GuiError> {
+        self.refresh_all_cancellable(state, CancellationToken::new())
+            .await
+    }
+
+    /// Refreshes all read-only sections respecting `cancel`.
+    pub async fn refresh_all_cancellable(
+        &self,
+        state: &mut GuiState,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        let original_section = state.section;
+        let res = async {
+            for section in GuiSection::ALL {
+                self.refresh_section_cancellable(state, section, cancel.clone())
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        state.section = original_section;
+        res
     }
 
     /// Executes a single [`CoreCommand`] against the backend and drains every emitted

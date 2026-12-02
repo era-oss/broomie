@@ -1,10 +1,13 @@
 //! Bundled SQLite persistence layer (`rusqlite`) for `broomie`.
 //!
 //! Stores clean audit logs ([`AuditRecord`]), directory size snapshots ([`DirSnapshot`]),
-//! and process disk-write telemetry ([`ProcessWriteSample`]) in `telemetry.db`.
+//! process disk-write telemetry ([`ProcessWriteSample`]), media hash cache entries
+//! ([`MediaHashRecord`]), and sentinel events ([`SentinelEventRecord`]) in `telemetry.db`.
 
 pub mod audit;
 pub mod error;
+pub mod media_cache;
+pub mod sentinel;
 pub mod snapshots;
 
 use std::path::Path;
@@ -15,6 +18,8 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 
 pub use audit::AuditRecord;
 pub use error::StorageError;
+pub use media_cache::MediaHashRecord;
+pub use sentinel::SentinelEventRecord;
 pub use snapshots::{DirGrowthRecord, DirSnapshot, ProcessWriteSample, ProcessWriteSummary};
 
 const SCHEMA_V1: &str = r#"
@@ -66,6 +71,36 @@ CREATE TABLE IF NOT EXISTS process_write_samples (
 
 CREATE INDEX IF NOT EXISTS idx_proc_writes_ts_group
     ON process_write_samples (captured_at_ms, app_group, process_name);
+"#;
+
+const SCHEMA_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS media_hashes (
+    path        TEXT PRIMARY KEY,
+    mtime_secs  INTEGER NOT NULL,
+    size_bytes  INTEGER NOT NULL,
+    kind        TEXT NOT NULL,
+    dhash       INTEGER,
+    audio_key   TEXT,
+    width       INTEGER,
+    height      INTEGER,
+    bitrate     INTEGER,
+    duration_ms INTEGER,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_hashes_kind ON media_hashes (kind);
+
+CREATE TABLE IF NOT EXISTS sentinel_events (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    captured_at_ms INTEGER NOT NULL,
+    app_name       TEXT NOT NULL,
+    trigger_path   TEXT NOT NULL,
+    event_kind     TEXT NOT NULL,
+    remnant_count  INTEGER NOT NULL,
+    remnant_bytes  INTEGER NOT NULL,
+    detail_json    TEXT NOT NULL,
+    acknowledged   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_sentinel_events_ts ON sentinel_events (captured_at_ms DESC, id DESC);
 "#;
 
 const DEFAULT_TELEMETRY_RETENTION_DAYS: i64 = 30;
@@ -219,6 +254,98 @@ impl StorageDb {
             .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
         snapshots::select_top_writers_since(&guard, since, limit)
     }
+
+    /// Looks up a cached [`MediaHashRecord`] matching `path`, `mtime_secs`, and `size_bytes`.
+    ///
+    /// Returns `Ok(None)` on a cache miss or if the `media_hashes` table does not exist yet
+    /// in a legacy read-only V1 database.
+    pub fn get_media_hash(
+        &self,
+        path: &str,
+        mtime_secs: i64,
+        size_bytes: u64,
+    ) -> Result<Option<MediaHashRecord>, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        media_cache::select_media_hash(&guard, path, mtime_secs, size_bytes)
+    }
+
+    /// Inserts or replaces a single [`MediaHashRecord`] keyed by `path`.
+    pub fn upsert_media_hash(&self, record: &MediaHashRecord) -> Result<(), StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        media_cache::upsert_media_hash(&guard, record)
+    }
+
+    /// Inserts or replaces a batch of [`MediaHashRecord`] entries in a single transaction.
+    pub fn upsert_media_hashes_batch(
+        &self,
+        records: &[MediaHashRecord],
+    ) -> Result<(), StorageError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        media_cache::upsert_media_hashes_batch(&mut guard, records)
+    }
+
+    /// Deletes `media_hashes` entries whose `updated_at` timestamp is older than `cutoff`.
+    pub fn prune_media_hashes_older_than(
+        &self,
+        cutoff: DateTime<Utc>,
+    ) -> Result<usize, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        media_cache::delete_media_hashes_older_than(&guard, cutoff)
+    }
+
+    /// Inserts a [`SentinelEventRecord`] and returns its assigned row ID.
+    pub fn record_sentinel_event(&self, event: &SentinelEventRecord) -> Result<i64, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        sentinel::insert_sentinel_event(&guard, event)
+    }
+
+    /// Returns up to `limit` most recent [`SentinelEventRecord`] entries, ordered newest first.
+    ///
+    /// Returns `Ok(Vec::new())` if the `sentinel_events` table does not exist yet
+    /// in a legacy read-only V1 database.
+    pub fn list_sentinel_events(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<SentinelEventRecord>, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        sentinel::select_sentinel_events(&guard, limit)
+    }
+
+    /// Marks the sentinel event with `id` as acknowledged.
+    ///
+    /// Returns `Ok(true)` if a matching row was updated, or `Ok(false)` if `id` was not found.
+    pub fn acknowledge_sentinel_event(&self, id: i64) -> Result<bool, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        sentinel::mark_sentinel_event_acknowledged(&guard, id)
+    }
+}
+
+pub(crate) fn is_missing_table_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.contains("no such table")
+    )
 }
 
 fn retry_on_busy<T, F>(mut op: F) -> Result<T, StorageError>
@@ -255,6 +382,10 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
     )?;
     if current_version < 1 {
         tx.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])?;
+    }
+    if current_version < 2 {
+        tx.execute_batch(SCHEMA_V2)?;
+        tx.execute("INSERT INTO schema_migrations (version) VALUES (2)", [])?;
     }
     tx.commit()?;
     Ok(())
@@ -565,5 +696,300 @@ mod tests {
             .expect("growth");
         assert_eq!(growth.len(), 1);
         assert_eq!(growth[0].dir_path, "/tmp/new");
+    }
+
+    fn utc_ms(ts: DateTime<Utc>) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(ts.timestamp_millis()).expect("valid timestamp millis")
+    }
+
+    #[test]
+    fn schema_v1_to_v2_migration_is_idempotent() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("legacy_v1.db");
+
+        // Create a V1-only database first.
+        {
+            let conn = Connection::open(&db_path).expect("open raw v1");
+            conn.execute_batch(SCHEMA_V1).expect("apply v1");
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
+                .expect("record v1");
+            conn.execute(
+                "INSERT INTO audit_logs (
+                    session_id, timestamp_ms, cleaner_id, path, size_bytes,
+                    deletion_mode, risk_level, outcome, error_msg
+                ) VALUES ('s1', 1000, 'c1', '/tmp/a', 42, 'DryRun', 'Safe', 'DryRun', NULL)",
+                [],
+            )
+            .expect("insert v1 row");
+        }
+
+        // Opening via StorageDb upgrades V1 -> V2 while preserving V1 data.
+        let db1 = StorageDb::open(&db_path).expect("upgrade v1 to v2");
+        assert_eq!(db1.list_audit_logs(10).expect("v1 data intact").len(), 1);
+        drop(db1);
+
+        // Reopening is idempotent and leaves schema version at 2.
+        let db2 = StorageDb::open(&db_path).expect("reopen v2");
+        {
+            let guard = db2.conn.lock().expect("lock");
+            let max_ver: i64 = guard
+                .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })
+                .expect("query max version");
+            assert_eq!(max_ver, 2);
+            let count_v2: i64 = guard
+                .query_row(
+                    "SELECT COUNT(*) FROM schema_migrations WHERE version = 2",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("count v2 migration rows");
+            assert_eq!(count_v2, 1);
+        }
+    }
+
+    #[test]
+    fn media_hashes_upsert_lookup_dhash_batch_and_prune() {
+        let db = StorageDb::open_in_memory().expect("in-memory db");
+        let t0 = utc_ms(Utc::now() - Duration::hours(2));
+        let t1 = utc_ms(Utc::now());
+
+        // Full 64-bit u64::MAX dhash preserves high bit across signed SQLite INTEGER roundtrip.
+        let img = MediaHashRecord {
+            path: "/photos/a.png".to_string(),
+            mtime_secs: 1_700_000_000,
+            size_bytes: 123_456,
+            kind: "image".to_string(),
+            dhash: Some(u64::MAX),
+            audio_key: None,
+            width: Some(1920),
+            height: Some(1080),
+            bitrate: None,
+            duration_ms: None,
+            updated_at: t0,
+        };
+        db.upsert_media_hash(&img).expect("upsert image");
+
+        // Cache hit on exact path + mtime + size.
+        let hit = db
+            .get_media_hash("/photos/a.png", 1_700_000_000, 123_456)
+            .expect("lookup hit")
+            .expect("record present");
+        assert_eq!(hit, img);
+        assert_eq!(hit.dhash, Some(u64::MAX));
+
+        // Cache misses on mtime or size mismatch.
+        assert!(
+            db.get_media_hash("/photos/a.png", 1_700_000_001, 123_456)
+                .expect("lookup mtime miss")
+                .is_none()
+        );
+        assert!(
+            db.get_media_hash("/photos/a.png", 1_700_000_000, 123_457)
+                .expect("lookup size miss")
+                .is_none()
+        );
+
+        // Upserting the same path overwrites metadata and preserves high-bit dhash.
+        let updated_img = MediaHashRecord {
+            mtime_secs: 1_700_000_010,
+            size_bytes: 200_000,
+            dhash: Some(0x8000_0000_0000_0001),
+            updated_at: t1,
+            ..img
+        };
+        db.upsert_media_hash(&updated_img).expect("upsert update");
+        let updated_hit = db
+            .get_media_hash("/photos/a.png", 1_700_000_010, 200_000)
+            .expect("lookup updated")
+            .expect("updated record present");
+        assert_eq!(updated_hit, updated_img);
+
+        // Empty batch is a no-op; non-empty batch writes multiple records in one transaction.
+        db.upsert_media_hashes_batch(&[]).expect("empty batch");
+        let batch = vec![
+            MediaHashRecord {
+                path: "/music/old.flac".to_string(),
+                mtime_secs: 100,
+                size_bytes: 5_000_000,
+                kind: "audio".to_string(),
+                dhash: None,
+                audio_key: Some("artist|title".to_string()),
+                width: None,
+                height: None,
+                bitrate: Some(950),
+                duration_ms: Some(245_123),
+                updated_at: t0,
+            },
+            MediaHashRecord {
+                path: "/music/new.mp3".to_string(),
+                mtime_secs: 200,
+                size_bytes: 3_000_000,
+                kind: "audio".to_string(),
+                dhash: None,
+                audio_key: Some("artist|track2".to_string()),
+                width: None,
+                height: None,
+                bitrate: Some(320),
+                duration_ms: Some(180_000),
+                updated_at: t1,
+            },
+        ];
+        db.upsert_media_hashes_batch(&batch).expect("batch upsert");
+
+        let audio_hit = db
+            .get_media_hash("/music/old.flac", 100, 5_000_000)
+            .expect("lookup audio")
+            .expect("audio record present");
+        assert_eq!(audio_hit, batch[0]);
+
+        // Prune entries older than t1 - 1 hour removes old.flac (at t0) and leaves a.png + new.mp3 (at t1).
+        let pruned = db
+            .prune_media_hashes_older_than(t1 - Duration::hours(1))
+            .expect("prune old hashes");
+        assert_eq!(pruned, 1);
+        assert!(
+            db.get_media_hash("/music/old.flac", 100, 5_000_000)
+                .expect("pruned check")
+                .is_none()
+        );
+        assert!(
+            db.get_media_hash("/music/new.mp3", 200, 3_000_000)
+                .expect("kept check")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn sentinel_events_insert_order_limit_and_acknowledge() {
+        let db = StorageDb::open_in_memory().expect("in-memory db");
+        let base = utc_ms(Utc::now());
+
+        let mut ids = Vec::new();
+        for i in 0..4_i64 {
+            let id = db
+                .record_sentinel_event(&SentinelEventRecord {
+                    id: None,
+                    captured_at: base + Duration::seconds(i),
+                    app_name: format!("app-{i}"),
+                    trigger_path: format!("/opt/app-{i}"),
+                    event_kind: "uninstall_remnants".to_string(),
+                    remnant_count: (i as u64) + 1,
+                    remnant_bytes: ((i as u64) + 1) * 1024,
+                    detail_json: format!(r#"{{"idx":{i}}}"#),
+                    acknowledged: false,
+                })
+                .expect("insert sentinel event");
+            ids.push(id);
+        }
+
+        let top2 = db.list_sentinel_events(2).expect("list top 2");
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].id, Some(ids[3]));
+        assert_eq!(top2[0].app_name, "app-3");
+        assert!(!top2[0].acknowledged);
+        assert_eq!(top2[1].id, Some(ids[2]));
+        assert_eq!(top2[1].app_name, "app-2");
+
+        assert!(
+            db.acknowledge_sentinel_event(ids[2])
+                .expect("ack existing event")
+        );
+        assert!(
+            !db.acknowledge_sentinel_event(999_999)
+                .expect("ack missing event")
+        );
+
+        let all = db.list_sentinel_events(10).expect("list all");
+        assert_eq!(all.len(), 4);
+        let acked = all
+            .iter()
+            .find(|e| e.id == Some(ids[2]))
+            .expect("acknowledged event present");
+        assert!(acked.acknowledged);
+        assert!(!all[0].acknowledged);
+    }
+
+    #[test]
+    fn open_read_only_v2_reads_blocks_writes_and_handles_legacy_v1_gracefully() {
+        let tmp = TempDir::new().expect("tempdir");
+
+        // 1. V2 database opened read-only: reads succeed, writes fail.
+        let v2_path = tmp.path().join("v2.db");
+        let now = utc_ms(Utc::now());
+        let media = MediaHashRecord {
+            path: "/img/1.png".to_string(),
+            mtime_secs: 42,
+            size_bytes: 900,
+            kind: "image".to_string(),
+            dhash: Some(0xDEAD_BEEF_CAFE_BABE),
+            audio_key: None,
+            width: Some(64),
+            height: Some(64),
+            bitrate: None,
+            duration_ms: None,
+            updated_at: now,
+        };
+        let event = SentinelEventRecord {
+            id: None,
+            captured_at: now,
+            app_name: "slack".to_string(),
+            trigger_path: "/usr/bin/slack".to_string(),
+            event_kind: "uninstall_remnants".to_string(),
+            remnant_count: 3,
+            remnant_bytes: 4096,
+            detail_json: "{}".to_string(),
+            acknowledged: false,
+        };
+        let rw = StorageDb::open(&v2_path).expect("open v2 rw");
+        rw.upsert_media_hash(&media).expect("seed media");
+        let event_id = rw.record_sentinel_event(&event).expect("seed event");
+        drop(rw);
+
+        let ro_v2 = StorageDb::open_read_only(&v2_path)
+            .expect("open v2 ro")
+            .expect("v2 exists");
+        assert_eq!(
+            ro_v2
+                .get_media_hash("/img/1.png", 42, 900)
+                .expect("ro read media"),
+            Some(media.clone())
+        );
+        let ro_events = ro_v2.list_sentinel_events(10).expect("ro list events");
+        assert_eq!(ro_events.len(), 1);
+        assert_eq!(ro_events[0].id, Some(event_id));
+        assert_eq!(ro_events[0].app_name, "slack");
+
+        assert!(ro_v2.upsert_media_hash(&media).is_err());
+        assert!(ro_v2.upsert_media_hashes_batch(&[media]).is_err());
+        assert!(ro_v2.prune_media_hashes_older_than(now).is_err());
+        assert!(ro_v2.record_sentinel_event(&event).is_err());
+        assert!(ro_v2.acknowledge_sentinel_event(event_id).is_err());
+
+        // 2. Legacy V1 database (missing media_hashes & sentinel_events) opened read-only:
+        //    V2 queries return Ok(None) / Ok(vec![]) cleanly without error.
+        let v1_path = tmp.path().join("legacy_ro_v1.db");
+        {
+            let conn = Connection::open(&v1_path).expect("create v1");
+            conn.execute_batch(SCHEMA_V1).expect("apply v1");
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
+                .expect("insert v1 version");
+        }
+        let ro_v1 = StorageDb::open_read_only(&v1_path)
+            .expect("open v1 ro")
+            .expect("v1 exists");
+        assert_eq!(
+            ro_v1
+                .get_media_hash("/img/1.png", 42, 900)
+                .expect("legacy v1 media query must not fail"),
+            None
+        );
+        assert!(
+            ro_v1
+                .list_sentinel_events(10)
+                .expect("legacy v1 sentinel query must not fail")
+                .is_empty()
+        );
     }
 }

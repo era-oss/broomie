@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 
-use crate::app::{AppState, DiskSubView, TabId, ToolsSubView};
+use crate::app::{AppState, DiskSubView, FocusPane, TabId, ToolsSubView};
 
 /// Semantic actions driving the Elm/TEA update loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +48,8 @@ pub enum Action {
     ClearDiagnosticLogs,
     DismissToasts,
     CycleLargeThreshold,
+    ToggleDiskBarMode,
+    ToggleMediaDupeMode,
     MouseClick(u16, u16),
     MouseScroll(i16),
     InputEvent(KeyEvent),
@@ -202,11 +204,29 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         }
         KeyCode::Char('f') if state.active_tab == TabId::Logs => Action::CycleLogFilter,
         KeyCode::Char('x') if state.active_tab == TabId::Logs => Action::ClearDiagnosticLogs,
+        KeyCode::Char('d')
+            if state.active_tab == TabId::Disk
+                && state.disk_subview == DiskSubView::Duplicates
+                && state.media_dupe_mode
+                && state.focus_pane == FocusPane::Master =>
+        {
+            Action::TriggerClean
+        }
         KeyCode::Char('d') => Action::DismissToasts,
+        KeyCode::Char('b')
+            if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::Tree =>
+        {
+            Action::ToggleDiskBarMode
+        }
         KeyCode::Char('m')
             if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::LargeOld =>
         {
             Action::CycleLargeThreshold
+        }
+        KeyCode::Char('m')
+            if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::Duplicates =>
+        {
+            Action::ToggleMediaDupeMode
         }
         KeyCode::Char('t') => Action::CycleTheme,
         KeyCode::Char('L') => Action::CycleLanguage,

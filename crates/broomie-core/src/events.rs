@@ -2,17 +2,17 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use broomie_analyzer::{
-    AppRemnant, ConfigReference, DiskTreeNode, DuplicateReport, HiddenSpaceInsight,
-    HygieneScanReport, InstalledApp, LargeFileEntry, LargeOldFilter, OrphanedAppEntry,
-    OutdatedReport, StartupEntry,
+    AppRemnant, BrokenFilesReport, ConfigReference, DiskTreeNode, DuplicateReport,
+    HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry, LargeOldFilter,
+    MediaDuplicateReport, OrphanedAppEntry, OutdatedReport, StartupEntry,
 };
 use broomie_cleaners::{CleanItem, ScanFilter};
 use broomie_monitor::{
     AgentTreeSnapshot, HardwareHealthSnapshot, JunkReport, ProcessSocketSummary, ReapAction,
-    ReapReport, ResourceSnapshot, TimerStatus,
+    ReapReport, ResourceSnapshot, SentinelStatus, TimerStatus,
 };
 use broomie_platform::{ElevationCredential, PlatformProfile, StandardPaths};
-use broomie_storage::AuditRecord;
+use broomie_storage::{AuditRecord, SentinelEventRecord};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -103,6 +103,21 @@ pub enum CoreCommand {
         min_size_bytes: u64,
         include_empty_broken: bool,
     },
+    FindMediaDuplicates {
+        root: PathBuf,
+        max_hamming_distance: u32,
+        include_video: bool,
+    },
+    ScanBrokenFiles {
+        root: PathBuf,
+        check_bad_extensions: bool,
+    },
+    ListSentinelEvents {
+        limit: usize,
+    },
+    SentinelStatus,
+    InstallSentinelService,
+    UninstallSentinelService,
     TakeJunkSnapshot,
     GenerateJunkReport {
         since_hours: i64,
@@ -186,6 +201,10 @@ pub enum CoreEvent {
         duplicates: DuplicateReport,
         hygiene: HygieneScanReport,
     },
+    MediaDuplicatesReady(MediaDuplicateReport),
+    BrokenFilesReady(BrokenFilesReport),
+    SentinelEventsReady(Vec<SentinelEventRecord>),
+    SentinelStatusReady(SentinelStatus),
     JunkSnapshotSaved {
         count: usize,
     },

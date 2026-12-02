@@ -68,11 +68,26 @@ windows-sys = { version = "0.101.0", features = [
   "Win32_Security",
   "Win32_System_SystemInformation",
   "Win32_System_Memory",
+  "Win32_System_IO",
+  "Win32_System_Ioctl",
 ] }
 trash = "5.4.0"
 blake3 = "1.8.9"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 chrono = { version = "0.4.45", features = ["serde"] }
+
+# Media analysis & filesystem watching (M3)
+image = { version = "0.25.10", default-features = false, features = [
+  "png",
+  "jpeg",
+  "webp",
+  "gif",
+  "bmp",
+  "tiff",
+] }
+lofty = "0.25.5"
+notify = "9.0.0"
+infer = "0.22.0"
 
 # Errors & observability
 tracing = "0.1.44"

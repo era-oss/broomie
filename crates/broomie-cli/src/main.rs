@@ -2659,4 +2659,388 @@ mod tests {
         assert_eq!(json_val["update_available"], true);
         assert_eq!(json_val["latest_version"], "0.3.0");
     }
+
+    #[tokio::test]
+    async fn m3_dupes_media_json_and_human_with_keep_badge() {
+        let profile = broomie_core::platform::PlatformProfile::detect();
+        let mock = Arc::new(NativePromptMockBackend::new(profile));
+        let backend: Arc<dyn CoreBackend> = mock.clone();
+
+        let cli_json = Cli::try_parse_from([
+            "broomie",
+            "dupes",
+            "/tmp/mock-media",
+            "--media",
+            "--max-distance",
+            "4",
+            "--include-video",
+            "--json",
+        ])
+        .expect("parse dupes --media --json");
+        let mut out_json = Vec::new();
+        execute_cli(cli_json, backend.clone(), &mut out_json)
+            .await
+            .expect("run dupes --media --json");
+
+        let cmds = mock.take_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                CoreCommand::FindMediaDuplicates {
+                    root,
+                    max_hamming_distance: 4,
+                    include_video: true,
+                } if root == &PathBuf::from("/tmp/mock-media")
+            )),
+            "expected FindMediaDuplicates command, got {cmds:?}"
+        );
+
+        let val: serde_json::Value = serde_json::from_slice(&out_json).expect("valid json");
+        assert!(val.get("duplicates").is_none());
+        assert_eq!(val["media_duplicates"]["scanned_images"], 12);
+        assert_eq!(val["media_duplicates"]["scanned_video"], 2);
+        assert_eq!(val["media_duplicates"]["cache_hits"], 3);
+        assert_eq!(
+            val["media_duplicates"]["groups"][0]["items"][0]["is_recommended_keep"],
+            true
+        );
+
+        let cli_human = Cli::try_parse_from([
+            "broomie",
+            "dupes",
+            "/tmp/mock-media",
+            "--media",
+            "--max-distance",
+            "4",
+            "--include-video",
+        ])
+        .expect("parse dupes --media human");
+        let mut out_human = Vec::new();
+        execute_cli(cli_human, backend, &mut out_human)
+            .await
+            .expect("run dupes --media human");
+        let human = String::from_utf8(out_human).expect("utf8");
+        assert!(human.contains("images: 12, audio: 4, video: 2, cache_hits: 3"));
+        assert!(human.contains("[Keep]"));
+        assert!(human.contains("3840x2160"));
+        assert!(human.contains("lossless"));
+        assert!(human.contains("1920x1080"));
+        assert!(human.contains("distance=2"));
+
+        // Verify video_skipped_no_ffmpeg hint and audio kbps metadata rendering
+        let synthetic = broomie_core::analyzer::MediaDuplicateReport {
+            scanned_images: 0,
+            scanned_audio: 2,
+            scanned_video: 0,
+            cache_hits: 1,
+            video_skipped_no_ffmpeg: true,
+            groups: vec![broomie_core::analyzer::MediaDuplicateGroup {
+                kind: broomie_core::analyzer::MediaKind::Audio,
+                group_key: "artist|track".to_string(),
+                max_hamming_distance: 0,
+                items: vec![
+                    broomie_core::analyzer::MediaItem {
+                        path: PathBuf::from("/tmp/track.flac"),
+                        kind: broomie_core::analyzer::MediaKind::Audio,
+                        size_bytes: 30_000_000,
+                        width: None,
+                        height: None,
+                        bitrate: Some(1024),
+                        duration_ms: Some(180_000),
+                        is_lossless: true,
+                        dhash: None,
+                        audio_key: Some("artist|track".to_string()),
+                        is_recommended_keep: true,
+                    },
+                    broomie_core::analyzer::MediaItem {
+                        path: PathBuf::from("/tmp/track.mp3"),
+                        kind: broomie_core::analyzer::MediaKind::Audio,
+                        size_bytes: 4_500_000,
+                        width: None,
+                        height: None,
+                        bitrate: Some(320),
+                        duration_ms: Some(180_000),
+                        is_lossless: false,
+                        dhash: None,
+                        audio_key: Some("artist|track".to_string()),
+                        is_recommended_keep: false,
+                    },
+                ],
+                wasted_bytes: 4_500_000,
+            }],
+            total_wasted_bytes: 4_500_000,
+        };
+        let mut synth_out = Vec::new();
+        crate::commands::analyze::write_media_dupes_human(
+            &mut synth_out,
+            std::path::Path::new("/tmp"),
+            &synthetic,
+        )
+        .expect("write synthetic media report");
+        let synth_text = String::from_utf8(synth_out).expect("utf8");
+        assert!(synth_text.contains("ffmpeg"));
+        assert!(synth_text.contains("[Keep] /tmp/track.flac"));
+        assert!(synth_text.contains("1024 kbps"));
+        assert!(synth_text.contains("320 kbps"));
+        assert!(synth_text.contains("lossless"));
+    }
+
+    #[tokio::test]
+    async fn m3_dupes_broken_files_and_bad_extensions_json_human_and_compat() {
+        let profile = broomie_core::platform::PlatformProfile::detect();
+        let mock = Arc::new(NativePromptMockBackend::new(profile));
+        let backend: Arc<dyn CoreBackend> = mock.clone();
+
+        // Combined --broken-files --bad-extensions --json
+        let cli_json = Cli::try_parse_from([
+            "broomie",
+            "dupes",
+            "/tmp/mock-hygiene",
+            "--broken-files",
+            "--bad-extensions",
+            "--json",
+        ])
+        .expect("parse broken/bad-extensions json");
+        let mut out_json = Vec::new();
+        execute_cli(cli_json, backend.clone(), &mut out_json)
+            .await
+            .expect("run dupes broken/bad-extensions json");
+
+        let cmds = mock.take_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                CoreCommand::ScanBrokenFiles {
+                    root,
+                    check_bad_extensions: true,
+                } if root == &PathBuf::from("/tmp/mock-hygiene")
+            )),
+            "expected ScanBrokenFiles command, got {cmds:?}"
+        );
+
+        let val: serde_json::Value = serde_json::from_slice(&out_json).expect("valid json");
+        assert_eq!(val["broken_files"]["scanned_files"], 64);
+        assert_eq!(val["broken_files"]["broken_files"][0]["format"], "pdf");
+        assert_eq!(
+            val["broken_files"]["bad_extensions"][0]["detected_mime"],
+            "image/png"
+        );
+
+        // Human output
+        let cli_human = Cli::try_parse_from([
+            "broomie",
+            "dupes",
+            "/tmp/mock-hygiene",
+            "--broken-files",
+            "--bad-extensions",
+        ])
+        .expect("parse broken/bad-extensions human");
+        let mut out_human = Vec::new();
+        execute_cli(cli_human, backend.clone(), &mut out_human)
+            .await
+            .expect("run dupes broken/bad-extensions human");
+        let human = String::from_utf8(out_human).expect("utf8");
+        assert!(human.contains("[pdf]"));
+        assert!(human.contains("missing PDF %%EOF trailer"));
+        assert!(human.contains("truncated.pdf"));
+        assert!(human.contains("jpg -> png (image/png)"));
+        assert!(human.contains("actually_png.jpg"));
+
+        // Backward compatibility when no new flags are passed
+        let cli_compat =
+            Cli::try_parse_from(["broomie", "dupes", "/tmp/mock-compat", "--json"]).expect("parse");
+        let mut out_compat = Vec::new();
+        execute_cli(cli_compat, backend, &mut out_compat)
+            .await
+            .expect("run compat dupes");
+        let compat_val: serde_json::Value =
+            serde_json::from_slice(&out_compat).expect("valid compat json");
+        assert!(compat_val.get("duplicates").is_some());
+        assert!(compat_val.get("hygiene").is_some());
+        assert!(compat_val.get("min_size_bytes").is_some());
+        assert!(compat_val.get("media_duplicates").is_none());
+        assert!(compat_val.get("broken_files").is_none());
+    }
+
+    #[tokio::test]
+    async fn m3_sentinel_status_events_install_uninstall_json_and_human() {
+        let profile = broomie_core::platform::PlatformProfile::detect();
+        let mock = Arc::new(NativePromptMockBackend::new(profile));
+        let backend: Arc<dyn CoreBackend> = mock.clone();
+
+        // 1. status (--json and human)
+        let cli_status_json =
+            Cli::try_parse_from(["broomie", "sentinel", "status", "--json"]).expect("parse");
+        let mut out_status_json = Vec::new();
+        execute_cli(cli_status_json, backend.clone(), &mut out_status_json)
+            .await
+            .expect("sentinel status json");
+        let status_val: serde_json::Value =
+            serde_json::from_slice(&out_status_json).expect("valid status json");
+        assert_eq!(status_val["backend"], "systemd-user");
+        assert_eq!(status_val["service_installed"], false);
+        assert!(status_val["watch_paths"].is_array());
+
+        let cli_status_human =
+            Cli::try_parse_from(["broomie", "sentinel", "status"]).expect("parse");
+        let mut out_status_human = Vec::new();
+        execute_cli(cli_status_human, backend.clone(), &mut out_status_human)
+            .await
+            .expect("sentinel status human");
+        let status_human = String::from_utf8(out_status_human).expect("utf8");
+        assert!(status_human.contains("Sentinel Service Status"));
+        assert!(status_human.contains("systemd-user"));
+        assert!(status_human.contains("never auto-deletes"));
+
+        // 2. events (--limit 5 --json and human)
+        let cli_events_json =
+            Cli::try_parse_from(["broomie", "sentinel", "events", "--limit", "5", "--json"])
+                .expect("parse");
+        let mut out_events_json = Vec::new();
+        execute_cli(cli_events_json, backend.clone(), &mut out_events_json)
+            .await
+            .expect("sentinel events json");
+        let cmds = mock.take_commands();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, CoreCommand::ListSentinelEvents { limit: 5 })),
+            "expected ListSentinelEvents {{ limit: 5 }}, got {cmds:?}"
+        );
+        let events_val: serde_json::Value =
+            serde_json::from_slice(&out_events_json).expect("valid events json");
+        let events_arr = events_val.as_array().expect("events array");
+        assert_eq!(events_arr.len(), 1);
+        assert_eq!(events_arr[0]["app_name"], "Slack");
+        assert_eq!(events_arr[0]["event_kind"], "app_trashed");
+        assert_eq!(events_arr[0]["remnant_count"], 2);
+
+        let cli_events_human =
+            Cli::try_parse_from(["broomie", "sentinel", "events", "--limit", "5"]).expect("parse");
+        let mut out_events_human = Vec::new();
+        execute_cli(cli_events_human, backend.clone(), &mut out_events_human)
+            .await
+            .expect("sentinel events human");
+        let events_human = String::from_utf8(out_events_human).expect("utf8");
+        assert!(events_human.contains("Sentinel Events"));
+        assert!(events_human.contains("Slack"));
+        assert!(events_human.contains("app_trashed"));
+        assert!(events_human.contains("Slack.desktop"));
+
+        // 3. install (--json and human)
+        let cli_install_json =
+            Cli::try_parse_from(["broomie", "sentinel", "install", "--json"]).expect("parse");
+        let mut out_install_json = Vec::new();
+        execute_cli(cli_install_json, backend.clone(), &mut out_install_json)
+            .await
+            .expect("sentinel install json");
+        let install_val: serde_json::Value =
+            serde_json::from_slice(&out_install_json).expect("valid install json");
+        assert_eq!(install_val["service_installed"], true);
+
+        let cli_install_human =
+            Cli::try_parse_from(["broomie", "sentinel", "install"]).expect("parse");
+        let mut out_install_human = Vec::new();
+        execute_cli(cli_install_human, backend.clone(), &mut out_install_human)
+            .await
+            .expect("sentinel install human");
+        let install_human = String::from_utf8(out_install_human).expect("utf8");
+        assert!(install_human.contains("Installed: true"));
+
+        // 4. uninstall (--json and human)
+        let cli_uninstall_json =
+            Cli::try_parse_from(["broomie", "sentinel", "uninstall", "--json"]).expect("parse");
+        let mut out_uninstall_json = Vec::new();
+        execute_cli(cli_uninstall_json, backend.clone(), &mut out_uninstall_json)
+            .await
+            .expect("sentinel uninstall json");
+        let uninstall_val: serde_json::Value =
+            serde_json::from_slice(&out_uninstall_json).expect("valid uninstall json");
+        assert_eq!(uninstall_val["service_installed"], false);
+
+        let cli_uninstall_human =
+            Cli::try_parse_from(["broomie", "sentinel", "uninstall"]).expect("parse");
+        let mut out_uninstall_human = Vec::new();
+        execute_cli(cli_uninstall_human, backend, &mut out_uninstall_human)
+            .await
+            .expect("sentinel uninstall human");
+        let uninstall_human = String::from_utf8(out_uninstall_human).expect("utf8");
+        assert!(uninstall_human.contains("Installed: false"));
+    }
+
+    #[tokio::test]
+    async fn m3_sentinel_run_parses_prints_banner_and_stops_on_cancel() {
+        let temp_home = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths {
+            home: temp_home.path().to_path_buf(),
+            config_dir: temp_home.path().join(".config/broomie"),
+            data_dir: temp_home.path().join(".local/share/broomie"),
+            cache_dir: temp_home.path().join(".cache/broomie"),
+            state_dir: temp_home.path().join(".local/state/broomie"),
+            temp_dir: temp_home.path().join("tmp"),
+            trash_dirs: vec![temp_home.path().join(".local/share/Trash")],
+        };
+
+        struct TempPathsMockBackend {
+            paths: StandardPaths,
+            inner: MockCoreBackend,
+        }
+
+        impl CoreBackend for TempPathsMockBackend {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                cmd: CoreCommand,
+                events: mpsc::Sender<CoreEvent>,
+                cancel: CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.execute(cmd, events, cancel)
+            }
+
+            fn profile(&self) -> PlatformProfile {
+                self.inner.profile()
+            }
+
+            fn config(&self) -> BroomieConfig {
+                self.inner.config()
+            }
+
+            fn paths(&self) -> StandardPaths {
+                self.paths.clone()
+            }
+        }
+
+        let backend: Arc<dyn CoreBackend> = Arc::new(TempPathsMockBackend {
+            paths,
+            inner: MockCoreBackend::new(),
+        });
+
+        let parsed = Cli::try_parse_from(["broomie", "sentinel", "run", "--no-notify"])
+            .expect("parse sentinel run");
+        let Some(crate::cli::Commands::Sentinel(s_args)) = parsed.command else {
+            panic!("expected Sentinel command");
+        };
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut out = Vec::new();
+        crate::commands::sentinel::run_sentinel_with_cancel(
+            s_args, &backend, cancel, false, &mut out,
+        )
+        .await
+        .expect("sentinel run exits cleanly on cancel");
+
+        let banner = String::from_utf8(out).expect("utf8");
+        assert!(banner.contains("strictly read-only"));
+        assert!(banner.contains("never auto-deletes"));
+        assert!(banner.contains("disabled (--no-notify)"));
+    }
 }

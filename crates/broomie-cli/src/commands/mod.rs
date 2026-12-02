@@ -6,6 +6,7 @@ pub mod history;
 pub mod optimize;
 pub mod radar;
 pub mod scan_clean;
+pub mod sentinel;
 pub mod slim;
 pub mod status;
 pub mod tools;
@@ -448,6 +449,7 @@ pub async fn execute_cli_with_policies(
         Some(Commands::Agents(args)) => agents::run(args, &backend, confirm, out).await,
         Some(Commands::Report(args)) => radar::run_report(args, &backend, out).await,
         Some(Commands::Radar(args)) => radar::run_radar(args, &backend, out).await,
+        Some(Commands::Sentinel(args)) => sentinel::run_sentinel(args, &backend, out).await,
         Some(Commands::Startup(args)) => tools::run_startup(args, &backend, out).await,
         Some(Commands::Uninstall(args)) => tools::run_uninstall(args, &backend, confirm, out).await,
         Some(Commands::Status(args)) => status::run_status(args, &backend, out).await,

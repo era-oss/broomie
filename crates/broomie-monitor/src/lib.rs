@@ -8,6 +8,7 @@ pub mod health;
 pub mod junk_radar;
 pub mod network;
 pub mod resources;
+pub mod sentinel;
 
 pub use agents::{
     AgentNode, AgentReaper, AgentRole, AgentSignatures, AgentState, AgentTreeSnapshot,
@@ -32,3 +33,9 @@ pub use network::{
     parse_proc_net_table, parse_windows_netstat_ano, sample_process_network_connections,
 };
 pub use resources::{DiskStats, ResourceMonitor, ResourceSnapshot, TopProcessEntry};
+pub use sentinel::{
+    SentinelCandidate, SentinelStatus, SentinelTriggerKind, classify_sentinel_fs_event,
+    default_sentinel_watch_paths, existing_sentinel_watch_paths, install_sentinel_service,
+    run_sentinel_watcher, send_sentinel_notification, sentinel_service_status,
+    uninstall_sentinel_service,
+};

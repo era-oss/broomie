@@ -1,0 +1,1269 @@
+//! Opt-in Sentinel Trash-Watcher daemon for detecting uninstalled or trashed apps.
+//!
+//! **Safety invariant:** Sentinel is strictly opt-in and **never** auto-deletes
+//! or auto-trashes any user files. It only watches application install, launcher,
+//! and Trash directories, classifies removal/trash events into [`SentinelCandidate`]
+//! reports for the caller, and sends best-effort desktop notifications.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use broomie_platform::StandardPaths;
+use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
+use notify::{EventKind, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::MonitorError;
+use crate::junk_radar::TimerCommandRunner;
+use crate::junk_radar::timer::{
+    escape_systemd_exec_arg, escape_xml, systemd_user_dir, validate_no_control_chars,
+};
+
+const DEDUPE_COOLDOWN: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
+const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+const SYSTEMD_SENTINEL_SERVICE: &str = "broomie-sentinel.service";
+const LAUNCHD_SENTINEL_LABEL: &str = "com.broomie.sentinel";
+const WINDOWS_SENTINEL_TASK: &str = "BroomieSentinel";
+
+/// Classification of how an application removal or trashing was observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SentinelTriggerKind {
+    /// An application bundle or program directory was removed outside Trash.
+    AppRemoved,
+    /// An application bundle, desktop entry, or program directory was moved into Trash.
+    AppTrashed,
+    /// A launcher shortcut (`.desktop` or `.lnk`) was removed.
+    DesktopEntryRemoved,
+}
+
+/// Candidate application removal/trash event emitted by Sentinel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentinelCandidate {
+    /// Human-readable application name inferred from the trigger filename.
+    pub app_name: String,
+    /// Filesystem path associated with the observed event.
+    pub trigger_path: PathBuf,
+    /// How the application removal/trash was detected.
+    pub trigger_kind: SentinelTriggerKind,
+}
+
+/// Current configuration and background-service status for Sentinel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentinelStatus {
+    /// Existing watch directories active on this host.
+    pub watch_paths: Vec<PathBuf>,
+    /// Whether the opt-in background service is installed.
+    pub service_installed: bool,
+    /// OS service backend (`"systemd-user"`, `"launchd"`, or `"windows-task-scheduler"`).
+    pub backend: String,
+    /// Path to generated unit/plist file, if applicable.
+    pub unit_path: Option<PathBuf>,
+    /// Human-readable status summary.
+    pub detail: String,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SentinelOs {
+    Linux,
+    MacOs,
+    Windows,
+}
+
+fn current_os() -> SentinelOs {
+    #[cfg(target_os = "macos")]
+    {
+        SentinelOs::MacOs
+    }
+    #[cfg(target_os = "windows")]
+    {
+        SentinelOs::Windows
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        SentinelOs::Linux
+    }
+}
+
+/// Returns the default directories Sentinel watches for the current OS.
+pub fn default_sentinel_watch_paths(paths: &StandardPaths) -> Vec<PathBuf> {
+    default_sentinel_watch_paths_for_os(current_os(), paths)
+}
+
+fn default_sentinel_watch_paths_for_os(os: SentinelOs, paths: &StandardPaths) -> Vec<PathBuf> {
+    match os {
+        SentinelOs::MacOs => vec![
+            PathBuf::from("/Applications"),
+            paths.home.join("Applications"),
+            paths.home.join(".Trash"),
+        ],
+        SentinelOs::Linux => vec![
+            PathBuf::from("/usr/share/applications"),
+            paths.home.join(".local/share/applications"),
+            paths.home.join(".local/share/Trash/files"),
+        ],
+        SentinelOs::Windows => vec![
+            paths.home.join("AppData/Local/Programs"),
+            paths
+                .home
+                .join("AppData/Roaming/Microsoft/Windows/Start Menu/Programs"),
+            PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs"),
+        ],
+    }
+}
+
+/// Filters [`default_sentinel_watch_paths`] to paths that currently exist as directories.
+pub fn existing_sentinel_watch_paths(paths: &StandardPaths) -> Vec<PathBuf> {
+    default_sentinel_watch_paths(paths)
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+/// Pure, deterministic classifier for filesystem events observed in Sentinel watch directories.
+///
+/// Path inspection normalizes both `/` and `\` separators so macOS, Linux, and Windows
+/// path styles classify identically across all platforms.
+///
+/// For Linux `.desktop` files, reverse-DNS stems of at least three dot-separated segments
+/// starting with a lowercase 2–4 letter TLD segment (such as `com.slack.Slack` or
+/// `org.gnome.Calculator`) are normalized to their final segment (`Slack`, `Calculator`)
+/// when that segment begins with an alphabetic character.
+pub fn classify_sentinel_fs_event(
+    event_kind: &EventKind,
+    paths: &[PathBuf],
+) -> Option<SentinelCandidate> {
+    match event_kind {
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => paths
+            .iter()
+            .find_map(|p| classify_removal_path(p, event_kind)),
+        EventKind::Create(_)
+        | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Any)) => paths
+            .iter()
+            .find_map(|p| classify_trash_path(p, event_kind)),
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
+            if let Some(trashed) = paths
+                .iter()
+                .rev()
+                .find_map(|p| classify_trash_path(p, event_kind))
+            {
+                return Some(trashed);
+            }
+            if paths.len() >= 2
+                && let Some(from) = paths.first()
+                && let Some(to) = paths.get(1)
+                && !is_in_install_dir(to)
+            {
+                return classify_removal_path(from, event_kind);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn split_path_components(path: &Path) -> Vec<String> {
+    path.to_string_lossy()
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn is_noise_file_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.ends_with('~')
+        || (name.starts_with('#') && name.ends_with('#'))
+    {
+        return true;
+    }
+
+    if let Some((_, ext)) = name.rsplit_once('.') {
+        let ext_lower = ext.to_ascii_lowercase();
+        return matches!(
+            ext_lower.as_str(),
+            "tmp" | "swp" | "swo" | "part" | "crdownload" | "trashinfo" | "bak" | "lock"
+        );
+    }
+
+    false
+}
+
+fn split_stem_and_ext(file_name: &str) -> (&str, Option<&str>) {
+    match file_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
+        _ => (file_name, None),
+    }
+}
+
+/// Normalizes reverse-DNS `.desktop` stems (e.g. `com.slack.Slack` -> `Slack`)
+/// while preserving plain stems (e.g. `firefox`, `google-chrome`) and versioned names.
+fn normalize_desktop_app_name(stem: &str) -> String {
+    let segments: Vec<&str> = stem.split('.').collect();
+    if segments.len() >= 3
+        && let Some(first) = segments.first()
+        && let Some(last) = segments.last()
+        && (2..=4).contains(&first.len())
+        && first.bytes().all(|b| b.is_ascii_lowercase())
+        && segments.iter().all(|s| !s.is_empty())
+        && last.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+    {
+        return (*last).to_string();
+    }
+    stem.to_string()
+}
+
+fn is_in_trash(ancestors: &[String]) -> bool {
+    ancestors.iter().any(|c| c == ".Trash")
+        || ancestors
+            .windows(2)
+            .any(|w| w[0] == "Trash" && w[1] == "files")
+}
+
+fn is_in_applications_dir(ancestors: &[String]) -> bool {
+    ancestors.iter().any(|c| c == "applications")
+}
+
+fn is_in_start_menu_programs(ancestors: &[String]) -> bool {
+    ancestors
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case("Start Menu") && w[1].eq_ignore_ascii_case("Programs"))
+}
+
+fn is_in_local_programs(ancestors: &[String]) -> bool {
+    ancestors
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case("Local") && w[1].eq_ignore_ascii_case("Programs"))
+}
+
+fn is_in_macos_applications(ancestors: &[String]) -> bool {
+    ancestors.last().is_some_and(|c| c == "Applications")
+}
+
+fn is_in_install_dir(path: &Path) -> bool {
+    let parts = split_path_components(path);
+    if parts.len() < 2 {
+        return false;
+    }
+    let ancestors = &parts[..parts.len() - 1];
+    is_in_macos_applications(ancestors)
+        || is_in_applications_dir(ancestors)
+        || is_in_start_menu_programs(ancestors)
+        || is_in_local_programs(ancestors)
+}
+
+fn classify_trash_path(path: &Path, event_kind: &EventKind) -> Option<SentinelCandidate> {
+    let parts = split_path_components(path);
+    if parts.len() < 2 {
+        return None;
+    }
+    let file_name = parts.last()?;
+    let ancestors = &parts[..parts.len() - 1];
+
+    if !is_in_trash(ancestors) || is_noise_file_name(file_name) {
+        return None;
+    }
+
+    let (stem, ext) = split_stem_and_ext(file_name);
+    let ext_lower = ext.map(str::to_ascii_lowercase);
+    let app_name = match ext_lower.as_deref() {
+        Some("app" | "lnk" | "appimage") => stem.to_string(),
+        Some("desktop") => normalize_desktop_app_name(stem),
+        None if !matches!(event_kind, EventKind::Create(CreateKind::File)) => file_name.to_string(),
+        _ => return None,
+    };
+
+    Some(SentinelCandidate {
+        app_name,
+        trigger_path: path.to_path_buf(),
+        trigger_kind: SentinelTriggerKind::AppTrashed,
+    })
+}
+
+fn classify_removal_path(path: &Path, event_kind: &EventKind) -> Option<SentinelCandidate> {
+    let parts = split_path_components(path);
+    if parts.len() < 2 {
+        return None;
+    }
+    let file_name = parts.last()?;
+    let ancestors = &parts[..parts.len() - 1];
+
+    if is_in_trash(ancestors) || is_noise_file_name(file_name) {
+        return None;
+    }
+
+    let (stem, ext) = split_stem_and_ext(file_name);
+    let ext_lower = ext.map(str::to_ascii_lowercase);
+
+    match ext_lower.as_deref() {
+        Some("app") => Some(SentinelCandidate {
+            app_name: stem.to_string(),
+            trigger_path: path.to_path_buf(),
+            trigger_kind: SentinelTriggerKind::AppRemoved,
+        }),
+        Some("desktop") if is_in_applications_dir(ancestors) => Some(SentinelCandidate {
+            app_name: normalize_desktop_app_name(stem),
+            trigger_path: path.to_path_buf(),
+            trigger_kind: SentinelTriggerKind::DesktopEntryRemoved,
+        }),
+        Some("lnk") if is_in_start_menu_programs(ancestors) => Some(SentinelCandidate {
+            app_name: stem.to_string(),
+            trigger_path: path.to_path_buf(),
+            trigger_kind: SentinelTriggerKind::DesktopEntryRemoved,
+        }),
+        None if is_in_local_programs(ancestors)
+            && matches!(
+                event_kind,
+                EventKind::Remove(RemoveKind::Folder | RemoveKind::Any)
+                    | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+            ) =>
+        {
+            Some(SentinelCandidate {
+                app_name: file_name.to_string(),
+                trigger_path: path.to_path_buf(),
+                trigger_kind: SentinelTriggerKind::AppRemoved,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Sends a best-effort native OS desktop notification.
+///
+/// Returns `true` if the OS notification command exited with status 0, or `false`
+/// on failure/headless systems. Never panics or returns an error.
+pub fn send_sentinel_notification(title: &str, body: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        run_notification_command(
+            "notify-send",
+            &["--app-name=Broomie", "--", title, body],
+            &[],
+            NOTIFICATION_TIMEOUT,
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        run_notification_command(
+            "osascript",
+            &[
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+                title,
+                body,
+            ],
+            &[],
+            NOTIFICATION_TIMEOUT,
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const PS_BALLOON_SCRIPT: &str = "\
+            Add-Type -AssemblyName System.Windows.Forms; \
+            $n = New-Object System.Windows.Forms.NotifyIcon; \
+            $n.Icon = [System.Drawing.SystemIcons]::Information; \
+            $n.BalloonTipTitle = $env:BROOMIE_NOTIFY_TITLE; \
+            $n.BalloonTipText = $env:BROOMIE_NOTIFY_BODY; \
+            $n.Visible = $true; \
+            $n.ShowBalloonTip(5000); \
+            Start-Sleep -Milliseconds 200; \
+            $n.Dispose()";
+        run_notification_command(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                PS_BALLOON_SCRIPT,
+            ],
+            &[
+                ("BROOMIE_NOTIFY_TITLE", title),
+                ("BROOMIE_NOTIFY_BODY", body),
+            ],
+            NOTIFICATION_TIMEOUT,
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (title, body);
+        false
+    }
+}
+
+fn run_notification_command(
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+) -> bool {
+    if timeout.is_zero() {
+        return false;
+    }
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                drop(child.kill());
+                drop(child.wait());
+                return false;
+            }
+        }
+    }
+}
+
+/// Runs the blocking Sentinel filesystem watcher loop until `cancel` is triggered.
+///
+/// Watches each existing directory in `watch_paths` with [`RecursiveMode::NonRecursive`],
+/// deduplicates bursts for the same `(app_name.to_lowercase(), trigger_kind)` within a
+/// 10-second cooldown window, and invokes `on_candidate` for each unique candidate.
+pub fn run_sentinel_watcher<F>(
+    watch_paths: &[PathBuf],
+    cancel: &CancellationToken,
+    mut on_candidate: F,
+) -> Result<(), MonitorError>
+where
+    F: FnMut(SentinelCandidate),
+{
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+
+    let existing_dirs: Vec<&PathBuf> = watch_paths.iter().filter(|p| p.is_dir()).collect();
+    if existing_dirs.is_empty() {
+        tracing::debug!("sentinel watcher has no existing directories to watch");
+        return Ok(());
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watcher = notify::recommended_watcher(move |res| {
+        drop(tx.send(res));
+    })?;
+
+    for dir in existing_dirs {
+        watcher.watch(dir, RecursiveMode::NonRecursive)?;
+    }
+
+    let mut last_seen: HashMap<(String, SentinelTriggerKind), Instant> = HashMap::new();
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+
+        match rx.recv_timeout(POLL_INTERVAL) {
+            Ok(Ok(event)) => {
+                if let Some(candidate) = classify_sentinel_fs_event(&event.kind, &event.paths) {
+                    let key = (candidate.app_name.to_lowercase(), candidate.trigger_kind);
+                    let now = Instant::now();
+                    let is_duplicate = last_seen
+                        .get(&key)
+                        .is_some_and(|prev| now.duration_since(*prev) < DEDUPE_COOLDOWN);
+                    if !is_duplicate {
+                        if last_seen.len() > 256 {
+                            last_seen.retain(|_, ts| now.duration_since(*ts) < DEDUPE_COOLDOWN);
+                        }
+                        last_seen.insert(key, now);
+                        on_candidate(candidate);
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(%err, "sentinel watcher received filesystem error event");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    Ok(())
+}
+
+/// Inspects unit/plist/task state to report current [`SentinelStatus`] without mutating OS state.
+pub fn sentinel_service_status(paths: &StandardPaths) -> SentinelStatus {
+    sentinel_service_status_for_os(current_os(), paths)
+}
+
+/// Installs the opt-in Sentinel background service (`broomie sentinel run`).
+pub fn install_sentinel_service(
+    paths: &StandardPaths,
+    exe_path: &Path,
+    runner: &dyn TimerCommandRunner,
+) -> Result<SentinelStatus, MonitorError> {
+    install_sentinel_service_for_os(current_os(), paths, exe_path, runner)
+}
+
+/// Uninstalls the opt-in Sentinel background service and cleans up any generated unit/plist file.
+pub fn uninstall_sentinel_service(
+    paths: &StandardPaths,
+    runner: &dyn TimerCommandRunner,
+) -> Result<SentinelStatus, MonitorError> {
+    uninstall_sentinel_service_for_os(current_os(), paths, runner)
+}
+
+fn launchd_sentinel_plist_path(paths: &StandardPaths) -> PathBuf {
+    paths
+        .home
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{LAUNCHD_SENTINEL_LABEL}.plist"))
+}
+
+fn sentinel_service_status_for_os(os: SentinelOs, paths: &StandardPaths) -> SentinelStatus {
+    let watch_paths = existing_sentinel_watch_paths(paths);
+    match os {
+        SentinelOs::Linux => {
+            let service_path = systemd_user_dir(paths).join(SYSTEMD_SENTINEL_SERVICE);
+            let installed = service_path.is_file();
+            let detail = if installed {
+                "systemd --user sentinel service unit present".to_string()
+            } else {
+                "systemd --user sentinel service not installed".to_string()
+            };
+            SentinelStatus {
+                watch_paths,
+                service_installed: installed,
+                backend: "systemd-user".to_string(),
+                unit_path: Some(service_path),
+                detail,
+            }
+        }
+        SentinelOs::MacOs => {
+            let plist_path = launchd_sentinel_plist_path(paths);
+            let installed = plist_path.is_file();
+            let detail = if installed {
+                "LaunchAgent sentinel plist present".to_string()
+            } else {
+                "LaunchAgent sentinel plist not installed".to_string()
+            };
+            SentinelStatus {
+                watch_paths,
+                service_installed: installed,
+                backend: "launchd".to_string(),
+                unit_path: Some(plist_path),
+                detail,
+            }
+        }
+        SentinelOs::Windows => {
+            #[cfg(target_os = "windows")]
+            {
+                use crate::junk_radar::OsTimerCommandRunner;
+                if let Ok(out) =
+                    OsTimerCommandRunner.run("schtasks", &["/Query", "/TN", WINDOWS_SENTINEL_TASK])
+                {
+                    return SentinelStatus {
+                        watch_paths,
+                        service_installed: true,
+                        backend: "windows-task-scheduler".to_string(),
+                        unit_path: None,
+                        detail: if out.is_empty() {
+                            format!("Scheduled task {WINDOWS_SENTINEL_TASK} present")
+                        } else {
+                            out.lines()
+                                .next()
+                                .unwrap_or("Scheduled task present")
+                                .to_string()
+                        },
+                    };
+                }
+            }
+            SentinelStatus {
+                watch_paths,
+                service_installed: false,
+                backend: "windows-task-scheduler".to_string(),
+                unit_path: None,
+                detail: format!(
+                    "Use `schtasks /Query /TN {WINDOWS_SENTINEL_TASK}` to verify scheduled task status"
+                ),
+            }
+        }
+    }
+}
+
+fn install_sentinel_service_for_os(
+    os: SentinelOs,
+    paths: &StandardPaths,
+    exe_path: &Path,
+    runner: &dyn TimerCommandRunner,
+) -> Result<SentinelStatus, MonitorError> {
+    let watch_paths = existing_sentinel_watch_paths(paths);
+    match os {
+        SentinelOs::Linux => {
+            let unit_dir = systemd_user_dir(paths);
+            std::fs::create_dir_all(&unit_dir)?;
+            let service_path = unit_dir.join(SYSTEMD_SENTINEL_SERVICE);
+
+            let exe_escaped = escape_systemd_exec_arg(&exe_path.to_string_lossy())?;
+            let service_content = format!(
+                "[Unit]\n\
+                 Description=Broomie Sentinel Trash-Watcher (Read-Only Notifications)\n\
+                 \n\
+                 [Service]\n\
+                 ExecStart=\"{exe_escaped}\" sentinel run\n\
+                 Restart=on-failure\n\
+                 RestartSec=5\n\
+                 \n\
+                 [Install]\n\
+                 WantedBy=default.target\n"
+            );
+            std::fs::write(&service_path, service_content)?;
+
+            runner.run("systemctl", &["--user", "daemon-reload"])?;
+            runner.run(
+                "systemctl",
+                &["--user", "enable", "--now", SYSTEMD_SENTINEL_SERVICE],
+            )?;
+
+            Ok(SentinelStatus {
+                watch_paths,
+                service_installed: true,
+                backend: "systemd-user".to_string(),
+                unit_path: Some(service_path),
+                detail: format!("Installed and enabled {SYSTEMD_SENTINEL_SERVICE}"),
+            })
+        }
+        SentinelOs::MacOs => {
+            let plist_path = launchd_sentinel_plist_path(paths);
+            if let Some(parent) = plist_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+
+            let exe_raw = exe_path.to_string_lossy();
+            validate_no_control_chars(&exe_raw)?;
+            let exe_escaped = escape_xml(&exe_raw);
+            let plist_content = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+                 <plist version=\"1.0\">\n\
+                 <dict>\n\
+                   <key>Label</key>\n\
+                   <string>{LAUNCHD_SENTINEL_LABEL}</string>\n\
+                   <key>ProgramArguments</key>\n\
+                   <array>\n\
+                     <string>{exe_escaped}</string>\n\
+                     <string>sentinel</string>\n\
+                     <string>run</string>\n\
+                   </array>\n\
+                   <key>KeepAlive</key>\n\
+                   <true/>\n\
+                   <key>RunAtLoad</key>\n\
+                   <true/>\n\
+                 </dict>\n\
+                 </plist>\n"
+            );
+            std::fs::write(&plist_path, plist_content)?;
+            let plist_str = plist_path.to_string_lossy().into_owned();
+            runner.run("launchctl", &["load", "-w", &plist_str])?;
+
+            Ok(SentinelStatus {
+                watch_paths,
+                service_installed: true,
+                backend: "launchd".to_string(),
+                unit_path: Some(plist_path),
+                detail: format!("Installed LaunchAgent {LAUNCHD_SENTINEL_LABEL}"),
+            })
+        }
+        SentinelOs::Windows => {
+            let exe_raw = exe_path.to_string_lossy();
+            validate_no_control_chars(&exe_raw)?;
+            if exe_raw.contains('"') {
+                return Err(MonitorError::InvalidAction(
+                    "executable path cannot contain double quotes".to_string(),
+                ));
+            }
+            let task_cmd = format!("\"{exe_raw}\" sentinel run");
+            runner.run(
+                "schtasks",
+                &[
+                    "/Create",
+                    "/F",
+                    "/SC",
+                    "ONLOGON",
+                    "/TN",
+                    WINDOWS_SENTINEL_TASK,
+                    "/TR",
+                    &task_cmd,
+                ],
+            )?;
+
+            Ok(SentinelStatus {
+                watch_paths,
+                service_installed: true,
+                backend: "windows-task-scheduler".to_string(),
+                unit_path: None,
+                detail: format!("Scheduled logon task {WINDOWS_SENTINEL_TASK}"),
+            })
+        }
+    }
+}
+
+fn uninstall_sentinel_service_for_os(
+    os: SentinelOs,
+    paths: &StandardPaths,
+    runner: &dyn TimerCommandRunner,
+) -> Result<SentinelStatus, MonitorError> {
+    let watch_paths = existing_sentinel_watch_paths(paths);
+    match os {
+        SentinelOs::Linux => {
+            let service_path = systemd_user_dir(paths).join(SYSTEMD_SENTINEL_SERVICE);
+            if let Err(err) = runner.run(
+                "systemctl",
+                &["--user", "disable", "--now", SYSTEMD_SENTINEL_SERVICE],
+            ) {
+                tracing::debug!(%err, "systemctl disable returned error during sentinel uninstall");
+            }
+            if service_path.exists() {
+                std::fs::remove_file(&service_path)?;
+            }
+            if let Err(err) = runner.run("systemctl", &["--user", "daemon-reload"]) {
+                tracing::debug!(%err, "systemctl daemon-reload returned error during sentinel uninstall");
+            }
+
+            Ok(SentinelStatus {
+                watch_paths,
+                service_installed: false,
+                backend: "systemd-user".to_string(),
+                unit_path: Some(service_path),
+                detail: format!("Removed {SYSTEMD_SENTINEL_SERVICE}"),
+            })
+        }
+        SentinelOs::MacOs => {
+            let plist_path = launchd_sentinel_plist_path(paths);
+            let plist_str = plist_path.to_string_lossy().into_owned();
+            if let Err(err) = runner.run("launchctl", &["unload", "-w", &plist_str]) {
+                tracing::debug!(%err, "launchctl unload returned error during sentinel uninstall");
+            }
+            if plist_path.exists() {
+                std::fs::remove_file(&plist_path)?;
+            }
+
+            Ok(SentinelStatus {
+                watch_paths,
+                service_installed: false,
+                backend: "launchd".to_string(),
+                unit_path: Some(plist_path),
+                detail: format!("Unloaded and removed LaunchAgent {LAUNCHD_SENTINEL_LABEL}"),
+            })
+        }
+        SentinelOs::Windows => {
+            if let Err(err) =
+                runner.run("schtasks", &["/Delete", "/F", "/TN", WINDOWS_SENTINEL_TASK])
+            {
+                tracing::debug!(%err, "schtasks delete returned error during sentinel uninstall");
+            }
+            Ok(SentinelStatus {
+                watch_paths,
+                service_installed: false,
+                backend: "windows-task-scheduler".to_string(),
+                unit_path: None,
+                detail: format!("Deleted scheduled task {WINDOWS_SENTINEL_TASK}"),
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{AccessKind, DataChange, MetadataKind};
+    use std::sync::{Arc, Mutex};
+    use tempfile::TempDir;
+
+    #[derive(Default)]
+    struct MockRunner {
+        commands: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    impl MockRunner {
+        fn recorded(&self) -> Vec<(String, Vec<String>)> {
+            self.commands.lock().map(|g| g.clone()).unwrap_or_default()
+        }
+    }
+
+    impl TimerCommandRunner for MockRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, MonitorError> {
+            let mut guard = self
+                .commands
+                .lock()
+                .map_err(|_| MonitorError::TimerCommand("mock mutex poisoned".to_string()))?;
+            guard.push((
+                program.to_string(),
+                args.iter().map(|s| (*s).to_string()).collect(),
+            ));
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn default_watch_paths_cover_all_platforms() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+
+        let mac = default_sentinel_watch_paths_for_os(SentinelOs::MacOs, &paths);
+        assert_eq!(
+            mac,
+            vec![
+                PathBuf::from("/Applications"),
+                paths.home.join("Applications"),
+                paths.home.join(".Trash"),
+            ]
+        );
+
+        let linux = default_sentinel_watch_paths_for_os(SentinelOs::Linux, &paths);
+        assert_eq!(
+            linux,
+            vec![
+                PathBuf::from("/usr/share/applications"),
+                paths.home.join(".local/share/applications"),
+                paths.home.join(".local/share/Trash/files"),
+            ]
+        );
+
+        let win = default_sentinel_watch_paths_for_os(SentinelOs::Windows, &paths);
+        assert_eq!(
+            win,
+            vec![
+                paths.home.join("AppData/Local/Programs"),
+                paths
+                    .home
+                    .join("AppData/Roaming/Microsoft/Windows/Start Menu/Programs"),
+                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn classify_macos_app_remove_and_trash() {
+        let removed = classify_sentinel_fs_event(
+            &EventKind::Remove(RemoveKind::Folder),
+            &[PathBuf::from("/Applications/Slack.app")],
+        )
+        .expect("app remove");
+        assert_eq!(
+            removed,
+            SentinelCandidate {
+                app_name: "Slack".to_string(),
+                trigger_path: PathBuf::from("/Applications/Slack.app"),
+                trigger_kind: SentinelTriggerKind::AppRemoved,
+            }
+        );
+
+        let renamed_out = classify_sentinel_fs_event(
+            &EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+            &[PathBuf::from("/Users/alice/Applications/Figma.app")],
+        )
+        .expect("app rename from");
+        assert_eq!(renamed_out.app_name, "Figma");
+        assert_eq!(renamed_out.trigger_kind, SentinelTriggerKind::AppRemoved);
+
+        let trashed_create = classify_sentinel_fs_event(
+            &EventKind::Create(CreateKind::Folder),
+            &[PathBuf::from("/Users/alice/.Trash/Slack.app")],
+        )
+        .expect("app trashed create");
+        assert_eq!(trashed_create.app_name, "Slack");
+        assert_eq!(trashed_create.trigger_kind, SentinelTriggerKind::AppTrashed);
+
+        let trashed_move = classify_sentinel_fs_event(
+            &EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            &[
+                PathBuf::from("/Applications/Discord.app"),
+                PathBuf::from("/Users/alice/.Trash/Discord.app"),
+            ],
+        )
+        .expect("app moved to trash");
+        assert_eq!(trashed_move.app_name, "Discord");
+        assert_eq!(trashed_move.trigger_kind, SentinelTriggerKind::AppTrashed);
+        assert_eq!(
+            trashed_move.trigger_path,
+            PathBuf::from("/Users/alice/.Trash/Discord.app")
+        );
+
+        // Creating an app in /Applications is an install, not an uninstall.
+        assert!(
+            classify_sentinel_fs_event(
+                &EventKind::Create(CreateKind::Folder),
+                &[PathBuf::from("/Applications/NewApp.app")],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn classify_linux_desktop_remove_and_trash() {
+        let removed_plain = classify_sentinel_fs_event(
+            &EventKind::Remove(RemoveKind::File),
+            &[PathBuf::from("/usr/share/applications/firefox.desktop")],
+        )
+        .expect("desktop remove");
+        assert_eq!(removed_plain.app_name, "firefox");
+        assert_eq!(
+            removed_plain.trigger_kind,
+            SentinelTriggerKind::DesktopEntryRemoved
+        );
+
+        let removed_rdns = classify_sentinel_fs_event(
+            &EventKind::Remove(RemoveKind::File),
+            &[PathBuf::from(
+                "/home/alice/.local/share/applications/com.slack.Slack.desktop",
+            )],
+        )
+        .expect("rdns desktop remove");
+        assert_eq!(removed_rdns.app_name, "Slack");
+        assert_eq!(
+            removed_rdns.trigger_kind,
+            SentinelTriggerKind::DesktopEntryRemoved
+        );
+
+        let trashed_desktop = classify_sentinel_fs_event(
+            &EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            &[PathBuf::from(
+                "/home/alice/.local/share/Trash/files/org.gnome.Calculator.desktop",
+            )],
+        )
+        .expect("desktop trashed");
+        assert_eq!(trashed_desktop.app_name, "Calculator");
+        assert_eq!(
+            trashed_desktop.trigger_kind,
+            SentinelTriggerKind::AppTrashed
+        );
+
+        let trashed_dir = classify_sentinel_fs_event(
+            &EventKind::Create(CreateKind::Folder),
+            &[PathBuf::from("/home/alice/.local/share/Trash/files/MyApp")],
+        )
+        .expect("app dir trashed");
+        assert_eq!(trashed_dir.app_name, "MyApp");
+        assert_eq!(trashed_dir.trigger_kind, SentinelTriggerKind::AppTrashed);
+    }
+
+    #[test]
+    fn classify_windows_lnk_and_program_dir_remove() {
+        let lnk_removed = classify_sentinel_fs_event(
+            &EventKind::Remove(RemoveKind::File),
+            &[PathBuf::from(
+                r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Slack.lnk",
+            )],
+        )
+        .expect("lnk remove");
+        assert_eq!(lnk_removed.app_name, "Slack");
+        assert_eq!(
+            lnk_removed.trigger_kind,
+            SentinelTriggerKind::DesktopEntryRemoved
+        );
+
+        let program_data_lnk = classify_sentinel_fs_event(
+            &EventKind::Remove(RemoveKind::File),
+            &[PathBuf::from(
+                r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Zoom.lnk",
+            )],
+        )
+        .expect("programdata lnk remove");
+        assert_eq!(program_data_lnk.app_name, "Zoom");
+        assert_eq!(
+            program_data_lnk.trigger_kind,
+            SentinelTriggerKind::DesktopEntryRemoved
+        );
+
+        let local_prog_removed = classify_sentinel_fs_event(
+            &EventKind::Remove(RemoveKind::Folder),
+            &[PathBuf::from(
+                r"C:\Users\alice\AppData\Local\Programs\Visual Studio Code",
+            )],
+        )
+        .expect("local programs dir remove");
+        assert_eq!(local_prog_removed.app_name, "Visual Studio Code");
+        assert_eq!(
+            local_prog_removed.trigger_kind,
+            SentinelTriggerKind::AppRemoved
+        );
+    }
+
+    #[test]
+    fn classify_suppresses_noise_and_irrelevant_events() {
+        let noise_paths = [
+            PathBuf::from("/Applications/.DS_Store"),
+            PathBuf::from("/Users/alice/.Trash/.DS_Store"),
+            PathBuf::from("/home/alice/.local/share/Trash/files/.Trashinfo"),
+            PathBuf::from("/home/alice/.local/share/Trash/files/foo.trashinfo"),
+            PathBuf::from("/home/alice/.local/share/applications/slack.desktop.tmp"),
+            PathBuf::from("/home/alice/.local/share/applications/.slack.desktop.swp"),
+            PathBuf::from("/home/alice/.local/share/applications/slack.desktop.part"),
+            PathBuf::from("/home/alice/.local/share/applications/slack.desktop~"),
+            PathBuf::from("/home/alice/.local/share/Trash/files/notes.txt"),
+        ];
+
+        for path in noise_paths {
+            assert!(
+                classify_sentinel_fs_event(
+                    &EventKind::Remove(RemoveKind::Any),
+                    std::slice::from_ref(&path),
+                )
+                .is_none(),
+                "expected noise remove to be ignored: {}",
+                path.display()
+            );
+            assert!(
+                classify_sentinel_fs_event(
+                    &EventKind::Create(CreateKind::Any),
+                    std::slice::from_ref(&path),
+                )
+                .is_none(),
+                "expected noise create to be ignored: {}",
+                path.display()
+            );
+        }
+
+        // Non-Create/Remove/Name events must be ignored even for real app paths.
+        let app_path = [PathBuf::from("/Applications/Slack.app")];
+        assert!(
+            classify_sentinel_fs_event(&EventKind::Access(AccessKind::Any), &app_path).is_none()
+        );
+        assert!(
+            classify_sentinel_fs_event(
+                &EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+                &app_path
+            )
+            .is_none()
+        );
+        assert!(
+            classify_sentinel_fs_event(
+                &EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+                &app_path
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn live_watcher_detects_desktop_removal_dedupes_and_cancels_cleanly() {
+        let tmp = TempDir::new().expect("tempdir");
+        let apps_dir = tmp.path().join("applications");
+        std::fs::create_dir_all(&apps_dir).expect("create applications dir");
+
+        let desktop_file = apps_dir.join("com.example.DemoApp.desktop");
+        std::fs::write(&desktop_file, "[Desktop Entry]\nName=DemoApp\n").expect("write desktop");
+
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let received: Arc<Mutex<Vec<SentinelCandidate>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_clone = Arc::clone(&received);
+        let watch_dirs = vec![apps_dir.clone()];
+
+        let handle = std::thread::spawn(move || {
+            run_sentinel_watcher(&watch_dirs, &cancel_clone, |cand| {
+                if let Ok(mut guard) = received_clone.lock() {
+                    guard.push(cand);
+                }
+            })
+        });
+
+        // Give inotify watcher a brief moment to register before mutating files.
+        std::thread::sleep(Duration::from_millis(120));
+
+        // Remove twice in rapid succession; dedupe must keep only 1 callback.
+        std::fs::remove_file(&desktop_file).expect("remove desktop 1");
+        std::thread::sleep(Duration::from_millis(150));
+        std::fs::write(&desktop_file, "[Desktop Entry]\nName=DemoApp\n").expect("recreate desktop");
+        std::thread::sleep(Duration::from_millis(80));
+        std::fs::remove_file(&desktop_file).expect("remove desktop 2");
+
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_deadline {
+            if received.lock().map(|g| !g.is_empty()).unwrap_or(false) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // Allow any duplicate event from the second remove to settle briefly, then cancel.
+        std::thread::sleep(Duration::from_millis(150));
+        let cancel_start = Instant::now();
+        cancel.cancel();
+        let watcher_res = handle.join().expect("watcher thread join");
+        assert!(
+            watcher_res.is_ok(),
+            "watcher returned error: {watcher_res:?}"
+        );
+        assert!(
+            cancel_start.elapsed() < Duration::from_secs(1),
+            "watcher took too long to shut down after cancel"
+        );
+
+        let events = received.lock().expect("lock received").clone();
+        assert_eq!(events.len(), 1, "expected 1 deduped event, got {events:?}");
+        assert_eq!(events[0].app_name, "DemoApp");
+        assert_eq!(
+            events[0].trigger_kind,
+            SentinelTriggerKind::DesktopEntryRemoved
+        );
+        assert_eq!(events[0].trigger_path, desktop_file);
+    }
+
+    #[test]
+    fn sentinel_service_install_status_and_uninstall_across_platforms() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let exe = Path::new("/usr/local/bin/broomie");
+
+        // Linux systemd-user
+        let runner = MockRunner::default();
+        let initial = sentinel_service_status_for_os(SentinelOs::Linux, &paths);
+        assert!(!initial.service_installed);
+        assert_eq!(initial.backend, "systemd-user");
+
+        let installed = install_sentinel_service_for_os(SentinelOs::Linux, &paths, exe, &runner)
+            .expect("install systemd sentinel");
+        assert!(installed.service_installed);
+        assert_eq!(installed.backend, "systemd-user");
+        let unit_path = installed.unit_path.clone().expect("unit path");
+        assert!(unit_path.is_file());
+        let unit_body = std::fs::read_to_string(&unit_path).expect("read unit");
+        assert!(unit_body.contains("ExecStart=\"/usr/local/bin/broomie\" sentinel run"));
+        assert!(unit_body.contains("Restart=on-failure"));
+        assert!(unit_body.contains("WantedBy=default.target"));
+
+        let checked = sentinel_service_status_for_os(SentinelOs::Linux, &paths);
+        assert!(checked.service_installed);
+
+        let uninstalled = uninstall_sentinel_service_for_os(SentinelOs::Linux, &paths, &runner)
+            .expect("uninstall systemd sentinel");
+        assert!(!uninstalled.service_installed);
+        assert!(!unit_path.exists());
+
+        // Idempotent second uninstall
+        let uninstalled_again =
+            uninstall_sentinel_service_for_os(SentinelOs::Linux, &paths, &runner)
+                .expect("idempotent uninstall systemd sentinel");
+        assert!(!uninstalled_again.service_installed);
+
+        let cmds = runner.recorded();
+        assert!(cmds.iter().any(|(p, a)| {
+            p == "systemctl" && a == &["--user", "enable", "--now", "broomie-sentinel.service"]
+        }));
+        assert!(cmds.iter().any(|(p, a)| {
+            p == "systemctl" && a == &["--user", "disable", "--now", "broomie-sentinel.service"]
+        }));
+
+        // macOS launchd
+        let mac_runner = MockRunner::default();
+        let mac_installed =
+            install_sentinel_service_for_os(SentinelOs::MacOs, &paths, exe, &mac_runner)
+                .expect("install launchd sentinel");
+        assert!(mac_installed.service_installed);
+        assert_eq!(mac_installed.backend, "launchd");
+        let plist_path = mac_installed.unit_path.clone().expect("plist path");
+        assert!(plist_path.is_file());
+        let plist_body = std::fs::read_to_string(&plist_path).expect("read plist");
+        assert!(plist_body.contains("<string>com.broomie.sentinel</string>"));
+        assert!(plist_body.contains("<string>sentinel</string>"));
+        assert!(plist_body.contains("<string>run</string>"));
+        assert!(plist_body.contains("<key>KeepAlive</key>"));
+        assert!(plist_body.contains("<key>RunAtLoad</key>"));
+        assert!(sentinel_service_status_for_os(SentinelOs::MacOs, &paths).service_installed);
+
+        let mac_uninstalled =
+            uninstall_sentinel_service_for_os(SentinelOs::MacOs, &paths, &mac_runner)
+                .expect("uninstall launchd sentinel");
+        assert!(!mac_uninstalled.service_installed);
+        assert!(!plist_path.exists());
+
+        // Windows schtasks
+        let win_runner = MockRunner::default();
+        let win_exe = Path::new(r"C:\Program Files\Broomie\broomie.exe");
+        let win_installed =
+            install_sentinel_service_for_os(SentinelOs::Windows, &paths, win_exe, &win_runner)
+                .expect("install schtasks sentinel");
+        assert!(win_installed.service_installed);
+        assert_eq!(win_installed.backend, "windows-task-scheduler");
+        let win_uninstalled =
+            uninstall_sentinel_service_for_os(SentinelOs::Windows, &paths, &win_runner)
+                .expect("uninstall schtasks sentinel");
+        assert!(!win_uninstalled.service_installed);
+        let win_cmds = win_runner.recorded();
+        assert_eq!(win_cmds[0].0, "schtasks");
+        assert!(win_cmds[0].1.contains(&"/SC".to_string()));
+        assert!(win_cmds[0].1.contains(&"ONLOGON".to_string()));
+        assert!(win_cmds[0].1.contains(&"BroomieSentinel".to_string()));
+        assert_eq!(win_cmds[1].0, "schtasks");
+        assert!(win_cmds[1].1.contains(&"/Delete".to_string()));
+
+        // Public host-OS API smoke test
+        let host_runner = MockRunner::default();
+        let host_installed =
+            install_sentinel_service(&paths, exe, &host_runner).expect("host install");
+        assert!(host_installed.service_installed);
+        assert!(sentinel_service_status(&paths).service_installed);
+        let host_uninstalled =
+            uninstall_sentinel_service(&paths, &host_runner).expect("host uninstall");
+        assert!(!host_uninstalled.service_installed);
+    }
+
+    #[test]
+    fn existing_watch_paths_and_notification_helper_are_safe() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let expected_existing = paths.home.join(".local/share/applications");
+        std::fs::create_dir_all(&expected_existing).expect("create local applications");
+
+        let existing = existing_sentinel_watch_paths(&paths);
+        if cfg!(target_os = "linux") {
+            assert!(existing.contains(&expected_existing));
+            assert!(!existing.contains(&paths.home.join(".local/share/Trash/files")));
+        }
+
+        // Nonexistent binary and zero timeout must safely return false without panicking.
+        assert!(!run_notification_command(
+            "broomie-nonexistent-notifier-binary-xyz",
+            &["title", "body"],
+            &[],
+            Duration::from_secs(1),
+        ));
+        assert!(!run_notification_command(
+            "echo",
+            &["hi"],
+            &[],
+            Duration::ZERO,
+        ));
+
+        // Reverse-DNS preservation for versioned names
+        assert_eq!(normalize_desktop_app_name("my.app.1.0"), "my.app.1.0");
+        assert_eq!(normalize_desktop_app_name("google-chrome"), "google-chrome");
+        assert_eq!(normalize_desktop_app_name("com.slack.Slack"), "Slack");
+    }
+}

@@ -518,6 +518,80 @@ fn render_remnants_pane(
         lines.push(Line::from(""));
     }
 
+    if state.sentinel_status.is_some() || !state.sentinel_events.is_empty() {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "tools.sentinel_title"),
+            palette.title_style(),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!(" {} ", tr(state.language, "tools.sentinel_readonly")),
+            palette.pill_secondary_style(),
+        )));
+        if let Some(status) = &state.sentinel_status {
+            let (status_lbl, status_style) = if status.service_installed {
+                (
+                    tr(state.language, "tools.sentinel_installed"),
+                    Style::default()
+                        .fg(palette.success)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                (
+                    tr(state.language, "tools.sentinel_off"),
+                    palette.muted_style(),
+                )
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("[{status_lbl}] "), status_style),
+                Span::styled(status.backend.clone(), Style::default().fg(palette.accent)),
+            ]));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "{} {}",
+                    status.watch_paths.len(),
+                    tr(state.language, "tools.sentinel_watched")
+                ),
+                palette.muted_style(),
+            )));
+        }
+        if state.sentinel_events.is_empty() {
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "tools.sentinel_events_empty"),
+                palette.muted_style(),
+            )));
+        } else {
+            let unit = tr(state.language, "tools.sentinel_remnants_unit");
+            for ev in state.sentinel_events.iter().take(4) {
+                lines.push(Line::from(vec![
+                    Span::styled("  • ", palette.muted_style()),
+                    Span::styled(
+                        format!("{} ", ev.app_name),
+                        Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            "— {} {unit} ({})",
+                            ev.remnant_count,
+                            format_bytes(ev.remnant_bytes)
+                        ),
+                        Style::default().fg(palette.warning),
+                    ),
+                ]));
+            }
+            if state.sentinel_events.len() > 4 {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  +{} {}",
+                        state.sentinel_events.len() - 4,
+                        tr(state.language, "tools.more_suffix")
+                    ),
+                    palette.muted_style(),
+                )));
+            }
+        }
+        lines.push(Line::from(""));
+    }
+
     if !others.is_empty() {
         lines.push(Line::from(Span::styled(
             format!(

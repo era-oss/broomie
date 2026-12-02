@@ -14,10 +14,12 @@ workspace = true
 broomie-platform = { workspace = true }
 broomie-storage = { workspace = true }
 chrono = { workspace = true }
+notify = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sysinfo = { workspace = true }
 thiserror = { workspace = true }
+tokio-util = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 

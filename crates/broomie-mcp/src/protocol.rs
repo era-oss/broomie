@@ -69,6 +69,26 @@ impl JsonRpcResponse {
     }
 }
 
+/// MCP tool safety annotations returned inside [`ToolDefinition`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolAnnotations {
+    pub read_only_hint: bool,
+    pub destructive_hint: bool,
+    pub idempotent_hint: bool,
+}
+
+impl ToolAnnotations {
+    /// Safety annotations for strictly read-only, non-destructive, idempotent tools.
+    pub fn read_only() -> Self {
+        Self {
+            read_only_hint: true,
+            destructive_hint: false,
+            idempotent_hint: true,
+        }
+    }
+}
+
 /// MCP tool descriptor returned by `tools/list`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,6 +96,7 @@ pub struct ToolDefinition {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    pub annotations: ToolAnnotations,
 }
 
 /// Content item returned inside an MCP `tools/call` response.
