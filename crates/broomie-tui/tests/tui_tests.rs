@@ -3214,3 +3214,248 @@ async fn m1_dashboard_smart_care_scan_confirm_apply_and_hygiene_toasts() {
         state.toasts
     );
 }
+
+#[tokio::test]
+async fn m2_monitor_hardware_network_and_tools_orphans_outdated_wiring() {
+    use broomie_core::analyzer::{
+        OrphanedAppEntry, OutdatedPackage, OutdatedReport, RemnantConfidence, RemnantKind,
+    };
+    use broomie_core::monitor::{
+        BatteryHealth, DiskSmartHealth, HardwareHealthSnapshot, HealthGrade, ProcessSocketSummary,
+    };
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+
+    // 1. Entering TabId::Monitor & refreshing (`s`/`r`) dispatch SampleHardwareHealth & SampleProcessNetwork { top: 10 }
+    let enter_mon = state.apply_action(Action::SelectTab(TabId::Monitor));
+    assert!(enter_mon.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SampleHardwareHealth)
+    )));
+    assert!(enter_mon.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork { top: 10 })
+    )));
+    let refresh_mon = state.apply_action(Action::TriggerScan);
+    assert!(refresh_mon.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SampleHardwareHealth)
+    )));
+    assert!(refresh_mon.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork { top: 10 })
+    )));
+
+    for eff in enter_mon {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.hardware_health.is_some());
+    assert!(!state.process_network.is_empty());
+
+    // Healthy hardware score stays healthy
+    let healthy_score = state
+        .system_health_score()
+        .expect("system_health_score must be Some when resources are present");
+    assert!(healthy_score.score > 44);
+
+    // Monitor renders Battery, SMART, and Top Networked Processes cleanly at Medium & Wide in EN & VI,
+    // and preserves Top Processes visibility at 80x24 without debug leaks.
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        let (_buf80, txt80) = draw_to_string(&mut state, 80, 24);
+        assert!(txt80.contains("rust-analyzer") || txt80.contains("claude"));
+
+        for (w, h) in [(100, 30), (120, 35), (160, 45)] {
+            let (_buf, txt) = draw_to_string(&mut state, w, h);
+            assert!(
+                txt.contains("86%") && txt.contains("94%"),
+                "Monitor must surface battery health at {w}x{h} {lang:?}:\n{txt}"
+            );
+            assert!(
+                txt.contains("/dev/nvme0n1") && txt.contains("3%"),
+                "Monitor must surface NVMe SMART summary at {w}x{h} {lang:?}:\n{txt}"
+            );
+            assert!(
+                txt.contains("4100") && txt.contains("firefox"),
+                "Monitor must surface networked processes at {w}x{h} {lang:?}:\n{txt}"
+            );
+            assert!(!txt.contains(":[3000"));
+            assert!(!txt.contains("HardwareHealthSnapshot"));
+            assert!(!txt.contains("ProcessSocketSummary"));
+            assert!(!txt.contains("HealthGrade::"));
+        }
+    }
+    state.language = Language::En;
+
+    // 2. Failing SMART disk caps system_health_score() <= 44 (HealthGrade::Critical)
+    state.apply_event(CoreEvent::HardwareHealthReady(HardwareHealthSnapshot {
+        battery: Some(BatteryHealth {
+            present: true,
+            percent: Some(85.0),
+            charging: false,
+            cycle_count: Some(120),
+            max_capacity_percent: Some(92.0),
+            detail: "85% (92% cap, 120 cyc)".to_string(),
+        }),
+        smart_disks: vec![DiskSmartHealth {
+            device: "/dev/nvme0".to_string(),
+            model: Some("Test NVMe".to_string()),
+            wear_percent_used: Some(96),
+            temperature_celsius: Some(61.0),
+            power_on_hours: Some(5000),
+            data_units_written_tb: Some(400.0),
+            healthy: Some(false),
+            detail: "SMART FAILED".to_string(),
+        }],
+    }));
+    let failing_score = state
+        .system_health_score()
+        .expect("system_health_score must be Some");
+    assert!(
+        failing_score.score <= 44,
+        "SMART failure must cap system_health_score <= 44, got {}",
+        failing_score.score
+    );
+    assert_eq!(failing_score.grade, HealthGrade::Critical);
+    assert!(
+        failing_score
+            .warnings
+            .iter()
+            .any(|w| w.contains("/dev/nvme0")),
+        "expected SMART warning in {:?}",
+        failing_score.warnings
+    );
+
+    state.apply_event(CoreEvent::ProcessNetworkReady(vec![ProcessSocketSummary {
+        pid: 7777,
+        process_name: "curl".to_string(),
+        tcp_established: 3,
+        tcp_listen: 1,
+        udp_sockets: 0,
+        local_ports: vec![8080],
+        remote_endpoints: vec!["93.184.216.34:443".to_string()],
+    }]));
+    let (_buf_fail, txt_fail) = draw_to_string(&mut state, 120, 35);
+    assert!(txt_fail.contains("7777") && txt_fail.contains("curl"));
+    assert!(txt_fail.contains("3 est / 1 listen"));
+    assert!(txt_fail.contains("Failing"));
+    assert!(!txt_fail.contains("HealthGrade::"));
+
+    // 3. Entering TabId::Tools & refreshing (`s`/`r`) dispatch ScanOrphanedAppData & ScanOutdatedPackages
+    let enter_tools = state.apply_action(Action::SelectTab(TabId::Tools));
+    assert!(
+        enter_tools
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ScanOrphanedAppData)))
+    );
+    assert!(enter_tools.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ScanOutdatedPackages)
+    )));
+    let refresh_tools = state.apply_action(Action::TriggerScan);
+    assert!(
+        refresh_tools
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ScanOrphanedAppData)))
+    );
+    assert!(refresh_tools.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ScanOutdatedPackages)
+    )));
+
+    for eff in enter_tools {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(!state.is_busy);
+    assert_eq!(state.orphaned_app_data.len(), 2);
+    assert_eq!(state.outdated_report.as_ref().unwrap().packages.len(), 2);
+
+    // Ensure [Low] confidence is also covered cleanly alongside [High] and [Med]
+    state.apply_event(CoreEvent::OrphanedAppDataReady(vec![
+        OrphanedAppEntry {
+            id: "o1".to_string(),
+            app_guess: "RetiredApp".to_string(),
+            path: PathBuf::from("/home/tester/.local/share/com.example.retired"),
+            size_bytes: 128 * 1024 * 1024,
+            kind: RemnantKind::Data,
+            confidence: RemnantConfidence::High,
+            reason: "Reverse-DNS bundle".to_string(),
+            selected_by_default: true,
+        },
+        OrphanedAppEntry {
+            id: "o2".to_string(),
+            app_guess: "LegacyNotes".to_string(),
+            path: PathBuf::from("/home/tester/.config/legacy-notes"),
+            size_bytes: 24 * 1024 * 1024,
+            kind: RemnantKind::Config,
+            confidence: RemnantConfidence::Medium,
+            reason: "Standalone folder".to_string(),
+            selected_by_default: false,
+        },
+        OrphanedAppEntry {
+            id: "o3".to_string(),
+            app_guess: "OldHelper".to_string(),
+            path: PathBuf::from("/home/tester/.cache/old-helper"),
+            size_bytes: 2 * 1024 * 1024,
+            kind: RemnantKind::Cache,
+            confidence: RemnantConfidence::Low,
+            reason: "Cache heuristic".to_string(),
+            selected_by_default: false,
+        },
+    ]));
+    state.apply_event(CoreEvent::OutdatedPackagesReady(OutdatedReport {
+        packages: vec![
+            OutdatedPackage {
+                manager: "brew".to_string(),
+                name: "ripgrep".to_string(),
+                current_version: "14.1.0".to_string(),
+                latest_version: "14.1.1".to_string(),
+                update_command: "brew upgrade ripgrep".to_string(),
+            },
+            OutdatedPackage {
+                manager: "pacman".to_string(),
+                name: "neovim".to_string(),
+                current_version: "0.10.2-1".to_string(),
+                latest_version: "0.10.4-1".to_string(),
+                update_command: "pacman -Syu neovim".to_string(),
+            },
+        ],
+        checked_managers: vec!["brew".to_string(), "pacman".to_string()],
+        duration_ms: 42,
+    }));
+
+    state.tools_subview = ToolsSubView::Apps;
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        let (_buf, txt) = draw_to_string(&mut state, 145, 42);
+        match lang {
+            Language::En => {
+                assert!(
+                    txt.contains("Orphaned App Data"),
+                    "missing EN header:\n{txt}"
+                );
+                assert!(txt.contains("[High]") && txt.contains("[Med]") && txt.contains("[Low]"));
+                assert!(txt.contains("Outdated Packages (2 updates)"));
+            }
+            Language::Vi => {
+                assert!(
+                    txt.contains("Dữ liệu ứng dụng mồ côi"),
+                    "missing VI header:\n{txt}"
+                );
+                assert!(txt.contains("[Cao]") && txt.contains("[TB]") && txt.contains("[Thấp]"));
+                assert!(txt.contains("Gói cần cập nhật (2 bản cập nhật)"));
+            }
+        }
+        assert!(txt.contains("RetiredApp"));
+        assert!(txt.contains("ripgrep") && txt.contains("14.1.0 -> 14.1.1"));
+        assert!(!txt.contains("OrphanedAppEntry"));
+        assert!(!txt.contains("OutdatedReport"));
+        assert!(!txt.contains("RemnantConfidence::"));
+        assert!(!txt.contains("RemnantKind::"));
+    }
+}

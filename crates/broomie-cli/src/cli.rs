@@ -55,6 +55,12 @@ pub enum Commands {
     Startup(StartupArgs),
     /// List installed apps/remnants or uninstall an application and its leftovers
     Uninstall(UninstallArgs),
+    /// Show live system health, resource telemetry, hardware status, and top networked processes
+    Status(StatusArgs),
+    /// Check GitHub Releases for a newer version of broomie
+    Update(UpdateArgs),
+    /// Check installed package managers for outdated packages
+    Outdated(OutdatedArgs),
     /// Scan for host-specific system optimizations or apply a recommendation
     Optimize(OptimizeArgs),
     /// Show recent cleaning and optimization audit history
@@ -456,12 +462,54 @@ pub struct UninstallArgs {
     /// Remove only leftover config/cache/data remnants without uninstalling the package
     #[arg(long)]
     pub remnants_only: bool,
+    /// Preserve personal user data remnants (documents, databases, profiles) when uninstalling
+    #[arg(long)]
+    pub keep_data: bool,
+    /// Scan and display confidence-tagged orphaned application data leftovers
+    #[arg(long)]
+    pub orphans: bool,
     /// Simulate uninstallation without deleting files or running package uninstallers
     #[arg(long)]
     pub dry_run: bool,
     /// Skip interactive confirmation prompt
     #[arg(short = 'y', long)]
     pub yes: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct StatusArgs {
+    /// Output machine-readable JSON (or NDJSON stream when combined with --watch)
+    #[arg(long)]
+    pub json: bool,
+    /// Continuously sample and stream telemetry at a fixed interval
+    #[arg(long)]
+    pub watch: bool,
+    /// Sampling interval in seconds when --watch is enabled (clamped to 1..=3600)
+    #[arg(long, default_value_t = 2)]
+    pub interval: u64,
+    /// Optional maximum number of ticks to emit in --watch mode
+    #[arg(long)]
+    pub count: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// Check GitHub Releases without downloading or modifying binaries (default)
+    #[arg(long)]
+    pub check: bool,
+    /// GitHub repository slug (`owner/repo`) to check for releases
+    #[arg(long, default_value = "oo00spy00oo/broomie")]
+    pub repo: String,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct OutdatedArgs {
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,

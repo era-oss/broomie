@@ -8,11 +8,11 @@ Cross-platform Rust system & developer-cache cleaner, real-time resource monitor
 - **Hybrid Cleaner Engine**: Rust `CleanerModule` trait + declarative TOML rule engine (`rules/browsers/*`, `rules/apps/*`, `rules/agents/*`) with user overrides, **Smart Care 1-Click** (`broomie care` — strictly `Safe`, non-elevated, non-active cleanup + health/optimization/agent summary), **opt-in Scheduled Auto-Hygiene** (`broomie hygiene` profiles with `systemd`/`launchd`/`schtasks` timers), `broomie installers` (`.dmg`/`.pkg`/`.deb`/`.AppImage`/`.msi` discovery & cleaning), `broomie clean --external <PATH>` (explicit external-volume metadata debris cleanup), `broomie clean --report-file <PATH>` (deduplicated clean/dry-run ledger), heavy Mail/Thunderbird attachment cleanup, and per-origin Service Worker cache protection.
 - **Single-Pass `$HOME` Dev Cache Scanner**: Parallel `jwalk` + `rayon` discovery of `target/`, `node_modules/`, `.venv/`, `build/`, `vendor/`, polyglot & game-engine artifacts (Terraform, Unity, Unreal, Godot, Elixir, Haskell, SwiftPM, CMake), local-LLM caches/models (LM Studio, GPT4All, ComfyUI, llama.cpp, MLX), and incremental `cargo-sweep`-style `target/` artifact pruning (`broomie dev --sweep-days <DAYS>`), with 14-day idle staleness classification and active-build protection.
 - **Safety First**: Trash-by-default (`trash` crate), protected path blocklist, symlink-escape guard, fail-closed config/SQLite WAL/active-process guards, SQLite audit log, and per-action privilege elevation (`pkexec`/`sudo` with masked TUI/GUI/CLI password entry or native OS prompt, `osascript`/`sudo`, UAC, or copyable command).
-- **Resource Monitor & Mini-HUD**: Live CPU (total & per-core), RAM/Swap, Network RX/TX, Disk space/I/O, Top Processes, and best-effort temperature/GPU telemetry.
+- **Resource Monitor & Mini-HUD**: Live CPU (total & per-core), RAM/Swap, Network RX/TX, Disk space/I/O, Top Processes, best-effort temperature/GPU telemetry, **hardware S.M.A.R.T. & battery health** (`broomie status` / `--watch`), and **per-process network connections** (active TCP/UDP sockets & endpoints).
 - **Coding Agent Zombie Reaper**: Process tree grouping by agent harness, CWD/Git branch/port enrichment, 4-state anomaly detection (`Active`, `TrueZombie`, `OrphanedHelper`, `Runaway`), safe parent `SIGCHLD`/kill reaping, tree kill, and self-protection.
 - **Junk Radar**: Live per-process disk-write velocity + SQLite directory growth snapshots (`telemetry.db`) with `table`/`json`/`md` reporting and opt-in background timer.
-- **Extended Analyzer, Utilities & Optimization Suite**: Interactive disk tree (`ncdu`-style) with **Hidden-Space Insights**, large/old file finder, 2-phase BLAKE3 duplicate finder, empty dir & broken symlink hygiene, deep app uninstaller with official uninstaller warnings & post-uninstall config-reference scanning, startup manager, macOS utilities (`broomie touchid` for `pam_tid.so`, hardened `broomie slim` for Universal `arm64` binary slimming with `ditto --clone` + `xattr` + elevation plans), and a **cross-platform System Optimization Engine** (`broomie optimize` / `broomie optimize apply`, including WSL2/Docker `.vhdx` compaction advisories) with root-cause/evidence summaries and consent-gated execution.
-- **Safe Read-Only MCP Server**: `broomie mcp` over stdio JSON-RPC exposing 7 read-only tools: `broomie_system_health` (with 0–100 `health_score` and `hidden_space_insights`), `broomie_scan_junk`, `broomie_list_agents`, `broomie_junk_report`, `find_large_files`, `scan_optimizations`, and `broomie_smart_care`.
+- **Extended Analyzer, Utilities & Optimization Suite**: Interactive disk tree (`ncdu`-style) with **Hidden-Space Insights**, large/old file finder, 2-phase BLAKE3 duplicate finder, empty dir & broken symlink hygiene, deep app uninstaller with official uninstaller warnings, `--keep-data` preservation, `--orphans` confidence-tagged leftover detection, & post-uninstall config-reference scanning, **Outdated App Hub** (`broomie outdated`), **GitHub release self-update checker** (`broomie update`), startup manager, macOS utilities (`broomie touchid` for `pam_tid.so`, hardened `broomie slim` for Universal `arm64` binary slimming with `ditto --clone` + `xattr` + elevation plans), and a **cross-platform System Optimization Engine** (`broomie optimize` / `broomie optimize apply`, including WSL2/Docker `.vhdx` compaction advisories) with root-cause/evidence summaries and consent-gated execution.
+- **Safe Read-Only MCP Server**: `broomie mcp` over stdio JSON-RPC exposing 7 read-only tools: `broomie_system_health` (with 0–100 `health_score`, `hidden_space_insights`, `hardware_health`, and `process_network`), `broomie_scan_junk`, `broomie_list_agents`, `broomie_junk_report`, `find_large_files`, `scan_optimizations`, and `broomie_smart_care`.
 
 ## Workspace Crates
 
@@ -55,7 +55,12 @@ broomie installers --dry-run
 # Non-interactive elevated clean reading the sudo password from stdin
 printf '%s\n' "$SUDO_PASS" | broomie clean --elevate -y --password-stdin --json
 
-# Scan host-specific system optimizations, macOS Touch ID / Universal slimming, or audit history
+# Scan host-specific system optimizations, hardware/network status, outdated apps, or self-updates
+broomie status --json --watch
+broomie outdated
+broomie update
+broomie uninstall --orphans
+broomie uninstall <APP> --keep-data --dry-run
 broomie optimize
 broomie optimize apply <ID>
 broomie touchid status

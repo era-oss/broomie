@@ -383,6 +383,16 @@ async fn sequential_multi_message_session_full_handshake_and_all_seven_tools() {
             .expect("tool content text");
         let parsed: Value = serde_json::from_str(payload_text).expect("valid JSON tool payload");
         assert!(parsed.is_object());
+        if expected_id == 3 {
+            assert!(
+                parsed["hardware_health"].is_object(),
+                "broomie_system_health must include hardware_health: {parsed}"
+            );
+            assert!(
+                parsed["process_network"].is_array(),
+                "broomie_system_health must include process_network: {parsed}"
+            );
+        }
     }
 }
 
@@ -437,6 +447,8 @@ impl CoreBackend for SlowCancellableBackend {
                     | CoreCommand::FindLargeOld { .. }
                     | CoreCommand::ScanOptimizations
                     | CoreCommand::ListHiddenSpaceInsights
+                    | CoreCommand::SampleHardwareHealth
+                    | CoreCommand::SampleProcessNetwork { .. }
                     | CoreCommand::RunSmartCareScan
             ) {
                 tokio::select! {
@@ -714,4 +726,105 @@ async fn smart_care_supports_cancellation_notification() {
         .await
         .expect("join server")
         .expect("server ok");
+}
+
+struct SelectiveSlowBackend {
+    inner: MockCoreBackend,
+    slow_hw: bool,
+    slow_net: bool,
+}
+
+impl CoreBackend for SelectiveSlowBackend {
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BroomieError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let should_delay = (self.slow_hw && matches!(cmd, CoreCommand::SampleHardwareHealth))
+                || (self.slow_net && matches!(cmd, CoreCommand::SampleProcessNetwork { .. }));
+            if should_delay {
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(BroomieError::Cancelled),
+                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+            }
+            self.inner.execute(cmd, events, cancel).await
+        })
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.inner.profile()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.inner.config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.inner.paths()
+    }
+}
+
+#[tokio::test]
+async fn system_health_honors_cancellation_during_hardware_and_network_sampling() {
+    for (case_id, slow_hw, slow_net) in [(24_u64, true, false), (25_u64, false, true)] {
+        let backend: Arc<dyn CoreBackend> = Arc::new(SelectiveSlowBackend {
+            inner: MockCoreBackend::new(),
+            slow_hw,
+            slow_net,
+        });
+
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(4096);
+
+        let server_handle =
+            tokio::spawn(async move { run_reader_writer(server_in, server_out, backend).await });
+
+        let mut writer = client_in;
+        let mut reader = BufReader::new(client_out);
+
+        let call_line = json!({
+            "jsonrpc": "2.0",
+            "id": case_id,
+            "method": "tools/call",
+            "params": { "name": TOOL_SYSTEM_HEALTH, "arguments": {} }
+        })
+        .to_string();
+        writer.write_all(call_line.as_bytes()).await.expect("write");
+        writer.write_all(b"\n").await.expect("nl");
+
+        let cancel_line = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": case_id }
+        })
+        .to_string();
+        writer
+            .write_all(cancel_line.as_bytes())
+            .await
+            .expect("write cancel");
+        writer.write_all(b"\n").await.expect("nl");
+        writer.flush().await.expect("flush");
+
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+            .await
+            .expect("cancelled broomie_system_health must finish promptly")
+            .expect("read cancelled response");
+        let resp: Value = serde_json::from_str(&line).expect("cancel json");
+        assert_eq!(resp["id"], case_id);
+        assert_eq!(resp["result"]["isError"], true);
+
+        drop(writer);
+        server_handle
+            .await
+            .expect("join server")
+            .expect("server ok");
+    }
 }

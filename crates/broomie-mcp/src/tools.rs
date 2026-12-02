@@ -4,7 +4,8 @@ use std::sync::Arc;
 use broomie_core::analyzer::{HiddenSpaceInsight, LargeFileEntry, LargeOldFilter};
 use broomie_core::cleaners::CleanItem;
 use broomie_core::monitor::{
-    AgentNode, AgentState, JunkReport, ResourceSnapshot, SystemHealthScore,
+    AgentNode, AgentState, HardwareHealthSnapshot, JunkReport, ProcessSocketSummary,
+    ResourceSnapshot, SystemHealthScore, compute_health_score_with_hardware,
 };
 use broomie_core::platform::PlatformProfile;
 use broomie_core::{
@@ -219,6 +220,30 @@ struct SystemHealthOutput {
     alerts: Vec<String>,
     health_score: SystemHealthScore,
     hidden_space_insights: Vec<HiddenSpaceInsight>,
+    hardware_health: Option<HardwareHealthSnapshot>,
+    process_network: Vec<ProcessSocketSummary>,
+}
+
+async fn run_optional_command<T, F>(
+    backend: &Arc<dyn CoreBackend>,
+    cmd: CoreCommand,
+    cancel: CancellationToken,
+    label: &str,
+    extract: F,
+) -> Result<Option<T>, McpError>
+where
+    F: FnMut(CoreEvent) -> Option<T>,
+{
+    match run_command(backend, cmd, cancel).await {
+        Ok(events) => Ok(events.into_iter().find_map(extract)),
+        Err(McpError::Core(BroomieError::Cancelled)) => {
+            Err(McpError::Core(BroomieError::Cancelled))
+        }
+        Err(err) => {
+            tracing::debug!(%err, "{label} unavailable while checking system health");
+            Ok(None)
+        }
+    }
 }
 
 async fn handle_system_health(
@@ -251,56 +276,70 @@ async fn handle_system_health(
         })
         .ok_or(McpError::MissingEvent("ResourceTick"))?;
 
-    let anomalies = match run_command(backend, CoreCommand::ScanAgents, cancel.clone()).await {
-        Ok(events) => events
-            .into_iter()
-            .find_map(|ev| match ev {
-                CoreEvent::AgentTick(snap) => {
-                    Some(snap.zombie_count + snap.orphan_count + snap.runaway_count)
-                }
-                _ => None,
-            })
-            .unwrap_or(0),
-        Err(McpError::Core(BroomieError::Cancelled)) => {
-            return Err(McpError::Core(BroomieError::Cancelled));
-        }
-        Err(err) => {
-            tracing::debug!(%err, "agent scan unavailable while computing health_score");
-            0
-        }
-    };
+    let anomalies = run_optional_command(
+        backend,
+        CoreCommand::ScanAgents,
+        cancel.clone(),
+        "agent scan",
+        |ev| match ev {
+            CoreEvent::AgentTick(snap) => {
+                Some(snap.zombie_count + snap.orphan_count + snap.runaway_count)
+            }
+            _ => None,
+        },
+    )
+    .await?
+    .unwrap_or(0);
 
-    let hidden_space_insights = match run_command(
+    let hidden_space_insights = run_optional_command(
         backend,
         CoreCommand::ListHiddenSpaceInsights,
-        cancel,
+        cancel.clone(),
+        "hidden space insights",
+        |ev| match ev {
+            CoreEvent::HiddenSpaceInsightsReady(insights) => Some(insights),
+            _ => None,
+        },
     )
-    .await
-    {
-        Ok(events) => events
-            .into_iter()
-            .find_map(|ev| match ev {
-                CoreEvent::HiddenSpaceInsightsReady(insights) => Some(insights),
-                _ => None,
-            })
-            .unwrap_or_default(),
-        Err(McpError::Core(BroomieError::Cancelled)) => {
-            return Err(McpError::Core(BroomieError::Cancelled));
-        }
-        Err(err) => {
-            tracing::debug!(%err, "hidden space insights unavailable while checking system health");
-            Vec::new()
-        }
-    };
+    .await?
+    .unwrap_or_default();
+
+    let hardware_health = run_optional_command(
+        backend,
+        CoreCommand::SampleHardwareHealth,
+        cancel.clone(),
+        "hardware health",
+        |ev| match ev {
+            CoreEvent::HardwareHealthReady(snapshot) => Some(snapshot),
+            _ => None,
+        },
+    )
+    .await?;
+
+    let process_network = run_optional_command(
+        backend,
+        CoreCommand::SampleProcessNetwork { top: 10 },
+        cancel,
+        "process network telemetry",
+        |ev| match ev {
+            CoreEvent::ProcessNetworkReady(summaries) => Some(summaries),
+            _ => None,
+        },
+    )
+    .await?
+    .unwrap_or_default();
 
     let alerts = compute_health_alerts(&resources);
-    let health_score = resources.health_score(anomalies);
+    let health_score =
+        compute_health_score_with_hardware(&resources, anomalies, hardware_health.as_ref());
     let output = SystemHealthOutput {
         platform,
         resources,
         alerts,
         health_score,
         hidden_space_insights,
+        hardware_health,
+        process_network,
     };
     Ok(CallToolResult::ok_json(&output)?)
 }

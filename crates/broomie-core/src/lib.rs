@@ -11,6 +11,7 @@ pub mod safety;
 pub mod slim;
 pub mod smart_care;
 pub mod touchid;
+pub mod update;
 
 pub use broomie_analyzer as analyzer;
 pub use broomie_cleaners as cleaners;
@@ -59,4 +60,9 @@ pub use smart_care::{SmartCareApplyResult, SmartCareReport, filter_smart_care_sa
 pub use touchid::{
     TouchIdStatus, build_touchid_elevation_plan, inspect_touchid_status, inspect_touchid_status_at,
     parse_pam_tid_enabled, render_sudo_local_with_tid,
+};
+pub use update::{
+    UpdateCheckResult, check_github_release, host_dist_target_triple, is_newer_version,
+    parse_github_release_json, parse_semver_triple, parse_sha256_checksum, sha256_hex,
+    verify_sha256_bytes,
 };

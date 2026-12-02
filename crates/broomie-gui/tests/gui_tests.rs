@@ -8,7 +8,10 @@ use broomie_core::cleaners::dev::docker::{
     DOCKER_CONTAINER_PRUNE_ID, DOCKER_IMAGE_PRUNE_ID, DOCKER_SYSTEM_PRUNE_ID,
 };
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
-use broomie_core::monitor::{HealthGrade, ReapAction, ReapReport, TimerStatus};
+use broomie_core::monitor::{
+    BatteryHealth, DiskSmartHealth, HardwareHealthSnapshot, HealthGrade, ReapAction, ReapReport,
+    TimerStatus,
+};
 use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, OsKind, PlatformProfile,
     PrivilegeLevel, StandardPaths,
@@ -39,6 +42,7 @@ async fn adapter_refreshes_all_gui_sections_with_mock_backend() {
     assert!(!state.busy);
     assert!(state.scan_summary.is_some());
     assert!(state.resources.is_some());
+    assert!(state.hardware_health.is_some());
     assert!(state.agents.is_some());
 
     adapter
@@ -64,6 +68,8 @@ async fn adapter_refreshes_all_gui_sections_with_mock_backend() {
     assert!(resources.cpu_total_percent > 0.0);
     assert!(!resources.disks.is_empty());
     assert!(!resources.top_processes.is_empty());
+    assert!(state.hardware_health.is_some());
+    assert!(!state.process_network.is_empty());
 
     adapter
         .refresh_section(&mut state, GuiSection::Agents)
@@ -785,6 +791,7 @@ async fn disk_refresh_populates_hidden_space_insights_and_uninstall_refs_emit_to
                 app_identifier: "GhostApp".to_string(),
                 remnants_only: false,
                 mode: DeletionMode::DryRun,
+                keep_data: false,
             },
         )
         .await
@@ -1295,6 +1302,98 @@ fn state_handles_hygiene_profile_completed_event() {
             .iter()
             .any(|t| t.level == GuiToastLevel::Error && t.source == "Hygiene")
     );
+}
+
+#[tokio::test]
+async fn refresh_monitor_populates_hardware_health_and_network_and_smart_failure_caps_health() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Monitor)
+        .await
+        .expect("refresh monitor");
+
+    let hw = state
+        .hardware_health
+        .as_ref()
+        .expect("hardware health populated");
+    assert!(hw.battery.as_ref().is_some_and(|b| b.present));
+    assert!(!hw.smart_disks.is_empty());
+    assert!(!state.process_network.is_empty());
+    assert!(state.process_network.len() <= 10);
+
+    let baseline = state.health_score().expect("baseline health score");
+    assert!(baseline.score > 44);
+
+    state.apply_event(CoreEvent::HardwareHealthReady(HardwareHealthSnapshot {
+        battery: Some(BatteryHealth {
+            present: true,
+            percent: Some(50.0),
+            charging: false,
+            cycle_count: Some(500),
+            max_capacity_percent: Some(68.0),
+            detail: "50% (discharging), health 68.0%, 500 cycles".to_string(),
+        }),
+        smart_disks: vec![DiskSmartHealth {
+            device: "/dev/nvme0n1".to_string(),
+            model: Some("NVMe Drive".to_string()),
+            wear_percent_used: Some(98),
+            temperature_celsius: Some(65.0),
+            power_on_hours: Some(25000),
+            data_units_written_tb: Some(900.0),
+            healthy: Some(false),
+            detail: "Failing (98% wear)".to_string(),
+        }],
+    }));
+
+    let degraded = state.health_score().expect("degraded health score");
+    assert!(
+        degraded.score <= 44,
+        "expected SMART failure to cap score <= 44, got {}",
+        degraded.score
+    );
+    assert_eq!(degraded.grade, HealthGrade::Critical);
+    assert!(
+        degraded
+            .warnings
+            .iter()
+            .any(|w| w.contains("S.M.A.R.T.") || w.contains("Critical")),
+        "expected SMART critical warning, got {:?}",
+        degraded.warnings
+    );
+    assert!(
+        degraded.warnings.iter().any(|w| w.contains("Battery")),
+        "expected battery degradation warning, got {:?}",
+        degraded.warnings
+    );
+}
+
+#[tokio::test]
+async fn adapter_dispatches_orphaned_app_data_and_outdated_packages() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+
+    adapter
+        .dispatch_command(&mut state, CoreCommand::ScanOrphanedAppData)
+        .await
+        .expect("scan orphaned app data");
+    assert_eq!(state.orphaned_app_data.len(), 2);
+    assert!(state.status_message.contains("Orphaned app data: 2"));
+
+    adapter
+        .dispatch_command(&mut state, CoreCommand::ScanOutdatedPackages)
+        .await
+        .expect("scan outdated packages");
+    let report = state
+        .outdated_report
+        .as_ref()
+        .expect("outdated report populated");
+    assert_eq!(report.packages.len(), 2);
+    assert_eq!(report.checked_managers.len(), 2);
+    assert!(state.status_message.contains("Outdated packages: 2"));
 }
 
 #[cfg(feature = "rune-ui")]
@@ -1863,5 +1962,53 @@ mod rune_headless_tests {
         rt.pointer_up(ax, ay);
         rt.frame(0.0);
         assert!(rt.state.status_message.contains("Smart Care"));
+    }
+
+    #[tokio::test]
+    async fn headless_rune_runtime_renders_monitor_hardware_health_and_process_network() {
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend);
+        let mut state = adapter.initial_state();
+
+        adapter
+            .refresh_section(&mut state, GuiSection::Monitor)
+            .await
+            .expect("refresh monitor");
+
+        let mut rt = new_headless_runtime(state, (1280.0, 960.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("monitor-hardware-health").is_some());
+        assert!(rt.find("monitor-hardware-battery").is_some());
+        assert!(rt.find("monitor-smart-disk-0").is_some());
+        assert!(rt.find("monitor-process-network").is_some());
+        assert!(rt.find("net-proc-0").is_some());
+        assert!(rt.find("net-proc-1").is_some());
+
+        let labels = collect_a11y_labels(&rt);
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.contains("Battery:") && l.contains("86%")),
+            "expected battery health details in labels: {labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.contains("/dev/nvme0n1") && l.contains("Samsung SSD 990 PRO 2TB")),
+            "expected NVMe SMART details in labels: {labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.contains("firefox") && l.contains("TCP 14 est")),
+            "expected firefox network summary in labels: {labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.contains("node") && l.contains("1 listen")),
+            "expected node network summary in labels: {labels:?}"
+        );
     }
 }

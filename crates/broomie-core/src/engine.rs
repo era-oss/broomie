@@ -6,11 +6,12 @@ use std::time::Instant;
 use async_trait::async_trait;
 use broomie_analyzer::{
     AppRemnant, AppSource, ConfigReference, DiskTreeNode, DuplicateGroup, DuplicateReport,
-    HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry, RemnantKind,
-    StartupBackend, StartupEntry, collect_hidden_space_insights, find_app_remnants,
-    find_duplicates, find_empty_and_broken, find_large_old_files, list_installed_apps,
-    list_startup_entries, official_uninstaller_warning, scan_config_references, scan_disk_tree,
-    set_startup_enabled,
+    HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry, OrphanedAppEntry,
+    OutdatedPackage, OutdatedReport, RemnantConfidence, RemnantKind, StartupBackend, StartupEntry,
+    collect_hidden_space_insights, collect_outdated_packages, find_app_remnants, find_duplicates,
+    find_empty_and_broken, find_large_old_files, find_orphaned_app_data,
+    is_personal_user_data_remnant, list_installed_apps, list_startup_entries,
+    official_uninstaller_warning, scan_config_references, scan_disk_tree, set_startup_enabled,
 };
 use broomie_cleaners::dev::docker::{
     DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
@@ -21,10 +22,11 @@ use broomie_cleaners::{
 };
 use broomie_monitor::{
     AgentNode, AgentReaper, AgentRole, AgentSignatures, AgentState, AgentTreeSnapshot,
-    ClassifierThresholds, DiskStats, IoTracker, JunkReport, OsTimerCommandRunner, ReapAction,
-    ReapReport, ResourceMonitor, ResourceSnapshot, SystemHealthScore, TimerStatus, TopProcessEntry,
-    build_junk_report, capture_hot_dir_snapshots, install_radar_timer, scan_agent_tree,
-    uninstall_radar_timer,
+    BatteryHealth, ClassifierThresholds, DiskSmartHealth, DiskStats, HardwareHealthSnapshot,
+    IoTracker, JunkReport, OsTimerCommandRunner, ProcessSocketSummary, ReapAction, ReapReport,
+    ResourceMonitor, ResourceSnapshot, SystemHealthScore, TimerStatus, TopProcessEntry,
+    build_junk_report, capture_hot_dir_snapshots, install_radar_timer, sample_hardware_health,
+    sample_process_network_connections, scan_agent_tree, uninstall_radar_timer,
 };
 use broomie_platform::{
     DevToolchain, ElevationCredential, ElevationExecOutcome, ElevationPlan, ElevationRunner,
@@ -900,6 +902,7 @@ impl CoreBackend for RealCoreBackend {
                 app_identifier,
                 remnants_only,
                 mode,
+                keep_data,
             } => {
                 let profile = self.profile.clone();
                 let paths = self.paths.clone();
@@ -998,9 +1001,19 @@ impl CoreBackend for RealCoreBackend {
 
                         let remnants =
                             find_app_remnants(&paths, &apps, Some(app_id_for_task.as_str()))?;
+                        let filtered_remnants: Vec<AppRemnant> = if keep_data {
+                            remnants
+                                .into_iter()
+                                .filter(|r| !is_personal_user_data_remnant(&r.path, r.kind))
+                                .collect()
+                        } else {
+                            remnants
+                        };
 
-                        let mut items: Vec<CleanItem> =
-                            remnants.iter().map(clean_item_from_remnant).collect();
+                        let mut items: Vec<CleanItem> = filtered_remnants
+                            .iter()
+                            .map(clean_item_from_remnant)
+                            .collect();
 
                         if !remnants_only
                             && let Some(app) = matched_app
@@ -1045,6 +1058,78 @@ impl CoreBackend for RealCoreBackend {
                     },
                 )
                 .await;
+                Ok(())
+            }
+
+            CoreCommand::ScanOrphanedAppData => {
+                if cancel.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                let profile = self.profile.clone();
+                let paths = self.paths.clone();
+                let entries = tokio::task::spawn_blocking(
+                    move || -> Result<Vec<OrphanedAppEntry>, BroomieError> {
+                        let apps = list_installed_apps(&profile, &paths)?;
+                        Ok(find_orphaned_app_data(&profile, &paths, &apps))
+                    },
+                )
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("scan orphaned app data join error: {e}"))
+                })??;
+                if cancel.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                Self::emit(&events, CoreEvent::OrphanedAppDataReady(entries)).await;
+                Ok(())
+            }
+
+            CoreCommand::ScanOutdatedPackages => {
+                if cancel.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                let profile = self.profile.clone();
+                let cancel_bg = cancel.clone();
+                let report = tokio::task::spawn_blocking(move || {
+                    collect_outdated_packages(&profile, &cancel_bg)
+                })
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("scan outdated packages join error: {e}"))
+                })?;
+                if cancel.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                Self::emit(&events, CoreEvent::OutdatedPackagesReady(report)).await;
+                Ok(())
+            }
+
+            CoreCommand::SampleHardwareHealth => {
+                if cancel.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                let snapshot = tokio::task::spawn_blocking(sample_hardware_health)
+                    .await
+                    .map_err(|e| {
+                        BroomieError::Other(format!("sample hardware health join error: {e}"))
+                    })?;
+                Self::emit(&events, CoreEvent::HardwareHealthReady(snapshot)).await;
+                Ok(())
+            }
+
+            CoreCommand::SampleProcessNetwork { top } => {
+                if cancel.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                let inspector = self.inspector.clone();
+                let summaries = tokio::task::spawn_blocking(move || {
+                    sample_process_network_connections(inspector.as_ref(), top)
+                })
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("sample process network join error: {e}"))
+                })?;
+                Self::emit(&events, CoreEvent::ProcessNetworkReady(summaries)).await;
                 Ok(())
             }
 
@@ -1771,6 +1856,12 @@ impl MockCoreBackend {
     /// Configures whether cached/NOPASSWD elevation is simulated as available.
     pub fn with_passwordless_elevation(mut self, enabled: bool) -> Self {
         self.passwordless_elevation = enabled;
+        self
+    }
+
+    /// Overrides the mock remnant fixtures (useful for testing `--keep-data` filtering).
+    pub fn with_remnants(mut self, remnants: Vec<AppRemnant>) -> Self {
+        self.remnants = remnants;
         self
     }
 
@@ -2851,6 +2942,7 @@ impl CoreBackend for MockCoreBackend {
                 app_identifier,
                 remnants_only,
                 mode,
+                keep_data,
             } => {
                 let matched_app = self.apps.iter().find(|a| {
                     a.identifier.eq_ignore_ascii_case(&app_identifier)
@@ -2889,6 +2981,7 @@ impl CoreBackend for MockCoreBackend {
                         .remnants
                         .iter()
                         .filter(|r| r.app_name.to_ascii_lowercase().contains(&needle))
+                        .filter(|r| !keep_data || !is_personal_user_data_remnant(&r.path, r.kind))
                         .collect();
                     let mut freed_bytes = 0u64;
                     let mut outcomes = Vec::new();
@@ -2933,6 +3026,112 @@ impl CoreBackend for MockCoreBackend {
                     },
                 )
                 .await;
+                Ok(())
+            }
+            CoreCommand::ScanOrphanedAppData => {
+                let entries = vec![
+                    OrphanedAppEntry {
+                        id: "orphan:com.example.retired-app".to_string(),
+                        app_guess: "RetiredApp".to_string(),
+                        path: self.paths.home.join(".local/share/com.example.retired-app"),
+                        size_bytes: 128 * 1024 * 1024,
+                        kind: RemnantKind::Data,
+                        confidence: RemnantConfidence::High,
+                        reason:
+                            "Reverse-DNS bundle identifier with no matching installed application"
+                                .to_string(),
+                        selected_by_default: true,
+                    },
+                    OrphanedAppEntry {
+                        id: "orphan:legacy-notes".to_string(),
+                        app_guess: "LegacyNotes".to_string(),
+                        path: self.paths.home.join(".config/legacy-notes"),
+                        size_bytes: 24 * 1024 * 1024,
+                        kind: RemnantKind::Config,
+                        confidence: RemnantConfidence::Medium,
+                        reason:
+                            "Standalone application folder with no matching installed application"
+                                .to_string(),
+                        selected_by_default: false,
+                    },
+                ];
+                RealCoreBackend::emit(&events, CoreEvent::OrphanedAppDataReady(entries)).await;
+                Ok(())
+            }
+            CoreCommand::ScanOutdatedPackages => {
+                let report = OutdatedReport {
+                    packages: vec![
+                        OutdatedPackage {
+                            manager: "brew".to_string(),
+                            name: "ripgrep".to_string(),
+                            current_version: "14.1.0".to_string(),
+                            latest_version: "14.1.1".to_string(),
+                            update_command: "brew upgrade ripgrep".to_string(),
+                        },
+                        OutdatedPackage {
+                            manager: "pacman".to_string(),
+                            name: "neovim".to_string(),
+                            current_version: "0.10.2-1".to_string(),
+                            latest_version: "0.10.4-1".to_string(),
+                            update_command: "pacman -Syu neovim".to_string(),
+                        },
+                    ],
+                    checked_managers: vec!["brew".to_string(), "pacman".to_string()],
+                    duration_ms: 42,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::OutdatedPackagesReady(report)).await;
+                Ok(())
+            }
+            CoreCommand::SampleHardwareHealth => {
+                let snapshot = HardwareHealthSnapshot {
+                    battery: Some(BatteryHealth {
+                        present: true,
+                        percent: Some(86.0),
+                        charging: false,
+                        cycle_count: Some(142),
+                        max_capacity_percent: Some(94.5),
+                        detail: "86% (discharging), health 94.5%, 142 cycles".to_string(),
+                    }),
+                    smart_disks: vec![DiskSmartHealth {
+                        device: "/dev/nvme0n1".to_string(),
+                        model: Some("Samsung SSD 990 PRO 2TB".to_string()),
+                        wear_percent_used: Some(3),
+                        temperature_celsius: Some(38.0),
+                        power_on_hours: Some(1240),
+                        data_units_written_tb: Some(18.4),
+                        healthy: Some(true),
+                        detail: "Healthy (3% wear, 38°C, 1240h)".to_string(),
+                    }],
+                };
+                RealCoreBackend::emit(&events, CoreEvent::HardwareHealthReady(snapshot)).await;
+                Ok(())
+            }
+            CoreCommand::SampleProcessNetwork { top } => {
+                let mut summaries = vec![
+                    ProcessSocketSummary {
+                        pid: 4100,
+                        process_name: "firefox".to_string(),
+                        tcp_established: 14,
+                        tcp_listen: 0,
+                        udp_sockets: 3,
+                        local_ports: vec![45100, 45102],
+                        remote_endpoints: vec![
+                            "93.184.216.34:443".to_string(),
+                            "140.82.121.4:443".to_string(),
+                        ],
+                    },
+                    ProcessSocketSummary {
+                        pid: 4220,
+                        process_name: "node".to_string(),
+                        tcp_established: 2,
+                        tcp_listen: 1,
+                        udp_sockets: 0,
+                        local_ports: vec![3000],
+                        remote_endpoints: vec!["127.0.0.1:5432".to_string()],
+                    },
+                ];
+                summaries.truncate(top);
+                RealCoreBackend::emit(&events, CoreEvent::ProcessNetworkReady(summaries)).await;
                 Ok(())
             }
             CoreCommand::ScanOptimizations => {

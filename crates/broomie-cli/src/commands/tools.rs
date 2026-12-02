@@ -1,7 +1,9 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use broomie_core::analyzer::{AppRemnant, ConfigReference, InstalledApp, StartupEntry};
+use broomie_core::analyzer::{
+    AppRemnant, ConfigReference, InstalledApp, OrphanedAppEntry, RemnantConfidence, StartupEntry,
+};
 use broomie_core::{CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode};
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
@@ -120,6 +122,34 @@ pub async fn run_uninstall(
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    if args.orphans {
+        let events = run_command(backend, CoreCommand::ScanOrphanedAppData).await?;
+        let mut entries = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::OrphanedAppDataReady(entries) => Some(entries),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit OrphanedAppDataReady event"))?;
+
+        if let Some(ref filter) = args.app {
+            let needle = filter.to_ascii_lowercase();
+            entries.retain(|e| {
+                e.app_guess.to_ascii_lowercase().contains(&needle)
+                    || e.id.to_ascii_lowercase().contains(&needle)
+                    || e.path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            });
+        }
+
+        if args.json {
+            return write_json(out, &entries);
+        }
+        return write_orphaned_app_data_human(out, &entries);
+    }
+
     let Some(app_identifier) = args.app else {
         let events =
             run_command(backend, CoreCommand::FindAppRemnants { app_filter: None }).await?;
@@ -145,10 +175,11 @@ pub async fn run_uninstall(
     };
 
     if mode != DeletionMode::DryRun && !args.yes {
-        let scope = if args.remnants_only {
-            "remnants only"
-        } else {
-            "application and remnants"
+        let scope = match (args.remnants_only, args.keep_data) {
+            (true, true) => "remnants only, keeping personal data",
+            (true, false) => "remnants only",
+            (false, true) => "application and remnants, keeping personal data",
+            (false, false) => "application and remnants",
         };
         let prompt = format!("Proceed to uninstall '{app_identifier}' ({scope})?");
         if !confirm.confirm_destructive(&prompt, mode)? {
@@ -162,6 +193,7 @@ pub async fn run_uninstall(
             app_identifier,
             remnants_only: args.remnants_only,
             mode,
+            keep_data: args.keep_data,
         },
     )
     .await?;
@@ -333,6 +365,56 @@ fn write_uninstaller_list_human(
             )
             .into_diagnostic()?;
         }
+    }
+
+    Ok(())
+}
+
+fn format_confidence_tag(confidence: RemnantConfidence) -> &'static str {
+    match confidence {
+        RemnantConfidence::High => "[High]",
+        RemnantConfidence::Medium => "[Medium]",
+        RemnantConfidence::Low => "[Low]",
+    }
+}
+
+fn write_orphaned_app_data_human(
+    out: &mut dyn Write,
+    entries: &[OrphanedAppEntry],
+) -> miette::Result<()> {
+    let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
+    writeln!(
+        out,
+        "== Orphaned App Data ({}, total: {}) ==",
+        entries.len(),
+        format_bytes(total_bytes)
+    )
+    .into_diagnostic()?;
+
+    if entries.is_empty() {
+        writeln!(out, "(no orphaned app data detected)").into_diagnostic()?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "{:<10} {:<20} {:<12} {:>10}  {:<36}  REASON",
+        "CONFIDENCE", "APP", "KIND", "SIZE", "PATH"
+    )
+    .into_diagnostic()?;
+
+    for entry in entries {
+        writeln!(
+            out,
+            "{:<10} {:<20} {:<12} {:>10}  {:<36}  {}",
+            format_confidence_tag(entry.confidence),
+            truncate(&entry.app_guess, 20),
+            format!("{:?}", entry.kind),
+            format_bytes(entry.size_bytes),
+            truncate(&entry.path.display().to_string(), 36),
+            entry.reason
+        )
+        .into_diagnostic()?;
     }
 
     Ok(())

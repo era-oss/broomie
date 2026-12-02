@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use broomie_core::cleaners::CleanItem;
-use broomie_core::monitor::{AgentState, HealthGrade, SystemHealthScore};
+use broomie_core::monitor::{
+    AgentState, HardwareHealthSnapshot, HealthGrade, ProcessSocketSummary, SystemHealthScore,
+};
 use broomie_core::platform::{ElevationCredential, ElevationPassword};
 use broomie_core::{
     CoreBackend, CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, OptimizationAction,
@@ -125,6 +127,18 @@ fn apply_refresh_snapshot(gui: &mut GuiState, snapshot: GuiState, is_latest: boo
     }
     if snapshot.last_uninstall_refs.is_some() {
         gui.last_uninstall_refs = snapshot.last_uninstall_refs;
+    }
+    if snapshot.hardware_health.is_some() {
+        gui.hardware_health = snapshot.hardware_health;
+    }
+    if !snapshot.process_network.is_empty() || snapshot.section == GuiSection::Monitor {
+        gui.process_network = snapshot.process_network;
+    }
+    if !snapshot.orphaned_app_data.is_empty() {
+        gui.orphaned_app_data = snapshot.orphaned_app_data;
+    }
+    if snapshot.outdated_report.is_some() {
+        gui.outdated_report = snapshot.outdated_report;
     }
     let present_large: std::collections::BTreeSet<PathBuf> =
         gui.large_files.iter().map(|e| e.path.clone()).collect();
@@ -2443,13 +2457,221 @@ fn render_monitor(state: &GuiState, t: Theme) -> El {
         );
     }
 
+    let hardware_card = state
+        .hardware_health
+        .as_ref()
+        .and_then(|hw| render_hardware_health_card(hw, t));
+    let net_procs_card = render_process_network_card(&state.process_network, t);
+
     col()
         .gap(12.0)
         .children(health_card)
+        .children(hardware_card)
         .child(top_row)
         .child(temps_card)
         .child(disks_col)
         .child(procs_col)
+        .children(net_procs_card)
+}
+
+fn render_hardware_health_card(hw: &HardwareHealthSnapshot, t: Theme) -> Option<El> {
+    if hw.battery.is_none() && hw.smart_disks.is_empty() {
+        return None;
+    }
+
+    let mut summary_parts = Vec::new();
+    let battery_row = hw.battery.as_ref().map(|battery| {
+        let detail = if !battery.detail.is_empty() {
+            battery.detail.clone()
+        } else if !battery.present {
+            "Not present".to_string()
+        } else {
+            let pct = battery
+                .percent
+                .map(|p| format!("{p:.0}%"))
+                .unwrap_or_else(|| "n/a".to_string());
+            let cap = battery
+                .max_capacity_percent
+                .map(|c| format!(", health {c:.1}%"))
+                .unwrap_or_default();
+            let cycles = battery
+                .cycle_count
+                .map(|c| format!(", {c} cycles"))
+                .unwrap_or_default();
+            format!("{pct}{cap}{cycles}")
+        };
+        let line = format!("Battery: {detail}");
+        summary_parts.push(line.clone());
+        col()
+            .key("monitor-hardware-battery")
+            .role("listitem")
+            .label(line.clone())
+            .w_full()
+            .padding(8.0)
+            .radius(radius::SM)
+            .fill(t.bg)
+            .border(1.0, t.card_border)
+            .child(
+                text(line)
+                    .key("monitor-hardware-battery-text")
+                    .font(type_::LABEL)
+                    .color(t.text),
+            )
+    });
+
+    let smart_rows: Vec<El> = hw
+        .smart_disks
+        .iter()
+        .enumerate()
+        .map(|(idx, disk)| {
+            let model = disk
+                .model
+                .as_deref()
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default();
+            let tbw = disk
+                .data_units_written_tb
+                .map(|tb| format!(" • {tb:.1} TB written"))
+                .unwrap_or_default();
+            let status = if !disk.detail.is_empty() {
+                disk.detail.clone()
+            } else {
+                match disk.healthy {
+                    Some(true) => "Healthy".to_string(),
+                    Some(false) => "Failing".to_string(),
+                    None => "Unknown".to_string(),
+                }
+            };
+            let line = format!("SMART {}{model}: {status}{tbw}", disk.device);
+            summary_parts.push(line.clone());
+            col()
+                .key(format!("monitor-smart-disk-{idx}"))
+                .role("listitem")
+                .label(line.clone())
+                .w_full()
+                .padding(8.0)
+                .radius(radius::SM)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .child(
+                    text(line)
+                        .key(format!("monitor-smart-disk-{idx}-text"))
+                        .font(type_::LABEL)
+                        .color(t.text),
+                )
+        })
+        .collect();
+
+    let label = format!("Hardware Health: {}", summary_parts.join(" | "));
+    Some(
+        col()
+            .key("monitor-hardware-health")
+            .role("region")
+            .label(label)
+            .w_full()
+            .padding(12.0)
+            .gap(6.0)
+            .radius(radius::MD)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .child(
+                text("Hardware Health")
+                    .key("monitor-hardware-health-title")
+                    .font(type_::SECTION)
+                    .color(t.text),
+            )
+            .children(battery_row)
+            .children(smart_rows),
+    )
+}
+
+fn render_process_network_card(summaries: &[ProcessSocketSummary], t: Theme) -> Option<El> {
+    if summaries.is_empty() {
+        return None;
+    }
+
+    let rows: Vec<El> = summaries
+        .iter()
+        .enumerate()
+        .map(|(idx, proc_net)| {
+            let ports = if proc_net.local_ports.is_empty() {
+                String::new()
+            } else {
+                let list: Vec<String> = proc_net
+                    .local_ports
+                    .iter()
+                    .take(4)
+                    .map(u16::to_string)
+                    .collect();
+                let extra = proc_net.local_ports.len().saturating_sub(4);
+                if extra > 0 {
+                    format!(" • ports {} (+{extra})", list.join(", "))
+                } else {
+                    format!(" • ports {}", list.join(", "))
+                }
+            };
+            let remotes = if proc_net.remote_endpoints.is_empty() {
+                String::new()
+            } else {
+                let list: Vec<&str> = proc_net
+                    .remote_endpoints
+                    .iter()
+                    .take(2)
+                    .map(String::as_str)
+                    .collect();
+                let extra = proc_net.remote_endpoints.len().saturating_sub(2);
+                if extra > 0 {
+                    format!(" • -> {} (+{extra})", list.join(", "))
+                } else {
+                    format!(" • -> {}", list.join(", "))
+                }
+            };
+            let line = format!(
+                "PID {} • {} — TCP {} est / {} listen • UDP {}{ports}{remotes}",
+                proc_net.pid,
+                proc_net.process_name,
+                proc_net.tcp_established,
+                proc_net.tcp_listen,
+                proc_net.udp_sockets
+            );
+            col()
+                .key(format!("net-proc-{idx}"))
+                .role("listitem")
+                .label(line.clone())
+                .w_full()
+                .padding(8.0)
+                .radius(radius::SM)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .child(
+                    text(line)
+                        .key(format!("net-proc-{idx}-text"))
+                        .font(type_::LABEL)
+                        .color(t.text),
+                )
+        })
+        .collect();
+
+    let label = format!("Active Network Processes: {} process(es)", summaries.len());
+    Some(
+        col()
+            .key("monitor-process-network")
+            .role("region")
+            .label(label)
+            .w_full()
+            .padding(12.0)
+            .gap(6.0)
+            .radius(radius::MD)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .child(
+                text("Active Network Processes")
+                    .key("monitor-process-network-title")
+                    .font(type_::SECTION)
+                    .color(t.text),
+            )
+            .children(rows),
+    )
 }
 
 fn render_agents(state: &GuiState, t: Theme) -> El {
@@ -4158,5 +4380,68 @@ mod tests {
             .expect("last_smart_care_result preserved");
         assert_eq!(preserved_result.clean_summary.freed_bytes, 128 * 1024);
         assert_eq!(preserved_result.skipped_non_safe_or_elevated, 2);
+    }
+
+    #[test]
+    fn refresh_snapshot_preserves_m2_hardware_network_orphaned_and_outdated() {
+        let backend = broomie_core::MockCoreBackend::new();
+        let mut gui = GuiState::from_backend(&backend);
+        let hw = HardwareHealthSnapshot {
+            battery: None,
+            smart_disks: vec![broomie_core::monitor::DiskSmartHealth {
+                device: "/dev/nvme0n1".to_string(),
+                model: Some("Test NVMe".to_string()),
+                wear_percent_used: Some(4),
+                temperature_celsius: Some(36.0),
+                power_on_hours: Some(100),
+                data_units_written_tb: Some(1.5),
+                healthy: Some(true),
+                detail: "Healthy (4% wear)".to_string(),
+            }],
+        };
+        let net = vec![ProcessSocketSummary {
+            pid: 9001,
+            process_name: "curl".to_string(),
+            tcp_established: 1,
+            tcp_listen: 0,
+            udp_sockets: 0,
+            local_ports: vec![50100],
+            remote_endpoints: vec!["1.1.1.1:443".to_string()],
+        }];
+        let orphans = vec![broomie_core::analyzer::OrphanedAppEntry {
+            id: "orphan:test".to_string(),
+            app_guess: "GhostApp".to_string(),
+            path: PathBuf::from("/tmp/ghost"),
+            size_bytes: 1024,
+            kind: broomie_core::analyzer::RemnantKind::Config,
+            confidence: broomie_core::analyzer::RemnantConfidence::High,
+            reason: "No installed match".to_string(),
+            selected_by_default: true,
+        }];
+        let outdated = broomie_core::analyzer::OutdatedReport {
+            packages: vec![broomie_core::analyzer::OutdatedPackage {
+                manager: "brew".to_string(),
+                name: "fd".to_string(),
+                current_version: "10.0.0".to_string(),
+                latest_version: "10.2.0".to_string(),
+                update_command: "brew upgrade fd".to_string(),
+            }],
+            checked_managers: vec!["brew".to_string()],
+            duration_ms: 15,
+        };
+
+        gui.apply_event(CoreEvent::HardwareHealthReady(hw));
+        gui.apply_event(CoreEvent::ProcessNetworkReady(net));
+        gui.apply_event(CoreEvent::OrphanedAppDataReady(orphans));
+        gui.apply_event(CoreEvent::OutdatedPackagesReady(outdated));
+
+        let mut unrelated_snapshot = GuiState::from_backend(&backend);
+        unrelated_snapshot.section = GuiSection::Optimize;
+        apply_refresh_snapshot(&mut gui, unrelated_snapshot, true);
+
+        assert!(gui.hardware_health.is_some());
+        assert_eq!(gui.process_network.len(), 1);
+        assert_eq!(gui.orphaned_app_data.len(), 1);
+        assert!(gui.outdated_report.is_some());
     }
 }

@@ -3,11 +3,13 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use broomie_analyzer::{
     AppRemnant, ConfigReference, DiskTreeNode, DuplicateReport, HiddenSpaceInsight,
-    HygieneScanReport, InstalledApp, LargeFileEntry, LargeOldFilter, StartupEntry,
+    HygieneScanReport, InstalledApp, LargeFileEntry, LargeOldFilter, OrphanedAppEntry,
+    OutdatedReport, StartupEntry,
 };
 use broomie_cleaners::{CleanItem, ScanFilter};
 use broomie_monitor::{
-    AgentTreeSnapshot, JunkReport, ReapAction, ReapReport, ResourceSnapshot, TimerStatus,
+    AgentTreeSnapshot, HardwareHealthSnapshot, JunkReport, ProcessSocketSummary, ReapAction,
+    ReapReport, ResourceSnapshot, TimerStatus,
 };
 use broomie_platform::{ElevationCredential, PlatformProfile, StandardPaths};
 use broomie_storage::AuditRecord;
@@ -128,6 +130,14 @@ pub enum CoreCommand {
         app_identifier: String,
         remnants_only: bool,
         mode: DeletionMode,
+        #[serde(default)]
+        keep_data: bool,
+    },
+    ScanOrphanedAppData,
+    ScanOutdatedPackages,
+    SampleHardwareHealth,
+    SampleProcessNetwork {
+        top: usize,
     },
     ScanOptimizations,
     ApplyOptimization {
@@ -197,6 +207,10 @@ pub enum CoreEvent {
         refs: Vec<ConfigReference>,
         official_warning: Option<String>,
     },
+    OrphanedAppDataReady(Vec<OrphanedAppEntry>),
+    OutdatedPackagesReady(OutdatedReport),
+    HardwareHealthReady(HardwareHealthSnapshot),
+    ProcessNetworkReady(Vec<ProcessSocketSummary>),
     OptimizationsReady(OptimizationReport),
     OptimizationApplied(OptimizationApplyResult),
     SmartCareReady(SmartCareReport),

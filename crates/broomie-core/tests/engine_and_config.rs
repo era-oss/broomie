@@ -293,6 +293,7 @@ async fn mock_core_backend_executes_all_commands() {
             app_identifier: "old-editor".to_string(),
             remnants_only: true,
             mode: DeletionMode::DryRun,
+            keep_data: false,
         },
     )
     .await;
@@ -602,6 +603,7 @@ async fn real_core_backend_isolated_end_to_end_flows() {
             app_identifier: "GhostApp".to_string(),
             remnants_only: true,
             mode: DeletionMode::DryRun,
+            keep_data: false,
         },
     )
     .await;
@@ -621,6 +623,7 @@ async fn real_core_backend_isolated_end_to_end_flows() {
             app_identifier: "GhostApp".to_string(),
             remnants_only: true,
             mode: DeletionMode::Permanent,
+            keep_data: false,
         },
     )
     .await;
@@ -1170,6 +1173,7 @@ async fn hidden_space_insights_and_uninstaller_edr_guard_and_config_refs() {
             app_identifier: "CrowdStrike Falcon".to_string(),
             remnants_only: false,
             mode: DeletionMode::Permanent,
+            keep_data: false,
         },
     )
     .await;
@@ -1218,6 +1222,7 @@ async fn hidden_space_insights_and_uninstaller_edr_guard_and_config_refs() {
             app_identifier: "legacy-tool".to_string(),
             remnants_only: true,
             mode: DeletionMode::Permanent,
+            keep_data: false,
         },
     )
     .await;
@@ -1243,6 +1248,7 @@ async fn hidden_space_insights_and_uninstaller_edr_guard_and_config_refs() {
             app_identifier: "com.crowdstrike.falcon".to_string(),
             remnants_only: false,
             mode: DeletionMode::Trash,
+            keep_data: false,
         },
     )
     .await;

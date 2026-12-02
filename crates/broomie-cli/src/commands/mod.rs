@@ -7,6 +7,7 @@ pub mod optimize;
 pub mod radar;
 pub mod scan_clean;
 pub mod slim;
+pub mod status;
 pub mod tools;
 pub mod touchid;
 
@@ -449,6 +450,9 @@ pub async fn execute_cli_with_policies(
         Some(Commands::Radar(args)) => radar::run_radar(args, &backend, out).await,
         Some(Commands::Startup(args)) => tools::run_startup(args, &backend, out).await,
         Some(Commands::Uninstall(args)) => tools::run_uninstall(args, &backend, confirm, out).await,
+        Some(Commands::Status(args)) => status::run_status(args, &backend, out).await,
+        Some(Commands::Update(args)) => status::run_update(args, &backend, out).await,
+        Some(Commands::Outdated(args)) => status::run_outdated(args, &backend, out).await,
         Some(Commands::Optimize(args)) => {
             optimize::run(args, &backend, confirm, password, out).await
         }

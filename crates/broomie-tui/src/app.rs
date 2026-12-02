@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use broomie_core::analyzer::{
     AppRemnant, ConfigReference, DiskTreeNode, DuplicateGroup, DuplicateReport, HiddenSpaceInsight,
-    HygieneScanReport, InstalledApp, LargeFileEntry, LargeOldFilter, StartupEntry,
-    official_uninstaller_warning,
+    HygieneScanReport, InstalledApp, LargeFileEntry, LargeOldFilter, OrphanedAppEntry,
+    OutdatedReport, StartupEntry, official_uninstaller_warning,
 };
 use broomie_core::cleaners::dev::docker::{
     DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
@@ -18,8 +18,9 @@ use broomie_core::cleaners::{
     CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel, ScanFilter,
 };
 use broomie_core::monitor::{
-    AgentNode, AgentState, AgentTreeSnapshot, JunkReport, ReapAction, ReapReport, ResourceSnapshot,
-    SystemHealthScore, TimerStatus, TopProcessEntry,
+    AgentNode, AgentState, AgentTreeSnapshot, HardwareHealthSnapshot, JunkReport,
+    ProcessSocketSummary, ReapAction, ReapReport, ResourceSnapshot, SystemHealthScore, TimerStatus,
+    TopProcessEntry, compute_health_score_with_hardware,
 };
 use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, PlatformProfile,
@@ -635,6 +636,8 @@ enum BusyOp {
     AuditLogs,
     DiagnosticLogs,
     ToolsApps,
+    ToolsOrphans,
+    ToolsOutdated,
     ToolsStartup,
     Optimizations,
     ApplyOptimization,
@@ -673,6 +676,8 @@ pub struct AppState {
     pub help_scroll: u16,
 
     pub resources: Option<ResourceSnapshot>,
+    pub hardware_health: Option<HardwareHealthSnapshot>,
+    pub process_network: Vec<ProcessSocketSummary>,
     pub cpu_history: Vec<u64>,
     pub net_rx_history: Vec<u64>,
     pub net_tx_history: Vec<u64>,
@@ -719,6 +724,8 @@ pub struct AppState {
 
     pub installed_apps: Vec<InstalledApp>,
     pub app_remnants: Vec<AppRemnant>,
+    pub orphaned_app_data: Vec<OrphanedAppEntry>,
+    pub outdated_report: Option<OutdatedReport>,
     pub last_uninstall_refs: Option<(String, Vec<ConfigReference>, Option<String>)>,
     pub startup_entries: Vec<StartupEntry>,
     pub optimizations: Option<OptimizationReport>,
@@ -799,6 +806,8 @@ impl AppState {
             show_help: false,
             help_scroll: 0,
             resources: None,
+            hardware_health: None,
+            process_network: Vec::new(),
             cpu_history: Vec::new(),
             net_rx_history: Vec::new(),
             net_tx_history: Vec::new(),
@@ -840,6 +849,8 @@ impl AppState {
             radar_selected: 0,
             installed_apps: Vec::new(),
             app_remnants: Vec::new(),
+            orphaned_app_data: Vec::new(),
+            outdated_report: None,
             last_uninstall_refs: None,
             startup_entries: Vec::new(),
             optimizations: None,
@@ -1544,7 +1555,11 @@ impl AppState {
             .as_ref()
             .map(|a| a.zombie_count + a.orphan_count + a.runaway_count)
             .unwrap_or(0);
-        Some(res.health_score(anomalies))
+        Some(compute_health_score_with_hardware(
+            res,
+            anomalies,
+            self.hardware_health.as_ref(),
+        ))
     }
 
     /// Returns optimization recommendations filtered by the active inline search query.
@@ -2355,6 +2370,20 @@ impl AppState {
                     self.push_toast(StatusLevel::Success, "hygiene", msg);
                 }
             }
+            CoreEvent::OrphanedAppDataReady(entries) => {
+                self.finish_busy(BusyOp::ToolsOrphans);
+                self.orphaned_app_data = entries;
+            }
+            CoreEvent::OutdatedPackagesReady(report) => {
+                self.finish_busy(BusyOp::ToolsOutdated);
+                self.outdated_report = Some(report);
+            }
+            CoreEvent::HardwareHealthReady(snapshot) => {
+                self.hardware_health = Some(snapshot);
+            }
+            CoreEvent::ProcessNetworkReady(summaries) => {
+                self.process_network = summaries;
+            }
             CoreEvent::ConfigUpdated(cfg) => {
                 self.theme_kind = cfg.theme;
                 self.language = cfg.lang;
@@ -2579,6 +2608,7 @@ impl AppState {
                                 app_identifier: identifier,
                                 remnants_only,
                                 mode: DeletionMode::Trash,
+                                keep_data: false,
                             }));
                         }
                         ConfirmAction::ApplyOptimization(rec) => {
@@ -3235,7 +3265,11 @@ impl AppState {
                 eff
             }
             TabId::Monitor => {
-                vec![TuiEffect::DispatchCore(CoreCommand::SampleResources)]
+                vec![
+                    TuiEffect::DispatchCore(CoreCommand::SampleResources),
+                    TuiEffect::DispatchCore(CoreCommand::SampleHardwareHealth),
+                    TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork { top: 10 }),
+                ]
             }
             TabId::Cleaner => {
                 if !self.cleaner_scanned {
@@ -3279,10 +3313,14 @@ impl AppState {
             }
             TabId::Tools => {
                 self.start_busy(BusyOp::ToolsApps, None);
+                self.start_busy(BusyOp::ToolsOrphans, None);
+                self.start_busy(BusyOp::ToolsOutdated, None);
                 self.start_busy(BusyOp::ToolsStartup, None);
                 self.start_busy(BusyOp::Optimizations, None);
                 vec![
                     TuiEffect::DispatchCore(CoreCommand::FindAppRemnants { app_filter: None }),
+                    TuiEffect::DispatchCore(CoreCommand::ScanOrphanedAppData),
+                    TuiEffect::DispatchCore(CoreCommand::ScanOutdatedPackages),
                     TuiEffect::DispatchCore(CoreCommand::ListStartup),
                     TuiEffect::DispatchCore(CoreCommand::ScanOptimizations),
                 ]
@@ -3365,7 +3403,11 @@ impl AppState {
                 ));
                 effects
             }
-            TabId::Monitor => vec![TuiEffect::DispatchCore(CoreCommand::SampleResources)],
+            TabId::Monitor => vec![
+                TuiEffect::DispatchCore(CoreCommand::SampleResources),
+                TuiEffect::DispatchCore(CoreCommand::SampleHardwareHealth),
+                TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork { top: 10 }),
+            ],
             TabId::Agents => {
                 self.start_busy(BusyOp::AgentsScan, Some(scan_label));
                 vec![TuiEffect::DispatchCore(CoreCommand::ScanAgents)]
@@ -3384,10 +3426,14 @@ impl AppState {
                     vec![TuiEffect::DispatchCore(CoreCommand::ScanOptimizations)]
                 } else {
                     self.start_busy(BusyOp::ToolsApps, Some(scan_label.clone()));
+                    self.start_busy(BusyOp::ToolsOrphans, Some(scan_label.clone()));
+                    self.start_busy(BusyOp::ToolsOutdated, Some(scan_label.clone()));
                     self.start_busy(BusyOp::ToolsStartup, Some(scan_label.clone()));
                     self.start_busy(BusyOp::Optimizations, Some(scan_label));
                     vec![
                         TuiEffect::DispatchCore(CoreCommand::FindAppRemnants { app_filter: None }),
+                        TuiEffect::DispatchCore(CoreCommand::ScanOrphanedAppData),
+                        TuiEffect::DispatchCore(CoreCommand::ScanOutdatedPackages),
                         TuiEffect::DispatchCore(CoreCommand::ListStartup),
                         TuiEffect::DispatchCore(CoreCommand::ScanOptimizations),
                     ]
@@ -4930,6 +4976,8 @@ pub async fn suspend_for_elevation(
 enum TaskKind {
     DetectPlatform,
     Resources,
+    HardwareHealth,
+    ProcessNetwork,
     CleanerScan,
     Clean,
     ElevatedAudit,
@@ -4945,6 +4993,8 @@ enum TaskKind {
     AuditLogs,
     DiagnosticLogs,
     ToolsApps,
+    ToolsOrphans,
+    ToolsOutdated,
     ToolsStartup,
     Uninstall,
     StartupToggle,
@@ -4957,7 +5007,12 @@ impl TaskKind {
     fn from_command(cmd: &CoreCommand) -> Self {
         match cmd {
             CoreCommand::DetectPlatform => Self::DetectPlatform,
+            CoreCommand::FindAppRemnants { .. } | CoreCommand::ListInstalledApps => Self::ToolsApps,
+            CoreCommand::ScanOrphanedAppData => Self::ToolsOrphans,
+            CoreCommand::ScanOutdatedPackages => Self::ToolsOutdated,
             CoreCommand::SampleResources => Self::Resources,
+            CoreCommand::SampleHardwareHealth => Self::HardwareHealth,
+            CoreCommand::SampleProcessNetwork { .. } => Self::ProcessNetwork,
             CoreCommand::ScanCleaners { .. } => Self::CleanerScan,
             CoreCommand::CleanItems { .. } | CoreCommand::CleanItemsElevated { .. } => Self::Clean,
             CoreCommand::RecordElevatedAudit { .. } => Self::ElevatedAudit,
@@ -4974,7 +5029,6 @@ impl TaskKind {
             }
             CoreCommand::ListAuditLogs { .. } => Self::AuditLogs,
             CoreCommand::ListDiagnosticLogs { .. } => Self::DiagnosticLogs,
-            CoreCommand::FindAppRemnants { .. } | CoreCommand::ListInstalledApps => Self::ToolsApps,
             CoreCommand::ListStartup => Self::ToolsStartup,
             CoreCommand::UninstallApp { .. } => Self::Uninstall,
             CoreCommand::SetStartupEnabled { .. } => Self::StartupToggle,
@@ -4991,7 +5045,9 @@ impl TaskKind {
     fn is_cancellable_scan(self) -> bool {
         matches!(
             self,
-            Self::CleanerScan
+            Self::HardwareHealth
+                | Self::ProcessNetwork
+                | Self::CleanerScan
                 | Self::DiskTree
                 | Self::HiddenSpaceInsights
                 | Self::DiskLargeOld
@@ -5000,6 +5056,8 @@ impl TaskKind {
                 | Self::JunkReport
                 | Self::AuditLogs
                 | Self::ToolsApps
+                | Self::ToolsOrphans
+                | Self::ToolsOutdated
                 | Self::ToolsStartup
                 | Self::ScanOptimizations
         )
@@ -5020,12 +5078,16 @@ impl TaskKind {
             Self::AuditLogs => Some(BusyOp::AuditLogs),
             Self::DiagnosticLogs => Some(BusyOp::DiagnosticLogs),
             Self::ToolsApps => Some(BusyOp::ToolsApps),
+            Self::ToolsOrphans => Some(BusyOp::ToolsOrphans),
+            Self::ToolsOutdated => Some(BusyOp::ToolsOutdated),
             Self::ToolsStartup => Some(BusyOp::ToolsStartup),
             Self::Uninstall => Some(BusyOp::Uninstall),
             Self::ScanOptimizations => Some(BusyOp::Optimizations),
             Self::ApplyOptimization => Some(BusyOp::ApplyOptimization),
             Self::DetectPlatform
             | Self::Resources
+            | Self::HardwareHealth
+            | Self::ProcessNetwork
             | Self::HiddenSpaceInsights
             | Self::ElevatedAudit
             | Self::StartupToggle

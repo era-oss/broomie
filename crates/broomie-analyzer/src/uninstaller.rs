@@ -101,6 +101,66 @@ pub struct ConfigReference {
     pub matched_token: String,
 }
 
+/// Confidence level assigned to an orphaned application data entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RemnantConfidence {
+    /// Ambiguous, short, or vendor-umbrella folder.
+    Low,
+    /// Standalone app-named folder with no matching installed app.
+    Medium,
+    /// Reverse-DNS bundle ID or stale (>30 days) uninstalled app folder with no installed match/sibling.
+    High,
+}
+
+/// Orphaned application data directory, file, or registry/service leftover with confidence scoring.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanedAppEntry {
+    /// Stable deterministic identifier for this orphaned entry.
+    pub id: String,
+    /// Best-effort inferred application name or identifier.
+    pub app_guess: String,
+    /// Path (or registry/service target path) of the orphaned entry.
+    pub path: PathBuf,
+    /// Recursive size in bytes (0 for registry/service metadata entries).
+    pub size_bytes: u64,
+    /// Category of the remnant location.
+    pub kind: RemnantKind,
+    /// Confidence that this entry belongs to an uninstalled application.
+    pub confidence: RemnantConfidence,
+    /// Human-readable explanation for the confidence score.
+    pub reason: String,
+    /// Whether this entry should be pre-selected (`true` ONLY for `High` confidence).
+    pub selected_by_default: bool,
+}
+
+/// Kind of Windows installed/service/task entry parsed for orphan detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WindowsEntryKind {
+    /// Registry `Uninstall` key entry.
+    UninstallKey,
+    /// Windows Service registry entry.
+    Service,
+    /// Windows Scheduled Task entry.
+    ScheduledTask,
+}
+
+/// Parsed Windows Uninstall registry key, Service, or Scheduled Task metadata entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsUninstallEntry {
+    /// Registry key path or task/service identifier.
+    pub registry_key: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Optional `InstallLocation` directory path.
+    pub install_location: Option<PathBuf>,
+    /// Primary executable path (from `DisplayIcon`, `ImagePath`, `ExecutablePath`, or `UninstallString`).
+    pub executable_path: Option<PathBuf>,
+    /// Raw `UninstallString` or command string if present.
+    pub uninstall_string: Option<String>,
+    /// Entry classification (`UninstallKey`, `Service`, or `ScheduledTask`).
+    pub kind: WindowsEntryKind,
+}
+
 /// Lists installed applications on the host platform.
 pub fn list_installed_apps(
     profile: &PlatformProfile,
@@ -1872,4 +1932,1553 @@ pub fn find_app_remnants(
     });
 
     Ok(remnants)
+}
+
+const ORPHAN_ALLOWLIST_EXACT: &[&str] = &[
+    // Self & OS/XDG infrastructure
+    "broomie",
+    "io.broomie.broomie",
+    "autostart",
+    "systemd",
+    "dbus",
+    "dbus-1",
+    "fontconfig",
+    "dconf",
+    "pulse",
+    "pipewire",
+    "wireplumber",
+    "gtk-2.0",
+    "gtk-3.0",
+    "gtk-4.0",
+    "qt5ct",
+    "qt6ct",
+    "menus",
+    "applications",
+    "icons",
+    "themes",
+    "mime",
+    "mimeapps.list",
+    "user-dirs.dirs",
+    "user-dirs.locale",
+    "xorg",
+    "wayland",
+    "mesa_shader_cache",
+    "mesa_shader_cache_sf",
+    "keyrings",
+    "gvfs",
+    "gvfs-metadata",
+    "xdg-desktop-portal",
+    "trash",
+    "recently-used.xbel",
+    "flatpak",
+    "snap",
+    "nix",
+    "nixpkgs",
+    "home-manager",
+    ".ds_store",
+    ".localized",
+    "localized",
+    ".globalpreferences",
+    "globalpreferences",
+    "pbs",
+    "loginwindow",
+    "byhost",
+    "crashreporter",
+    "diagnostics",
+    "mobilesync",
+    "mobilebackups",
+    // Desktop environments & compositors
+    "gnome",
+    "kde",
+    "kde.org",
+    "plasma",
+    "kwin",
+    "kdedefaults",
+    "xfce4",
+    "hypr",
+    "hyprland",
+    "omarchy",
+    "sway",
+    "waybar",
+    "i3",
+    // Shared OS & major umbrella vendors
+    "apple",
+    "microsoft",
+    "adobe",
+    "google",
+    "mozilla",
+    "canonical",
+    "redhat",
+    "archlinux",
+    "intel",
+    "nvidia",
+    "amd",
+    "vulkan",
+    "mesa",
+    // Toolchains, runtimes & core CLI tools
+    "git",
+    "ssh",
+    "gnupg",
+    "gpg",
+    "cargo",
+    "rustup",
+    "mise",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "nvm",
+    "fnm",
+    "node",
+    "nodejs",
+    "deno",
+    "go",
+    "golang",
+    "python",
+    "pip",
+    "pipx",
+    "uv",
+    "poetry",
+    "pyenv",
+    "conda",
+    "ruby",
+    "rbenv",
+    "rvm",
+    "gem",
+    "java",
+    "jdk",
+    "maven",
+    "gradle",
+    "dotnet",
+    "nuget",
+    "php",
+    "composer",
+    "docker",
+    "podman",
+    "containers",
+    "kubectl",
+    "helm",
+    "terraform",
+    "ansible",
+    "homebrew",
+    "brew",
+    "cmake",
+    "ccache",
+    "sccache",
+    "vim",
+    "nvim",
+    "neovim",
+    "emacs",
+    "tmux",
+    "zsh",
+    "bash",
+    "fish",
+    "starship",
+    // AI coding agents & editors
+    "claude",
+    "claude-code",
+    "codex",
+    "gemini",
+    "opencode",
+    "cursor",
+    "antigravity",
+];
+
+fn is_orphaned_data_allowlisted(raw_name: &str) -> bool {
+    if is_system_or_self_entry(raw_name) {
+        return true;
+    }
+    let lower = raw_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    let without_dot = lower.strip_prefix('.').unwrap_or(&lower);
+    let stem = strip_bundle_entry_suffix(without_dot).to_ascii_lowercase();
+
+    if ORPHAN_ALLOWLIST_EXACT.contains(&lower.as_str())
+        || ORPHAN_ALLOWLIST_EXACT.contains(&without_dot)
+        || ORPHAN_ALLOWLIST_EXACT.contains(&stem.as_str())
+    {
+        return true;
+    }
+
+    let prefix_check = |s: &str| {
+        s.starts_with("com.apple.")
+            || s.starts_with("group.com.apple.")
+            || s.contains(".com.apple.")
+            || s.starts_with("org.freedesktop.")
+            || s.starts_with("org.gnome.")
+            || s.starts_with("gnome-")
+            || s.starts_with("org.kde.")
+            || s.starts_with("kde-")
+            || s.starts_with("hypr")
+            || s.starts_with("omarchy")
+            || s.starts_with("systemd-")
+    };
+
+    prefix_check(&lower) || prefix_check(without_dot) || prefix_check(&stem)
+}
+
+fn strip_non_bundle_dot_suffix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for suffix in [
+        ".savedState",
+        ".savedstate",
+        ".binarycookies",
+        ".plist",
+        ".desktop",
+        ".exe",
+        ".bom",
+    ] {
+        if let Some(prefix) = trimmed.strip_suffix(suffix) {
+            return prefix;
+        }
+        if trimmed.len() > suffix.len() {
+            let split_at = trimmed.len() - suffix.len();
+            if trimmed.is_char_boundary(split_at)
+                && trimmed[split_at..].eq_ignore_ascii_case(suffix)
+            {
+                return &trimmed[..split_at];
+            }
+        }
+    }
+    trimmed
+}
+
+fn is_reverse_dns_bundle_id(raw_name: &str) -> bool {
+    let stripped = strip_non_bundle_dot_suffix(raw_name);
+    if stripped.is_empty()
+        || stripped.contains(' ')
+        || stripped.contains('/')
+        || stripped.contains('\\')
+    {
+        return false;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 3 {
+        return false;
+    }
+
+    // Handle macOS `group.com.vendor.app` or `<10-char TEAMID>.com.vendor.app`.
+    let is_team_prefix = parts[0].len() == 10
+        && parts[0].chars().all(|c| c.is_ascii_alphanumeric())
+        && parts.len() >= 4;
+    let core_parts = if parts[0] == "group" || is_team_prefix {
+        &parts[1..]
+    } else {
+        &parts[..]
+    };
+
+    if core_parts.len() < 3 {
+        return false;
+    }
+
+    let valid_tld = matches!(
+        core_parts[0],
+        "com"
+            | "org"
+            | "net"
+            | "io"
+            | "app"
+            | "dev"
+            | "me"
+            | "co"
+            | "ai"
+            | "sh"
+            | "so"
+            | "gg"
+            | "tv"
+            | "cc"
+            | "uk"
+            | "de"
+            | "fr"
+            | "jp"
+            | "cn"
+            | "au"
+            | "ca"
+            | "nl"
+            | "se"
+            | "ch"
+            | "ru"
+            | "edu"
+            | "gov"
+            | "mil"
+            | "local"
+            | "xyz"
+            | "tech"
+            | "info"
+    );
+
+    valid_tld
+        && core_parts.iter().all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+}
+
+fn is_low_confidence_folder_name(raw_name: &str) -> bool {
+    if is_reverse_dns_bundle_id(raw_name) {
+        return false;
+    }
+    let trimmed = raw_name.trim().trim_start_matches('.');
+    let stem = strip_bundle_entry_suffix(trimmed).to_ascii_lowercase();
+    if stem.is_empty() {
+        return true;
+    }
+
+    let alnum_len = stem.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+    if alnum_len <= 2 || stem.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+
+    // 2-segment domain-like namespace (e.g. `com.vendor` with no app segment).
+    let dot_parts: Vec<&str> = stem.split('.').filter(|s| !s.is_empty()).collect();
+    if dot_parts.len() == 2
+        && matches!(
+            dot_parts[0],
+            "com" | "org" | "net" | "io" | "app" | "dev" | "co"
+        )
+    {
+        return true;
+    }
+
+    // UUID-like directory names (e.g. `550e8400-e29b-41d4-a716-446655440000`).
+    if stem.len() >= 32
+        && stem.contains('-')
+        && stem.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return true;
+    }
+
+    const GENERIC_OR_VENDOR_WORDS: &[&str] = &[
+        "app",
+        "apps",
+        "tmp",
+        "temp",
+        "bin",
+        "lib",
+        "libs",
+        "doc",
+        "docs",
+        "dev",
+        "old",
+        "new",
+        "log",
+        "logs",
+        "cfg",
+        "conf",
+        "config",
+        "configs",
+        "dat",
+        "data",
+        "bak",
+        "backup",
+        "backups",
+        "cache",
+        "caches",
+        "state",
+        "misc",
+        "other",
+        "common",
+        "shared",
+        "default",
+        "profile",
+        "profiles",
+        "plugin",
+        "plugins",
+        "extension",
+        "extensions",
+        "addon",
+        "addons",
+        "script",
+        "scripts",
+        "asset",
+        "assets",
+        "resource",
+        "resources",
+        "media",
+        "store",
+        "storage",
+        "database",
+        "databases",
+        "session",
+        "sessions",
+        "crash",
+        "crashes",
+        "report",
+        "reports",
+        "update",
+        "updates",
+        "updater",
+        "installer",
+        "installers",
+        "helper",
+        "helpers",
+        "service",
+        "services",
+        "agent",
+        "agents",
+        "daemon",
+        "daemons",
+        "client",
+        "clients",
+        "server",
+        "servers",
+        "public",
+        "private",
+        "test",
+        "tests",
+        "staging",
+        "prod",
+        "sys",
+        "run",
+        "api",
+        "sdk",
+        "cli",
+        "gui",
+        "web",
+        "etc",
+        "var",
+        "usr",
+        "opt",
+        "src",
+        "out",
+        "files",
+        "work",
+        "stuff",
+        "unknown",
+        "untitled",
+        // Vendor-like umbrella words
+        "vendor",
+        "vendors",
+        "company",
+        "corporate",
+        "enterprise",
+        "software",
+        "studio",
+        "studios",
+        "labs",
+        "technologies",
+        "systems",
+        "solutions",
+        "interactive",
+        "digital",
+        "creative",
+        "electronics",
+        "electronicarts",
+        "jetbrains",
+        "autodesk",
+        "corel",
+        "oracle",
+        "vmware",
+        "parallels",
+        "citrix",
+        "intuit",
+        "atlassian",
+        "hashicorp",
+        "valve",
+    ];
+    if GENERIC_OR_VENDOR_WORDS.contains(&stem.as_str()) {
+        return true;
+    }
+
+    let words: Vec<&str> = stem
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if words.len() >= 2
+        && let Some(&last) = words.last()
+        && matches!(
+            last,
+            "inc"
+                | "llc"
+                | "ltd"
+                | "corp"
+                | "gmbh"
+                | "software"
+                | "studios"
+                | "technologies"
+                | "systems"
+                | "solutions"
+                | "interactive"
+                | "labs"
+                | "group"
+        )
+    {
+        return true;
+    }
+
+    false
+}
+
+fn is_entry_stale_over_days(path: &Path, days: u64) -> bool {
+    use std::time::{Duration, SystemTime};
+
+    let threshold = Duration::from_secs(days.saturating_mul(86_400));
+    let now = SystemTime::now();
+
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+
+    if !meta.is_dir() {
+        return meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > threshold);
+    }
+
+    // For directories, check the newest file mtime inside (bounded), falling back to the
+    // directory's own mtime when empty. If any file was modified within `days`, it is not stale.
+    let mut newest_file_mtime: Option<SystemTime> = None;
+    for entry in WalkDir::new(path)
+        .max_depth(3)
+        .skip_hidden(false)
+        .follow_links(false)
+        .into_iter()
+        .take(512)
+    {
+        let Ok(e) = entry else {
+            continue;
+        };
+        if e.file_type().is_file()
+            && let Ok(m) = e.metadata()
+            && let Ok(mod_t) = m.modified()
+        {
+            newest_file_mtime = Some(match newest_file_mtime {
+                Some(prev) if prev >= mod_t => prev,
+                _ => mod_t,
+            });
+        }
+    }
+
+    let ref_mtime = newest_file_mtime.or_else(|| meta.modified().ok());
+    ref_mtime
+        .and_then(|m| now.duration_since(m).ok())
+        .is_some_and(|age| age > threshold)
+}
+
+fn remnant_kind_tag(kind: RemnantKind) -> &'static str {
+    match kind {
+        RemnantKind::Config => "config",
+        RemnantKind::Cache => "cache",
+        RemnantKind::Data => "data",
+        RemnantKind::Log => "log",
+        RemnantKind::LaunchAgent => "launch_agent",
+    }
+}
+
+fn make_orphan_id(kind: RemnantKind, key_str: &str) -> String {
+    let hash = blake3::hash(key_str.as_bytes());
+    let hex = hash.to_hex();
+    let short = &hex.as_str()[..12];
+    format!("orphan:{}:{short}", remnant_kind_tag(kind))
+}
+
+fn matches_any_installed_app_or_sibling(
+    raw_name: &str,
+    dot_boundary_only: bool,
+    installed_apps: &[InstalledApp],
+    installed_tokens: &HashSet<String>,
+) -> bool {
+    if installed_apps
+        .iter()
+        .any(|app| entry_matches_installed_dot_boundary(raw_name, app))
+    {
+        return true;
+    }
+
+    if raw_name.contains('.')
+        && installed_apps.iter().any(|app| {
+            app.identifier.contains('.')
+                && bundle_ids_share_product_prefix(raw_name, &app.identifier)
+        })
+    {
+        return true;
+    }
+
+    if dot_boundary_only {
+        return false;
+    }
+
+    let entry_tokens = extract_app_tokens(raw_name);
+    if entry_tokens
+        .iter()
+        .any(|tok| installed_tokens.contains(tok))
+    {
+        return true;
+    }
+
+    for app in installed_apps {
+        let name_lower = app.name.to_ascii_lowercase();
+        let name_norm = normalize_token(&app.name);
+        if !name_norm.is_empty() && matches_app_filter(raw_name, &name_lower, &name_norm) {
+            return true;
+        }
+        let id_lower = app.identifier.to_ascii_lowercase();
+        let id_norm = normalize_token(&app.identifier);
+        if !id_norm.is_empty() && matches_app_filter(raw_name, &id_lower, &id_norm) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Scans platform-appropriate application data roots for orphaned leftovers and scores confidence.
+///
+/// - `High` (`selected_by_default = true`): reverse-DNS bundle-ID format or stale (`mtime > 30 days`)
+///   uninstalled app folder with no matching installed app or sibling.
+/// - `Medium` (`selected_by_default = false`): standalone app-named folder with no installed match.
+/// - `Low` (`selected_by_default = false`): ambiguous, short, or vendor-like folder.
+///
+/// Results are sorted by `confidence` descending, then `size_bytes` descending.
+pub fn find_orphaned_app_data(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    installed_apps: &[InstalledApp],
+) -> Vec<OrphanedAppEntry> {
+    let mut candidates: Vec<(PathBuf, RemnantKind, bool)> = Vec::new();
+
+    match &profile.os {
+        OsKind::MacOs { .. } => {
+            let library = paths.home.join("Library");
+            candidates.push((
+                library.join("Application Support"),
+                RemnantKind::Data,
+                false,
+            ));
+            candidates.push((library.join("Caches"), RemnantKind::Cache, false));
+            candidates.push((library.join("Preferences"), RemnantKind::Config, false));
+            candidates.push((library.join("Containers"), RemnantKind::Data, true));
+            candidates.push((
+                library.join("LaunchAgents"),
+                RemnantKind::LaunchAgent,
+                false,
+            ));
+        }
+        OsKind::Linux(_) => {
+            candidates.push((
+                parent_or_self_for_app_root(&paths.config_dir),
+                RemnantKind::Config,
+                false,
+            ));
+            candidates.push((paths.home.join(".config"), RemnantKind::Config, false));
+            candidates.push((
+                parent_or_self_for_app_root(&paths.data_dir),
+                RemnantKind::Data,
+                false,
+            ));
+            candidates.push((
+                paths.home.join(".local").join("share"),
+                RemnantKind::Data,
+                false,
+            ));
+            candidates.push((
+                parent_or_self_for_app_root(&paths.cache_dir),
+                RemnantKind::Cache,
+                false,
+            ));
+            candidates.push((paths.home.join(".cache"), RemnantKind::Cache, false));
+        }
+        OsKind::Windows { .. } => {
+            if is_real_home(&paths.home) {
+                if let Some(appdata) = std::env::var_os("APPDATA") {
+                    candidates.push((PathBuf::from(appdata), RemnantKind::Config, false));
+                }
+                if let Some(localappdata) = std::env::var_os("LOCALAPPDATA") {
+                    candidates.push((PathBuf::from(localappdata), RemnantKind::Cache, false));
+                }
+            }
+            candidates.push((
+                paths.home.join("AppData").join("Roaming"),
+                RemnantKind::Config,
+                false,
+            ));
+            candidates.push((
+                paths.home.join("AppData").join("Local"),
+                RemnantKind::Cache,
+                false,
+            ));
+        }
+    }
+
+    let installed_tokens = build_installed_token_set(installed_apps);
+    let mut visited_roots = HashSet::new();
+    let mut visited_paths = HashSet::new();
+    let mut entries = Vec::new();
+
+    for (root, kind, dot_boundary_only) in candidates {
+        if !visited_roots.insert(root.clone()) || !root.is_dir() {
+            continue;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&root) else {
+            continue;
+        };
+
+        for dir_entry in read_dir.flatten() {
+            let path = dir_entry.path();
+            if !visited_paths.insert(path.clone()) {
+                continue;
+            }
+            let Some(raw_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+
+            if is_orphaned_data_allowlisted(raw_name) {
+                continue;
+            }
+
+            if matches_any_installed_app_or_sibling(
+                raw_name,
+                dot_boundary_only,
+                installed_apps,
+                &installed_tokens,
+            ) {
+                continue;
+            }
+
+            let stripped = if is_reverse_dns_bundle_id(raw_name) {
+                strip_non_bundle_dot_suffix(raw_name)
+            } else {
+                strip_bundle_entry_suffix(raw_name)
+            };
+            let app_guess = if stripped.is_empty() {
+                raw_name.to_string()
+            } else {
+                stripped.to_string()
+            };
+
+            let (confidence, reason) = if is_low_confidence_folder_name(raw_name) {
+                (
+                    RemnantConfidence::Low,
+                    "Ambiguous, short, or vendor-like name; manual review recommended".to_string(),
+                )
+            } else if is_reverse_dns_bundle_id(raw_name) {
+                (
+                    RemnantConfidence::High,
+                    "Reverse-DNS bundle identifier with no matching installed app or sibling"
+                        .to_string(),
+                )
+            } else if is_entry_stale_over_days(&path, 30) {
+                (
+                    RemnantConfidence::High,
+                    "Uninstalled app data with no matching installed app or sibling and mtime > 30 days"
+                        .to_string(),
+                )
+            } else {
+                (
+                    RemnantConfidence::Medium,
+                    "Standalone app-named entry with no matching installed app (modified within 30 days)"
+                        .to_string(),
+                )
+            };
+
+            let selected_by_default = confidence == RemnantConfidence::High;
+            let size_bytes = entry_size_bytes(&path);
+            let id = make_orphan_id(kind, &path.to_string_lossy());
+
+            entries.push(OrphanedAppEntry {
+                id,
+                app_guess,
+                path,
+                size_bytes,
+                kind,
+                confidence,
+                reason,
+                selected_by_default,
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.confidence
+            .cmp(&a.confidence)
+            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    entries
+}
+
+fn extract_windows_executable_from_command(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let candidate = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().map(str::trim).unwrap_or_default()
+    } else if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
+        let end = idx + 4;
+        trimmed[..end].trim()
+    } else {
+        trimmed.split_whitespace().next().unwrap_or_default()
+    };
+
+    if candidate.is_empty() {
+        return None;
+    }
+
+    // Ignore generic Windows system launchers where the launcher path itself exists system-wide.
+    let lower = candidate.to_ascii_lowercase();
+    let file_name = Path::new(&lower)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&lower);
+    if matches!(
+        file_name,
+        "msiexec.exe"
+            | "msiexec"
+            | "rundll32.exe"
+            | "rundll32"
+            | "cmd.exe"
+            | "cmd"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "regsvr32.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+    ) {
+        return None;
+    }
+
+    // Only treat as a filesystem path if it looks like a path (drive letter, UNC, or slash).
+    if candidate.contains('\\') || candidate.contains('/') || candidate.contains(':') {
+        Some(PathBuf::from(candidate))
+    } else {
+        None
+    }
+}
+
+fn infer_windows_entry_kind(registry_key: &str, raw_kind: Option<&str>) -> WindowsEntryKind {
+    if let Some(k) = raw_kind {
+        let kl = k.trim().to_ascii_lowercase();
+        if kl.contains("service") {
+            return WindowsEntryKind::Service;
+        }
+        if kl.contains("task") || kl.contains("sched") {
+            return WindowsEntryKind::ScheduledTask;
+        }
+        if kl.contains("uninstall") || kl.contains("registry") {
+            return WindowsEntryKind::UninstallKey;
+        }
+    }
+
+    let key_lower = registry_key.to_ascii_lowercase();
+    if key_lower.contains("\\services\\") || key_lower.starts_with("service:") {
+        WindowsEntryKind::Service
+    } else if key_lower.starts_with("task:")
+        || key_lower.contains("\\taskcache\\")
+        || key_lower.contains("scheduledtask")
+        || key_lower.contains("scheduled task")
+    {
+        WindowsEntryKind::ScheduledTask
+    } else {
+        WindowsEntryKind::UninstallKey
+    }
+}
+
+fn non_empty_opt(s: Option<&str>) -> Option<String> {
+    s.map(str::trim)
+        .filter(|v| !v.is_empty() && *v != "-")
+        .map(str::to_string)
+}
+
+/// Parses TSV output representing Windows Uninstall registry keys, Services, or Scheduled Tasks
+/// into [`WindowsUninstallEntry`] structs.
+///
+/// Supports both headered TSV (matching column names like `Key`, `DisplayName`, `InstallLocation`,
+/// `ExecutablePath`, `UninstallString`, `Kind`) and headerless 2–6 column TSV rows.
+pub fn parse_windows_uninstall_entries(tsv: &str) -> Vec<WindowsUninstallEntry> {
+    let mut entries = Vec::new();
+    let mut header_cols: Option<Vec<String>> = None;
+
+    for raw_line in tsv.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+
+        let cols: Vec<&str> = line.split('\t').collect();
+        if header_cols.is_none() && entries.is_empty() {
+            let lower_cols: Vec<String> =
+                cols.iter().map(|c| c.trim().to_ascii_lowercase()).collect();
+            let looks_like_header = lower_cols.iter().any(|c| {
+                matches!(
+                    c.as_str(),
+                    "displayname"
+                        | "display_name"
+                        | "registrykey"
+                        | "registry_key"
+                        | "installlocation"
+                        | "install_location"
+                        | "executablepath"
+                        | "executable_path"
+                        | "uninstallstring"
+                        | "uninstall_string"
+                        | "imagepath"
+                )
+            });
+            if looks_like_header {
+                header_cols = Some(lower_cols);
+                continue;
+            }
+        }
+
+        let (registry_key, display_name, install_location, executable_path, uninstall_string, kind) =
+            if let Some(ref headers) = header_cols {
+                let get_col = |names: &[&str]| -> Option<String> {
+                    for (idx, h) in headers.iter().enumerate() {
+                        if names.contains(&h.as_str()) {
+                            return non_empty_opt(cols.get(idx).copied());
+                        }
+                    }
+                    None
+                };
+
+                let key = get_col(&["registrykey", "registry_key", "key", "id", "task"])
+                    .unwrap_or_default();
+                let name = get_col(&["displayname", "display_name", "name"])
+                    .unwrap_or_else(|| key.clone());
+                if name.is_empty() {
+                    continue;
+                }
+                let key = if key.is_empty() { name.clone() } else { key };
+                let install_loc = get_col(&["installlocation", "install_location", "installdir"])
+                    .map(PathBuf::from);
+                let uninstall_str =
+                    get_col(&["uninstallstring", "uninstall_string", "command", "action"]);
+                let raw_exe = get_col(&[
+                    "executablepath",
+                    "executable_path",
+                    "exepath",
+                    "imagepath",
+                    "displayicon",
+                    "path",
+                ]);
+                let exe_path = raw_exe
+                    .as_deref()
+                    .and_then(extract_windows_executable_from_command)
+                    .or_else(|| raw_exe.map(PathBuf::from))
+                    .or_else(|| {
+                        uninstall_str
+                            .as_deref()
+                            .and_then(extract_windows_executable_from_command)
+                    });
+                let raw_kind = get_col(&["kind", "type", "entrykind"]);
+                let kind = infer_windows_entry_kind(&key, raw_kind.as_deref());
+                (key, name, install_loc, exe_path, uninstall_str, kind)
+            } else {
+                match cols.len() {
+                    0 | 1 => continue,
+                    2 => {
+                        let name = cols[0].trim();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let raw_cmd = non_empty_opt(Some(cols[1]));
+                        let exe = raw_cmd
+                            .as_deref()
+                            .and_then(extract_windows_executable_from_command)
+                            .or_else(|| raw_cmd.as_deref().map(PathBuf::from));
+                        let kind = infer_windows_entry_kind(name, None);
+                        (name.to_string(), name.to_string(), None, exe, raw_cmd, kind)
+                    }
+                    3 => {
+                        let c0 = cols[0].trim();
+                        let c1 = cols[1].trim();
+                        let c2 = non_empty_opt(Some(cols[2]));
+                        let c0_is_key = c0.to_ascii_uppercase().starts_with("HK")
+                            || c0.contains('\\')
+                            || c0.to_ascii_lowercase().starts_with("service:")
+                            || c0.to_ascii_lowercase().starts_with("task:");
+                        if c0_is_key {
+                            let name = if c1.is_empty() { c0 } else { c1 };
+                            let exe = c2
+                                .as_deref()
+                                .and_then(extract_windows_executable_from_command)
+                                .or_else(|| c2.as_deref().map(PathBuf::from));
+                            let kind = infer_windows_entry_kind(c0, None);
+                            (c0.to_string(), name.to_string(), None, exe, c2, kind)
+                        } else {
+                            if c0.is_empty() {
+                                continue;
+                            }
+                            let install_loc = non_empty_opt(Some(c1)).map(PathBuf::from);
+                            let exe = c2
+                                .as_deref()
+                                .and_then(extract_windows_executable_from_command)
+                                .or_else(|| c2.as_deref().map(PathBuf::from));
+                            let kind = infer_windows_entry_kind(c0, None);
+                            (c0.to_string(), c0.to_string(), install_loc, exe, c2, kind)
+                        }
+                    }
+                    4 => {
+                        let key = cols[0].trim();
+                        let name = non_empty_opt(Some(cols[1])).unwrap_or_else(|| key.to_string());
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let install_loc = non_empty_opt(Some(cols[2])).map(PathBuf::from);
+                        let raw_cmd = non_empty_opt(Some(cols[3]));
+                        let exe = raw_cmd
+                            .as_deref()
+                            .and_then(extract_windows_executable_from_command)
+                            .or_else(|| raw_cmd.as_deref().map(PathBuf::from));
+                        let kind = infer_windows_entry_kind(key, None);
+                        (key.to_string(), name, install_loc, exe, raw_cmd, kind)
+                    }
+                    _ => {
+                        let key = cols[0].trim();
+                        let name = non_empty_opt(Some(cols[1])).unwrap_or_else(|| key.to_string());
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let install_loc = non_empty_opt(Some(cols[2])).map(PathBuf::from);
+                        let raw_exe = non_empty_opt(Some(cols[3]));
+                        let uninstall_str = non_empty_opt(cols.get(4).copied());
+                        let exe = raw_exe
+                            .as_deref()
+                            .and_then(extract_windows_executable_from_command)
+                            .or_else(|| raw_exe.map(PathBuf::from))
+                            .or_else(|| {
+                                uninstall_str
+                                    .as_deref()
+                                    .and_then(extract_windows_executable_from_command)
+                            });
+                        let raw_kind = non_empty_opt(cols.get(5).copied());
+                        let kind = infer_windows_entry_kind(key, raw_kind.as_deref());
+                        (key.to_string(), name, install_loc, exe, uninstall_str, kind)
+                    }
+                }
+            };
+
+        entries.push(WindowsUninstallEntry {
+            registry_key,
+            display_name,
+            install_location,
+            executable_path,
+            uninstall_string,
+            kind,
+        });
+    }
+
+    entries
+}
+
+fn is_protected_windows_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("\\windows\\system32")
+        || lower.contains("\\windows\\syswow64")
+        || lower.contains("\\windows\\winsxs")
+        || lower.starts_with("c:\\windows\\")
+}
+
+/// Inspects parsed Windows Uninstall keys, Services, and Scheduled Tasks and returns entries
+/// whose target executable (or install location) no longer exists on disk.
+///
+/// - `High` (`selected_by_default = true`): target executable is missing on disk and no install
+///   directory exists on disk.
+/// - `Medium` (`selected_by_default = false`): target executable is missing while the install
+///   directory still exists (partial uninstall), or only `install_location` is missing.
+pub fn find_orphaned_windows_entries(entries: &[WindowsUninstallEntry]) -> Vec<OrphanedAppEntry> {
+    let mut orphaned = Vec::new();
+
+    for entry in entries {
+        if is_orphaned_data_allowlisted(&entry.display_name)
+            || is_orphaned_data_allowlisted(&entry.registry_key)
+        {
+            continue;
+        }
+
+        let resolved_exe = entry.executable_path.clone().or_else(|| {
+            entry
+                .uninstall_string
+                .as_deref()
+                .and_then(extract_windows_executable_from_command)
+        });
+
+        if resolved_exe
+            .as_deref()
+            .is_some_and(is_protected_windows_path)
+        {
+            continue;
+        }
+
+        let exe_missing = resolved_exe.as_ref().is_some_and(|p| !p.exists());
+        let install_exists = entry.install_location.as_ref().is_some_and(|p| p.exists());
+        let install_missing = entry.install_location.as_ref().is_some_and(|p| !p.exists());
+
+        // If the executable exists on disk, the app/service/task is still present.
+        if resolved_exe.as_ref().is_some_and(|p| p.exists()) {
+            continue;
+        }
+        // If no executable was resolved and install_location exists, skip.
+        if resolved_exe.is_none() && !install_missing {
+            continue;
+        }
+
+        let (confidence, reason) = match (exe_missing, install_exists, install_missing) {
+            (true, false, _) => (
+                RemnantConfidence::High,
+                match entry.kind {
+                    WindowsEntryKind::UninstallKey => {
+                        "Uninstall registry entry points to a missing executable and no install directory remains"
+                    }
+                    WindowsEntryKind::Service => {
+                        "Windows Service ImagePath points to a missing executable on disk"
+                    }
+                    WindowsEntryKind::ScheduledTask => {
+                        "Windows Scheduled Task action points to a missing executable on disk"
+                    }
+                }
+                .to_string(),
+            ),
+            (true, true, _) => (
+                RemnantConfidence::Medium,
+                "Target executable is missing on disk, but install directory still exists"
+                    .to_string(),
+            ),
+            (false, false, true) => (
+                RemnantConfidence::Medium,
+                "Windows Uninstall entry install location no longer exists on disk".to_string(),
+            ),
+            _ => continue,
+        };
+
+        let remnant_kind = match entry.kind {
+            WindowsEntryKind::UninstallKey => RemnantKind::Config,
+            WindowsEntryKind::Service | WindowsEntryKind::ScheduledTask => RemnantKind::LaunchAgent,
+        };
+
+        let target_path = resolved_exe
+            .or_else(|| entry.install_location.clone())
+            .unwrap_or_else(|| PathBuf::from(&entry.registry_key));
+
+        let size_bytes = entry
+            .install_location
+            .as_deref()
+            .filter(|p| p.exists())
+            .map(entry_size_bytes)
+            .unwrap_or(0);
+
+        let id = make_orphan_id(
+            remnant_kind,
+            &format!("{}:{}", entry.registry_key, target_path.to_string_lossy()),
+        );
+
+        orphaned.push(OrphanedAppEntry {
+            id,
+            app_guess: entry.display_name.clone(),
+            path: target_path,
+            size_bytes,
+            kind: remnant_kind,
+            confidence,
+            reason,
+            selected_by_default: confidence == RemnantConfidence::High,
+        });
+    }
+
+    orphaned.sort_by(|a, b| {
+        b.confidence
+            .cmp(&a.confidence)
+            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    orphaned
+}
+
+fn decode_plist_strings_bytes(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+
+    // Heuristic for BOM-less UTF-16 `.strings` files containing alternating NUL bytes.
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
+        let even_zeros = bytes.iter().step_by(2).filter(|&&b| b == 0).count();
+        let odd_zeros = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+        let pairs = bytes.len() / 2;
+        if odd_zeros > pairs / 3 && even_zeros == 0 {
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            return String::from_utf16_lossy(&units);
+        }
+        if even_zeros > pairs / 3 && odd_zeros == 0 {
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
+                .collect();
+            return String::from_utf16_lossy(&units);
+        }
+    }
+
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn parse_strings_quoted_or_bare(chars: &[char], idx: &mut usize) -> Option<String> {
+    while *idx < chars.len() && chars[*idx].is_whitespace() {
+        *idx += 1;
+    }
+    if *idx >= chars.len() {
+        return None;
+    }
+
+    if chars[*idx] == '"' {
+        *idx += 1;
+        let mut out = String::new();
+        while *idx < chars.len() {
+            let c = chars[*idx];
+            *idx += 1;
+            if c == '"' {
+                return Some(out);
+            }
+            if c == '\\' && *idx < chars.len() {
+                let esc = chars[*idx];
+                *idx += 1;
+                match esc {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'u' | 'U' => {
+                        let hex: String = chars[*idx..].iter().take(4).collect();
+                        if hex.len() == 4
+                            && hex.chars().all(|h| h.is_ascii_hexdigit())
+                            && let Ok(code) = u32::from_str_radix(&hex, 16)
+                            && let Some(ch) = char::from_u32(code)
+                        {
+                            out.push(ch);
+                            *idx += 4;
+                            continue;
+                        }
+                        out.push(esc);
+                    }
+                    other => out.push(other),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        Some(out)
+    } else {
+        let start = *idx;
+        while *idx < chars.len()
+            && !chars[*idx].is_whitespace()
+            && chars[*idx] != '='
+            && chars[*idx] != ';'
+        {
+            *idx += 1;
+        }
+        let s: String = chars[start..*idx].iter().collect();
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+fn skip_strings_ws_and_comments(chars: &[char], idx: &mut usize) {
+    while *idx < chars.len() {
+        if chars[*idx].is_whitespace() {
+            *idx += 1;
+            continue;
+        }
+        if *idx + 1 < chars.len() && chars[*idx] == '/' && chars[*idx + 1] == '*' {
+            *idx += 2;
+            while *idx + 1 < chars.len() && !(chars[*idx] == '*' && chars[*idx + 1] == '/') {
+                *idx += 1;
+            }
+            *idx = (*idx + 2).min(chars.len());
+            continue;
+        }
+        if *idx + 1 < chars.len() && chars[*idx] == '/' && chars[*idx + 1] == '/' {
+            *idx += 2;
+            while *idx < chars.len() && chars[*idx] != '\n' {
+                *idx += 1;
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+/// Extracts the localized application name (`CFBundleDisplayName` or `CFBundleName`) from
+/// a macOS `InfoPlist.strings` file in UTF-8 or UTF-16LE/BE (with or without BOM).
+pub fn parse_info_plist_strings_name(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = decode_plist_strings_bytes(bytes);
+    let chars: Vec<char> = text.chars().collect();
+    let mut idx = 0usize;
+
+    let mut display_name: Option<String> = None;
+    let mut bundle_name: Option<String> = None;
+
+    while idx < chars.len() {
+        skip_strings_ws_and_comments(&chars, &mut idx);
+        if idx >= chars.len() {
+            break;
+        }
+        let Some(key) = parse_strings_quoted_or_bare(&chars, &mut idx) else {
+            idx += 1;
+            continue;
+        };
+        skip_strings_ws_and_comments(&chars, &mut idx);
+        if idx < chars.len() && chars[idx] == '=' {
+            idx += 1;
+            skip_strings_ws_and_comments(&chars, &mut idx);
+            if let Some(val) = parse_strings_quoted_or_bare(&chars, &mut idx) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    if key == "CFBundleDisplayName" && display_name.is_none() {
+                        display_name = Some(trimmed.to_string());
+                    } else if key == "CFBundleName" && bundle_name.is_none() {
+                        bundle_name = Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        while idx < chars.len() && chars[idx] != ';' && chars[idx] != '\n' {
+            idx += 1;
+        }
+        if idx < chars.len() {
+            idx += 1;
+        }
+    }
+
+    display_name
+        .or(bundle_name)
+        .or_else(|| extract_plist_string(&text, "CFBundleDisplayName"))
+        .or_else(|| extract_plist_string(&text, "CFBundleName"))
+}
+
+fn relevant_remnant_tail_segments<'a>(segments: &'a [&'a str]) -> &'a [&'a str] {
+    // Anchor after well-known app-data roots so parent temp dirs (e.g. `/tmp/.tmpXYZ/...`)
+    // never falsely trigger disposable markers like `tmp`.
+    for marker in [
+        "application support",
+        "group containers",
+        "groupcontainers",
+        "containers",
+        "library",
+        "roaming",
+        "locallow",
+        "local",
+        "share",
+        ".config",
+        ".cache",
+    ] {
+        if let Some(pos) = segments.iter().rposition(|s| *s == marker)
+            && pos + 1 < segments.len()
+        {
+            return &segments[pos + 1..];
+        }
+    }
+    let start = segments.len().saturating_sub(2);
+    &segments[start..]
+}
+
+fn path_has_disposable_marker(path_lower: &str, segments: &[&str]) -> bool {
+    if path_lower.ends_with(".plist")
+        || path_lower.ends_with(".savedstate")
+        || path_lower.ends_with(".binarycookies")
+        || path_lower.ends_with(".log")
+        || path_lower.ends_with(".cache")
+    {
+        return true;
+    }
+
+    let tail = relevant_remnant_tail_segments(segments);
+    tail.iter().any(|seg| {
+        matches!(
+            *seg,
+            "caches"
+                | "cache"
+                | "code cache"
+                | "gpucache"
+                | "shader_cache"
+                | "shadercache"
+                | "logs"
+                | "log"
+                | "preferences"
+                | "saved application state"
+                | "webkit"
+                | "httpstorages"
+                | "cookies"
+                | "crashreporter"
+                | "crashpad"
+                | "temp"
+                | "tmp"
+        ) || seg.ends_with(".savedstate")
+    })
+}
+
+fn path_has_personal_user_data_marker(path_lower: &str, segments: &[&str]) -> bool {
+    if segments
+        .iter()
+        .any(|seg| *seg == "group containers" || *seg == "groupcontainers")
+    {
+        return true;
+    }
+
+    // SQLite user databases, VM disk images, password/note vaults.
+    const PERSONAL_EXTENSIONS: &[&str] = &[
+        ".sqlite",
+        ".sqlite3",
+        ".db",
+        ".db3",
+        ".realm",
+        ".kdbx",
+        ".1pux",
+        ".vmdk",
+        ".vdi",
+        ".vhd",
+        ".vhdx",
+        ".qcow2",
+        ".qcow",
+        ".qed",
+        ".ova",
+        ".ovf",
+        ".vmwarevm",
+        ".pvm",
+        ".utm",
+        ".parallels",
+    ];
+    if PERSONAL_EXTENSIONS
+        .iter()
+        .any(|ext| path_lower.ends_with(ext))
+    {
+        return true;
+    }
+
+    const PERSONAL_SEGMENTS: &[&str] = &[
+        // Browser profiles
+        "profiles",
+        "profile",
+        "user data",
+        "firefox",
+        "mozilla",
+        "thunderbird",
+        "zen",
+        "librewolf",
+        "waterfox",
+        "google-chrome",
+        "chrome",
+        "chromium",
+        "brave",
+        "bravesoftware",
+        "vivaldi",
+        "arc",
+        "opera",
+        "safari",
+        // VM storage
+        "virtualbox vms",
+        "vmware",
+        "parallels",
+        "utm",
+        "qemu",
+        "libvirt",
+        "orbstack",
+        // Game saves
+        "saves",
+        "savegames",
+        "save_games",
+        "savedgames",
+        "saved games",
+        "userdata",
+        "worlds",
+        "minecraft",
+        "retroarch",
+        "replays",
+    ];
+    segments.iter().any(|seg| PERSONAL_SEGMENTS.contains(seg))
+}
+
+/// Classifies whether an application remnant represents personal user data that should be
+/// preserved under `--keep-data` (browser profiles, Group Containers, VM images, game saves,
+/// SQLite user databases) vs. disposable caches, logs, preferences, or saved-state.
+pub fn is_personal_user_data_remnant(path: &Path, kind: RemnantKind) -> bool {
+    let path_lower = path.to_string_lossy().to_ascii_lowercase();
+    let segments: Vec<&str> = path_lower
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if matches!(
+        kind,
+        RemnantKind::Cache | RemnantKind::Log | RemnantKind::LaunchAgent
+    ) {
+        return false;
+    }
+
+    if path_has_disposable_marker(&path_lower, &segments) {
+        return false;
+    }
+
+    if path_has_personal_user_data_marker(&path_lower, &segments) {
+        return true;
+    }
+
+    // For Config (e.g. ~/.config or ~/Library/Preferences), only preserve when explicit
+    // personal user data markers matched above.
+    if kind == RemnantKind::Config {
+        return false;
+    }
+
+    // For RemnantKind::Data on disk, also check shallow contents for SQLite DBs / VM disks / saves.
+    if path.is_dir() {
+        for entry in WalkDir::new(path)
+            .max_depth(3)
+            .skip_hidden(false)
+            .follow_links(false)
+            .into_iter()
+            .take(256)
+        {
+            let Ok(e) = entry else {
+                continue;
+            };
+            let ep = e.path();
+            let ep_lower = ep.to_string_lossy().to_ascii_lowercase();
+            let ep_segs: Vec<&str> = ep_lower
+                .split(['/', '\\'])
+                .filter(|s| !s.is_empty())
+                .collect();
+            if path_has_personal_user_data_marker(&ep_lower, &ep_segs) {
+                return true;
+            }
+        }
+    }
+
+    // General Application Support / ~/.local/share data directories (non-disposable) are
+    // preserved under `--keep-data`.
+    true
 }

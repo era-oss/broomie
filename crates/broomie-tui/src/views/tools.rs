@@ -1,4 +1,4 @@
-use broomie_core::analyzer::official_uninstaller_warning;
+use broomie_core::analyzer::{RemnantConfidence, official_uninstaller_warning};
 use broomie_core::platform::PrivilegeLevel;
 use broomie_core::{OptimizationAction, OptimizationSeverity};
 use ratatui::Frame;
@@ -383,6 +383,137 @@ fn render_remnants_pane(
                     Style::default().fg(palette.accent),
                 ),
             ]));
+        }
+        lines.push(Line::from(""));
+    }
+
+    if !state.orphaned_app_data.is_empty() {
+        let orphan_bytes: u64 = state
+            .orphaned_app_data
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} ({} · {})",
+                tr(state.language, "tools.orphaned_title"),
+                state.orphaned_app_data.len(),
+                format_bytes(orphan_bytes)
+            ),
+            palette.title_style(),
+        )));
+        for entry in state.orphaned_app_data.iter().take(4) {
+            let (conf_lbl, conf_style) = match entry.confidence {
+                RemnantConfidence::High => (
+                    tr(state.language, "tools.confidence_high"),
+                    Style::default()
+                        .fg(palette.danger)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                RemnantConfidence::Medium => (
+                    tr(state.language, "tools.confidence_med"),
+                    Style::default().fg(palette.warning),
+                ),
+                RemnantConfidence::Low => (
+                    tr(state.language, "tools.confidence_low"),
+                    palette.muted_style(),
+                ),
+            };
+            let kind_lbl = format_remnant_kind_label(entry.kind, state.language);
+            lines.push(Line::from(vec![
+                Span::styled(format!("[{conf_lbl}] "), conf_style),
+                Span::styled(format!("[{kind_lbl}] "), palette.muted_style()),
+                Span::styled(
+                    format!("{} ", entry.app_guess),
+                    Style::default().fg(palette.fg),
+                ),
+                Span::styled(
+                    format!(
+                        "({}) — {}",
+                        format_bytes(entry.size_bytes),
+                        entry.path.display()
+                    ),
+                    palette.muted_style(),
+                ),
+            ]));
+        }
+        if state.orphaned_app_data.len() > 4 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  +{} {}",
+                    state.orphaned_app_data.len() - 4,
+                    tr(state.language, "tools.more_suffix")
+                ),
+                palette.muted_style(),
+            )));
+        }
+        lines.push(Line::from(""));
+    }
+
+    if let Some(report) = &state.outdated_report {
+        let count = report.packages.len();
+        let unit = if count == 1 {
+            tr(state.language, "tools.outdated_update_sg")
+        } else {
+            tr(state.language, "tools.outdated_update_pl")
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} ({} {unit})",
+                tr(state.language, "tools.outdated_title"),
+                count
+            ),
+            palette.title_style(),
+        )));
+        if count == 0 {
+            let mgrs = if report.checked_managers.is_empty() {
+                "—".to_string()
+            } else {
+                report.checked_managers.join(", ")
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{} ({mgrs})", tr(state.language, "tools.outdated_none")),
+                Style::default().fg(palette.success),
+            )));
+        } else {
+            for pkg in report.packages.iter().take(4) {
+                let ver_text = if pkg.current_version.trim().is_empty() {
+                    format!("-> {}", pkg.latest_version)
+                } else {
+                    format!("{} -> {}", pkg.current_version, pkg.latest_version)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled("  • ", palette.muted_style()),
+                    Span::styled(
+                        format!("[{}] ", pkg.manager),
+                        Style::default().fg(palette.accent),
+                    ),
+                    Span::styled(
+                        format!("{}: ", pkg.name),
+                        Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(ver_text, Style::default().fg(palette.info)),
+                ]));
+            }
+            if count > 4 {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  +{} {}",
+                        count - 4,
+                        tr(state.language, "tools.more_suffix")
+                    ),
+                    palette.muted_style(),
+                )));
+            }
+            if !report.checked_managers.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  {}: {}",
+                        tr(state.language, "tools.outdated_checked"),
+                        report.checked_managers.join(", ")
+                    ),
+                    palette.muted_style(),
+                )));
+            }
         }
         lines.push(Line::from(""));
     }

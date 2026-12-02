@@ -1,9 +1,15 @@
 use std::collections::HashSet;
+use std::future::Future;
 use std::io::Cursor;
+use std::pin::Pin;
 use std::sync::Arc;
 
+use broomie_core::monitor::{DiskSmartHealth, HardwareHealthSnapshot};
 use broomie_core::platform::{LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths};
-use broomie_core::{BroomieConfig, CoreBackend, MockCoreBackend, RealCoreBackend};
+use broomie_core::{
+    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, MockCoreBackend,
+    RealCoreBackend,
+};
 use broomie_mcp::{
     MCP_PROTOCOL_VERSION, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS,
     TOOL_SCAN_JUNK, TOOL_SCAN_OPTIMIZATIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH, error_codes,
@@ -11,6 +17,8 @@ use broomie_mcp::{
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 fn mock_backend() -> Arc<dyn CoreBackend> {
     Arc::new(MockCoreBackend::new())
@@ -250,6 +258,32 @@ async fn tool_system_health_returns_platform_resources_and_alerts() {
         assert!(insight["path"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(insight["size_bytes"].as_u64().unwrap_or(0) > 0);
         assert!(insight["hint"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    let hw = &payload["hardware_health"];
+    assert!(hw.is_object(), "expected hardware_health object");
+    assert_eq!(hw["battery"]["present"], true);
+    assert!(hw["battery"]["max_capacity_percent"].as_f64().is_some());
+    let smart_disks = hw["smart_disks"]
+        .as_array()
+        .expect("hardware_health.smart_disks should be an array");
+    assert_eq!(smart_disks.len(), 1);
+    assert_eq!(smart_disks[0]["device"], "/dev/nvme0n1");
+    assert_eq!(smart_disks[0]["healthy"], true);
+
+    let net = payload["process_network"]
+        .as_array()
+        .expect("process_network should be an array");
+    assert_eq!(net.len(), 2);
+    assert_eq!(net[0]["process_name"], "firefox");
+    assert_eq!(net[1]["process_name"], "node");
+    for proc_net in net {
+        assert!(proc_net["pid"].as_u64().is_some());
+        assert!(proc_net["tcp_established"].as_u64().is_some());
+        assert!(proc_net["tcp_listen"].as_u64().is_some());
+        assert!(proc_net["udp_sockets"].as_u64().is_some());
+        assert!(proc_net["local_ports"].is_array());
+        assert!(proc_net["remote_endpoints"].is_array());
     }
 }
 
@@ -953,6 +987,8 @@ async fn tool_scan_optimizations_real_read_only_backend_creates_zero_files() {
     )
     .expect("valid JSON system health payload");
     assert!(iso_health_payload["hidden_space_insights"].is_array());
+    assert!(iso_health_payload["hardware_health"].is_object());
+    assert!(iso_health_payload["process_network"].is_array());
 
     let after_snapshot = collect_tree_snapshot(tmp.path()).expect("snapshot after");
     assert!(
@@ -1012,11 +1048,168 @@ async fn tool_system_health_real_read_only_backend_reports_hidden_space_insights
         "expected docker_data hidden space insight in {insights:?}"
     );
 
+    assert!(
+        payload["hardware_health"].is_object(),
+        "expected hardware_health object in {payload}"
+    );
+    assert!(payload["hardware_health"]["smart_disks"].is_array());
+    let proc_net = payload["process_network"]
+        .as_array()
+        .expect("process_network should be an array");
+    assert!(
+        proc_net.len() <= 10,
+        "process_network should respect top=10 limit, got {}",
+        proc_net.len()
+    );
+
     let after_snapshot = collect_tree_snapshot(tmp.path()).expect("snapshot after");
     assert_eq!(
         before_snapshot, after_snapshot,
         "read-only broomie_system_health must create, modify, or delete 0 files/dirs"
     );
+}
+
+enum HardwareOverride {
+    FailingSmart,
+    ErrorOut,
+}
+
+struct SystemHealthOverrideBackend {
+    inner: MockCoreBackend,
+    hw_mode: HardwareOverride,
+    fail_network: bool,
+}
+
+impl CoreBackend for SystemHealthOverrideBackend {
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BroomieError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            match cmd {
+                CoreCommand::SampleHardwareHealth => match self.hw_mode {
+                    HardwareOverride::FailingSmart => {
+                        let snap = HardwareHealthSnapshot {
+                            battery: None,
+                            smart_disks: vec![DiskSmartHealth {
+                                device: "/dev/nvme0n1".to_string(),
+                                model: Some("Test NVMe".to_string()),
+                                wear_percent_used: Some(96),
+                                temperature_celsius: Some(45.0),
+                                power_on_hours: Some(5000),
+                                data_units_written_tb: Some(900.0),
+                                healthy: Some(false),
+                                detail: "Failing S.M.A.R.T.".to_string(),
+                            }],
+                        };
+                        events
+                            .send(CoreEvent::HardwareHealthReady(snap))
+                            .await
+                            .map_err(|e| BroomieError::Other(format!("send hardware event: {e}")))
+                    }
+                    HardwareOverride::ErrorOut => Err(BroomieError::Other(
+                        "hardware probe unavailable".to_string(),
+                    )),
+                },
+                CoreCommand::SampleProcessNetwork { .. } if self.fail_network => {
+                    Err(BroomieError::Other("network probe unavailable".to_string()))
+                }
+                other => self.inner.execute(other, events, cancel).await,
+            }
+        })
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.inner.profile()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.inner.config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.inner.paths()
+    }
+}
+
+#[tokio::test]
+async fn tool_system_health_applies_hardware_health_score_and_degrades_gracefully() {
+    let failing_hw_backend: Arc<dyn CoreBackend> = Arc::new(SystemHealthOverrideBackend {
+        inner: MockCoreBackend::new(),
+        hw_mode: HardwareOverride::FailingSmart,
+        fail_network: false,
+    });
+
+    let resp = rpc(
+        &failing_hw_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 97,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SYSTEM_HEALTH,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resp["result"]["isError"], false);
+    let payload: Value = serde_json::from_str(
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid JSON");
+    assert!(
+        payload["health_score"]["score"]
+            .as_u64()
+            .is_some_and(|s| s <= 44),
+        "failing SMART must cap health_score <= 44, got {}",
+        payload["health_score"]
+    );
+    assert_eq!(payload["health_score"]["grade"], "Critical");
+    assert!(
+        payload["health_score"]["warnings"]
+            .as_array()
+            .is_some_and(|w| !w.is_empty())
+    );
+
+    let degraded_backend: Arc<dyn CoreBackend> = Arc::new(SystemHealthOverrideBackend {
+        inner: MockCoreBackend::new(),
+        hw_mode: HardwareOverride::ErrorOut,
+        fail_network: true,
+    });
+
+    let degraded_resp = rpc(
+        &degraded_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 98,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SYSTEM_HEALTH,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(degraded_resp["result"]["isError"], false);
+    let degraded_payload: Value = serde_json::from_str(
+        degraded_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid JSON");
+    assert!(degraded_payload.get("hardware_health").is_some());
+    assert!(degraded_payload["hardware_health"].is_null());
+    assert_eq!(degraded_payload["process_network"], json!([]));
+    assert!(degraded_payload["health_score"]["score"].as_u64().is_some());
 }
 
 #[tokio::test]

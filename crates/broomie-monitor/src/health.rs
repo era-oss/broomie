@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
+use crate::hardware::HardwareHealthSnapshot;
 use crate::resources::{DiskStats, ResourceSnapshot};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -12,6 +13,10 @@ const MIB_F64: f64 = 1024.0 * 1024.0;
 const CRITICAL_DISK_FREE_BYTES: u64 = 30 * GIB;
 const CRITICAL_DISK_OVERALL_CAP: u8 = 49;
 const CRITICAL_DISK_FACTOR_CAP: u8 = 4;
+const CRITICAL_SMART_OVERALL_CAP: u8 = 44;
+const CRITICAL_SMART_WEAR_PERCENT: u8 = 95;
+const WARNING_SMART_WEAR_PERCENT: u8 = 80;
+const WARNING_BATTERY_HEALTH_PERCENT: f32 = 75.0;
 
 const CPU_MAX_SCORE: u8 = 25;
 const MEMORY_MAX_SCORE: u8 = 25;
@@ -137,6 +142,64 @@ pub fn compute_health_score(
         factors,
         warnings,
     }
+}
+
+/// Computes a deterministic 0–100 [`SystemHealthScore`] and incorporates optional
+/// S.M.A.R.T. disk wear and battery degradation signals from [`HardwareHealthSnapshot`].
+pub fn compute_health_score_with_hardware(
+    snapshot: &ResourceSnapshot,
+    agent_anomalies: usize,
+    hardware: Option<&HardwareHealthSnapshot>,
+) -> SystemHealthScore {
+    let mut base = compute_health_score(snapshot, agent_anomalies);
+    let Some(hw) = hardware else {
+        return base;
+    };
+
+    let mut critical_smart = false;
+
+    for disk in &hw.smart_disks {
+        let is_failing = disk.healthy == Some(false);
+        let critical_wear = disk
+            .wear_percent_used
+            .is_some_and(|w| w >= CRITICAL_SMART_WEAR_PERCENT);
+
+        if is_failing || critical_wear {
+            critical_smart = true;
+            let reason = match (is_failing, disk.wear_percent_used) {
+                (true, Some(wear)) => format!("S.M.A.R.T. failing, {wear}% wear"),
+                (true, None) => "S.M.A.R.T. health check failing".to_string(),
+                (false, Some(wear)) => format!("critical SSD wear ({wear}% used)"),
+                (false, None) => "critical S.M.A.R.T. status".to_string(),
+            };
+            base.warnings
+                .push(format!("Critical: Disk {} ({reason})", disk.device));
+        } else if let Some(wear) = disk.wear_percent_used
+            && wear >= WARNING_SMART_WEAR_PERCENT
+        {
+            base.warnings.push(format!(
+                "Warning: Disk {} SSD wear elevated ({wear}% used)",
+                disk.device
+            ));
+        }
+    }
+
+    if let Some(ref battery) = hw.battery
+        && let Some(max_cap) = battery.max_capacity_percent
+        && max_cap.is_finite()
+        && max_cap < WARNING_BATTERY_HEALTH_PERCENT
+    {
+        base.warnings.push(format!(
+            "Warning: Battery degraded ({max_cap:.1}% max capacity)"
+        ));
+    }
+
+    if critical_smart {
+        base.score = base.score.min(CRITICAL_SMART_OVERALL_CAP);
+        base.grade = HealthGrade::from_score(base.score);
+    }
+
+    base
 }
 
 impl ResourceSnapshot {

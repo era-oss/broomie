@@ -65,27 +65,11 @@ impl GuiAdapter {
                         include_recent_projects: false,
                     },
                     CoreCommand::SampleResources,
+                    CoreCommand::SampleHardwareHealth,
                     CoreCommand::ScanAgents,
                 ];
-                let mut first_err: Option<GuiError> = None;
-                for cmd in cmds {
-                    match self
-                        .dispatch_command_cancellable(state, cmd, cancel.clone())
-                        .await
-                    {
-                        Ok(()) => {}
-                        Err(GuiError::Cancelled) => return Err(GuiError::Cancelled),
-                        Err(err) => {
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
-                        }
-                    }
-                }
-                if let Some(err) = first_err {
-                    state.status_message = format!("Dashboard partially updated ({err})");
-                    return Err(err);
-                }
+                self.dispatch_section_commands(state, "Dashboard", cmds, cancel)
+                    .await?;
             }
             GuiSection::Cleaner => {
                 self.dispatch_command_cancellable(
@@ -130,28 +114,16 @@ impl GuiAdapter {
                     },
                     CoreCommand::ListHiddenSpaceInsights,
                 ];
-                let mut first_err: Option<GuiError> = None;
-                for cmd in cmds {
-                    match self
-                        .dispatch_command_cancellable(state, cmd, cancel.clone())
-                        .await
-                    {
-                        Ok(()) => {}
-                        Err(GuiError::Cancelled) => return Err(GuiError::Cancelled),
-                        Err(err) => {
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
-                        }
-                    }
-                }
-                if let Some(err) = first_err {
-                    state.status_message = format!("Disk scan partially updated ({err})");
-                    return Err(err);
-                }
+                self.dispatch_section_commands(state, "Disk scan", cmds, cancel)
+                    .await?;
             }
             GuiSection::Monitor => {
-                self.dispatch_command_cancellable(state, CoreCommand::SampleResources, cancel)
+                let cmds = [
+                    CoreCommand::SampleResources,
+                    CoreCommand::SampleHardwareHealth,
+                    CoreCommand::SampleProcessNetwork { top: 10 },
+                ];
+                self.dispatch_section_commands(state, "Monitor", cmds, cancel)
                     .await?;
             }
             GuiSection::Agents => {
@@ -396,6 +368,35 @@ impl GuiAdapter {
             }
             state.status_message = format!("Command failed: {err}");
             return Err(GuiError::Core(err));
+        }
+        Ok(())
+    }
+
+    async fn dispatch_section_commands(
+        &self,
+        state: &mut GuiState,
+        section_label: &str,
+        cmds: impl IntoIterator<Item = CoreCommand>,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        let mut first_err: Option<GuiError> = None;
+        for cmd in cmds {
+            match self
+                .dispatch_command_cancellable(state, cmd, cancel.clone())
+                .await
+            {
+                Ok(()) => {}
+                Err(GuiError::Cancelled) => return Err(GuiError::Cancelled),
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            state.status_message = format!("{section_label} partially updated ({err})");
+            return Err(err);
         }
         Ok(())
     }

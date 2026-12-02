@@ -2398,4 +2398,265 @@ mod tests {
         assert!(human_edr.contains("WARNING:"));
         assert!(human_edr.contains("CrowdStrike"));
     }
+
+    #[tokio::test]
+    async fn m2_status_single_and_watch_ndjson_and_human() {
+        let backend = mock_backend();
+
+        // 1. Single status --json
+        let cli_json = Cli::try_parse_from(["broomie", "status", "--json"]).expect("parse");
+        let mut out_json = Vec::new();
+        execute_cli(cli_json, backend.clone(), &mut out_json)
+            .await
+            .expect("status --json");
+        let val: serde_json::Value = serde_json::from_slice(&out_json).expect("valid status JSON");
+        assert!(val["health"]["score"].as_u64().is_some());
+        assert!(val["health"]["grade"].as_str().is_some());
+        assert!(val["resources"]["cpu_total_percent"].as_f64().is_some());
+        assert_eq!(val["hardware"]["battery"]["present"], true);
+        assert_eq!(
+            val["hardware"]["smart_disks"].as_array().map(Vec::len),
+            Some(1)
+        );
+        let net = val["network"].as_array().expect("network array");
+        assert_eq!(net.len(), 2);
+        assert_eq!(net[0]["process_name"], "firefox");
+
+        // 2. Human status output
+        let cli_human = Cli::try_parse_from(["broomie", "status"]).expect("parse");
+        let mut out_human = Vec::new();
+        execute_cli(cli_human, backend.clone(), &mut out_human)
+            .await
+            .expect("status human");
+        let human = String::from_utf8(out_human).expect("utf8");
+        assert!(human.contains("broomie status"));
+        assert!(human.contains("Health Score:"));
+        assert!(human.contains("CPU:"));
+        assert!(human.contains("RAM:"));
+        assert!(human.contains("Swap:"));
+        assert!(human.contains("Battery:"));
+        assert!(human.contains("SMART Disks"));
+        assert!(human.contains("Top Networked Processes"));
+        assert!(human.contains("firefox"));
+
+        // 3. Watch mode with --count 2 --interval 1 --json emits 2 valid NDJSON lines
+        let cli_watch = Cli::try_parse_from([
+            "broomie",
+            "status",
+            "--watch",
+            "--count",
+            "2",
+            "--interval",
+            "1",
+            "--json",
+        ])
+        .expect("parse");
+        let mut out_watch = Vec::new();
+        execute_cli(cli_watch, backend.clone(), &mut out_watch)
+            .await
+            .expect("status watch ndjson");
+        let ndjson_text = String::from_utf8(out_watch).expect("utf8");
+        let lines: Vec<&str> = ndjson_text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected 2 NDJSON lines, got: {ndjson_text}"
+        );
+        for line in lines {
+            let tick_val: serde_json::Value =
+                serde_json::from_str(line).expect("each NDJSON line must be valid JSON");
+            assert!(tick_val["health"]["score"].as_u64().is_some());
+            assert!(tick_val["network"].is_array());
+        }
+
+        // 4. Watch mode human with --count 2 --interval 0 (clamped to 1s)
+        let cli_watch_human = Cli::try_parse_from([
+            "broomie",
+            "status",
+            "--watch",
+            "--count",
+            "2",
+            "--interval",
+            "0",
+        ])
+        .expect("parse");
+        let mut out_watch_human = Vec::new();
+        execute_cli(cli_watch_human, backend, &mut out_watch_human)
+            .await
+            .expect("status watch human");
+        let watch_human = String::from_utf8(out_watch_human).expect("utf8");
+        assert!(watch_human.contains("[tick #1]"));
+        assert!(watch_human.contains("[tick #2]"));
+    }
+
+    #[tokio::test]
+    async fn m2_outdated_json_and_human() {
+        let backend = mock_backend();
+
+        let cli_json = Cli::try_parse_from(["broomie", "outdated", "--json"]).expect("parse");
+        let mut out_json = Vec::new();
+        execute_cli(cli_json, backend.clone(), &mut out_json)
+            .await
+            .expect("outdated --json");
+        let val: serde_json::Value =
+            serde_json::from_slice(&out_json).expect("valid outdated JSON");
+        let pkgs = val["packages"].as_array().expect("packages array");
+        assert_eq!(pkgs.len(), 2);
+        assert_eq!(pkgs[0]["manager"], "brew");
+        assert_eq!(pkgs[0]["name"], "ripgrep");
+        assert_eq!(pkgs[1]["manager"], "pacman");
+        assert_eq!(pkgs[1]["name"], "neovim");
+
+        let cli_human = Cli::try_parse_from(["broomie", "outdated"]).expect("parse");
+        let mut out_human = Vec::new();
+        execute_cli(cli_human, backend, &mut out_human)
+            .await
+            .expect("outdated human");
+        let human = String::from_utf8(out_human).expect("utf8");
+        assert!(human.contains("MANAGER"));
+        assert!(human.contains("PACKAGE"));
+        assert!(human.contains("CURRENT"));
+        assert!(human.contains("LATEST"));
+        assert!(human.contains("UPDATE CMD"));
+        assert!(human.contains("ripgrep"));
+        assert!(human.contains("brew upgrade ripgrep"));
+        assert!(human.contains("neovim"));
+        assert!(human.contains("pacman -Syu neovim"));
+    }
+
+    #[tokio::test]
+    async fn m2_uninstall_orphans_and_keep_data() {
+        let backend = mock_backend();
+
+        // 1. broomie uninstall --orphans --json
+        let cli_orphans_json =
+            Cli::try_parse_from(["broomie", "uninstall", "--orphans", "--json"]).expect("parse");
+        let mut out_orphans_json = Vec::new();
+        execute_cli(cli_orphans_json, backend.clone(), &mut out_orphans_json)
+            .await
+            .expect("uninstall --orphans --json");
+        let orphans: serde_json::Value =
+            serde_json::from_slice(&out_orphans_json).expect("valid orphans JSON");
+        let arr = orphans.as_array().expect("orphans array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["confidence"], "High");
+        assert_eq!(arr[0]["app_guess"], "RetiredApp");
+        assert_eq!(arr[1]["confidence"], "Medium");
+        assert_eq!(arr[1]["app_guess"], "LegacyNotes");
+
+        // 2. broomie uninstall --orphans (human table with [High]/[Medium] tags)
+        let cli_orphans_human =
+            Cli::try_parse_from(["broomie", "uninstall", "--orphans"]).expect("parse");
+        let mut out_orphans_human = Vec::new();
+        execute_cli(cli_orphans_human, backend.clone(), &mut out_orphans_human)
+            .await
+            .expect("uninstall --orphans human");
+        let orphans_human = String::from_utf8(out_orphans_human).expect("utf8");
+        assert!(orphans_human.contains("Orphaned App Data"));
+        assert!(orphans_human.contains("[High]"));
+        assert!(orphans_human.contains("[Medium]"));
+        assert!(orphans_human.contains("RetiredApp"));
+        assert!(orphans_human.contains("LegacyNotes"));
+
+        // 3. broomie uninstall old-editor --keep-data --dry-run --json
+        let spy_backend = Arc::new(NativePromptMockBackend::new(backend.profile()));
+        let spy_dyn: Arc<dyn CoreBackend> = spy_backend.clone();
+        let cli_keep_data = Cli::try_parse_from([
+            "broomie",
+            "uninstall",
+            "old-editor",
+            "--keep-data",
+            "--dry-run",
+            "--json",
+        ])
+        .expect("parse");
+        let mut out_keep = Vec::new();
+        execute_cli(cli_keep_data, spy_dyn, &mut out_keep)
+            .await
+            .expect("uninstall --keep-data --dry-run --json");
+        let keep_val: serde_json::Value =
+            serde_json::from_slice(&out_keep).expect("valid uninstall keep-data JSON");
+        assert_eq!(keep_val["mode"], "DryRun");
+        // old-editor's mock remnant is RemnantKind::Config (.config/old-editor), which is
+        // non-personal config and remains eligible even when keep_data=true.
+        assert_eq!(keep_val["succeeded_count"], 1);
+
+        let cmds = spy_backend.take_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                CoreCommand::UninstallApp {
+                    app_identifier,
+                    remnants_only: false,
+                    keep_data: true,
+                    ..
+                } if app_identifier == "old-editor"
+            )),
+            "expected UninstallApp with keep_data=true, got {cmds:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn m2_update_cli_parsing_formatting_and_validation() {
+        let backend = mock_backend();
+
+        // Parse check with defaults and explicit flags
+        let parsed = Cli::try_parse_from([
+            "broomie",
+            "update",
+            "--check",
+            "--repo",
+            "oo00spy00oo/broomie",
+            "--json",
+        ])
+        .expect("parse update");
+        assert!(matches!(
+            parsed.command,
+            Some(crate::cli::Commands::Update(_))
+        ));
+
+        // Invalid repo slug fails before network call
+        let bad_cli =
+            Cli::try_parse_from(["broomie", "update", "--repo", "invalid-slug"]).expect("parse");
+        let mut out_err = Vec::new();
+        let err = execute_cli(bad_cli, backend, &mut out_err)
+            .await
+            .expect_err("invalid slug must fail");
+        assert!(err.to_string().contains("invalid GitHub repo slug"));
+
+        // Verify human and JSON rendering of UpdateCheckResult
+        let sample = broomie_core::UpdateCheckResult {
+            current_version: "0.2.0".to_string(),
+            latest_version: "0.3.0".to_string(),
+            update_available: true,
+            release_url: "https://github.com/oo00spy00oo/broomie/releases/tag/v0.3.0".to_string(),
+            asset_name: Some("broomie-x86_64-unknown-linux-gnu.tar.xz".to_string()),
+            asset_url: Some(
+                "https://example.invalid/broomie-x86_64-unknown-linux-gnu.tar.xz".to_string(),
+            ),
+            sha256_url: Some(
+                "https://example.invalid/broomie-x86_64-unknown-linux-gnu.tar.xz.sha256"
+                    .to_string(),
+            ),
+            notes_excerpt: Some("Hardware health & self-update check".to_string()),
+        };
+
+        let mut out_human = Vec::new();
+        crate::commands::status::write_update_result(&mut out_human, &sample, false)
+            .expect("write update human");
+        let human = String::from_utf8(out_human).expect("utf8");
+        assert!(human.contains("0.2.0"));
+        assert!(human.contains("0.3.0"));
+        assert!(human.contains("Update available"));
+        assert!(human.contains("broomie-x86_64-unknown-linux-gnu.tar.xz"));
+        assert!(human.contains(".sha256"));
+
+        let mut out_json = Vec::new();
+        crate::commands::status::write_update_result(&mut out_json, &sample, true)
+            .expect("write update json");
+        let json_val: serde_json::Value =
+            serde_json::from_slice(&out_json).expect("valid update json");
+        assert_eq!(json_val["update_available"], true);
+        assert_eq!(json_val["latest_version"], "0.3.0");
+    }
 }

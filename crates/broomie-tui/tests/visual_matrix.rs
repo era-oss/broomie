@@ -100,6 +100,8 @@ async fn populated_state_with(backend: Arc<dyn CoreBackend>) -> (Arc<dyn CoreBac
     let cmds = vec![
         CoreCommand::DetectPlatform,
         CoreCommand::SampleResources,
+        CoreCommand::SampleHardwareHealth,
+        CoreCommand::SampleProcessNetwork { top: 10 },
         CoreCommand::ScanCleaners {
             profile: ScanProfile::Deep,
             filter: None,
@@ -128,6 +130,8 @@ async fn populated_state_with(backend: Arc<dyn CoreBackend>) -> (Arc<dyn CoreBac
         CoreCommand::GenerateJunkReport { since_hours: 24 },
         CoreCommand::ListAuditLogs { limit: 20 },
         CoreCommand::FindAppRemnants { app_filter: None },
+        CoreCommand::ScanOrphanedAppData,
+        CoreCommand::ScanOutdatedPackages,
         CoreCommand::ListStartup,
         CoreCommand::ScanOptimizations,
         CoreCommand::ListDiagnosticLogs { limit: 50 },

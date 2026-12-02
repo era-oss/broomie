@@ -1,4 +1,5 @@
-use broomie_core::monitor::HealthGrade;
+use broomie_core::Language;
+use broomie_core::monitor::{BatteryHealth, DiskSmartHealth, HealthGrade};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -11,6 +12,7 @@ use crate::components::widgets::{
     glyphs, health_grade_style, render_inline_search_bar, render_sparkline_card,
 };
 use crate::i18n::tr;
+use crate::theme::ThemePalette;
 
 /// Renders `[5] Monitor`: `80×24`-safe vertical layout with multi-column CPU core meters,
 /// RAM/Swap/Sensors, Network sparkline, Disk Space & I/O bars, and scrollable/sortable Top Processes.
@@ -103,8 +105,29 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     render_disk_io_panel(frame, mid_cols[1], state);
 
-    // Bottom: Scrollable & Sortable Top Processes Table
-    render_top_processes(frame, bot_area, state);
+    // Bottom: Scrollable & Sortable Top Processes Table (+ Top Networked Processes when space permits)
+    let show_net_procs = state.last_layout_tier.shows_inspector()
+        && (bot_area.width >= 115 || bot_area.height >= 11);
+    if show_net_procs {
+        if bot_area.width >= 115 {
+            let bot_cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+                .split(bot_area);
+            render_top_processes(frame, bot_cols[0], state);
+            render_networked_processes(frame, bot_cols[1], state);
+        } else {
+            let net_h = if bot_area.height >= 15 { 7u16 } else { 5u16 };
+            let bot_rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(6), Constraint::Length(net_h)])
+                .split(bot_area);
+            render_top_processes(frame, bot_rows[0], state);
+            render_networked_processes(frame, bot_rows[1], state);
+        }
+    } else {
+        render_top_processes(frame, bot_area, state);
+    }
 }
 
 fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -443,13 +466,131 @@ fn render_mem_temp_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 res.load_avg[0], res.load_avg[1], res.load_avg[2]
             )
         };
+        let mut sensor_lines = vec![Line::from(Span::styled(
+            text,
+            Style::default().fg(palette.fg),
+        ))];
+        if state.last_layout_tier.shows_inspector()
+            && chunks[2].height >= 2
+            && let Some(hw) = &state.hardware_health
+            && let Some(bat) = &hw.battery
+        {
+            sensor_lines.push(format_battery_line(bat, state.language, &palette));
+        }
         frame.render_widget(
-            Paragraph::new(text)
+            Paragraph::new(sensor_lines)
                 .wrap(Wrap { trim: true })
-                .style(Style::default().fg(palette.fg)),
+                .style(palette.base_style()),
             chunks[2],
         );
     }
+}
+
+fn format_battery_line(
+    bat: &BatteryHealth,
+    lang: Language,
+    palette: &ThemePalette,
+) -> Line<'static> {
+    if !bat.present {
+        return Line::from(vec![
+            Span::styled(
+                format!("{} ", tr(lang, "monitor.bat_label")),
+                palette.muted_style(),
+            ),
+            Span::styled(tr(lang, "monitor.bat_none"), palette.muted_style()),
+        ]);
+    }
+    let pct_str = bat
+        .percent
+        .map(|p| format!("{p:.0}%"))
+        .unwrap_or_else(|| "—".to_string());
+    let mut details = Vec::new();
+    if let Some(cap) = bat.max_capacity_percent {
+        details.push(format!("{cap:.0}% {}", tr(lang, "monitor.cap_short")));
+    }
+    if let Some(cyc) = bat.cycle_count {
+        details.push(format!("{cyc} {}", tr(lang, "monitor.cyc_short")));
+    }
+    let chg = if bat.charging {
+        format!(" [{}]", tr(lang, "monitor.charging_short"))
+    } else {
+        String::new()
+    };
+    let detail_part = if details.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", details.join(", "))
+    };
+    let bat_color = if bat.percent.is_some_and(|p| p < 15.0)
+        || bat.max_capacity_percent.is_some_and(|c| c < 60.0)
+    {
+        palette.danger
+    } else if bat.max_capacity_percent.is_some_and(|c| c < 75.0) {
+        palette.warning
+    } else {
+        palette.success
+    };
+    Line::from(vec![
+        Span::styled(
+            format!("{} ", tr(lang, "monitor.bat_label")),
+            palette.muted_style(),
+        ),
+        Span::styled(
+            format!("{pct_str}{chg}{detail_part}"),
+            Style::default().fg(bat_color),
+        ),
+    ])
+}
+
+fn format_smart_disk_line(
+    disk: &DiskSmartHealth,
+    lang: Language,
+    palette: &ThemePalette,
+) -> Line<'static> {
+    let is_failing = disk.healthy == Some(false) || disk.wear_percent_used.is_some_and(|w| w >= 95);
+    let is_elevated = disk.wear_percent_used.is_some_and(|w| w >= 80);
+    let (status_txt, status_style) = if is_failing {
+        (
+            tr(lang, "monitor.smart_failing"),
+            Style::default()
+                .fg(palette.danger)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if is_elevated {
+        (
+            tr(lang, "health.warning"),
+            Style::default().fg(palette.warning),
+        )
+    } else if disk.healthy == Some(true) {
+        (
+            tr(lang, "health.healthy"),
+            Style::default().fg(palette.success),
+        )
+    } else {
+        (tr(lang, "monitor.smart_unknown"), palette.muted_style())
+    };
+
+    let mut details = Vec::new();
+    if let Some(wear) = disk.wear_percent_used {
+        details.push(format!("{wear}% {}", tr(lang, "monitor.smart_wear")));
+    }
+    if let Some(temp) = disk.temperature_celsius {
+        details.push(format!("{temp:.0}°C"));
+    }
+    let detail_str = if details.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", details.join(", "))
+    };
+
+    Line::from(vec![
+        Span::styled(
+            format!("{} {}: ", tr(lang, "monitor.smart_label"), disk.device),
+            palette.muted_style(),
+        ),
+        Span::styled(status_txt, status_style),
+        Span::styled(detail_str, palette.muted_style()),
+    ])
 }
 
 fn render_disk_io_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -470,55 +611,158 @@ fn render_disk_io_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         return;
     }
 
-    let Some(res) = &state.resources else {
-        return;
+    let smart_disks = if state.last_layout_tier.shows_inspector() {
+        state
+            .hardware_health
+            .as_ref()
+            .map(|hw| hw.smart_disks.as_slice())
+            .unwrap_or(&[])
+    } else {
+        &[]
     };
 
-    let max_rows = inner.height as usize;
+    let disk_count = state.resources.as_ref().map_or(0, |r| r.disks.len());
+    let smart_slots = if smart_disks.is_empty() {
+        0
+    } else if disk_count > 0 {
+        smart_disks
+            .len()
+            .min(2)
+            .min(inner.height.saturating_sub(1) as usize)
+    } else {
+        smart_disks.len().min(inner.height as usize)
+    };
+    let max_disk_rows = (inner.height as usize).saturating_sub(smart_slots);
     let bar_w = if inner.width < 42 { 6 } else { 10 };
-    let lines: Vec<Line<'_>> = res
-        .disks
-        .iter()
-        .take(max_rows)
-        .map(|d| {
-            let total = d.total_bytes.max(1);
-            let used = d.total_bytes.saturating_sub(d.available_bytes);
-            let ratio = (used as f64 / total as f64).clamp(0.0, 1.0);
-            let pct = (ratio * 100.0).round() as u64;
-            let bar_color = if ratio >= 0.9 {
-                palette.danger
-            } else if ratio >= 0.75 {
-                palette.warning
-            } else {
-                palette.success
-            };
-            let bar = fractional_bar(ratio, bar_w, state.icon_set);
-            let mount_str = truncate_chars(&d.mount_point.display().to_string(), 10);
-            let rw = format!(
-                "R:{} W:{}",
-                format_compact_bytes(d.read_bytes_per_sec as u64),
-                format_compact_bytes(d.write_bytes_per_sec as u64),
-            );
-            let space = if inner.width < 42 {
-                format!("{} free", format_compact_bytes(d.available_bytes))
-            } else {
-                format!(
-                    "{pct:>3}% ({}/{})",
-                    format_compact_bytes(d.available_bytes),
-                    format_compact_bytes(d.total_bytes)
-                )
-            };
 
+    let mut lines: Vec<Line<'_>> = if let Some(res) = &state.resources {
+        res.disks
+            .iter()
+            .take(max_disk_rows)
+            .map(|d| {
+                let total = d.total_bytes.max(1);
+                let used = d.total_bytes.saturating_sub(d.available_bytes);
+                let ratio = (used as f64 / total as f64).clamp(0.0, 1.0);
+                let pct = (ratio * 100.0).round() as u64;
+                let bar_color = if ratio >= 0.9 {
+                    palette.danger
+                } else if ratio >= 0.75 {
+                    palette.warning
+                } else {
+                    palette.success
+                };
+                let bar = fractional_bar(ratio, bar_w, state.icon_set);
+                let mount_str = truncate_chars(&d.mount_point.display().to_string(), 10);
+                let rw = format!(
+                    "R:{} W:{}",
+                    format_compact_bytes(d.read_bytes_per_sec as u64),
+                    format_compact_bytes(d.write_bytes_per_sec as u64),
+                );
+                let space = if inner.width < 42 {
+                    format!("{} free", format_compact_bytes(d.available_bytes))
+                } else {
+                    format!(
+                        "{pct:>3}% ({}/{})",
+                        format_compact_bytes(d.available_bytes),
+                        format_compact_bytes(d.total_bytes)
+                    )
+                };
+
+                Line::from(vec![
+                    Span::styled(format!("{mount_str} "), Style::default().fg(palette.fg)),
+                    Span::styled(bar, Style::default().fg(bar_color)),
+                    Span::raw(" "),
+                    Span::styled(space, Style::default().fg(palette.info)),
+                    Span::raw(" "),
+                    Span::styled(rw, palette.muted_style()),
+                ])
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    for disk in smart_disks.iter().take(smart_slots) {
+        lines.push(format_smart_disk_line(disk, state.language, &palette));
+    }
+
+    if !lines.is_empty() {
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+}
+
+fn render_networked_processes(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let palette = state.palette();
+    let title = format!(
+        " {} ({}) ",
+        tr(state.language, "monitor.net_procs_title"),
+        state.process_network.len()
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.border_style())
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if state.process_network.is_empty() {
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "monitor.net_procs_empty"))
+                .style(palette.muted_style()),
+            inner,
+        );
+        return;
+    }
+
+    let lines: Vec<Line<'static>> = state
+        .process_network
+        .iter()
+        .take(inner.height as usize)
+        .map(|p| {
+            let udp_part = if p.udp_sockets > 0 {
+                format!(" · {} udp", p.udp_sockets)
+            } else {
+                String::new()
+            };
+            let listen_style = if p.tcp_listen > 0 {
+                Style::default().fg(palette.success)
+            } else {
+                palette.muted_style()
+            };
             Line::from(vec![
-                Span::styled(format!("{mount_str} "), Style::default().fg(palette.fg)),
-                Span::styled(bar, Style::default().fg(bar_color)),
-                Span::raw(" "),
-                Span::styled(space, Style::default().fg(palette.info)),
-                Span::raw(" "),
-                Span::styled(rw, palette.muted_style()),
+                Span::styled(format!("{:>6} ", p.pid), palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", p.process_name),
+                    Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "{} {}",
+                        p.tcp_established,
+                        tr(state.language, "monitor.est_short")
+                    ),
+                    Style::default().fg(palette.info),
+                ),
+                Span::styled(" / ", palette.muted_style()),
+                Span::styled(
+                    format!(
+                        "{} {}",
+                        p.tcp_listen,
+                        tr(state.language, "monitor.listen_short")
+                    ),
+                    listen_style,
+                ),
+                Span::styled(udp_part, palette.muted_style()),
             ])
         })
         .collect();
+
     frame.render_widget(Paragraph::new(lines), inner);
 }
 

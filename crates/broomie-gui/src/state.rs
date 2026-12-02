@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use broomie_core::analyzer::{ConfigReference, DiskTreeNode, HiddenSpaceInsight, LargeFileEntry};
+use broomie_core::analyzer::{
+    ConfigReference, DiskTreeNode, HiddenSpaceInsight, LargeFileEntry, OrphanedAppEntry,
+    OutdatedReport,
+};
 use broomie_core::cleaners::dev::docker::{
     conflicting_prune_item_ids, deduplicate_overlapping_prune_items,
 };
@@ -9,8 +12,9 @@ use broomie_core::cleaners::{
     CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
 };
 use broomie_core::monitor::{
-    AgentNode, AgentState, AgentTreeSnapshot, JunkReport, ReapReport, ResourceSnapshot,
-    SystemHealthScore,
+    AgentNode, AgentState, AgentTreeSnapshot, HardwareHealthSnapshot, JunkReport,
+    ProcessSocketSummary, ReapReport, ResourceSnapshot, SystemHealthScore,
+    compute_health_score_with_hardware,
 };
 use broomie_core::platform::{ElevationPlan, OsKind, PlatformProfile, PrivilegeLevel};
 use broomie_core::{
@@ -186,12 +190,16 @@ pub struct GuiState {
     pub selected_clean_ids: BTreeSet<String>,
     pub elevation_prompt: Option<GuiElevationPrompt>,
     pub resources: Option<ResourceSnapshot>,
+    pub hardware_health: Option<HardwareHealthSnapshot>,
+    pub process_network: Vec<ProcessSocketSummary>,
     pub agents: Option<AgentTreeSnapshot>,
     pub junk_report: Option<JunkReport>,
     pub last_reap: Option<ReapReport>,
     pub disk_tree: Option<DiskTreeNode>,
     pub large_files: Vec<LargeFileEntry>,
     pub hidden_space_insights: Vec<HiddenSpaceInsight>,
+    pub orphaned_app_data: Vec<OrphanedAppEntry>,
+    pub outdated_report: Option<OutdatedReport>,
     pub last_uninstall_refs: Option<(String, Vec<ConfigReference>, Option<String>)>,
     pub large_min_size_mb: u64,
     pub selected_large_paths: BTreeSet<PathBuf>,
@@ -224,12 +232,16 @@ impl GuiState {
             selected_clean_ids: BTreeSet::new(),
             elevation_prompt: None,
             resources: None,
+            hardware_health: None,
+            process_network: Vec::new(),
             agents: None,
             junk_report: None,
             last_reap: None,
             disk_tree: None,
             large_files: Vec::new(),
             hidden_space_insights: Vec::new(),
+            orphaned_app_data: Vec::new(),
+            outdated_report: None,
             last_uninstall_refs: None,
             large_min_size_mb: 50,
             selected_large_paths: BTreeSet::new(),
@@ -756,6 +768,44 @@ impl GuiState {
                 self.clean_summary = Some(summary);
                 self.busy = false;
             }
+            CoreEvent::OrphanedAppDataReady(entries) => {
+                let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
+                self.status_message = format!(
+                    "Orphaned app data: {} entry(s) ({})",
+                    entries.len(),
+                    format_bytes(total_bytes)
+                );
+                self.orphaned_app_data = entries;
+                self.busy = false;
+            }
+            CoreEvent::OutdatedPackagesReady(report) => {
+                self.status_message = format!(
+                    "Outdated packages: {} update(s) across {} manager(s)",
+                    report.packages.len(),
+                    report.checked_managers.len()
+                );
+                self.outdated_report = Some(report);
+                self.busy = false;
+            }
+            CoreEvent::HardwareHealthReady(snapshot) => {
+                let battery_summary = snapshot
+                    .battery
+                    .as_ref()
+                    .map(|b| format!("battery {}", b.detail))
+                    .unwrap_or_else(|| "no battery".to_string());
+                self.status_message = format!(
+                    "Hardware health: {} SMART disk(s), {battery_summary}",
+                    snapshot.smart_disks.len()
+                );
+                self.hardware_health = Some(snapshot);
+                self.busy = false;
+            }
+            CoreEvent::ProcessNetworkReady(summaries) => {
+                self.status_message =
+                    format!("Process network: {} active process(es)", summaries.len());
+                self.process_network = summaries;
+                self.busy = false;
+            }
             CoreEvent::Error(msg) => {
                 if let Some(prompt) = &mut self.elevation_prompt
                     && prompt.submitting
@@ -956,8 +1006,9 @@ impl GuiState {
         true
     }
 
-    /// Computes a deterministic 0–100 [`SystemHealthScore`] from [`Self::resources`] and
-    /// coding-agent anomalies (`zombie + orphan + runaway`).
+    /// Computes a deterministic 0–100 [`SystemHealthScore`] from [`Self::resources`],
+    /// coding-agent anomalies (`zombie + orphan + runaway`), and optional
+    /// [`Self::hardware_health`] telemetry.
     pub fn health_score(&self) -> Option<SystemHealthScore> {
         let res = self.resources.as_ref()?;
         let anomalies = self
@@ -965,7 +1016,11 @@ impl GuiState {
             .as_ref()
             .map(|ag| ag.zombie_count + ag.orphan_count + ag.runaway_count)
             .unwrap_or(0);
-        Some(res.health_score(anomalies))
+        Some(compute_health_score_with_hardware(
+            res,
+            anomalies,
+            self.hardware_health.as_ref(),
+        ))
     }
 
     /// Selects an optimization recommendation by `id` for detail inspection.
