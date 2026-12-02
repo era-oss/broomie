@@ -40,7 +40,18 @@ mise run check
 
 # Run tests
 cargo test --workspace
+
+# Preview next SemVer version or regenerate CHANGELOG.md
+mise run next-version
+mise run changelog
 ```
+
+## Releases & Changelog
+
+Broomie uses [Conventional Commits](https://www.conventionalcommits.org/) with [git-cliff](https://git-cliff.org/) (`cliff.toml`) and [cargo-dist](https://opensource.axo.dev/cargo-dist/) for automated SemVer releases:
+
+- Pushes to `main` trigger [`.github/workflows/auto-release.yml`](.github/workflows/auto-release.yml), which computes the next SemVer version via `git-cliff --bumped-version`, bumps `Cargo.toml`/`Cargo.lock`, updates `CHANGELOG.md`, tags `v<version>`, and invokes [`.github/workflows/release.yml`](.github/workflows/release.yml) to build cross-platform binaries and publish the GitHub Release with `git-cliff` release notes.
+- Manual tag pushes (`vX.Y.Z`) and `workflow_dispatch` dry-runs (`dry_run: true`) are also supported.
 
 ## Documentation
 

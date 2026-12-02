@@ -14,6 +14,7 @@ rust = "stable"
 "cargo:typos-cli" = "latest"
 taplo = "latest"
 just = "latest"
+git-cliff = "latest"
 
 [env]
 RUST_BACKTRACE = "1"
@@ -51,3 +52,11 @@ run = "cargo nextest run --workspace"
 [tasks.audit]
 description = "Audit dependency licenses and security advisories"
 run = "cargo deny check"
+
+[tasks.changelog]
+description = "Regenerate CHANGELOG.md from git history using git-cliff"
+run = "git-cliff -o CHANGELOG.md"
+
+[tasks.next-version]
+description = "Print the next bumped SemVer tag using git-cliff"
+run = "git-cliff --bumped-version"

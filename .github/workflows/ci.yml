@@ -6,13 +6,20 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
 jobs:
   check:
-    name: Format, Clippy & Deny (${{ matrix.os }})
+    name: Format, Clippy & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -28,11 +35,20 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install Linux system dependencies for rune
+      - name: Install Linux system dependencies for rune and arboard
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev pkg-config
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libfontconfig1-dev \
+            pkg-config
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -41,7 +57,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+
+      - name: Run headless GUI tests (--no-default-features)
+        run: cargo test -p broomie-gui --no-default-features --locked
 
       - name: Check cargo-deny (Linux)
         if: runner.os == 'Linux'

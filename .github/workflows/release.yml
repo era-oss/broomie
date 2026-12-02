@@ -7,6 +7,16 @@ on:
   push:
     tags:
       - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_DIST_VERSION: "0.34.0"
 
 jobs:
   plan:
@@ -14,20 +24,24 @@ jobs:
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
       tag: ${{ steps.plan.outputs.tag }}
-      tag-flag: ${{ steps.plan.outputs.tag-flag }}
-      publishing: ${{ steps.plan.outputs.publishing }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
           persist-credentials: false
           submodules: recursive
       - name: Install cargo-dist
-        run: cargo install cargo-dist --locked --version 0.34.0
-      - id: plan
+        shell: bash
         run: |
-          dist plan --tag=${{ github.ref_name }} --output-format=json > dist-manifest.json
+          curl --proto '=https' --tlsv1.2 -LsSf "https://github.com/axodotdev/cargo-dist/releases/download/v${CARGO_DIST_VERSION}/cargo-dist-installer.sh" | sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - id: plan
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          dist plan --tag="$TAG" --output-format=json > dist-manifest.json
           echo "manifest=$(jq -c . dist-manifest.json)" >> "$GITHUB_OUTPUT"
-          echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
   build-local-artifacts:
     name: Build (${{ matrix.target }})
@@ -37,7 +51,7 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
+            runner: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
           - target: x86_64-apple-darwin
@@ -50,12 +64,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Install cargo-dist
-        run: cargo install cargo-dist --locked --version 0.34.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Install cargo-dist (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf "https://github.com/axodotdev/cargo-dist/releases/download/v${CARGO_DIST_VERSION}/cargo-dist-installer.sh" | sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install cargo-dist (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm "https://github.com/axodotdev/cargo-dist/releases/download/v${env:CARGO_DIST_VERSION}/cargo-dist-installer.ps1" | iex
+          Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.cargo\bin"
       - name: Build artifacts
         run: dist build --artifacts=local --target=${{ matrix.target }} --tag=${{ needs.plan.outputs.tag }}
       - uses: actions/upload-artifact@v4
@@ -69,10 +97,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Install cargo-dist
-        run: cargo install cargo-dist --locked --version 0.34.0
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf "https://github.com/axodotdev/cargo-dist/releases/download/v${CARGO_DIST_VERSION}/cargo-dist-installer.sh" | sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@v4
         with:
           pattern: artifacts-*
@@ -90,11 +122,30 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 0
+      - name: Install git-cliff
+        uses: taiki-e/install-action@v2
+        with:
+          tool: git-cliff
       - uses: actions/download-artifact@v4
         with:
           name: artifacts-global
           path: target/distrib
+      - name: Generate release notes with git-cliff
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          git-cliff --tag "$TAG" --latest --strip header > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "Release ${TAG}" > release-notes.md
+          fi
+          cat release-notes.md
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.plan.outputs.tag }}
+          name: ${{ needs.plan.outputs.tag }}
+          body_path: release-notes.md
           files: target/distrib/*
