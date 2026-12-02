@@ -128,6 +128,7 @@ impl GuiAdapter {
                             top: 50,
                         },
                     },
+                    CoreCommand::ListHiddenSpaceInsights,
                 ];
                 let mut first_err: Option<GuiError> = None;
                 for cmd in cmds {

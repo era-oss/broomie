@@ -5,10 +5,12 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use broomie_analyzer::{
-    AppRemnant, AppSource, DiskTreeNode, DuplicateGroup, DuplicateReport, HygieneScanReport,
-    InstalledApp, LargeFileEntry, RemnantKind, StartupBackend, StartupEntry, find_app_remnants,
+    AppRemnant, AppSource, ConfigReference, DiskTreeNode, DuplicateGroup, DuplicateReport,
+    HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry, RemnantKind,
+    StartupBackend, StartupEntry, collect_hidden_space_insights, find_app_remnants,
     find_duplicates, find_empty_and_broken, find_large_old_files, list_installed_apps,
-    list_startup_entries, scan_disk_tree, set_startup_enabled,
+    list_startup_entries, official_uninstaller_warning, scan_config_references, scan_disk_tree,
+    set_startup_enabled,
 };
 use broomie_cleaners::dev::docker::{
     DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
@@ -575,6 +577,18 @@ impl CoreBackend for RealCoreBackend {
                 Ok(())
             }
 
+            CoreCommand::ListHiddenSpaceInsights => {
+                let paths = self.paths.clone();
+                let insights =
+                    tokio::task::spawn_blocking(move || collect_hidden_space_insights(&paths))
+                        .await
+                        .map_err(|e| {
+                            BroomieError::Other(format!("hidden space insights join error: {e}"))
+                        })?;
+                Self::emit(&events, CoreEvent::HiddenSpaceInsightsReady(insights)).await;
+                Ok(())
+            }
+
             CoreCommand::FindLargeOld { root, filter } => {
                 let cancel_bg = cancel.clone();
                 let entries = tokio::task::spawn_blocking(move || {
@@ -836,27 +850,108 @@ impl CoreBackend for RealCoreBackend {
                 let storage = self.storage.clone();
                 let cancel_bg = cancel.clone();
                 let events_bg = events.clone();
+                let app_id_for_task = app_identifier.clone();
 
-                let summary =
-                    tokio::task::spawn_blocking(move || -> Result<CleanSummary, BroomieError> {
+                let (summary, refs, official_warning) = tokio::task::spawn_blocking(
+                    move || -> Result<(CleanSummary, Vec<ConfigReference>, Option<String>), BroomieError> {
                         let apps = list_installed_apps(&profile, &paths)?;
+                        let matched_app = apps.iter().find(|a| {
+                            a.identifier.eq_ignore_ascii_case(&app_id_for_task)
+                                || a.name.eq_ignore_ascii_case(&app_id_for_task)
+                        });
+                        let official_warning = matched_app
+                            .and_then(|app| {
+                                official_uninstaller_warning(&app.name, Some(&app.identifier))
+                            })
+                            .or_else(|| {
+                                official_uninstaller_warning(
+                                    &app_id_for_task,
+                                    Some(&app_id_for_task),
+                                )
+                            })
+                            .map(str::to_string);
+
+                        let mut tokens = vec![app_id_for_task.clone()];
+                        if let Some(app) = matched_app {
+                            if !tokens.iter().any(|t| t.eq_ignore_ascii_case(&app.name)) {
+                                tokens.push(app.name.clone());
+                            }
+                            if !tokens
+                                .iter()
+                                .any(|t| t.eq_ignore_ascii_case(&app.identifier))
+                            {
+                                tokens.push(app.identifier.clone());
+                            }
+                            if let Some(stem) = app
+                                .install_path
+                                .as_ref()
+                                .and_then(|p| p.file_stem())
+                                .and_then(|s| s.to_str())
+                                && !tokens.iter().any(|t| t.eq_ignore_ascii_case(stem))
+                            {
+                                tokens.push(stem.to_string());
+                            }
+                        }
+
+                        if let Some(ref warning) = official_warning
+                            && !remnants_only
+                            && mode != DeletionMode::DryRun
+                        {
+                            let target_path = matched_app
+                                .and_then(|a| a.install_path.clone())
+                                .unwrap_or_else(|| PathBuf::from(&app_id_for_task));
+                            let session_id =
+                                format!("uninstall-refused-{}", Utc::now().timestamp_millis());
+                            if let Some(db) = storage.as_deref() {
+                                let record = AuditRecord {
+                                    id: None,
+                                    session_id: session_id.clone(),
+                                    timestamp: Utc::now(),
+                                    cleaner_id: "uninstaller.app".to_string(),
+                                    path: target_path.to_string_lossy().into_owned(),
+                                    size_bytes: 0,
+                                    deletion_mode: format!("{mode:?}"),
+                                    risk_level: "Caution".to_string(),
+                                    outcome: "Skipped".to_string(),
+                                    error_msg: Some(warning.clone()),
+                                };
+                                db.record_audit(&record)?;
+                            }
+                            let summary = CleanSummary {
+                                session_id,
+                                mode,
+                                freed_bytes: 0,
+                                succeeded_count: 0,
+                                failed_count: 0,
+                                skipped_count: 1,
+                                outcomes: vec![CleanItemOutcome {
+                                    item_id: format!(
+                                        "app.official_uninstaller:{app_id_for_task}"
+                                    ),
+                                    path: target_path,
+                                    size_bytes: 0,
+                                    outcome: "Skipped".to_string(),
+                                    error: Some(warning.clone()),
+                                }],
+                            };
+                            let refs = scan_config_references(&paths.home, &tokens);
+                            return Ok((summary, refs, official_warning));
+                        }
+
                         let remnants =
-                            find_app_remnants(&paths, &apps, Some(app_identifier.as_str()))?;
+                            find_app_remnants(&paths, &apps, Some(app_id_for_task.as_str()))?;
 
                         let mut items: Vec<CleanItem> =
                             remnants.iter().map(clean_item_from_remnant).collect();
 
                         if !remnants_only
-                            && let Some(app) = apps.iter().find(|a| {
-                                a.identifier.eq_ignore_ascii_case(&app_identifier)
-                                    || a.name.eq_ignore_ascii_case(&app_identifier)
-                            })
+                            && let Some(app) = matched_app
                             && let Some(app_item) = build_app_uninstall_item(app, &profile, &paths)
                         {
                             items.push(app_item);
                         }
 
-                        guard.execute_clean_with_progress(
+                        let summary = guard.execute_clean_with_progress(
                             &items,
                             mode,
                             false,
@@ -872,14 +967,26 @@ impl CoreBackend for RealCoreBackend {
                                     tracing::trace!(%err, "clean progress event dropped");
                                 }
                             }),
-                        )
-                    })
-                    .await
-                    .map_err(|e| {
-                        BroomieError::Other(format!("uninstall task join error: {e}"))
-                    })??;
+                        )?;
+                        let refs = scan_config_references(&paths.home, &tokens);
+                        Ok((summary, refs, official_warning))
+                    },
+                )
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("uninstall task join error: {e}"))
+                })??;
 
                 Self::emit(&events, CoreEvent::CleanCompleted(summary)).await;
+                Self::emit(
+                    &events,
+                    CoreEvent::UninstallConfigRefsReady {
+                        app_identifier,
+                        refs,
+                        official_warning,
+                    },
+                )
+                .await;
                 Ok(())
             }
 
@@ -1014,6 +1121,29 @@ fn compute_scan_totals(items: &[CleanItem]) -> (u64, u64) {
     (total_bytes, selected_bytes)
 }
 
+fn is_brew_cask(identifier: &str, install_path: Option<&Path>) -> bool {
+    if let Some(path) = install_path {
+        let raw = path.to_string_lossy();
+        if raw.contains("Caskroom") || path.extension().is_some_and(|e| e == "app") {
+            return true;
+        }
+    }
+    if Path::new("/opt/homebrew/Caskroom")
+        .join(identifier)
+        .is_dir()
+        || Path::new("/usr/local/Caskroom").join(identifier).is_dir()
+    {
+        return true;
+    }
+    std::process::Command::new("brew")
+        .args(["list", "--cask", identifier])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn build_app_uninstall_item(
     app: &InstalledApp,
     profile: &PlatformProfile,
@@ -1088,26 +1218,44 @@ fn build_app_uninstall_item(
             activity: None,
             notes: Some(format!("Runs flatpak uninstall -y {}", app.identifier)),
         }),
-        AppSource::Brew => Some(CleanItem {
-            id: format!("app.brew:{}", app.identifier),
-            cleaner_id: "uninstaller.app".to_string(),
-            label: format!("Homebrew Uninstall: {}", app.name),
-            path: paths.home.join("Library/Caches/Homebrew"),
-            allowed_root: None,
-            size_bytes: app.estimated_size_bytes.unwrap_or(0),
-            file_count: 1,
-            category: CleanerCategory::Remnant,
-            risk: RiskLevel::Caution,
-            method: CleanMethod::CliCommand {
-                program: "brew".to_string(),
-                args: vec!["uninstall".to_string(), app.identifier.clone()],
-            },
-            selected_by_default: false,
-            requires_elevation: None,
-            active_pids: Vec::new(),
-            activity: None,
-            notes: Some(format!("Runs brew uninstall {}", app.identifier)),
-        }),
+        AppSource::Brew => {
+            let is_cask = matches!(profile.os, OsKind::MacOs { .. })
+                && is_brew_cask(&app.identifier, app.install_path.as_deref());
+            let args = if is_cask {
+                vec![
+                    "uninstall".to_string(),
+                    "--cask".to_string(),
+                    app.identifier.clone(),
+                ]
+            } else {
+                vec!["uninstall".to_string(), app.identifier.clone()]
+            };
+            let note = if is_cask {
+                format!("Runs brew uninstall --cask {}", app.identifier)
+            } else {
+                format!("Runs brew uninstall {}", app.identifier)
+            };
+            Some(CleanItem {
+                id: format!("app.brew:{}", app.identifier),
+                cleaner_id: "uninstaller.app".to_string(),
+                label: format!("Homebrew Uninstall: {}", app.name),
+                path: paths.home.join("Library/Caches/Homebrew"),
+                allowed_root: None,
+                size_bytes: app.estimated_size_bytes.unwrap_or(0),
+                file_count: 1,
+                category: CleanerCategory::Remnant,
+                risk: RiskLevel::Caution,
+                method: CleanMethod::CliCommand {
+                    program: "brew".to_string(),
+                    args,
+                },
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: Some(note),
+            })
+        }
         AppSource::Pacman => {
             let elevation = if needs_elev {
                 ElevationPlan::for_command(
@@ -2272,6 +2420,26 @@ impl CoreBackend for MockCoreBackend {
                 .await;
                 Ok(())
             }
+            CoreCommand::ListHiddenSpaceInsights => {
+                let insights = vec![
+                    HiddenSpaceInsight {
+                        id: "old_downloads_90d".to_string(),
+                        label: "Old Downloads (90d+)".to_string(),
+                        path: self.paths.home.join("Downloads"),
+                        size_bytes: 1_450 * 1024 * 1024,
+                        hint: "Files in Downloads untouched for 90+ days; review old installers, archives, and disk images.".to_string(),
+                    },
+                    HiddenSpaceInsight {
+                        id: "docker_data".to_string(),
+                        label: "Docker Data".to_string(),
+                        path: self.paths.home.join(".local/share/docker"),
+                        size_bytes: 3_200 * 1024 * 1024,
+                        hint: "Rootless Docker images, containers, and volumes; prune unused data with 'docker system prune'.".to_string(),
+                    },
+                ];
+                RealCoreBackend::emit(&events, CoreEvent::HiddenSpaceInsightsReady(insights)).await;
+                Ok(())
+            }
             CoreCommand::FindLargeOld { root, filter } => {
                 let mut entries = vec![LargeFileEntry {
                     path: root.join("iso/archlinux.iso"),
@@ -2443,34 +2611,64 @@ impl CoreBackend for MockCoreBackend {
             }
             CoreCommand::UninstallApp {
                 app_identifier,
+                remnants_only,
                 mode,
-                ..
             } => {
-                let needle = app_identifier.to_ascii_lowercase();
-                let matching: Vec<&AppRemnant> = self
-                    .remnants
-                    .iter()
-                    .filter(|r| r.app_name.to_ascii_lowercase().contains(&needle))
-                    .collect();
-                let mut freed_bytes = 0u64;
-                let mut outcomes = Vec::new();
-                for r in &matching {
-                    freed_bytes = freed_bytes.saturating_add(r.size_bytes);
-                    outcomes.push(CleanItemOutcome {
-                        item_id: format!("remnant:{}", r.path.to_string_lossy()),
-                        path: r.path.clone(),
-                        size_bytes: r.size_bytes,
-                        outcome: if mode == DeletionMode::DryRun {
-                            "DryRun".to_string()
-                        } else {
-                            "Trashed".to_string()
-                        },
-                        error: None,
-                    });
-                }
-                RealCoreBackend::emit(
-                    &events,
-                    CoreEvent::CleanCompleted(CleanSummary {
+                let matched_app = self.apps.iter().find(|a| {
+                    a.identifier.eq_ignore_ascii_case(&app_identifier)
+                        || a.name.eq_ignore_ascii_case(&app_identifier)
+                });
+                let official_warning = matched_app
+                    .and_then(|app| official_uninstaller_warning(&app.name, Some(&app.identifier)))
+                    .or_else(|| {
+                        official_uninstaller_warning(&app_identifier, Some(&app_identifier))
+                    })
+                    .map(str::to_string);
+
+                let (summary, refs) = if let Some(ref warning) = official_warning
+                    && !remnants_only
+                    && mode != DeletionMode::DryRun
+                {
+                    let summary = CleanSummary {
+                        session_id: format!("mock-uninstall-{}", Utc::now().timestamp_millis()),
+                        mode,
+                        freed_bytes: 0,
+                        succeeded_count: 0,
+                        failed_count: 0,
+                        skipped_count: 1,
+                        outcomes: vec![CleanItemOutcome {
+                            item_id: format!("app.official_uninstaller:{app_identifier}"),
+                            path: PathBuf::from(&app_identifier),
+                            size_bytes: 0,
+                            outcome: "Skipped".to_string(),
+                            error: Some(warning.clone()),
+                        }],
+                    };
+                    (summary, Vec::new())
+                } else {
+                    let needle = app_identifier.to_ascii_lowercase();
+                    let matching: Vec<&AppRemnant> = self
+                        .remnants
+                        .iter()
+                        .filter(|r| r.app_name.to_ascii_lowercase().contains(&needle))
+                        .collect();
+                    let mut freed_bytes = 0u64;
+                    let mut outcomes = Vec::new();
+                    for r in &matching {
+                        freed_bytes = freed_bytes.saturating_add(r.size_bytes);
+                        outcomes.push(CleanItemOutcome {
+                            item_id: format!("remnant:{}", r.path.to_string_lossy()),
+                            path: r.path.clone(),
+                            size_bytes: r.size_bytes,
+                            outcome: if mode == DeletionMode::DryRun {
+                                "DryRun".to_string()
+                            } else {
+                                "Trashed".to_string()
+                            },
+                            error: None,
+                        });
+                    }
+                    let summary = CleanSummary {
                         session_id: format!("mock-uninstall-{}", Utc::now().timestamp_millis()),
                         mode,
                         freed_bytes,
@@ -2478,7 +2676,23 @@ impl CoreBackend for MockCoreBackend {
                         failed_count: 0,
                         skipped_count: 0,
                         outcomes,
-                    }),
+                    };
+                    let refs = vec![ConfigReference {
+                        file: self.paths.home.join(".zshrc"),
+                        line: 14,
+                        matched_token: app_identifier.clone(),
+                    }];
+                    (summary, refs)
+                };
+
+                RealCoreBackend::emit(&events, CoreEvent::CleanCompleted(summary)).await;
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::UninstallConfigRefsReady {
+                        app_identifier,
+                        refs,
+                        official_warning,
+                    },
                 )
                 .await;
                 Ok(())

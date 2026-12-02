@@ -717,3 +717,183 @@ fn validate_path_normalizes_trailing_slashes_on_root_and_target() {
     assert_eq!(summary.succeeded_count, 1);
     assert!(!gocache_dir.exists());
 }
+
+struct FailingProcessInspector;
+
+impl broomie_core::platform::ProcessInspector for FailingProcessInspector {
+    fn list_processes(&self) -> Result<Vec<ProcessInfo>, broomie_core::platform::PlatformError> {
+        Err(broomie_core::platform::PlatformError::System(
+            "simulated procfs failure".to_string(),
+        ))
+    }
+
+    fn is_process_alive(&self, _pid: u32) -> bool {
+        false
+    }
+
+    fn current_pid(&self) -> u32 {
+        9999
+    }
+
+    fn protected_ancestor_pids(&self) -> Vec<u32> {
+        vec![0, 1, 9999]
+    }
+}
+
+#[test]
+fn tri_state_process_probe_fails_closed_for_guarded_items() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_dir = home.join(".cache/firefox");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir");
+    let target = cache_dir.join("cache.bin");
+    std::fs::write(&target, b"keep-me").expect("write");
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let failing = FailingProcessInspector;
+    let db = StorageDb::open_in_memory().expect("db");
+
+    let mut guarded_item = make_file_item("browser-guarded", target.clone(), Some(cache_dir), 7);
+    guarded_item.category = CleanerCategory::Browser;
+
+    let err = guard
+        .check_active_process(&guarded_item, &failing, false)
+        .expect_err("inconclusive process probe must fail closed");
+    assert!(matches!(err, SafetyError::ProcessProbeInconclusive { .. }));
+
+    let sum = guard
+        .execute_clean(
+            &[guarded_item.clone()],
+            DeletionMode::Permanent,
+            false,
+            &failing,
+            Some(&db),
+            &CancellationToken::new(),
+        )
+        .expect("execute_clean skips fail-closed");
+    assert_eq!(sum.skipped_count, 1);
+    assert_eq!(sum.succeeded_count, 0);
+    assert_eq!(
+        sum.outcomes[0].error.as_deref(),
+        Some("Process probe inconclusive (fail-closed)")
+    );
+    assert!(target.exists(), "guarded target must not be deleted");
+
+    // Explicit allow_active overrides the inconclusive process check.
+    let override_sum = guard
+        .execute_clean(
+            &[guarded_item],
+            DeletionMode::Permanent,
+            true,
+            &failing,
+            Some(&db),
+            &CancellationToken::new(),
+        )
+        .expect("allow_active overrides inconclusive probe");
+    assert_eq!(override_sum.succeeded_count, 1);
+    assert!(!target.exists());
+}
+
+#[test]
+fn sqlite_wal_shm_guard_skips_recently_active_wal_and_allows_override() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let profile_dir = home.join(".mozilla/firefox/default");
+    std::fs::create_dir_all(&profile_dir).expect("mkdir");
+    let db_path = profile_dir.join("places.sqlite");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT);
+             INSERT INTO t (body) VALUES ('hello');",
+        )
+        .expect("seed sqlite");
+    }
+
+    let wal_path = profile_dir.join("places.sqlite-wal");
+    let shm_path = profile_dir.join("places.sqlite-shm");
+    std::fs::write(&wal_path, b"non-empty-active-wal-frame").expect("write active wal");
+    std::fs::write(&shm_path, b"shm-index").expect("write active shm");
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+    let audit_db = StorageDb::open_in_memory().expect("audit db");
+
+    let mut vacuum_item = make_file_item(
+        "sqlite-wal-test",
+        db_path.clone(),
+        Some(profile_dir.clone()),
+        4096,
+    );
+    vacuum_item.category = CleanerCategory::Privacy;
+    vacuum_item.method = CleanMethod::SqliteVacuum;
+
+    assert!(matches!(
+        guard.check_sqlite_wal_in_use(&db_path, false),
+        Err(SafetyError::SqliteWalActive { .. })
+    ));
+
+    let skipped_sum = guard
+        .execute_clean(
+            &[vacuum_item.clone()],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            Some(&audit_db),
+            &CancellationToken::new(),
+        )
+        .expect("execute_clean skips active WAL");
+    assert_eq!(skipped_sum.skipped_count, 1);
+    assert_eq!(skipped_sum.succeeded_count, 0);
+    assert!(
+        skipped_sum.outcomes[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Active SQLite WAL in-use"))
+    );
+
+    // Zero-byte WAL is not active in-use.
+    std::fs::write(&wal_path, b"").expect("truncate wal");
+    guard
+        .check_sqlite_wal_in_use(&db_path, false)
+        .expect("zero-byte WAL is idle");
+
+    // Non-zero fresh WAL can be overridden explicitly via allow_active = true.
+    std::fs::write(&wal_path, b"non-empty-wal").expect("rewrite wal");
+    let mut prune_item =
+        make_file_item("sqlite-prune-wal", db_path.clone(), Some(profile_dir), 4096);
+    prune_item.category = CleanerCategory::Privacy;
+    prune_item.method = CleanMethod::SqliteDomainPrune {
+        tables: vec!["t".to_string()],
+        whitelist_domains: Vec::new(),
+    };
+    let prune_skipped = guard
+        .execute_clean(
+            &[prune_item],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            Some(&audit_db),
+            &CancellationToken::new(),
+        )
+        .expect("prune skips active WAL");
+    assert_eq!(prune_skipped.skipped_count, 1);
+
+    // Clean up fake sidecars before running real VACUUM with allow_active = true.
+    std::fs::remove_file(&wal_path).expect("rm fake wal");
+    std::fs::remove_file(&shm_path).expect("rm fake shm");
+    let vac_ok = guard
+        .execute_clean(
+            &[vacuum_item],
+            DeletionMode::Permanent,
+            true,
+            &inspector,
+            Some(&audit_db),
+            &CancellationToken::new(),
+        )
+        .expect("vacuum succeeds when WAL cleared");
+    assert_eq!(vac_ok.succeeded_count, 1);
+}

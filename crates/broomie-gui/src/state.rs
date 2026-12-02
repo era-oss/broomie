@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use broomie_core::analyzer::{DiskTreeNode, LargeFileEntry};
+use broomie_core::analyzer::{ConfigReference, DiskTreeNode, HiddenSpaceInsight, LargeFileEntry};
 use broomie_core::cleaners::dev::docker::{
     conflicting_prune_item_ids, deduplicate_overlapping_prune_items,
 };
@@ -190,6 +190,8 @@ pub struct GuiState {
     pub last_reap: Option<ReapReport>,
     pub disk_tree: Option<DiskTreeNode>,
     pub large_files: Vec<LargeFileEntry>,
+    pub hidden_space_insights: Vec<HiddenSpaceInsight>,
+    pub last_uninstall_refs: Option<(String, Vec<ConfigReference>, Option<String>)>,
     pub large_min_size_mb: u64,
     pub selected_large_paths: BTreeSet<PathBuf>,
     pub optimizations: Option<OptimizationReport>,
@@ -224,6 +226,8 @@ impl GuiState {
             last_reap: None,
             disk_tree: None,
             large_files: Vec::new(),
+            hidden_space_insights: Vec::new(),
+            last_uninstall_refs: None,
             large_min_size_mb: 50,
             selected_large_paths: BTreeSet::new(),
             optimizations: None,
@@ -495,6 +499,11 @@ impl GuiState {
                 self.disk_tree = Some(tree);
                 self.busy = false;
             }
+            CoreEvent::HiddenSpaceInsightsReady(insights) => {
+                self.status_message = format!("Found {} hidden space insight(s)", insights.len());
+                self.hidden_space_insights = insights;
+                self.busy = false;
+            }
             CoreEvent::LargeOldReady(entries) => {
                 self.status_message = format!("Found {} large/old files", entries.len());
                 self.large_files = entries;
@@ -549,6 +558,49 @@ impl GuiState {
                     apps.len(),
                     remnants.len()
                 );
+                self.busy = false;
+            }
+            CoreEvent::UninstallConfigRefsReady {
+                app_identifier,
+                refs,
+                official_warning,
+            } => {
+                if let Some(warning) = &official_warning {
+                    self.push_toast(
+                        GuiToastLevel::Warn,
+                        "Uninstaller",
+                        format!("{app_identifier}: {warning}"),
+                        None,
+                    );
+                    self.status_message =
+                        format!("Uninstaller warning ({app_identifier}): {warning}");
+                }
+                if !refs.is_empty() {
+                    let first = &refs[0];
+                    let detail = refs
+                        .iter()
+                        .map(|r| format!("{}:{} ({})", r.file.display(), r.line, r.matched_token))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.push_toast(
+                        GuiToastLevel::Info,
+                        "Uninstaller",
+                        format!(
+                            "{app_identifier}: {} config reference(s) remain (e.g. {}:{})",
+                            refs.len(),
+                            first.file.display(),
+                            first.line
+                        ),
+                        Some(detail),
+                    );
+                    if official_warning.is_none() {
+                        self.status_message = format!(
+                            "Found {} config reference(s) for {app_identifier}",
+                            refs.len()
+                        );
+                    }
+                }
+                self.last_uninstall_refs = Some((app_identifier, refs, official_warning));
                 self.busy = false;
             }
             CoreEvent::OptimizationsReady(report) => {

@@ -191,6 +191,7 @@ fn tr_en(key: &str) -> &'static str {
         "disk.large_subview_hint" => {
             "[h/l] Subview | Space: Select | c: Trash | m: Threshold | s: Scan"
         }
+        "disk.hidden_insights_title" => "Hidden Space Insights",
 
         // Monitor
         "monitor.cpu_cores" => "CPU Total & Per-Core",
@@ -271,6 +272,8 @@ fn tr_en(key: &str) -> &'static str {
         "tools.other_remnants" => "Other Uninstalled App Remnants",
         "tools.no_matching_remnants" => "No matching remnants for this app.",
         "tools.remnants_enter_hint" => "Press [Enter] on app to remove matched remnants to Trash",
+        "tools.official_uninstaller_title" => "Vendor Official Uninstaller Recommended",
+        "tools.config_refs_title" => "Config References Found",
         "tools.theme" => "Color Theme",
         "tools.lang" => "Language",
         "tools.idle_days" => "Stale Project Threshold (days)",
@@ -621,6 +624,7 @@ fn tr_vi(key: &str) -> &'static str {
         "disk.large_subview_hint" => {
             "[h/l] Chuyển mục | Space: Chọn | c: Thùng rác | m: Ngưỡng | s: Quét"
         }
+        "disk.hidden_insights_title" => "Phát hiện dung lượng ẩn",
 
         // Monitor
         "monitor.cpu_cores" => "CPU tổng & từng nhân",
@@ -705,6 +709,8 @@ fn tr_vi(key: &str) -> &'static str {
         "tools.remnants_enter_hint" => {
             "Nhấn [Enter] trên ứng dụng để chuyển dữ liệu thừa vào Thùng rác"
         }
+        "tools.official_uninstaller_title" => "Khuyến nghị dùng trình gỡ cài đặt chính thức",
+        "tools.config_refs_title" => "Liên kết cấu hình được tìm thấy",
         "tools.theme" => "Giao diện màu",
         "tools.lang" => "Ngôn ngữ",
         "tools.idle_days" => "Ngưỡng dự án cũ (ngày)",

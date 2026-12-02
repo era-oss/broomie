@@ -4,8 +4,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use broomie_core::analyzer::{AppSource, ConfigReference, InstalledApp};
 use broomie_core::monitor::{AgentNode, AgentRole, AgentState, AgentTreeSnapshot, ReapAction};
-use broomie_core::{CoreBackend, CoreCommand, Language, MockCoreBackend, ScanProfile, ThemeKind};
+use broomie_core::{
+    CoreBackend, CoreCommand, CoreEvent, DiagnosticLevel, Language, MockCoreBackend, ScanProfile,
+    ThemeKind,
+};
 use broomie_tui::{
     Action, AppState, ConfirmAction, ConfirmModal, DiskSubView, ElevationModal,
     LARGE_FILE_THRESHOLDS_MB, LogFilter, RadarSubView, StatusLevel, TabId, TerminalGuard,
@@ -2804,4 +2808,196 @@ async fn phase_c_bottom_right_toasts_and_modal_backdrop_scrim_rounded() {
     let (_buf_help, txt_help) = draw_to_string(&mut state, 100, 26);
     assert!(txt_help.contains("Lines 1–"));
     assert!(txt_help.contains("Active Tab: Dashboard"));
+}
+
+#[tokio::test]
+async fn wave2_hidden_space_insights_dispatch_and_disk_tree_rendering() {
+    let (backend, mut state) = populated_mock_state().await;
+    state.active_tab = TabId::Dashboard;
+    state.disk_subview = DiskSubView::Tree;
+
+    // Entering TabId::Disk dispatches ListHiddenSpaceInsights
+    let entry_effects = state.apply_action(Action::SelectTab(TabId::Disk));
+    assert!(
+        entry_effects.iter().any(|e| matches!(
+            e,
+            TuiEffect::DispatchCore(CoreCommand::ListHiddenSpaceInsights)
+        )),
+        "Entering Disk tab must dispatch ListHiddenSpaceInsights"
+    );
+
+    // TriggerScan (`s`/`r`) on TabId::Disk also dispatches ListHiddenSpaceInsights
+    let scan_effects = state.apply_action(Action::TriggerScan);
+    assert!(
+        scan_effects.iter().any(|e| matches!(
+            e,
+            TuiEffect::DispatchCore(CoreCommand::ListHiddenSpaceInsights)
+        )),
+        "TriggerScan on Disk tab must dispatch ListHiddenSpaceInsights"
+    );
+
+    // Apply ListHiddenSpaceInsights via MockCoreBackend -> HiddenSpaceInsightsReady populates state
+    dispatch_into_state(&backend, &mut state, CoreCommand::ListHiddenSpaceInsights).await;
+    assert_eq!(state.hidden_space_insights.len(), 2);
+
+    // Wide screen (150x42) renders Hidden Space Insights inside the right Disk Tree Inspector
+    state.language = Language::En;
+    let (_buf_wide, txt_wide) = draw_to_string(&mut state, 150, 42);
+    assert!(
+        txt_wide.contains("Hidden Space Insights"),
+        "Wide Disk Tree Inspector must show Hidden Space Insights:\n{txt_wide}"
+    );
+    assert!(txt_wide.contains("Old Downloads (90d+)"));
+    assert!(txt_wide.contains("1.42 GiB"));
+    assert!(txt_wide.contains("Files in Downloads untouched"));
+    assert!(txt_wide.contains("Docker Data"));
+    assert!(txt_wide.contains("3.12 GiB"));
+    assert!(!txt_wide.contains("HiddenSpaceInsight"));
+    assert!(!txt_wide.contains("Linux("));
+
+    // Narrow screen (80x24) shows compact 1-line summary in Master view
+    state.focus_pane = broomie_tui::FocusPane::Master;
+    let (_buf_narrow, txt_narrow) = draw_to_string(&mut state, 80, 24);
+    assert!(
+        txt_narrow.contains("Hidden Space Insights"),
+        "Narrow Disk Tree must show compact 1-line Hidden Space Insights summary:\n{txt_narrow}"
+    );
+
+    // `w`-focused Inspector (95x35) shows full Hidden Space Insights & hint in Vietnamese too
+    state.language = Language::Vi;
+    state.focus_pane = broomie_tui::FocusPane::Inspector;
+    let (_buf_vi, txt_vi) = draw_to_string(&mut state, 95, 35);
+    let flat_vi = txt_vi
+        .lines()
+        .map(|l| l.trim_matches(|c: char| c == '│' || c.is_whitespace()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        flat_vi.contains("Phát hiện dung lượng ẩn"),
+        "Vietnamese Disk Tree Inspector must show localized title:\n{txt_vi}"
+    );
+    assert!(flat_vi.contains("Old Downloads (90d+)"));
+    assert!(flat_vi.contains("docker system prune"));
+}
+
+#[tokio::test]
+async fn wave2_uninstall_config_refs_and_official_warning_rendering() {
+    let (_backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.diagnostic_logs.clear();
+    state.active_tab = TabId::Tools;
+    state.tools_subview = ToolsSubView::Apps;
+
+    // 1. UninstallConfigRefsReady without official_warning stores refs and pushes Info toast with file:line
+    state.apply_event(CoreEvent::UninstallConfigRefsReady {
+        app_identifier: "com.microsoft.VSCode".to_string(),
+        refs: vec![ConfigReference {
+            file: PathBuf::from("/home/tester/.zshrc"),
+            line: 14,
+            matched_token: "vscode".to_string(),
+        }],
+        official_warning: None,
+    });
+    let stored = state
+        .last_uninstall_refs
+        .as_ref()
+        .expect("last_uninstall_refs must be stored");
+    assert_eq!(stored.0, "com.microsoft.VSCode");
+    assert_eq!(stored.1.len(), 1);
+    assert!(stored.2.is_none());
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.level == StatusLevel::Info && t.message.contains(".zshrc:14")),
+        "Info toast must mention leftover config reference file:line: {:?}",
+        state.toasts
+    );
+
+    // Wide 8: Tools -> Apps renders "Config References Found" with `file:line  [token]` and zero raw secrets
+    let (_buf_refs, txt_refs) = draw_to_string(&mut state, 145, 42);
+    assert!(
+        txt_refs.contains("Config References Found"),
+        "Tools Apps Inspector must render Config References Found:\n{txt_refs}"
+    );
+    assert!(txt_refs.contains("/home/tester/.zshrc:14"));
+    assert!(txt_refs.contains("[vscode]"));
+    assert!(!txt_refs.contains("ConfigReference"));
+
+    // 2. UninstallConfigRefsReady with official_warning pushes Warning toast + Diagnostic Warn entry
+    state.apply_event(CoreEvent::UninstallConfigRefsReady {
+        app_identifier: "com.crowdstrike.falcon.App".to_string(),
+        refs: Vec::new(),
+        official_warning: Some("Use CrowdStrike official vendor uninstaller.".to_string()),
+    });
+    assert!(
+        state.toasts.iter().any(|t| {
+            t.level == StatusLevel::Warning
+                && t.message
+                    .contains("CrowdStrike official vendor uninstaller")
+        }),
+        "Warning toast must be pushed for official_warning"
+    );
+    assert!(
+        state.diagnostic_logs.iter().any(|d| {
+            d.level == DiagnosticLevel::Warn
+                && d.source == "com.crowdstrike.falcon.App"
+                && d.message
+                    .contains("CrowdStrike official vendor uninstaller")
+        }),
+        "Diagnostic warning must be recorded for official_warning"
+    );
+
+    // 3. Selecting an EDR/MDM app renders Warning callout banner in Inspector AND in ConfirmModal
+    state.installed_apps.insert(
+        0,
+        InstalledApp {
+            name: "CrowdStrike Falcon".to_string(),
+            identifier: "com.crowdstrike.falcon.App".to_string(),
+            version: Some("7.10".to_string()),
+            install_path: Some(PathBuf::from("/Applications/Falcon.app")),
+            estimated_size_bytes: Some(180 * 1024 * 1024),
+            source: AppSource::MacAppBundle,
+        },
+    );
+    state.tools_selected = 0;
+
+    let (_buf_edr, txt_edr) = draw_to_string(&mut state, 145, 42);
+    assert!(
+        txt_edr.contains("Vendor Official Uninstaller Recommended"),
+        "Inspector must show Vendor Official Uninstaller Recommended banner:\n{txt_edr}"
+    );
+    assert!(txt_edr.contains("official uninstaller"));
+
+    // Pressing Enter opens ConfirmModal whose message advises using the vendor's official uninstaller
+    state.apply_action(Action::EnterItem);
+    let modal = state
+        .confirm_modal
+        .as_ref()
+        .expect("ConfirmModal should open for selected app");
+    assert!(
+        modal.message.contains("official uninstaller"),
+        "ConfirmModal message must include official uninstaller warning: {}",
+        modal.message
+    );
+    let (_buf_modal, txt_modal) = draw_to_string(&mut state, 145, 42);
+    assert!(txt_modal.contains("official uninstaller"));
+    state.confirm_modal = None;
+
+    // 4. Vietnamese localization renders clean localized headers without Debug leaks
+    state.language = Language::Vi;
+    state.last_uninstall_refs = Some((
+        "com.crowdstrike.falcon.App".to_string(),
+        vec![ConfigReference {
+            file: PathBuf::from("/home/tester/.bashrc"),
+            line: 7,
+            matched_token: "falcon".to_string(),
+        }],
+        None,
+    ));
+    let (_buf_vi, txt_vi) = draw_to_string(&mut state, 145, 42);
+    assert!(txt_vi.contains("Khuyến nghị dùng trình gỡ cài đặt chính thức"));
+    assert!(txt_vi.contains("Liên kết cấu hình được tìm thấy"));
+    assert!(txt_vi.contains("/home/tester/.bashrc:7"));
+    assert!(txt_vi.contains("[falcon]"));
 }

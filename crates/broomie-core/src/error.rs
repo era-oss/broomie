@@ -25,6 +25,16 @@ pub enum SafetyError {
     #[diagnostic(code(broomie::safety::active_process))]
     ActiveProcess { path: PathBuf, pids: Vec<u32> },
 
+    /// Process table probe failed or was inconclusive for a process-guarded target (fail-closed).
+    #[error("Process probe inconclusive (fail-closed) for {path}: {reason}")]
+    #[diagnostic(code(broomie::safety::process_probe_inconclusive))]
+    ProcessProbeInconclusive { path: PathBuf, reason: String },
+
+    /// Active SQLite WAL/SHM journal indicates recent write activity alongside the database.
+    #[error("Active SQLite WAL in-use for {path} ({wal_path})")]
+    #[diagnostic(code(broomie::safety::sqlite_wal_active))]
+    SqliteWalActive { path: PathBuf, wal_path: PathBuf },
+
     /// Action requires elevated privileges that the current session does not hold.
     #[error("item requires elevation ({command}): {path}")]
     #[diagnostic(code(broomie::safety::requires_elevation))]

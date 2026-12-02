@@ -26,13 +26,3 @@ risk = "Safe"
 label = "Chrome Crashpad Reports"
 paths = ["$XDG_CONFIG_HOME/google-chrome/Crashpad/completed"]
 risk = "Safe"
-
-[[targets]]
-label = "Chrome Service Worker CacheStorage"
-paths = [
-  "$XDG_CONFIG_HOME/google-chrome/*/Service Worker/CacheStorage",
-  "~/Library/Application Support/Google/Chrome/*/Service Worker/CacheStorage",
-  "%LOCALAPPDATA%/Google/Chrome/User Data/*/Service Worker/CacheStorage",
-]
-risk = "Moderate"
-notes = "Clears offline web app/PWA cached assets; Service Worker ScriptCache, Database, and Extension Settings are preserved"

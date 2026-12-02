@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use broomie_core::analyzer::{DiskTreeNode, DuplicateReport, HygieneScanReport};
+use broomie_core::analyzer::{ConfigReference, DiskTreeNode, DuplicateReport, HygieneScanReport};
 use broomie_core::cleaners::dev::docker::{
     DOCKER_CONTAINER_PRUNE_ID, DOCKER_IMAGE_PRUNE_ID, DOCKER_SYSTEM_PRUNE_ID,
 };
@@ -90,6 +90,7 @@ async fn adapter_refreshes_all_gui_sections_with_mock_backend() {
     assert_eq!(state.section, GuiSection::Disk);
     assert!(state.disk_tree.is_some());
     assert!(!state.large_files.is_empty());
+    assert!(!state.hidden_space_insights.is_empty());
 
     adapter
         .refresh_section(&mut state, GuiSection::Optimize)
@@ -721,6 +722,89 @@ async fn disk_section_thresholds_selection_and_clean_prunes_large_files() {
 }
 
 #[tokio::test]
+async fn disk_refresh_populates_hidden_space_insights_and_uninstall_refs_emit_toasts() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Disk)
+        .await
+        .expect("refresh disk");
+    assert_eq!(state.hidden_space_insights.len(), 2);
+    assert_eq!(state.hidden_space_insights[0].label, "Old Downloads (90d+)");
+    assert_eq!(state.hidden_space_insights[1].label, "Docker Data");
+
+    // Official vendor warning emits a Warning toast and stores last_uninstall_refs.
+    state.apply_event(CoreEvent::UninstallConfigRefsReady {
+        app_identifier: "CrowdStrike Falcon".to_string(),
+        refs: Vec::new(),
+        official_warning: Some("Use CrowdStrike Falcon official uninstaller.".to_string()),
+    });
+    assert_eq!(
+        state.last_uninstall_refs,
+        Some((
+            "CrowdStrike Falcon".to_string(),
+            Vec::new(),
+            Some("Use CrowdStrike Falcon official uninstaller.".to_string()),
+        ))
+    );
+    assert!(state.toasts.iter().any(|t| {
+        t.level == GuiToastLevel::Warn
+            && t.message.contains("CrowdStrike Falcon")
+            && t.message.contains("official uninstaller")
+    }));
+
+    // Remaining config references emit an Info toast and update last_uninstall_refs.
+    let cfg_ref = ConfigReference {
+        file: PathBuf::from("/home/user/.zshrc"),
+        line: 14,
+        matched_token: "GhostApp".to_string(),
+    };
+    state.apply_event(CoreEvent::UninstallConfigRefsReady {
+        app_identifier: "GhostApp".to_string(),
+        refs: vec![cfg_ref.clone()],
+        official_warning: None,
+    });
+    assert_eq!(
+        state.last_uninstall_refs,
+        Some(("GhostApp".to_string(), vec![cfg_ref], None))
+    );
+    assert!(state.toasts.iter().any(|t| {
+        t.level == GuiToastLevel::Info
+            && t.message.contains("GhostApp")
+            && t.message.contains("1 config reference(s)")
+    }));
+
+    // End-to-end UninstallApp through MockCoreBackend triggers UninstallConfigRefsReady.
+    state.dismiss_all_toasts();
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::UninstallApp {
+                app_identifier: "GhostApp".to_string(),
+                remnants_only: false,
+                mode: DeletionMode::DryRun,
+            },
+        )
+        .await
+        .expect("uninstall dry-run");
+    let (app_id, refs, warning) = state
+        .last_uninstall_refs
+        .as_ref()
+        .expect("last_uninstall_refs set by UninstallApp");
+    assert_eq!(app_id, "GhostApp");
+    assert!(!refs.is_empty());
+    assert!(warning.is_none());
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.level == GuiToastLevel::Info && t.message.contains("GhostApp"))
+    );
+}
+
+#[tokio::test]
 async fn logs_section_diagnostics_dedup_filters_and_toasts() {
     let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
     let adapter = GuiAdapter::new(backend);
@@ -1062,6 +1146,7 @@ async fn health_score_returns_deterministic_score_on_populated_state() {
 #[cfg(feature = "rune-ui")]
 mod rune_headless_tests {
     use super::*;
+    use broomie_core::analyzer::HiddenSpaceInsight;
     use broomie_gui::new_headless_runtime;
 
     fn collect_a11y_labels(rt: &rune::Runtime<GuiState>) -> Vec<String> {
@@ -1246,6 +1331,16 @@ mod rune_headless_tests {
         assert!(rt.find("disk-threshold-1024").is_some());
         assert!(rt.find("disk-clean-large-btn").is_some());
         assert!(rt.find("large-file-0").is_some());
+        assert!(rt.find("disk-hidden-insights").is_some());
+        assert!(rt.find("disk-hidden-insight-0").is_some());
+        assert!(rt.find("disk-hidden-insight-1").is_some());
+        let disk_labels = collect_a11y_labels(&rt);
+        assert!(
+            disk_labels
+                .iter()
+                .any(|l| l.contains("Old Downloads (90d+)") && l.contains("1.42 GiB")),
+            "expected hidden space insight label and formatted size in disk labels: {disk_labels:?}"
+        );
         assert!(rt.find("disk-tree-dirs").is_some());
         assert!(rt.find("disk-tree-dir-0").is_some());
 
@@ -1478,5 +1573,51 @@ mod rune_headless_tests {
         assert!(rt.find("elevation-modal").is_some());
         assert!(rt.find("elevation-password-input").is_some());
         assert!(rt.find("elevation-submit-password").is_some());
+    }
+
+    #[tokio::test]
+    async fn headless_rune_runtime_renders_hidden_insights_without_tree_and_uninstall_warning_toast()
+     {
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend);
+        let mut state = adapter.initial_state();
+        state.section = GuiSection::Disk;
+        state.apply_event(CoreEvent::HiddenSpaceInsightsReady(vec![
+            HiddenSpaceInsight {
+                id: "docker_data".to_string(),
+                label: "Docker Data".to_string(),
+                path: PathBuf::from("/home/dev/.local/share/docker"),
+                size_bytes: 2 * 1024 * 1024 * 1024,
+                hint: "Prune unused containers and images.".to_string(),
+            },
+        ]));
+        state.apply_event(CoreEvent::UninstallConfigRefsReady {
+            app_identifier: "com.crowdstrike.falcon".to_string(),
+            refs: Vec::new(),
+            official_warning: Some("Use vendor uninstaller tool.".to_string()),
+        });
+
+        let mut rt = new_headless_runtime(state, (1280.0, 800.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("disk-empty").is_none());
+        assert!(rt.find("disk-hidden-insights").is_some());
+        assert!(rt.find("disk-hidden-insight-0").is_some());
+        assert!(rt.find("toast-stack").is_some());
+        let labels = collect_a11y_labels(&rt);
+        assert!(
+            labels.iter().any(|l| {
+                l.contains("Docker Data")
+                    && l.contains("2.00 GiB")
+                    && l.contains("/home/dev/.local/share/docker")
+                    && l.contains("Prune unused containers and images.")
+            }),
+            "expected complete hidden insight details in labels: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.contains("com.crowdstrike.falcon")
+                && l.contains("Use vendor uninstaller tool.")),
+            "expected uninstaller warning toast in labels: {labels:?}"
+        );
     }
 }

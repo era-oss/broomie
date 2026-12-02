@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use broomie_core::analyzer::{
-    AppRemnant, DiskTreeNode, DuplicateGroup, DuplicateReport, HygieneScanReport, InstalledApp,
-    LargeFileEntry, LargeOldFilter, StartupEntry,
+    AppRemnant, ConfigReference, DiskTreeNode, DuplicateGroup, DuplicateReport, HiddenSpaceInsight,
+    HygieneScanReport, InstalledApp, LargeFileEntry, LargeOldFilter, StartupEntry,
+    official_uninstaller_warning,
 };
 use broomie_core::cleaners::dev::docker::{
     DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
@@ -689,6 +690,7 @@ pub struct AppState {
     pub last_clean_summary: Option<CleanSummary>,
 
     pub disk_tree: Option<DiskTreeNode>,
+    pub hidden_space_insights: Vec<HiddenSpaceInsight>,
     pub disk_breadcrumb: Vec<String>,
     pub disk_breadcrumb_areas: Vec<(usize, Rect)>,
     pub disk_selected: usize,
@@ -711,6 +713,7 @@ pub struct AppState {
 
     pub installed_apps: Vec<InstalledApp>,
     pub app_remnants: Vec<AppRemnant>,
+    pub last_uninstall_refs: Option<(String, Vec<ConfigReference>, Option<String>)>,
     pub startup_entries: Vec<StartupEntry>,
     pub optimizations: Option<OptimizationReport>,
     pub tools_subview: ToolsSubView,
@@ -808,6 +811,7 @@ impl AppState {
             dev_row_map: Vec::new(),
             last_clean_summary: None,
             disk_tree: None,
+            hidden_space_insights: Vec::new(),
             disk_breadcrumb: Vec::new(),
             disk_breadcrumb_areas: Vec::new(),
             disk_selected: 0,
@@ -828,6 +832,7 @@ impl AppState {
             radar_selected: 0,
             installed_apps: Vec::new(),
             app_remnants: Vec::new(),
+            last_uninstall_refs: None,
             startup_entries: Vec::new(),
             optimizations: None,
             tools_subview: ToolsSubView::Apps,
@@ -1967,6 +1972,9 @@ impl AppState {
                 self.disk_tree = Some(tree);
                 self.clamp_selections();
             }
+            CoreEvent::HiddenSpaceInsightsReady(insights) => {
+                self.hidden_space_insights = insights;
+            }
             CoreEvent::LargeOldReady(entries) => {
                 self.finish_busy(BusyOp::DiskLargeOld);
                 let valid_paths: HashSet<&PathBuf> = entries.iter().map(|e| &e.path).collect();
@@ -2051,6 +2059,58 @@ impl AppState {
                 self.installed_apps = apps;
                 self.app_remnants = remnants;
                 self.clamp_selections();
+            }
+            CoreEvent::UninstallConfigRefsReady {
+                app_identifier,
+                refs,
+                official_warning,
+            } => {
+                self.last_uninstall_refs = Some((
+                    app_identifier.clone(),
+                    refs.clone(),
+                    official_warning.clone(),
+                ));
+                if let Some(warn) = official_warning {
+                    self.push_diagnostic(
+                        DiagnosticEntry {
+                            id: 0,
+                            timestamp: Utc::now(),
+                            level: DiagnosticLevel::Warn,
+                            source: app_identifier,
+                            message: warn.clone(),
+                            detail: None,
+                        },
+                        false,
+                    );
+                    self.push_toast(StatusLevel::Warning, "uninstaller", warn.clone());
+                    self.set_banner_only(StatusLevel::Warning, warn);
+                } else if !refs.is_empty() {
+                    let preview: Vec<String> = refs
+                        .iter()
+                        .take(2)
+                        .map(|r| format!("{}:{}", r.file.display(), r.line))
+                        .collect();
+                    let extra = if refs.len() > 2 {
+                        format!(" (+{})", refs.len() - 2)
+                    } else {
+                        String::new()
+                    };
+                    let msg = match self.language {
+                        Language::En => format!(
+                            "{} leftover shell/AI config reference(s) found for {}: {}{extra}",
+                            refs.len(),
+                            app_identifier,
+                            preview.join(", ")
+                        ),
+                        Language::Vi => format!(
+                            "Tìm thấy {} liên kết cấu hình shell/AI còn sót cho {}: {}{extra}",
+                            refs.len(),
+                            app_identifier,
+                            preview.join(", ")
+                        ),
+                    };
+                    self.push_toast(StatusLevel::Info, "uninstaller", msg);
+                }
             }
             CoreEvent::OptimizationsReady(report) => {
                 self.finish_busy(BusyOp::Optimizations);
@@ -2981,7 +3041,9 @@ impl AppState {
                 if needs_scan {
                     self.trigger_tab_scan()
                 } else {
-                    Vec::new()
+                    vec![TuiEffect::DispatchCore(
+                        CoreCommand::ListHiddenSpaceInsights,
+                    )]
                 }
             }
             TabId::Agents => {
@@ -3051,7 +3113,7 @@ impl AppState {
             }
             TabId::Disk => {
                 let root = self.paths.home.clone();
-                match self.disk_subview {
+                let mut effects = match self.disk_subview {
                     DiskSubView::Tree => {
                         self.start_busy(BusyOp::DiskTree, Some(scan_label));
                         vec![TuiEffect::DispatchCore(CoreCommand::ScanDisk {
@@ -3078,7 +3140,11 @@ impl AppState {
                             include_empty_broken: true,
                         })]
                     }
-                }
+                };
+                effects.push(TuiEffect::DispatchCore(
+                    CoreCommand::ListHiddenSpaceInsights,
+                ));
+                effects
             }
             TabId::Monitor => vec![TuiEffect::DispatchCore(CoreCommand::SampleResources)],
             TabId::Agents => {
@@ -3536,14 +3602,21 @@ impl AppState {
                     let total_bytes: u64 = matched
                         .iter()
                         .fold(0u64, |acc, r| acc.saturating_add(r.size_bytes));
+                    let official_note =
+                        official_uninstaller_warning(&app.name, Some(app.identifier.as_str()))
+                            .map(|w| match self.language {
+                                Language::En => format!("\n\nWARNING: {w}"),
+                                Language::Vi => format!("\n\nCẢNH BÁO: {w}"),
+                            })
+                            .unwrap_or_default();
                     let message = if matched.is_empty() {
                         match self.language {
                             Language::En => format!(
-                                "Scan and remove leftover remnants for `{}` ({})?",
+                                "Scan and remove leftover remnants for `{}` ({})?{official_note}",
                                 app.name, app.identifier
                             ),
                             Language::Vi => format!(
-                                "Quét và chuyển dữ liệu thừa của `{}` ({}) vào Thùng rác?",
+                                "Quét và chuyển dữ liệu thừa của `{}` ({}) vào Thùng rác?{official_note}",
                                 app.name, app.identifier
                             ),
                         }
@@ -3562,14 +3635,14 @@ impl AppState {
                         };
                         match self.language {
                             Language::En => format!(
-                                "Move {} remnant(s) ({}) for `{}` to Trash?\n{}{extra}",
+                                "Move {} remnant(s) ({}) for `{}` to Trash?\n{}{extra}{official_note}",
                                 matched.len(),
                                 format_bytes(total_bytes),
                                 app.name,
                                 paths_preview.join("\n")
                             ),
                             Language::Vi => format!(
-                                "Chuyển {} mục dữ liệu thừa ({}) của `{}` vào Thùng rác?\n{}{extra}",
+                                "Chuyển {} mục dữ liệu thừa ({}) của `{}` vào Thùng rác?\n{}{extra}{official_note}",
                                 matched.len(),
                                 format_bytes(total_bytes),
                                 app.name,
@@ -4613,6 +4686,7 @@ enum TaskKind {
     ElevatedAudit,
     Reap,
     DiskTree,
+    HiddenSpaceInsights,
     DiskLargeOld,
     DiskDuplicates,
     AgentsScan,
@@ -4640,6 +4714,7 @@ impl TaskKind {
             CoreCommand::RecordElevatedAudit { .. } => Self::ElevatedAudit,
             CoreCommand::ReapAgents { .. } => Self::Reap,
             CoreCommand::ScanDisk { .. } => Self::DiskTree,
+            CoreCommand::ListHiddenSpaceInsights => Self::HiddenSpaceInsights,
             CoreCommand::FindLargeOld { .. } => Self::DiskLargeOld,
             CoreCommand::FindDuplicates { .. } => Self::DiskDuplicates,
             CoreCommand::ScanAgents => Self::AgentsScan,
@@ -4665,6 +4740,7 @@ impl TaskKind {
             self,
             Self::CleanerScan
                 | Self::DiskTree
+                | Self::HiddenSpaceInsights
                 | Self::DiskLargeOld
                 | Self::DiskDuplicates
                 | Self::AgentsScan
@@ -4697,6 +4773,7 @@ impl TaskKind {
             Self::ApplyOptimization => Some(BusyOp::ApplyOptimization),
             Self::DetectPlatform
             | Self::Resources
+            | Self::HiddenSpaceInsights
             | Self::ElevatedAudit
             | Self::StartupToggle
             | Self::SaveConfig => None,

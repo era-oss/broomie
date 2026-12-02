@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use broomie_core::analyzer::{LargeFileEntry, LargeOldFilter};
+use broomie_core::analyzer::{HiddenSpaceInsight, LargeFileEntry, LargeOldFilter};
 use broomie_core::cleaners::CleanItem;
 use broomie_core::monitor::{
     AgentNode, AgentState, JunkReport, ResourceSnapshot, SystemHealthScore,
@@ -35,7 +35,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: TOOL_SYSTEM_HEALTH.to_string(),
-            description: "Inspect detected platform profile, live CPU/RAM/swap/disk/network/temperature telemetry, and threshold-based health alerts (read-only).".to_string(),
+            description: "Inspect detected platform profile, live CPU/RAM/swap/disk/network/temperature telemetry, threshold-based health alerts, and hidden disk-space insights (read-only).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -206,6 +206,7 @@ struct SystemHealthOutput {
     resources: ResourceSnapshot,
     alerts: Vec<String>,
     health_score: SystemHealthScore,
+    hidden_space_insights: Vec<HiddenSpaceInsight>,
 }
 
 async fn handle_system_health(
@@ -238,7 +239,7 @@ async fn handle_system_health(
         })
         .ok_or(McpError::MissingEvent("ResourceTick"))?;
 
-    let anomalies = match run_command(backend, CoreCommand::ScanAgents, cancel).await {
+    let anomalies = match run_command(backend, CoreCommand::ScanAgents, cancel.clone()).await {
         Ok(events) => events
             .into_iter()
             .find_map(|ev| match ev {
@@ -257,6 +258,29 @@ async fn handle_system_health(
         }
     };
 
+    let hidden_space_insights = match run_command(
+        backend,
+        CoreCommand::ListHiddenSpaceInsights,
+        cancel,
+    )
+    .await
+    {
+        Ok(events) => events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::HiddenSpaceInsightsReady(insights) => Some(insights),
+                _ => None,
+            })
+            .unwrap_or_default(),
+        Err(McpError::Core(BroomieError::Cancelled)) => {
+            return Err(McpError::Core(BroomieError::Cancelled));
+        }
+        Err(err) => {
+            tracing::debug!(%err, "hidden space insights unavailable while checking system health");
+            Vec::new()
+        }
+    };
+
     let alerts = compute_health_alerts(&resources);
     let health_score = resources.health_score(anomalies);
     let output = SystemHealthOutput {
@@ -264,6 +288,7 @@ async fn handle_system_health(
         resources,
         alerts,
         health_score,
+        hidden_space_insights,
     };
     Ok(CallToolResult::ok_json(&output)?)
 }

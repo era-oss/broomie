@@ -108,14 +108,20 @@ fn render_disk_tree(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
             .split(area);
-        render_tree_master(frame, cols[0], state);
+        render_tree_master(frame, cols[0], state, false);
         render_tree_inspector(frame, cols[1], state, false);
     } else {
-        render_tree_master(frame, area, state);
+        let show_compact_insights = !state.hidden_space_insights.is_empty();
+        render_tree_master(frame, area, state, show_compact_insights);
     }
 }
 
-fn render_tree_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+fn render_tree_master(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    show_compact_insights: bool,
+) {
     let palette = state.palette();
     let g = glyphs(state.icon_set);
     let searching = state.search_active || !state.search_input.value().is_empty();
@@ -153,11 +159,21 @@ fn render_tree_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let Some(node) = state.current_disk_node() else {
         state.list_body_area = Rect::default();
         state.disk_tree_table_state.select(None);
+        let msg_area = if show_compact_insights && inner.height >= 2 {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(1), Constraint::Length(1)])
+                .split(inner);
+            render_hidden_insights_compact_bar(frame, chunks[1], state, &palette);
+            chunks[0]
+        } else {
+            inner
+        };
         frame.render_widget(
             Paragraph::new(tr(state.language, "disk.tree_empty"))
                 .style(palette.muted_style())
                 .wrap(Wrap { trim: false }),
-            inner,
+            msg_area,
         );
         return;
     };
@@ -197,6 +213,15 @@ fn render_tree_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             &palette,
         );
         body_area = chunks[1];
+    }
+
+    if show_compact_insights && body_area.height >= 3 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(2), Constraint::Length(1)])
+            .split(body_area);
+        render_hidden_insights_compact_bar(frame, chunks[1], state, &palette);
+        body_area = chunks[0];
     }
 
     let bar_w = if body_area.width >= 60 { 10 } else { 6 };
@@ -396,114 +421,113 @@ fn render_tree_inspector(
         return;
     }
 
-    let Some(parent) = state.current_disk_node() else {
-        frame.render_widget(
-            Paragraph::new(tr(state.language, "disk.tree_empty"))
-                .style(palette.muted_style())
-                .wrap(Wrap { trim: false }),
-            inner,
-        );
-        return;
-    };
-
-    let has_parent = !state.disk_breadcrumb.is_empty();
-    let children = state.filtered_disk_children();
-    let total_rows = if has_parent {
-        children.len() + 1
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(parent) = state.current_disk_node() {
+        let has_parent = !state.disk_breadcrumb.is_empty();
+        let children = state.filtered_disk_children();
+        let total_rows = if has_parent {
+            children.len() + 1
+        } else {
+            children.len()
+        };
+        if total_rows == 0 {
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "cleaner.no_selection"),
+                palette.muted_style(),
+            )));
+        } else {
+            let idx = state.disk_selected.min(total_rows - 1);
+            if has_parent && idx == 0 {
+                lines.extend([
+                    Line::from(Span::styled(
+                        tr(state.language, "disk.parent_dir"),
+                        Style::default()
+                            .fg(palette.accent_secondary)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{}: ", tr(state.language, "cleaner.path")),
+                            palette.muted_style(),
+                        ),
+                        Span::raw(parent.path.display().to_string()),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{}: ", tr(state.language, "disk.exact_size")),
+                            palette.muted_style(),
+                        ),
+                        Span::raw(format!(
+                            "{} ({} B)",
+                            format_bytes(parent.size_bytes),
+                            parent.size_bytes
+                        )),
+                    ]),
+                ]);
+            } else {
+                let child_idx = if has_parent { idx - 1 } else { idx };
+                let child = children[child_idx];
+                let pct = (child.size_bytes as f64 / parent.size_bytes.max(1) as f64) * 100.0;
+                let kind = if child.is_dir {
+                    tr(state.language, "disk.kind_dir")
+                } else {
+                    tr(state.language, "disk.kind_file")
+                };
+                lines.extend([
+                    Line::from(vec![
+                        Span::styled("Name: ", palette.muted_style()),
+                        Span::styled(
+                            child.name.clone(),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(format!(" ({kind})"), palette.muted_style()),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{}: ", tr(state.language, "cleaner.path")),
+                            palette.muted_style(),
+                        ),
+                        Span::raw(child.path.display().to_string()),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{}: ", tr(state.language, "disk.exact_size")),
+                            palette.muted_style(),
+                        ),
+                        Span::styled(
+                            format!(
+                                "{} ({} B)",
+                                format_bytes(child.size_bytes),
+                                child.size_bytes
+                            ),
+                            Style::default().fg(palette.warning),
+                        ),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{}: ", tr(state.language, "disk.pct_parent")),
+                            palette.muted_style(),
+                        ),
+                        Span::styled(format!("{pct:.2}%"), Style::default().fg(palette.accent)),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{}: ", tr(state.language, "cleaner.files")),
+                            palette.muted_style(),
+                        ),
+                        Span::raw(child.file_count.to_string()),
+                    ]),
+                ]);
+            }
+        }
     } else {
-        children.len()
-    };
-    if total_rows == 0 {
-        frame.render_widget(
-            Paragraph::new(tr(state.language, "cleaner.no_selection")).style(palette.muted_style()),
-            inner,
-        );
-        return;
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "disk.tree_empty"),
+            palette.muted_style(),
+        )));
     }
 
-    let idx = state.disk_selected.min(total_rows - 1);
-    let lines = if has_parent && idx == 0 {
-        vec![
-            Line::from(Span::styled(
-                tr(state.language, "disk.parent_dir"),
-                Style::default()
-                    .fg(palette.accent_secondary)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(vec![
-                Span::styled(
-                    format!("{}: ", tr(state.language, "cleaner.path")),
-                    palette.muted_style(),
-                ),
-                Span::raw(parent.path.display().to_string()),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    format!("{}: ", tr(state.language, "disk.exact_size")),
-                    palette.muted_style(),
-                ),
-                Span::raw(format!(
-                    "{} ({} B)",
-                    format_bytes(parent.size_bytes),
-                    parent.size_bytes
-                )),
-            ]),
-        ]
-    } else {
-        let child_idx = if has_parent { idx - 1 } else { idx };
-        let child = children[child_idx];
-        let pct = (child.size_bytes as f64 / parent.size_bytes.max(1) as f64) * 100.0;
-        let kind = if child.is_dir {
-            tr(state.language, "disk.kind_dir")
-        } else {
-            tr(state.language, "disk.kind_file")
-        };
-        vec![
-            Line::from(vec![
-                Span::styled("Name: ", palette.muted_style()),
-                Span::styled(
-                    child.name.clone(),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!(" ({kind})"), palette.muted_style()),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    format!("{}: ", tr(state.language, "cleaner.path")),
-                    palette.muted_style(),
-                ),
-                Span::raw(child.path.display().to_string()),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    format!("{}: ", tr(state.language, "disk.exact_size")),
-                    palette.muted_style(),
-                ),
-                Span::styled(
-                    format!(
-                        "{} ({} B)",
-                        format_bytes(child.size_bytes),
-                        child.size_bytes
-                    ),
-                    Style::default().fg(palette.warning),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    format!("{}: ", tr(state.language, "disk.pct_parent")),
-                    palette.muted_style(),
-                ),
-                Span::styled(format!("{pct:.2}%"), Style::default().fg(palette.accent)),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    format!("{}: ", tr(state.language, "cleaner.files")),
-                    palette.muted_style(),
-                ),
-                Span::raw(child.file_count.to_string()),
-            ]),
-        ]
-    };
+    append_hidden_space_insights_lines(&mut lines, state, &palette);
 
     frame.render_widget(
         Paragraph::new(lines)
@@ -511,6 +535,93 @@ fn render_tree_inspector(
             .wrap(Wrap { trim: false }),
         inner,
     );
+}
+
+fn render_hidden_insights_compact_bar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let total_bytes: u64 = state
+        .hidden_space_insights
+        .iter()
+        .fold(0u64, |acc, ins| acc.saturating_add(ins.size_bytes));
+    let items_preview: Vec<String> = state
+        .hidden_space_insights
+        .iter()
+        .take(2)
+        .map(|ins| format!("{} ({})", ins.label, format_bytes(ins.size_bytes)))
+        .collect();
+    let extra = if state.hidden_space_insights.len() > 2 {
+        format!(" +{}", state.hidden_space_insights.len() - 2)
+    } else {
+        String::new()
+    };
+    let line = Line::from(vec![
+        Span::styled(
+            format!(" {} ", tr(state.language, "disk.hidden_insights_title")),
+            palette.pill_secondary_style(),
+        ),
+        Span::styled(
+            format!(
+                " {} · {}: {}{}",
+                state.hidden_space_insights.len(),
+                format_bytes(total_bytes),
+                items_preview.join(", "),
+                extra,
+            ),
+            palette.muted_style(),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line).style(palette.surface_style()), area);
+}
+
+fn append_hidden_space_insights_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    if state.hidden_space_insights.is_empty() {
+        return;
+    }
+    if !lines.is_empty() {
+        lines.push(Line::from(""));
+    }
+    let total_bytes: u64 = state
+        .hidden_space_insights
+        .iter()
+        .fold(0u64, |acc, ins| acc.saturating_add(ins.size_bytes));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} ({} · {})",
+            tr(state.language, "disk.hidden_insights_title"),
+            state.hidden_space_insights.len(),
+            format_bytes(total_bytes),
+        ),
+        Style::default()
+            .fg(palette.accent_secondary)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for insight in &state.hidden_space_insights {
+        lines.push(Line::from(vec![
+            Span::styled("• ", Style::default().fg(palette.accent)),
+            Span::styled(
+                insight.label.clone(),
+                Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  {}", format_bytes(insight.size_bytes)),
+                Style::default().fg(palette.warning),
+            ),
+        ]));
+        if !insight.hint.is_empty() {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(insight.hint.clone(), palette.muted_style()),
+            ]));
+        }
+    }
 }
 
 fn format_threshold_label(mb: u64) -> String {

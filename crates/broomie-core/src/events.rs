@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use broomie_analyzer::{
-    AppRemnant, DiskTreeNode, DuplicateReport, HygieneScanReport, InstalledApp, LargeFileEntry,
-    LargeOldFilter, StartupEntry,
+    AppRemnant, ConfigReference, DiskTreeNode, DuplicateReport, HiddenSpaceInsight,
+    HygieneScanReport, InstalledApp, LargeFileEntry, LargeOldFilter, StartupEntry,
 };
 use broomie_cleaners::{CleanItem, ScanFilter};
 use broomie_monitor::{
@@ -90,6 +90,7 @@ pub enum CoreCommand {
         root: PathBuf,
         max_depth: Option<usize>,
     },
+    ListHiddenSpaceInsights,
     FindLargeOld {
         root: PathBuf,
         filter: LargeOldFilter,
@@ -159,6 +160,7 @@ pub enum CoreEvent {
     AgentTick(AgentTreeSnapshot),
     AgentsReaped(ReapReport),
     DiskTreeReady(DiskTreeNode),
+    HiddenSpaceInsightsReady(Vec<HiddenSpaceInsight>),
     LargeOldReady(Vec<LargeFileEntry>),
     DuplicatesReady {
         duplicates: DuplicateReport,
@@ -179,6 +181,11 @@ pub enum CoreEvent {
     UninstallerReady {
         apps: Vec<InstalledApp>,
         remnants: Vec<AppRemnant>,
+    },
+    UninstallConfigRefsReady {
+        app_identifier: String,
+        refs: Vec<ConfigReference>,
+        official_warning: Option<String>,
     },
     OptimizationsReady(OptimizationReport),
     OptimizationApplied(OptimizationApplyResult),

@@ -1,3 +1,4 @@
+use broomie_core::analyzer::official_uninstaller_warning;
 use broomie_core::platform::PrivilegeLevel;
 use broomie_core::{OptimizationAction, OptimizationSeverity};
 use ratatui::Frame;
@@ -284,6 +285,25 @@ fn render_remnants_pane(
         }
         lines.push(Line::from(""));
 
+        if let Some(warning) =
+            official_uninstaller_warning(&app.name, Some(app.identifier.as_str()))
+        {
+            let g = glyphs(state.icon_set);
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " {} {} ",
+                    g.warn,
+                    tr(state.language, "tools.official_uninstaller_title")
+                ),
+                palette.pill_warning_style(),
+            )));
+            lines.push(Line::from(Span::styled(
+                warning.to_string(),
+                Style::default().fg(palette.warning),
+            )));
+            lines.push(Line::from(""));
+        }
+
         lines.push(Line::from(vec![Span::styled(
             format!(
                 "{} ({} · {})",
@@ -321,6 +341,48 @@ fn render_remnants_pane(
                 tr(state.language, "tools.remnants_enter_hint"),
                 Style::default().fg(palette.success),
             )));
+        }
+        lines.push(Line::from(""));
+    }
+
+    if let Some((app_id, refs, _warn)) = &state.last_uninstall_refs
+        && !refs.is_empty()
+    {
+        let matches_selected = selected_app.as_ref().is_some_and(|app| {
+            app.identifier.eq_ignore_ascii_case(app_id) || app.name.eq_ignore_ascii_case(app_id)
+        });
+        let header = if matches_selected {
+            format!(
+                "{} ({})",
+                tr(state.language, "tools.config_refs_title"),
+                refs.len()
+            )
+        } else {
+            format!(
+                "{} — {} ({})",
+                tr(state.language, "tools.config_refs_title"),
+                app_id,
+                refs.len()
+            )
+        };
+        lines.push(Line::from(Span::styled(
+            header,
+            Style::default()
+                .fg(palette.info)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for cref in refs {
+            lines.push(Line::from(vec![
+                Span::styled("  • ", palette.muted_style()),
+                Span::styled(
+                    format!("{}:{}", cref.file.display(), cref.line),
+                    Style::default().fg(palette.fg),
+                ),
+                Span::styled(
+                    format!("  [{}]", cref.matched_token),
+                    Style::default().fg(palette.accent),
+                ),
+            ]));
         }
         lines.push(Line::from(""));
     }

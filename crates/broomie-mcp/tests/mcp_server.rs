@@ -227,6 +227,19 @@ async fn tool_system_health_returns_platform_resources_and_alerts() {
         assert!(factor["detail"].as_str().is_some());
     }
     assert!(health_score["warnings"].is_array());
+
+    let insights = payload["hidden_space_insights"]
+        .as_array()
+        .expect("hidden_space_insights should be an array");
+    assert_eq!(insights.len(), 2);
+    assert_eq!(insights[0]["id"], "old_downloads_90d");
+    assert_eq!(insights[1]["id"], "docker_data");
+    for insight in insights {
+        assert!(insight["label"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(insight["path"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(insight["size_bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(insight["hint"].as_str().is_some_and(|s| !s.is_empty()));
+    }
 }
 
 #[tokio::test]
@@ -922,10 +935,75 @@ async fn tool_scan_optimizations_real_read_only_backend_creates_zero_files() {
     )
     .await;
     assert_eq!(iso_health_resp["result"]["isError"], false);
+    let iso_health_payload: Value = serde_json::from_str(
+        iso_health_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid JSON system health payload");
+    assert!(iso_health_payload["hidden_space_insights"].is_array());
 
     let after_snapshot = collect_tree_snapshot(tmp.path()).expect("snapshot after");
     assert!(
         after_snapshot.is_empty(),
         "read-only scan_optimizations and broomie_system_health must create 0 files/dirs in temp home, found: {after_snapshot:?}"
+    );
+}
+
+#[tokio::test]
+async fn tool_system_health_real_read_only_backend_reports_hidden_space_insights_with_zero_mutations()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let docker_dir = tmp.path().join(".local/share/docker");
+    std::fs::create_dir_all(&docker_dir).expect("create docker data dir");
+    std::fs::write(docker_dir.join("overlay.img"), vec![0xCD_u8; 4096])
+        .expect("write synthetic docker file");
+
+    let before_snapshot = collect_tree_snapshot(tmp.path()).expect("snapshot before");
+
+    let isolated_backend: Arc<dyn CoreBackend> = Arc::new(
+        RealCoreBackend::with_context(
+            broomie_core::platform::PlatformProfile::detect(),
+            StandardPaths::for_home(tmp.path().to_path_buf()),
+            BroomieConfig::default(),
+            None,
+        )
+        .expect("construct isolated RealCoreBackend")
+        .with_read_only(true),
+    );
+
+    let resp = rpc(
+        &isolated_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 94,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SYSTEM_HEALTH,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resp["result"]["isError"], false);
+    let payload: Value = serde_json::from_str(
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid JSON system health payload");
+
+    let insights = payload["hidden_space_insights"]
+        .as_array()
+        .expect("hidden_space_insights should be an array");
+    assert!(
+        insights.iter().any(|i| i["id"] == "docker_data"),
+        "expected docker_data hidden space insight in {insights:?}"
+    );
+
+    let after_snapshot = collect_tree_snapshot(tmp.path()).expect("snapshot after");
+    assert_eq!(
+        before_snapshot, after_snapshot,
+        "read-only broomie_system_health must create, modify, or delete 0 files/dirs"
     );
 }

@@ -1,9 +1,11 @@
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use broomie_core::cleaners::dev::docker::deduplicate_overlapping_prune_items;
 use broomie_core::cleaners::{
-    CleanItem, CleanerCategory, ProjectActivityStatus, RiskLevel, ScanFilter,
+    CleanItem, CleanerCategory, ProjectActivityStatus, RiskLevel, ScanFilter, scan_external_volume,
 };
 use broomie_core::platform::{
     ElevationCredential, ElevationPassword, PlatformProfile, PrivilegeLevel,
@@ -13,8 +15,9 @@ use broomie_core::{
     ScanSummary,
 };
 use miette::{IntoDiagnostic, miette};
+use tokio_util::sync::CancellationToken;
 
-use crate::cli::{CleanArgs, DevArgs, ScanArgs};
+use crate::cli::{CleanArgs, DevArgs, InstallersArgs, ScanArgs};
 use crate::commands::{ConfirmPolicy, PasswordPolicy, run_command, run_command_core};
 use crate::output::{format_bytes, truncate, write_json};
 
@@ -98,65 +101,94 @@ pub async fn run_clean(
     }
 
     let has_only = !only_ids.is_empty();
-    let profile = match args.profile {
-        Some(p) => p.into(),
-        None if has_only => ScanProfile::Deep,
-        None => backend.config().default_profile,
-    };
-
-    let categories_for_explicit_profile = args
-        .profile
-        .map(ScanProfile::from)
-        .and_then(categories_for_profile);
-
-    let filter = if has_only {
-        Some(ScanFilter {
-            categories: categories_for_explicit_profile,
-            only_ids: Some(only_ids),
-            include_elevation_locked: true,
+    let mut selected_items: Vec<CleanItem> = if let Some(ref ext_root) = args.external {
+        let root_owned = ext_root.clone();
+        let ext_items = tokio::task::spawn_blocking(move || {
+            let cancel = CancellationToken::new();
+            scan_external_volume(&root_owned, &cancel)
         })
-    } else if args.elevate {
-        Some(ScanFilter {
-            categories: categories_for_profile(profile),
-            only_ids: None,
-            include_elevation_locked: true,
-        })
+        .await
+        .into_diagnostic()?
+        .map_err(|e| miette!("{e}"))?;
+
+        if has_only {
+            ext_items
+                .into_iter()
+                .filter(|item| {
+                    only_ids
+                        .iter()
+                        .any(|id| id == &item.cleaner_id || id == &item.id)
+                })
+                .collect()
+        } else {
+            ext_items
+                .into_iter()
+                .filter(|item| item.selected_by_default)
+                .collect()
+        }
     } else {
-        None
-    };
+        let profile = match args.profile {
+            Some(p) => p.into(),
+            None if has_only => ScanProfile::Deep,
+            None => backend.config().default_profile,
+        };
 
-    let scan_events = run_command(
-        backend,
-        CoreCommand::ScanCleaners {
-            profile,
-            filter,
-            idle_days_override: None,
-            include_recent_projects: has_only,
-        },
-    )
-    .await?;
+        let categories_for_explicit_profile = args
+            .profile
+            .map(ScanProfile::from)
+            .and_then(categories_for_profile);
 
-    let scan_summary = extract_scan_summary(scan_events)?;
-    let mut selected_items: Vec<CleanItem> = if has_only {
-        scan_summary.items
-    } else if args.elevate {
-        scan_summary
-            .items
-            .into_iter()
-            .filter(|i| {
-                i.selected_by_default
-                    || (i.requires_elevation.is_some()
-                        && matches!(i.risk, RiskLevel::Safe | RiskLevel::Moderate))
+        let filter = if has_only {
+            Some(ScanFilter {
+                categories: categories_for_explicit_profile,
+                only_ids: Some(only_ids),
+                include_elevation_locked: true,
             })
-            .collect()
-    } else {
-        scan_summary
-            .items
-            .into_iter()
-            .filter(|i| i.selected_by_default)
-            .collect()
+        } else if args.elevate {
+            Some(ScanFilter {
+                categories: categories_for_profile(profile),
+                only_ids: None,
+                include_elevation_locked: true,
+            })
+        } else {
+            None
+        };
+
+        let scan_events = run_command(
+            backend,
+            CoreCommand::ScanCleaners {
+                profile,
+                filter,
+                idle_days_override: None,
+                include_recent_projects: has_only,
+            },
+        )
+        .await?;
+
+        let scan_summary = extract_scan_summary(scan_events)?;
+        if has_only {
+            scan_summary.items
+        } else if args.elevate {
+            scan_summary
+                .items
+                .into_iter()
+                .filter(|i| {
+                    i.selected_by_default
+                        || (i.requires_elevation.is_some()
+                            && matches!(i.risk, RiskLevel::Safe | RiskLevel::Moderate))
+                })
+                .collect()
+        } else {
+            scan_summary
+                .items
+                .into_iter()
+                .filter(|i| i.selected_by_default)
+                .collect()
+        }
     };
     deduplicate_overlapping_prune_items(&mut selected_items);
+
+    let items_for_report = args.report_file.as_ref().map(|_| selected_items.clone());
 
     let elevated_count = selected_items
         .iter()
@@ -229,6 +261,11 @@ pub async fn run_clean(
     };
 
     let clean_summary = extract_clean_summary(clean_events)?;
+    if let Some(ref report_path) = args.report_file {
+        let items_snapshot = items_for_report.as_deref().unwrap_or(&[]);
+        write_clean_report_ledger(report_path, &clean_summary, items_snapshot)?;
+    }
+
     if args.json {
         return write_json(out, &clean_summary);
     }
@@ -438,6 +475,153 @@ pub async fn run_dev(
     }
 
     write_clean_human(out, &clean_summary)
+}
+
+pub async fn run_installers(
+    args: InstallersArgs,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let scan_events = run_command(
+        backend,
+        CoreCommand::ScanCleaners {
+            profile: ScanProfile::Deep,
+            filter: Some(ScanFilter {
+                categories: None,
+                only_ids: Some(vec!["system.installers".to_string()]),
+                include_elevation_locked: false,
+            }),
+            idle_days_override: None,
+            include_recent_projects: false,
+        },
+    )
+    .await?;
+
+    let summary = extract_scan_summary(scan_events)?;
+
+    if !args.clean {
+        if args.json {
+            return write_json(out, &summary);
+        }
+        return write_scan_human(out, &summary, "Installer Packages Scan");
+    }
+
+    let mode = if args.dry_run {
+        DeletionMode::DryRun
+    } else {
+        DeletionMode::Trash
+    };
+
+    let selected_items = summary.items;
+    if mode != DeletionMode::DryRun && !args.yes && !selected_items.is_empty() {
+        let total_bytes: u64 = selected_items
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        let prompt = format!(
+            "Move {} installer package(s) ({}) to Trash?",
+            selected_items.len(),
+            format_bytes(total_bytes)
+        );
+        if !confirm.confirm_destructive(&prompt, mode)? {
+            return Err(miette!("installers clean aborted by user"));
+        }
+    }
+
+    let clean_events = run_command(
+        backend,
+        CoreCommand::CleanItems {
+            items: selected_items,
+            mode,
+            allow_active: false,
+        },
+    )
+    .await?;
+
+    let clean_summary = extract_clean_summary(clean_events)?;
+    if args.json {
+        return write_json(out, &clean_summary);
+    }
+
+    write_clean_human(out, &clean_summary)
+}
+
+fn write_clean_report_ledger(
+    report_path: &Path,
+    summary: &CleanSummary,
+    selected_items: &[CleanItem],
+) -> miette::Result<()> {
+    use std::fmt::Write as _;
+
+    if let Some(parent) = report_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).into_diagnostic()?;
+    }
+
+    let mut risk_by_pair: HashMap<(&str, &Path), RiskLevel> = HashMap::new();
+    let mut risk_by_id: HashMap<&str, RiskLevel> = HashMap::new();
+    for item in selected_items {
+        risk_by_pair.insert((item.id.as_str(), item.path.as_path()), item.risk);
+        risk_by_id.insert(item.id.as_str(), item.risk);
+    }
+
+    let mut seen: HashSet<(String, PathBuf)> = HashSet::new();
+    let mut rows = Vec::new();
+    for outcome in &summary.outcomes {
+        let key = (outcome.item_id.clone(), outcome.path.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        let risk = risk_by_pair
+            .get(&(outcome.item_id.as_str(), outcome.path.as_path()))
+            .or_else(|| risk_by_id.get(outcome.item_id.as_str()))
+            .map(|r| format!("{r:?}"))
+            .unwrap_or_else(|| "Unknown".to_string());
+        rows.push((outcome, risk));
+    }
+
+    let mut buf = String::new();
+    writeln!(buf, "Broomie Clean Ledger").into_diagnostic()?;
+    writeln!(buf, "Session: {}", summary.session_id).into_diagnostic()?;
+    writeln!(buf, "Mode: {:?}", summary.mode).into_diagnostic()?;
+    writeln!(
+        buf,
+        "Items: {} | Total Size: {} | Succeeded: {} | Skipped: {} | Failed: {}",
+        rows.len(),
+        format_bytes(summary.freed_bytes),
+        summary.succeeded_count,
+        summary.skipped_count,
+        summary.failed_count
+    )
+    .into_diagnostic()?;
+    writeln!(buf).into_diagnostic()?;
+
+    if rows.is_empty() {
+        writeln!(buf, "(no items selected)").into_diagnostic()?;
+    } else {
+        writeln!(
+            buf,
+            "{:<36} {:>10} {:<8} {:<10} PATH",
+            "ID", "SIZE", "RISK", "OUTCOME"
+        )
+        .into_diagnostic()?;
+        for (o, risk) in rows {
+            writeln!(
+                buf,
+                "{:<36} {:>10} {:<8} {:<10} {}",
+                o.item_id,
+                format_bytes(o.size_bytes),
+                risk,
+                o.outcome,
+                o.path.display()
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    std::fs::write(report_path, buf).into_diagnostic()?;
+    Ok(())
 }
 
 fn extract_scan_summary(events: Vec<CoreEvent>) -> miette::Result<ScanSummary> {

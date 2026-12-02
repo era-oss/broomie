@@ -5,7 +5,9 @@ pub mod history;
 pub mod optimize;
 pub mod radar;
 pub mod scan_clean;
+pub mod slim;
 pub mod tools;
+pub mod touchid;
 
 #[cfg(test)]
 use std::collections::VecDeque;
@@ -14,7 +16,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
 
-use broomie_core::platform::ElevationPassword;
+use broomie_core::platform::{ElevationPassword, SystemElevationRunner};
 use broomie_core::{BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode};
 use broomie_tui::TabId;
 use clap::CommandFactory;
@@ -424,6 +426,15 @@ pub async fn execute_cli_with_policies(
             scan_clean::run_clean(args, &backend, confirm, password, out).await
         }
         Some(Commands::Dev(args)) => scan_clean::run_dev(args, &backend, confirm, out).await,
+        Some(Commands::Installers(args)) => {
+            scan_clean::run_installers(args, &backend, confirm, out).await
+        }
+        Some(Commands::Touchid(args)) => {
+            let runner: Arc<dyn broomie_core::platform::ElevationRunner> =
+                Arc::new(SystemElevationRunner);
+            touchid::run_touchid(args, &backend, confirm, password, &runner, out).await
+        }
+        Some(Commands::Slim(args)) => slim::run_slim(args, &backend, confirm, out).await,
         Some(Commands::Analyze(args)) => analyze::run_analyze(args, &backend, out).await,
         Some(Commands::Dupes(args)) => analyze::run_dupes(args, &backend, out).await,
         Some(Commands::Agents(args)) => agents::run(args, &backend, confirm, out).await,

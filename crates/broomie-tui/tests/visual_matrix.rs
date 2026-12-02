@@ -111,6 +111,7 @@ async fn populated_state_with(backend: Arc<dyn CoreBackend>) -> (Arc<dyn CoreBac
             root: backend.paths().home,
             max_depth: Some(3),
         },
+        CoreCommand::ListHiddenSpaceInsights,
         CoreCommand::FindLargeOld {
             root: backend.paths().home,
             filter: LargeOldFilter {

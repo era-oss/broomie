@@ -1,12 +1,257 @@
+use std::path::{Path, PathBuf};
+
 use async_trait::async_trait;
 use broomie_platform::{DevToolchain, OsKind, PlatformProfile, SupportStatus};
 use tokio_util::sync::CancellationToken;
 
 use crate::dev::{DevTargetSpec, scan_dev_targets};
 use crate::error::CleanerError;
-use crate::traits::{
-    CleanItem, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
+use crate::fs_util::{
+    emit_progress, is_excluded, is_protected_cleaner_target, list_processes_blocking_safe,
+    make_item_id, matching_process_pids, measure_path, run_blocking_scan,
 };
+use crate::traits::{
+    CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
+};
+
+/// Parsed metadata from a macOS `CoreSimulator/Devices/<UDID>/device.plist` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimulatorDeviceInfo {
+    pub name: String,
+    pub udid: String,
+    pub is_shutdown: bool,
+    pub is_deleted: bool,
+}
+
+/// Parses a macOS CoreSimulator XML `device.plist` into [`SimulatorDeviceInfo`].
+///
+/// Checks top-level `<dict>` keys for `UDID`, `name`, `state` (`<integer>1</integer>` =
+/// Shutdown, `3` = Booted), and `isDeleted` (`<true/>` / `<false/>`). Returns `None` for
+/// binary plists, malformed XML, or plists missing `UDID` or `state`.
+pub fn parse_simulator_device_plist(xml: &str) -> Option<SimulatorDeviceInfo> {
+    let body = strip_xml_prolog_and_comments(xml);
+    let dict_start = find_root_dict_body(&body)?;
+    let entries = parse_top_level_dict_entries(dict_start);
+
+    let mut name: Option<String> = None;
+    let mut udid: Option<String> = None;
+    let mut state: Option<i64> = None;
+    let mut is_deleted = false;
+
+    for (key, val) in entries {
+        match key.as_str() {
+            "name" => {
+                if let PlistVal::String(s) = val {
+                    name = Some(s);
+                }
+            }
+            "UDID" | "udid" => {
+                if let PlistVal::String(s) = val {
+                    udid = Some(s);
+                }
+            }
+            "state" => {
+                if let PlistVal::Integer(n) = val {
+                    state = Some(n);
+                }
+            }
+            "isDeleted" => {
+                if let PlistVal::Bool(b) = val {
+                    is_deleted = b;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let udid = udid.filter(|u| !u.trim().is_empty())?;
+    let state = state?;
+    let name = name.unwrap_or_else(|| udid.clone());
+
+    Some(SimulatorDeviceInfo {
+        name,
+        udid,
+        is_shutdown: state == 1,
+        is_deleted,
+    })
+}
+
+enum PlistVal {
+    String(String),
+    Integer(i64),
+    Bool(bool),
+    Other,
+}
+
+fn strip_xml_prolog_and_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        if let Some(idx) = rest.find("<!--") {
+            out.push_str(&rest[..idx]);
+            let after = &rest[idx + 4..];
+            if let Some(end) = after.find("-->") {
+                rest = &after[end + 3..];
+            } else {
+                break;
+            }
+        } else {
+            out.push_str(rest);
+            break;
+        }
+    }
+    out
+}
+
+fn find_root_dict_body(xml: &str) -> Option<&str> {
+    let start_tag = xml.find("<dict>")?;
+    let after = &xml[start_tag + "<dict>".len()..];
+    let mut depth = 1usize;
+    let mut pos = 0usize;
+    while pos < after.len() {
+        let slice = &after[pos..];
+        let next_open = slice.find("<dict>");
+        let next_close = slice.find("</dict>");
+        match (next_open, next_close) {
+            (Some(o), Some(c)) if o < c => {
+                depth += 1;
+                pos += o + "<dict>".len();
+            }
+            (_, Some(c)) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&after[..pos + c]);
+                }
+                pos += c + "</dict>".len();
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn parse_top_level_dict_entries(dict_body: &str) -> Vec<(String, PlistVal)> {
+    let mut entries = Vec::new();
+    let mut rest = dict_body.trim();
+
+    while !rest.is_empty() {
+        let Some(key_start) = rest.find("<key>") else {
+            break;
+        };
+        let after_key_open = &rest[key_start + "<key>".len()..];
+        let Some(key_end) = after_key_open.find("</key>") else {
+            break;
+        };
+        let key = decode_xml_entities(after_key_open[..key_end].trim());
+        rest = after_key_open[key_end + "</key>".len()..].trim_start();
+
+        let (val, next_rest) = parse_plist_value(rest);
+        entries.push((key, val));
+        rest = next_rest.trim_start();
+    }
+
+    entries
+}
+
+fn parse_plist_value(input: &str) -> (PlistVal, &str) {
+    if let Some(after) = input.strip_prefix("<string>")
+        && let Some(end) = after.find("</string>")
+    {
+        return (
+            PlistVal::String(decode_xml_entities(after[..end].trim())),
+            &after[end + "</string>".len()..],
+        );
+    }
+    if input.starts_with("<string/>") || input.starts_with("<string />") {
+        let close = input.find('>').unwrap_or(0) + 1;
+        return (PlistVal::String(String::new()), &input[close..]);
+    }
+    if let Some(after) = input.strip_prefix("<integer>")
+        && let Some(end) = after.find("</integer>")
+    {
+        let val = after[..end]
+            .trim()
+            .parse::<i64>()
+            .map(PlistVal::Integer)
+            .unwrap_or(PlistVal::Other);
+        return (val, &after[end + "</integer>".len()..]);
+    }
+    if let Some(after) = input.strip_prefix("<true/>") {
+        return (PlistVal::Bool(true), after);
+    }
+    if let Some(after) = input.strip_prefix("<true />") {
+        return (PlistVal::Bool(true), after);
+    }
+    if let Some(after) = input.strip_prefix("<true></true>") {
+        return (PlistVal::Bool(true), after);
+    }
+    if let Some(after) = input.strip_prefix("<false/>") {
+        return (PlistVal::Bool(false), after);
+    }
+    if let Some(after) = input.strip_prefix("<false />") {
+        return (PlistVal::Bool(false), after);
+    }
+    if let Some(after) = input.strip_prefix("<false></false>") {
+        return (PlistVal::Bool(false), after);
+    }
+
+    // Skip nested <dict> or <array> or simple tags so inner keys don't leak into top-level.
+    for (open, close) in [("<dict>", "</dict>"), ("<array>", "</array>")] {
+        if let Some(after) = input.strip_prefix(open)
+            && let Some(end) = find_matching_close(after, open, close)
+        {
+            return (PlistVal::Other, &after[end..]);
+        }
+    }
+
+    if let Some(gt) = input.find('>') {
+        let tag_header = &input[1..gt];
+        if tag_header.ends_with('/') {
+            return (PlistVal::Other, &input[gt + 1..]);
+        }
+        let tag_name = tag_header.split_whitespace().next().unwrap_or("");
+        let close_tag = format!("</{tag_name}>");
+        if let Some(end) = input[gt + 1..].find(&close_tag) {
+            return (PlistVal::Other, &input[gt + 1 + end + close_tag.len()..]);
+        }
+        return (PlistVal::Other, &input[gt + 1..]);
+    }
+
+    (PlistVal::Other, "")
+}
+
+fn find_matching_close(after_open: &str, open: &str, close: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut pos = 0usize;
+    while pos < after_open.len() {
+        let slice = &after_open[pos..];
+        let next_open = slice.find(open);
+        let next_close = slice.find(close);
+        match (next_open, next_close) {
+            (Some(o), Some(c)) if o < c => {
+                depth += 1;
+                pos += o + open.len();
+            }
+            (_, Some(c)) => {
+                depth -= 1;
+                pos += c + close.len();
+                if depth == 0 {
+                    return Some(pos);
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn decode_xml_entities(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
 
 /// Global JVM and mobile development cache cleaner (Gradle, Maven, Xcode, CocoaPods, Android).
 pub struct JvmMobileDevCleaner;
@@ -74,6 +319,13 @@ impl CleanerModule for JvmMobileDevCleaner {
                 notes: Some("Contains archived release builds & dSYMs"),
             },
             DevTargetSpec {
+                label: "Xcode Interface Builder Support",
+                env_overrides: &[],
+                templates: &["~/Library/Developer/Xcode/UserData/IB Support"],
+                risk: RiskLevel::Safe,
+                notes: Some("Cached Xcode Interface Builder storyboard/xib compilation state"),
+            },
+            DevTargetSpec {
                 label: "Xcode CoreSimulator Caches",
                 env_overrides: &[],
                 templates: &["~/Library/Developer/CoreSimulator/Caches"],
@@ -112,7 +364,7 @@ impl CleanerModule for JvmMobileDevCleaner {
             },
         ];
 
-        scan_dev_targets(
+        let mut items = scan_dev_targets(
             "dev.jvm_mobile",
             CleanerCategory::DevGlobal,
             &["gradle", "java", "xcodebuild", "adb"],
@@ -120,6 +372,164 @@ impl CleanerModule for JvmMobileDevCleaner {
             ctx,
             cancel,
         )
-        .await
+        .await?;
+
+        let sim_items = scan_shutdown_coresimulator_leaves(ctx, cancel).await?;
+        items.extend(sim_items);
+
+        Ok(items)
     }
+}
+
+async fn scan_shutdown_coresimulator_leaves(
+    ctx: &ScanContext<'_>,
+    cancel: &CancellationToken,
+) -> Result<Vec<CleanItem>, CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+    let Some(devices_dir) = ctx
+        .paths
+        .expand_template("~/Library/Developer/CoreSimulator/Devices")
+    else {
+        return Ok(Vec::new());
+    };
+    if !devices_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let procs = list_processes_blocking_safe(ctx.inspector)?;
+    let sim_proc_names: Vec<String> = [
+        "xcodebuild",
+        "Simulator",
+        "com.apple.CoreSimulator.CoreSimulatorService",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    let active_pids = matching_process_pids(&procs, &sim_proc_names);
+
+    let excludes = ctx.excludes.to_vec();
+    let cancel_bg = cancel.clone();
+
+    let (items, total_files, total_bytes) = run_blocking_scan(move || {
+        let Ok(dev_meta) = std::fs::symlink_metadata(&devices_dir) else {
+            return Ok((Vec::new(), 0, 0));
+        };
+        if !dev_meta.is_dir() {
+            return Ok((Vec::new(), 0, 0));
+        }
+
+        let Ok(entries) = std::fs::read_dir(&devices_dir) else {
+            return Ok((Vec::new(), 0, 0));
+        };
+
+        let mut device_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        device_dirs.sort();
+
+        let mut items = Vec::new();
+        let mut total_files = 0u64;
+        let mut total_bytes = 0u64;
+
+        const LEAF_SUBDIRS: &[(&str, &str)] = &[
+            ("data/Library/Caches", "Caches"),
+            ("data/Library/Logs", "Logs"),
+            ("data/tmp", "tmp"),
+        ];
+
+        for device_dir in device_dirs {
+            if cancel_bg.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let Ok(d_meta) = std::fs::symlink_metadata(&device_dir) else {
+                continue;
+            };
+            if !d_meta.is_dir() {
+                continue;
+            }
+
+            let plist_path = device_dir.join("device.plist");
+            let Ok(plist_meta) = std::fs::symlink_metadata(&plist_path) else {
+                continue;
+            };
+            if !plist_meta.is_file() {
+                continue;
+            }
+            let Ok(xml) = std::fs::read_to_string(&plist_path) else {
+                continue;
+            };
+            let Some(info) = parse_simulator_device_plist(&xml) else {
+                continue;
+            };
+            // Strictly target ONLY Shutdown (state == 1) and non-deleted devices;
+            // NEVER touch Booted (state == 3) or deleted simulators.
+            if !info.is_shutdown || info.is_deleted {
+                continue;
+            }
+
+            for &(rel, leaf_name) in LEAF_SUBDIRS {
+                if cancel_bg.is_cancelled() {
+                    return Err(CleanerError::Cancelled);
+                }
+                let leaf_path = device_dir.join(rel);
+                let Ok(leaf_meta) = std::fs::symlink_metadata(&leaf_path) else {
+                    continue;
+                };
+                if !leaf_meta.is_dir()
+                    || is_excluded(&leaf_path, &excludes)
+                    || is_protected_cleaner_target(&leaf_path)
+                {
+                    continue;
+                }
+
+                let (size_bytes, file_count) = measure_path(&leaf_path, &cancel_bg)?;
+                if size_bytes == 0 && file_count == 0 {
+                    continue;
+                }
+
+                total_files = total_files.saturating_add(file_count);
+                total_bytes = total_bytes.saturating_add(size_bytes);
+
+                let selected_by_default = active_pids.is_empty();
+                let mut notes = format!(
+                    "Shutdown CoreSimulator '{}' ({}) {} directory",
+                    info.name, info.udid, leaf_name
+                );
+                if !active_pids.is_empty() {
+                    notes.push_str(&format!(
+                        "; Active process guard: {} running process(es) detected",
+                        active_pids.len()
+                    ));
+                }
+
+                let allowed_root = leaf_path.parent().map(Path::to_path_buf);
+                items.push(CleanItem {
+                    id: make_item_id("dev.jvm_mobile", &leaf_path.to_string_lossy()),
+                    cleaner_id: "dev.jvm_mobile".to_string(),
+                    label: format!("CoreSimulator {} ({})", info.name, leaf_name),
+                    path: leaf_path,
+                    allowed_root,
+                    size_bytes,
+                    file_count,
+                    category: CleanerCategory::DevGlobal,
+                    risk: RiskLevel::Safe,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default,
+                    requires_elevation: None,
+                    active_pids: active_pids.clone(),
+                    activity: None,
+                    notes: Some(notes),
+                });
+            }
+        }
+
+        Ok((items, total_files, total_bytes))
+    })
+    .await?;
+
+    if total_files > 0 || total_bytes > 0 {
+        emit_progress(ctx, "dev.jvm_mobile", total_files, total_bytes);
+    }
+
+    Ok(items)
 }

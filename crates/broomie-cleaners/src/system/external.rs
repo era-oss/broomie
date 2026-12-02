@@ -1,0 +1,348 @@
+use std::path::{Component, Path, PathBuf};
+
+use tokio_util::sync::CancellationToken;
+
+use crate::error::CleanerError;
+use crate::fs_util::{make_item_id, measure_path};
+use crate::traits::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+
+const MAX_EXTERNAL_SCAN_DEPTH: usize = 12;
+
+/// Scans an external drive, USB stick, or user-selected data volume `root` for cross-platform
+/// OS metadata debris (`.DS_Store`, `._*`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`,
+/// `Thumbs.db`, `desktop.ini`).
+///
+/// Refuses scanning OS roots, system directories (`/`, `C:\`, `/usr`, `/etc`, `/var`,
+/// `/System`, `/Windows`), and `$HOME` with [`CleanerError::InvalidTarget`]. Skips symlinks,
+/// bounds recursion depth, and honors `cancel`.
+pub fn scan_external_volume(
+    root: &Path,
+    cancel: &CancellationToken,
+) -> Result<Vec<CleanItem>, CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+
+    validate_external_volume_root(root)?;
+
+    let root_meta = std::fs::symlink_metadata(root)?;
+    if root_meta.file_type().is_symlink() {
+        return Err(CleanerError::InvalidTarget(format!(
+            "refusing symlinked external volume root: {}",
+            root.display()
+        )));
+    }
+    if !root_meta.is_dir() {
+        return Err(CleanerError::InvalidTarget(format!(
+            "external volume root is not a directory: {}",
+            root.display()
+        )));
+    }
+
+    let canonical_root = std::fs::canonicalize(root)?;
+    validate_external_volume_root(&canonical_root)?;
+
+    // Ensure the root itself is readable before walking.
+    let _ = std::fs::read_dir(&canonical_root)?;
+
+    let mut items = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(canonical_root.clone(), 0)];
+
+    while let Some((dir, depth)) = stack.pop() {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+
+            if let Some(spec) = classify_volume_dir_debris(&name_str)
+                && (meta.is_dir() || meta.is_file())
+            {
+                let (size_bytes, file_count) = measure_path(&path, cancel)?;
+                items.push(CleanItem {
+                    id: make_item_id("system.external", &path.to_string_lossy()),
+                    cleaner_id: "system.external".to_string(),
+                    label: spec.label.to_string(),
+                    path,
+                    allowed_root: Some(canonical_root.clone()),
+                    size_bytes,
+                    file_count,
+                    category: CleanerCategory::System,
+                    risk: spec.risk,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default: spec.risk == RiskLevel::Safe,
+                    requires_elevation: None,
+                    active_pids: Vec::new(),
+                    activity: None,
+                    notes: Some(spec.notes.to_string()),
+                });
+                continue;
+            }
+
+            if meta.is_file()
+                && let Some(spec) = classify_volume_file_debris(&name_str)
+            {
+                items.push(CleanItem {
+                    id: make_item_id("system.external", &path.to_string_lossy()),
+                    cleaner_id: "system.external".to_string(),
+                    label: spec.label.to_string(),
+                    path,
+                    allowed_root: Some(canonical_root.clone()),
+                    size_bytes: meta.len(),
+                    file_count: 1,
+                    category: CleanerCategory::System,
+                    risk: spec.risk,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default: spec.risk == RiskLevel::Safe,
+                    requires_elevation: None,
+                    active_pids: Vec::new(),
+                    activity: None,
+                    notes: Some(spec.notes.to_string()),
+                });
+                continue;
+            }
+
+            if meta.is_dir() && depth + 1 < MAX_EXTERNAL_SCAN_DEPTH {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+
+    items.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(items)
+}
+
+struct DebrisSpec {
+    label: &'static str,
+    risk: RiskLevel,
+    notes: &'static str,
+}
+
+fn classify_volume_dir_debris(name: &str) -> Option<DebrisSpec> {
+    match name {
+        ".Spotlight-V100" => Some(DebrisSpec {
+            label: "macOS Spotlight Index (.Spotlight-V100)",
+            risk: RiskLevel::Moderate,
+            notes: "macOS Spotlight search index on external volume",
+        }),
+        ".Trashes" => Some(DebrisSpec {
+            label: "macOS Volume Trash (.Trashes)",
+            risk: RiskLevel::Moderate,
+            notes: "macOS per-volume Trash folder containing deleted items on this volume",
+        }),
+        ".fseventsd" => Some(DebrisSpec {
+            label: "macOS FSEvents Log (.fseventsd)",
+            risk: RiskLevel::Moderate,
+            notes: "macOS filesystem event log directory on external volume",
+        }),
+        _ => None,
+    }
+}
+
+fn classify_volume_file_debris(name: &str) -> Option<DebrisSpec> {
+    if name == ".DS_Store" {
+        return Some(DebrisSpec {
+            label: "macOS Finder Metadata (.DS_Store)",
+            risk: RiskLevel::Safe,
+            notes: "macOS Finder folder view metadata file",
+        });
+    }
+    if name.starts_with("._") && name.len() > 2 {
+        return Some(DebrisSpec {
+            label: "macOS AppleDouble Resource Fork (._*)",
+            risk: RiskLevel::Safe,
+            notes: "macOS AppleDouble extended attribute sidecar file",
+        });
+    }
+    if name.eq_ignore_ascii_case("Thumbs.db") {
+        return Some(DebrisSpec {
+            label: "Windows Thumbnail Cache (Thumbs.db)",
+            risk: RiskLevel::Safe,
+            notes: "Windows Explorer thumbnail database file",
+        });
+    }
+    if name.eq_ignore_ascii_case("desktop.ini") {
+        return Some(DebrisSpec {
+            label: "Windows Folder Metadata (desktop.ini)",
+            risk: RiskLevel::Safe,
+            notes: "Windows folder view customization metadata file",
+        });
+    }
+    None
+}
+
+fn validate_external_volume_root(root: &Path) -> Result<(), CleanerError> {
+    if root.as_os_str().is_empty() {
+        return Err(CleanerError::InvalidTarget(
+            "external volume root cannot be empty".to_string(),
+        ));
+    }
+
+    let raw_norm = root
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    let lower_norm = raw_norm.to_ascii_lowercase();
+    let trimmed_unc = lower_norm
+        .strip_prefix("//?/")
+        .or_else(|| lower_norm.strip_prefix("//./"))
+        .unwrap_or(&lower_norm);
+
+    // Reject `/` (raw_norm became empty after stripping trailing '/')
+    if raw_norm.is_empty() || root == Path::new("/") {
+        return Err(CleanerError::InvalidTarget(
+            "refusing to scan filesystem root '/'".to_string(),
+        ));
+    }
+
+    // Reject Windows drive roots (`C:`, `C:\`, `D:/`, etc.) and UNC root-only paths.
+    let b = trimmed_unc.as_bytes();
+    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return Err(CleanerError::InvalidTarget(format!(
+            "refusing to scan drive root '{}'",
+            root.display()
+        )));
+    }
+    if root.parent().is_none() {
+        return Err(CleanerError::InvalidTarget(format!(
+            "refusing to scan root path '{}'",
+            root.display()
+        )));
+    }
+    if root
+        .components()
+        .all(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+        return Err(CleanerError::InvalidTarget(format!(
+            "refusing to scan root path '{}'",
+            root.display()
+        )));
+    }
+
+    // Reject `$HOME` and `%USERPROFILE%`.
+    for env_key in ["HOME", "USERPROFILE"] {
+        if let Some(home_os) = std::env::var_os(env_key)
+            && !home_os.is_empty()
+        {
+            let home_path = PathBuf::from(&home_os);
+            if root == home_path {
+                return Err(CleanerError::InvalidTarget(format!(
+                    "refusing to scan user home directory '{}'",
+                    root.display()
+                )));
+            }
+            if let Ok(canon_home) = std::fs::canonicalize(&home_path)
+                && root == canon_home
+            {
+                return Err(CleanerError::InvalidTarget(format!(
+                    "refusing to scan user home directory '{}'",
+                    root.display()
+                )));
+            }
+        }
+    }
+
+    // Reject OS system directories and Windows paths case-insensitively across all platforms.
+    const FORBIDDEN_EXACT: &[&str] = &[
+        "/usr",
+        "/etc",
+        "/var",
+        "/private/etc",
+        "/private/var",
+        "/system",
+        "/windows",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/boot",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/home",
+        "/users",
+        "/applications",
+        "/library",
+        "/volumes",
+    ];
+    if FORBIDDEN_EXACT.contains(&trimmed_unc) {
+        return Err(CleanerError::InvalidTarget(format!(
+            "refusing to scan protected OS directory '{}'",
+            root.display()
+        )));
+    }
+
+    const FORBIDDEN_PREFIXES: &[&str] = &[
+        "/usr/",
+        "/etc/",
+        "/private/etc/",
+        "/system/",
+        "/windows/",
+        "/proc/",
+        "/sys/",
+        "/dev/",
+        "/var/lib/",
+        "/var/log/",
+        "/var/cache/",
+        "/var/db/",
+        "/var/run/",
+        "/var/spool/",
+        "/var/empty/",
+        "/private/var/lib/",
+        "/private/var/log/",
+        "/private/var/cache/",
+        "/private/var/db/",
+        "/private/var/run/",
+        "/private/var/spool/",
+        "/private/var/empty/",
+    ];
+    if FORBIDDEN_PREFIXES
+        .iter()
+        .any(|p| trimmed_unc.starts_with(p))
+    {
+        return Err(CleanerError::InvalidTarget(format!(
+            "refusing to scan protected OS subdirectory '{}'",
+            root.display()
+        )));
+    }
+
+    // Reject `<drive>:/Windows...` and `<drive>:/System...`
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/' {
+        let after_drive = &trimmed_unc[2..];
+        if after_drive == "/windows"
+            || after_drive.starts_with("/windows/")
+            || after_drive == "/system"
+            || after_drive.starts_with("/system/")
+            || after_drive == "/program files"
+            || after_drive.starts_with("/program files/")
+            || after_drive == "/program files (x86)"
+            || after_drive.starts_with("/program files (x86)/")
+        {
+            return Err(CleanerError::InvalidTarget(format!(
+                "refusing to scan protected Windows OS directory '{}'",
+                root.display()
+            )));
+        }
+    }
+
+    Ok(())
+}

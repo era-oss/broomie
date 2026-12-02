@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use broomie_core::analyzer::{AppRemnant, InstalledApp, StartupEntry};
+use broomie_core::analyzer::{AppRemnant, ConfigReference, InstalledApp, StartupEntry};
 use broomie_core::{CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode};
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,14 @@ pub struct StartupUpdatedOutput {
 pub struct UninstallerListOutput {
     pub apps: Vec<InstalledApp>,
     pub remnants: Vec<AppRemnant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UninstallOutput {
+    #[serde(flatten)]
+    pub summary: CleanSummary,
+    pub official_warning: Option<String>,
+    pub config_refs: Vec<ConfigReference>,
 }
 
 pub async fn run_startup(
@@ -158,16 +166,40 @@ pub async fn run_uninstall(
     )
     .await?;
 
-    let summary: CleanSummary = events
-        .into_iter()
-        .find_map(|ev| match ev {
-            CoreEvent::CleanCompleted(s) => Some(s),
-            _ => None,
-        })
-        .ok_or_else(|| miette!("backend did not emit CleanCompleted event"))?;
+    let mut summary: Option<CleanSummary> = None;
+    let mut config_refs: Vec<ConfigReference> = Vec::new();
+    let mut official_warning: Option<String> = None;
+
+    for ev in events {
+        match ev {
+            CoreEvent::CleanCompleted(s) => summary = Some(s),
+            CoreEvent::UninstallConfigRefsReady {
+                refs,
+                official_warning: warning,
+                ..
+            } => {
+                config_refs = refs;
+                official_warning = warning;
+            }
+            _ => {}
+        }
+    }
+
+    let summary = summary.ok_or_else(|| miette!("backend did not emit CleanCompleted event"))?;
 
     if args.json {
-        return write_json(out, &summary);
+        return write_json(
+            out,
+            &UninstallOutput {
+                summary,
+                official_warning,
+                config_refs,
+            },
+        );
+    }
+
+    if let Some(ref warning) = official_warning {
+        writeln!(out, "WARNING: {warning}").into_diagnostic()?;
     }
 
     writeln!(
@@ -198,6 +230,26 @@ pub async fn run_uninstall(
             err_suffix
         )
         .into_diagnostic()?;
+    }
+
+    if !config_refs.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(
+            out,
+            "== Post-Uninstall Config References ({}) ==",
+            config_refs.len()
+        )
+        .into_diagnostic()?;
+        for r in &config_refs {
+            writeln!(
+                out,
+                "  {}:{} (matched: {})",
+                r.file.display(),
+                r.line,
+                r.matched_token
+            )
+            .into_diagnostic()?;
+        }
     }
 
     Ok(())

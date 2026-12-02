@@ -115,6 +115,12 @@ fn apply_refresh_snapshot(gui: &mut GuiState, snapshot: GuiState, is_latest: boo
     gui.junk_report = snapshot.junk_report;
     gui.disk_tree = snapshot.disk_tree;
     gui.large_files = snapshot.large_files;
+    if !snapshot.hidden_space_insights.is_empty() || snapshot.section == GuiSection::Disk {
+        gui.hidden_space_insights = snapshot.hidden_space_insights;
+    }
+    if snapshot.last_uninstall_refs.is_some() {
+        gui.last_uninstall_refs = snapshot.last_uninstall_refs;
+    }
     let present_large: std::collections::BTreeSet<PathBuf> =
         gui.large_files.iter().map(|e| e.path.clone()).collect();
     gui.selected_large_paths
@@ -2498,7 +2504,10 @@ fn render_disk<S: 'static>(
         );
     }
 
-    if state.disk_tree.is_none() && state.large_files.is_empty() {
+    if state.disk_tree.is_none()
+        && state.large_files.is_empty()
+        && state.hidden_space_insights.is_empty()
+    {
         return container.child(
             text("No disk scan results yet.")
                 .key("disk-empty")
@@ -2580,6 +2589,86 @@ fn render_disk<S: 'static>(
         }
     }
     container = container.child(large_col);
+
+    if !state.hidden_space_insights.is_empty() {
+        let mut insights_col = col()
+            .key("disk-hidden-insights")
+            .role("region")
+            .label(format!(
+                "Hidden Space Insights ({})",
+                state.hidden_space_insights.len()
+            ))
+            .w_full()
+            .padding(12.0)
+            .gap(8.0)
+            .radius(radius::MD)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .child(
+                text(format!(
+                    "Hidden Space Insights ({})",
+                    state.hidden_space_insights.len()
+                ))
+                .key("disk-hidden-insights-title")
+                .font(type_::SECTION)
+                .color(t.text),
+            );
+
+        for (idx, insight) in state.hidden_space_insights.iter().enumerate() {
+            let size_text = format_bytes(insight.size_bytes);
+            let path_text = insight.path.to_string_lossy().into_owned();
+            let a11y = format!(
+                "{} • {} • {} — {}",
+                insight.label, size_text, path_text, insight.hint
+            );
+            insights_col = insights_col.child(
+                col()
+                    .key(format!("disk-hidden-insight-{idx}"))
+                    .role("listitem")
+                    .label(a11y)
+                    .w_full()
+                    .padding(10.0)
+                    .gap(4.0)
+                    .radius(radius::SM)
+                    .fill(t.control_track)
+                    .border(1.0, t.card_border)
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .center_y()
+                            .gap(8.0)
+                            .child(
+                                text(insight.label.clone())
+                                    .key(format!("disk-hidden-insight-{idx}-label"))
+                                    .font(type_::BODY)
+                                    .color(t.text),
+                            )
+                            .child(
+                                text(size_text)
+                                    .key(format!("disk-hidden-insight-{idx}-size"))
+                                    .font(type_::LABEL)
+                                    .color(accent),
+                            ),
+                    )
+                    .child(
+                        text(path_text)
+                            .key(format!("disk-hidden-insight-{idx}-path"))
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    )
+                    .child(
+                        text(insight.hint.clone())
+                            .key(format!("disk-hidden-insight-{idx}-hint"))
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    ),
+            );
+        }
+        container = container.child(insights_col);
+    }
 
     if let Some(tree) = &state.disk_tree {
         let mut dirs_col = col().key("disk-tree-dirs").w_full().gap(6.0).child(
@@ -3671,5 +3760,47 @@ mod tests {
             gui.pending_opt_confirm.as_ref().map(|r| r.id.as_str()),
             Some("opt.test.cmd")
         );
+    }
+
+    #[test]
+    fn refresh_snapshot_preserves_hidden_insights_and_uninstall_refs() {
+        let backend = broomie_core::MockCoreBackend::new();
+        let mut gui = GuiState::from_backend(&backend);
+        let insight = broomie_core::analyzer::HiddenSpaceInsight {
+            id: "old_downloads".to_string(),
+            label: "Old Downloads (90d+)".to_string(),
+            path: PathBuf::from("/tmp/Downloads"),
+            size_bytes: 512 * 1024 * 1024,
+            hint: "Review old archives".to_string(),
+        };
+        let cfg_ref = broomie_core::analyzer::ConfigReference {
+            file: PathBuf::from("/tmp/.zshrc"),
+            line: 12,
+            matched_token: "GhostApp".to_string(),
+        };
+        gui.apply_event(CoreEvent::HiddenSpaceInsightsReady(vec![insight.clone()]));
+        gui.apply_event(CoreEvent::UninstallConfigRefsReady {
+            app_identifier: "GhostApp".to_string(),
+            refs: vec![cfg_ref.clone()],
+            official_warning: None,
+        });
+
+        // Unrelated section refresh (Dashboard) with empty insights and None uninstall refs must preserve both.
+        let mut unrelated_snapshot = GuiState::from_backend(&backend);
+        unrelated_snapshot.section = GuiSection::Dashboard;
+        apply_refresh_snapshot(&mut gui, unrelated_snapshot, true);
+
+        assert_eq!(gui.hidden_space_insights, vec![insight]);
+        assert_eq!(
+            gui.last_uninstall_refs,
+            Some(("GhostApp".to_string(), vec![cfg_ref], None))
+        );
+
+        // A Disk refresh snapshot with updated empty insights clears stale insights while keeping uninstall refs.
+        let mut disk_snapshot = GuiState::from_backend(&backend);
+        disk_snapshot.section = GuiSection::Disk;
+        apply_refresh_snapshot(&mut gui, disk_snapshot, true);
+        assert!(gui.hidden_space_insights.is_empty());
+        assert!(gui.last_uninstall_refs.is_some());
     }
 }

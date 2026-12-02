@@ -295,9 +295,20 @@ async fn mock_core_backend_executes_all_commands() {
         },
     )
     .await;
+    assert!(uninst_evs.iter().any(|e| matches!(
+        e,
+        CoreEvent::CleanCompleted(s) if s.succeeded_count == 1
+    )));
+    assert!(uninst_evs.iter().any(|e| matches!(
+        e,
+        CoreEvent::UninstallConfigRefsReady { app_identifier, official_warning: None, .. }
+            if app_identifier == "old-editor"
+    )));
+
+    let insights_evs = dispatch(&mock, CoreCommand::ListHiddenSpaceInsights).await;
     assert!(matches!(
-        uninst_evs.as_slice(),
-        [CoreEvent::CleanCompleted(s)] if s.succeeded_count == 1
+        insights_evs.as_slice(),
+        [CoreEvent::HiddenSpaceInsightsReady(items)] if items.len() == 2
     ));
 
     let mut cfg = mock.config();
@@ -593,10 +604,14 @@ async fn real_core_backend_isolated_end_to_end_flows() {
         },
     )
     .await;
-    assert!(matches!(
-        uninst_dry.last(),
-        Some(CoreEvent::CleanCompleted(s)) if s.succeeded_count == 1
-    ));
+    assert!(uninst_dry.iter().any(|e| matches!(
+        e,
+        CoreEvent::CleanCompleted(s) if s.succeeded_count == 1
+    )));
+    assert!(uninst_dry.iter().any(|e| matches!(
+        e,
+        CoreEvent::UninstallConfigRefsReady { app_identifier, .. } if app_identifier == "GhostApp"
+    )));
     assert!(remnant_dir.exists());
 
     let uninst_real = dispatch(
@@ -608,10 +623,10 @@ async fn real_core_backend_isolated_end_to_end_flows() {
         },
     )
     .await;
-    assert!(matches!(
-        uninst_real.last(),
-        Some(CoreEvent::CleanCompleted(s)) if s.succeeded_count == 1
-    ));
+    assert!(uninst_real.iter().any(|e| matches!(
+        e,
+        CoreEvent::CleanCompleted(s) if s.succeeded_count == 1
+    )));
     assert!(!remnant_dir.exists());
 
     // 8. Agents scan & reap via MockProcessBackend
@@ -1059,4 +1074,183 @@ async fn list_diagnostic_logs_mock_and_real_backend() {
             .any(|e| e.message == "info line filtered from file"),
         "INFO lines from log file should be excluded"
     );
+}
+
+#[test]
+fn broomie_config_load_from_is_fail_closed_on_corrupt_or_unreadable_config() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let paths = StandardPaths::for_home(home);
+    let cfg_path = paths.broomie_config_path();
+
+    // Missing config returns default cleanly.
+    assert!(!cfg_path.exists());
+    let missing_cfg = BroomieConfig::load_from(&cfg_path).expect("missing config uses default");
+    assert_eq!(missing_cfg.idle_days, 14);
+    assert!(missing_cfg.excludes.is_empty());
+
+    // Corrupt TOML on disk MUST fail closed rather than silently falling back to empty excludes.
+    std::fs::create_dir_all(cfg_path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&cfg_path, b"excludes = [\"unterminated\n").expect("write corrupt toml");
+    let parse_err = BroomieConfig::load_from(&cfg_path).expect_err("corrupt TOML must return Err");
+    assert!(matches!(parse_err, BroomieError::ConfigParse(_)));
+    let load_or_err =
+        BroomieConfig::load_or_default(&paths).expect_err("load_or_default must fail closed");
+    assert!(matches!(load_or_err, BroomieError::ConfigParse(_)));
+
+    // Broken symlink at config.toml also exists on disk and must fail closed.
+    #[cfg(unix)]
+    {
+        let broken_path = tmp.path().join("broken_config.toml");
+        std::os::unix::fs::symlink(tmp.path().join("does_not_exist.toml"), &broken_path)
+            .expect("broken symlink");
+        let sym_err =
+            BroomieConfig::load_from(&broken_path).expect_err("broken symlink must fail closed");
+        assert!(matches!(sym_err, BroomieError::Io(_)));
+    }
+
+    // Directory at config path must fail closed with Io error.
+    let dir_cfg = tmp.path().join("dir_config.toml");
+    std::fs::create_dir_all(&dir_cfg).expect("mkdir dir_cfg");
+    let dir_err = BroomieConfig::load_from(&dir_cfg).expect_err("directory config must fail");
+    assert!(matches!(dir_err, BroomieError::Io(_)));
+}
+
+#[tokio::test]
+async fn hidden_space_insights_and_uninstaller_edr_guard_and_config_refs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(home.join(".local/share/mise/installs/node/22")).expect("mkdir mise");
+    std::fs::write(
+        home.join(".local/share/mise/installs/node/22/bin"),
+        vec![0u8; 4096],
+    )
+    .expect("write mise");
+    std::fs::write(
+        home.join(".zshrc"),
+        "export PATH=\"$HOME/.legacy-tool/bin:$PATH\"\n# CrowdStrike Falcon sensor note\n",
+    )
+    .expect("write .zshrc");
+    std::fs::create_dir_all(home.join(".config/falcon-sensor")).expect("mkdir remnant");
+    std::fs::write(home.join(".config/falcon-sensor/state.json"), b"{}").expect("write state");
+    std::fs::create_dir_all(home.join(".config/legacy-tool")).expect("mkdir legacy remnant");
+    std::fs::write(home.join(".config/legacy-tool/cfg.toml"), b"x=1").expect("write legacy cfg");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let profile = PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "uninst-test".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: Vec::new(),
+    };
+    let db = StorageDb::open_in_memory().expect("in-memory db");
+    let backend = RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), Some(db))
+        .expect("backend")
+        .with_read_only(true);
+
+    // 1. ListHiddenSpaceInsights is strictly read-only and returns real insights on disk.
+    let insight_evs = dispatch(&backend, CoreCommand::ListHiddenSpaceInsights).await;
+    let insights = match insight_evs.as_slice() {
+        [CoreEvent::HiddenSpaceInsightsReady(list)] => list,
+        other => panic!("unexpected hidden space events: {other:?}"),
+    };
+    assert!(insights.iter().any(|i| i.id == "mise_installs"));
+
+    // 2. Vendor-managed EDR/MDM software refuses automated non-dry-run uninstall cleanly.
+    let edr_evs = dispatch(
+        &backend,
+        CoreCommand::UninstallApp {
+            app_identifier: "CrowdStrike Falcon".to_string(),
+            remnants_only: false,
+            mode: DeletionMode::Permanent,
+        },
+    )
+    .await;
+    let clean_sum = edr_evs
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::CleanCompleted(s) => Some(s),
+            _ => None,
+        })
+        .expect("CleanCompleted emitted");
+    assert_eq!(clean_sum.skipped_count, 1);
+    assert_eq!(clean_sum.succeeded_count, 0);
+    assert!(
+        clean_sum.outcomes[0]
+            .error
+            .as_deref()
+            .is_some_and(|m| m.contains("CrowdStrike"))
+    );
+    assert!(home.join(".config/falcon-sensor/state.json").exists());
+
+    let refs_ev = edr_evs
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::UninstallConfigRefsReady {
+                app_identifier,
+                refs,
+                official_warning,
+            } => Some((app_identifier, refs, official_warning)),
+            _ => None,
+        })
+        .expect("UninstallConfigRefsReady emitted");
+    assert_eq!(refs_ev.0, "CrowdStrike Falcon");
+    assert!(
+        refs_ev
+            .2
+            .as_deref()
+            .is_some_and(|w| w.contains("CrowdStrike"))
+    );
+    assert_eq!(refs_ev.1.len(), 1);
+    assert_eq!(refs_ev.1[0].line, 2);
+
+    // 2b. Normal uninstall runs config reference scan and cleans remnant cleanly.
+    let norm_evs = dispatch(
+        &backend,
+        CoreCommand::UninstallApp {
+            app_identifier: "legacy-tool".to_string(),
+            remnants_only: true,
+            mode: DeletionMode::Permanent,
+        },
+    )
+    .await;
+    assert!(norm_evs.iter().any(|e| matches!(
+        e,
+        CoreEvent::CleanCompleted(s) if s.succeeded_count == 1
+    )));
+    assert!(norm_evs.iter().any(|e| matches!(
+        e,
+        CoreEvent::UninstallConfigRefsReady {
+            app_identifier,
+            refs,
+            official_warning: None,
+        } if app_identifier == "legacy-tool" && refs.len() == 1 && refs[0].line == 1
+    )));
+    assert!(!home.join(".config/legacy-tool").exists());
+
+    // 3. MockCoreBackend also refuses CrowdStrike Falcon non-dry-run uninstall cleanly.
+    let mock = MockCoreBackend::new();
+    let mock_edr = dispatch(
+        &mock,
+        CoreCommand::UninstallApp {
+            app_identifier: "com.crowdstrike.falcon".to_string(),
+            remnants_only: false,
+            mode: DeletionMode::Trash,
+        },
+    )
+    .await;
+    assert!(mock_edr.iter().any(|e| matches!(
+        e,
+        CoreEvent::CleanCompleted(s) if s.skipped_count == 1 && s.succeeded_count == 0
+    )));
+    assert!(mock_edr.iter().any(|e| matches!(
+        e,
+        CoreEvent::UninstallConfigRefsReady { official_warning: Some(w), .. } if w.contains("CrowdStrike")
+    )));
 }

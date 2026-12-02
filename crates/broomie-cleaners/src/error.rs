@@ -27,6 +27,10 @@ pub enum CleanerError {
     #[error("Invalid cleaner rule: {0}")]
     InvalidRule(String),
 
+    /// Target path failed safety validation (e.g. OS root or home directory).
+    #[error("Invalid cleaner target: {0}")]
+    InvalidTarget(String),
+
     /// Scan was cancelled via [`tokio_util::sync::CancellationToken`].
     #[error("Scan cancelled")]
     Cancelled,

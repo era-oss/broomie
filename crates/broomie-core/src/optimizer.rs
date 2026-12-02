@@ -1,16 +1,25 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use broomie_platform::{ElevationPlan, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths};
+use broomie_platform::{
+    ElevationPlan, OsKind, PlatformProfile, PrivilegeLevel, ProcessInspector, StandardPaths,
+    SysProcessBackend,
+};
 use serde::{Deserialize, Serialize};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PROBE_OUTPUT_BYTES: usize = 512 * 1024;
 const JOURNALD_THRESHOLD_BYTES: u64 = 500 * 1024 * 1024;
 const QUICKLOOK_THRESHOLD_BYTES: u64 = 200 * 1024 * 1024;
+const SQLITE_VACUUM_MAX_BYTES: u64 = 100 * 1024 * 1024;
+const SQLITE_VACUUM_MIN_FREELIST_RATIO: f64 = 0.05;
+const MACOS_QUARANTINE_THRESHOLD_BYTES: u64 = 50 * 1024 * 1024;
+const MACOS_NOTIFICATION_THRESHOLD_BYTES: u64 = 50 * 1024 * 1024;
+const MACOS_COREDUET_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
+const WINDOWS_EXPLORER_CACHE_THRESHOLD_BYTES: u64 = 200 * 1024 * 1024;
 const TEN_GIB: u64 = 10 * 1024 * 1024 * 1024;
 const SIXTY_FOUR_GIB: u64 = 64 * 1024 * 1024 * 1024;
 const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
@@ -150,7 +159,7 @@ impl OptimizationRegistry {
     /// Creates an [`OptimizationRegistry`] populated with all built-in cross-platform rules.
     pub fn with_builtins() -> Self {
         let mut reg = Self::new();
-        // Linux storage, filesystem, VM & journald rules
+        // Linux storage, filesystem, VM, journald, DNS, systemd & desktop rules
         reg.register(Box::new(FstrimTimerRule));
         reg.register(Box::new(FstrimNowRule));
         reg.register(Box::new(BtrfsDiscardRule));
@@ -158,12 +167,22 @@ impl OptimizationRegistry {
         reg.register(Box::new(VmDiscardAdvisoryRule));
         reg.register(Box::new(BtrfsHealthRule));
         reg.register(Box::new(JournaldCapRule));
+        reg.register(Box::new(LinuxDnsFlushRule));
+        reg.register(Box::new(LinuxFailedSystemdUnitsRule));
+        reg.register(Box::new(LinuxBrokenDesktopEntriesRule));
         // macOS safe rules
         reg.register(Box::new(MacosDsStoreNetworkRule));
         reg.register(Box::new(MacosQuickLookCacheRule));
         reg.register(Box::new(MacosLaunchAgentsAuditRule));
+        reg.register(Box::new(MacosDnsFlushRule));
+        reg.register(Box::new(MacosCorruptPlistsRule));
+        reg.register(Box::new(MacosSqliteVacuumRule));
+        reg.register(Box::new(MacosSpotlightOrphanRulesRule));
+        reg.register(Box::new(MacosSystemDbsPruneRule));
         // Windows safe rules
         reg.register(Box::new(WindowsTrimDisabledRule));
+        reg.register(Box::new(WindowsDnsFlushRule));
+        reg.register(Box::new(WindowsExplorerIconCacheRule));
         reg
     }
 
@@ -684,6 +703,367 @@ pub fn parse_windows_trim_disabled(output: &str) -> Option<bool> {
     }
 
     if saw_any { Some(disabled) } else { None }
+}
+
+fn is_vpn_interface_name(token: &str) -> bool {
+    let lower = token.trim().trim_end_matches(',').to_ascii_lowercase();
+    lower.starts_with("utun")
+        || lower.starts_with("tun")
+        || lower.starts_with("ppp")
+        || lower.starts_with("wg")
+        || lower.starts_with("tailscale")
+}
+
+/// Returns `true` when routing table output (`route -n get default`, `netstat -rn`, or `ip route`)
+/// indicates a default route over a VPN tunnel (`utun*`, `tun*`, `ppp*`, `wg*`, `tailscale*`).
+pub fn is_vpn_active_from_routes(routes_output: &str) -> bool {
+    for raw_line in routes_output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // macOS `route -n get default` format: `interface: utun3`
+        if let Some((key, val)) = line.split_once(':')
+            && key.trim().eq_ignore_ascii_case("interface")
+            && val
+                .split_whitespace()
+                .next()
+                .is_some_and(is_vpn_interface_name)
+        {
+            return true;
+        }
+        // Tabular `netstat -rn` / `ip route` default route lines
+        let mut tokens = line.split_whitespace();
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        if matches!(first, "default" | "0.0.0.0/0" | "::/0") && tokens.any(is_vpn_interface_name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses `plutil -lint` stdout/stderr output and returns paths of plist/sfl files that failed validation.
+pub fn parse_plutil_lint_failures(output: &str) -> Vec<PathBuf> {
+    let mut failures = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.ends_with(": OK") {
+            continue;
+        }
+        let Some((path_part, status_part)) = line.split_once(": ") else {
+            continue;
+        };
+        let path_str = path_part.trim();
+        let status = status_part.trim();
+        if path_str.is_empty() || status.eq_ignore_ascii_case("OK") {
+            continue;
+        }
+        let path = PathBuf::from(path_str);
+        if seen.insert(path.clone()) {
+            failures.push(path);
+        }
+    }
+    failures
+}
+
+/// Returns `true` when a SQLite database is eligible for safe `VACUUM` optimization:
+/// `0 < size_bytes <= 100 MiB` and `freelist_ratio >= 0.05`.
+pub fn should_vacuum_sqlite(size_bytes: u64, freelist_ratio: f64) -> bool {
+    size_bytes > 0
+        && size_bytes <= SQLITE_VACUUM_MAX_BYTES
+        && freelist_ratio.is_finite()
+        && freelist_ratio >= SQLITE_VACUUM_MIN_FREELIST_RATIO
+}
+
+fn should_preserve_spotlight_rule(entry: &str) -> bool {
+    if entry.starts_with("System.") || entry.to_ascii_lowercase().starts_with("com.apple.") {
+        return true;
+    }
+    // Preserve built-in uppercase rules (e.g. MENU_EXPRESSION, APPLICATIONS, SYSTEM_PREFS)
+    // and non-bundle-ID tokens without dots.
+    entry.chars().next().is_some_and(|c| c.is_ascii_uppercase()) || !entry.contains('.')
+}
+
+/// Parses `defaults read com.apple.Spotlight EnabledPreferenceRules` output and returns
+/// third-party bundle IDs not present in `installed_bundle_ids`.
+///
+/// Always preserves `System.*`, `com.apple.*`, and uppercase-prefixed built-in Spotlight rules.
+pub fn parse_spotlight_orphan_bundle_ids(
+    defaults_output: &str,
+    installed_bundle_ids: &[String],
+) -> Vec<String> {
+    let installed_lower: HashSet<String> = installed_bundle_ids
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut orphans = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_line in defaults_output.lines() {
+        let mut token = raw_line.trim();
+        if token.is_empty() || token == "(" || token == ")" || token == ");" {
+            continue;
+        }
+        token = token.trim_end_matches(',').trim();
+        if (token.starts_with('"') && token.ends_with('"') && token.len() >= 2)
+            || (token.starts_with('\'') && token.ends_with('\'') && token.len() >= 2)
+        {
+            token = &token[1..token.len() - 1];
+        }
+        let cleaned = token.trim();
+        if cleaned.is_empty() || should_preserve_spotlight_rule(cleaned) {
+            continue;
+        }
+        let lower = cleaned.to_ascii_lowercase();
+        if !installed_lower.contains(&lower) && seen.insert(lower) {
+            orphans.push(cleaned.to_string());
+        }
+    }
+    orphans
+}
+
+/// Finding describing an oversized macOS system database in `~/Library`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OversizedMacosDb {
+    pub label: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub threshold_bytes: u64,
+}
+
+fn file_plus_wal_bytes(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_dir() {
+        return dir_size_bounded(path, 3);
+    }
+    let mut total = meta.len();
+    for suffix in ["-wal", "-shm"] {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(suffix);
+        if let Ok(sidecar_meta) = std::fs::symlink_metadata(Path::new(&os)) {
+            total = total.saturating_add(sidecar_meta.len());
+        }
+    }
+    total
+}
+
+/// Inspects macOS Quarantine, NotificationCenter, and CoreDuet databases under `home`
+/// and returns those exceeding safe size thresholds (`50 MiB` / `100 MiB`).
+pub fn find_oversized_macos_system_dbs(home: &Path) -> Vec<OversizedMacosDb> {
+    let candidates = [
+        (
+            "QuarantineEventsV2",
+            home.join("Library/Preferences/com.apple.LaunchServices.QuarantineEventsV2"),
+            MACOS_QUARANTINE_THRESHOLD_BYTES,
+        ),
+        (
+            "NotificationCenter (usernoted)",
+            home.join("Library/Group Containers/group.com.apple.usernoted/db2/db"),
+            MACOS_NOTIFICATION_THRESHOLD_BYTES,
+        ),
+        (
+            "NotificationCenter (legacy)",
+            home.join("Library/Application Support/NotificationCenter"),
+            MACOS_NOTIFICATION_THRESHOLD_BYTES,
+        ),
+        (
+            "CoreDuet (knowledgeC.db)",
+            home.join("Library/Application Support/Knowledge/knowledgeC.db"),
+            MACOS_COREDUET_THRESHOLD_BYTES,
+        ),
+    ];
+
+    let mut oversized = Vec::new();
+    for (label, path, threshold) in candidates {
+        let size = file_plus_wal_bytes(&path);
+        if size > threshold {
+            oversized.push(OversizedMacosDb {
+                label: label.to_string(),
+                path,
+                size_bytes: size,
+                threshold_bytes: threshold,
+            });
+        }
+    }
+    oversized
+}
+
+/// Returns `true` when `systemctl is-active systemd-resolved` or `resolvectl statistics` output
+/// indicates `systemd-resolved` is actively managing DNS.
+pub fn parse_systemd_resolved_active(output: &str) -> bool {
+    let trimmed = output.trim();
+    if trimmed.eq_ignore_ascii_case("active") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("current cache size") || lower.contains("cache hits")
+}
+
+/// Parses `systemctl --failed --no-legend` (or `--user --failed --no-legend`) output into failed
+/// unit names.
+pub fn parse_failed_systemd_units(output: &str) -> Vec<String> {
+    let mut units = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_line in output.lines() {
+        let trimmed = raw_line
+            .trim()
+            .trim_start_matches(['●', '*', '×', ' '])
+            .trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(first) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        if first.eq_ignore_ascii_case("UNIT")
+            || first == "0"
+            || !first.contains('.')
+            || first.ends_with('.')
+        {
+            continue;
+        }
+        if seen.insert(first.to_string()) {
+            units.push(first.to_string());
+        }
+    }
+    units
+}
+
+fn split_desktop_exec_first_token(raw: &str) -> Option<String> {
+    let s = raw.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    let mut chars = s.chars().peekable();
+    let mut tokens: Vec<String> = Vec::new();
+
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut tok = String::new();
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == '\\' && quote == '"' {
+                    if let Some(next_c) = chars.next() {
+                        tok.push(next_c);
+                    }
+                } else if c == quote {
+                    break;
+                } else {
+                    tok.push(c);
+                }
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                chars.next();
+                if c == '\\' {
+                    if let Some(next_c) = chars.next() {
+                        tok.push(next_c);
+                    }
+                } else {
+                    tok.push(c);
+                }
+            }
+        }
+        if !tok.is_empty() {
+            tokens.push(tok);
+        }
+        if tokens.len() >= 8 {
+            break;
+        }
+    }
+
+    let first = tokens.first()?;
+    if first == "env" || first.ends_with("/env") {
+        for tok in tokens.iter().skip(1) {
+            if tok.starts_with('-') || tok.contains('=') {
+                continue;
+            }
+            return Some(tok.clone());
+        }
+    }
+    Some(first.clone())
+}
+
+/// Extracts the target executable from the `[Desktop Entry]` `Exec=` field of a `.desktop` file.
+///
+/// Handles quoted paths and `env VAR=... /path/to/bin` prefixes; ignores `Hidden=true` /
+/// `NoDisplay=true` entries or non-`[Desktop Entry]` sections.
+pub fn parse_desktop_exec_binary(desktop_content: &str) -> Option<String> {
+    let mut in_desktop_entry = true;
+    let mut hidden = false;
+    let mut exec_raw: Option<String> = None;
+
+    for raw_line in desktop_content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let k = key.trim();
+            let v = val.trim();
+            if k == "Exec" && exec_raw.is_none() {
+                exec_raw = Some(v.to_string());
+            } else if (k == "Hidden" || k == "NoDisplay") && v.eq_ignore_ascii_case("true") {
+                hidden = true;
+            }
+        }
+    }
+
+    if hidden {
+        return None;
+    }
+    exec_raw.as_deref().and_then(split_desktop_exec_first_token)
+}
+
+/// Sums the sizes of `iconcache_*.db` and `thumbcache_*.db` files in a Windows Explorer cache
+/// directory, returning `(total_bytes, file_count)`.
+pub fn measure_windows_explorer_caches(explorer_dir: &Path) -> (u64, usize) {
+    let Ok(entries) = std::fs::read_dir(explorer_dir) else {
+        return (0, 0);
+    };
+    let mut total_bytes = 0u64;
+    let mut file_count = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let is_explorer_cache = (lower.starts_with("iconcache_")
+            || lower.starts_with("thumbcache_"))
+            && lower.ends_with(".db");
+        if !is_explorer_cache {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.is_file()
+        {
+            total_bytes = total_bytes.saturating_add(meta.len());
+            file_count += 1;
+        }
+    }
+    (total_bytes, file_count)
 }
 
 fn elevation_if_user(
@@ -1741,6 +2121,812 @@ impl OptimizationRule for WindowsTrimDisabledRule {
                     &["behavior", "set", "DisableDeleteNotify", "0"],
                     "Enable Windows TRIM (DisableDeleteNotify = 0)",
                 ),
+            },
+            reversible: true,
+        }]
+    }
+}
+
+struct MacosDnsFlushRule;
+
+impl OptimizationRule for MacosDnsFlushRule {
+    fn id(&self) -> &'static str {
+        "opt.macos.dns_flush"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::MacOs { .. })
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        if !has_in_path("dscacheutil") {
+            return Vec::new();
+        }
+        let mut route_outputs = Vec::new();
+        if has_in_path("route")
+            && let Some((_, out, _)) =
+                probe_command_output("route", &["-n", "get", "default"], PROBE_TIMEOUT)
+        {
+            route_outputs.push(out);
+        }
+        if has_in_path("netstat")
+            && let Some((_, out, _)) =
+                probe_command_output("netstat", &["-rn", "-f", "inet"], PROBE_TIMEOUT)
+        {
+            route_outputs.push(out);
+        }
+        let combined_routes = route_outputs.join("\n");
+        if is_vpn_active_from_routes(&combined_routes) {
+            return Vec::new();
+        }
+
+        let cmd_str = "dscacheutil -flushcache && killall -HUP mDNSResponder";
+        vec![OptimizationRecommendation {
+            id: self.id().to_string(),
+            title: "Flush macOS DNS Resolver Cache".to_string(),
+            category: OptimizationCategory::System,
+            severity: OptimizationSeverity::Info,
+            risk: OptimizationRisk::Safe,
+            summary: OptimizationSummary {
+                root_cause: "No active VPN default route detected; stale DNS entries in mDNSResponder can cause slow or outdated domain resolution.".to_string(),
+                evidence: vec![
+                    "No active VPN default route (`utun*`/`ppp*`/`tun*`) detected".to_string(),
+                    "dscacheutil and mDNSResponder are available on host".to_string(),
+                ],
+                why_it_matters: "Flushing stale DNS cache entries resolves outdated host records after network/router changes without disrupting VPN tunnels.".to_string(),
+                expected_outcome: "Clears Directory Service cache (`dscacheutil -flushcache`) and sends `HUP` to `mDNSResponder`.".to_string(),
+                rollback_note: Some("Safe and temporary; macOS repopulates DNS records automatically on the next lookup.".to_string()),
+            },
+            action: OptimizationAction::Command {
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), cmd_str.to_string()],
+                requires_elevation: elevation_if_user(
+                    ctx.profile,
+                    "sh",
+                    &["-c", cmd_str],
+                    "Flush macOS DNS cache and signal mDNSResponder",
+                ),
+            },
+            reversible: true,
+        }]
+    }
+}
+
+struct MacosCorruptPlistsRule;
+
+impl OptimizationRule for MacosCorruptPlistsRule {
+    fn id(&self) -> &'static str {
+        "opt.macos.corrupt_plists"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::MacOs { .. })
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        if !has_in_path("plutil") {
+            return Vec::new();
+        }
+        let prefs_dir = ctx.paths.home.join("Library/Preferences");
+        let sfl_dir = ctx
+            .paths
+            .home
+            .join("Library/Application Support/com.apple.sharedfilelist");
+
+        let mut candidates = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&prefs_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let lower = name.to_ascii_lowercase();
+                let is_sfl = lower.contains(".sfl");
+                if (lower.ends_with(".plist") && !lower.starts_with("com.apple.")) || is_sfl {
+                    candidates.push(p);
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&sfl_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(".sfl"))
+                {
+                    candidates.push(p);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        candidates.sort();
+
+        let mut corrupt_paths = Vec::new();
+        for chunk in candidates.chunks(64) {
+            let arg_strings: Vec<String> = chunk
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let mut args: Vec<&str> = Vec::with_capacity(1 + arg_strings.len());
+            args.push("-lint");
+            args.extend(arg_strings.iter().map(String::as_str));
+            if let Some((_, stdout, stderr)) = probe_command_output("plutil", &args, PROBE_TIMEOUT)
+            {
+                let combined = format!("{stdout}\n{stderr}");
+                corrupt_paths.extend(parse_plutil_lint_failures(&combined));
+            }
+        }
+
+        if corrupt_paths.is_empty() {
+            return Vec::new();
+        }
+        corrupt_paths.sort();
+        corrupt_paths.dedup();
+
+        let evidence: Vec<String> = corrupt_paths
+            .iter()
+            .take(10)
+            .map(|p| format!("Corrupt plist/sfl: {}", p.display()))
+            .collect();
+
+        vec![OptimizationRecommendation {
+            id: self.id().to_string(),
+            title: "Audit Corrupt User Preference Plists".to_string(),
+            category: OptimizationCategory::System,
+            severity: OptimizationSeverity::Warning,
+            risk: OptimizationRisk::Safe,
+            summary: OptimizationSummary {
+                root_cause: format!(
+                    "Found {} malformed user preference/shared-filelist file(s) failing `plutil -lint`.",
+                    corrupt_paths.len()
+                ),
+                evidence,
+                why_it_matters: "Corrupt preference plists prevent apps from saving settings, cause repeated cfprefsd errors, or trigger launch hangs.".to_string(),
+                expected_outcome: "Review each listed plist and back up or reset corrupt preferences so apps regenerate clean defaults.".to_string(),
+                rollback_note: Some("Read-only audit; move a corrupt plist to Trash instead of deleting directly so you can restore it if needed.".to_string()),
+            },
+            action: OptimizationAction::Advisory {
+                manual_steps: vec![
+                    "Verify individual files with `plutil -lint <path>` while the owning application is closed.".to_string(),
+                    "Back up any needed settings, then move broken third-party plists to Trash (`defaults delete <domain>` or Finder) so the app recreates valid defaults.".to_string(),
+                ],
+                docs_hint: Some("Read-only advisory; broomie never automatically deletes user preference files.".to_string()),
+            },
+            reversible: true,
+        }]
+    }
+}
+
+struct MacosSqliteVacuumRule;
+
+impl MacosSqliteVacuumRule {
+    fn candidate_dbs(home: &Path) -> Vec<(&'static str, &'static [&'static str], PathBuf)> {
+        let mut dbs = vec![
+            (
+                "Safari History",
+                ["Safari", "com.apple.Safari"].as_slice(),
+                home.join("Library/Safari/History.db"),
+            ),
+            (
+                "Messages Database",
+                ["Messages", "imagent"].as_slice(),
+                home.join("Library/Messages/chat.db"),
+            ),
+        ];
+        let mail_dir = home.join("Library/Mail");
+        if let Ok(entries) = std::fs::read_dir(&mail_dir) {
+            let mut version_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with('V'))
+                })
+                .collect();
+            version_dirs.sort();
+            for vdir in version_dirs {
+                dbs.push((
+                    "Apple Mail Envelope Index",
+                    ["Mail"].as_slice(),
+                    vdir.join("MailData/Envelope Index"),
+                ));
+            }
+        }
+        dbs
+    }
+
+    fn inspect_db_freelist(db_path: &Path) -> Option<(u64, f64)> {
+        use rusqlite::{Connection, OpenFlags};
+
+        let meta = std::fs::symlink_metadata(db_path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let size_bytes = meta.len();
+        if size_bytes == 0 || size_bytes > SQLITE_VACUUM_MAX_BYTES {
+            return None;
+        }
+
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .ok()?;
+        if !integrity.eq_ignore_ascii_case("ok") {
+            return None;
+        }
+        let page_count: i64 = conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .ok()?;
+        let freelist_count: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .ok()?;
+        if page_count <= 0 || freelist_count <= 0 {
+            return None;
+        }
+        let ratio = freelist_count as f64 / page_count as f64;
+        if should_vacuum_sqlite(size_bytes, ratio) {
+            Some((size_bytes, ratio))
+        } else {
+            None
+        }
+    }
+}
+
+impl OptimizationRule for MacosSqliteVacuumRule {
+    fn id(&self) -> &'static str {
+        "opt.macos.sqlite_vacuum"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::MacOs { .. })
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let Ok(procs) = SysProcessBackend::new().list_processes() else {
+            // Fail-closed: if process table cannot be read, do not recommend vacuuming app DBs.
+            return Vec::new();
+        };
+        let guard = crate::safety::SafetyGuard::new(ctx.paths, ctx.profile.privilege);
+        let mut recs = Vec::new();
+
+        for (idx, (label, proc_names, db_path)) in
+            Self::candidate_dbs(&ctx.paths.home).into_iter().enumerate()
+        {
+            let app_running = procs.iter().any(|p| {
+                proc_names
+                    .iter()
+                    .any(|target| p.name.eq_ignore_ascii_case(target))
+            });
+            if app_running || guard.check_sqlite_wal_in_use(&db_path, false).is_err() {
+                continue;
+            }
+            let Some((size_bytes, ratio)) = Self::inspect_db_freelist(&db_path) else {
+                continue;
+            };
+
+            let id = if idx == 0 {
+                self.id().to_string()
+            } else {
+                format!(
+                    "{}:{}",
+                    self.id(),
+                    label.to_ascii_lowercase().replace(' ', "_")
+                )
+            };
+            let db_str = db_path.to_string_lossy().into_owned();
+            let pct = ratio * 100.0;
+
+            let action = if has_in_path("sqlite3") {
+                OptimizationAction::Command {
+                    program: "sqlite3".to_string(),
+                    args: vec![db_str.clone(), "VACUUM;".to_string()],
+                    requires_elevation: None,
+                }
+            } else {
+                OptimizationAction::Advisory {
+                    manual_steps: vec![format!(
+                        "Ensure {label}'s owning app is closed, then run `sqlite3 \"{db_str}\" \"VACUUM;\"`."
+                    )],
+                    docs_hint: Some("`sqlite3` binary was not found in PATH.".to_string()),
+                }
+            };
+
+            recs.push(OptimizationRecommendation {
+                id,
+                title: format!("Compact Fragmented {label} SQLite Database"),
+                category: OptimizationCategory::Storage,
+                severity: OptimizationSeverity::Info,
+                risk: OptimizationRisk::Safe,
+                summary: OptimizationSummary {
+                    root_cause: format!(
+                        "{label} database has {pct:.1}% free pages while <= 100 MiB and owning app is idle."
+                    ),
+                    evidence: vec![
+                        format!("Database: {db_str} ({})", format_mib(size_bytes)),
+                        format!("Freelist ratio: {pct:.1}% (>= 5.0%)"),
+                        "PRAGMA integrity_check == ok; owning app is not running".to_string(),
+                    ],
+                    why_it_matters: "Deleted messages, emails, and history leave unused freelist pages inside SQLite files, slowing queries and wasting disk space.".to_string(),
+                    expected_outcome: "Runs `VACUUM` to rebuild the database compactly without deleting any user records.".to_string(),
+                    rollback_note: Some("Safe non-destructive compaction; verifies integrity_check == ok and skips if app or WAL is active.".to_string()),
+                },
+                action,
+                reversible: false,
+            });
+        }
+
+        recs
+    }
+}
+
+struct MacosSpotlightOrphanRulesRule;
+
+impl OptimizationRule for MacosSpotlightOrphanRulesRule {
+    fn id(&self) -> &'static str {
+        "opt.macos.spotlight_orphan_rules"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::MacOs { .. })
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        if !has_in_path("defaults") {
+            return Vec::new();
+        }
+        let Some((ok, stdout, _)) = probe_command_output(
+            "defaults",
+            &["read", "com.apple.Spotlight", "EnabledPreferenceRules"],
+            PROBE_TIMEOUT,
+        ) else {
+            return Vec::new();
+        };
+        if !ok || stdout.trim().is_empty() {
+            return Vec::new();
+        }
+
+        let installed_ids: Vec<String> =
+            match broomie_analyzer::list_installed_apps(ctx.profile, ctx.paths) {
+                Ok(apps) => apps.into_iter().map(|a| a.identifier).collect(),
+                Err(_) => return Vec::new(),
+            };
+        let orphans = parse_spotlight_orphan_bundle_ids(&stdout, &installed_ids);
+        if orphans.is_empty() {
+            return Vec::new();
+        }
+
+        let evidence: Vec<String> = orphans
+            .iter()
+            .take(10)
+            .map(|id| format!("Orphaned Spotlight rule bundle ID: {id}"))
+            .collect();
+
+        vec![OptimizationRecommendation {
+            id: self.id().to_string(),
+            title: "Audit Orphaned Spotlight Search Preference Rules".to_string(),
+            category: OptimizationCategory::System,
+            severity: OptimizationSeverity::Info,
+            risk: OptimizationRisk::Safe,
+            summary: OptimizationSummary {
+                root_cause: format!(
+                    "Found {} uninstalled third-party app bundle ID(s) still listed in `com.apple.Spotlight` `EnabledPreferenceRules`.",
+                    orphans.len()
+                ),
+                evidence,
+                why_it_matters: "Leftover Spotlight preference rules reference removed apps and clutter Spotlight settings.".to_string(),
+                expected_outcome: "Review and prune stale third-party bundle IDs in Spotlight settings while preserving `System.*` and `com.apple.*` rules.".to_string(),
+                rollback_note: Some("Read-only audit; back up `defaults read com.apple.Spotlight EnabledPreferenceRules` before editing.".to_string()),
+            },
+            action: OptimizationAction::Advisory {
+                manual_steps: vec![
+                    "Inspect `defaults read com.apple.Spotlight EnabledPreferenceRules`.".to_string(),
+                    "Toggle or remove entries for uninstalled apps in System Settings -> Siri & Spotlight, or rewrite the array excluding stale third-party bundle IDs.".to_string(),
+                ],
+                docs_hint: Some("Read-only advisory; preserves all `System.*`, `com.apple.*`, and uppercase Spotlight rules.".to_string()),
+            },
+            reversible: true,
+        }]
+    }
+}
+
+struct MacosSystemDbsPruneRule;
+
+impl OptimizationRule for MacosSystemDbsPruneRule {
+    fn id(&self) -> &'static str {
+        "opt.macos.system_dbs_prune"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::MacOs { .. })
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let oversized = find_oversized_macos_system_dbs(&ctx.paths.home);
+        if oversized.is_empty() {
+            return Vec::new();
+        }
+
+        let evidence: Vec<String> = oversized
+            .iter()
+            .map(|db| {
+                format!(
+                    "{}: {} at {} (threshold > {})",
+                    db.label,
+                    format_mib(db.size_bytes),
+                    db.path.display(),
+                    format_mib(db.threshold_bytes)
+                )
+            })
+            .collect();
+
+        vec![OptimizationRecommendation {
+            id: self.id().to_string(),
+            title: "Inspect Oversized macOS Quarantine / Notification / CoreDuet DBs".to_string(),
+            category: OptimizationCategory::Storage,
+            severity: OptimizationSeverity::Warning,
+            risk: OptimizationRisk::Moderate,
+            summary: OptimizationSummary {
+                root_cause: format!(
+                    "Detected {} macOS system metadata database(s) exceeding safe size thresholds (>50 MiB / >100 MiB).",
+                    oversized.len()
+                ),
+                evidence,
+                why_it_matters: "QuarantineEventsV2, NotificationCenter, and CoreDuet knowledge databases grow unboundedly over years of downloads and notifications, consuming disk space and slowing LaunchServices/notification queries.".to_string(),
+                expected_outcome: "Safely audit and prune old rows or reset stale NotificationCenter/Quarantine history without breaking SIP-protected system components.".to_string(),
+                rollback_note: Some("Back up the database before pruning; deleting QuarantineEventsV2 clears download origin history shown in Finder Get Info.".to_string()),
+            },
+            action: OptimizationAction::Advisory {
+                manual_steps: vec![
+                    "For QuarantineEventsV2 (`com.apple.LaunchServices.QuarantineEventsV2`): back up first, then prune old entries via `sqlite3 <db> \"DELETE FROM LSQuarantineEvent WHERE LSQuarantineTimeStamp < ...; VACUUM;\"`.".to_string(),
+                    "For NotificationCenter / CoreDuet (`knowledgeC.db`): inspect growth before removing; reboot or `killall usernoted` after resetting NotificationCenter DB.".to_string(),
+                ],
+                docs_hint: Some("Advisory-only because system metadata databases store user download/notification history.".to_string()),
+            },
+            reversible: false,
+        }]
+    }
+}
+
+struct LinuxDnsFlushRule;
+
+impl OptimizationRule for LinuxDnsFlushRule {
+    fn id(&self) -> &'static str {
+        "opt.linux.dns_flush"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Linux(_))
+    }
+
+    fn inspect(&self, _ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        if !has_in_path("resolvectl") {
+            return Vec::new();
+        }
+        let mut route_outputs = Vec::new();
+        if has_in_path("ip") {
+            if let Some((true, out, _)) =
+                probe_command_output("ip", &["route", "show", "default"], PROBE_TIMEOUT)
+            {
+                route_outputs.push(out);
+            }
+            if let Some((true, out, _)) =
+                probe_command_output("ip", &["-6", "route", "show", "default"], PROBE_TIMEOUT)
+            {
+                route_outputs.push(out);
+            }
+        }
+        if is_vpn_active_from_routes(&route_outputs.join("\n")) {
+            return Vec::new();
+        }
+
+        let resolved_active = probe_command_output("resolvectl", &["statistics"], PROBE_TIMEOUT)
+            .is_some_and(|(ok, out, _)| ok && parse_systemd_resolved_active(&out));
+        if !resolved_active {
+            return Vec::new();
+        }
+
+        vec![OptimizationRecommendation {
+            id: self.id().to_string(),
+            title: "Flush systemd-resolved DNS Cache".to_string(),
+            category: OptimizationCategory::System,
+            severity: OptimizationSeverity::Info,
+            risk: OptimizationRisk::Safe,
+            summary: OptimizationSummary {
+                root_cause: "systemd-resolved is active and no VPN default route (`tun*`/`wg*`/`tailscale*`) is active.".to_string(),
+                evidence: vec![
+                    "systemd-resolved active (`resolvectl statistics` succeeded)".to_string(),
+                    "No active VPN default route detected".to_string(),
+                ],
+                why_it_matters: "Clearing stale cached DNS records resolves outdated endpoints after network or `/etc/hosts` changes without affecting VPN split-DNS.".to_string(),
+                expected_outcome: "Runs `resolvectl flush-caches` to clear the local systemd-resolved DNS cache.".to_string(),
+                rollback_note: Some("Safe and temporary; cache repopulates automatically on subsequent DNS queries.".to_string()),
+            },
+            action: OptimizationAction::Command {
+                program: "resolvectl".to_string(),
+                args: vec!["flush-caches".to_string()],
+                requires_elevation: None,
+            },
+            reversible: true,
+        }]
+    }
+}
+
+struct LinuxFailedSystemdUnitsRule;
+
+impl OptimizationRule for LinuxFailedSystemdUnitsRule {
+    fn id(&self) -> &'static str {
+        "opt.linux.failed_systemd_units"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Linux(_))
+    }
+
+    fn inspect(&self, _ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        if !has_in_path("systemctl") {
+            return Vec::new();
+        }
+
+        let mut failed_units = Vec::new();
+        if let Some((_, stdout, stderr)) = probe_command_output(
+            "systemctl",
+            &["--failed", "--no-legend", "--plain"],
+            PROBE_TIMEOUT,
+        ) && !stderr.contains("not been booted with systemd")
+        {
+            for unit in parse_failed_systemd_units(&stdout) {
+                failed_units.push((false, unit));
+            }
+        }
+        if let Some((_, stdout, stderr)) = probe_command_output(
+            "systemctl",
+            &["--user", "--failed", "--no-legend", "--plain"],
+            PROBE_TIMEOUT,
+        ) && !stderr.contains("not been booted with systemd")
+            && !stderr.contains("Failed to connect to bus")
+        {
+            for unit in parse_failed_systemd_units(&stdout) {
+                failed_units.push((true, unit));
+            }
+        }
+
+        if failed_units.is_empty() {
+            return Vec::new();
+        }
+
+        let evidence: Vec<String> = failed_units
+            .iter()
+            .take(10)
+            .map(|(is_user, unit)| {
+                if *is_user {
+                    format!("Failed user unit: {unit} (`systemctl --user status {unit}`)")
+                } else {
+                    format!("Failed system unit: {unit} (`systemctl status {unit}`)")
+                }
+            })
+            .collect();
+
+        let first_inspect = match &failed_units[0] {
+            (true, unit) => format!("systemctl --user status {unit}"),
+            (false, unit) => format!("systemctl status {unit}"),
+        };
+
+        vec![OptimizationRecommendation {
+            id: self.id().to_string(),
+            title: "Audit Failed systemd Units".to_string(),
+            category: OptimizationCategory::System,
+            severity: OptimizationSeverity::Warning,
+            risk: OptimizationRisk::Safe,
+            summary: OptimizationSummary {
+                root_cause: format!(
+                    "Detected {} systemd unit(s) in `failed` state.",
+                    failed_units.len()
+                ),
+                evidence,
+                why_it_matters: "Failed systemd services or timers can leave background daemons non-functional, fill journal logs with restart loops, or indicate broken package upgrades.".to_string(),
+                expected_outcome: "Inspect unit logs to fix underlying configuration issues or disable obsolete units cleanly.".to_string(),
+                rollback_note: Some("Read-only diagnostic advisory; never restarts or disables system services automatically.".to_string()),
+            },
+            action: OptimizationAction::Advisory {
+                manual_steps: vec![
+                    format!("Inspect failure details with `{first_inspect}` (or `journalctl -xeu <unit>`)."),
+                    "After resolving or removing a broken service, clear the failed marker with `systemctl reset-failed <unit>` (or `--user`).".to_string(),
+                ],
+                docs_hint: Some("Read-only advisory; broomie never modifies systemd unit state without explicit inspection.".to_string()),
+            },
+            reversible: true,
+        }]
+    }
+}
+
+struct LinuxBrokenDesktopEntriesRule;
+
+impl OptimizationRule for LinuxBrokenDesktopEntriesRule {
+    fn id(&self) -> &'static str {
+        "opt.linux.broken_desktop_entries"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Linux(_))
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let mut search_dirs = vec![ctx.paths.home.join(".local/share/applications")];
+        if let Some(parent) = ctx.paths.data_dir.parent() {
+            let xdg_apps = parent.join("applications");
+            if !search_dirs.contains(&xdg_apps) {
+                search_dirs.push(xdg_apps);
+            }
+        }
+
+        let mut broken: Vec<(PathBuf, String)> = Vec::new();
+        let mut seen = HashSet::new();
+        for dir in search_dirs {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("desktop")
+                    || !seen.insert(path.clone())
+                {
+                    continue;
+                }
+                let Ok(content) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Some(bin) = parse_desktop_exec_binary(&content) else {
+                    continue;
+                };
+                if bin.starts_with('/') && !Path::new(&bin).exists() {
+                    broken.push((path, bin));
+                }
+            }
+        }
+
+        if broken.is_empty() {
+            return Vec::new();
+        }
+        broken.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let evidence: Vec<String> = broken
+            .iter()
+            .take(10)
+            .map(|(desktop, bin)| format!("{} -> missing executable `{bin}`", desktop.display()))
+            .collect();
+
+        vec![OptimizationRecommendation {
+            id: self.id().to_string(),
+            title: "Audit Stale User .desktop Application Launchers".to_string(),
+            category: OptimizationCategory::System,
+            severity: OptimizationSeverity::Info,
+            risk: OptimizationRisk::Safe,
+            summary: OptimizationSummary {
+                root_cause: format!(
+                    "Found {} user `.desktop` file(s) in `~/.local/share/applications` whose `Exec=` target binary no longer exists.",
+                    broken.len()
+                ),
+                evidence,
+                why_it_matters: "Orphaned `.desktop` files leave broken entries in desktop app launchers after AppImages, tarballs, or uninstalled apps are removed.".to_string(),
+                expected_outcome: "Review and remove stale `.desktop` files to keep your application launcher clean.".to_string(),
+                rollback_note: Some("Read-only audit; move unwanted `.desktop` files to Trash rather than deleting immediately if unsure.".to_string()),
+            },
+            action: OptimizationAction::Advisory {
+                manual_steps: vec![
+                    "Verify each listed `.desktop` file does not belong to an unmounted external drive or uninstalled AppImage.".to_string(),
+                    "Remove stale launchers and refresh the desktop database with `update-desktop-database ~/.local/share/applications`.".to_string(),
+                ],
+                docs_hint: Some("Read-only advisory; broomie never automatically deletes user `.desktop` launchers.".to_string()),
+            },
+            reversible: true,
+        }]
+    }
+}
+
+struct WindowsDnsFlushRule;
+
+impl OptimizationRule for WindowsDnsFlushRule {
+    fn id(&self) -> &'static str {
+        "opt.windows.dns_flush"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Windows { .. })
+    }
+
+    fn inspect(&self, _ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        if !has_in_path("ipconfig") {
+            return Vec::new();
+        }
+
+        vec![OptimizationRecommendation {
+            id: self.id().to_string(),
+            title: "Flush Windows DNS Resolver Cache".to_string(),
+            category: OptimizationCategory::System,
+            severity: OptimizationSeverity::Info,
+            risk: OptimizationRisk::Safe,
+            summary: OptimizationSummary {
+                root_cause: "Windows DNS Client service caches positive and negative name lookups that can become stale across network transitions.".to_string(),
+                evidence: vec!["ipconfig.exe is available on Windows host".to_string()],
+                why_it_matters: "Flushing the DNS resolver cache clears stale records after router, VPN, or hosts-file updates.".to_string(),
+                expected_outcome: "Runs `ipconfig /flushdns` at user level to reset the Windows DNS resolver cache.".to_string(),
+                rollback_note: Some("Safe and temporary; Windows repopulates DNS records automatically on subsequent lookups.".to_string()),
+            },
+            action: OptimizationAction::Command {
+                program: "ipconfig".to_string(),
+                args: vec!["/flushdns".to_string()],
+                requires_elevation: None,
+            },
+            reversible: true,
+        }]
+    }
+}
+
+struct WindowsExplorerIconCacheRule;
+
+impl OptimizationRule for WindowsExplorerIconCacheRule {
+    fn id(&self) -> &'static str {
+        "opt.windows.explorer_icon_cache"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Windows { .. })
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let explorer_dir = ctx
+            .paths
+            .expand_template("%LOCALAPPDATA%/Microsoft/Windows/Explorer")
+            .unwrap_or_else(|| {
+                ctx.paths
+                    .home
+                    .join("AppData/Local/Microsoft/Windows/Explorer")
+            });
+        let (total_bytes, file_count) = measure_windows_explorer_caches(&explorer_dir);
+        if total_bytes <= WINDOWS_EXPLORER_CACHE_THRESHOLD_BYTES {
+            return Vec::new();
+        }
+
+        vec![OptimizationRecommendation {
+            id: self.id().to_string(),
+            title: "Reset Oversized Windows Explorer Icon & Thumbnail Caches".to_string(),
+            category: OptimizationCategory::System,
+            severity: OptimizationSeverity::Info,
+            risk: OptimizationRisk::Safe,
+            summary: OptimizationSummary {
+                root_cause: format!(
+                    "Windows Explorer iconcache_*.db / thumbcache_*.db files exceed 200 MiB ({}).",
+                    format_mib(total_bytes)
+                ),
+                evidence: vec![
+                    format!("Directory: {}", explorer_dir.display()),
+                    format!(
+                        "Matched {file_count} iconcache/thumbcache DB file(s) totaling {}",
+                        format_mib(total_bytes)
+                    ),
+                ],
+                why_it_matters: "Oversized or corrupted Explorer icon/thumbnail caches waste disk space and can cause blank icons or slow File Explorer folder rendering.".to_string(),
+                expected_outcome: "Clears stale `iconcache_*.db` and `thumbcache_*.db` files safely so Windows Explorer rebuilds fresh caches on demand.".to_string(),
+                rollback_note: Some("Safe cache reset; Explorer regenerates icon and thumbnail databases automatically as folders are viewed.".to_string()),
+            },
+            action: OptimizationAction::Advisory {
+                manual_steps: vec![
+                    "Run Windows Disk Cleanup (`cleanmgr`) and check \"Thumbnails\", or restart `explorer.exe` after clearing caches.".to_string(),
+                    "In a command prompt: `taskkill /f /im explorer.exe && del /a /q \"%LOCALAPPDATA%\\Microsoft\\Windows\\Explorer\\iconcache_*.db\" \"%LOCALAPPDATA%\\Microsoft\\Windows\\Explorer\\thumbcache_*.db\" && start explorer.exe`.".to_string(),
+                ],
+                docs_hint: Some("Advisory-only so File Explorer is never forcefully terminated mid-session without user action.".to_string()),
             },
             reversible: true,
         }]

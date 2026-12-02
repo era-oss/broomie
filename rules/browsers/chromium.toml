@@ -19,13 +19,3 @@ paths = [
   "%LOCALAPPDATA%/Chromium/User Data/*/GPUCache",
 ]
 risk = "Safe"
-
-[[targets]]
-label = "Chromium Service Worker CacheStorage"
-paths = [
-  "$XDG_CONFIG_HOME/chromium/*/Service Worker/CacheStorage",
-  "~/Library/Application Support/Chromium/*/Service Worker/CacheStorage",
-  "%LOCALAPPDATA%/Chromium/User Data/*/Service Worker/CacheStorage",
-]
-risk = "Moderate"
-notes = "Clears offline web app/PWA cached assets; Service Worker ScriptCache, Database, and Extension Settings are preserved"

@@ -100,14 +100,24 @@ impl Default for BroomieConfig {
 }
 
 impl BroomieConfig {
+    /// Loads configuration from `path`, returning defaults ONLY when `path` does not exist.
+    ///
+    /// Fails closed if `path` exists on disk (including unreadable files, directories, broken
+    /// symlinks, or invalid TOML) so a corrupt configuration never silently drops user `excludes`
+    /// or `whitelist_domains`.
+    pub fn load_from(path: &std::path::Path) -> Result<Self, BroomieError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(BroomieError::Io(err)),
+        }
+        let content = std::fs::read_to_string(path)?;
+        Ok(toml::from_str(&content)?)
+    }
+
     /// Loads configuration from `paths.broomie_config_path()`, or returns defaults if absent.
     pub fn load_or_default(paths: &StandardPaths) -> Result<Self, BroomieError> {
-        let cfg_path = paths.broomie_config_path();
-        match std::fs::read_to_string(&cfg_path) {
-            Ok(content) => Ok(toml::from_str(&content)?),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(err) => Err(BroomieError::Io(err)),
-        }
+        Self::load_from(&paths.broomie_config_path())
     }
 
     /// Persists this configuration to `paths.broomie_config_path()` atomically via temp file + rename.

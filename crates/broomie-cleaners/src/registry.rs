@@ -5,6 +5,7 @@ use broomie_platform::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::browser::ServiceWorkerCacheCleaner;
 use crate::dev::{
     AiDevCleaner, DockerDevCleaner, GoDevCleaner, HomeProjectScanner, JvmMobileDevCleaner,
     MiseDevCleaner, NodeDevCleaner, OtherLangsDevCleaner, PythonDevCleaner, RustDevCleaner,
@@ -72,6 +73,7 @@ impl CleanerRegistry {
         // Privacy & SQLite maintenance cleaners.
         registry.register(Arc::new(SqliteVacuumCleaner));
         registry.register(Arc::new(BrowserPrivacyCleaner));
+        registry.register(Arc::new(ServiceWorkerCacheCleaner));
 
         // Embedded TOML rules + user overrides.
         for rule in load_rules(paths)? {

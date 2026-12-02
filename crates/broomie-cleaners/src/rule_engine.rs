@@ -365,7 +365,7 @@ impl CleanerModule for RuleCleaner {
     }
 }
 
-fn check_chromium_singleton_lock(
+pub(crate) fn check_chromium_singleton_lock(
     target_path: &Path,
     paths: &StandardPaths,
     live_pids: &HashSet<u32>,

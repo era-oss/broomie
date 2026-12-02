@@ -410,6 +410,7 @@ impl CoreBackend for SlowCancellableBackend {
                 CoreCommand::ScanCleaners { .. }
                     | CoreCommand::FindLargeOld { .. }
                     | CoreCommand::ScanOptimizations
+                    | CoreCommand::ListHiddenSpaceInsights
             ) {
                 tokio::select! {
                     () = cancel.cancelled() => return Err(BroomieError::Cancelled),
@@ -585,6 +586,53 @@ async fn scan_optimizations_supports_cancellation_notification() {
         .expect("read cancelled scan_optimizations");
     let cancel_resp: Value = serde_json::from_str(&line).expect("cancel json");
     assert_eq!(cancel_resp["id"], 21);
+    assert_eq!(cancel_resp["result"]["isError"], true);
+
+    drop(writer);
+    server_handle
+        .await
+        .expect("join server")
+        .expect("server ok");
+}
+
+#[tokio::test]
+async fn system_health_supports_cancellation_notification() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(SlowCancellableBackend {
+        inner: MockCoreBackend::new(),
+    });
+
+    let (client_in, server_in) = tokio::io::duplex(4096);
+    let (server_out, client_out) = tokio::io::duplex(4096);
+
+    let server_handle =
+        tokio::spawn(async move { run_reader_writer(server_in, server_out, backend).await });
+
+    let mut writer = client_in;
+    let mut reader = BufReader::new(client_out);
+
+    writer
+        .write_all(
+            br#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"broomie_system_health","arguments":{}}}"#,
+        )
+        .await
+        .expect("write broomie_system_health");
+    writer.write_all(b"\n").await.expect("nl");
+    writer
+        .write_all(
+            br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":22}}"#,
+        )
+        .await
+        .expect("write cancel");
+    writer.write_all(b"\n").await.expect("nl");
+    writer.flush().await.expect("flush");
+
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+        .await
+        .expect("cancelled broomie_system_health must finish promptly")
+        .expect("read cancelled broomie_system_health");
+    let cancel_resp: Value = serde_json::from_str(&line).expect("cancel json");
+    assert_eq!(cancel_resp["id"], 22);
     assert_eq!(cancel_resp["result"]["isError"], true);
 
     drop(writer);

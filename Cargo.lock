@@ -634,6 +634,7 @@ dependencies = [
  "chrono",
  "miette",
  "nix 0.32.0",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

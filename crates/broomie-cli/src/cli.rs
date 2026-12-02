@@ -29,6 +29,12 @@ pub enum Commands {
     Clean(CleanArgs),
     /// Scan and optionally clean developer toolchains and $HOME project build artifacts
     Dev(DevArgs),
+    /// Scan or clean downloaded OS installer packages (.dmg, .pkg, .deb, .AppImage, .msi, etc.)
+    Installers(InstallersArgs),
+    /// Inspect or configure macOS Touch ID (pam_tid.so) support for sudo
+    Touchid(TouchIdArgs),
+    /// Scan or slim macOS Universal (arm64 + x86_64) app bundles to Apple Silicon
+    Slim(SlimArgs),
     /// Analyze disk usage tree and find large/old files
     Analyze(AnalyzeArgs),
     /// Find duplicate files (BLAKE3), empty directories, and broken symlinks
@@ -115,6 +121,77 @@ pub struct CleanArgs {
     /// Read the admin password from stdin (requires -y/--yes unless --dry-run)
     #[arg(long)]
     pub password_stdin: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+    /// Scan and clean OS metadata debris on an explicit external volume or directory
+    #[arg(long)]
+    pub external: Option<PathBuf>,
+    /// Write a deduplicated human-readable clean/dry-run preview ledger to PATH
+    #[arg(long)]
+    pub report_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct InstallersArgs {
+    /// Clean detected installer packages (Trash by default, or DryRun with --dry-run)
+    #[arg(long)]
+    pub clean: bool,
+    /// Simulate cleaning without deleting any files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip confirmation prompt when --clean is used interactively
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TouchIdArgs {
+    #[command(subcommand)]
+    pub action: Option<TouchIdAction>,
+    /// Preview exact PAM file diff and elevation command without modifying system files
+    #[arg(long, global = true)]
+    pub dry_run: bool,
+    /// Authenticate for elevated administrator actions when required
+    #[arg(long, global = true)]
+    pub elevate: bool,
+    /// Read the admin password from stdin (requires -y/--yes unless --dry-run)
+    #[arg(long, global = true)]
+    pub password_stdin: bool,
+    /// Skip interactive confirmation prompt
+    #[arg(short = 'y', long, global = true)]
+    pub yes: bool,
+    /// Output machine-readable JSON
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+pub enum TouchIdAction {
+    /// Inspect current macOS Touch ID sudo configuration
+    Status,
+    /// Enable Touch ID (pam_tid.so) in /etc/pam.d/sudo_local
+    Enable,
+    /// Disable Touch ID (pam_tid.so) in /etc/pam.d/sudo_local
+    Disable,
+}
+
+#[derive(Debug, Args)]
+pub struct SlimArgs {
+    /// Optional .app bundle or directory containing .app bundles (defaults to /Applications and ~/Applications on macOS ARM64)
+    pub path: Option<PathBuf>,
+    /// Slim detected universal apps to Apple Silicon (arm64) using lipo and verify with codesign
+    #[arg(long)]
+    pub apply: bool,
+    /// Simulate slimming and preview exact lipo/codesign commands without modifying bundles
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt when --apply is used
+    #[arg(short = 'y', long)]
+    pub yes: bool,
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,

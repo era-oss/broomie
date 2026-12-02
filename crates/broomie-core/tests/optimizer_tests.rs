@@ -3,10 +3,13 @@ use std::sync::Arc;
 use broomie_core::optimizer::{
     OptimizationAction, OptimizationCategory, OptimizationOutcome, OptimizationRecommendation,
     OptimizationRegistry, OptimizationRisk, OptimizationRule, OptimizationSeverity,
-    OptimizationSummary, OptimizeContext, detect_vm_hypervisor_from_strings, has_journald_size_cap,
-    parse_btrfs_mounts_missing_discard, parse_btrfs_usage_bytes, parse_defaults_bool,
+    OptimizationSummary, OptimizeContext, detect_vm_hypervisor_from_strings,
+    find_oversized_macos_system_dbs, has_journald_size_cap, is_vpn_active_from_routes,
+    measure_windows_explorer_caches, parse_btrfs_mounts_missing_discard, parse_btrfs_usage_bytes,
+    parse_defaults_bool, parse_desktop_exec_binary, parse_failed_systemd_units,
     parse_fstrim_timer_needs_enable, parse_luks_missing_discard, parse_plist_launch_program,
-    parse_windows_trim_disabled, should_recommend_btrfs_balance,
+    parse_plutil_lint_failures, parse_spotlight_orphan_bundle_ids, parse_systemd_resolved_active,
+    parse_windows_trim_disabled, should_recommend_btrfs_balance, should_vacuum_sqlite,
 };
 use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, LinuxDistro,
@@ -369,7 +372,7 @@ fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
             .iter()
             .filter(|r| r.is_supported(&linux_prof))
             .count(),
-        7
+        10
     );
     assert_eq!(
         builtins
@@ -377,7 +380,7 @@ fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
             .iter()
             .filter(|r| r.is_supported(&mac_prof))
             .count(),
-        3
+        8
     );
     assert_eq!(
         builtins
@@ -385,8 +388,9 @@ fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
             .iter()
             .filter(|r| r.is_supported(&win_prof))
             .count(),
-        1
+        3
     );
+    assert_eq!(builtins.rules().len(), 21);
 
     let mut custom_reg = OptimizationRegistry::new();
     custom_reg.register(Box::new(DummyRule));
@@ -741,7 +745,7 @@ async fn real_core_backend_apply_optimization_with_mock_elevation_runner_and_rea
     let ro_scan = dispatch(&ro_backend, CoreCommand::ScanOptimizations).await;
     assert!(matches!(
         ro_scan.as_slice(),
-        [CoreEvent::OptimizationsReady(r)] if r.scanned_rules == 7
+        [CoreEvent::OptimizationsReady(r)] if r.scanned_rules == 10
     ));
 
     let (tx_ro, _rx_ro) = mpsc::channel(8);
@@ -851,4 +855,218 @@ async fn real_core_backend_non_elevated_command_and_failure_audit() {
         logs.iter()
             .all(|l| l.deletion_mode == "Optimize" && l.outcome == "Failed")
     );
+}
+
+#[test]
+fn wave2_pure_parsers_cover_all_10_new_rules() {
+    // 1. VPN route detection (macOS + Linux)
+    let mac_vpn = "\
+   route to: default
+destination: default
+    gateway: link#22
+  interface: utun4
+";
+    assert!(is_vpn_active_from_routes(mac_vpn));
+
+    let mac_netstat_vpn = "\
+Destination        Gateway            Flags               Netif Expire
+default            10.8.0.1           UGScg               ppp0
+";
+    assert!(is_vpn_active_from_routes(mac_netstat_vpn));
+
+    let linux_wg_vpn = "default dev wg0 scope link\n";
+    assert!(is_vpn_active_from_routes(linux_wg_vpn));
+    assert!(is_vpn_active_from_routes(
+        "default via 100.64.0.1 dev tailscale0\n"
+    ));
+    assert!(is_vpn_active_from_routes(
+        "0.0.0.0/0 dev tun0 proto static\n"
+    ));
+
+    let normal_route = "\
+   route to: default
+  interface: en0
+default via 192.168.1.1 dev eth0 proto dhcp
+";
+    assert!(!is_vpn_active_from_routes(normal_route));
+
+    // 2. plutil -lint failure parser
+    let plutil_out = "\
+/Users/alice/Library/Preferences/com.good.app.plist: OK
+/Users/alice/Library/Preferences/com.bad.app.plist: Property List error: Unexpected character b at line 1
+/Users/alice/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.RecentDocuments.sfl2: Conversion of string failed
+";
+    let failures = parse_plutil_lint_failures(plutil_out);
+    assert_eq!(failures.len(), 2);
+    assert!(failures[0].ends_with("com.bad.app.plist"));
+    assert!(failures[1].ends_with("com.apple.LSSharedFileList.RecentDocuments.sfl2"));
+
+    // 3. SQLite freelist threshold (<= 100 MiB && >= 0.05)
+    assert!(!should_vacuum_sqlite(0, 0.50));
+    assert!(!should_vacuum_sqlite(1024 * 1024, 0.049));
+    assert!(should_vacuum_sqlite(1024 * 1024, 0.05));
+    assert!(should_vacuum_sqlite(100 * 1024 * 1024, 0.12));
+    assert!(!should_vacuum_sqlite(100 * 1024 * 1024 + 1, 0.50));
+    assert!(!should_vacuum_sqlite(1024, f64::NAN));
+
+    // 4. Spotlight orphan bundle IDs
+    let spotlight_out = r#"(
+    "System.AddressBook",
+    "com.apple.Notes",
+    "MENU_EXPRESSION",
+    "APPLICATIONS",
+    "com.installed.KeepApp",
+    "com.removed.OrphanApp",
+    "org.stale.Tool"
+)"#;
+    let installed = vec!["com.installed.keepapp".to_string()];
+    let orphans = parse_spotlight_orphan_bundle_ids(spotlight_out, &installed);
+    assert_eq!(
+        orphans,
+        vec![
+            "com.removed.OrphanApp".to_string(),
+            "org.stale.Tool".to_string()
+        ]
+    );
+
+    // 5. macOS oversized Quarantine / Notification / CoreDuet DBs
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let quarantine = home.join("Library/Preferences/com.apple.LaunchServices.QuarantineEventsV2");
+    std::fs::create_dir_all(quarantine.parent().expect("parent")).expect("mkdir");
+    let f = std::fs::File::create(&quarantine).expect("create quarantine");
+    f.set_len(51 * 1024 * 1024).expect("sparse 51 MiB");
+    let knowledge = home.join("Library/Application Support/Knowledge/knowledgeC.db");
+    std::fs::create_dir_all(knowledge.parent().expect("parent")).expect("mkdir");
+    let fk = std::fs::File::create(&knowledge).expect("create knowledge");
+    fk.set_len(80 * 1024 * 1024)
+        .expect("sparse 80 MiB (below 100 MiB)");
+
+    let oversized = find_oversized_macos_system_dbs(&home);
+    assert_eq!(oversized.len(), 1);
+    assert_eq!(oversized[0].label, "QuarantineEventsV2");
+
+    // 6. systemd-resolved active parser
+    assert!(parse_systemd_resolved_active("active\n"));
+    assert!(parse_systemd_resolved_active(
+        "Cache\n  Current Cache Size: 42\n  Cache Hits: 100\n"
+    ));
+    assert!(!parse_systemd_resolved_active("inactive\n"));
+
+    // 7. Failed systemd units parser
+    let failed_out = "\
+● syncthing.service        loaded failed failed Syncthing
+  backup.timer             loaded failed failed Nightly Backup
+* broken-helper.service    loaded failed failed Helper
+0 loaded units listed.
+";
+    assert_eq!(
+        parse_failed_systemd_units(failed_out),
+        vec![
+            "syncthing.service".to_string(),
+            "backup.timer".to_string(),
+            "broken-helper.service".to_string(),
+        ]
+    );
+
+    // 8. Broken .desktop Exec= parser
+    let desktop1 = "\
+[Desktop Entry]
+Type=Application
+Name=Old App
+Exec=\"/opt/My Old App/bin/launcher\" --flag %U
+
+[Desktop Action NewWindow]
+Exec=/usr/bin/true
+";
+    assert_eq!(
+        parse_desktop_exec_binary(desktop1).as_deref(),
+        Some("/opt/My Old App/bin/launcher")
+    );
+
+    let desktop_env = "\
+[Desktop Entry]
+Name=Wrapped
+Exec=env FOO=1 BAR=2 /opt/missing/tool --serve
+";
+    assert_eq!(
+        parse_desktop_exec_binary(desktop_env).as_deref(),
+        Some("/opt/missing/tool")
+    );
+
+    let desktop_hidden = "\
+[Desktop Entry]
+Hidden=true
+Exec=/opt/missing/hidden
+";
+    assert_eq!(parse_desktop_exec_binary(desktop_hidden), None);
+
+    // 9. Windows Explorer iconcache / thumbcache measurement
+    let explorer_dir = tmp.path().join("Explorer");
+    std::fs::create_dir_all(&explorer_dir).expect("mkdir explorer");
+    std::fs::write(explorer_dir.join("iconcache_256.db"), vec![0u8; 1024]).expect("iconcache");
+    std::fs::write(explorer_dir.join("thumbcache_1024.db"), vec![0u8; 2048]).expect("thumbcache");
+    std::fs::write(explorer_dir.join("unrelated.dat"), vec![0u8; 9999]).expect("unrelated");
+    let (bytes, count) = measure_windows_explorer_caches(&explorer_dir);
+    assert_eq!(count, 2);
+    assert_eq!(bytes, 3072);
+}
+
+#[test]
+fn wave2_disk_backed_rules_emit_complete_four_part_summaries() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+
+    // Seed broken .desktop entry for LinuxBrokenDesktopEntriesRule
+    let apps_dir = home.join(".local/share/applications");
+    std::fs::create_dir_all(&apps_dir).expect("mkdir apps");
+    std::fs::write(
+        apps_dir.join("stale-app.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Stale\nExec=/nonexistent/broomie/missing-bin %U\n",
+    )
+    .expect("write desktop");
+
+    // Seed oversized macOS QuarantineEventsV2 for MacosSystemDbsPruneRule
+    let q_path = home.join("Library/Preferences/com.apple.LaunchServices.QuarantineEventsV2");
+    std::fs::create_dir_all(q_path.parent().expect("parent")).expect("mkdir prefs");
+    std::fs::File::create(&q_path)
+        .expect("create quarantine")
+        .set_len(55 * 1024 * 1024)
+        .expect("set_len");
+
+    // Seed oversized Windows Explorer icon cache for WindowsExplorerIconCacheRule
+    let win_dir = home.join("AppData/Local/Microsoft/Windows/Explorer");
+    std::fs::create_dir_all(&win_dir).expect("mkdir explorer");
+    std::fs::File::create(win_dir.join("thumbcache_256.db"))
+        .expect("create thumbcache")
+        .set_len(210 * 1024 * 1024)
+        .expect("set_len");
+
+    let paths = StandardPaths::for_home(home);
+    let reg = OptimizationRegistry::with_builtins();
+
+    for (prof, expected_id) in [
+        (
+            linux_profile(PrivilegeLevel::User),
+            "opt.linux.broken_desktop_entries",
+        ),
+        (macos_profile(), "opt.macos.system_dbs_prune"),
+        (windows_profile(), "opt.windows.explorer_icon_cache"),
+    ] {
+        let ctx = OptimizeContext {
+            profile: &prof,
+            paths: &paths,
+        };
+        let report = reg.scan(&ctx);
+        let rec = report
+            .recommendations
+            .iter()
+            .find(|r| r.id == expected_id)
+            .unwrap_or_else(|| panic!("expected recommendation {expected_id}"));
+        assert!(!rec.summary.root_cause.is_empty());
+        assert!(!rec.summary.evidence.is_empty());
+        assert!(!rec.summary.why_it_matters.is_empty());
+        assert!(!rec.summary.expected_outcome.is_empty());
+        assert!(rec.summary.rollback_note.is_some());
+    }
 }

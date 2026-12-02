@@ -5,3 +5,5 @@ extend-exclude = ["target/**"]
 ratatui = "ratatui"
 Ratatui = "Ratatui"
 thay = "thay"
+udid = "udid"
+UDID = "UDID"

@@ -282,6 +282,10 @@ impl SafetyGuard {
     }
 
     /// Verifies no active process is using `item` unless `allow_active` is `true`.
+    ///
+    /// Uses tri-state process probing: if `inspector.list_processes()` fails/is inconclusive for an
+    /// item with active PIDs or process guards, returns [`SafetyError::ProcessProbeInconclusive`]
+    /// (fail-closed) rather than assuming the target is idle.
     pub fn check_active_process(
         &self,
         item: &CleanItem,
@@ -292,16 +296,50 @@ impl SafetyGuard {
             return Ok(());
         }
 
+        let has_process_guard = !item.active_pids.is_empty()
+            || item.activity.is_some()
+            || matches!(
+                item.method,
+                CleanMethod::SqliteVacuum | CleanMethod::SqliteDomainPrune { .. }
+            )
+            || matches!(
+                item.category,
+                CleanerCategory::Browser
+                    | CleanerCategory::Privacy
+                    | CleanerCategory::AiAgent
+                    | CleanerCategory::DevProject
+            );
+
+        let listed_procs = match inspector.list_processes() {
+            Ok(procs) => Some(procs),
+            Err(err) => {
+                if has_process_guard {
+                    return Err(SafetyError::ProcessProbeInconclusive {
+                        path: item.path.clone(),
+                        reason: err.to_string(),
+                    });
+                }
+                None
+            }
+        };
+
+        let is_pid_active = |pid: u32| -> bool {
+            listed_procs
+                .as_ref()
+                .is_some_and(|procs| procs.iter().any(|p| p.pid == pid))
+                || inspector.is_process_alive(pid)
+        };
+
         let mut active: Vec<u32> = item
             .active_pids
             .iter()
             .copied()
-            .filter(|&pid| inspector.is_process_alive(pid))
+            .filter(|&pid| is_pid_active(pid))
             .collect();
 
         if let Some(ProjectActivityStatus::Active { pids }) = &item.activity {
             for &pid in pids {
-                if inspector.is_process_alive(pid) && !active.contains(&pid) {
+                if is_pid_active(pid) && !active.contains(&pid) {
                     active.push(pid);
                 }
             }
@@ -317,6 +355,78 @@ impl SafetyGuard {
         }
 
         Ok(())
+    }
+
+    /// Checks companion `<db>-wal` and `<db>-shm` files alongside `db_path`.
+    ///
+    /// When `!allow_active` and `<db>-wal` exists with non-zero size and was modified recently
+    /// (within 5 seconds, or its companion `<db>-shm` was modified within 5 seconds), returns
+    /// [`SafetyError::SqliteWalActive`] so the database is skipped safely instead of being vacuumed
+    /// or pruned mid-transaction.
+    pub fn check_sqlite_wal_in_use(
+        &self,
+        db_path: &Path,
+        allow_active: bool,
+    ) -> Result<(), SafetyError> {
+        if allow_active {
+            return Ok(());
+        }
+        const WAL_ACTIVE_WINDOW: Duration = Duration::from_secs(5);
+
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = PathBuf::from(wal_os);
+
+        let Ok(wal_meta) = std::fs::symlink_metadata(&wal_path) else {
+            return Ok(());
+        };
+        if wal_meta.len() == 0 {
+            return Ok(());
+        }
+
+        let mut shm_os = db_path.as_os_str().to_os_string();
+        shm_os.push("-shm");
+        let shm_path = PathBuf::from(shm_os);
+
+        let now = std::time::SystemTime::now();
+        let is_recent = |meta: &std::fs::Metadata| -> bool {
+            meta.modified().ok().is_some_and(|mtime| {
+                now.duration_since(mtime)
+                    .map_or(true, |age| age <= WAL_ACTIVE_WINDOW)
+            })
+        };
+
+        let wal_recent = is_recent(&wal_meta);
+        let shm_recent = std::fs::symlink_metadata(&shm_path)
+            .ok()
+            .is_some_and(|m| is_recent(&m));
+
+        if wal_recent || shm_recent {
+            return Err(SafetyError::SqliteWalActive {
+                path: db_path.to_path_buf(),
+                wal_path,
+            });
+        }
+
+        Ok(())
+    }
+
+    fn active_skip_reason(
+        &self,
+        item: &CleanItem,
+        inspector: &dyn ProcessInspector,
+        allow_active: bool,
+    ) -> Option<String> {
+        match self.check_active_process(item, inspector, allow_active) {
+            Ok(()) => None,
+            Err(SafetyError::ActiveProcess { pids, .. }) => {
+                Some(format!("Active process running (PIDs: {pids:?})"))
+            }
+            Err(SafetyError::ProcessProbeInconclusive { .. }) => {
+                Some("Process probe inconclusive (fail-closed)".to_string())
+            }
+            Err(other) => Some(other.to_string()),
+        }
     }
 
     /// Executes cleanup across `items`, enforcing all safety guards and logging every outcome to `storage`.
@@ -458,10 +568,7 @@ impl SafetyGuard {
             if let Some(plan) = &item.requires_elevation
                 && self.privilege == PrivilegeLevel::User
             {
-                if let Err(SafetyError::ActiveProcess { pids, .. }) =
-                    self.check_active_process(item, inspector, allow_active)
-                {
-                    let err_msg = format!("Active process running (PIDs: {pids:?})");
+                if let Some(err_msg) = self.active_skip_reason(item, inspector, allow_active) {
                     self.record_item_audit(
                         storage,
                         &batch.session_id,
@@ -564,10 +671,7 @@ impl SafetyGuard {
         cancel: &CancellationToken,
         batch: &mut CleanBatchAcc,
     ) -> Result<(), BroomieError> {
-        if let Err(SafetyError::ActiveProcess { pids, .. }) =
-            self.check_active_process(item, inspector, allow_active)
-        {
-            let err_msg = format!("Active process running (PIDs: {pids:?})");
+        if let Some(err_msg) = self.active_skip_reason(item, inspector, allow_active) {
             self.record_item_audit(
                 storage,
                 &batch.session_id,
@@ -605,6 +709,24 @@ impl SafetyGuard {
                 return Err(BroomieError::SafetyViolation(err));
             }
             batch.push_failed(item, err_msg);
+            return Ok(());
+        }
+
+        if matches!(
+            item.method,
+            CleanMethod::SqliteVacuum | CleanMethod::SqliteDomainPrune { .. }
+        ) && let Err(err) = self.check_sqlite_wal_in_use(&item.path, allow_active)
+        {
+            let err_msg = err.to_string();
+            self.record_item_audit(
+                storage,
+                &batch.session_id,
+                item,
+                mode,
+                "Skipped",
+                Some(err_msg.clone()),
+            )?;
+            batch.push_skipped(item, err_msg);
             return Ok(());
         }
 

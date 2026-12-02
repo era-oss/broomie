@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use broomie_core::analyzer::{
-    DiskTreeNode, DuplicateReport, HygieneScanReport, LargeFileEntry, LargeOldFilter,
+    DiskTreeNode, DuplicateReport, HiddenSpaceInsight, HygieneScanReport, LargeFileEntry,
+    LargeOldFilter,
 };
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent};
 use miette::{IntoDiagnostic, miette};
@@ -11,13 +12,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{AnalyzeArgs, DupesArgs};
 use crate::commands::run_command;
-use crate::output::{format_bytes, write_json};
+use crate::output::{format_bytes, truncate, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyzeOutput {
     pub root: PathBuf,
     pub disk_tree: DiskTreeNode,
     pub large_files: Vec<LargeFileEntry>,
+    pub hidden_space_insights: Vec<HiddenSpaceInsight>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,10 +77,20 @@ pub async fn run_analyze(
         })
         .ok_or_else(|| miette!("backend did not emit LargeOldReady event"))?;
 
+    let insights_events = run_command(backend, CoreCommand::ListHiddenSpaceInsights).await?;
+    let hidden_space_insights = insights_events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::HiddenSpaceInsightsReady(insights) => Some(insights),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit HiddenSpaceInsightsReady event"))?;
+
     let output = AnalyzeOutput {
         root,
         disk_tree,
         large_files,
+        hidden_space_insights,
     };
 
     if args.json {
@@ -196,6 +208,23 @@ fn write_analyze_human(
                 entry.path.display()
             )
             .into_diagnostic()?;
+        }
+    }
+
+    if !output.hidden_space_insights.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(out, "== Hidden Space Insights ==").into_diagnostic()?;
+        writeln!(out, "{:>12}  {:<24}  PATH", "SIZE", "INSIGHT").into_diagnostic()?;
+        for insight in &output.hidden_space_insights {
+            writeln!(
+                out,
+                "{:>12}  {:<24}  {}",
+                format_bytes(insight.size_bytes),
+                truncate(&insight.label, 24),
+                insight.path.display()
+            )
+            .into_diagnostic()?;
+            writeln!(out, "              Hint: {}", insight.hint).into_diagnostic()?;
         }
     }
 
