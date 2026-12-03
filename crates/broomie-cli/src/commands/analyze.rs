@@ -3,16 +3,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use broomie_core::analyzer::{
-    BrokenFilesReport, DiskTreeNode, DuplicateReport, HiddenSpaceInsight, HygieneScanReport,
-    LargeFileEntry, LargeOldFilter, MediaDuplicateReport, MediaItem, MediaKind,
+    BrokenFilesReport, DedupeAction, DiskPathDelta, DiskSnapshotDiff, DiskTreeNode,
+    DuplicateReport, HiddenSpaceInsight, HygieneScanReport, LargeFileEntry, LargeOldFilter,
+    MediaDuplicateReport, MediaItem, MediaKind, ZeroLossDedupeReport,
 };
+use broomie_core::storage::DiskSnapshotSummary;
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent};
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{AnalyzeArgs, DupesArgs};
 use crate::commands::daemon::submit_detached_job;
-use crate::commands::run_command;
+use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
 use crate::output::{format_bytes, pad_display, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +23,19 @@ pub struct AnalyzeOutput {
     pub disk_tree: DiskTreeNode,
     pub large_files: Vec<LargeFileEntry>,
     pub hidden_space_insights: Vec<HiddenSpaceInsight>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZeroLossDedupeBatchOutput {
+    pub action: DedupeAction,
+    pub dry_run: bool,
+    pub groups_processed: usize,
+    pub total_attempted: usize,
+    pub succeeded_count: usize,
+    pub skipped_unsupported_count: usize,
+    pub failed_count: usize,
+    pub total_reclaimed_bytes: u64,
+    pub reports: Vec<ZeroLossDedupeReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,10 +51,27 @@ pub struct DupesOutput {
     pub media_duplicates: Option<MediaDuplicateReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub broken_files: Option<BrokenFilesReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dedupe_execution: Option<ZeroLossDedupeBatchOutput>,
 }
 
-fn resolve_target_path(path: Option<PathBuf>) -> PathBuf {
-    path.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskSnapshotDeletedOutput {
+    pub id: String,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskSnapshotExportedOutput {
+    pub out_path: PathBuf,
+    pub bytes_written: u64,
+}
+
+fn resolve_target_path(path: Option<PathBuf>) -> miette::Result<PathBuf> {
+    match path {
+        Some(p) => resolve_cwd_path(p),
+        None => Ok(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+    }
 }
 
 pub async fn run_analyze_detached(
@@ -47,7 +79,17 @@ pub async fn run_analyze_detached(
     standalone: bool,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let root = resolve_target_path(args.path);
+    if args.save_snapshot.is_some()
+        || args.list_snapshots
+        || args.diff.is_some()
+        || args.delete_snapshot.is_some()
+        || args.export_ncdu.is_some()
+    {
+        return Err(miette!(
+            "--detach cannot be combined with snapshot or ncdu export flags"
+        ));
+    }
+    let root = resolve_target_path(args.path)?;
     let label = format!("analyze {}", root.display());
     let cmd = CoreCommand::ScanDisk {
         root,
@@ -62,11 +104,160 @@ pub async fn run_analyze(
     standalone: bool,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    let snapshot_mode_count = usize::from(args.save_snapshot.is_some())
+        + usize::from(args.list_snapshots)
+        + usize::from(args.diff.is_some())
+        + usize::from(args.delete_snapshot.is_some())
+        + usize::from(args.export_ncdu.is_some());
+
+    if snapshot_mode_count > 1 {
+        return Err(miette!(
+            "use only one snapshot operation at a time (--save-snapshot, --list-snapshots, --diff, --delete-snapshot, or --export-ncdu)"
+        ));
+    }
+
     if args.detach {
         return run_analyze_detached(args, standalone, out).await;
     }
 
-    let root = resolve_target_path(args.path);
+    if let Some(label_opt) = args.save_snapshot {
+        let root = resolve_target_path(args.path)?;
+        let label = label_opt.and_then(|s| (!s.trim().is_empty()).then_some(s));
+        let events = run_command(
+            backend,
+            CoreCommand::SaveDiskSnapshot {
+                root,
+                label,
+                max_depth: None,
+            },
+        )
+        .await?;
+        let summary = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::DiskSnapshotSaved(s) => Some(s),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit DiskSnapshotSaved event"))?;
+        if args.json {
+            return write_json(out, &summary);
+        }
+        return write_snapshot_saved_human(out, &summary);
+    }
+
+    if args.list_snapshots {
+        let root = args.path.map(resolve_cwd_path).transpose()?;
+        let events = run_command(
+            backend,
+            CoreCommand::ListDiskSnapshots {
+                root,
+                limit: args.top.max(50),
+            },
+        )
+        .await?;
+        let snapshots = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::DiskSnapshotsReady(list) => Some(list),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit DiskSnapshotsReady event"))?;
+        if args.json {
+            return write_json(out, &snapshots);
+        }
+        return write_snapshots_list_human(out, &snapshots);
+    }
+
+    if let Some(before_id) = args.diff {
+        let root = args.path.map(resolve_cwd_path).transpose()?;
+        let events = run_command(
+            backend,
+            CoreCommand::DiffDiskSnapshots {
+                before_id,
+                after_id: args.after,
+                root,
+                max_entries: args.top,
+            },
+        )
+        .await?;
+        let diff = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::DiskSnapshotDiffReady(d) => Some(*d),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit DiskSnapshotDiffReady event"))?;
+        if args.json {
+            return write_json(out, &diff);
+        }
+        return write_snapshot_diff_human(out, &diff);
+    }
+
+    if let Some(id) = args.delete_snapshot {
+        let events = run_command(backend, CoreCommand::DeleteDiskSnapshot { id }).await?;
+        let (id, deleted) = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::DiskSnapshotDeleted { id, deleted } => Some((id, deleted)),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit DiskSnapshotDeleted event"))?;
+        let payload = DiskSnapshotDeletedOutput { id, deleted };
+        if args.json {
+            return write_json(out, &payload);
+        }
+        if payload.deleted {
+            writeln!(out, "Deleted disk snapshot '{}'.", payload.id).into_diagnostic()?;
+        } else {
+            writeln!(out, "Disk snapshot '{}' was not found.", payload.id).into_diagnostic()?;
+        }
+        return Ok(());
+    }
+
+    if let Some(raw_out_path) = args.export_ncdu {
+        let out_path = resolve_cwd_path(raw_out_path)?;
+        let (snapshot_id, root) = if let Some(sid) = args.snapshot {
+            (Some(sid), None)
+        } else {
+            (None, Some(resolve_target_path(args.path)?))
+        };
+        let events = run_command(
+            backend,
+            CoreCommand::ExportDiskSnapshotNcdu {
+                snapshot_id,
+                root,
+                out_path,
+            },
+        )
+        .await?;
+        let (out_path, bytes_written) = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::DiskSnapshotExported {
+                    out_path,
+                    bytes_written,
+                } => Some((out_path, bytes_written)),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit DiskSnapshotExported event"))?;
+        let payload = DiskSnapshotExportedOutput {
+            out_path,
+            bytes_written,
+        };
+        if args.json {
+            return write_json(out, &payload);
+        }
+        writeln!(
+            out,
+            "Exported ncdu JSON to {} ({})",
+            payload.out_path.display(),
+            format_bytes(payload.bytes_written)
+        )
+        .into_diagnostic()?;
+        return Ok(());
+    }
+
+    let root = resolve_target_path(args.path)?;
 
     let disk_events = run_command(
         backend,
@@ -132,7 +323,12 @@ pub async fn run_dupes_detached(
     standalone: bool,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let root = resolve_target_path(args.path);
+    if args.clean || args.action.is_some() {
+        return Err(miette!(
+            "--detach cannot be combined with --clean or --action"
+        ));
+    }
+    let root = resolve_target_path(args.path)?;
     let run_media = args.media;
     let run_broken = args.broken_files || args.bad_extensions;
     let run_exact = (!run_media && !run_broken) || args.empty || args.broken_symlinks;
@@ -178,16 +374,28 @@ pub async fn run_dupes(
     args: DupesArgs,
     backend: &Arc<dyn CoreBackend>,
     standalone: bool,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if args.detach {
         return run_dupes_detached(args, standalone, out).await;
     }
 
-    let root = resolve_target_path(args.path);
+    let effective_action: Option<DedupeAction> = args
+        .action
+        .map(Into::into)
+        .or_else(|| args.clean.then_some(DedupeAction::Trash));
+
+    let root = resolve_target_path(args.path)?;
     let run_media = args.media;
     let run_broken = args.broken_files || args.bad_extensions;
     let run_exact = (!run_media && !run_broken) || args.empty || args.broken_symlinks;
+
+    if effective_action.is_some() && !run_exact {
+        return Err(miette!(
+            "--clean/--action only applies to exact duplicate groups (omit --media/--broken-files/--bad-extensions)"
+        ));
+    }
 
     let (min_size_bytes, duplicates, hygiene) = if run_exact {
         let include_empty_broken = args.empty || args.broken_symlinks;
@@ -269,6 +477,94 @@ pub async fn run_dupes(
         None
     };
 
+    let dedupe_execution = if let (Some(action), Some(dup_report)) = (effective_action, &duplicates)
+    {
+        let eligible_groups: Vec<(&PathBuf, Vec<PathBuf>)> = dup_report
+            .groups
+            .iter()
+            .filter(|g| g.paths.len() >= 2)
+            .map(|g| (&g.paths[0], g.paths[1..].to_vec()))
+            .collect();
+
+        let total_targets: usize = eligible_groups.iter().map(|(_, t)| t.len()).sum();
+
+        if !args.dry_run && !args.yes && total_targets > 0 {
+            let prompt = match action {
+                DedupeAction::Hardlink => format!(
+                    "WARNING: Hardlinking merges duplicate files onto a single shared inode (editing one path mutates all hardlinked copies). Replace {total_targets} duplicate file(s) ({}) across {} group(s) with hardlinks?",
+                    format_bytes(dup_report.total_wasted_bytes),
+                    eligible_groups.len()
+                ),
+                DedupeAction::Reflink => format!(
+                    "Replace {total_targets} duplicate file(s) ({}) across {} group(s) with copy-on-write reflinks?",
+                    format_bytes(dup_report.total_wasted_bytes),
+                    eligible_groups.len()
+                ),
+                DedupeAction::Trash => format!(
+                    "Move {total_targets} duplicate file(s) ({}) across {} group(s) to Trash?",
+                    format_bytes(dup_report.total_wasted_bytes),
+                    eligible_groups.len()
+                ),
+            };
+            let action_label = match action {
+                DedupeAction::Trash => "duplicate trash",
+                DedupeAction::Reflink => "zero-loss reflink dedupe",
+                DedupeAction::Hardlink => "zero-loss hardlink dedupe",
+            };
+            if !confirm.confirm_action(&prompt, action_label)? {
+                return Err(miette!("duplicate cleanup aborted by user"));
+            }
+        }
+
+        let mut reports = Vec::with_capacity(eligible_groups.len());
+        let mut total_attempted = 0usize;
+        let mut succeeded_count = 0usize;
+        let mut skipped_unsupported_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut total_reclaimed_bytes = 0u64;
+
+        for (keep, targets) in eligible_groups {
+            let evs = run_command(
+                backend,
+                CoreCommand::DeduplicateGroupZeroLoss {
+                    keep: keep.clone(),
+                    targets,
+                    action,
+                    dry_run: args.dry_run,
+                },
+            )
+            .await?;
+            let rep = evs
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::ZeroLossDedupeCompleted(r) => Some(*r),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit ZeroLossDedupeCompleted event"))?;
+
+            total_attempted += rep.results.len();
+            succeeded_count += rep.succeeded_count;
+            skipped_unsupported_count += rep.skipped_unsupported_count;
+            failed_count += rep.failed_count;
+            total_reclaimed_bytes = total_reclaimed_bytes.saturating_add(rep.total_reclaimed_bytes);
+            reports.push(rep);
+        }
+
+        Some(ZeroLossDedupeBatchOutput {
+            action,
+            dry_run: args.dry_run,
+            groups_processed: reports.len(),
+            total_attempted,
+            succeeded_count,
+            skipped_unsupported_count,
+            failed_count,
+            total_reclaimed_bytes,
+            reports,
+        })
+    } else {
+        None
+    };
+
     let output = DupesOutput {
         root,
         min_size_bytes,
@@ -276,20 +572,37 @@ pub async fn run_dupes(
         hygiene,
         media_duplicates,
         broken_files,
+        dedupe_execution,
     };
 
     if args.json {
-        return write_json(out, &output);
+        write_json(out, &output)?;
+    } else {
+        write_dupes_human(
+            out,
+            &output,
+            args.empty,
+            args.broken_symlinks,
+            args.broken_files,
+            args.bad_extensions,
+        )?;
     }
 
-    write_dupes_human(
-        out,
-        &output,
-        args.empty,
-        args.broken_symlinks,
-        args.broken_files,
-        args.bad_extensions,
-    )
+    if let Some(ref batch) = output.dedupe_execution
+        && !batch.dry_run
+        && batch.total_attempted > 0
+        && batch.succeeded_count == 0
+    {
+        return Err(miette!(
+            "deduplication ({:?}) failed for all {} attempted target(s) (skipped unsupported: {}, failed: {})",
+            batch.action,
+            batch.total_attempted,
+            batch.skipped_unsupported_count,
+            batch.failed_count
+        ));
+    }
+
+    Ok(())
 }
 
 fn write_analyze_human(
@@ -462,6 +775,7 @@ fn write_dupes_human(
         if wrote_section {
             writeln!(out).into_diagnostic()?;
         }
+        wrote_section = true;
         write_broken_files_human(
             out,
             &output.root,
@@ -471,6 +785,177 @@ fn write_dupes_human(
         )?;
     }
 
+    if let Some(batch) = &output.dedupe_execution {
+        if wrote_section {
+            writeln!(out).into_diagnostic()?;
+        }
+        write_dedupe_batch_human(out, batch)?;
+    }
+
+    Ok(())
+}
+
+fn write_dedupe_batch_human(
+    out: &mut dyn Write,
+    batch: &ZeroLossDedupeBatchOutput,
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "== Deduplication Summary (action: {:?}, dry_run: {}, groups: {}, attempted: {}, succeeded: {}, skipped_unsupported: {}, failed: {}, reclaimed: {}) ==",
+        batch.action,
+        batch.dry_run,
+        batch.groups_processed,
+        batch.total_attempted,
+        batch.succeeded_count,
+        batch.skipped_unsupported_count,
+        batch.failed_count,
+        format_bytes(batch.total_reclaimed_bytes)
+    )
+    .into_diagnostic()?;
+
+    if batch.reports.is_empty() {
+        writeln!(out, "(no duplicate groups to process)").into_diagnostic()?;
+        return Ok(());
+    }
+
+    for rep in &batch.reports {
+        writeln!(out, "  Keep: {}", rep.keep.display()).into_diagnostic()?;
+        for res in &rep.results {
+            let status = if res.dry_run && res.succeeded {
+                "DryRun"
+            } else if res.succeeded {
+                "OK"
+            } else if res.skipped_unsupported {
+                "Skipped"
+            } else {
+                "Failed"
+            };
+            let err_note = res
+                .error
+                .as_deref()
+                .map(|e| format!(" ({e})"))
+                .unwrap_or_default();
+            writeln!(
+                out,
+                "    [{:<7}] {:>10}  {}{}",
+                status,
+                format_bytes(res.reclaimed_bytes),
+                res.target.display(),
+                err_note
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    Ok(())
+}
+
+fn write_snapshot_saved_human(
+    out: &mut dyn Write,
+    summary: &DiskSnapshotSummary,
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Saved Disk Snapshot: {} (root: {}, label: {}, size: {}, files: {}, dirs: {})",
+        summary.id,
+        summary.root_path,
+        summary.label.as_deref().unwrap_or("-"),
+        format_bytes(summary.total_bytes),
+        summary.file_count,
+        summary.dir_count
+    )
+    .into_diagnostic()?;
+    Ok(())
+}
+
+fn write_snapshots_list_human(
+    out: &mut dyn Write,
+    snapshots: &[DiskSnapshotSummary],
+) -> miette::Result<()> {
+    writeln!(out, "Saved Disk Snapshots ({})", snapshots.len()).into_diagnostic()?;
+    if snapshots.is_empty() {
+        writeln!(out, "(no saved disk snapshots)").into_diagnostic()?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "{:<24} {:>10} {:>8} {:>8} {:<16} ROOT",
+        "SNAPSHOT ID", "SIZE", "FILES", "DIRS", "LABEL"
+    )
+    .into_diagnostic()?;
+    for s in snapshots {
+        writeln!(
+            out,
+            "{} {:>10} {:>8} {:>8} {} {}",
+            pad_display(&s.id, 24),
+            format_bytes(s.total_bytes),
+            s.file_count,
+            s.dir_count,
+            pad_display(s.label.as_deref().unwrap_or("-"), 16),
+            s.root_path
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
+}
+
+fn format_signed_bytes(delta: i128) -> String {
+    if delta >= 0 {
+        format!("+{}", format_bytes(delta.min(u64::MAX as i128) as u64))
+    } else {
+        format!(
+            "-{}",
+            format_bytes(delta.unsigned_abs().min(u64::MAX as u128) as u64)
+        )
+    }
+}
+
+fn write_diff_section_human(
+    out: &mut dyn Write,
+    title: &str,
+    entries: &[DiskPathDelta],
+) -> miette::Result<()> {
+    writeln!(out, "\n== {title} ({}) ==", entries.len()).into_diagnostic()?;
+    if entries.is_empty() {
+        writeln!(out, "(none)").into_diagnostic()?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "{:>12} {:>12} {:>12} {:<4} PATH",
+        "DELTA", "BEFORE", "AFTER", "TYPE"
+    )
+    .into_diagnostic()?;
+    for e in entries {
+        writeln!(
+            out,
+            "{:>12} {:>12} {:>12} {:<4} {}",
+            format_signed_bytes(e.delta_bytes),
+            format_bytes(e.before_bytes),
+            format_bytes(e.after_bytes),
+            if e.is_dir { "dir" } else { "file" },
+            e.relative_path
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
+}
+
+fn write_snapshot_diff_human(out: &mut dyn Write, diff: &DiskSnapshotDiff) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Disk Snapshot Diff (before: {}, after: {}, net delta: {})",
+        format_bytes(diff.before_total_bytes),
+        format_bytes(diff.after_total_bytes),
+        format_signed_bytes(diff.net_delta_bytes)
+    )
+    .into_diagnostic()?;
+
+    write_diff_section_human(out, "Top Growing Paths", &diff.top_grew)?;
+    write_diff_section_human(out, "Top Shrinking Paths", &diff.top_shrunk)?;
+    write_diff_section_human(out, "Added Paths", &diff.added_paths)?;
+    write_diff_section_human(out, "Removed Paths", &diff.removed_paths)?;
     Ok(())
 }
 

@@ -14,9 +14,10 @@ use broomie_recovery::{
     RecoveryScanSummary, RecoverySourceKind, RecoveryTier, RecoveryTimestamps, ScanCategories,
     ScanMode, SnapshotEntry, SnapshotInfo, SourceFile, TrashItem, ValidationLevel, VirtualTreeNode,
     browse_snapshot_dir, check_destination, correlate_audit_undo_sessions, create_disk_image,
-    export_candidates_from_path, inspect_source, list_drives, list_snapshots, list_trash_items,
-    portable_name, preview_candidate_from_path, restore_snapshot_items, restore_trash_items,
-    scan_source,
+    enforce_smart_recovery_gate, export_candidates_from_path, inspect_source, list_drives,
+    list_snapshots, list_trash_items, portable_name, preview_candidate_from_path,
+    probe_source_smart_status, restore_snapshot_items, restore_trash_items,
+    scan_source_with_smart_override,
 };
 #[cfg(any(test, feature = "test-support"))]
 use broomie_recovery::{
@@ -31,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::BroomieError;
+use crate::error::{BroomieError, SafetyError};
 use crate::events::{CoreCommand, CoreEvent, RecoverySessionSummary};
 use crate::safety::SafetyGuard;
 
@@ -468,6 +469,7 @@ pub(crate) async fn execute_real_recovery_command(
             mode,
             categories,
             resume_session_id,
+            allow_failing_drive,
         } => {
             let is_resume = resume_session_id.is_some();
             let session_id = resume_session_id.unwrap_or_else(next_recovery_session_id);
@@ -494,6 +496,14 @@ pub(crate) async fn execute_real_recovery_command(
                         }));
                     }
                     let source_kind = detect_source_kind(&source_path, &inspection);
+                    if source_kind == RecoverySourceKind::Volume {
+                        let smart_status = probe_source_smart_status(&source_path);
+                        enforce_smart_recovery_gate(
+                            &source_path,
+                            &smart_status,
+                            allow_failing_drive,
+                        )?;
+                    }
                     run_recovery_scan_blocking(
                         storage,
                         read_only,
@@ -505,6 +515,7 @@ pub(crate) async fn execute_real_recovery_command(
                         mode,
                         scan_categories,
                         tier_mask,
+                        allow_failing_drive,
                         events_bg,
                         cancel_bg,
                     )
@@ -522,6 +533,25 @@ pub(crate) async fn execute_real_recovery_command(
                     return Err(BroomieError::Recovery(RecoveryError::EncryptedVolume {
                         provider,
                         hint,
+                    }));
+                }
+                Err(BroomieError::Recovery(RecoveryError::FailingDriveBlocked {
+                    source,
+                    reasons,
+                })) => {
+                    let detail = if reasons.is_empty() {
+                        "predictive S.M.A.R.T. failure detected".to_string()
+                    } else {
+                        reasons.join("; ")
+                    };
+                    let msg = format!(
+                        "S.M.A.R.T. safety gate blocked direct recovery scan on failing drive `{}` ({detail}). Create a sector-by-sector .img disk image first (CreateDiskImage), or re-run with explicit override (`allow_failing_drive = true`).",
+                        source.display()
+                    );
+                    emit_event(events, CoreEvent::Error(msg.clone())).await;
+                    return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+                        path: source,
+                        reason: msg,
                     }));
                 }
                 Err(err) => return Err(err),
@@ -868,6 +898,7 @@ fn run_recovery_scan_blocking(
     mode: ScanMode,
     categories: ScanCategories,
     tier_mask: u32,
+    allow_failing_drive: bool,
     events: mpsc::Sender<CoreEvent>,
     cancel: CancellationToken,
 ) -> Result<(RecoveryScanSummary, Vec<VirtualTreeNode>), BroomieError> {
@@ -963,8 +994,9 @@ fn run_recovery_scan_blocking(
     let last_offset_persist_at = Cell::new(Instant::now());
     let new_candidates_count = Cell::new(0usize);
 
-    let scan_res = scan_source(
+    let scan_res = scan_source_with_smart_override(
         &config,
+        allow_failing_drive,
         &scan_cancel,
         |mut progress| {
             let new_highest = highest_offset.get().max(progress.bytes_scanned);
@@ -1773,7 +1805,24 @@ pub(crate) async fn execute_mock_recovery_command(
             mode,
             categories: _,
             resume_session_id,
+            allow_failing_drive,
         } => {
+            if !allow_failing_drive
+                && source_path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("failing")
+            {
+                let msg = format!(
+                    "S.M.A.R.T. safety gate blocked direct recovery scan on failing drive `{}` (predictive S.M.A.R.T. failure). Create a sector-by-sector .img disk image first (CreateDiskImage), or re-run with explicit override (`allow_failing_drive = true`).",
+                    source_path.display()
+                );
+                emit_event(events, CoreEvent::Error(msg.clone())).await;
+                return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+                    path: source_path,
+                    reason: msg,
+                }));
+            }
             let session_id =
                 resume_session_id.unwrap_or_else(|| "mock-recovery-session-1".to_string());
             let mut candidates = mock_candidates();

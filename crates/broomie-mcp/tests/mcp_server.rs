@@ -11,7 +11,8 @@ use broomie_core::{
     RealCoreBackend,
 };
 use broomie_mcp::{
-    MCP_PROTOCOL_VERSION, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS,
+    MCP_PROTOCOL_VERSION, TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DIFF_DISK_SNAPSHOTS,
+    TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS, TOOL_LIST_BROWSER_EXTENSIONS,
     TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK,
     TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH,
     error_codes, handle_json_rpc_line, run_reader_writer,
@@ -99,7 +100,7 @@ async fn initialize_ping_and_notifications() {
 }
 
 #[tokio::test]
-async fn tools_list_exposes_only_eleven_read_only_tools() {
+async fn tools_list_exposes_only_fourteen_read_only_tools() {
     let backend = mock_backend();
 
     let resp = rpc(
@@ -115,7 +116,7 @@ async fn tools_list_exposes_only_eleven_read_only_tools() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools should be an array");
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 14);
 
     let names: HashSet<&str> = tools
         .iter()
@@ -135,6 +136,9 @@ async fn tools_list_exposes_only_eleven_read_only_tools() {
             TOOL_SCAN_BROKEN_FILES,
             TOOL_LIST_TRASH,
             TOOL_LIST_SNAPSHOTS,
+            TOOL_CLOUD_STORAGE_SUMMARY,
+            TOOL_DIFF_DISK_SNAPSHOTS,
+            TOOL_LIST_BROWSER_EXTENSIONS,
         ])
     );
 
@@ -223,6 +227,34 @@ async fn tools_list_exposes_only_eleven_read_only_tools() {
     let broken_props = &broken_files["inputSchema"]["properties"];
     assert_eq!(broken_props["path"]["type"], "string");
     assert_eq!(broken_props["check_bad_extensions"]["type"], "boolean");
+
+    let cloud_summary = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_CLOUD_STORAGE_SUMMARY)
+        .expect("broomie_cloud_storage_summary descriptor");
+    assert_eq!(cloud_summary["inputSchema"]["properties"], json!({}));
+
+    let diff_snapshots = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_DIFF_DISK_SNAPSHOTS)
+        .expect("broomie_diff_disk_snapshots descriptor");
+    let diff_props = &diff_snapshots["inputSchema"]["properties"];
+    assert_eq!(diff_props["before_id"]["type"], "string");
+    assert_eq!(diff_props["after_id"]["type"], "string");
+    assert_eq!(diff_props["root"]["type"], "string");
+    assert_eq!(diff_props["limit"]["type"], "integer");
+    assert_eq!(diff_props["limit"]["minimum"], 1);
+    assert_eq!(diff_props["limit"]["maximum"], 200);
+    assert_eq!(diff_props["max_entries"]["type"], "integer");
+    assert_eq!(diff_props["max_entries"]["minimum"], 1);
+    assert_eq!(diff_props["max_entries"]["maximum"], 200);
+
+    let browser_exts = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_LIST_BROWSER_EXTENSIONS)
+        .expect("broomie_list_browser_extensions descriptor");
+    let ext_props = &browser_exts["inputSchema"]["properties"];
+    assert_eq!(ext_props["include_domains"]["type"], "boolean");
 }
 
 #[tokio::test]
@@ -304,6 +336,26 @@ async fn tool_system_health_returns_platform_resources_and_alerts() {
     assert_eq!(smart_disks.len(), 1);
     assert_eq!(smart_disks[0]["device"], "/dev/nvme0n1");
     assert_eq!(smart_disks[0]["healthy"], true);
+
+    let predictive = &payload["predictive_smart"];
+    assert!(
+        predictive.is_object(),
+        "expected predictive_smart object in {payload}"
+    );
+    let pred_reports = predictive["reports"]
+        .as_array()
+        .expect("predictive_smart.reports should be an array");
+    assert_eq!(pred_reports.len(), 2);
+    assert_eq!(pred_reports[0]["device_id"], "/dev/nvme0n1");
+    assert_eq!(pred_reports[0]["grade"], "Healthy");
+    assert_eq!(pred_reports[1]["device_id"], "/dev/sda");
+    assert_eq!(pred_reports[1]["grade"], "Warning");
+    let pred_trends = predictive["trends"]
+        .as_array()
+        .expect("predictive_smart.trends should be an array");
+    assert_eq!(pred_trends.len(), 2);
+    assert_eq!(pred_trends[0]["worsening"], false);
+    assert_eq!(pred_trends[1]["worsening"], true);
 
     let net = payload["process_network"]
         .as_array()
@@ -677,7 +729,7 @@ async fn run_reader_writer_streams_newline_delimited_json_rpc() {
     assert_eq!(r2["id"], 2);
     assert_eq!(r2["result"], json!({}));
     assert_eq!(r3["id"], 3);
-    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(11));
+    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(14));
 }
 
 fn collect_tree_snapshot(
@@ -1127,6 +1179,12 @@ async fn tool_system_health_real_read_only_backend_reports_hidden_space_insights
         "expected hardware_health object in {payload}"
     );
     assert!(payload["hardware_health"]["smart_disks"].is_array());
+    assert!(
+        payload["predictive_smart"].is_object(),
+        "expected predictive_smart object in {payload}"
+    );
+    assert!(payload["predictive_smart"]["reports"].is_array());
+    assert!(payload["predictive_smart"]["trends"].is_array());
     let proc_net = payload["process_network"]
         .as_array()
         .expect("process_network should be an array");
@@ -1161,6 +1219,7 @@ enum HardwareOverride {
 struct SystemHealthOverrideBackend {
     inner: MockCoreBackend,
     hw_mode: HardwareOverride,
+    fail_predictive_smart: bool,
     fail_network: bool,
     fail_sentinel: bool,
     fail_auto_start: bool,
@@ -1206,6 +1265,9 @@ impl CoreBackend for SystemHealthOverrideBackend {
                 CoreCommand::SampleProcessNetwork { .. } if self.fail_network => {
                     Err(BroomieError::Other("network probe unavailable".to_string()))
                 }
+                CoreCommand::SamplePredictiveSmart if self.fail_predictive_smart => Err(
+                    BroomieError::Other("predictive SMART probe unavailable".to_string()),
+                ),
                 CoreCommand::SentinelStatus if self.fail_sentinel => Err(BroomieError::Other(
                     "sentinel status unavailable".to_string(),
                 )),
@@ -1238,6 +1300,7 @@ async fn tool_system_health_applies_hardware_health_score_and_degrades_gracefull
     let failing_hw_backend: Arc<dyn CoreBackend> = Arc::new(SystemHealthOverrideBackend {
         inner: MockCoreBackend::new(),
         hw_mode: HardwareOverride::FailingSmart,
+        fail_predictive_smart: false,
         fail_network: false,
         fail_sentinel: false,
         fail_auto_start: false,
@@ -1280,6 +1343,7 @@ async fn tool_system_health_applies_hardware_health_score_and_degrades_gracefull
     let degraded_backend: Arc<dyn CoreBackend> = Arc::new(SystemHealthOverrideBackend {
         inner: MockCoreBackend::new(),
         hw_mode: HardwareOverride::ErrorOut,
+        fail_predictive_smart: true,
         fail_network: true,
         fail_sentinel: true,
         fail_auto_start: true,
@@ -1307,6 +1371,8 @@ async fn tool_system_health_applies_hardware_health_score_and_degrades_gracefull
     .expect("valid JSON");
     assert!(degraded_payload.get("hardware_health").is_some());
     assert!(degraded_payload["hardware_health"].is_null());
+    assert!(degraded_payload.get("predictive_smart").is_some());
+    assert!(degraded_payload["predictive_smart"].is_null());
     assert_eq!(degraded_payload["process_network"], json!([]));
     assert!(degraded_payload.get("sentinel_status").is_some());
     assert!(degraded_payload["sentinel_status"].is_null());
@@ -1775,6 +1841,9 @@ async fn m3_read_only_tools_and_system_health_isolated_disk_zero_touch() {
     )
     .expect("valid system health JSON");
     assert!(health_payload["hardware_health"].is_object());
+    assert!(health_payload["predictive_smart"].is_object());
+    assert!(health_payload["predictive_smart"]["reports"].is_array());
+    assert!(health_payload["predictive_smart"]["trends"].is_array());
     assert!(health_payload["process_network"].is_array());
     assert!(health_payload["sentinel_status"].is_object());
     assert_eq!(health_payload["recent_sentinel_events"], json!([]));
@@ -1828,7 +1897,9 @@ async fn m3_read_only_tools_and_system_health_isolated_disk_zero_touch() {
     .unwrap_or_else(|e| panic!("valid snapshots JSON: {e}"));
     assert!(snaps_payload["snapshots"].is_array());
 
-    // Isolated read-only RealCoreBackend must also run broomie_list_snapshots without touching disk
+    // Isolated read-only RealCoreBackend must also run broomie_list_snapshots,
+    // broomie_cloud_storage_summary, broomie_diff_disk_snapshots (list mode), and
+    // broomie_list_browser_extensions without touching disk
     let iso_snaps = rpc(
         &isolated_backend,
         json!({
@@ -1844,6 +1915,59 @@ async fn m3_read_only_tools_and_system_health_isolated_disk_zero_touch() {
     .await;
     assert_eq!(iso_snaps["result"]["isError"], false);
 
+    let iso_cloud = rpc(
+        &isolated_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 136,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_CLOUD_STORAGE_SUMMARY,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(iso_cloud["result"]["isError"], false);
+
+    let iso_disk_snaps = rpc(
+        &isolated_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 137,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_DIFF_DISK_SNAPSHOTS,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(iso_disk_snaps["result"]["isError"], false);
+    let iso_disk_payload: Value = serde_json::from_str(
+        iso_disk_snaps["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid disk snapshots JSON");
+    assert_eq!(iso_disk_payload["mode"], "list");
+    assert_eq!(iso_disk_payload["snapshots"], json!([]));
+
+    let iso_ext = rpc(
+        &isolated_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 138,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_LIST_BROWSER_EXTENSIONS,
+                "arguments": { "include_domains": true }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(iso_ext["result"]["isError"], false);
+
     // Verify ZERO files/dirs created in config_dir / data_dir / cache_dir / state_dir or anywhere in tmp
     assert!(!paths.config_dir.exists());
     assert!(!paths.data_dir.exists());
@@ -1854,4 +1978,305 @@ async fn m3_read_only_tools_and_system_health_isolated_disk_zero_touch() {
         before_snapshot, after_snapshot,
         "read-only MCP tools must create, modify, or delete 0 files/dirs"
     );
+}
+
+#[tokio::test]
+async fn tool_cloud_storage_summary_returns_providers_and_rejects_extra_args() {
+    let backend = mock_backend();
+
+    let resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_CLOUD_STORAGE_SUMMARY,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resp["result"]["isError"], false);
+    let payload: Value = serde_json::from_str(
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid CloudStorageSummary JSON");
+
+    let providers = payload["providers"].as_array().expect("providers array");
+    assert_eq!(providers.len(), 2);
+    assert_eq!(providers[0]["provider"], "ICloud");
+    assert_eq!(providers[0]["hydrated_files"], 148);
+    assert_eq!(providers[0]["dataless_placeholders"], 820);
+    assert_eq!(providers[1]["provider"], "Dropbox");
+    assert!(payload["total_hydrated_bytes"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(payload["total_hydrated_files"], 190);
+    assert_eq!(payload["total_dataless_placeholders"], 820);
+    assert!(payload["total_cache_bytes"].as_u64().unwrap_or(0) > 0);
+
+    let bad_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_CLOUD_STORAGE_SUMMARY,
+                "arguments": { "dehydrate": true }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bad_resp["error"]["code"], error_codes::INVALID_PARAMS);
+}
+
+#[tokio::test]
+async fn tool_diff_disk_snapshots_lists_diffs_and_validates_args() {
+    let backend = mock_backend();
+
+    // 1. Omitted before_id -> lists saved snapshots
+    let list_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 210,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_DIFF_DISK_SNAPSHOTS,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(list_resp["result"]["isError"], false);
+    let list_payload: Value = serde_json::from_str(
+        list_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid list disk snapshots JSON");
+    assert_eq!(list_payload["mode"], "list");
+    assert_eq!(list_payload["limit"], 25);
+    assert_eq!(list_payload["count"], 1);
+    let snapshots = list_payload["snapshots"]
+        .as_array()
+        .expect("snapshots array");
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0]["id"], "mock-disksnap-1");
+    assert_eq!(snapshots[0]["label"], "Baseline");
+
+    // 2. Provided before_id (against live root) -> returns temporal growth/shrink deltas
+    let diff_live_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 211,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_DIFF_DISK_SNAPSHOTS,
+                "arguments": {
+                    "before_id": "mock-disksnap-1",
+                    "max_entries": 10
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(diff_live_resp["result"]["isError"], false);
+    let diff_live_payload: Value = serde_json::from_str(
+        diff_live_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid disk snapshot diff JSON");
+    assert_eq!(diff_live_payload["mode"], "diff");
+    assert_eq!(diff_live_payload["before_id"], "mock-disksnap-1");
+    assert!(diff_live_payload["after_id"].is_null());
+    assert_eq!(diff_live_payload["max_entries"], 10);
+    assert!(
+        diff_live_payload["net_delta_bytes"]
+            .as_i64()
+            .is_some_and(|d| d > 0),
+        "expected positive net_delta_bytes in {diff_live_payload}"
+    );
+    assert!(diff_live_payload["top_grew"].is_array());
+    assert!(diff_live_payload["top_shrunk"].is_array());
+    assert!(diff_live_payload["added_paths"].is_array());
+    assert!(diff_live_payload["removed_paths"].is_array());
+
+    // 3. Diff between two saved snapshots (seed a second snapshot via CoreCommand::SaveDiskSnapshot)
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(
+            CoreCommand::SaveDiskSnapshot {
+                root: backend.paths().home.clone(),
+                label: Some("After".to_string()),
+                max_depth: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("seed second mock disk snapshot");
+    let after_id = match rx.recv().await {
+        Some(CoreEvent::DiskSnapshotSaved(summary)) => summary.id,
+        other => panic!("expected DiskSnapshotSaved, got {other:?}"),
+    };
+
+    let diff_two_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 212,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_DIFF_DISK_SNAPSHOTS,
+                "arguments": {
+                    "before_id": "mock-disksnap-1",
+                    "after_id": after_id,
+                    "limit": 500
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(diff_two_resp["result"]["isError"], false);
+    let diff_two_payload: Value = serde_json::from_str(
+        diff_two_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid two-snapshot diff JSON");
+    assert_eq!(diff_two_payload["mode"], "diff");
+    assert_eq!(diff_two_payload["max_entries"], 200);
+    assert_eq!(diff_two_payload["net_delta_bytes"], 0);
+
+    // 4. Invalid arguments return JSON-RPC INVALID_PARAMS (-32602)
+    for (case_id, args) in [
+        (213, json!({ "after_id": "mock-disksnap-1" })),
+        (214, json!({ "before_id": "   " })),
+        (
+            215,
+            json!({ "before_id": "mock-disksnap-1", "after_id": "" }),
+        ),
+        (216, json!({ "root": "   " })),
+        (217, json!({ "limit": 0 })),
+        (218, json!({ "max_entries": -1 })),
+        (219, json!({ "delete": true })),
+    ] {
+        let bad = rpc(
+            &backend,
+            json!({
+                "jsonrpc": "2.0",
+                "id": case_id,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL_DIFF_DISK_SNAPSHOTS,
+                    "arguments": args
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bad["id"], case_id);
+        assert_eq!(
+            bad["error"]["code"],
+            error_codes::INVALID_PARAMS,
+            "expected INVALID_PARAMS for id {case_id}, got {bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tool_list_browser_extensions_returns_risk_flags_and_optional_domains() {
+    let backend = mock_backend();
+
+    // 1. Default: extensions only, include_domains = false
+    let resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 220,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_LIST_BROWSER_EXTENSIONS,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resp["result"]["isError"], false);
+    let payload: Value = serde_json::from_str(
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid browser extensions JSON");
+    assert_eq!(payload["extension_count"], 2);
+    assert_eq!(payload["flagged_extension_count"], 1);
+    assert_eq!(payload["include_domains"], false);
+    assert!(payload["domain_storage"].is_null());
+
+    let exts = payload["extensions"].as_array().expect("extensions array");
+    assert_eq!(exts.len(), 2);
+    assert_eq!(exts[0]["name"], "uBlock Origin");
+    assert_eq!(exts[0]["risk_flags"], json!(["webRequest", "<all_urls>"]));
+    assert_eq!(exts[1]["name"], "Bitwarden Password Manager");
+    assert_eq!(exts[1]["risk_flags"], json!([]));
+
+    // 2. With include_domains: true -> includes domain_storage summary
+    let with_domains_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 221,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_LIST_BROWSER_EXTENSIONS,
+                "arguments": { "include_domains": true }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(with_domains_resp["result"]["isError"], false);
+    let with_domains_payload: Value = serde_json::from_str(
+        with_domains_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content"),
+    )
+    .expect("valid browser extensions + domains JSON");
+    assert_eq!(with_domains_payload["include_domains"], true);
+    let domain_storage = &with_domains_payload["domain_storage"];
+    assert!(domain_storage.is_object());
+    assert_eq!(domain_storage["domain_count"], 2);
+    assert_eq!(domain_storage["allowlisted_count"], 1);
+    assert_eq!(domain_storage["suggested_login_count"], 1);
+    assert!(domain_storage["total_bytes"].as_u64().unwrap_or(0) > 0);
+    let domains = domain_storage["domains"].as_array().expect("domains array");
+    assert_eq!(domains[0]["domain"], "github.com");
+    assert_eq!(domains[0]["is_allowlisted"], true);
+    assert_eq!(domains[1]["domain"], "tracker.example.com");
+    assert_eq!(domains[1]["is_allowlisted"], false);
+
+    // 3. Invalid arguments return INVALID_PARAMS
+    for (case_id, args) in [
+        (222, json!({ "include_domains": "yes" })),
+        (223, json!({ "uninstall": true })),
+    ] {
+        let bad = rpc(
+            &backend,
+            json!({
+                "jsonrpc": "2.0",
+                "id": case_id,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL_LIST_BROWSER_EXTENSIONS,
+                    "arguments": args
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bad["error"]["code"], error_codes::INVALID_PARAMS);
+    }
 }

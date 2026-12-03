@@ -1,16 +1,19 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use broomie_cleaners::CleanItem;
 use broomie_monitor::{
     AgentReaper, AgentSignatures, AgentTreeSnapshot, ClassifierThresholds, JunkReport,
     OsTimerCommandRunner, ReapAction, ReapReport, ResourceMonitor, ResourceSnapshot,
-    SentinelStatus, SystemHealthScore, TimerStatus, build_junk_report, capture_hot_dir_snapshots,
-    compute_health_score_with_hardware, install_radar_timer, install_sentinel_service,
-    radar_timer_status, sample_hardware_health, sample_process_network_connections,
-    scan_agent_tree, sentinel_service_status, uninstall_radar_timer, uninstall_sentinel_service,
+    SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
+    SystemHealthScore, TimerStatus, apply_smart_trend_to_report, build_junk_report,
+    capture_hot_dir_snapshots, compute_health_score_with_hardware, compute_smart_trend,
+    install_radar_timer, install_sentinel_service, radar_timer_status, sample_hardware_health,
+    sample_process_network_connections, sample_smart_predictive_reports, scan_agent_tree,
+    sentinel_service_status, uninstall_radar_timer, uninstall_sentinel_service,
 };
-use broomie_storage::{AuditRecord, SentinelEventRecord, StorageDb};
+use broomie_storage::{AuditRecord, SentinelEventRecord, SmartSampleRecord, StorageDb};
 use chrono::{Duration as ChronoDuration, Utc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -548,6 +551,197 @@ impl RealCoreBackend {
         Self::emit(&events, CoreEvent::DiagnosticLogsReady(entries)).await;
         Ok(())
     }
+
+    pub(super) async fn cmd_build_sentinel_leftover_items(
+        &self,
+        event_id: i64,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let existing_storage = self.storage.clone();
+        let db_path = self.paths.broomie_telemetry_db();
+        let guard = self.guard.clone();
+        let items = tokio::task::spawn_blocking(move || -> Result<Vec<CleanItem>, BroomieError> {
+            let storage = if let Some(existing) = existing_storage {
+                Some(existing)
+            } else {
+                StorageDb::open_read_only(&db_path)?.map(Arc::new)
+            };
+            let db = storage
+                .ok_or_else(|| BroomieError::NotFound(format!("sentinel event {event_id}")))?;
+            let event = db
+                .list_sentinel_events(1_000)?
+                .into_iter()
+                .find(|ev| ev.id == Some(event_id))
+                .ok_or_else(|| BroomieError::NotFound(format!("sentinel event {event_id}")))?;
+            Ok(crate::sentinel::sentinel_record_to_clean_items(
+                &event,
+                Some(&guard),
+            ))
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("build sentinel leftovers join error: {e}")))??;
+
+        Self::emit(
+            &events,
+            CoreEvent::SentinelLeftoverItemsReady { event_id, items },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_sample_predictive_smart(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let existing_storage = self.storage.clone();
+        let db_path = self.paths.broomie_telemetry_db();
+        let read_only = self.read_only;
+
+        let (reports, trends) = tokio::task::spawn_blocking(
+            move || -> Result<(Vec<SmartPredictiveReport>, Vec<SmartTrendDelta>), BroomieError> {
+                let raw_reports = sample_smart_predictive_reports();
+                let storage = if let Some(existing) = existing_storage {
+                    Some(existing)
+                } else if read_only {
+                    StorageDb::open_read_only(&db_path)?.map(Arc::new)
+                } else {
+                    None
+                };
+                evaluate_and_persist_smart_reports(raw_reports, storage.as_deref(), !read_only)
+            },
+        )
+        .await
+        .map_err(|e| BroomieError::Other(format!("sample predictive smart join error: {e}")))??;
+
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::PredictiveSmartReady { reports, trends }).await;
+        Ok(())
+    }
+}
+
+pub(crate) fn evaluate_and_persist_smart_reports(
+    mut reports: Vec<SmartPredictiveReport>,
+    storage: Option<&StorageDb>,
+    persist: bool,
+) -> Result<(Vec<SmartPredictiveReport>, Vec<SmartTrendDelta>), BroomieError> {
+    let previous_by_device: HashMap<String, SmartPredictiveReport> = if let Some(db) = storage {
+        db.latest_smart_samples()?
+            .into_iter()
+            .map(|rec| (rec.device_id.clone(), smart_record_to_report(&rec)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    let mut trends = Vec::with_capacity(reports.len());
+    for report in &mut reports {
+        let trend = match previous_by_device.get(&report.device_id) {
+            Some(prev) => {
+                let delta = compute_smart_trend(prev, report);
+                apply_smart_trend_to_report(report, &delta);
+                delta
+            }
+            None => compute_smart_trend(report, report),
+        };
+        trends.push(trend);
+    }
+
+    if persist && let Some(db) = storage {
+        let sampled_at_ms = Utc::now().timestamp_millis();
+        for report in &reports {
+            let rec = smart_report_to_record(report, sampled_at_ms);
+            db.insert_smart_sample(&rec)?;
+        }
+    }
+
+    Ok((reports, trends))
+}
+
+fn smart_protocol_str(proto: SmartProtocol) -> &'static str {
+    match proto {
+        SmartProtocol::Nvme => "nvme",
+        SmartProtocol::Sata => "sata",
+        SmartProtocol::Sas => "sas",
+        SmartProtocol::Unknown => "unknown",
+    }
+}
+
+fn smart_protocol_from_str(s: &str) -> SmartProtocol {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "nvme" => SmartProtocol::Nvme,
+        "sata" | "ata" => SmartProtocol::Sata,
+        "sas" => SmartProtocol::Sas,
+        _ => SmartProtocol::Unknown,
+    }
+}
+
+fn smart_grade_str(grade: SmartHealthGrade) -> &'static str {
+    match grade {
+        SmartHealthGrade::Healthy => "healthy",
+        SmartHealthGrade::Warning => "warning",
+        SmartHealthGrade::Failing => "failing",
+        SmartHealthGrade::Unknown => "unknown",
+    }
+}
+
+fn smart_grade_from_str(s: &str) -> SmartHealthGrade {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "healthy" => SmartHealthGrade::Healthy,
+        "warning" => SmartHealthGrade::Warning,
+        "failing" => SmartHealthGrade::Failing,
+        _ => SmartHealthGrade::Unknown,
+    }
+}
+
+fn smart_record_to_report(rec: &SmartSampleRecord) -> SmartPredictiveReport {
+    let grade = smart_grade_from_str(&rec.grade);
+    let reasons: Vec<String> = serde_json::from_str(&rec.reasons_json).unwrap_or_default();
+    SmartPredictiveReport {
+        device_id: rec.device_id.clone(),
+        model: rec.model.clone(),
+        protocol: smart_protocol_from_str(&rec.protocol),
+        grade,
+        temperature_c: rec.temperature_c,
+        wear_percent: rec.wear_percent,
+        reallocated_sectors: rec.reallocated_sectors,
+        reported_uncorrect: rec.reported_uncorrect,
+        command_timeouts: rec.command_timeouts,
+        pending_sectors: rec.pending_sectors,
+        uncorrectable_sectors: rec.uncorrectable_sectors,
+        nvme_critical_warning: rec.nvme_critical_warning,
+        nvme_available_spare: rec.nvme_available_spare,
+        nvme_media_errors: rec.nvme_media_errors,
+        reasons,
+        recommend_image_first: grade == SmartHealthGrade::Failing,
+    }
+}
+
+fn smart_report_to_record(report: &SmartPredictiveReport, sampled_at_ms: i64) -> SmartSampleRecord {
+    SmartSampleRecord {
+        id: None,
+        device_id: report.device_id.clone(),
+        model: report.model.clone(),
+        protocol: smart_protocol_str(report.protocol).to_string(),
+        sampled_at_ms,
+        grade: smart_grade_str(report.grade).to_string(),
+        temperature_c: report.temperature_c,
+        wear_percent: report.wear_percent,
+        reallocated_sectors: report.reallocated_sectors,
+        pending_sectors: report.pending_sectors,
+        uncorrectable_sectors: report.uncorrectable_sectors,
+        command_timeouts: report.command_timeouts,
+        reported_uncorrect: report.reported_uncorrect,
+        nvme_critical_warning: report.nvme_critical_warning,
+        nvme_available_spare: report.nvme_available_spare,
+        nvme_media_errors: report.nvme_media_errors,
+        reasons_json: serde_json::to_string(&report.reasons).unwrap_or_else(|_| "[]".to_string()),
+    }
 }
 
 pub(super) fn safe_since_timestamp(since_hours: i64) -> chrono::DateTime<Utc> {
@@ -555,4 +749,80 @@ pub(super) fn safe_since_timestamp(since_hours: i64) -> chrono::DateTime<Utc> {
     let delta =
         ChronoDuration::try_hours(clamped).unwrap_or_else(|| ChronoDuration::days(365 * 100));
     Utc::now() - delta
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluate_and_persist_smart_reports_tracks_trends_and_persists_v5_samples() {
+        let db = StorageDb::open_in_memory().expect("in-memory db");
+
+        let baseline = SmartPredictiveReport {
+            device_id: "/dev/sda".to_string(),
+            model: "Test HDD".to_string(),
+            protocol: SmartProtocol::Sata,
+            grade: SmartHealthGrade::Healthy,
+            temperature_c: Some(36),
+            wear_percent: None,
+            reallocated_sectors: Some(0),
+            reported_uncorrect: Some(0),
+            command_timeouts: Some(0),
+            pending_sectors: Some(0),
+            uncorrectable_sectors: Some(0),
+            nvme_critical_warning: None,
+            nvme_available_spare: None,
+            nvme_media_errors: None,
+            reasons: Vec::new(),
+            recommend_image_first: false,
+        };
+
+        // First sample persists baseline with stable trend
+        let (rep1, tr1) = evaluate_and_persist_smart_reports(vec![baseline], Some(&db), true)
+            .expect("first sample succeeds");
+        assert_eq!(rep1[0].grade, SmartHealthGrade::Healthy);
+        assert!(!tr1[0].worsening);
+        assert_eq!(
+            db.list_smart_samples("/dev/sda", 10).expect("list").len(),
+            1
+        );
+
+        // Second sample with higher reallocated_sectors triggers worsening trend & Warning grade,
+        // and read-only (`persist = false`) does NOT write a second row.
+        let degraded = SmartPredictiveReport {
+            device_id: "/dev/sda".to_string(),
+            model: "Test HDD".to_string(),
+            protocol: SmartProtocol::Sata,
+            grade: SmartHealthGrade::Healthy,
+            reallocated_sectors: Some(3),
+            ..SmartPredictiveReport::default()
+        };
+        let (rep2, tr2) = evaluate_and_persist_smart_reports(vec![degraded], Some(&db), false)
+            .expect("read-only trend eval succeeds");
+        assert!(tr2[0].worsening);
+        assert_eq!(tr2[0].reallocated_delta, 3);
+        assert_eq!(rep2[0].grade, SmartHealthGrade::Warning);
+        assert_eq!(
+            db.list_smart_samples("/dev/sda", 10).expect("list").len(),
+            1
+        );
+
+        // Persist = true writes the second row
+        let degraded_rw = SmartPredictiveReport {
+            device_id: "/dev/sda".to_string(),
+            model: "Test HDD".to_string(),
+            protocol: SmartProtocol::Sata,
+            grade: SmartHealthGrade::Healthy,
+            reallocated_sectors: Some(3),
+            ..SmartPredictiveReport::default()
+        };
+        let (_, _) = evaluate_and_persist_smart_reports(vec![degraded_rw], Some(&db), true)
+            .expect("rw persist succeeds");
+        assert_eq!(
+            db.list_smart_samples("/dev/sda", 10).expect("list").len(),
+            2
+        );
+    }
 }

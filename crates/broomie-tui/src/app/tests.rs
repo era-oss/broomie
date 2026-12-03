@@ -242,6 +242,53 @@ async fn task_kind_does_not_alias_distinct_commands_or_cancel_siblings() {
         },
         CoreCommand::FindAppRemnants { app_filter: None },
         CoreCommand::ListInstalledApps,
+        CoreCommand::ScanCloudStorage,
+        CoreCommand::DeduplicateGroupZeroLoss {
+            keep: PathBuf::from("/tmp/keep"),
+            targets: vec![PathBuf::from("/tmp/dup")],
+            action: broomie_core::analyzer::DedupeAction::Reflink,
+            dry_run: true,
+        },
+        CoreCommand::SaveDiskSnapshot {
+            root: PathBuf::from("/tmp"),
+            label: None,
+            max_depth: Some(2),
+        },
+        CoreCommand::ListDiskSnapshots {
+            root: None,
+            limit: 10,
+        },
+        CoreCommand::DiffDiskSnapshots {
+            before_id: "s1".to_string(),
+            after_id: None,
+            root: None,
+            max_entries: 10,
+        },
+        CoreCommand::DeleteDiskSnapshot {
+            id: "s1".to_string(),
+        },
+        CoreCommand::ExportDiskSnapshotNcdu {
+            snapshot_id: None,
+            root: Some(PathBuf::from("/tmp")),
+            out_path: PathBuf::from("/tmp/out.ncdu.json"),
+        },
+        CoreCommand::ScanAppFactoryReset {
+            app: Box::new(broomie_core::analyzer::InstalledApp {
+                name: "TestApp".to_string(),
+                identifier: "com.test.app".to_string(),
+                version: None,
+                source: broomie_core::analyzer::AppSource::Pacman,
+                install_path: None,
+                estimated_size_bytes: None,
+            }),
+        },
+        CoreCommand::ScanForcedUninstall {
+            target: PathBuf::from("/tmp/TestApp.app"),
+        },
+        CoreCommand::BuildSentinelLeftoverItems { event_id: 1 },
+        CoreCommand::InspectBrowserDomainStorage,
+        CoreCommand::ListBrowserExtensions,
+        CoreCommand::SamplePredictiveSmart,
     ];
 
     // Verify pairwise distinct TaskKinds for all of the above

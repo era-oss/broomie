@@ -7,6 +7,7 @@ use broomie_core::analyzer::{
     DiskTreeNode, LargeFileEntry, MediaKind, TreemapRect, compute_squarified_treemap,
 };
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+use broomie_core::storage::DiskSnapshotSummary;
 use broomie_core::{
     DeletionMode, clean_item_from_duplicate_path, clean_item_from_hygiene_path,
     clean_item_from_large_file,
@@ -578,6 +579,44 @@ impl GuiState {
                 self.selected_media_paths.remove(&keep_item.path);
             }
         }
+    }
+
+    /// Collects `(keep, targets, file_size)` groups from selected exact duplicates for zero-loss deduplication.
+    pub fn selected_zero_loss_dedupe_groups(&self) -> Vec<(PathBuf, Vec<PathBuf>, u64)> {
+        let Some(report) = &self.duplicates else {
+            return Vec::new();
+        };
+        let mut groups = Vec::new();
+        for group in &report.groups {
+            let Some(keep) = group
+                .paths
+                .iter()
+                .find(|p| !self.selected_dupe_paths.contains(*p))
+                .or_else(|| group.paths.first())
+            else {
+                continue;
+            };
+            let targets: Vec<PathBuf> = group
+                .paths
+                .iter()
+                .filter(|p| *p != keep && self.selected_dupe_paths.contains(*p))
+                .cloned()
+                .collect();
+            if !targets.is_empty() {
+                groups.push((keep.clone(), targets, group.file_size));
+            }
+        }
+        groups
+    }
+
+    /// Returns the currently selected persisted [`DiskSnapshotSummary`], falling back to the latest snapshot.
+    pub fn selected_disk_snapshot(&self) -> Option<&DiskSnapshotSummary> {
+        if let Some(id) = &self.selected_disk_snapshot_id
+            && let Some(found) = self.disk_snapshots.iter().find(|s| &s.id == id)
+        {
+            return Some(found);
+        }
+        self.disk_snapshots.first()
     }
 }
 

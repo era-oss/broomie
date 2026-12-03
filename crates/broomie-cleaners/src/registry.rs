@@ -8,6 +8,7 @@ use broomie_platform::{
 use tokio_util::sync::CancellationToken;
 
 use crate::browser::ServiceWorkerCacheCleaner;
+use crate::cloud::CloudDehydrationCleaner;
 use crate::dev::{
     AiDevCleaner, DockerDevCleaner, GoDevCleaner, HomeProjectScanner, JvmMobileDevCleaner,
     MiseDevCleaner, NodeDevCleaner, OtherLangsDevCleaner, PythonDevCleaner, RustDevCleaner,
@@ -52,6 +53,7 @@ impl CleanerRegistry {
         registry.register(Arc::new(CommonSystemCleaner));
         registry.register(Arc::new(InstallerCleaner));
         registry.register(Arc::new(MailAttachmentsCleaner));
+        registry.register(Arc::new(CloudDehydrationCleaner::new()));
         #[cfg(target_os = "linux")]
         registry.register(Arc::new(LinuxSystemCleaner));
         #[cfg(target_os = "macos")]

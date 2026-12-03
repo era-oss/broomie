@@ -31,11 +31,13 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         tr(state.language, "radar.sub_writers"),
         tr(state.language, "radar.sub_growth"),
         tr(state.language, "radar.sub_audit"),
+        tr(state.language, "key.sentinel"),
     ];
     let active_idx = match state.radar_subview {
         RadarSubView::Writers => 0,
         RadarSubView::Growth => 1,
         RadarSubView::Audit => 2,
+        RadarSubView::Sentinel => 3,
     };
 
     let term_w = state.last_terminal_width.max(area.width);
@@ -76,6 +78,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         RadarSubView::Writers => render_writers(frame, rows[1], state),
         RadarSubView::Growth => render_growth(frame, rows[1], state),
         RadarSubView::Audit => render_audit(frame, rows[1], state),
+        RadarSubView::Sentinel => render_sentinel(frame, rows[1], state),
     }
 }
 
@@ -902,6 +905,288 @@ fn render_audit_inspector(
     } else {
         lines.push(Line::from(Span::styled(
             tr(state.language, "radar.empty_audit"),
+            palette.muted_style(),
+        )));
+    }
+
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn render_sentinel(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let (split_inspector, compact_inspector) = should_show_inspector(area, state);
+    if compact_inspector {
+        state.list_body_area = Rect::default();
+        render_sentinel_inspector(frame, area, state, true);
+        return;
+    }
+
+    if split_inspector {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(area);
+        render_sentinel_master(frame, cols[0], state);
+        render_sentinel_inspector(frame, cols[1], state, false);
+    } else {
+        render_sentinel_master(frame, area, state);
+    }
+}
+
+fn render_sentinel_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_count = state.sentinel_events.len();
+    let events = state.filtered_sentinel_events();
+    let row_count = events.len();
+
+    let rows: Vec<Row<'_>> = events
+        .iter()
+        .map(|ev| {
+            let status_cell = if ev.acknowledged {
+                Cell::from(Span::styled("Ack", palette.muted_style()))
+            } else {
+                Cell::from(Span::styled(
+                    "New",
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            };
+            Row::new(vec![
+                Cell::from(ev.app_name.clone()),
+                Cell::from(ev.remnant_count.to_string()),
+                Cell::from(format_bytes(ev.remnant_bytes)),
+                status_cell,
+                Cell::from(ev.trigger_path.clone()),
+            ])
+        })
+        .collect();
+    drop(events);
+
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(
+                " {} ({row_count}) ",
+                tr(state.language, "tools.sentinel_title")
+            ),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let table_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            row_count,
+            total_count,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if row_count == 0 {
+        state.list_body_area = Rect::default();
+        state.radar_sentinel_table_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "tools.sentinel_events_empty"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            table_area,
+        );
+        return;
+    }
+
+    state.list_body_area = Rect::new(
+        table_area.x,
+        table_area.y.saturating_add(1),
+        table_area.width,
+        table_area.height.saturating_sub(1),
+    );
+    let selected_idx = state.radar_selected.min(row_count - 1);
+    let mut table_state = std::mem::take(&mut state.radar_sentinel_table_state);
+    table_state.select(Some(selected_idx));
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(16),
+            Constraint::Length(9),
+            Constraint::Length(11),
+            Constraint::Length(6),
+            Constraint::Min(16),
+        ],
+    )
+    .header(
+        Row::new(vec![
+            tr(state.language, "tools.col_app"),
+            tr(state.language, "tools.sentinel_remnants_unit"),
+            tr(state.language, "radar.col_size"),
+            tr(state.language, "tools.col_state"),
+            tr(state.language, "radar.col_path"),
+        ])
+        .style(palette.title_style()),
+    )
+    .row_highlight_style(palette.highlight_style())
+    .highlight_symbol("▶ ");
+    frame.render_stateful_widget(table, table_area, &mut table_state);
+    state.radar_sentinel_table_state = table_state;
+}
+
+fn render_sentinel_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(state.language, "radar.inspector_title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    lines.push(Line::from(Span::styled(
+        format!(" {} ", tr(state.language, "tools.sentinel_readonly")),
+        palette.pill_secondary_style(),
+    )));
+    if let Some(status) = &state.sentinel_status {
+        let (status_lbl, status_style) = if status.service_installed {
+            (
+                tr(state.language, "tools.sentinel_installed"),
+                Style::default()
+                    .fg(palette.success)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (
+                tr(state.language, "tools.sentinel_off"),
+                palette.muted_style(),
+            )
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("[{status_lbl}] "), status_style),
+            Span::styled(status.backend.clone(), Style::default().fg(palette.accent)),
+        ]));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} {}",
+                status.watch_paths.len(),
+                tr(state.language, "tools.sentinel_watched")
+            ),
+            palette.muted_style(),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        tr(state.language, "tools.sentinel_toggle_hint"),
+        Style::default().fg(palette.info),
+    )));
+    lines.push(Line::from(""));
+
+    let events = state.filtered_sentinel_events();
+    if let Some(ev) = events.get(state.radar_selected.min(events.len().saturating_sub(1))) {
+        lines.extend([
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "tools.col_app")),
+                    palette.muted_style(),
+                ),
+                Span::styled(
+                    ev.app_name.clone(),
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "tools.sentinel_remnants_unit")),
+                    palette.muted_style(),
+                ),
+                Span::styled(
+                    format!("{} ({})", ev.remnant_count, format_bytes(ev.remnant_bytes)),
+                    Style::default().fg(palette.warning),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.field_timestamp")),
+                    palette.muted_style(),
+                ),
+                Span::raw(ev.captured_at.format("%Y-%m-%d %H:%M UTC").to_string()),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.field_full_path")),
+                    palette.muted_style(),
+                ),
+                Span::raw(ev.trigger_path.clone()),
+            ]),
+            Line::from(""),
+            Line::from(Span::styled(
+                format!(
+                    "[x / c / Enter] {}",
+                    tr(state.language, "apps.sentinel_clean_leftovers")
+                ),
+                Style::default()
+                    .fg(palette.success)
+                    .add_modifier(Modifier::BOLD),
+            )),
+        ]);
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "tools.sentinel_events_empty"),
             palette.muted_style(),
         )));
     }

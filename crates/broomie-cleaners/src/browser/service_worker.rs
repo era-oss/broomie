@@ -135,7 +135,7 @@ pub fn is_protected_sw_origin(origin_hint: &str) -> bool {
         .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
 }
 
-fn extract_origin_host(origin_hint: &str) -> String {
+pub(crate) fn extract_origin_host(origin_hint: &str) -> String {
     let trimmed = origin_hint.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -171,7 +171,7 @@ fn strip_trailing_port_suffix(authority: &str) -> &str {
     authority
 }
 
-fn collect_origin_hints(origin_dir: &Path) -> Vec<String> {
+pub(crate) fn collect_origin_hints(origin_dir: &Path) -> Vec<String> {
     let mut hints = Vec::new();
     if let Some(name) = origin_dir.file_name() {
         hints.push(name.to_string_lossy().into_owned());

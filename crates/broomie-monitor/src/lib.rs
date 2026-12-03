@@ -16,12 +16,16 @@ pub use agents::{
 };
 pub use error::MonitorError;
 pub use hardware::{
-    BatteryHealth, DiskSmartHealth, HardwareHealthSnapshot, parse_linux_battery_values,
-    parse_macos_ioreg_battery, parse_nvme_smart_json, parse_smartctl_json, sample_hardware_health,
+    BatteryHealth, DiskSmartHealth, HardwareHealthSnapshot, SmartHealthGrade,
+    SmartPredictiveReport, SmartProtocol, SmartTrendDelta, apply_smart_trend_to_report,
+    compute_smart_trend, grade_smart_report, parse_linux_battery_values, parse_macos_ioreg_battery,
+    parse_nvme_smart_json, parse_smartctl_json, parse_smartctl_predictive_json,
+    sample_hardware_health, sample_smart_predictive_reports,
 };
 pub use health::{
-    HealthFactor, HealthGrade, SystemHealthScore, compute_health_score,
-    compute_health_score_with_hardware,
+    HealthFactor, HealthGrade, SystemHealthScore, apply_smart_predictive_reports,
+    compute_health_score, compute_health_score_with_hardware,
+    compute_health_score_with_smart_reports,
 };
 pub use junk_radar::{
     IoTracker, JunkReport, OsTimerCommandRunner, TimerCommandRunner, TimerStatus,

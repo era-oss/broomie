@@ -1,25 +1,22 @@
 //! Core data transfer objects and error types for `broomie-recovery`.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 /// Errors returned by `broomie-recovery` operations.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum RecoveryError {
     /// Underlying filesystem or device I/O error.
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 
     /// Platform abstraction error from `broomie-platform`.
-    #[error("platform error: {0}")]
-    Platform(#[from] broomie_platform::PlatformError),
+    Platform(broomie_platform::PlatformError),
 
     /// Permission denied when opening a raw block device or protected directory.
-    #[error("permission denied opening {path}: {hint}")]
     PermissionDenied {
         /// Path that failed to open.
         path: PathBuf,
@@ -28,7 +25,6 @@ pub enum RecoveryError {
     },
 
     /// Destination path resides on the same backing physical volume as the scan source.
-    #[error("refused destination {dest} on same physical drive as source {source_path}: {reason}")]
     SameDriveDestination {
         /// Recovery source path.
         source_path: PathBuf,
@@ -39,7 +35,6 @@ pub enum RecoveryError {
     },
 
     /// Destination backing drive could not be verified and explicit override was not set.
-    #[error("cannot prove destination {dest} is separate from source {source_path}: {reason}")]
     UnknownDestination {
         /// Recovery source path.
         source_path: PathBuf,
@@ -50,7 +45,6 @@ pub enum RecoveryError {
     },
 
     /// Target restore or export path failed safety validation.
-    #[error("unsafe target path {path}: {reason}")]
     UnsafeTargetPath {
         /// Rejected path.
         path: PathBuf,
@@ -59,11 +53,9 @@ pub enum RecoveryError {
     },
 
     /// Path traversal or null-byte injection detected in untrusted metadata.
-    #[error("path traversal rejected: {0}")]
     PathTraversal(String),
 
     /// Source volume is encrypted and must be unlocked before raw/metadata recovery.
-    #[error("encrypted volume ({provider}) cannot be scanned directly: {hint}")]
     EncryptedVolume {
         /// Detected encryption provider (`LUKS`, `BitLocker`, `FileVault`, etc.).
         provider: String,
@@ -72,27 +64,21 @@ pub enum RecoveryError {
     },
 
     /// Filesystem is recognized as unsupported for metadata/unused-space scanning.
-    #[error("unsupported filesystem for unused-space recovery: {0}")]
     UnsupportedFilesystem(String),
 
     /// Disk image `.map` file is invalid or incompatible with source/image.
-    #[error("invalid disk image map: {0}")]
     InvalidImageMap(String),
 
     /// Operation was cancelled via `CancellationToken`.
-    #[error("recovery operation cancelled")]
     Cancelled,
 
     /// Requested item, snapshot, or path was not found.
-    #[error("not found: {0}")]
     NotFound(String),
 
     /// Corrupt or malformed binary format in metadata, partition table, or container.
-    #[error("invalid format: {0}")]
     InvalidFormat(String),
 
     /// Insufficient free space on the destination volume.
-    #[error("insufficient free space: need {required} bytes, only {available} bytes available")]
     InsufficientSpace {
         /// Required byte count.
         required: u64,
@@ -100,9 +86,127 @@ pub enum RecoveryError {
         available: u64,
     },
 
+    /// Source drive is reporting critical S.M.A.R.T. failure indicators; direct scanning is blocked.
+    FailingDriveBlocked {
+        /// Source path that triggered the S.M.A.R.T. safety gate.
+        source: PathBuf,
+        /// Critical S.M.A.R.T. failure indicators.
+        reasons: Vec<String>,
+    },
+
     /// JSON serialization/deserialization error.
-    #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for RecoveryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "I/O error: {err}"),
+            Self::Platform(err) => write!(f, "platform error: {err}"),
+            Self::PermissionDenied { path, hint } => {
+                write!(f, "permission denied opening {}: {hint}", path.display())
+            }
+            Self::SameDriveDestination {
+                source_path,
+                dest,
+                reason,
+            } => write!(
+                f,
+                "refused destination {} on same physical drive as source {}: {reason}",
+                dest.display(),
+                source_path.display()
+            ),
+            Self::UnknownDestination {
+                source_path,
+                dest,
+                reason,
+            } => write!(
+                f,
+                "cannot prove destination {} is separate from source {}: {reason}",
+                dest.display(),
+                source_path.display()
+            ),
+            Self::UnsafeTargetPath { path, reason } => {
+                write!(f, "unsafe target path {}: {reason}", path.display())
+            }
+            Self::PathTraversal(msg) => write!(f, "path traversal rejected: {msg}"),
+            Self::EncryptedVolume { provider, hint } => {
+                write!(
+                    f,
+                    "encrypted volume ({provider}) cannot be scanned directly: {hint}"
+                )
+            }
+            Self::UnsupportedFilesystem(fs) => {
+                write!(f, "unsupported filesystem for unused-space recovery: {fs}")
+            }
+            Self::InvalidImageMap(msg) => write!(f, "invalid disk image map: {msg}"),
+            Self::Cancelled => write!(f, "recovery operation cancelled"),
+            Self::NotFound(msg) => write!(f, "not found: {msg}"),
+            Self::InvalidFormat(msg) => write!(f, "invalid format: {msg}"),
+            Self::InsufficientSpace {
+                required,
+                available,
+            } => write!(
+                f,
+                "insufficient free space: need {required} bytes, only {available} bytes available"
+            ),
+            Self::FailingDriveBlocked { source, reasons } => write!(
+                f,
+                "refused recovery scan on failing drive {} ({}): create a byte-to-byte disk image (.img) first or pass --allow-failing-drive to override",
+                source.display(),
+                reasons.join("; ")
+            ),
+            Self::Json(err) => write!(f, "JSON error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for RecoveryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Platform(err) => Some(err),
+            Self::Json(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for RecoveryError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<broomie_platform::PlatformError> for RecoveryError {
+    fn from(err: broomie_platform::PlatformError) -> Self {
+        Self::Platform(err)
+    }
+}
+
+impl From<serde_json::Error> for RecoveryError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Json(err)
+    }
+}
+
+/// Layer-1 S.M.A.R.T. health status used to gate recovery scans on failing drives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DriveSmartStatus {
+    /// Drive S.M.A.R.T. telemetry is healthy (or the source is an exempted `.img` file).
+    Healthy,
+    /// Drive has non-critical S.M.A.R.T. warnings; scanning is allowed with caution.
+    Warning {
+        /// Human-readable warning reasons.
+        reasons: Vec<String>,
+    },
+    /// Drive exhibits Backblaze/Scrutiny critical failure indicators; direct scanning is blocked.
+    Failing {
+        /// Human-readable failure indicators.
+        reasons: Vec<String>,
+    },
+    /// S.M.A.R.T. telemetry is unavailable on this host/device.
+    Unavailable,
 }
 
 /// Recovery tier classification (1 = highest reliability/unprivileged, 4 = deep raw carving).

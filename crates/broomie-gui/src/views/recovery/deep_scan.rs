@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use broomie_core::Language;
+use broomie_core::monitor::SmartHealthGrade;
 use broomie_core::recovery::{
     DestinationCheck, PreviewKind, Recoverability, ScanMode, ValidationLevel,
 };
@@ -14,8 +15,8 @@ use rune_kit::{
 use super::{recoverability_badge, safety_banner};
 use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
 use crate::state::{
-    ALL_MEDIA_CATEGORIES, FilePickTarget, FolderPickTarget, GuiAction, GuiState, RecoveryViewMode,
-    format_bytes, media_category_label,
+    ALL_MEDIA_CATEGORIES, FilePickTarget, FolderPickTarget, GuiAction, GuiState, RecoverySubTab,
+    RecoveryViewMode, format_bytes, media_category_label,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -88,6 +89,14 @@ pub(super) fn render_deep_scan<S: GuiHost>(
         );
 
     let mut source_col = col().w_full().gap(8.0).child(drive_row);
+    let smart_match = rec.matching_smart_report(
+        &state.predictive_smart_reports,
+        &state.predictive_smart_trends,
+    );
+    let is_smart_failing = smart_match
+        .is_some_and(|(r, _)| r.grade == SmartHealthGrade::Failing || r.recommend_image_first);
+    let smart_blocked = is_smart_failing && !rec.allow_failing_drive;
+
     if let Some(src) = &rec.selected_source_path {
         source_col = source_col.child(kv_row(
             theme,
@@ -95,6 +104,118 @@ pub(super) fn render_deep_scan<S: GuiHost>(
             src.display().to_string(),
             true,
         ));
+    }
+
+    if let Some((rep, trend_opt)) = smart_match {
+        let (grade_lbl, role) = match rep.grade {
+            SmartHealthGrade::Healthy => (tr(lang, "smart.healthy"), k.c.success),
+            SmartHealthGrade::Warning => (tr(lang, "smart.warning"), k.c.warning),
+            SmartHealthGrade::Failing => (tr(lang, "smart.failing"), k.c.danger),
+            SmartHealthGrade::Unknown => (tr(lang, "monitor.smart_unknown"), k.c.info),
+        };
+        let mut smart_row = row()
+            .key("recovery-smart-status-row")
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                status_pill(
+                    theme,
+                    format!("{}: {grade_lbl}", tr(lang, "smart.title")),
+                    role.fg,
+                    role.bg,
+                    role.border,
+                )
+                .key("recovery-smart-badge"),
+            );
+        if let Some(temp) = rep.temperature_c {
+            smart_row = smart_row.child(neutral_badge(theme, format!("{temp}°C")));
+        }
+        if let Some(trend) = trend_opt
+            && trend.worsening
+        {
+            smart_row = smart_row.child(
+                status_pill(
+                    theme,
+                    &trend.summary,
+                    k.c.danger.fg,
+                    k.c.danger.bg,
+                    k.c.danger.border,
+                )
+                .key("recovery-smart-worsening-badge"),
+            );
+        }
+        source_col = source_col.child(smart_row);
+
+        if is_smart_failing {
+            let reason_suffix = if rep.reasons.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", rep.reasons.join("; "))
+            };
+            source_col = source_col.child(safety_banner(
+                theme,
+                "recovery-warn-smart-failing",
+                format!("{}{reason_suffix}", tr(lang, "smart.gate_blocked")),
+                true,
+            ));
+            let mut cta_row = row()
+                .key("recovery-smart-failing-actions")
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    Button::new(tr(lang, "smart.image_first_cta"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetRecoverySubTab(RecoverySubTab::Imaging));
+                        })
+                        .build(k)
+                        .key("recovery-image-first-btn"),
+                );
+            if rec.allow_failing_drive {
+                cta_row = cta_row
+                    .child(status_pill(
+                        theme,
+                        tr(lang, "smart.override_failing"),
+                        k.c.danger.fg,
+                        k.c.danger.bg,
+                        k.c.danger.border,
+                    ))
+                    .child(
+                        Button::new(tr(lang, "modal.btn_cancel"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SetRecoveryAllowFailingDrive(false));
+                            })
+                            .build(k)
+                            .key("recovery-override-failing-btn"),
+                    );
+            } else {
+                cta_row = cta_row.child(
+                    Button::new(tr(lang, "smart.override_failing"))
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RequestOverrideFailingDrive);
+                        })
+                        .build(k)
+                        .key("recovery-override-failing-btn"),
+                );
+            }
+            source_col = source_col.child(cta_row);
+        } else if rep.grade == SmartHealthGrade::Warning && !rep.reasons.is_empty() {
+            source_col = source_col.child(safety_banner(
+                theme,
+                "recovery-warn-smart-warning",
+                format!("{}: {}", tr(lang, "smart.warning"), rep.reasons.join("; ")),
+                false,
+            ));
+        }
     }
 
     // Automatic Safety Banners driven from active_drive() / inspection
@@ -203,7 +324,12 @@ pub(super) fn render_deep_scan<S: GuiHost>(
             Button::new(tr(lang, "recovery.scan.start"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .disabled(rec.selected_source_path.is_none() || rec.scanning || locked_encrypted)
+                .disabled(
+                    rec.selected_source_path.is_none()
+                        || rec.scanning
+                        || locked_encrypted
+                        || smart_blocked,
+                )
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::StartRecoveryScan);
                 })
@@ -217,6 +343,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                 .disabled(
                     rec.selected_source_path.is_none()
                         || locked_encrypted
+                        || smart_blocked
                         || !matches!(
                             state.runtime_info.mode,
                             broomie_core::BackendMode::Daemon { .. }

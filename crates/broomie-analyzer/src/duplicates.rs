@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AnalyzerError;
+pub use crate::reflink::{
+    DedupeAction, ZeroLossDedupeItemResult, ZeroLossDedupeReport, deduplicate_group_zero_loss,
+};
 
 const PREFIX_HASH_BYTES: usize = 4096;
 const FULL_HASH_BUF_BYTES: usize = 65536;
@@ -106,6 +109,12 @@ fn hash_prefix(
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
     }
+    if broomie_platform::is_cloud_placeholder(path) {
+        return Err(AnalyzerError::Unsupported(format!(
+            "skipping cloud-only placeholder '{}'",
+            path.display()
+        )));
+    }
     let mut file = File::open(path)?;
     if let Ok(meta) = file.metadata()
         && meta.len() != expected_size
@@ -129,6 +138,12 @@ fn hash_prefix(
 fn hash_full(path: &Path, cancel: &CancellationToken) -> Result<blake3::Hash, AnalyzerError> {
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
+    }
+    if broomie_platform::is_cloud_placeholder(path) {
+        return Err(AnalyzerError::Unsupported(format!(
+            "skipping cloud-only placeholder '{}'",
+            path.display()
+        )));
     }
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
@@ -215,6 +230,11 @@ pub fn find_duplicates(
             }
         };
 
+        if broomie_platform::is_cloud_placeholder_metadata(&meta) {
+            tracing::debug!(path = %entry.path().display(), "skipping cloud-only placeholder during duplicate scan");
+            continue;
+        }
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -292,6 +312,8 @@ pub fn find_duplicates(
             }
         }
     }
+
+    crate::reflink::sort_candidates_by_physical_extent(&mut full_candidates);
 
     let full_results: Vec<Option<(u64, blake3::Hash, PathBuf)>> = full_candidates
         .into_par_iter()

@@ -1,6 +1,6 @@
 id = "browser.zen"
 name = "Zen Browser Caches"
-description = "Zen Browser cache2 and startupCache"
+description = "Zen Browser cache2, startupCache, and pending crash reports"
 category = "Browser"
 risk = "Safe"
 os = ["linux", "macos", "windows"]
@@ -10,8 +10,25 @@ process_names = ["zen", "zen-bin", "zen-browser", "zen.exe", "Zen Browser"]
 label = "Zen Browser Cache2"
 paths = [
   "$XDG_CACHE_HOME/zen/*/cache2",
+  "$XDG_CACHE_HOME/zen/*/startupCache",
   "$HOME/.zen/*/startupCache",
+  "$HOME/.var/app/app.zen_browser.zen/cache/zen/*/cache2",
   "~/Library/Caches/zen/Profiles/*/cache2",
+  "~/Library/Caches/zen/Profiles/*/startupCache",
+  "~/Library/Caches/Zen/Profiles/*/cache2",
+  "~/Library/Caches/Zen/Profiles/*/startupCache",
   "%LOCALAPPDATA%/zen/Profiles/*/cache2",
+  "%LOCALAPPDATA%/zen/Profiles/*/startupCache",
+  "%LOCALAPPDATA%/Zen Browser/Profiles/*/cache2",
+  "%LOCALAPPDATA%/Zen Browser/Profiles/*/startupCache",
+]
+risk = "Safe"
+
+[[targets]]
+label = "Zen Browser Crash Reports"
+paths = [
+  "$HOME/.zen/Crash Reports/pending",
+  "~/Library/Application Support/zen/Crash Reports/pending",
+  "%APPDATA%/zen/Crash Reports/pending",
 ]
 risk = "Safe"

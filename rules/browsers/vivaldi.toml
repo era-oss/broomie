@@ -1,0 +1,22 @@
+id = "browser.vivaldi"
+name = "Vivaldi Caches"
+description = "Vivaldi browser HTTP cache, code cache, and GPU shader cache"
+category = "Browser"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["vivaldi", "vivaldi-bin", "vivaldi.exe", "Vivaldi"]
+
+[[targets]]
+label = "Vivaldi Cache"
+paths = [
+  "$XDG_CACHE_HOME/vivaldi/*/Cache",
+  "$XDG_CACHE_HOME/vivaldi/*/Code Cache",
+  "$XDG_CONFIG_HOME/vivaldi/*/GPUCache",
+  "~/Library/Caches/Vivaldi/*/Cache",
+  "~/Library/Caches/Vivaldi/*/Code Cache",
+  "~/Library/Application Support/Vivaldi/*/GPUCache",
+  "%LOCALAPPDATA%/Vivaldi/User Data/*/Cache",
+  "%LOCALAPPDATA%/Vivaldi/User Data/*/Code Cache",
+  "%LOCALAPPDATA%/Vivaldi/User Data/*/GPUCache",
+]
+risk = "Safe"

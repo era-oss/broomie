@@ -13,6 +13,7 @@ const QUICKLOOK_THRESHOLD_BYTES: u64 = 200 * 1024 * 1024;
 const MACOS_QUARANTINE_THRESHOLD_BYTES: u64 = 50 * 1024 * 1024;
 const MACOS_NOTIFICATION_THRESHOLD_BYTES: u64 = 50 * 1024 * 1024;
 const MACOS_COREDUET_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
+const LSREGISTER_PATH: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 
 /// Parses `defaults read ...` boolean output on macOS (`1`/`true`/`yes` vs `0`/`false`/`no`).
 pub fn parse_defaults_bool(output: &str) -> Option<bool> {
@@ -639,5 +640,198 @@ impl OptimizationRule for MacosSystemDbsPruneRule {
             },
             reversible: false,
         }]
+    }
+}
+
+/// Builds the `macos.launchservices_rebuild` safe macOS maintenance recommendation.
+pub fn build_macos_launchservices_rebuild_recommendation(
+    lsregister_path: &Path,
+) -> OptimizationRecommendation {
+    OptimizationRecommendation {
+        id: "macos.launchservices_rebuild".to_string(),
+        title: "Rebuild macOS LaunchServices Database".to_string(),
+        category: OptimizationCategory::System,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: "Over time macOS LaunchServices accumulates duplicate 'Open With' entries and stale app handler associations from removed or updated apps.".to_string(),
+            evidence: vec![format!("lsregister binary available at {}", lsregister_path.display())],
+            why_it_matters: "Rebuilding the LaunchServices registry eliminates duplicate Finder 'Open With' menu items and fixes broken default app associations.".to_string(),
+            expected_outcome: "Runs `lsregister -kill -r -domain local -domain system -domain user` to rebuild a clean LaunchServices database.".to_string(),
+            rollback_note: Some("Safe non-destructive maintenance; macOS automatically re-indexes installed applications.".to_string()),
+        },
+        action: OptimizationAction::Command {
+            program: lsregister_path.to_string_lossy().into_owned(),
+            args: vec![
+                "-kill".to_string(),
+                "-r".to_string(),
+                "-domain".to_string(),
+                "local".to_string(),
+                "-domain".to_string(),
+                "system".to_string(),
+                "-domain".to_string(),
+                "user".to_string(),
+            ],
+            requires_elevation: None,
+        },
+        reversible: true,
+    }
+}
+
+pub(super) struct MacosLaunchServicesRebuildRule;
+
+impl OptimizationRule for MacosLaunchServicesRebuildRule {
+    fn id(&self) -> &'static str {
+        "macos.launchservices_rebuild"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::MacOs { .. })
+    }
+
+    fn inspect(&self, _ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let p = Path::new(LSREGISTER_PATH);
+        if p.is_file() {
+            vec![build_macos_launchservices_rebuild_recommendation(p)]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Builds the `macos.quicklook_reset` safe macOS maintenance recommendation.
+pub fn build_macos_quicklook_reset_recommendation() -> OptimizationRecommendation {
+    OptimizationRecommendation {
+        id: "macos.quicklook_reset".to_string(),
+        title: "Reset QuickLook Server & Thumbnail Cache".to_string(),
+        category: OptimizationCategory::System,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: "QuickLook generators and cached thumbnails can become stale or wedge Finder file previews.".to_string(),
+            evidence: vec!["qlmanage is available on host".to_string()],
+            why_it_matters: "Resetting the QuickLook daemon and clearing cached previews restores responsive Finder previews and clears orphaned thumbnails.".to_string(),
+            expected_outcome: "Runs `qlmanage -r && qlmanage -r cache` to restart QuickLook generators and purge stale preview caches.".to_string(),
+            rollback_note: Some("Safe user-level cache reset; Finder regenerates previews automatically on demand.".to_string()),
+        },
+        action: OptimizationAction::Command {
+            program: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "qlmanage -r && qlmanage -r cache".to_string(),
+            ],
+            requires_elevation: None,
+        },
+        reversible: true,
+    }
+}
+
+pub(super) struct MacosQuickLookResetRule;
+
+impl OptimizationRule for MacosQuickLookResetRule {
+    fn id(&self) -> &'static str {
+        "macos.quicklook_reset"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::MacOs { .. })
+    }
+
+    fn inspect(&self, _ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        if has_in_path("qlmanage") {
+            vec![build_macos_quicklook_reset_recommendation()]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Builds the `macos.font_cache_reset` safe macOS maintenance recommendation.
+pub fn build_macos_font_cache_reset_recommendation() -> OptimizationRecommendation {
+    OptimizationRecommendation {
+        id: "macos.font_cache_reset".to_string(),
+        title: "Reset User Font Cache (atsutil)".to_string(),
+        category: OptimizationCategory::System,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: "Corrupted or stale macOS user font caches can cause garbled glyphs or slow app launches.".to_string(),
+            evidence: vec!["atsutil is available on host".to_string()],
+            why_it_matters: "Clearing the user-scoped Apple Type Services font database resolves rendering glitches without requiring root privileges.".to_string(),
+            expected_outcome: "Runs `atsutil databases -removeUser` so macOS regenerates clean user font caches on demand.".to_string(),
+            rollback_note: Some("Safe user-level cache reset; macOS rebuilds font caches automatically.".to_string()),
+        },
+        action: OptimizationAction::Command {
+            program: "atsutil".to_string(),
+            args: vec!["databases".to_string(), "-removeUser".to_string()],
+            requires_elevation: None,
+        },
+        reversible: true,
+    }
+}
+
+pub(super) struct MacosFontCacheResetRule;
+
+impl OptimizationRule for MacosFontCacheResetRule {
+    fn id(&self) -> &'static str {
+        "macos.font_cache_reset"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::MacOs { .. })
+    }
+
+    fn inspect(&self, _ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        if has_in_path("atsutil") {
+            vec![build_macos_font_cache_reset_recommendation()]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Builds the `macos.spotlight_reindex_advisory` safe advisory recommendation.
+pub fn build_macos_spotlight_reindex_advisory() -> OptimizationRecommendation {
+    OptimizationRecommendation {
+        id: "macos.spotlight_reindex_advisory".to_string(),
+        title: "Spotlight Index Maintenance & Re-index Guide".to_string(),
+        category: OptimizationCategory::System,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: "Stale or incomplete Spotlight indexes can cause missing search results or high `mds_stores` CPU/disk overhead.".to_string(),
+            evidence: vec!["macOS Spotlight metadata indexing maintenance advisory".to_string()],
+            why_it_matters: "Rebuilding a corrupted Spotlight index restores accurate Finder/Alfred/Raycast search without removing user files.".to_string(),
+            expected_outcome: "Provides safe manual commands to check Spotlight status (`mdutil -s /`) or trigger a controlled re-index (`sudo mdutil -E /`).".to_string(),
+            rollback_note: Some("Advisory-only; re-indexing temporarily increases disk I/O and CPU while Spotlight rebuilds its metadata store.".to_string()),
+        },
+        action: OptimizationAction::Advisory {
+            manual_steps: vec![
+                "Check Spotlight indexing status: `mdutil -s /`".to_string(),
+                "To rebuild the root Spotlight index when search results are missing: `sudo mdutil -E /` (or toggle the disk in System Settings -> Siri & Spotlight -> Spotlight Privacy).".to_string(),
+            ],
+            docs_hint: Some("Advisory-only so Spotlight re-indexing is never triggered unexpectedly on battery or busy systems.".to_string()),
+        },
+        reversible: true,
+    }
+}
+
+pub(super) struct MacosSpotlightReindexAdvisoryRule;
+
+impl OptimizationRule for MacosSpotlightReindexAdvisoryRule {
+    fn id(&self) -> &'static str {
+        "macos.spotlight_reindex_advisory"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::MacOs { .. })
+    }
+
+    fn inspect(&self, _ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        if has_in_path("mdutil") {
+            vec![build_macos_spotlight_reindex_advisory()]
+        } else {
+            Vec::new()
+        }
     }
 }

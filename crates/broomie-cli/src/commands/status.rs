@@ -6,7 +6,8 @@ use std::time::Duration;
 use broomie_core::analyzer::OutdatedReport;
 use broomie_core::monitor::{
     AgentTreeSnapshot, HardwareHealthSnapshot, ProcessSocketSummary, ResourceSnapshot,
-    SystemHealthScore, compute_health_score_with_hardware,
+    SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta, SystemHealthScore,
+    compute_health_score_with_hardware,
 };
 use broomie_core::platform::{PlatformProfile, StandardPaths};
 use broomie_core::{
@@ -18,13 +19,153 @@ use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::cli::{OutdatedArgs, StatusArgs, UpdateArgs};
+use crate::cli::{OutdatedArgs, SmartArgs, StatusArgs, UpdateArgs};
 use crate::commands::{ConfirmPolicy, CtrlCGuard, run_command, run_command_core_with_cancel};
 use crate::output::{format_bytes, pad_display, write_json};
 
 const MIN_WATCH_INTERVAL_SECS: u64 = 1;
 const MAX_WATCH_INTERVAL_SECS: u64 = 3600;
 const STATUS_NETWORK_TOP_N: usize = 10;
+
+/// Predictive S.M.A.R.T. health and trend payload emitted by `broomie smart`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartOutput {
+    pub reports: Vec<SmartPredictiveReport>,
+    pub trends: Vec<SmartTrendDelta>,
+}
+
+/// Runs `broomie smart [--json]`.
+pub async fn run_smart(
+    args: SmartArgs,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let events = run_command(backend, CoreCommand::SamplePredictiveSmart).await?;
+    let (reports, trends) = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::PredictiveSmartReady { reports, trends } => Some((reports, trends)),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit PredictiveSmartReady event"))?;
+
+    let payload = SmartOutput { reports, trends };
+    if args.json {
+        return write_json(out, &payload);
+    }
+
+    write_smart_human(out, &payload)
+}
+
+fn format_smart_protocol(proto: SmartProtocol) -> &'static str {
+    match proto {
+        SmartProtocol::Nvme => "NVMe",
+        SmartProtocol::Sata => "SATA",
+        SmartProtocol::Sas => "SAS",
+        SmartProtocol::Unknown => "Unknown",
+    }
+}
+
+fn format_smart_grade(grade: SmartHealthGrade) -> &'static str {
+    match grade {
+        SmartHealthGrade::Healthy => "Healthy",
+        SmartHealthGrade::Warning => "Warning",
+        SmartHealthGrade::Failing => "FAILING",
+        SmartHealthGrade::Unknown => "Unknown",
+    }
+}
+
+fn fmt_opt_u64(val: Option<u64>) -> String {
+    val.map_or_else(|| "-".to_string(), |v| v.to_string())
+}
+
+fn write_smart_human(out: &mut dyn Write, payload: &SmartOutput) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Predictive S.M.A.R.T. Health ({} drive(s))",
+        payload.reports.len()
+    )
+    .into_diagnostic()?;
+
+    if payload.reports.is_empty() {
+        writeln!(out, "(no S.M.A.R.T.-capable drives detected)").into_diagnostic()?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "{:<16} {:<24} {:<6} {:<8} {:>5} {:>5} {:>7} {:>7} {:>7} {:>7} {:>7} {:>9}  TREND",
+        "DEVICE",
+        "MODEL",
+        "PROTO",
+        "GRADE",
+        "TEMP",
+        "WEAR",
+        "REALLOC",
+        "UNCORR",
+        "TMOUT",
+        "PEND",
+        "OFFLINE",
+        "NVME_ERR"
+    )
+    .into_diagnostic()?;
+
+    for (idx, r) in payload.reports.iter().enumerate() {
+        let temp = r
+            .temperature_c
+            .map_or_else(|| "-".to_string(), |t| format!("{t}C"));
+        let wear = r
+            .wear_percent
+            .map_or_else(|| "-".to_string(), |w| format!("{w}%"));
+        let trend = payload
+            .trends
+            .get(idx)
+            .map(|t| t.summary.as_str())
+            .unwrap_or("-");
+
+        writeln!(
+            out,
+            "{} {} {:<6} {:<8} {:>5} {:>5} {:>7} {:>7} {:>7} {:>7} {:>7} {:>9}  {}",
+            pad_display(&r.device_id, 16),
+            pad_display(&r.model, 24),
+            format_smart_protocol(r.protocol),
+            format_smart_grade(r.grade),
+            temp,
+            wear,
+            fmt_opt_u64(r.reallocated_sectors),
+            fmt_opt_u64(r.reported_uncorrect),
+            fmt_opt_u64(r.command_timeouts),
+            fmt_opt_u64(r.pending_sectors),
+            fmt_opt_u64(r.uncorrectable_sectors),
+            fmt_opt_u64(r.nvme_media_errors),
+            trend
+        )
+        .into_diagnostic()?;
+
+        if let (Some(warn), Some(spare)) = (r.nvme_critical_warning, r.nvme_available_spare) {
+            writeln!(
+                out,
+                "  NVMe: critical_warning=0x{warn:02x}, available_spare={spare}%"
+            )
+            .into_diagnostic()?;
+        }
+
+        for reason in &r.reasons {
+            writeln!(out, "  Reason: {reason}").into_diagnostic()?;
+        }
+
+        if r.recommend_image_first {
+            writeln!(
+                out,
+                "  WARNING [IMAGE FIRST]: `{}` shows failing S.M.A.R.T. indicators. Create a byte-to-byte image (`broomie recover image {} --out <separate-drive.img>`) before scanning or attempting recovery.",
+                r.device_id, r.device_id
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    Ok(())
+}
 
 /// Combined telemetry payload emitted by `broomie status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]

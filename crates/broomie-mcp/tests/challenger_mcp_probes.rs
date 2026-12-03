@@ -9,10 +9,11 @@ use broomie_core::{
     BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, MockCoreBackend,
 };
 use broomie_mcp::{
-    MAX_JSON_RPC_LINE_BYTES, MCP_PROTOCOL_VERSION, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT,
-    TOOL_LIST_AGENTS, TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK,
-    TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH,
-    error_codes, handle_json_rpc_line, run_reader_writer,
+    MAX_JSON_RPC_LINE_BYTES, MCP_PROTOCOL_VERSION, TOOL_CLOUD_STORAGE_SUMMARY,
+    TOOL_DIFF_DISK_SNAPSHOTS, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS,
+    TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_SCAN_BROKEN_FILES,
+    TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS, TOOL_SMART_CARE,
+    TOOL_SYSTEM_HEALTH, error_codes, handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -130,6 +131,13 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
         "broomie_create_disk_image",
         "broomie_scan_raw_device",
         "broomie_read_block_device",
+        "broomie_dehydrate_cloud",
+        "broomie_dedupe_zero_loss",
+        "broomie_save_disk_snapshot",
+        "broomie_delete_disk_snapshot",
+        "broomie_export_disk_snapshot",
+        "broomie_forced_uninstall",
+        "broomie_factory_reset_app",
         "",
     ] {
         let req = json!({
@@ -243,7 +251,11 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
     .expect("json");
     assert_eq!(resp_smart_care["result"]["isError"], true);
 
-    for (id, tool_name) in [(42, TOOL_LIST_TRASH), (43, TOOL_LIST_SNAPSHOTS)] {
+    for (id, tool_name) in [
+        (42, TOOL_LIST_TRASH),
+        (43, TOOL_LIST_SNAPSHOTS),
+        (44, TOOL_CLOUD_STORAGE_SUMMARY),
+    ] {
         let extra_arg_rec = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -260,6 +272,33 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
         )
         .unwrap_or_else(|e| panic!("json for {tool_name}: {e}"));
         assert_eq!(resp_rec["error"]["code"], error_codes::INVALID_PARAMS);
+    }
+
+    for (id, tool_name, bad_args) in [
+        (45, TOOL_DIFF_DISK_SNAPSHOTS, json!({ "save": true })),
+        (46, TOOL_DIFF_DISK_SNAPSHOTS, json!({ "delete": "id" })),
+        (
+            47,
+            TOOL_LIST_BROWSER_EXTENSIONS,
+            json!({ "uninstall": true }),
+        ),
+    ] {
+        let extra_arg_v3 = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": bad_args
+            }
+        });
+        let resp_v3: Value = serde_json::from_str(
+            &handle_json_rpc_line(&extra_arg_v3.to_string(), &backend)
+                .await
+                .unwrap_or_else(|| panic!("response for {tool_name}")),
+        )
+        .unwrap_or_else(|e| panic!("json for {tool_name}: {e}"));
+        assert_eq!(resp_v3["error"]["code"], error_codes::INVALID_PARAMS);
     }
 
     // Invalid `since` window and wrong argument type on `anomalies_only`
@@ -299,7 +338,7 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
 }
 
 #[tokio::test]
-async fn sequential_multi_message_session_full_handshake_and_all_eleven_tools() {
+async fn sequential_multi_message_session_full_handshake_and_all_fourteen_tools() {
     let backend = mock_backend();
 
     let session = [
@@ -402,6 +441,27 @@ async fn sequential_multi_message_session_full_handshake_and_all_eleven_tools() 
             "params": { "name": TOOL_LIST_SNAPSHOTS, "arguments": {} }
         })
         .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": { "name": TOOL_CLOUD_STORAGE_SUMMARY, "arguments": {} }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": { "name": TOOL_DIFF_DISK_SNAPSHOTS, "arguments": { "before_id": "mock-disksnap-1", "max_entries": 5 } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": { "name": TOOL_LIST_BROWSER_EXTENSIONS, "arguments": { "include_domains": true } }
+        })
+        .to_string(),
     ];
 
     let input = format!("{}\n", session.join("\n"));
@@ -416,8 +476,8 @@ async fn sequential_multi_message_session_full_handshake_and_all_eleven_tools() 
         .map(|l| serde_json::from_str(l).expect("valid response JSON line"))
         .collect();
 
-    // 14 messages sent, 1 notification -> 13 responses expected
-    assert_eq!(responses.len(), 13);
+    // 17 messages sent, 1 notification -> 16 responses expected
+    assert_eq!(responses.len(), 16);
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(
         responses[0]["result"]["protocolVersion"],
@@ -427,7 +487,7 @@ async fn sequential_multi_message_session_full_handshake_and_all_eleven_tools() 
     assert_eq!(responses[1]["id"], 2);
     assert_eq!(
         responses[1]["result"]["tools"].as_array().map(Vec::len),
-        Some(11)
+        Some(14)
     );
 
     for (idx, expected_id) in [
@@ -442,6 +502,9 @@ async fn sequential_multi_message_session_full_handshake_and_all_eleven_tools() 
         (10, 11),
         (11, 12),
         (12, 13),
+        (13, 14),
+        (14, 15),
+        (15, 16),
     ] {
         assert_eq!(responses[idx]["id"], expected_id);
         assert_eq!(responses[idx]["result"]["isError"], false);
@@ -454,6 +517,18 @@ async fn sequential_multi_message_session_full_handshake_and_all_eleven_tools() 
             assert!(
                 parsed["hardware_health"].is_object(),
                 "broomie_system_health must include hardware_health: {parsed}"
+            );
+            assert!(
+                parsed["predictive_smart"].is_object(),
+                "broomie_system_health must include predictive_smart: {parsed}"
+            );
+            assert!(
+                parsed["predictive_smart"]["reports"].is_array(),
+                "broomie_system_health must include predictive_smart.reports: {parsed}"
+            );
+            assert!(
+                parsed["predictive_smart"]["trends"].is_array(),
+                "broomie_system_health must include predictive_smart.trends: {parsed}"
             );
             assert!(
                 parsed["process_network"].is_array(),
@@ -527,6 +602,12 @@ impl CoreBackend for SlowCancellableBackend {
                     | CoreCommand::RunSmartCareScan
                     | CoreCommand::FindMediaDuplicates { .. }
                     | CoreCommand::ScanBrokenFiles { .. }
+                    | CoreCommand::ScanCloudStorage
+                    | CoreCommand::ListDiskSnapshots { .. }
+                    | CoreCommand::DiffDiskSnapshots { .. }
+                    | CoreCommand::ListBrowserExtensions
+                    | CoreCommand::InspectBrowserDomainStorage
+                    | CoreCommand::SamplePredictiveSmart
             ) {
                 tokio::select! {
                     () = cancel.cancelled() => return Err(BroomieError::Cancelled),
@@ -809,6 +890,7 @@ struct SelectiveSlowBackend {
     inner: MockCoreBackend,
     slow_hw: bool,
     slow_net: bool,
+    slow_predictive_smart: bool,
 }
 
 impl CoreBackend for SelectiveSlowBackend {
@@ -824,7 +906,9 @@ impl CoreBackend for SelectiveSlowBackend {
     {
         Box::pin(async move {
             let should_delay = (self.slow_hw && matches!(cmd, CoreCommand::SampleHardwareHealth))
-                || (self.slow_net && matches!(cmd, CoreCommand::SampleProcessNetwork { .. }));
+                || (self.slow_net && matches!(cmd, CoreCommand::SampleProcessNetwork { .. }))
+                || (self.slow_predictive_smart
+                    && matches!(cmd, CoreCommand::SamplePredictiveSmart));
             if should_delay {
                 tokio::select! {
                     () = cancel.cancelled() => return Err(BroomieError::Cancelled),
@@ -850,11 +934,16 @@ impl CoreBackend for SelectiveSlowBackend {
 
 #[tokio::test]
 async fn system_health_honors_cancellation_during_hardware_and_network_sampling() {
-    for (case_id, slow_hw, slow_net) in [(24_u64, true, false), (25_u64, false, true)] {
+    for (case_id, slow_hw, slow_net, slow_predictive_smart) in [
+        (24_u64, true, false, false),
+        (25_u64, false, true, false),
+        (26_u64, false, false, true),
+    ] {
         let backend: Arc<dyn CoreBackend> = Arc::new(SelectiveSlowBackend {
             inner: MockCoreBackend::new(),
             slow_hw,
             slow_net,
+            slow_predictive_smart,
         });
 
         let (client_in, server_in) = tokio::io::duplex(4096);
@@ -1352,6 +1441,7 @@ impl CoreBackend for ParallelProbeBarrierBackend {
                     | CoreCommand::ScanAgents
                     | CoreCommand::ListHiddenSpaceInsights
                     | CoreCommand::SampleHardwareHealth
+                    | CoreCommand::SamplePredictiveSmart
                     | CoreCommand::SampleProcessNetwork { .. }
                     | CoreCommand::SentinelStatus
                     | CoreCommand::ListSentinelEvents { .. }
@@ -1386,7 +1476,7 @@ impl CoreBackend for ParallelProbeBarrierBackend {
 async fn system_health_runs_probes_in_parallel() {
     let backend: Arc<dyn CoreBackend> = Arc::new(ParallelProbeBarrierBackend {
         inner: MockCoreBackend::new(),
-        barrier: Arc::new(tokio::sync::Barrier::new(9)),
+        barrier: Arc::new(tokio::sync::Barrier::new(10)),
     });
 
     let req = json!({
@@ -1414,7 +1504,221 @@ async fn system_health_runs_probes_in_parallel() {
     assert!(payload["resources"].is_object());
     assert!(payload["health_score"].is_object());
     assert!(payload["hardware_health"].is_object());
+    assert!(payload["predictive_smart"].is_object());
     assert!(payload["process_network"].is_array());
     assert!(payload["sentinel_status"].is_object());
     assert!(payload["recent_sentinel_events"].is_array());
+}
+
+struct RecordingReadOnlyAuditBackend {
+    inner: MockCoreBackend,
+    recorded_commands: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl CoreBackend for RecordingReadOnlyAuditBackend {
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BroomieError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        let tag = match &cmd {
+            CoreCommand::DetectPlatform => "DetectPlatform",
+            CoreCommand::SampleResources => "SampleResources",
+            CoreCommand::ScanAgents => "ScanAgents",
+            CoreCommand::ListHiddenSpaceInsights => "ListHiddenSpaceInsights",
+            CoreCommand::SampleHardwareHealth => "SampleHardwareHealth",
+            CoreCommand::SamplePredictiveSmart => "SamplePredictiveSmart",
+            CoreCommand::SampleProcessNetwork { .. } => "SampleProcessNetwork",
+            CoreCommand::SentinelStatus => "SentinelStatus",
+            CoreCommand::ListSentinelEvents { .. } => "ListSentinelEvents",
+            CoreCommand::GetAutoStartStatus => "GetAutoStartStatus",
+            CoreCommand::ScanCleaners { .. } => "ScanCleaners",
+            CoreCommand::GenerateJunkReport { .. } => "GenerateJunkReport",
+            CoreCommand::FindLargeOld { .. } => "FindLargeOld",
+            CoreCommand::ScanOptimizations => "ScanOptimizations",
+            CoreCommand::RunSmartCareScan => "RunSmartCareScan",
+            CoreCommand::FindMediaDuplicates { .. } => "FindMediaDuplicates",
+            CoreCommand::ScanBrokenFiles { .. } => "ScanBrokenFiles",
+            CoreCommand::ScanTrashAndAuditUndo => "ScanTrashAndAuditUndo",
+            CoreCommand::ListSnapshots => "ListSnapshots",
+            CoreCommand::ScanCloudStorage => "ScanCloudStorage",
+            CoreCommand::ListDiskSnapshots { .. } => "ListDiskSnapshots",
+            CoreCommand::DiffDiskSnapshots { .. } => "DiffDiskSnapshots",
+            CoreCommand::ListBrowserExtensions => "ListBrowserExtensions",
+            CoreCommand::InspectBrowserDomainStorage => "InspectBrowserDomainStorage",
+            other => {
+                let msg = format!("mutating or disallowed CoreCommand in MCP: {other:?}");
+                if let Ok(mut guard) = self.recorded_commands.lock() {
+                    guard.push(format!("DISALLOWED:{msg}"));
+                }
+                return Box::pin(async move { Err(BroomieError::Other(msg)) });
+            }
+        };
+        if let Ok(mut guard) = self.recorded_commands.lock() {
+            guard.push(tag.to_string());
+        }
+        self.inner.execute(cmd, events, cancel)
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.inner.profile()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.inner.config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.inner.paths()
+    }
+}
+
+#[tokio::test]
+async fn all_fourteen_mcp_tools_dispatch_only_strictly_read_only_core_commands() {
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let backend: Arc<dyn CoreBackend> = Arc::new(RecordingReadOnlyAuditBackend {
+        inner: MockCoreBackend::new(),
+        recorded_commands: Arc::clone(&recorded),
+    });
+
+    let calls = [
+        (TOOL_SYSTEM_HEALTH, json!({})),
+        (TOOL_SCAN_JUNK, json!({ "profile": "quick" })),
+        (TOOL_LIST_AGENTS, json!({})),
+        (TOOL_JUNK_REPORT, json!({ "since": "7d" })),
+        (TOOL_FIND_LARGE_FILES, json!({})),
+        (TOOL_SCAN_OPTIMIZATIONS, json!({})),
+        (TOOL_SMART_CARE, json!({})),
+        (TOOL_SCAN_MEDIA_DUPLICATES, json!({})),
+        (TOOL_SCAN_BROKEN_FILES, json!({})),
+        (TOOL_LIST_TRASH, json!({})),
+        (TOOL_LIST_SNAPSHOTS, json!({})),
+        (TOOL_CLOUD_STORAGE_SUMMARY, json!({})),
+        (TOOL_DIFF_DISK_SNAPSHOTS, json!({})),
+        (
+            TOOL_DIFF_DISK_SNAPSHOTS,
+            json!({ "before_id": "mock-disksnap-1", "max_entries": 5 }),
+        ),
+        (
+            TOOL_LIST_BROWSER_EXTENSIONS,
+            json!({ "include_domains": true }),
+        ),
+    ];
+
+    for (idx, (name, args)) in calls.into_iter().enumerate() {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1000 + idx,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        })
+        .to_string();
+        let resp_str = handle_json_rpc_line(&req, &backend)
+            .await
+            .expect("tool response");
+        let resp: Value = serde_json::from_str(&resp_str).expect("valid JSON");
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "tool {name} failed: {resp}"
+        );
+    }
+
+    let commands = recorded.lock().expect("lock recorded").clone();
+    assert!(
+        !commands.is_empty(),
+        "expected recorded CoreCommands across 14 tools"
+    );
+    for cmd in &commands {
+        assert!(
+            !cmd.starts_with("DISALLOWED:"),
+            "MCP dispatched non-read-only command: {cmd}"
+        );
+    }
+    for expected in [
+        "SamplePredictiveSmart",
+        "ScanCloudStorage",
+        "ListDiskSnapshots",
+        "DiffDiskSnapshots",
+        "ListBrowserExtensions",
+        "InspectBrowserDomainStorage",
+    ] {
+        assert!(
+            commands.iter().any(|c| c == expected),
+            "expected {expected} to be dispatched; saw {commands:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn v0_3_0_tools_support_cancellation_notification() {
+    for (case_id, tool_name, args) in [
+        (32_u64, TOOL_CLOUD_STORAGE_SUMMARY, json!({})),
+        (33_u64, TOOL_DIFF_DISK_SNAPSHOTS, json!({})),
+        (
+            34_u64,
+            TOOL_DIFF_DISK_SNAPSHOTS,
+            json!({ "before_id": "mock-disksnap-1" }),
+        ),
+        (
+            35_u64,
+            TOOL_LIST_BROWSER_EXTENSIONS,
+            json!({ "include_domains": true }),
+        ),
+    ] {
+        let backend: Arc<dyn CoreBackend> = Arc::new(SlowCancellableBackend {
+            inner: MockCoreBackend::new(),
+        });
+
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(4096);
+
+        let server_handle =
+            tokio::spawn(async move { run_reader_writer(server_in, server_out, backend).await });
+
+        let mut writer = client_in;
+        let mut reader = BufReader::new(client_out);
+
+        let call_line = json!({
+            "jsonrpc": "2.0",
+            "id": case_id,
+            "method": "tools/call",
+            "params": { "name": tool_name, "arguments": args }
+        })
+        .to_string();
+        writer.write_all(call_line.as_bytes()).await.expect("write");
+        writer.write_all(b"\n").await.expect("nl");
+
+        let cancel_line = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": case_id }
+        })
+        .to_string();
+        writer
+            .write_all(cancel_line.as_bytes())
+            .await
+            .expect("write cancel");
+        writer.write_all(b"\n").await.expect("nl");
+        writer.flush().await.expect("flush");
+
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+            .await
+            .expect("cancelled v0.3.0 tool must finish promptly")
+            .expect("read cancelled response");
+        let resp: Value = serde_json::from_str(&line).expect("cancel json");
+        assert_eq!(resp["id"], case_id);
+        assert_eq!(resp["result"]["isError"], true);
+
+        drop(writer);
+        server_handle
+            .await
+            .expect("join server")
+            .expect("server ok");
+    }
 }

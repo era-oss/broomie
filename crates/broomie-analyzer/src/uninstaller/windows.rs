@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use broomie_platform::StandardPaths;
+use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "windows")]
 use super::AppSource;
@@ -731,4 +732,518 @@ pub fn find_orphaned_windows_entries(entries: &[WindowsUninstallEntry]) -> Vec<O
     });
 
     orphaned
+}
+
+/// Plan for running a Windows application's native uninstaller silently (or removing a UWP/MSIX
+/// package via PowerShell), optionally paired with a registry backup key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SilentUninstallPlan {
+    /// Executable or shell launcher to invoke (e.g. `msiexec.exe`, `powershell.exe`, `unins000.exe`).
+    pub program: String,
+    /// Arguments to pass to `program` for silent/unattended uninstall.
+    pub args: Vec<String>,
+    /// Detected installer framework (`"MSI"`, `"Inno Setup"`, `"NSIS"`, `"InstallShield"`,
+    /// `"WiX/Burn"`, `"UWP/MSIX"`, or `"QuietUninstall"`).
+    pub framework: String,
+    /// `true` when the package is UWP/MSIX and removed via `Remove-AppxPackage`.
+    pub is_uwp_msix: bool,
+    /// Registry uninstall key suitable for pre-removal backup via [`build_windows_reg_backup_command`].
+    pub reg_backup_key: Option<String>,
+}
+
+fn is_valid_reg_hive_prefix(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    [
+        "HKLM\\",
+        "HKCU\\",
+        "HKCR\\",
+        "HKU\\",
+        "HKCC\\",
+        "HKEY_LOCAL_MACHINE\\",
+        "HKEY_CURRENT_USER\\",
+        "HKEY_CLASSES_ROOT\\",
+        "HKEY_USERS\\",
+        "HKEY_CURRENT_CONFIG\\",
+    ]
+    .iter()
+    .any(|prefix| upper.starts_with(prefix) && key.len() > prefix.len())
+}
+
+/// Builds a safe `reg.exe export <key> <out_file> /y` command tuple for backing up a Windows
+/// Uninstall registry key prior to uninstallation.
+///
+/// Returns `None` if `reg_key` does not start with a recognized registry hive prefix or contains
+/// control/shell metacharacters, or if `out_file` is empty/invalid.
+#[must_use]
+pub fn build_windows_reg_backup_command(
+    reg_key: &str,
+    out_file: &Path,
+) -> Option<(String, Vec<String>)> {
+    let key = reg_key.trim();
+    if key.is_empty()
+        || !is_valid_reg_hive_prefix(key)
+        || key
+            .chars()
+            .any(|c| matches!(c, '\0' | '\r' | '\n' | '"' | '&' | '|' | ';' | '<' | '>'))
+    {
+        return None;
+    }
+    let out_str = out_file.to_string_lossy();
+    let out_trimmed = out_str.trim();
+    if out_trimmed.is_empty()
+        || out_trimmed
+            .chars()
+            .any(|c| matches!(c, '\0' | '\r' | '\n' | '"'))
+    {
+        return None;
+    }
+    Some((
+        "reg.exe".to_string(),
+        vec![
+            "export".to_string(),
+            key.to_string(),
+            out_trimmed.to_string(),
+            "/y".to_string(),
+        ],
+    ))
+}
+
+fn extract_msi_guid(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'{' {
+            // Standard GUID length including braces is 38: `{8-4-4-4-12}`
+            if let Some(end_rel) = input[idx..].find('}') {
+                let candidate = &input[idx..=idx + end_rel];
+                let inner = &candidate[1..candidate.len() - 1];
+                let parts: Vec<&str> = inner.split('-').collect();
+                if parts.len() == 5
+                    && parts[0].len() == 8
+                    && parts[1].len() == 4
+                    && parts[2].len() == 4
+                    && parts[3].len() == 4
+                    && parts[4].len() == 12
+                    && parts
+                        .iter()
+                        .all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+                {
+                    return Some(candidate.to_ascii_uppercase());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn looks_like_msix_package_name(identifier: &str) -> Option<String> {
+    let stripped = identifier
+        .trim()
+        .strip_prefix("msix:")
+        .or_else(|| identifier.trim().strip_prefix("uwp:"))
+        .unwrap_or(identifier.trim());
+    if stripped.is_empty() {
+        return None;
+    }
+    let is_safe_chars = stripped
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'));
+    if !is_safe_chars {
+        return None;
+    }
+    // MSIX PackageFullName has `<Name>_<Version>_<Arch>_<ResourceId>_<PublisherId13>` (double `__`
+    // before the 13-char Crockford base32 publisher hash).
+    if let Some((_, pub_id)) = stripped.rsplit_once("__")
+        && pub_id.len() == 13
+        && pub_id.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Some(stripped.to_string());
+    }
+    if identifier.trim().starts_with("msix:") || identifier.trim().starts_with("uwp:") {
+        return Some(stripped.to_string());
+    }
+    None
+}
+
+fn split_windows_command_line(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+
+    for ch in raw.trim().chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn extract_program_and_rest(cmd: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('"') {
+        let tokens = split_windows_command_line(trimmed);
+        let mut iter = tokens.into_iter();
+        let prog = iter.next()?;
+        return Some((prog, iter.collect()));
+    }
+    if let Some(exe) = extract_windows_executable_from_command(trimmed) {
+        let exe_str = exe.to_string_lossy().into_owned();
+        if trimmed.len() >= exe_str.len() && trimmed[..exe_str.len()].eq_ignore_ascii_case(&exe_str)
+        {
+            let rest = split_windows_command_line(&trimmed[exe_str.len()..]);
+            return Some((exe_str, rest));
+        }
+    }
+    let tokens = split_windows_command_line(trimmed);
+    let mut iter = tokens.into_iter();
+    let prog = iter.next()?;
+    Some((prog, iter.collect()))
+}
+
+fn join_windows_subpath(base: &Path, child: &str) -> String {
+    let base_str = base.to_string_lossy();
+    let sep = if base_str.contains('\\') { '\\' } else { '/' };
+    let trimmed = base_str.trim_end_matches(['\\', '/']);
+    format!("{trimmed}{sep}{child}")
+}
+
+/// Parses Windows uninstall strings, registry metadata, and install paths into a
+/// [`SilentUninstallPlan`], detecting MSI (`msiexec`), Inno Setup, NSIS, InstallShield,
+/// WiX/Burn, and UWP/MSIX packages.
+#[must_use]
+pub fn parse_windows_silent_uninstall_plan(
+    identifier: &str,
+    uninstall_string: Option<&str>,
+    quiet_uninstall_string: Option<&str>,
+    registry_key: Option<&str>,
+    install_path: Option<&Path>,
+) -> Option<SilentUninstallPlan> {
+    let reg_backup = registry_key
+        .map(str::trim)
+        .filter(|k| is_valid_reg_hive_prefix(k))
+        .map(str::to_string);
+
+    // 1. UWP / MSIX package detection
+    if let Some(pkg) = looks_like_msix_package_name(identifier) {
+        return Some(SilentUninstallPlan {
+            program: "powershell.exe".to_string(),
+            args: vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                format!("Remove-AppxPackage -Package '{pkg}'"),
+            ],
+            framework: "UWP/MSIX".to_string(),
+            is_uwp_msix: true,
+            reg_backup_key: None,
+        });
+    }
+    if let Some(inst) = install_path {
+        let inst_lower = inst.to_string_lossy().to_ascii_lowercase();
+        if inst_lower.contains("\\windowsapps\\") || inst_lower.contains("/windowsapps/") {
+            let pkg = inst
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.chars().all(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+')
+                        })
+                })
+                .map(str::to_string)?;
+            return Some(SilentUninstallPlan {
+                program: "powershell.exe".to_string(),
+                args: vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    format!("Remove-AppxPackage -Package '{pkg}'"),
+                ],
+                framework: "UWP/MSIX".to_string(),
+                is_uwp_msix: true,
+                reg_backup_key: None,
+            });
+        }
+    }
+
+    // 2. Prefer explicit QuietUninstallString when provided
+    if let Some(quiet_cmd) = quiet_uninstall_string
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some((program, args)) = extract_program_and_rest(quiet_cmd)
+    {
+        let lower = quiet_cmd.to_ascii_lowercase();
+        if lower.contains("msiexec")
+            && let Some(guid) = extract_msi_guid(quiet_cmd).or_else(|| extract_msi_guid(identifier))
+        {
+            return Some(SilentUninstallPlan {
+                program: "msiexec.exe".to_string(),
+                args: vec![
+                    format!("/X{guid}"),
+                    "/qn".to_string(),
+                    "/norestart".to_string(),
+                ],
+                framework: "MSI".to_string(),
+                is_uwp_msix: false,
+                reg_backup_key: reg_backup,
+            });
+        }
+        let framework = if lower.contains("/verysilent") || lower.contains("unins") {
+            "Inno Setup"
+        } else if lower.contains("/uninstall") && lower.contains("/quiet") {
+            "WiX/Burn"
+        } else if lower.contains("/s") && args.iter().any(|a| a == "/S") {
+            "NSIS"
+        } else if lower.contains("/s") {
+            "InstallShield"
+        } else {
+            "QuietUninstall"
+        };
+        return Some(SilentUninstallPlan {
+            program,
+            args,
+            framework: framework.to_string(),
+            is_uwp_msix: false,
+            reg_backup_key: reg_backup,
+        });
+    }
+
+    let uninst = uninstall_string.map(str::trim).filter(|s| !s.is_empty());
+    let uninst_lower = uninst.unwrap_or_default().to_ascii_lowercase();
+
+    // 3. MSI (`msiexec` or GUID)
+    if uninst_lower.contains("msiexec")
+        || extract_msi_guid(uninst.unwrap_or_default()).is_some()
+        || extract_msi_guid(identifier).is_some()
+    {
+        let guid = extract_msi_guid(uninst.unwrap_or_default())
+            .or_else(|| extract_msi_guid(identifier))?;
+        return Some(SilentUninstallPlan {
+            program: "msiexec.exe".to_string(),
+            args: vec![
+                format!("/X{guid}"),
+                "/qn".to_string(),
+                "/norestart".to_string(),
+            ],
+            framework: "MSI".to_string(),
+            is_uwp_msix: false,
+            reg_backup_key: reg_backup,
+        });
+    }
+
+    // 4. Inno Setup (`unins000.exe` or `*_is1` key or `/VERYSILENT`)
+    if uninst_lower.contains("unins0")
+        || uninst_lower.contains("/verysilent")
+        || identifier.to_ascii_lowercase().ends_with("_is1")
+    {
+        let program = uninst
+            .and_then(extract_program_and_rest)
+            .map(|(p, _)| p)
+            .or_else(|| install_path.map(|p| join_windows_subpath(p, "unins000.exe")))?;
+        return Some(SilentUninstallPlan {
+            program,
+            args: vec![
+                "/VERYSILENT".to_string(),
+                "/SUPPRESSMSGBOXES".to_string(),
+                "/NORESTART".to_string(),
+            ],
+            framework: "Inno Setup".to_string(),
+            is_uwp_msix: false,
+            reg_backup_key: reg_backup,
+        });
+    }
+
+    // 5. WiX / Burn (`\Package Cache\`, `/uninstall`, or `burn`)
+    if uninst_lower.contains("\\package cache\\")
+        || uninst_lower.contains("/package cache/")
+        || uninst_lower.contains("/uninstall")
+        || uninst_lower.contains("wix")
+        || uninst_lower.contains("burn")
+    {
+        let (program, _) = uninst.and_then(extract_program_and_rest)?;
+        return Some(SilentUninstallPlan {
+            program,
+            args: vec![
+                "/uninstall".to_string(),
+                "/quiet".to_string(),
+                "/norestart".to_string(),
+            ],
+            framework: "WiX/Burn".to_string(),
+            is_uwp_msix: false,
+            reg_backup_key: reg_backup,
+        });
+    }
+
+    // 6. InstallShield (`InstallShield`, `IDriver.exe`, `ISUninst`, `setup.exe` with `-uninst`/`/s`)
+    if uninst_lower.contains("installshield")
+        || uninst_lower.contains("isuninst")
+        || uninst_lower.contains("idriver.exe")
+        || (uninst_lower.contains("setup.exe")
+            && (uninst_lower.contains("-uninst")
+                || uninst_lower.contains("/x")
+                || uninst_lower.contains("/s")))
+    {
+        let (program, orig_args) = uninst.and_then(extract_program_and_rest)?;
+        let mut args: Vec<String> = orig_args
+            .into_iter()
+            .filter(|a| !a.eq_ignore_ascii_case("/s"))
+            .collect();
+        args.push("/s".to_string());
+        return Some(SilentUninstallPlan {
+            program,
+            args,
+            framework: "InstallShield".to_string(),
+            is_uwp_msix: false,
+            reg_backup_key: reg_backup,
+        });
+    }
+
+    // 7. NSIS (`Uninstall.exe`, `uninst.exe`, `/S`, or `nsis`)
+    if uninst_lower.contains("uninstall.exe")
+        || uninst_lower.contains("uninst.exe")
+        || uninst_lower.contains("nsis")
+        || uninst.is_some_and(|s| s.split_whitespace().any(|t| t == "/S"))
+    {
+        let (program, _) = uninst.and_then(extract_program_and_rest)?;
+        return Some(SilentUninstallPlan {
+            program,
+            args: vec!["/S".to_string()],
+            framework: "NSIS".to_string(),
+            is_uwp_msix: false,
+            reg_backup_key: reg_backup,
+        });
+    }
+
+    if let Some(inst) = install_path {
+        if inst.join("unins000.exe").is_file() {
+            return Some(SilentUninstallPlan {
+                program: join_windows_subpath(inst, "unins000.exe"),
+                args: vec![
+                    "/VERYSILENT".to_string(),
+                    "/SUPPRESSMSGBOXES".to_string(),
+                    "/NORESTART".to_string(),
+                ],
+                framework: "Inno Setup".to_string(),
+                is_uwp_msix: false,
+                reg_backup_key: reg_backup,
+            });
+        }
+        if inst.join("Uninstall.exe").is_file() {
+            return Some(SilentUninstallPlan {
+                program: join_windows_subpath(inst, "Uninstall.exe"),
+                args: vec!["/S".to_string()],
+                framework: "NSIS".to_string(),
+                is_uwp_msix: false,
+                reg_backup_key: reg_backup,
+            });
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_uninstall_strings_for_id(
+    identifier: &str,
+) -> Option<(String, Option<String>, Option<String>)> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
+    };
+
+    let hives = [
+        (
+            HKEY_LOCAL_MACHINE,
+            "HKLM",
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            "HKLM",
+            "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            "HKCU",
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        ),
+    ];
+
+    for (root, hive_prefix, base_subkey) in hives {
+        let full_subkey = format!("{base_subkey}\\{identifier}");
+        let wide: Vec<u16> = full_subkey
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut app_key: HKEY = std::ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `app_key` receives the opened handle.
+        let rc = unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut app_key) };
+        if rc != ERROR_SUCCESS || app_key.is_null() {
+            continue;
+        }
+        let uninst = query_windows_registry_string(app_key, "UninstallString");
+        let quiet = query_windows_registry_string(app_key, "QuietUninstallString");
+        // SAFETY: `app_key` was opened via `RegOpenKeyExW`.
+        unsafe {
+            RegCloseKey(app_key);
+        }
+        if uninst.is_some() || quiet.is_some() {
+            return Some((format!("{hive_prefix}\\{full_subkey}"), uninst, quiet));
+        }
+    }
+    None
+}
+
+/// Infers a [`SilentUninstallPlan`] for an [`InstalledApp`] on Windows (supporting `msiexec`,
+/// Inno Setup, NSIS, InstallShield, WiX/Burn, and UWP/MSIX packages).
+#[must_use]
+pub fn infer_windows_silent_uninstall_plan(app: &InstalledApp) -> Option<SilentUninstallPlan> {
+    #[cfg(target_os = "windows")]
+    if app.source == AppSource::WindowsUninstall
+        && let Some((reg_key, uninst, quiet)) =
+            query_windows_uninstall_strings_for_id(&app.identifier)
+    {
+        return parse_windows_silent_uninstall_plan(
+            &app.identifier,
+            uninst.as_deref(),
+            quiet.as_deref(),
+            Some(&reg_key),
+            app.install_path.as_deref(),
+        );
+    }
+
+    let default_reg_key = if is_valid_reg_hive_prefix(&app.identifier) {
+        Some(app.identifier.clone())
+    } else if matches!(app.source, super::AppSource::WindowsUninstall)
+        && !app.identifier.trim().is_empty()
+        && looks_like_msix_package_name(&app.identifier).is_none()
+    {
+        Some(format!(
+            "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}",
+            app.identifier.trim()
+        ))
+    } else {
+        None
+    };
+
+    parse_windows_silent_uninstall_plan(
+        &app.identifier,
+        None,
+        None,
+        default_reg_key.as_deref(),
+        app.install_path.as_deref(),
+    )
 }

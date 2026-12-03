@@ -7,7 +7,8 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use throbber_widgets_tui::{BRAILLE_SIX, Throbber, WhichUse};
 
 use crate::app::{
-    AppState, DiskSubView, FocusPane, RecoverySubView, StatusLevel, TabId, ToolsSubView,
+    AppState, DiskSubView, FocusPane, RadarSubView, RecoverySubView, StatusLevel, TabId,
+    ToolsSubView,
 };
 use crate::components::widgets::{
     Glyphs, LayoutTier, format_bytes, format_compact_bytes, format_os_label, glyphs,
@@ -1102,15 +1103,18 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                 DiskSubView::Tree => vec![
                     ("Enter", "key.open"),
                     ("b", "key.bars_tree"),
+                    ("n", "key.snapshot"),
+                    ("D", "snapshot.diff"),
                     ("Bksp", "key.up"),
                     ("h/l", "key.subview"),
                     ("s", "key.scan"),
-                    ("/", "key.filter"),
+                    ("w", "key.inspector"),
                 ],
                 DiskSubView::LargeOld => vec![
                     ("Space", "key.select"),
                     ("c", "key.trash"),
                     ("m", "key.threshold"),
+                    ("n", "key.snapshot"),
                     ("h/l", "key.subview"),
                     ("s", "key.scan"),
                     ("w", "key.inspector"),
@@ -1119,9 +1123,10 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                     ("m", "key.media_mode"),
                     ("Space", "key.select"),
                     ("c", "key.trash"),
+                    ("f", "dedupe.action_reflink"),
+                    ("H", "dedupe.action_hardlink"),
                     ("w", "key.hygiene"),
                     ("s", "key.scan"),
-                    ("Enter", "key.open"),
                     ("h/l", "key.subview"),
                 ],
             },
@@ -1153,22 +1158,32 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                 ("w", "key.inspector"),
                 ("s", "key.scan"),
             ],
-            TabId::JunkRadar => vec![
-                ("n", "key.snapshot"),
-                ("i", "key.timer_on"),
-                ("u", "key.timer_off"),
-                ("h/l", "key.subview"),
-                ("w", "key.inspector"),
-                ("s", "key.refresh"),
-            ],
+            TabId::JunkRadar => match state.radar_subview {
+                RadarSubView::Sentinel => vec![
+                    ("x/c", "apps.sentinel_clean_leftovers"),
+                    ("W", "key.sentinel"),
+                    ("h/l", "key.subview"),
+                    ("w", "key.inspector"),
+                    ("s", "key.refresh"),
+                ],
+                _ => vec![
+                    ("n", "key.snapshot"),
+                    ("i", "key.timer_on"),
+                    ("u", "key.timer_off"),
+                    ("h/l", "key.subview"),
+                    ("w", "key.inspector"),
+                    ("s", "key.refresh"),
+                ],
+            },
             TabId::Tools => match state.tools_subview {
                 ToolsSubView::Apps => vec![
                     ("Enter", "key.clean"),
+                    ("f", "apps.factory_reset"),
+                    ("x", "apps.forced_uninstall"),
                     ("w", "key.inspector"),
                     ("W", "key.sentinel"),
                     ("h/l", "key.subview"),
                     ("s", "key.refresh"),
-                    ("/", "key.filter"),
                 ],
                 ToolsSubView::Startup => vec![
                     ("Space", "key.toggle"),
@@ -1243,6 +1258,7 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                 RecoverySubView::DeepScan => vec![
                     ("s", "key.scan"),
                     ("m", "key.change"),
+                    ("i", "smart.image_first_cta"),
                     ("Space", "key.select"),
                     ("p", "key.open"),
                     ("c", "key.apply"),

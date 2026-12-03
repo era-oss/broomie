@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use broomie_core::cleaners::CleanerCategory;
+use broomie_core::cleaners::{CleanItem, CleanerCategory};
 use broomie_core::{
     CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, Language, OptimizationOutcome,
-    ScanProfile,
+    ScanProfile, clean_item_from_remnant,
 };
 use chrono::Utc;
 use zeroize::Zeroize;
@@ -15,8 +15,8 @@ use crate::components::widgets::{
 use crate::i18n::tr;
 
 use super::state::{
-    AppState, BusyOp, RecoverySubView, StatusLevel, TabId, clamp_index, compute_dedup_scan_totals,
-    push_bounded, sync_agent_tree_open_state,
+    AppState, BusyOp, ConfirmAction, ConfirmModal, RecoverySubView, StatusLevel, TabId,
+    clamp_index, compute_dedup_scan_totals, push_bounded, sync_agent_tree_open_state,
 };
 
 impl AppState {
@@ -882,8 +882,12 @@ impl AppState {
                 }
                 self.last_update_apply = Some(res);
             }
-            CoreEvent::SentinelEventAcknowledged { .. }
-            | CoreEvent::HygieneTimerUpdated { .. }
+            CoreEvent::SentinelEventAcknowledged { id } => {
+                if let Some(ev) = self.sentinel_events.iter_mut().find(|e| e.id == Some(id)) {
+                    ev.acknowledged = true;
+                }
+            }
+            CoreEvent::HygieneTimerUpdated { .. }
             | CoreEvent::ExternalVolumeScanned { .. }
             | CoreEvent::TouchIdStatusReady(_)
             | CoreEvent::TouchIdUpdated { .. }
@@ -1081,6 +1085,291 @@ impl AppState {
                     self.mark_dirty_and_clamp_selections();
                 }
             }
+            CoreEvent::CloudStorageReady(summary) => {
+                self.cloud_storage = Some(*summary);
+            }
+            CoreEvent::ZeroLossDedupeCompleted(report) => {
+                self.finish_busy(BusyOp::ZeroLossDedupe);
+                if !report.dry_run {
+                    let succeeded_targets: HashSet<PathBuf> = report
+                        .results
+                        .iter()
+                        .filter(|r| r.succeeded)
+                        .map(|r| r.target.clone())
+                        .collect();
+                    if !succeeded_targets.is_empty() {
+                        self.selected_dupe_paths
+                            .retain(|p| !succeeded_targets.contains(p));
+                        if let Some(dupes) = &mut self.duplicates {
+                            for g in &mut dupes.groups {
+                                g.paths.retain(|p| !succeeded_targets.contains(p));
+                                g.wasted_bytes = g
+                                    .file_size
+                                    .saturating_mul(g.paths.len().saturating_sub(1) as u64);
+                            }
+                            dupes.groups.retain(|g| g.paths.len() >= 2);
+                            dupes.total_wasted_bytes = dupes
+                                .groups
+                                .iter()
+                                .fold(0u64, |acc, g| acc.saturating_add(g.wasted_bytes));
+                            let valid_hashes: HashSet<&str> =
+                                dupes.groups.iter().map(|g| g.hash_hex.as_str()).collect();
+                            self.expanded_dupe_groups
+                                .retain(|h| valid_hashes.contains(h.as_str()));
+                        }
+                        self.mark_dirty_and_clamp_selections();
+                    }
+                }
+                let reclaimed_str = format_bytes(report.total_reclaimed_bytes);
+                let label = tr(self.language, "dedupe.reclaimed_zero_loss");
+                let first_err = report.results.iter().find_map(|r| r.error.as_deref());
+                let msg = match self.language {
+                    Language::En => {
+                        let base = format!(
+                            "{label}: {reclaimed_str} ({} succeeded, {} skipped, {} failed)",
+                            report.succeeded_count,
+                            report.skipped_unsupported_count,
+                            report.failed_count
+                        );
+                        if let Some(err) = first_err {
+                            format!("{base} — {err}")
+                        } else {
+                            base
+                        }
+                    }
+                    Language::Vi => {
+                        let base = format!(
+                            "{label}: {reclaimed_str} ({} thành công, {} bỏ qua, {} lỗi)",
+                            report.succeeded_count,
+                            report.skipped_unsupported_count,
+                            report.failed_count
+                        );
+                        if let Some(err) = first_err {
+                            format!("{base} — {err}")
+                        } else {
+                            base
+                        }
+                    }
+                };
+                let level = if report.failed_count > 0 {
+                    StatusLevel::Error
+                } else if report.skipped_unsupported_count > 0 && report.succeeded_count == 0 {
+                    StatusLevel::Warning
+                } else {
+                    StatusLevel::Success
+                };
+                self.set_banner_only(level, msg.clone());
+                self.push_toast(level, "dedupe", msg);
+                self.last_zero_loss_dedupe = Some(*report);
+            }
+            CoreEvent::DiskSnapshotSaved(summary) => {
+                self.finish_busy(BusyOp::DiskSnapshotSave);
+                let msg = format!(
+                    "{}: {} ({})",
+                    tr(self.language, "snapshot.save"),
+                    summary.id,
+                    format_bytes(summary.total_bytes)
+                );
+                self.disk_snapshots.retain(|s| s.id != summary.id);
+                self.disk_snapshots.insert(0, summary);
+                self.disk_snapshot_selected = 0;
+                self.mark_dirty_and_clamp_selections();
+                self.set_banner_only(StatusLevel::Success, msg.clone());
+                self.push_toast(StatusLevel::Success, "disk_snapshot", msg);
+            }
+            CoreEvent::DiskSnapshotsReady(snapshots) => {
+                self.disk_snapshots = snapshots;
+                self.mark_dirty_and_clamp_selections();
+            }
+            CoreEvent::DiskSnapshotDiffReady(diff) => {
+                self.finish_busy(BusyOp::DiskSnapshotDiff);
+                let sign = if diff.net_delta_bytes >= 0 { "+" } else { "-" };
+                let abs_delta =
+                    u64::try_from(diff.net_delta_bytes.unsigned_abs()).unwrap_or(u64::MAX);
+                let msg = format!(
+                    "{}: {sign}{} ({} -> {})",
+                    tr(self.language, "snapshot.diff"),
+                    format_bytes(abs_delta),
+                    format_bytes(diff.before_total_bytes),
+                    format_bytes(diff.after_total_bytes),
+                );
+                self.disk_snapshot_diff = Some(*diff);
+                self.set_banner_only(StatusLevel::Info, msg.clone());
+                self.push_toast(StatusLevel::Info, "disk_snapshot", msg);
+            }
+            CoreEvent::DiskSnapshotDeleted { id, deleted } => {
+                self.finish_busy(BusyOp::DiskSnapshotDelete);
+                if deleted {
+                    self.disk_snapshots.retain(|s| s.id != id);
+                    self.mark_dirty_and_clamp_selections();
+                }
+            }
+            CoreEvent::DiskSnapshotExported {
+                out_path,
+                bytes_written,
+            } => {
+                self.finish_busy(BusyOp::DiskSnapshotExport);
+                let msg = format!(
+                    "{}: {} ({})",
+                    tr(self.language, "snapshot.export_ncdu"),
+                    out_path.display(),
+                    format_bytes(bytes_written)
+                );
+                self.last_disk_snapshot_export = Some((out_path, bytes_written));
+                self.set_banner_only(StatusLevel::Success, msg.clone());
+                self.push_toast(StatusLevel::Success, "disk_snapshot", msg);
+            }
+            CoreEvent::AppFactoryResetReady { app, remnants } => {
+                self.finish_busy(BusyOp::AppFactoryReset);
+                let items: Vec<CleanItem> = remnants.iter().map(clean_item_from_remnant).collect();
+                if items.is_empty() {
+                    self.set_banner(
+                        StatusLevel::Info,
+                        tr(self.language, "tools.no_matching_remnants"),
+                    );
+                } else {
+                    let total_bytes: u64 = items
+                        .iter()
+                        .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+                    let preview: Vec<String> = items
+                        .iter()
+                        .take(4)
+                        .map(|i| {
+                            format!("  • {} ({})", i.path.display(), format_bytes(i.size_bytes))
+                        })
+                        .collect();
+                    let extra = if items.len() > 4 {
+                        format!("\n  ... +{}", items.len() - 4)
+                    } else {
+                        String::new()
+                    };
+                    let message = match self.language {
+                        Language::En => format!(
+                            "Factory reset `{}`? This moves {} config/cache/state item(s) ({}) to Trash while keeping the app binary:\n{}{extra}",
+                            app.name,
+                            items.len(),
+                            format_bytes(total_bytes),
+                            preview.join("\n")
+                        ),
+                        Language::Vi => format!(
+                            "Đặt lại cấu hình `{}`? Thao tác này chuyển {} mục cấu hình/cache ({}) vào Thùng rác và giữ lại ứng dụng:\n{}{extra}",
+                            app.name,
+                            items.len(),
+                            format_bytes(total_bytes),
+                            preview.join("\n")
+                        ),
+                    };
+                    self.confirm_modal = Some(ConfirmModal {
+                        title: tr(self.language, "apps.factory_reset").to_string(),
+                        message,
+                        action: ConfirmAction::CleanFactoryResetItems {
+                            app_name: app.name,
+                            items,
+                        },
+                    });
+                }
+            }
+            CoreEvent::ForcedUninstallReady { target, remnants } => {
+                self.finish_busy(BusyOp::ForcedUninstall);
+                let items: Vec<CleanItem> = remnants.iter().map(clean_item_from_remnant).collect();
+                if items.is_empty() {
+                    self.set_banner(
+                        StatusLevel::Info,
+                        tr(self.language, "tools.no_matching_remnants"),
+                    );
+                } else {
+                    let total_bytes: u64 = items
+                        .iter()
+                        .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+                    let preview: Vec<String> = items
+                        .iter()
+                        .take(4)
+                        .map(|i| {
+                            format!("  • {} ({})", i.path.display(), format_bytes(i.size_bytes))
+                        })
+                        .collect();
+                    let extra = if items.len() > 4 {
+                        format!("\n  ... +{}", items.len() - 4)
+                    } else {
+                        String::new()
+                    };
+                    let message = match self.language {
+                        Language::En => format!(
+                            "Move {} forced-uninstall remnant(s) ({}) for `{}` to Trash?\n{}{extra}",
+                            items.len(),
+                            format_bytes(total_bytes),
+                            target.display(),
+                            preview.join("\n")
+                        ),
+                        Language::Vi => format!(
+                            "Chuyển {} mục dữ liệu thừa gỡ cưỡng bức ({}) của `{}` vào Thùng rác?\n{}{extra}",
+                            items.len(),
+                            format_bytes(total_bytes),
+                            target.display(),
+                            preview.join("\n")
+                        ),
+                    };
+                    self.confirm_modal = Some(ConfirmModal {
+                        title: tr(self.language, "apps.forced_uninstall").to_string(),
+                        message,
+                        action: ConfirmAction::CleanForcedUninstallItems { target, items },
+                    });
+                }
+            }
+            CoreEvent::SentinelLeftoverItemsReady { event_id, items } => {
+                self.finish_busy(BusyOp::SentinelLeftovers);
+                if items.is_empty() {
+                    self.set_banner(
+                        StatusLevel::Info,
+                        tr(self.language, "tools.no_matching_remnants"),
+                    );
+                } else {
+                    let total_bytes: u64 = items
+                        .iter()
+                        .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+                    let preview: Vec<String> = items
+                        .iter()
+                        .take(4)
+                        .map(|i| {
+                            format!("  • {} ({})", i.path.display(), format_bytes(i.size_bytes))
+                        })
+                        .collect();
+                    let extra = if items.len() > 4 {
+                        format!("\n  ... +{}", items.len() - 4)
+                    } else {
+                        String::new()
+                    };
+                    let message = match self.language {
+                        Language::En => format!(
+                            "Move {} Sentinel leftover file(s) ({}) to Trash?\n{}{extra}",
+                            items.len(),
+                            format_bytes(total_bytes),
+                            preview.join("\n")
+                        ),
+                        Language::Vi => format!(
+                            "Chuyển {} tệp còn sót do Sentinel phát hiện ({}) vào Thùng rác?\n{}{extra}",
+                            items.len(),
+                            format_bytes(total_bytes),
+                            preview.join("\n")
+                        ),
+                    };
+                    self.confirm_modal = Some(ConfirmModal {
+                        title: tr(self.language, "apps.sentinel_clean_leftovers").to_string(),
+                        message,
+                        action: ConfirmAction::CleanSentinelLeftovers { event_id, items },
+                    });
+                }
+            }
+            CoreEvent::BrowserDomainStorageReady(entries) => {
+                self.browser_domains = entries;
+            }
+            CoreEvent::BrowserExtensionsReady(extensions) => {
+                self.browser_extensions = extensions;
+            }
+            CoreEvent::PredictiveSmartReady { reports, trends } => {
+                self.predictive_smart_reports = reports;
+                self.predictive_smart_trends = trends;
+            }
             CoreEvent::Error(msg) => {
                 self.clear_busy();
                 self.sentinel_toggle_pending = false;
@@ -1089,6 +1378,44 @@ impl AppState {
                 self.recovery_scan_progress = None;
                 self.recovery_image_progress = None;
                 self.handle_elevation_submit_error(&msg);
+                let is_smart_gate = (msg.contains("allow_failing_drive")
+                    || msg.contains("FailingDriveBlocked")
+                    || msg.contains("failing drive"))
+                    && (msg.contains("S.M.A.R.T.")
+                        || msg.contains("CreateDiskImage")
+                        || msg.contains("disk image"));
+                if is_smart_gate {
+                    let source_path = self
+                        .recovery_scan_source_path
+                        .clone()
+                        .or_else(|| {
+                            self.recovery_drives
+                                .get(clamp_index(
+                                    self.recovery_drive_selected,
+                                    self.recovery_drives.len(),
+                                ))
+                                .map(|d| d.device_path.clone())
+                        })
+                        .unwrap_or_default();
+                    self.recovery_blocked_drive_reason = Some((source_path.clone(), msg.clone()));
+                    if self.active_tab == TabId::Recovery
+                        && self.recovery_subview == RecoverySubView::DeepScan
+                        && !self.recovery_allow_failing_drive
+                        && !source_path.as_os_str().is_empty()
+                    {
+                        self.confirm_modal = Some(ConfirmModal {
+                            title: tr(self.language, "smart.failing").to_string(),
+                            message: format!(
+                                "{}\n\n{}\n\n{} / {}",
+                                tr(self.language, "smart.gate_blocked"),
+                                msg,
+                                tr(self.language, "smart.image_first_cta"),
+                                tr(self.language, "smart.override_failing"),
+                            ),
+                            action: ConfirmAction::RecoveryOverrideFailingDrive { source_path },
+                        });
+                    }
+                }
                 self.record_core_error(msg);
             }
         }

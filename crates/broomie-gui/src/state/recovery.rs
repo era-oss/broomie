@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use broomie_core::RecoverySessionSummary;
+use broomie_core::monitor::{SmartPredictiveReport, SmartTrendDelta};
 use broomie_core::recovery::{
     AuditUndoSession, ConflictPolicy, DestinationCheck, DiskImageProgress, DiskImageSummary,
     DriveEntry, DriveInspection, EncryptionStatus, MediaCategory, PreviewPayload, Recoverability,
@@ -93,6 +94,7 @@ pub struct RecoveryState {
     pub recoverability_filter: Option<String>,
     pub active_session_id: Option<String>,
     pub scanning: bool,
+    pub allow_failing_drive: bool,
     pub scan_progress: Option<RecoveryScanProgress>,
     pub scan_summary: Option<RecoveryScanSummary>,
     pub candidates: Vec<RecoveryCandidate>,
@@ -148,6 +150,7 @@ impl Default for RecoveryState {
             recoverability_filter: None,
             active_session_id: None,
             scanning: false,
+            allow_failing_drive: false,
             scan_progress: None,
             scan_summary: None,
             candidates: Vec::new(),
@@ -342,6 +345,47 @@ impl RecoveryState {
             Some(DestinationCheck::Unknown { .. }) => self.image_allow_unknown_dest,
             Some(DestinationCheck::SameDrive { .. }) | None => false,
         }
+    }
+
+    /// Finds the predictive S.M.A.R.T. report (and optional trend delta) matching `selected_source_path`.
+    pub fn matching_smart_report<'a>(
+        &self,
+        reports: &'a [SmartPredictiveReport],
+        trends: &'a [SmartTrendDelta],
+    ) -> Option<(&'a SmartPredictiveReport, Option<&'a SmartTrendDelta>)> {
+        let src = self.selected_source_path.as_ref()?;
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("img" | "raw" | "dd" | "iso" | "bin")) {
+            return None;
+        }
+        let src_str = src.to_string_lossy();
+        let active_drive_id = self.active_drive().map(|d| d.id.as_str());
+
+        if let Some((idx, rep)) = reports
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.device_id == src_str)
+        {
+            return Some((rep, trends.get(idx)));
+        }
+
+        let mut best: Option<(usize, usize, &SmartPredictiveReport)> = None;
+        for (idx, rep) in reports.iter().enumerate() {
+            let dev = rep.device_id.as_str();
+            let dev_base = dev.rsplit(['/', '\\']).next().unwrap_or(dev);
+            let matched = src_str.starts_with(dev)
+                || active_drive_id.is_some_and(|id| id == dev_base || id.starts_with(dev_base));
+            if matched {
+                let score = dev.len();
+                if best.is_none_or(|(_, best_len, _)| score > best_len) {
+                    best = Some((idx, score, rep));
+                }
+            }
+        }
+        best.map(|(idx, _, rep)| (rep, trends.get(idx)))
     }
 }
 

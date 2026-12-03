@@ -603,7 +603,7 @@ pub async fn run_installers(
     ensure_clean_did_not_fail_all(&clean_summary)
 }
 
-fn build_dry_run_clean_summary(items: Vec<CleanItem>) -> CleanSummary {
+pub(crate) fn build_dry_run_clean_summary(items: Vec<CleanItem>) -> CleanSummary {
     let ts_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -650,7 +650,7 @@ fn build_dry_run_clean_summary(items: Vec<CleanItem>) -> CleanSummary {
     }
 }
 
-fn ensure_clean_did_not_fail_all(summary: &CleanSummary) -> miette::Result<()> {
+pub(crate) fn ensure_clean_did_not_fail_all(summary: &CleanSummary) -> miette::Result<()> {
     if summary.mode != DeletionMode::DryRun
         && summary.failed_count > 0
         && summary.succeeded_count == 0
@@ -664,7 +664,7 @@ fn ensure_clean_did_not_fail_all(summary: &CleanSummary) -> miette::Result<()> {
     Ok(())
 }
 
-fn extract_scan_summary(events: Vec<CoreEvent>) -> miette::Result<ScanSummary> {
+pub(crate) fn extract_scan_summary(events: Vec<CoreEvent>) -> miette::Result<ScanSummary> {
     events
         .into_iter()
         .find_map(|ev| match ev {
@@ -674,7 +674,7 @@ fn extract_scan_summary(events: Vec<CoreEvent>) -> miette::Result<ScanSummary> {
         .ok_or_else(|| miette!("backend did not emit ScanCompleted event"))
 }
 
-fn extract_clean_summary(events: Vec<CoreEvent>) -> miette::Result<CleanSummary> {
+pub(crate) fn extract_clean_summary(events: Vec<CoreEvent>) -> miette::Result<CleanSummary> {
     events
         .into_iter()
         .find_map(|ev| match ev {
@@ -759,7 +759,7 @@ fn write_scan_human(
     Ok(())
 }
 
-fn write_clean_human(out: &mut dyn Write, summary: &CleanSummary) -> miette::Result<()> {
+pub(crate) fn write_clean_human(out: &mut dyn Write, summary: &CleanSummary) -> miette::Result<()> {
     writeln!(
         out,
         "Clean Summary (session: {}, mode: {:?}, freed: {}, succeeded: {}, skipped: {}, failed: {})",

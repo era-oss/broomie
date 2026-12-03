@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
+use broomie_core::Language;
 use broomie_core::analyzer::MediaKind;
+use chrono::{DateTime, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -74,6 +76,27 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 Some(Span::styled(
                     format!(" [b] {} ", tr(state.language, "disk.tree_bars_badge")),
                     palette.pill_accent_style(),
+                ))
+            } else if !state.disk_snapshots.is_empty() {
+                Some(Span::styled(
+                    format!(
+                        " {}: {} ",
+                        tr(state.language, "snapshot.list"),
+                        state.disk_snapshots.len()
+                    ),
+                    palette.pill_secondary_style(),
+                ))
+            } else if let Some(cs) = &state.cloud_storage
+                && (cs.total_hydrated_bytes > 0 || cs.total_dataless_placeholders > 0)
+            {
+                Some(Span::styled(
+                    format!(
+                        " {}: {} ({}) ",
+                        tr(state.language, "cloud.title"),
+                        format_bytes(cs.total_hydrated_bytes),
+                        cs.total_dataless_placeholders
+                    ),
+                    palette.pill_secondary_style(),
                 ))
             } else {
                 None
@@ -705,10 +728,238 @@ fn render_tree_inspector(
     }
 
     append_hidden_space_insights_lines(&mut lines, state, &palette);
+    append_cloud_storage_lines(&mut lines, state, &palette);
+    append_disk_snapshots_lines(&mut lines, state, &palette);
 
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
     state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn format_signed_i128_bytes(bytes: i128) -> String {
+    let sign = if bytes > 0 {
+        "+"
+    } else if bytes < 0 {
+        "-"
+    } else {
+        ""
+    };
+    let abs = u64::try_from(bytes.unsigned_abs()).unwrap_or(u64::MAX);
+    format!("{sign}{}", format_bytes(abs))
+}
+
+fn append_cloud_storage_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let Some(cs) = &state.cloud_storage else {
+        return;
+    };
+    if !lines.is_empty() {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        tr(state.language, "cloud.title"),
+        Style::default()
+            .fg(palette.accent_secondary)
+            .add_modifier(Modifier::BOLD),
+    )));
+    if cs.providers.is_empty()
+        && cs.total_hydrated_bytes == 0
+        && cs.total_dataless_placeholders == 0
+    {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "cloud.empty"),
+            palette.muted_style(),
+        )));
+        return;
+    }
+    lines.push(Line::from(vec![
+        Span::styled("• ", Style::default().fg(palette.accent)),
+        Span::styled(
+            format!(
+                "{} ({} {})",
+                format_bytes(cs.total_hydrated_bytes),
+                cs.total_hydrated_files,
+                tr(state.language, "cleaner.files")
+            ),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" · {} placeholders", cs.total_dataless_placeholders),
+            palette.muted_style(),
+        ),
+    ]));
+    if cs.total_cache_bytes > 0 {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                format!(
+                    "{}: {}",
+                    tr(state.language, "cloud.reclaim_local"),
+                    format_bytes(cs.total_cache_bytes)
+                ),
+                palette.muted_style(),
+            ),
+        ]));
+    }
+}
+
+fn append_disk_snapshots_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    if !lines.is_empty() {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} ({})",
+            tr(state.language, "snapshot.list"),
+            state.disk_snapshots.len()
+        ),
+        Style::default()
+            .fg(palette.accent_secondary)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "[n] {} · [D] {} · [E] {}",
+            tr(state.language, "snapshot.save"),
+            tr(state.language, "snapshot.diff"),
+            tr(state.language, "snapshot.export_ncdu"),
+        ),
+        palette.muted_style(),
+    )));
+
+    if state.disk_snapshots.is_empty() {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "snapshot.empty"),
+            palette.muted_style(),
+        )));
+    } else {
+        for (idx, snap) in state.disk_snapshots.iter().take(5).enumerate() {
+            let ts = DateTime::<Utc>::from_timestamp_millis(snap.captured_at_ms)
+                .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| snap.captured_at_ms.to_string());
+            let label = snap
+                .label
+                .as_deref()
+                .filter(|l| !l.is_empty())
+                .unwrap_or(&snap.id);
+            let marker = if idx == state.disk_snapshot_selected {
+                "▶ "
+            } else {
+                "• "
+            };
+            lines.push(Line::from(vec![
+                Span::styled(marker, Style::default().fg(palette.accent)),
+                Span::styled(
+                    format!("{label} "),
+                    Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{} ", format_bytes(snap.total_bytes)),
+                    Style::default().fg(palette.warning),
+                ),
+                Span::styled(
+                    format!("({ts} · {})", snap.root_path),
+                    palette.muted_style(),
+                ),
+            ]));
+        }
+        if state.disk_snapshots.len() > 5 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  +{} {}",
+                    state.disk_snapshots.len() - 5,
+                    tr(state.language, "tools.more_suffix")
+                ),
+                palette.muted_style(),
+            )));
+        }
+    }
+
+    if let Some((path, written)) = &state.last_disk_snapshot_export {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "snapshot.export_ncdu")),
+                palette.muted_style(),
+            ),
+            Span::styled(
+                format!("{} ({})", path.display(), format_bytes(*written)),
+                Style::default().fg(palette.success),
+            ),
+        ]));
+    }
+
+    if let Some(diff) = &state.disk_snapshot_diff {
+        lines.push(Line::from(""));
+        let net_style = if diff.net_delta_bytes > 0 {
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD)
+        } else if diff.net_delta_bytes < 0 {
+            Style::default()
+                .fg(palette.success)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            palette.muted_style()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "snapshot.diff")),
+                palette.title_style(),
+            ),
+            Span::styled(format_signed_i128_bytes(diff.net_delta_bytes), net_style),
+            Span::styled(
+                format!(
+                    " ({} -> {})",
+                    format_bytes(diff.before_total_bytes),
+                    format_bytes(diff.after_total_bytes)
+                ),
+                palette.muted_style(),
+            ),
+        ]));
+        if !diff.top_grew.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("{}:", tr(state.language, "snapshot.grew")),
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for delta in diff.top_grew.iter().take(5) {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {} ", format_signed_i128_bytes(delta.delta_bytes)),
+                        Style::default().fg(palette.warning),
+                    ),
+                    Span::raw(delta.relative_path.clone()),
+                ]));
+            }
+        }
+        if !diff.top_shrunk.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("{}:", tr(state.language, "snapshot.shrunk")),
+                Style::default()
+                    .fg(palette.success)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for delta in diff.top_shrunk.iter().take(5) {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {} ", format_signed_i128_bytes(delta.delta_bytes)),
+                        Style::default().fg(palette.success),
+                    ),
+                    Span::raw(delta.relative_path.clone()),
+                ]));
+            }
+        }
+    }
 }
 
 fn render_hidden_insights_compact_bar(
@@ -1181,11 +1432,61 @@ fn render_dupes_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         return;
     }
 
-    let list_area = if searching && inner.height >= 2 {
+    let mut body_area = inner;
+    if body_area.height >= 3 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
-            .split(inner);
+            .split(body_area);
+        let hint_line = Line::from(vec![
+            Span::styled(
+                "[f] ",
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                tr(state.language, "dedupe.action_reflink"),
+                palette.muted_style(),
+            ),
+            Span::styled(" · ", palette.subtle_border_style()),
+            Span::styled(
+                "[H] ",
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                tr(state.language, "dedupe.action_hardlink"),
+                palette.muted_style(),
+            ),
+            Span::styled(" · ", palette.subtle_border_style()),
+            Span::styled(
+                "[c] ",
+                Style::default()
+                    .fg(palette.info)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                match state.language {
+                    Language::En => "Trash",
+                    Language::Vi => "Thùng rác",
+                },
+                palette.muted_style(),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(hint_line).style(palette.surface_style()),
+            chunks[0],
+        );
+        body_area = chunks[1];
+    }
+
+    let list_area = if searching && body_area.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(body_area);
         render_inline_search_bar(
             frame,
             chunks[0],
@@ -1199,7 +1500,7 @@ fn render_dupes_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         );
         chunks[1]
     } else {
-        inner
+        body_area
     };
 
     if row_count == 0 {

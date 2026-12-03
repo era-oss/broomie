@@ -4,12 +4,17 @@
 //! path resolution ([`StandardPaths`]), per-action privilege elevation ([`ElevationPlan`]),
 //! and cross-platform process inspection/signaling ([`ProcessInspector`], [`ProcessSignaler`]).
 
+pub mod cloud;
 pub mod detect;
 pub mod elevation;
 pub mod error;
 pub mod paths;
 pub mod process;
 
+pub use cloud::{
+    CloudHydrationState, CloudProvider, DehydrateOutcome, dehydrate_cloud_file,
+    detect_cloud_provider_for_path, is_cloud_placeholder, is_cloud_placeholder_metadata,
+};
 pub use detect::{
     DevToolchain, ElevationTool, LinuxDistro, OsKind, PackageManager, PlatformProfile,
     PrivilegeLevel,

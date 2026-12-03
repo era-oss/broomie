@@ -165,7 +165,7 @@ async fn render_all_eight_tabs_and_subviews_without_panics() {
     assert!(txt.contains("chromium-headless"));
     assert!(txt.contains("[Runaway]"));
 
-    // 7. Junk Radar (all 3 subviews)
+    // 7. Junk Radar (all 4 subviews)
     state.active_tab = TabId::JunkRadar;
     state.radar_subview = RadarSubView::Writers;
     let (_buf, txt) = draw_to_string(&mut state, 130, 38);
@@ -176,6 +176,8 @@ async fn render_all_eight_tabs_and_subviews_without_panics() {
     state.radar_subview = RadarSubView::Audit;
     let (_buf, txt) = draw_to_string(&mut state, 130, 38);
     assert!(txt.contains("system.common"));
+    state.radar_subview = RadarSubView::Sentinel;
+    let (_buf, _txt) = draw_to_string(&mut state, 130, 38);
 
     // 8. Tools (all 3 subviews)
     state.active_tab = TabId::Tools;
@@ -5328,4 +5330,755 @@ async fn idle_tui_poll_interval_drops_when_idle() {
     state.is_busy = false;
     state.push_toast(StatusLevel::Info, "test", "hello");
     assert_eq!(tui_ui_tick_interval(&state), Duration::from_millis(150));
+}
+
+#[tokio::test]
+async fn v0_3_0_recovery_smart_gate_and_predictive_smart_monitor() {
+    use broomie_core::monitor::{
+        SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
+    };
+    use broomie_core::recovery::{DriveEntry, EncryptionStatus, PartitionScheme};
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+
+    // 1. allow_failing_drive defaults to false
+    assert!(!state.recovery_allow_failing_drive);
+    state.active_tab = TabId::Recovery;
+    state.recovery_subview = RecoverySubView::DeepScan;
+    state.recovery_drives = vec![DriveEntry {
+        id: "sda".to_string(),
+        name: "Failing Drive".to_string(),
+        device_path: PathBuf::from("/dev/sda"),
+        mount_points: vec![PathBuf::from("/mnt/data")],
+        total_bytes: 512 * 1024 * 1024,
+        sector_size: 512,
+        filesystem: Some("ext4".to_string()),
+        removable: false,
+        is_ssd: Some(false),
+        is_system_volume: false,
+        encryption: EncryptionStatus::Unencrypted,
+        scheme: PartitionScheme::Gpt,
+    }];
+    state.recovery_drive_selected = 0;
+
+    let scan_eff = state.apply_action(Action::TriggerScan);
+    assert!(scan_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::StartRecoveryScan {
+            allow_failing_drive: false,
+            ..
+        })
+    )));
+
+    // 2. S.M.A.R.T. failing-drive gate error opens ConfirmModal & stores inspectable reason
+    state.apply_event(CoreEvent::Error(
+        "S.M.A.R.T. safety gate blocked direct recovery scan on failing drive `/dev/sda` (ATA ID 5 Reallocated_Sector_Ct = 42). Create a sector-by-sector .img disk image first (CreateDiskImage), or re-run with explicit override (`allow_failing_drive = true`).".to_string(),
+    ));
+    assert!(state.recovery_blocked_drive_reason.is_some());
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::RecoveryOverrideFailingDrive { source_path }) if source_path == &PathBuf::from("/dev/sda")
+    ));
+
+    // Cancel keeps allow_failing_drive=false and surfaces block explanation + image-first CTA
+    state.apply_action(Action::Cancel);
+    assert!(!state.recovery_allow_failing_drive);
+    let (_buf_blocked, txt_blocked) = draw_to_string(&mut state, 145, 40);
+    assert!(txt_blocked.contains("Deep scan blocked: S.M.A.R.T. indicates this drive is failing"));
+    assert!(txt_blocked.contains("Create Disk Image First"));
+    assert!(txt_blocked.contains("Proceed Anyway (Unsafe Override)"));
+
+    // Explicit override toggle (`F`) opens ConfirmModal and confirming dispatches allow_failing_drive=true
+    let toggle_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(toggle_act, Action::RecoveryToggleAllowFailingDrive);
+    state.apply_action(toggle_act);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::RecoveryOverrideFailingDrive { .. })
+    ));
+    let confirm_eff = state.apply_action(Action::Confirm);
+    assert!(state.recovery_allow_failing_drive);
+    assert!(confirm_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::StartRecoveryScan {
+            allow_failing_drive: true,
+            ..
+        })
+    )));
+    // Toggling F again disables override without a modal
+    state.apply_action(Action::RecoveryToggleAllowFailingDrive);
+    assert!(!state.recovery_allow_failing_drive);
+
+    // 3. Monitor entry & refresh dispatch SamplePredictiveSmart and render grades + Backblaze sectors + image-first alert
+    let enter_mon = state.apply_action(Action::SelectTab(TabId::Monitor));
+    assert!(enter_mon.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SamplePredictiveSmart)
+    )));
+    let refresh_mon = state.apply_action(Action::TriggerScan);
+    assert!(refresh_mon.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SamplePredictiveSmart)
+    )));
+    for eff in enter_mon {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert_eq!(state.predictive_smart_reports.len(), 2);
+
+    // Inject Healthy, Warning, and Failing predictive reports with Backblaze sector counts
+    state.apply_event(CoreEvent::PredictiveSmartReady {
+        reports: vec![
+            SmartPredictiveReport {
+                device_id: "/dev/sdb".to_string(),
+                model: "Seagate IronWolf".to_string(),
+                protocol: SmartProtocol::Sata,
+                grade: SmartHealthGrade::Failing,
+                temperature_c: Some(54),
+                wear_percent: None,
+                reallocated_sectors: Some(12),
+                reported_uncorrect: Some(4),
+                command_timeouts: Some(2),
+                pending_sectors: Some(5),
+                uncorrectable_sectors: Some(3),
+                nvme_critical_warning: None,
+                nvme_available_spare: None,
+                nvme_media_errors: None,
+                reasons: vec!["ATA ID 198 Offline_Uncorrectable = 3".to_string()],
+                recommend_image_first: true,
+            },
+            SmartPredictiveReport {
+                device_id: "/dev/sda".to_string(),
+                model: "WD Red".to_string(),
+                protocol: SmartProtocol::Sata,
+                grade: SmartHealthGrade::Warning,
+                temperature_c: Some(40),
+                wear_percent: None,
+                reallocated_sectors: Some(2),
+                reported_uncorrect: Some(0),
+                command_timeouts: Some(0),
+                pending_sectors: Some(0),
+                uncorrectable_sectors: Some(0),
+                nvme_critical_warning: None,
+                nvme_available_spare: None,
+                nvme_media_errors: None,
+                reasons: vec!["ATA ID 5 Reallocated_Sector_Ct = 2".to_string()],
+                recommend_image_first: false,
+            },
+            SmartPredictiveReport {
+                device_id: "/dev/nvme0n1".to_string(),
+                model: "Samsung 990".to_string(),
+                protocol: SmartProtocol::Nvme,
+                grade: SmartHealthGrade::Healthy,
+                temperature_c: Some(38),
+                wear_percent: Some(3),
+                reallocated_sectors: None,
+                reported_uncorrect: None,
+                command_timeouts: None,
+                pending_sectors: None,
+                uncorrectable_sectors: None,
+                nvme_critical_warning: Some(0),
+                nvme_available_spare: Some(100),
+                nvme_media_errors: Some(0),
+                reasons: Vec::new(),
+                recommend_image_first: false,
+            },
+        ],
+        trends: vec![
+            SmartTrendDelta {
+                reallocated_delta: 4,
+                pending_delta: 2,
+                uncorrectable_delta: 1,
+                nvme_media_errors_delta: 0,
+                worsening: true,
+                summary: "Worsening: reallocated +4, pending +2".to_string(),
+            },
+            SmartTrendDelta {
+                reallocated_delta: 0,
+                pending_delta: 0,
+                uncorrectable_delta: 0,
+                nvme_media_errors_delta: 0,
+                worsening: false,
+                summary: "Stable".to_string(),
+            },
+            SmartTrendDelta {
+                reallocated_delta: 0,
+                pending_delta: 0,
+                uncorrectable_delta: 0,
+                nvme_media_errors_delta: 0,
+                worsening: false,
+                summary: "Stable".to_string(),
+            },
+        ],
+    });
+
+    // Wide Monitor + Compact w-focus Inspector in EN and VI
+    state.language = Language::En;
+    let (_buf_wide, txt_wide) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_wide.contains("Failing"));
+    assert!(txt_wide.contains("Create Disk Image First"));
+    assert!(txt_wide.contains("Realloc:12"));
+
+    state.focus_pane = broomie_tui::FocusPane::Inspector;
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        state.inspector_scroll = 0;
+        let (_buf_cmp, txt_cmp) = draw_to_string(&mut state, 80, 24);
+        let (_buf_cmp2, mut txt_scroll) = draw_to_string(&mut state, 80, 36);
+        txt_scroll.push_str(&txt_cmp);
+        assert!(txt_scroll.contains("Realloc:12") && txt_scroll.contains("Pend:5"));
+        assert!(txt_scroll.contains("OffUncorr:3"));
+        match lang {
+            Language::En => {
+                assert!(txt_scroll.contains("Predictive S.M.A.R.T. Disk Health"));
+                assert!(txt_scroll.contains("Failing"));
+                assert!(txt_scroll.contains("Warning"));
+                assert!(txt_scroll.contains("Healthy"));
+                assert!(txt_scroll.contains("Create Disk Image First"));
+            }
+            Language::Vi => {
+                assert!(txt_scroll.contains("Dự báo sức khỏe ổ đĩa S.M.A.R.T."));
+                assert!(txt_scroll.contains("Sắp hỏng"));
+                assert!(txt_scroll.contains("Cảnh báo"));
+                assert!(txt_scroll.contains("Tốt"));
+                assert!(txt_scroll.contains("Tạo ảnh đĩa trước"));
+            }
+        }
+        assert!(!txt_scroll.contains("SmartPredictiveReport"));
+        assert!(!txt_scroll.contains("SmartHealthGrade::"));
+    }
+}
+
+#[tokio::test]
+async fn v0_3_0_zero_loss_dedupe_reflink_hardlink_flow() {
+    use broomie_core::analyzer::DedupeAction;
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.active_tab = TabId::Disk;
+    state.disk_subview = DiskSubView::Duplicates;
+    state.media_dupe_mode = false;
+    state.disk_selected = 0;
+
+    // 1. Reflink keybinding (`f`) opens ConfirmModal without shared-inode warning
+    let reflink_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(reflink_act, Action::DedupeZeroLossReflink);
+    let pre_eff = state.apply_action(reflink_act);
+    assert!(pre_eff.is_empty());
+    let modal_ref = state.confirm_modal.as_ref().expect("Reflink ConfirmModal");
+    assert!(matches!(
+        modal_ref.action,
+        ConfirmAction::DeduplicateZeroLoss {
+            action: DedupeAction::Reflink,
+            ..
+        }
+    ));
+    let eff_ref = state.apply_action(Action::Confirm);
+    assert!(eff_ref.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::DeduplicateGroupZeroLoss {
+            action: DedupeAction::Reflink,
+            dry_run: false,
+            ..
+        })
+    )));
+    for eff in eff_ref {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.last_zero_loss_dedupe.is_some());
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.message.contains("Reclaimed via Zero-Loss Deduplication"))
+    );
+
+    // 2. Hardlink keybinding (`H`) opens ConfirmModal with explicit shared-inode warning
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::FindDuplicates {
+            root: backend.paths().home,
+            min_size_bytes: 1024,
+            include_empty_broken: true,
+        },
+    )
+    .await;
+    state.dismiss_toasts();
+    state.disk_selected = 0;
+    let hardlink_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(hardlink_act, Action::DedupeZeroLossHardlink);
+    state.apply_action(hardlink_act);
+    let modal_hl = state.confirm_modal.as_ref().expect("Hardlink ConfirmModal");
+    assert!(modal_hl.message.contains("share the same inode"));
+    assert!(matches!(
+        modal_hl.action,
+        ConfirmAction::DeduplicateZeroLoss {
+            action: DedupeAction::Hardlink,
+            ..
+        }
+    ));
+    let eff_hl = state.apply_action(Action::Confirm);
+    for eff in eff_hl {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert_eq!(
+        state.last_zero_loss_dedupe.as_ref().map(|r| r.action),
+        Some(DedupeAction::Hardlink)
+    );
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.message.contains("Reclaimed via Zero-Loss Deduplication"))
+    );
+}
+
+#[tokio::test]
+async fn v0_3_0_cloud_storage_summary_and_dehydrate_flow() {
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+
+    // Entering Cleaner dispatches ScanCloudStorage
+    let enter_eff = state.apply_action(Action::SelectTab(TabId::Cleaner));
+    assert!(
+        enter_eff
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ScanCloudStorage)))
+    );
+    for eff in enter_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.cloud_storage.is_some());
+
+    // Render Cleaner & Disk with Cloud Storage summary badge
+    let (_buf_cln, txt_cln) = draw_to_string(&mut state, 145, 40);
+    assert!(txt_cln.contains("Cloud Storage & Local Cache"));
+    assert!(txt_cln.contains("820 placeholders"));
+
+    state.active_tab = TabId::Disk;
+    state.disk_subview = DiskSubView::Tree;
+    let (_buf_dsk, txt_dsk) = draw_to_string(&mut state, 145, 40);
+    assert!(txt_dsk.contains("Cloud Storage & Local Cache"));
+    assert!(txt_dsk.contains("820 placeholders"));
+
+    // Dehydrate CleanMethod::CloudDehydrate item via Cleaner confirm & clean flow
+    state.active_tab = TabId::Cleaner;
+    let cloud_item = CleanItem {
+        id: "system.cloud_dehydrate:video.mov".to_string(),
+        cleaner_id: "system.cloud_dehydrate".to_string(),
+        label: "iCloud Drive: video.mov".to_string(),
+        path: backend.paths().home.join("Dropbox/video.mov"),
+        allowed_root: Some(backend.paths().home.join("Dropbox")),
+        size_bytes: 50 * 1024 * 1024,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::CloudDehydrate,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+    state
+        .scan_summary
+        .as_mut()
+        .unwrap()
+        .items
+        .push(cloud_item.clone());
+    state.selected_item_ids.clear();
+    state.selected_item_ids.insert(cloud_item.id.clone());
+
+    state.apply_action(Action::TriggerClean);
+    let modal = state
+        .confirm_modal
+        .as_ref()
+        .expect("Dehydrate ConfirmModal");
+    assert_eq!(modal.title, "Dehydrate Local Files");
+    assert!(modal.message.contains("Dehydrate 1 local cloud file"));
+    let eff = state.apply_action(Action::Confirm);
+    assert!(eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::CleanItems { items, .. })
+            if items.len() == 1 && matches!(items[0].method, CleanMethod::CloudDehydrate)
+    )));
+    state.apply_event(CoreEvent::CleanCompleted(broomie_core::CleanSummary {
+        session_id: "s-cloud".to_string(),
+        mode: broomie_core::DeletionMode::Trash,
+        freed_bytes: 50 * 1024 * 1024,
+        succeeded_count: 1,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: vec![broomie_core::CleanItemOutcome {
+            item_id: cloud_item.id.clone(),
+            path: cloud_item.path.clone(),
+            size_bytes: cloud_item.size_bytes,
+            outcome: "Dehydrated".to_string(),
+            error: None,
+        }],
+    }));
+    assert!(!state.selected_item_ids.contains(&cloud_item.id));
+}
+
+#[tokio::test]
+async fn v0_3_0_disk_snapshots_temporal_diff_and_ncdu_export() {
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.active_tab = TabId::Disk;
+    state.disk_subview = DiskSubView::Tree;
+
+    // `n` saves snapshot, `D` diffs snapshots, `E` exports ncdu JSON
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::SaveDiskSnapshot
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::DiffDiskSnapshots
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::ExportDiskSnapshotNcdu
+    );
+
+    for _ in 0..2 {
+        let eff = state.apply_action(Action::SaveDiskSnapshot);
+        for e in eff {
+            if let TuiEffect::DispatchCore(cmd) = e {
+                dispatch_into_state(&backend, &mut state, cmd).await;
+            }
+        }
+    }
+    assert_eq!(state.disk_snapshots.len(), 2);
+
+    let list_eff = state.apply_action(Action::ListDiskSnapshots);
+    for e in list_eff {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.disk_snapshots.len() >= 2);
+
+    // Inject a rich DiskSnapshotDiff with both grew and shrunk deltas and verify rendering
+    let diff_eff = state.apply_action(Action::DiffDiskSnapshots);
+    for e in diff_eff {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    state.apply_event(CoreEvent::DiskSnapshotDiffReady(Box::new(
+        broomie_core::analyzer::DiskSnapshotDiff {
+            before_total_bytes: 100 * 1024 * 1024,
+            after_total_bytes: 140 * 1024 * 1024,
+            net_delta_bytes: 40 * 1024 * 1024,
+            top_grew: vec![broomie_core::analyzer::DiskPathDelta {
+                relative_path: "target/debug".to_string(),
+                path: PathBuf::from("/home/tester/target/debug"),
+                before_bytes: 10 * 1024 * 1024,
+                after_bytes: 60 * 1024 * 1024,
+                delta_bytes: 50 * 1024 * 1024,
+                is_dir: true,
+            }],
+            top_shrunk: vec![broomie_core::analyzer::DiskPathDelta {
+                relative_path: "Downloads/old.iso".to_string(),
+                path: PathBuf::from("/home/tester/Downloads/old.iso"),
+                before_bytes: 20 * 1024 * 1024,
+                after_bytes: 10 * 1024 * 1024,
+                delta_bytes: -10 * 1024 * 1024,
+                is_dir: false,
+            }],
+            added_paths: Vec::new(),
+            removed_paths: Vec::new(),
+        },
+    )));
+
+    let exp_eff = state.apply_action(Action::ExportDiskSnapshotNcdu);
+    for e in exp_eff {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.last_disk_snapshot_export.is_some());
+
+    state.focus_pane = broomie_tui::FocusPane::Inspector;
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        state.inspector_scroll = 0;
+        let (_buf_top, txt_top) = draw_to_string(&mut state, 150, 42);
+        for _ in 0..8 {
+            state.apply_action(Action::MoveDown);
+        }
+        let (_buf_bot, mut txt) = draw_to_string(&mut state, 150, 42);
+        txt.push_str(&txt_top);
+        assert!(txt.contains("target/debug"));
+        assert!(txt.contains("Downloads/old.iso"));
+        match lang {
+            Language::En => {
+                assert!(txt.contains("Saved Disk Snapshots"));
+                assert!(txt.contains("Compare Snapshots"));
+                assert!(txt.contains("Grew"));
+                assert!(txt.contains("Shrunk"));
+            }
+            Language::Vi => {
+                assert!(txt.contains("Các mốc ổ đĩa đã lưu"));
+                assert!(txt.contains("So sánh mốc dung lượng"));
+                assert!(txt.contains("Tăng"));
+                assert!(txt.contains("Giảm"));
+            }
+        }
+    }
+
+    // DiskSnapshotDeleted removes snapshot from list
+    let del_id = state.disk_snapshots[0].id.clone();
+    state.apply_event(CoreEvent::DiskSnapshotDeleted {
+        id: del_id.clone(),
+        deleted: true,
+    });
+    assert!(!state.disk_snapshots.iter().any(|s| s.id == del_id));
+}
+
+#[tokio::test]
+async fn v0_3_0_tools_factory_reset_forced_uninstall_and_sentinel_leftovers() {
+    use broomie_core::storage::SentinelEventRecord;
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.active_tab = TabId::Tools;
+    state.tools_subview = ToolsSubView::Apps;
+    state.tools_selected = 0;
+
+    // 1. AppFactoryReset (`f`) -> ScanAppFactoryReset -> ConfirmModal -> CleanItems Trash
+    let reset_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(reset_act, Action::AppFactoryReset);
+    let eff_scan = state.apply_action(reset_act);
+    assert!(eff_scan.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ScanAppFactoryReset { .. })
+    )));
+    for e in eff_scan {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::CleanFactoryResetItems { items, .. }) if !items.is_empty()
+    ));
+    let eff_clean = state.apply_action(Action::Confirm);
+    assert!(eff_clean.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::CleanItems {
+            mode: broomie_core::DeletionMode::Trash,
+            ..
+        })
+    )));
+
+    // 2. ForcedUninstall (`x`) -> ScanForcedUninstall -> ConfirmModal -> CleanItems Trash
+    let forced_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(forced_act, Action::ForcedUninstall);
+    let eff_forced = state.apply_action(forced_act);
+    assert!(eff_forced.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ScanForcedUninstall { .. })
+    )));
+    for e in eff_forced {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::CleanForcedUninstallItems { items, .. }) if !items.is_empty()
+    ));
+    let eff_forced_clean = state.apply_action(Action::Confirm);
+    assert!(eff_forced_clean.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::CleanItems {
+            mode: broomie_core::DeletionMode::Trash,
+            ..
+        })
+    )));
+
+    // 3. Junk Radar -> Sentinel (`CleanSentinelLeftovers` -> BuildSentinelLeftoverItems -> ConfirmModal -> CleanItems Trash)
+    state.apply_action(Action::SelectTab(TabId::JunkRadar));
+    state.radar_subview = RadarSubView::Sentinel;
+    state.radar_selected = 0;
+    // Populate deterministic sentinel event from MockCoreBackend (or explicit event)
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::ListSentinelEvents { limit: 10 },
+    )
+    .await;
+    if state.sentinel_events.is_empty() {
+        state.apply_event(CoreEvent::SentinelEventsReady(vec![SentinelEventRecord {
+            id: Some(1),
+            captured_at: Utc::now(),
+            app_name: "Slack".to_string(),
+            trigger_path: "/home/tester/.local/share/applications/slack.desktop".to_string(),
+            event_kind: "app_removed".to_string(),
+            remnant_count: 2,
+            remnant_bytes: 16 * 1024 * 1024,
+            detail_json: r#"{"remnants":[{"path":"/home/tester/.config/Slack","size_bytes":16777216,"kind":"Config"}]}"#.to_string(),
+            acknowledged: false,
+        }]));
+    }
+    let sentinel_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(sentinel_act, Action::CleanSentinelLeftovers);
+    let eff_build = state.apply_action(sentinel_act);
+    assert!(eff_build.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::BuildSentinelLeftoverItems { .. })
+    )));
+    for e in eff_build {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::CleanSentinelLeftovers { items, .. }) if !items.is_empty()
+    ));
+    let eff_sent_clean = state.apply_action(Action::Confirm);
+    assert!(eff_sent_clean.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::CleanItems {
+            mode: broomie_core::DeletionMode::Trash,
+            ..
+        })
+    )));
+
+    // Render Sentinel subview in EN and VI without debug leaks
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        let (_buf, txt) = draw_to_string(&mut state, 145, 40);
+        assert!(!txt.contains("SentinelStatus"));
+        assert!(!txt.contains("SentinelEventRecord"));
+        match lang {
+            Language::En => assert!(txt.contains("Clean Leftover Files")),
+            Language::Vi => assert!(txt.contains("Dọn dẹp tệp còn sót lại")),
+        }
+    }
+}
+
+#[tokio::test]
+async fn v0_3_0_browser_domain_storage_and_extensions_rendering() {
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+
+    let enter_cln = state.apply_action(Action::SelectTab(TabId::Cleaner));
+    assert!(enter_cln.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::InspectBrowserDomainStorage)
+    )));
+    for e in enter_cln {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(!state.browser_domains.is_empty());
+
+    let enter_tools = state.apply_action(Action::SelectTab(TabId::Tools));
+    assert!(enter_tools.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ListBrowserExtensions)
+    )));
+    for e in enter_tools {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(!state.browser_extensions.is_empty());
+
+    // Render Cleaner Inspector (Domain Storage) & Tools Inspector (Extensions + Domain Storage) in EN & VI
+    state.active_tab = TabId::Cleaner;
+    state.focus_pane = broomie_tui::FocusPane::Inspector;
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        state.inspector_scroll = 0;
+        let (_buf_top, txt_top) = draw_to_string(&mut state, 145, 42);
+        for _ in 0..10 {
+            state.apply_action(Action::MoveDown);
+        }
+        let (_buf_bot, mut txt) = draw_to_string(&mut state, 145, 42);
+        txt.push_str(&txt_top);
+        assert!(txt.contains("github.com"));
+        assert!(txt.contains("tracker.example.com"));
+        match lang {
+            Language::En => {
+                assert!(txt.contains("Domain Storage Inspector"));
+                assert!(txt.contains("Login Cookie Allowlist"));
+            }
+            Language::Vi => {
+                assert!(txt.contains("Kiểm tra lưu trữ theo tên miền"));
+                assert!(txt.contains("Danh sách giữ lại cookie đăng nhập"));
+            }
+        }
+        assert!(!txt.contains("DomainStorageEntry"));
+    }
+
+    state.active_tab = TabId::Tools;
+    state.tools_subview = ToolsSubView::Apps;
+    state.focus_pane = broomie_tui::FocusPane::Inspector;
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        state.inspector_scroll = 0;
+        let (_buf_top, txt_top) = draw_to_string(&mut state, 145, 42);
+        for _ in 0..20 {
+            state.apply_action(Action::MoveDown);
+        }
+        let (_buf_bot, mut txt) = draw_to_string(&mut state, 145, 42);
+        txt.push_str(&txt_top);
+        assert!(txt.contains("uBlock Origin"));
+        assert!(txt.contains("webRequest"));
+        match lang {
+            Language::En => {
+                assert!(txt.contains("Browser Extensions"));
+                assert!(txt.contains("High-Risk Permissions"));
+            }
+            Language::Vi => {
+                assert!(txt.contains("Tiện ích trình duyệt"));
+                assert!(txt.contains("Quyền rủi ro cao"));
+            }
+        }
+        assert!(!txt.contains("BrowserExtensionInfo"));
+    }
 }

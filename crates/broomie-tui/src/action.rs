@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 
-use crate::app::{AppState, DiskSubView, RecoverySubView, TabId, ToolsSubView};
+use crate::app::{AppState, DiskSubView, RadarSubView, RecoverySubView, TabId, ToolsSubView};
 
 /// Semantic actions driving the Elm/TEA update loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +60,16 @@ pub enum Action {
     RecoveryCreateImage,
     RecoveryDeleteSession,
     RecoveryPreview,
+    RecoveryToggleAllowFailingDrive,
+    DedupeZeroLossReflink,
+    DedupeZeroLossHardlink,
+    SaveDiskSnapshot,
+    ListDiskSnapshots,
+    DiffDiskSnapshots,
+    ExportDiskSnapshotNcdu,
+    AppFactoryReset,
+    ForcedUninstall,
+    CleanSentinelLeftovers,
     MouseClick(u16, u16),
     MouseScroll(i16),
     InputEvent(KeyEvent),
@@ -236,11 +246,38 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         {
             Action::ToggleMediaDupeMode
         }
+        KeyCode::Char('f')
+            if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::Duplicates =>
+        {
+            Action::DedupeZeroLossReflink
+        }
+        KeyCode::Char('H')
+            if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::Duplicates =>
+        {
+            Action::DedupeZeroLossHardlink
+        }
+        KeyCode::Char('n') if state.active_tab == TabId::Disk => Action::SaveDiskSnapshot,
+        KeyCode::Char('D') if state.active_tab == TabId::Disk => Action::DiffDiskSnapshots,
+        KeyCode::Char('E') if state.active_tab == TabId::Disk => Action::ExportDiskSnapshotNcdu,
         KeyCode::Char('t') => Action::CycleTheme,
         KeyCode::Char('L') => Action::CycleLanguage,
         KeyCode::Char('I') => Action::CycleIconSet,
         KeyCode::Char('w') => Action::ToggleFocusPane,
-        KeyCode::Char('W') if state.active_tab == TabId::Tools => Action::ToggleSentinelService,
+        KeyCode::Char('W')
+            if state.active_tab == TabId::Tools || state.active_tab == TabId::JunkRadar =>
+        {
+            Action::ToggleSentinelService
+        }
+        KeyCode::Char('f')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Apps =>
+        {
+            Action::AppFactoryReset
+        }
+        KeyCode::Char('x')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Apps =>
+        {
+            Action::ForcedUninstall
+        }
         KeyCode::Char('S') => Action::SaveConfig,
         KeyCode::Char('o') if state.active_tab == TabId::Monitor => Action::SortProcesses,
 
@@ -250,10 +287,16 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('z') if state.active_tab == TabId::Agents => Action::ReapParent,
         KeyCode::Char('R') if state.active_tab == TabId::Agents => Action::ReapAllOrphans,
 
-        // Junk Radar snapshot & timer controls (`n` snapshot, `i` install timer, `u` uninstall)
+        // Junk Radar snapshot, timer & sentinel controls (`n` snapshot, `i` install timer, `u` uninstall, `x` clean sentinel leftovers)
         KeyCode::Char('n') if state.active_tab == TabId::JunkRadar => Action::TakeSnapshot,
         KeyCode::Char('i') if state.active_tab == TabId::JunkRadar => Action::InstallRadarTimer,
         KeyCode::Char('u') if state.active_tab == TabId::JunkRadar => Action::UninstallRadarTimer,
+        KeyCode::Char('x')
+            if state.active_tab == TabId::JunkRadar
+                && state.radar_subview == RadarSubView::Sentinel =>
+        {
+            Action::CleanSentinelLeftovers
+        }
         KeyCode::Char('u') if state.active_tab == TabId::Update => Action::ApplyUpdate,
 
         // Recovery-specific keys
@@ -281,9 +324,18 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         {
             Action::RecoveryPreview
         }
+        KeyCode::Char('F')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::DeepScan =>
+        {
+            Action::RecoveryToggleAllowFailingDrive
+        }
         KeyCode::Char('i')
             if state.active_tab == TabId::Recovery
-                && state.recovery_subview == RecoverySubView::SessionsImaging =>
+                && matches!(
+                    state.recovery_subview,
+                    RecoverySubView::SessionsImaging | RecoverySubView::DeepScan
+                ) =>
         {
             Action::RecoveryCreateImage
         }

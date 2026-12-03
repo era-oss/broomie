@@ -50,6 +50,9 @@ pub enum CleanMethod {
         tables: Vec<String>,
         whitelist_domains: Vec<String>,
     },
+    /// Evict local SSD blocks for a hydrated cloud-synced file via
+    /// `broomie_platform::dehydrate_cloud_file`, NEVER deleting the authoritative cloud copy.
+    CloudDehydrate,
 }
 
 /// Activity state of a detected developer project directory.

@@ -1,20 +1,29 @@
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use broomie_analyzer::{
-    BrokenFilesReport, DuplicateReport, HygieneScanReport, LargeOldFilter, MediaDuplicateReport,
-    collect_hidden_space_insights, find_broken_and_mismatched_files, find_duplicates,
+    BrokenFilesReport, DedupeAction, DiskSnapshotDiff, DiskTreeNode, DuplicateReport,
+    HygieneScanReport, LargeOldFilter, MediaDuplicateReport, ZeroLossDedupeItemResult,
+    ZeroLossDedupeReport, collect_hidden_space_insights, deduplicate_group_zero_loss,
+    diff_disk_snapshots, export_ncdu_json, find_broken_and_mismatched_files, find_duplicates,
     find_empty_and_broken, find_large_old_files, find_media_duplicates, scan_disk_tree,
 };
-use broomie_storage::StorageDb;
+use broomie_storage::{AuditRecord, DiskSnapshotRecord, DiskSnapshotSummary, StorageDb};
+use chrono::Utc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::BroomieError;
+use crate::config::DeletionMode;
+use crate::error::{BroomieError, SafetyError};
 use crate::events::CoreEvent;
 use crate::media_cache::StorageMediaHashCache;
+use crate::safety::{SafetyGuard, clean_item_from_duplicate_path};
 
 use super::RealCoreBackend;
+
+static DISK_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl RealCoreBackend {
     pub(super) async fn cmd_scan_disk(
@@ -154,4 +163,450 @@ impl RealCoreBackend {
         Self::emit(&events, CoreEvent::BrokenFilesReady(report)).await;
         Ok(())
     }
+
+    pub(super) async fn cmd_deduplicate_group_zero_loss(
+        &self,
+        keep: PathBuf,
+        targets: Vec<PathBuf>,
+        action: DedupeAction,
+        dry_run: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if !dry_run && self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        let guard = self.guard.clone();
+        let inspector = self.inspector.clone();
+        let storage = self.storage.clone();
+        let cancel_bg = cancel.clone();
+
+        let report =
+            tokio::task::spawn_blocking(move || -> Result<ZeroLossDedupeReport, BroomieError> {
+                validate_zero_loss_target(&guard, &keep)?;
+                for target in &targets {
+                    validate_zero_loss_target(&guard, target)?;
+                }
+
+                if action == DedupeAction::Trash && !dry_run {
+                    let verified =
+                        deduplicate_group_zero_loss(&keep, &targets, DedupeAction::Trash, true);
+                    let mut results = Vec::with_capacity(verified.results.len());
+                    let mut total_reclaimed_bytes = 0u64;
+                    let mut succeeded_count = 0usize;
+                    let mut skipped_unsupported_count = 0usize;
+                    let mut failed_count = 0usize;
+
+                    for entry in verified.results {
+                        if cancel_bg.is_cancelled() {
+                            return Err(BroomieError::Cancelled);
+                        }
+                        if !entry.succeeded {
+                            if entry.skipped_unsupported {
+                                skipped_unsupported_count += 1;
+                            } else {
+                                failed_count += 1;
+                            }
+                            results.push(ZeroLossDedupeItemResult {
+                                dry_run: false,
+                                ..entry
+                            });
+                            continue;
+                        }
+
+                        let clean_item = clean_item_from_duplicate_path(
+                            &entry.target,
+                            entry.reclaimed_bytes,
+                            "zero-loss-verified",
+                        );
+                        let summary = guard.execute_clean(
+                            &[clean_item],
+                            DeletionMode::Trash,
+                            false,
+                            inspector.as_ref(),
+                            storage.as_deref(),
+                            &cancel_bg,
+                        )?;
+                        if summary.succeeded_count == 1 {
+                            succeeded_count += 1;
+                            total_reclaimed_bytes =
+                                total_reclaimed_bytes.saturating_add(summary.freed_bytes);
+                            results.push(ZeroLossDedupeItemResult {
+                                target: entry.target,
+                                action: DedupeAction::Trash,
+                                succeeded: true,
+                                skipped_unsupported: false,
+                                dry_run: false,
+                                reclaimed_bytes: summary.freed_bytes,
+                                error: None,
+                            });
+                        } else {
+                            failed_count += 1;
+                            let err_msg = summary
+                                .outcomes
+                                .into_iter()
+                                .find_map(|o| o.error)
+                                .or_else(|| Some("failed to move duplicate to Trash".to_string()));
+                            results.push(ZeroLossDedupeItemResult {
+                                target: entry.target,
+                                action: DedupeAction::Trash,
+                                succeeded: false,
+                                skipped_unsupported: false,
+                                dry_run: false,
+                                reclaimed_bytes: 0,
+                                error: err_msg,
+                            });
+                        }
+                    }
+
+                    return Ok(ZeroLossDedupeReport {
+                        keep,
+                        action: DedupeAction::Trash,
+                        dry_run: false,
+                        results,
+                        total_reclaimed_bytes,
+                        succeeded_count,
+                        skipped_unsupported_count,
+                        failed_count,
+                    });
+                }
+
+                let report = deduplicate_group_zero_loss(&keep, &targets, action, dry_run);
+                if !dry_run
+                    && let Some(db) = storage.as_deref()
+                    && !report.results.is_empty()
+                {
+                    let session_id = format!("dedupe-{}", Utc::now().timestamp_millis());
+                    let mode_label = match action {
+                        DedupeAction::Reflink => "Reflink",
+                        DedupeAction::Hardlink => "Hardlink",
+                        DedupeAction::Trash => "Trash",
+                    };
+                    let audits: Vec<AuditRecord> = report
+                        .results
+                        .iter()
+                        .map(|r| AuditRecord {
+                            id: None,
+                            session_id: session_id.clone(),
+                            timestamp: Utc::now(),
+                            cleaner_id: "analyzer.dedupe_zero_loss".to_string(),
+                            path: r.target.to_string_lossy().into_owned(),
+                            size_bytes: r.reclaimed_bytes,
+                            deletion_mode: mode_label.to_string(),
+                            risk_level: "Safe".to_string(),
+                            outcome: if r.succeeded {
+                                "Deduplicated".to_string()
+                            } else if r.skipped_unsupported {
+                                "Skipped".to_string()
+                            } else {
+                                "Failed".to_string()
+                            },
+                            error_msg: r.error.clone(),
+                        })
+                        .collect();
+                    db.record_audits_batch(&audits)?;
+                }
+
+                Ok(report)
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("zero-loss dedupe join error: {e}")))??;
+
+        Self::emit(
+            &events,
+            CoreEvent::ZeroLossDedupeCompleted(Box::new(report)),
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_save_disk_snapshot(
+        &self,
+        root: PathBuf,
+        label: Option<String>,
+        max_depth: Option<usize>,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        let db = self.storage.clone().ok_or_else(|| {
+            BroomieError::Other("storage database is unavailable for disk snapshots".to_string())
+        })?;
+        let cancel_bg = cancel.clone();
+
+        let summary =
+            tokio::task::spawn_blocking(move || -> Result<DiskSnapshotSummary, BroomieError> {
+                let tree = scan_disk_tree(&root, max_depth, &cancel_bg)?;
+                let payload_json = serde_json::to_string(&tree).map_err(|e| {
+                    BroomieError::Other(format!("failed to serialize disk snapshot: {e}"))
+                })?;
+                let seq = DISK_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+                let captured_at_ms = Utc::now().timestamp_millis();
+                let id = format!("disksnap-{captured_at_ms}-{seq}");
+                let root_path = tree.path.to_string_lossy().into_owned();
+                let rec = DiskSnapshotRecord {
+                    id: id.clone(),
+                    root_path: root_path.clone(),
+                    label: label.clone(),
+                    captured_at_ms,
+                    total_bytes: tree.size_bytes,
+                    file_count: tree.file_count,
+                    dir_count: tree.dir_count,
+                    payload_json,
+                };
+                db.insert_disk_snapshot(&rec)?;
+                Ok(DiskSnapshotSummary {
+                    id,
+                    root_path,
+                    label,
+                    captured_at_ms,
+                    total_bytes: tree.size_bytes,
+                    file_count: tree.file_count,
+                    dir_count: tree.dir_count,
+                })
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("save disk snapshot join error: {e}")))??;
+
+        Self::emit(&events, CoreEvent::DiskSnapshotSaved(summary)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_list_disk_snapshots(
+        &self,
+        root: Option<PathBuf>,
+        limit: usize,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let existing_storage = self.storage.clone();
+        let db_path = self.paths.broomie_telemetry_db();
+        let snapshots = tokio::task::spawn_blocking(
+            move || -> Result<Vec<DiskSnapshotSummary>, BroomieError> {
+                let storage = if let Some(db) = existing_storage {
+                    Some(db)
+                } else {
+                    StorageDb::open_read_only(&db_path)?.map(Arc::new)
+                };
+                let Some(db) = storage else {
+                    return Ok(Vec::new());
+                };
+                let root_str = root.as_deref().map(|p| p.to_string_lossy().into_owned());
+                Ok(db.list_disk_snapshots(root_str.as_deref(), limit)?)
+            },
+        )
+        .await
+        .map_err(|e| BroomieError::Other(format!("list disk snapshots join error: {e}")))??;
+
+        Self::emit(&events, CoreEvent::DiskSnapshotsReady(snapshots)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_diff_disk_snapshots(
+        &self,
+        before_id: String,
+        after_id: Option<String>,
+        root: Option<PathBuf>,
+        max_entries: usize,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        let existing_storage = self.storage.clone();
+        let db_path = self.paths.broomie_telemetry_db();
+        let cancel_bg = cancel.clone();
+
+        let diff =
+            tokio::task::spawn_blocking(move || -> Result<DiskSnapshotDiff, BroomieError> {
+                let storage = if let Some(db) = existing_storage {
+                    Some(db)
+                } else {
+                    StorageDb::open_read_only(&db_path)?.map(Arc::new)
+                };
+                let db = storage.ok_or_else(|| {
+                    BroomieError::NotFound(format!("disk snapshot `{before_id}` not found"))
+                })?;
+                let before_rec = db.load_disk_snapshot(&before_id)?.ok_or_else(|| {
+                    BroomieError::NotFound(format!("disk snapshot `{before_id}` not found"))
+                })?;
+                let before_tree: DiskTreeNode = serde_json::from_str(&before_rec.payload_json)
+                    .map_err(|e| {
+                        BroomieError::Other(format!(
+                            "corrupt disk snapshot payload `{before_id}`: {e}"
+                        ))
+                    })?;
+
+                let after_tree = if let Some(aid) = after_id {
+                    let after_rec = db.load_disk_snapshot(&aid)?.ok_or_else(|| {
+                        BroomieError::NotFound(format!("disk snapshot `{aid}` not found"))
+                    })?;
+                    serde_json::from_str(&after_rec.payload_json).map_err(|e| {
+                        BroomieError::Other(format!("corrupt disk snapshot payload `{aid}`: {e}"))
+                    })?
+                } else {
+                    let scan_root = root.unwrap_or_else(|| PathBuf::from(&before_rec.root_path));
+                    scan_disk_tree(&scan_root, None, &cancel_bg)?
+                };
+
+                Ok(diff_disk_snapshots(&before_tree, &after_tree, max_entries))
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("diff disk snapshots join error: {e}")))??;
+
+        Self::emit(&events, CoreEvent::DiskSnapshotDiffReady(Box::new(diff))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_delete_disk_snapshot(
+        &self,
+        id: String,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        let storage = self.storage.clone();
+        let id_bg = id.clone();
+        let deleted = tokio::task::spawn_blocking(move || -> Result<bool, BroomieError> {
+            let Some(db) = storage else {
+                return Ok(false);
+            };
+            Ok(db.delete_disk_snapshot(&id_bg)?)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("delete disk snapshot join error: {e}")))??;
+
+        Self::emit(&events, CoreEvent::DiskSnapshotDeleted { id, deleted }).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_export_disk_snapshot_ncdu(
+        &self,
+        snapshot_id: Option<String>,
+        root: Option<PathBuf>,
+        out_path: PathBuf,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        let guard = self.guard.clone();
+        let existing_storage = self.storage.clone();
+        let db_path = self.paths.broomie_telemetry_db();
+        let cancel_bg = cancel.clone();
+        let out_bg = out_path.clone();
+
+        let bytes_written = tokio::task::spawn_blocking(move || -> Result<u64, BroomieError> {
+            guard.validate_recovery_target(&out_bg)?;
+            if let Ok(meta) = std::fs::symlink_metadata(&out_bg)
+                && meta.file_type().is_symlink()
+            {
+                return Err(BroomieError::SafetyViolation(SafetyError::SymlinkEscape {
+                    path: out_bg.clone(),
+                    target: std::fs::read_link(&out_bg).unwrap_or_else(|_| out_bg.clone()),
+                    allowed_root: out_bg.parent().unwrap_or(&out_bg).to_path_buf(),
+                }));
+            }
+
+            let tree = if let Some(sid) = snapshot_id {
+                let storage = if let Some(db) = existing_storage {
+                    Some(db)
+                } else {
+                    StorageDb::open_read_only(&db_path)?.map(Arc::new)
+                };
+                let db = storage.ok_or_else(|| {
+                    BroomieError::NotFound(format!("disk snapshot `{sid}` not found"))
+                })?;
+                let rec = db.load_disk_snapshot(&sid)?.ok_or_else(|| {
+                    BroomieError::NotFound(format!("disk snapshot `{sid}` not found"))
+                })?;
+                serde_json::from_str(&rec.payload_json).map_err(|e| {
+                    BroomieError::Other(format!("corrupt disk snapshot payload `{sid}`: {e}"))
+                })?
+            } else if let Some(scan_root) = root {
+                scan_disk_tree(&scan_root, None, &cancel_bg)?
+            } else {
+                return Err(BroomieError::Other(
+                    "ExportDiskSnapshotNcdu requires either snapshot_id or root".to_string(),
+                ));
+            };
+
+            let parent = out_bg
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            std::fs::create_dir_all(parent)?;
+
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            let mut counter = CountingWriter {
+                inner: std::io::BufWriter::new(tmp.as_file_mut()),
+                bytes: 0,
+            };
+            export_ncdu_json(&tree, &mut counter)?;
+            counter.flush()?;
+            let written = counter.bytes;
+            drop(counter);
+            tmp.persist(&out_bg).map_err(|e| e.error)?;
+            Ok(written)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("export disk snapshot join error: {e}")))??;
+
+        Self::emit(
+            &events,
+            CoreEvent::DiskSnapshotExported {
+                out_path,
+                bytes_written,
+            },
+        )
+        .await;
+        Ok(())
+    }
+}
+
+struct CountingWriter<W: Write> {
+    inner: W,
+    bytes: u64,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes = self.bytes.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn validate_zero_loss_target(guard: &SafetyGuard, path: &Path) -> Result<(), BroomieError> {
+    match guard.validate_path(path, None) {
+        Ok(()) => {}
+        Err(err @ (SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. })) => {
+            return Err(BroomieError::SafetyViolation(err));
+        }
+        Err(SafetyError::Io { ref source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(());
+        }
+        Err(err) => return Err(BroomieError::SafetyViolation(err)),
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(BroomieError::SafetyViolation(SafetyError::SymlinkEscape {
+            path: path.to_path_buf(),
+            target: std::fs::read_link(path).unwrap_or_else(|_| path.to_path_buf()),
+            allowed_root: path.parent().unwrap_or(path).to_path_buf(),
+        }));
+    }
+    Ok(())
 }

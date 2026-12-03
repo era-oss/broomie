@@ -703,6 +703,7 @@ pub fn format_method_label(method: &CleanMethod, lang: Language) -> String {
             Language::En => format!("SQLite domain prune ({} tables)", tables.len()),
             Language::Vi => format!("Lọc miền SQLite ({} bảng)", tables.len()),
         },
+        CleanMethod::CloudDehydrate => tr(lang, "cloud.dehydrate").to_string(),
     }
 }
 

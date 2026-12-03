@@ -108,6 +108,11 @@ pub fn find_broken_and_mismatched_files(
             }
         };
 
+        if broomie_platform::is_cloud_placeholder_metadata(&meta) {
+            tracing::debug!(path = %entry.path().display(), "skipping cloud-only placeholder during deep hygiene scan");
+            continue;
+        }
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -174,6 +179,10 @@ pub fn find_broken_and_mismatched_files(
 }
 
 fn inspect_file(path: &Path, size_bytes: u64, check_bad_extensions: bool) -> Option<FileOutcome> {
+    if broomie_platform::is_cloud_placeholder(path) {
+        tracing::debug!(path = %path.display(), "skipping cloud-only placeholder before opening");
+        return None;
+    }
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(err) => {

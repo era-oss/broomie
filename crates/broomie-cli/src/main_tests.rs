@@ -5147,3 +5147,666 @@ async fn dry_run_never_mutates_sqlite_audit_logs() {
         "dry-run commands must NEVER write audit logs to SQLite, found: {logs:?}"
     );
 }
+
+struct V030ProbeBackend {
+    inner: MockCoreBackend,
+    commands: Mutex<Vec<CoreCommand>>,
+    cloud_items: Vec<broomie_core::cleaners::CleanItem>,
+    fail_all_dedupe: bool,
+    failing_smart_report: bool,
+}
+
+impl V030ProbeBackend {
+    fn new() -> Self {
+        Self {
+            inner: MockCoreBackend::new(),
+            commands: Mutex::new(Vec::new()),
+            cloud_items: Vec::new(),
+            fail_all_dedupe: false,
+            failing_smart_report: false,
+        }
+    }
+
+    fn take_commands(&self) -> Vec<CoreCommand> {
+        std::mem::take(&mut self.commands.lock().expect("lock"))
+    }
+}
+
+impl CoreBackend for V030ProbeBackend {
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.commands.lock().expect("lock").push(cmd.clone());
+            match cmd {
+                CoreCommand::ScanCleaners {
+                    profile,
+                    filter:
+                        Some(broomie_core::cleaners::ScanFilter {
+                            only_ids: Some(ref ids),
+                            ..
+                        }),
+                    ..
+                } if ids.iter().any(|id| id == "system.cloud_dehydrate")
+                    && !self.cloud_items.is_empty() =>
+                {
+                    let total_bytes = self
+                        .cloud_items
+                        .iter()
+                        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+                    events
+                        .send(CoreEvent::ScanCompleted(broomie_core::ScanSummary {
+                            profile,
+                            items: self.cloud_items.clone(),
+                            total_bytes,
+                            selected_bytes: 0,
+                            duration_ms: 4,
+                        }))
+                        .await
+                        .expect("send scan completed");
+                    Ok(())
+                }
+                CoreCommand::DeduplicateGroupZeroLoss {
+                    keep,
+                    targets,
+                    action,
+                    dry_run,
+                } if self.fail_all_dedupe => {
+                    let results = targets
+                        .into_iter()
+                        .map(|target| broomie_core::analyzer::ZeroLossDedupeItemResult {
+                            target,
+                            action,
+                            succeeded: false,
+                            skipped_unsupported: action
+                                == broomie_core::analyzer::DedupeAction::Reflink,
+                            dry_run,
+                            reclaimed_bytes: 0,
+                            error: Some("simulated failure".to_string()),
+                        })
+                        .collect::<Vec<_>>();
+                    let skipped_unsupported_count =
+                        results.iter().filter(|r| r.skipped_unsupported).count();
+                    let failed_count = results.len() - skipped_unsupported_count;
+                    events
+                        .send(CoreEvent::ZeroLossDedupeCompleted(Box::new(
+                            broomie_core::analyzer::ZeroLossDedupeReport {
+                                keep,
+                                action,
+                                dry_run,
+                                results,
+                                total_reclaimed_bytes: 0,
+                                succeeded_count: 0,
+                                skipped_unsupported_count,
+                                failed_count,
+                            },
+                        )))
+                        .await
+                        .expect("send dedupe completed");
+                    Ok(())
+                }
+                CoreCommand::SamplePredictiveSmart if self.failing_smart_report => {
+                    let report = broomie_core::monitor::SmartPredictiveReport {
+                        device_id: "/dev/sdb".to_string(),
+                        model: "ST4000VN008".to_string(),
+                        protocol: broomie_core::monitor::SmartProtocol::Sata,
+                        grade: broomie_core::monitor::SmartHealthGrade::Failing,
+                        temperature_c: Some(46),
+                        wear_percent: None,
+                        reallocated_sectors: Some(24),
+                        reported_uncorrect: Some(4),
+                        command_timeouts: Some(1),
+                        pending_sectors: Some(8),
+                        uncorrectable_sectors: Some(3),
+                        nvme_critical_warning: None,
+                        nvme_available_spare: None,
+                        nvme_media_errors: None,
+                        reasons: vec!["ATA ID 197 Current_Pending_Sector = 8".to_string()],
+                        recommend_image_first: true,
+                    };
+                    let trend = broomie_core::monitor::SmartTrendDelta {
+                        reallocated_delta: 4,
+                        pending_delta: 3,
+                        uncorrectable_delta: 1,
+                        nvme_media_errors_delta: 0,
+                        worsening: true,
+                        summary: "Critical worsening trend: pending +3".to_string(),
+                    };
+                    events
+                        .send(CoreEvent::PredictiveSmartReady {
+                            reports: vec![report],
+                            trends: vec![trend],
+                        })
+                        .await
+                        .expect("send smart ready");
+                    Ok(())
+                }
+                other => self.inner.execute(other, events, cancel).await,
+            }
+        })
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.inner.profile()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.inner.config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.inner.paths()
+    }
+}
+
+#[tokio::test]
+async fn v0_3_0_recover_scan_allow_failing_drive_and_smart_command() {
+    let backend = mock_backend();
+
+    // Default allow_failing_drive=false blocks failing drive
+    let blocked_cli = Cli::try_parse_from([
+        "broomie",
+        "recover",
+        "scan",
+        "/dev/failing-nvme0n1",
+        "--json",
+    ])
+    .expect("parse");
+    let mut blocked_out = Vec::new();
+    let err = execute_cli(blocked_cli, backend.clone(), &mut blocked_out)
+        .await
+        .expect_err("failing drive must fail closed by default");
+    assert!(err.to_string().contains("CreateDiskImage"));
+
+    // Explicit --allow-failing-drive forwards allow_failing_drive=true and succeeds
+    let allowed_cli = Cli::try_parse_from([
+        "broomie",
+        "recover",
+        "scan",
+        "/dev/failing-nvme0n1",
+        "--allow-failing-drive",
+        "--json",
+    ])
+    .expect("parse");
+    let mut allowed_out = Vec::new();
+    execute_cli(allowed_cli, backend.clone(), &mut allowed_out)
+        .await
+        .expect("override succeeds");
+    let val: serde_json::Value = serde_json::from_slice(&allowed_out).expect("json");
+    assert!(val["session_id"].as_str().is_some());
+
+    // `broomie smart --json` and human output with failing recommend_image_first warning
+    let cli_smart_json = Cli::try_parse_from(["broomie", "smart", "--json"]).expect("parse");
+    let mut out_smart_json = Vec::new();
+    execute_cli(cli_smart_json, backend, &mut out_smart_json)
+        .await
+        .expect("smart json");
+    let smart_val: serde_json::Value = serde_json::from_slice(&out_smart_json).expect("json");
+    assert_eq!(smart_val["reports"].as_array().map(Vec::len), Some(2));
+    assert_eq!(smart_val["trends"].as_array().map(Vec::len), Some(2));
+
+    let mut failing_probe = V030ProbeBackend::new();
+    failing_probe.failing_smart_report = true;
+    let failing_backend: Arc<dyn CoreBackend> = Arc::new(failing_probe);
+    let cli_smart_human = Cli::try_parse_from(["broomie", "smart"]).expect("parse");
+    let mut out_smart_human = Vec::new();
+    execute_cli(cli_smart_human, failing_backend, &mut out_smart_human)
+        .await
+        .expect("smart human");
+    let smart_text = String::from_utf8(out_smart_human).expect("utf8");
+    assert!(smart_text.contains("/dev/sdb"));
+    assert!(smart_text.contains("ST4000VN008"));
+    assert!(smart_text.contains("FAILING"));
+    assert!(smart_text.contains("IMAGE FIRST"));
+    assert!(smart_text.contains("broomie recover image"));
+}
+
+#[tokio::test]
+async fn v0_3_0_dupes_zero_loss_reflink_hardlink_and_fail_closed() {
+    let backend = mock_backend();
+
+    // 1. --action reflink --dry-run --json skips prompt and succeeds
+    let cli_reflink_dry = Cli::try_parse_from([
+        "broomie",
+        "dupes",
+        "/tmp/mock-root",
+        "--action",
+        "reflink",
+        "--dry-run",
+        "--json",
+    ])
+    .expect("parse");
+    let mut out_dry = Vec::new();
+    execute_cli_with_confirm(
+        cli_reflink_dry,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_dry,
+    )
+    .await
+    .expect("reflink dry-run");
+    let val_dry: serde_json::Value = serde_json::from_slice(&out_dry).expect("json");
+    assert_eq!(val_dry["dedupe_execution"]["action"], "Reflink");
+    assert_eq!(val_dry["dedupe_execution"]["dry_run"], true);
+    assert_eq!(val_dry["dedupe_execution"]["succeeded_count"], 1);
+
+    // 2. --action hardlink without -y refuses non-interactive, and interactive prompt warns on shared inode
+    let cli_hardlink_no_y =
+        Cli::try_parse_from(["broomie", "dupes", "/tmp/mock-root", "--action", "hardlink"])
+            .expect("parse");
+    let mut out_refuse = Vec::new();
+    let err = execute_cli_with_confirm(
+        cli_hardlink_no_y,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_refuse,
+    )
+    .await
+    .expect_err("must refuse non-interactive hardlink without -y");
+    assert!(err.to_string().contains("refusing non-interactive"));
+
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let cli_hardlink_prompt =
+        Cli::try_parse_from(["broomie", "dupes", "/tmp/mock-root", "--action", "hardlink"])
+            .expect("parse");
+    let mut out_hl = Vec::new();
+    execute_cli_with_confirm(
+        cli_hardlink_prompt,
+        backend.clone(),
+        &ConfirmPolicy::CaptureYes(prompts.clone()),
+        &mut out_hl,
+    )
+    .await
+    .expect("hardlink capture");
+    {
+        let captured = prompts.lock().expect("lock");
+        assert_eq!(captured.len(), 1);
+        assert!(
+            captured[0].contains("shared inode"),
+            "expected shared inode warning in prompt, got: {}",
+            captured[0]
+        );
+    }
+    let hl_text = String::from_utf8(out_hl).expect("utf8");
+    assert!(hl_text.contains("Deduplication Summary"));
+    assert!(hl_text.contains("Hardlink"));
+
+    // 3. --clean defaults to Trash
+    let cli_clean = Cli::try_parse_from([
+        "broomie",
+        "dupes",
+        "/tmp/mock-root",
+        "--clean",
+        "--dry-run",
+        "--json",
+    ])
+    .expect("parse");
+    let mut out_clean = Vec::new();
+    execute_cli(cli_clean, backend, &mut out_clean)
+        .await
+        .expect("clean dry-run");
+    let val_clean: serde_json::Value = serde_json::from_slice(&out_clean).expect("json");
+    assert_eq!(val_clean["dedupe_execution"]["action"], "Trash");
+
+    // 4. Fail closed if all attempted targets fail
+    let mut fail_probe = V030ProbeBackend::new();
+    fail_probe.fail_all_dedupe = true;
+    let fail_backend: Arc<dyn CoreBackend> = Arc::new(fail_probe);
+    let cli_fail = Cli::try_parse_from([
+        "broomie",
+        "dupes",
+        "/tmp/mock-root",
+        "--action",
+        "reflink",
+        "-y",
+        "--json",
+    ])
+    .expect("parse");
+    let mut out_fail = Vec::new();
+    let err_fail = execute_cli_with_confirm(
+        cli_fail,
+        fail_backend,
+        &ConfirmPolicy::AlwaysYes,
+        &mut out_fail,
+    )
+    .await
+    .expect_err("all-failed dedupe must fail closed");
+    assert!(err_fail.to_string().contains("deduplication"));
+}
+
+#[tokio::test]
+async fn v0_3_0_cloud_summary_and_dehydrate() {
+    let backend = mock_backend();
+
+    // 1. cloud summary (--json + human)
+    let cli_sum_json =
+        Cli::try_parse_from(["broomie", "cloud", "summary", "--json"]).expect("parse");
+    let mut out_sum_json = Vec::new();
+    execute_cli(cli_sum_json, backend.clone(), &mut out_sum_json)
+        .await
+        .expect("cloud summary json");
+    let sum_val: serde_json::Value = serde_json::from_slice(&out_sum_json).expect("json");
+    assert_eq!(sum_val["providers"].as_array().map(Vec::len), Some(2));
+    assert_eq!(sum_val["total_dataless_placeholders"], 820);
+
+    let cli_sum_human = Cli::try_parse_from(["broomie", "cloud", "summary"]).expect("parse");
+    let mut out_sum_human = Vec::new();
+    execute_cli(cli_sum_human, backend, &mut out_sum_human)
+        .await
+        .expect("cloud summary human");
+    let sum_text = String::from_utf8(out_sum_human).expect("utf8");
+    assert!(sum_text.contains("Cloud Storage Summary"));
+    assert!(sum_text.contains("iCloud"));
+    assert!(sum_text.contains("Dropbox"));
+
+    // 2. cloud dehydrate with CloudDehydrate CleanItem fixture
+    let mut probe = V030ProbeBackend::new();
+    probe.cloud_items = vec![broomie_core::cleaners::CleanItem {
+        id: "system.cloud_dehydrate:video".to_string(),
+        cleaner_id: "system.cloud_dehydrate".to_string(),
+        label: "iCloud Drive: big.mov".to_string(),
+        path: PathBuf::from("/tmp/icloud/big.mov"),
+        allowed_root: Some(PathBuf::from("/tmp/icloud")),
+        size_bytes: 128 * 1024 * 1024,
+        file_count: 1,
+        category: broomie_core::cleaners::CleanerCategory::System,
+        risk: broomie_core::cleaners::RiskLevel::Moderate,
+        method: broomie_core::cleaners::CleanMethod::CloudDehydrate,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    }];
+    let cloud_backend = Arc::new(probe);
+    let dyn_backend: Arc<dyn CoreBackend> = cloud_backend.clone();
+
+    // Non-interactive without -y refuses
+    let cli_no_y = Cli::try_parse_from(["broomie", "cloud", "dehydrate"]).expect("parse");
+    let mut out_no_y = Vec::new();
+    let err = execute_cli_with_confirm(
+        cli_no_y,
+        dyn_backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_no_y,
+    )
+    .await
+    .expect_err("must refuse non-interactive cloud dehydrate without -y");
+    assert!(err.to_string().contains("refusing non-interactive"));
+
+    // Dry-run works without -y
+    let cli_dry = Cli::try_parse_from(["broomie", "cloud", "dehydrate", "--dry-run", "--json"])
+        .expect("parse");
+    let mut out_dry = Vec::new();
+    execute_cli_with_confirm(
+        cli_dry,
+        dyn_backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_dry,
+    )
+    .await
+    .expect("cloud dehydrate dry-run");
+    let dry_val: serde_json::Value = serde_json::from_slice(&out_dry).expect("json");
+    assert_eq!(dry_val["mode"], "DryRun");
+    assert_eq!(dry_val["succeeded_count"], 1);
+
+    // Live with -y dispatches CleanItems containing CloudDehydrate item
+    let _ = cloud_backend.take_commands();
+    let cli_live = Cli::try_parse_from(["broomie", "cloud", "dehydrate", "-y"]).expect("parse");
+    let mut out_live = Vec::new();
+    execute_cli(cli_live, dyn_backend, &mut out_live)
+        .await
+        .expect("cloud dehydrate live");
+    let live_text = String::from_utf8(out_live).expect("utf8");
+    assert!(live_text.contains("Clean Summary"));
+    let cmds = cloud_backend.take_commands();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        CoreCommand::CleanItems { items, .. }
+            if items.len() == 1
+                && items[0].method == broomie_core::cleaners::CleanMethod::CloudDehydrate
+    )));
+}
+
+#[tokio::test]
+async fn v0_3_0_analyze_snapshots_and_ncdu_export() {
+    let backend = mock_backend();
+
+    // 1. Save snapshot with label (--json)
+    let cli_save = Cli::try_parse_from([
+        "broomie",
+        "analyze",
+        "/tmp/snap-root",
+        "--save-snapshot",
+        "pre-clean",
+        "--json",
+    ])
+    .expect("parse");
+    let mut out_save = Vec::new();
+    execute_cli(cli_save, backend.clone(), &mut out_save)
+        .await
+        .expect("save snapshot");
+    let save_val: serde_json::Value = serde_json::from_slice(&out_save).expect("json");
+    let snap_id = save_val["id"].as_str().expect("id").to_string();
+    assert_eq!(save_val["label"], "pre-clean");
+
+    // 2. Save snapshot without label (human)
+    let cli_save_nolabel =
+        Cli::try_parse_from(["broomie", "analyze", "/tmp/snap-root", "--save-snapshot"])
+            .expect("parse");
+    let mut out_save_human = Vec::new();
+    execute_cli(cli_save_nolabel, backend.clone(), &mut out_save_human)
+        .await
+        .expect("save snapshot human");
+    let save_text = String::from_utf8(out_save_human).expect("utf8");
+    assert!(save_text.contains("Saved Disk Snapshot:"));
+
+    // 3. List snapshots (human + json)
+    let cli_list =
+        Cli::try_parse_from(["broomie", "analyze", "--list-snapshots", "--json"]).expect("parse");
+    let mut out_list = Vec::new();
+    execute_cli(cli_list, backend.clone(), &mut out_list)
+        .await
+        .expect("list snapshots");
+    let list_val: serde_json::Value = serde_json::from_slice(&out_list).expect("json");
+    assert!(list_val.as_array().map(Vec::len).unwrap_or(0) >= 2);
+
+    // 4. Diff snapshot against live (human + json)
+    let cli_diff =
+        Cli::try_parse_from(["broomie", "analyze", "--diff", &snap_id, "--json"]).expect("parse");
+    let mut out_diff = Vec::new();
+    execute_cli(cli_diff, backend.clone(), &mut out_diff)
+        .await
+        .expect("diff json");
+    let diff_val: serde_json::Value = serde_json::from_slice(&out_diff).expect("json");
+    assert!(diff_val["net_delta_bytes"].as_i64().unwrap_or(0) > 0);
+
+    let cli_diff_human =
+        Cli::try_parse_from(["broomie", "analyze", "--diff", &snap_id]).expect("parse");
+    let mut out_diff_human = Vec::new();
+    execute_cli(cli_diff_human, backend.clone(), &mut out_diff_human)
+        .await
+        .expect("diff human");
+    let diff_text = String::from_utf8(out_diff_human).expect("utf8");
+    assert!(diff_text.contains("Disk Snapshot Diff"));
+
+    // 5. Export ncdu resolves relative path against CWD
+    let cli_export = Cli::try_parse_from([
+        "broomie",
+        "analyze",
+        "/tmp/snap-root",
+        "--export-ncdu",
+        "./rel-out.ncdu.json",
+        "--json",
+    ])
+    .expect("parse");
+    let mut out_export = Vec::new();
+    execute_cli(cli_export, backend.clone(), &mut out_export)
+        .await
+        .expect("export ncdu");
+    let export_val: serde_json::Value = serde_json::from_slice(&out_export).expect("json");
+    let expected_abs = std::env::current_dir()
+        .expect("cwd")
+        .join("rel-out.ncdu.json");
+    assert_eq!(export_val["out_path"].as_str(), expected_abs.to_str());
+    assert!(export_val["bytes_written"].as_u64().unwrap_or(0) > 0);
+
+    // 6. Delete snapshot
+    let cli_del = Cli::try_parse_from([
+        "broomie",
+        "analyze",
+        "--delete-snapshot",
+        &snap_id,
+        "--json",
+    ])
+    .expect("parse");
+    let mut out_del = Vec::new();
+    execute_cli(cli_del, backend, &mut out_del)
+        .await
+        .expect("delete snapshot");
+    let del_val: serde_json::Value = serde_json::from_slice(&out_del).expect("json");
+    assert_eq!(del_val["deleted"], true);
+}
+
+#[tokio::test]
+async fn v0_3_0_uninstall_reset_force_and_sentinel_clean() {
+    let backend = mock_backend();
+
+    // 1. uninstall <APP> --reset (--dry-run --json + confirmation refusal + human)
+    let cli_reset_no_y =
+        Cli::try_parse_from(["broomie", "uninstall", "Slack", "--reset"]).expect("parse");
+    let mut out_refuse = Vec::new();
+    let err = execute_cli_with_confirm(
+        cli_reset_no_y,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_refuse,
+    )
+    .await
+    .expect_err("must refuse non-interactive reset without -y");
+    assert!(err.to_string().contains("refusing non-interactive"));
+
+    let cli_reset_dry = Cli::try_parse_from([
+        "broomie",
+        "uninstall",
+        "Slack",
+        "--reset",
+        "--dry-run",
+        "--json",
+    ])
+    .expect("parse");
+    let mut out_reset_dry = Vec::new();
+    execute_cli(cli_reset_dry, backend.clone(), &mut out_reset_dry)
+        .await
+        .expect("reset dry-run");
+    let reset_val: serde_json::Value = serde_json::from_slice(&out_reset_dry).expect("json");
+    assert_eq!(reset_val["app"]["name"], "Slack");
+    assert_eq!(reset_val["mode"], "DryRun");
+    assert_eq!(reset_val["succeeded_count"], 2);
+
+    // 2. uninstall --force <PATH> (-y human + dry-run json)
+    let cli_force =
+        Cli::try_parse_from(["broomie", "uninstall", "--force", "/tmp/WidgetApp", "-y"])
+            .expect("parse");
+    let mut out_force = Vec::new();
+    execute_cli(cli_force, backend.clone(), &mut out_force)
+        .await
+        .expect("force uninstall human");
+    let force_text = String::from_utf8(out_force).expect("utf8");
+    assert!(force_text.contains("Forced Uninstall:"));
+    assert!(force_text.contains("Clean Summary"));
+
+    // 3. sentinel clean <EVENT_ID> (--dry-run --json, refusal without -y, and live -y human)
+    let cli_sent_no_y = Cli::try_parse_from(["broomie", "sentinel", "clean", "1"]).expect("parse");
+    let mut out_sent_refuse = Vec::new();
+    let err_sent = execute_cli_with_confirm(
+        cli_sent_no_y,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_sent_refuse,
+    )
+    .await
+    .expect_err("must refuse non-interactive sentinel clean without -y");
+    assert!(err_sent.to_string().contains("refusing non-interactive"));
+
+    let cli_sent_dry =
+        Cli::try_parse_from(["broomie", "sentinel", "clean", "1", "--dry-run", "--json"])
+            .expect("parse");
+    let mut out_sent_dry = Vec::new();
+    execute_cli(cli_sent_dry, backend.clone(), &mut out_sent_dry)
+        .await
+        .expect("sentinel clean dry-run");
+    let sent_val: serde_json::Value = serde_json::from_slice(&out_sent_dry).expect("json");
+    assert_eq!(sent_val["event_id"], 1);
+    assert_eq!(sent_val["item_count"], 2);
+    assert_eq!(sent_val["mode"], "DryRun");
+
+    let cli_sent_live =
+        Cli::try_parse_from(["broomie", "sentinel", "clean", "1", "-y"]).expect("parse");
+    let mut out_sent_live = Vec::new();
+    execute_cli(cli_sent_live, backend, &mut out_sent_live)
+        .await
+        .expect("sentinel clean live human");
+    let sent_text = String::from_utf8(out_sent_live).expect("utf8");
+    assert!(sent_text.contains("Sentinel Leftover Clean (event #1)"));
+    assert!(sent_text.contains("Trashed"));
+}
+
+#[tokio::test]
+async fn v0_3_0_privacy_domains_and_extensions_list() {
+    let backend = mock_backend();
+
+    // 1. privacy domains (--json + human)
+    let cli_dom_json =
+        Cli::try_parse_from(["broomie", "privacy", "domains", "--json"]).expect("parse");
+    let mut out_dom_json = Vec::new();
+    execute_cli(cli_dom_json, backend.clone(), &mut out_dom_json)
+        .await
+        .expect("privacy domains json");
+    let dom_val: serde_json::Value = serde_json::from_slice(&out_dom_json).expect("json");
+    assert_eq!(dom_val.as_array().map(Vec::len), Some(2));
+    assert_eq!(dom_val[0]["domain"], "github.com");
+    assert_eq!(dom_val[0]["is_allowlisted"], true);
+    assert_eq!(dom_val[0]["is_suggested_login"], true);
+
+    let cli_dom_human = Cli::try_parse_from(["broomie", "privacy", "domains"]).expect("parse");
+    let mut out_dom_human = Vec::new();
+    execute_cli(cli_dom_human, backend.clone(), &mut out_dom_human)
+        .await
+        .expect("privacy domains human");
+    let dom_text = String::from_utf8(out_dom_human).expect("utf8");
+    assert!(dom_text.contains("Browser Domain Storage"));
+    assert!(dom_text.contains("github.com"));
+    assert!(dom_text.contains("tracker.example.com"));
+
+    // 2. extensions list (--json + human)
+    let cli_ext_json =
+        Cli::try_parse_from(["broomie", "extensions", "list", "--json"]).expect("parse");
+    let mut out_ext_json = Vec::new();
+    execute_cli(cli_ext_json, backend.clone(), &mut out_ext_json)
+        .await
+        .expect("extensions list json");
+    let ext_val: serde_json::Value = serde_json::from_slice(&out_ext_json).expect("json");
+    assert_eq!(ext_val.as_array().map(Vec::len), Some(2));
+    assert_eq!(ext_val[0]["name"], "uBlock Origin");
+
+    let cli_ext_human = Cli::try_parse_from(["broomie", "extensions", "list"]).expect("parse");
+    let mut out_ext_human = Vec::new();
+    execute_cli(cli_ext_human, backend, &mut out_ext_human)
+        .await
+        .expect("extensions list human");
+    let ext_text = String::from_utf8(out_ext_human).expect("utf8");
+    assert!(ext_text.contains("Browser Extensions"));
+    assert!(ext_text.contains("uBlock Origin"));
+    assert!(ext_text.contains("<all_urls>"));
+    assert!(ext_text.contains("Bitwarden Password Manager"));
+}

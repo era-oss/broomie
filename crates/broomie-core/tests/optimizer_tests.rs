@@ -1,15 +1,21 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use broomie_core::cleaners::WinSxSComponentStoreInfo;
 use broomie_core::optimizer::{
     OptimizationAction, OptimizationCategory, OptimizationOutcome, OptimizationRecommendation,
     OptimizationRegistry, OptimizationRisk, OptimizationRule, OptimizationSeverity,
-    OptimizationSummary, OptimizeContext, detect_vm_hypervisor_from_strings,
-    find_oversized_macos_system_dbs, has_journald_size_cap, is_vpn_active_from_routes,
-    measure_windows_explorer_caches, parse_btrfs_mounts_missing_discard, parse_btrfs_usage_bytes,
-    parse_defaults_bool, parse_desktop_exec_binary, parse_failed_systemd_units,
-    parse_fstrim_timer_needs_enable, parse_luks_missing_discard, parse_plist_launch_program,
-    parse_plutil_lint_failures, parse_spotlight_orphan_bundle_ids, parse_systemd_resolved_active,
-    parse_windows_trim_disabled, should_recommend_btrfs_balance, should_vacuum_sqlite,
+    OptimizationSummary, OptimizeContext, build_hibernation_disable_recommendation,
+    build_macos_font_cache_reset_recommendation, build_macos_launchservices_rebuild_recommendation,
+    build_macos_quicklook_reset_recommendation, build_macos_spotlight_reindex_advisory,
+    build_vss_shadowstorage_recommendation, build_winsxs_cleanup_recommendation,
+    detect_vm_hypervisor_from_strings, find_oversized_macos_system_dbs, has_journald_size_cap,
+    is_vpn_active_from_routes, measure_windows_explorer_caches, parse_btrfs_mounts_missing_discard,
+    parse_btrfs_usage_bytes, parse_defaults_bool, parse_desktop_exec_binary,
+    parse_failed_systemd_units, parse_fstrim_timer_needs_enable, parse_luks_missing_discard,
+    parse_plist_launch_program, parse_plutil_lint_failures, parse_spotlight_orphan_bundle_ids,
+    parse_systemd_resolved_active, parse_vss_shadowstorage_output, parse_windows_trim_disabled,
+    should_recommend_btrfs_balance, should_vacuum_sqlite,
 };
 use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, LinuxDistro,
@@ -380,7 +386,7 @@ fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
             .iter()
             .filter(|r| r.is_supported(&mac_prof))
             .count(),
-        10
+        14
     );
     assert_eq!(
         builtins
@@ -388,9 +394,9 @@ fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
             .iter()
             .filter(|r| r.is_supported(&win_prof))
             .count(),
-        5
+        8
     );
-    assert_eq!(builtins.rules().len(), 24);
+    assert_eq!(builtins.rules().len(), 31);
     assert!(
         builtins
             .rules()
@@ -1097,4 +1103,168 @@ fn unescape_proc_mounts_handles_utf8_and_non_octal_backslashes_without_panicking
     assert_eq!(missing[1].mount_point, "/mnt/\\über_mount");
     assert_eq!(missing[2].mount_point, "/mnt/tail\\777_octal");
     assert_eq!(missing[3].mount_point, "/mnt/short\\");
+}
+
+#[test]
+fn f10_windows_deep_storage_rules_and_parsers_work() {
+    let win_prof = windows_profile();
+
+    // 1. win.winsxs_cleanup: below threshold without cleanup_recommended -> None
+    let clean_winsxs = WinSxSComponentStoreInfo {
+        explorer_reported_bytes: Some(8 * 1024 * 1024 * 1024),
+        actual_bytes: Some(7 * 1024 * 1024 * 1024),
+        shared_with_windows_bytes: Some(6 * 1024 * 1024 * 1024),
+        backups_and_disabled_features_bytes: Some(128 * 1024 * 1024),
+        cache_and_temp_bytes: Some(64 * 1024 * 1024),
+        reclaimable_bytes: 192 * 1024 * 1024,
+        reclaimable_packages: Some(0),
+        cleanup_recommended: false,
+        last_cleanup: None,
+    };
+    assert!(build_winsxs_cleanup_recommendation(&clean_winsxs, &win_prof).is_none());
+
+    // Actionable when cleanup_recommended = true -> elevation-gated DISM command
+    let dirty_winsxs = WinSxSComponentStoreInfo {
+        reclaimable_bytes: 3 * 1024 * 1024 * 1024,
+        reclaimable_packages: Some(7),
+        cleanup_recommended: true,
+        ..clean_winsxs
+    };
+    let rec = build_winsxs_cleanup_recommendation(&dirty_winsxs, &win_prof)
+        .expect("expected win.winsxs_cleanup recommendation");
+    assert_eq!(rec.id, "win.winsxs_cleanup");
+    assert_eq!(rec.severity, OptimizationSeverity::Warning);
+    match rec.action {
+        OptimizationAction::Command {
+            program,
+            args,
+            requires_elevation,
+        } => {
+            assert_eq!(program, "dism.exe");
+            assert_eq!(
+                args,
+                vec!["/Online", "/Cleanup-Image", "/StartComponentCleanup"]
+            );
+            assert!(
+                requires_elevation.is_some(),
+                "win.winsxs_cleanup must be elevation-gated"
+            );
+        }
+        other => panic!("expected Command action, got {other:?}"),
+    }
+
+    // 2. win.vss_shadowstorage_cap: parser + advisory recommendation
+    let vss_out = "\
+Shadow Copy Storage association
+   For volume: (C:)\\\\?\\Volume{1111-2222}\\
+   Shadow Copy Storage volume: (C:)\\\\?\\Volume{1111-2222}\\
+   Used Shadow Copy Storage space: 14.5 GB (3%)
+   Allocated Shadow Copy Storage space: 18.0 GB (4%)
+   Maximum Shadow Copy Storage space: UNBOUNDED (100%)
+";
+    let vss_entries = parse_vss_shadowstorage_output(vss_out);
+    assert_eq!(vss_entries.len(), 1);
+    assert_eq!(vss_entries[0].volume, "C:");
+    assert!(vss_entries[0].unbounded);
+    let vss_rec = build_vss_shadowstorage_recommendation(&vss_entries)
+        .expect("expected win.vss_shadowstorage_cap");
+    assert_eq!(vss_rec.id, "win.vss_shadowstorage_cap");
+    assert!(matches!(
+        vss_rec.action,
+        OptimizationAction::Advisory { .. }
+    ));
+
+    // 3. win.hibernation_disable: fires on desktop (no battery) with >= 4 GiB hiberfil.sys, skips laptops
+    let hiber_path = PathBuf::from(r"C:\hiberfil.sys");
+    assert!(
+        build_hibernation_disable_recommendation(&hiber_path, 16 * 1024 * 1024 * 1024, Some(true),)
+            .is_none()
+    );
+    assert!(
+        build_hibernation_disable_recommendation(&hiber_path, 2 * 1024 * 1024 * 1024, Some(false),)
+            .is_none()
+    );
+    let hiber_rec =
+        build_hibernation_disable_recommendation(&hiber_path, 16 * 1024 * 1024 * 1024, Some(false))
+            .expect("expected win.hibernation_disable");
+    assert_eq!(hiber_rec.id, "win.hibernation_disable");
+    assert!(matches!(
+        hiber_rec.action,
+        OptimizationAction::Advisory { .. }
+    ));
+}
+
+#[test]
+fn f10_macos_onyx_maintenance_rules_emit_safe_commands_and_advisory() {
+    let ls = build_macos_launchservices_rebuild_recommendation(std::path::Path::new(
+        "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+    ));
+    assert_eq!(ls.id, "macos.launchservices_rebuild");
+    assert_eq!(ls.risk, OptimizationRisk::Safe);
+    assert!(matches!(
+        ls.action,
+        OptimizationAction::Command {
+            requires_elevation: None,
+            ..
+        }
+    ));
+
+    let ql = build_macos_quicklook_reset_recommendation();
+    assert_eq!(ql.id, "macos.quicklook_reset");
+    assert_eq!(ql.risk, OptimizationRisk::Safe);
+    match ql.action {
+        OptimizationAction::Command {
+            args,
+            requires_elevation,
+            ..
+        } => {
+            assert!(requires_elevation.is_none());
+            let joined = args.join(" ");
+            assert!(joined.contains("qlmanage -r"));
+            assert!(joined.contains("qlmanage -r cache"));
+        }
+        other => panic!("expected Command action, got {other:?}"),
+    }
+
+    let font = build_macos_font_cache_reset_recommendation();
+    assert_eq!(font.id, "macos.font_cache_reset");
+    assert_eq!(font.risk, OptimizationRisk::Safe);
+    match font.action {
+        OptimizationAction::Command {
+            program,
+            args,
+            requires_elevation,
+        } => {
+            assert_eq!(program, "atsutil");
+            assert_eq!(args, vec!["databases", "-removeUser"]);
+            assert!(requires_elevation.is_none());
+        }
+        other => panic!("expected Command action, got {other:?}"),
+    }
+
+    let spotlight = build_macos_spotlight_reindex_advisory();
+    assert_eq!(spotlight.id, "macos.spotlight_reindex_advisory");
+    assert_eq!(spotlight.risk, OptimizationRisk::Safe);
+    assert!(matches!(
+        spotlight.action,
+        OptimizationAction::Advisory { .. }
+    ));
+
+    // Verify all 7 new F10 rule IDs are registered in OptimizationRegistry::with_builtins()
+    let reg = OptimizationRegistry::with_builtins();
+    let ids: Vec<&str> = reg.rules().iter().map(|r| r.id()).collect();
+    for expected in [
+        "win.winsxs_cleanup",
+        "win.vss_shadowstorage_cap",
+        "win.hibernation_disable",
+        "macos.launchservices_rebuild",
+        "macos.quicklook_reset",
+        "macos.font_cache_reset",
+        "macos.spotlight_reindex_advisory",
+    ] {
+        assert!(
+            ids.contains(&expected),
+            "missing F10 rule {expected} in OptimizationRegistry::with_builtins()"
+        );
+    }
 }

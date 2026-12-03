@@ -46,6 +46,26 @@ const PRIVACY_SPECS: &[PrivacyDbSpec<'_>] = &[
         tables: &["moz_places"],
     },
     PrivacyDbSpec {
+        label: "Zen Browser Cookies",
+        process_names: &["zen", "zen-bin", "zen-browser", "zen.exe", "Zen Browser"],
+        templates: &[
+            "~/.zen/*/cookies.sqlite",
+            "~/Library/Application Support/zen/Profiles/*/cookies.sqlite",
+            "%APPDATA%/zen/Profiles/*/cookies.sqlite",
+        ],
+        tables: &["moz_cookies"],
+    },
+    PrivacyDbSpec {
+        label: "Zen Browser History",
+        process_names: &["zen", "zen-bin", "zen-browser", "zen.exe", "Zen Browser"],
+        templates: &[
+            "~/.zen/*/places.sqlite",
+            "~/Library/Application Support/zen/Profiles/*/places.sqlite",
+            "%APPDATA%/zen/Profiles/*/places.sqlite",
+        ],
+        tables: &["moz_places"],
+    },
+    PrivacyDbSpec {
         label: "Chrome/Chromium Cookies",
         process_names: &[
             "chrome",
@@ -60,15 +80,69 @@ const PRIVACY_SPECS: &[PrivacyDbSpec<'_>] = &[
             "brave-browser",
             "brave.exe",
             "Brave Browser",
+            "msedge",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+            "msedge.exe",
+            "Microsoft Edge",
+            "vivaldi",
+            "vivaldi-bin",
+            "vivaldi.exe",
+            "Vivaldi",
+            "opera",
+            "opera.exe",
+            "Opera",
+            "Arc",
+            "Arc.exe",
+            "arc",
         ],
         templates: &[
+            "$XDG_CONFIG_HOME/google-chrome/*/Network/Cookies",
             "$XDG_CONFIG_HOME/google-chrome/*/Cookies",
+            "$XDG_CONFIG_HOME/chromium/*/Network/Cookies",
             "$XDG_CONFIG_HOME/chromium/*/Cookies",
+            "$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser/*/Network/Cookies",
             "$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser/*/Cookies",
+            "$XDG_CONFIG_HOME/microsoft-edge/*/Network/Cookies",
+            "$XDG_CONFIG_HOME/microsoft-edge/*/Cookies",
+            "$XDG_CONFIG_HOME/vivaldi/*/Network/Cookies",
+            "$XDG_CONFIG_HOME/vivaldi/*/Cookies",
+            "$XDG_CONFIG_HOME/opera/Network/Cookies",
+            "$XDG_CONFIG_HOME/opera/Cookies",
+            "$XDG_CONFIG_HOME/opera/*/Network/Cookies",
+            "$XDG_CONFIG_HOME/opera/*/Cookies",
+            "~/Library/Application Support/Google/Chrome/*/Network/Cookies",
             "~/Library/Application Support/Google/Chrome/*/Cookies",
+            "~/Library/Application Support/Chromium/*/Network/Cookies",
+            "~/Library/Application Support/Chromium/*/Cookies",
+            "~/Library/Application Support/BraveSoftware/Brave-Browser/*/Network/Cookies",
             "~/Library/Application Support/BraveSoftware/Brave-Browser/*/Cookies",
+            "~/Library/Application Support/Microsoft Edge/*/Network/Cookies",
+            "~/Library/Application Support/Microsoft Edge/*/Cookies",
+            "~/Library/Application Support/Vivaldi/*/Network/Cookies",
+            "~/Library/Application Support/Vivaldi/*/Cookies",
+            "~/Library/Application Support/com.operasoftware.Opera/Network/Cookies",
+            "~/Library/Application Support/com.operasoftware.Opera/Cookies",
+            "~/Library/Application Support/com.operasoftware.Opera/*/Network/Cookies",
+            "~/Library/Application Support/com.operasoftware.Opera/*/Cookies",
+            "~/Library/Application Support/Arc/User Data/*/Network/Cookies",
+            "~/Library/Application Support/Arc/User Data/*/Cookies",
+            "%LOCALAPPDATA%/Google/Chrome/User Data/*/Network/Cookies",
             "%LOCALAPPDATA%/Google/Chrome/User Data/*/Cookies",
+            "%LOCALAPPDATA%/Chromium/User Data/*/Network/Cookies",
+            "%LOCALAPPDATA%/Chromium/User Data/*/Cookies",
+            "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/Network/Cookies",
             "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/Cookies",
+            "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/Network/Cookies",
+            "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/Cookies",
+            "%LOCALAPPDATA%/Vivaldi/User Data/*/Network/Cookies",
+            "%LOCALAPPDATA%/Vivaldi/User Data/*/Cookies",
+            "%APPDATA%/Opera Software/Opera Stable/Network/Cookies",
+            "%APPDATA%/Opera Software/Opera Stable/Cookies",
+            "%APPDATA%/Opera Software/Opera Stable/*/Network/Cookies",
+            "%APPDATA%/Opera Software/Opera Stable/*/Cookies",
+            "%LOCALAPPDATA%/Arc/User Data/*/Network/Cookies",
+            "%LOCALAPPDATA%/Arc/User Data/*/Cookies",
         ],
         tables: &["cookies"],
     },
@@ -87,15 +161,46 @@ const PRIVACY_SPECS: &[PrivacyDbSpec<'_>] = &[
             "brave-browser",
             "brave.exe",
             "Brave Browser",
+            "msedge",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+            "msedge.exe",
+            "Microsoft Edge",
+            "vivaldi",
+            "vivaldi-bin",
+            "vivaldi.exe",
+            "Vivaldi",
+            "opera",
+            "opera.exe",
+            "Opera",
+            "Arc",
+            "Arc.exe",
+            "arc",
         ],
         templates: &[
             "$XDG_CONFIG_HOME/google-chrome/*/History",
             "$XDG_CONFIG_HOME/chromium/*/History",
             "$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser/*/History",
+            "$XDG_CONFIG_HOME/microsoft-edge/*/History",
+            "$XDG_CONFIG_HOME/vivaldi/*/History",
+            "$XDG_CONFIG_HOME/opera/History",
+            "$XDG_CONFIG_HOME/opera/*/History",
             "~/Library/Application Support/Google/Chrome/*/History",
+            "~/Library/Application Support/Chromium/*/History",
             "~/Library/Application Support/BraveSoftware/Brave-Browser/*/History",
+            "~/Library/Application Support/Microsoft Edge/*/History",
+            "~/Library/Application Support/Vivaldi/*/History",
+            "~/Library/Application Support/com.operasoftware.Opera/History",
+            "~/Library/Application Support/com.operasoftware.Opera/*/History",
+            "~/Library/Application Support/Arc/User Data/*/History",
             "%LOCALAPPDATA%/Google/Chrome/User Data/*/History",
+            "%LOCALAPPDATA%/Chromium/User Data/*/History",
             "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/History",
+            "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/History",
+            "%LOCALAPPDATA%/Vivaldi/User Data/*/History",
+            "%APPDATA%/Opera Software/Opera Stable/History",
+            "%APPDATA%/Opera Software/Opera Stable/*/History",
+            "%LOCALAPPDATA%/Arc/User Data/*/History",
         ],
         tables: &["urls"],
     },
@@ -245,7 +350,7 @@ pub fn execute_sqlite_domain_prune(
     Ok(before_size.saturating_sub(after_size))
 }
 
-fn is_internal_browser_url(raw: &str) -> bool {
+pub(crate) fn is_internal_browser_url(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
     lower.starts_with("place:")
         || lower.starts_with("about:")
@@ -253,7 +358,11 @@ fn is_internal_browser_url(raw: &str) -> bool {
         || lower.starts_with("moz-extension:")
 }
 
-fn table_has_column(conn: &Connection, table: &str, col_name: &str) -> Result<bool, CleanerError> {
+pub(crate) fn table_has_column(
+    conn: &Connection,
+    table: &str,
+    col_name: &str,
+) -> Result<bool, CleanerError> {
     let table_ident = quote_ident(table);
     let pragma_sql = format!("PRAGMA table_info({table_ident})");
     let mut stmt = conn.prepare(&pragma_sql)?;
@@ -385,7 +494,7 @@ fn prune_url_column_table(
     Ok(())
 }
 
-fn table_exists(conn: &Connection, table: &str) -> Result<bool, CleanerError> {
+pub(crate) fn table_exists(conn: &Connection, table: &str) -> Result<bool, CleanerError> {
     let exists: Option<String> = conn
         .query_row(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -418,7 +527,7 @@ fn quote_ident(ident: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-fn normalize_domain(raw: &str) -> String {
+pub(crate) fn normalize_domain(raw: &str) -> String {
     raw.trim().trim_start_matches('.').to_ascii_lowercase()
 }
 

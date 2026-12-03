@@ -252,6 +252,7 @@ fn recovery_core_commands_and_events_serde_roundtrip() -> TestResult {
             mode: ScanMode::UnusedOnly,
             categories: vec![MediaCategory::Image, MediaCategory::Document],
             resume_session_id: Some("sess-1".to_string()),
+            allow_failing_drive: false,
         },
         CoreCommand::CreateDiskImage {
             source_path: PathBuf::from("/dev/sdb1"),
@@ -591,6 +592,7 @@ async fn real_backend_end_to_end_scan_persist_load_preview_export_delete() -> Te
             mode: ScanMode::UnusedOnly,
             categories: Vec::new(),
             resume_session_id: None,
+            allow_failing_drive: false,
         },
     )
     .await?;
@@ -824,6 +826,7 @@ async fn start_recovery_scan_rejects_locked_encryption_and_emits_error() -> Test
                 mode: ScanMode::UnusedOnly,
                 categories: Vec::new(),
                 resume_session_id: None,
+                allow_failing_drive: false,
             },
             tx,
             CancellationToken::new(),
@@ -1048,6 +1051,7 @@ async fn mock_core_backend_handles_all_recovery_commands() -> TestResult {
             mode: ScanMode::UnusedOnly,
             categories: Vec::new(),
             resume_session_id: None,
+            allow_failing_drive: false,
         },
     )
     .await?;
@@ -1189,6 +1193,7 @@ fn daemon_background_job_allowlist_covers_recovery_commands() {
             mode: ScanMode::UnusedOnly,
             categories: Vec::new(),
             resume_session_id: None,
+            allow_failing_drive: false,
         },
         CoreCommand::CreateDiskImage {
             source_path: PathBuf::from("/dev/sdb1"),
@@ -1271,6 +1276,7 @@ async fn recovery_scan_cancel_preserves_candidate_count_and_resume_adds_new_with
             mode: ScanMode::UnusedOnly,
             categories: Vec::new(),
             resume_session_id: None,
+            allow_failing_drive: false,
         },
     )
     .await?;
@@ -1317,6 +1323,7 @@ async fn recovery_scan_cancel_preserves_candidate_count_and_resume_adds_new_with
             mode: ScanMode::UnusedOnly,
             categories: Vec::new(),
             resume_session_id: Some(session_id.clone()),
+            allow_failing_drive: false,
         },
     )
     .await?;
@@ -1347,6 +1354,7 @@ async fn recovery_scan_cancel_preserves_candidate_count_and_resume_adds_new_with
                 mode: ScanMode::UnusedOnly,
                 categories: Vec::new(),
                 resume_session_id: Some(session_id.clone()),
+                allow_failing_drive: false,
             },
             small_tx,
             cancel,
@@ -1395,6 +1403,7 @@ async fn inspect_then_scan_and_modified_image_handle_cache_freshness_cleanly() -
             mode: ScanMode::UnusedOnly,
             categories: Vec::new(),
             resume_session_id: None,
+            allow_failing_drive: false,
         },
     )
     .await?;
@@ -1428,6 +1437,7 @@ async fn inspect_then_scan_and_modified_image_handle_cache_freshness_cleanly() -
             mode: ScanMode::UnusedOnly,
             categories: Vec::new(),
             resume_session_id: None,
+            allow_failing_drive: false,
         },
     )
     .await;

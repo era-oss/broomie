@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use broomie_core::recovery::{
@@ -17,7 +17,7 @@ use crate::cli::{
     RecoverUndoArgs,
 };
 use crate::commands::daemon::submit_detached_job;
-use crate::commands::{ConfirmPolicy, run_command};
+use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
 use crate::output::{format_bytes, pad_display, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,34 +73,6 @@ pub struct RecoverImageDryRunOutput {
 }
 
 const EXPORT_LOAD_PAGE_SIZE: usize = 500;
-
-/// Resolves relative CLI paths against the current working directory and lexically normalizes
-/// `.` / `..` components so core safety checks never reject `./out` or `../out`.
-fn resolve_cwd_path(path: PathBuf) -> miette::Result<PathBuf> {
-    if path.as_os_str().is_empty() {
-        return Ok(path);
-    }
-    let joined = if path.is_absolute() {
-        path
-    } else {
-        std::env::current_dir().into_diagnostic()?.join(path)
-    };
-    let mut stack: Vec<Component<'_>> = Vec::new();
-    for comp in joined.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(stack.last(), Some(Component::Normal(_))) {
-                    stack.pop();
-                } else if !matches!(stack.last(), Some(Component::RootDir)) {
-                    stack.push(comp);
-                }
-            }
-            other => stack.push(other),
-        }
-    }
-    Ok(stack.into_iter().collect())
-}
 
 fn default_image_map_path(image_path: &Path) -> PathBuf {
     let mut os = image_path.as_os_str().to_os_string();
@@ -168,6 +140,7 @@ async fn run_recover_detached_with_confirm(
                 mode: scan_args.mode.into(),
                 categories,
                 resume_session_id: scan_args.resume,
+                allow_failing_drive: scan_args.allow_failing_drive,
             };
             submit_detached_job(standalone, label, cmd, scan_args.json, out).await
         }
@@ -750,6 +723,7 @@ async fn run_scan(
             mode: args.mode.into(),
             categories,
             resume_session_id: args.resume,
+            allow_failing_drive: args.allow_failing_drive,
         },
     )
     .await?;

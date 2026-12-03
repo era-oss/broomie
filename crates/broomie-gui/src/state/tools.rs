@@ -1,10 +1,12 @@
 use std::path::Path;
 
 use broomie_core::analyzer::{
-    AppRemnant, InstalledApp, OrphanedAppEntry, OutdatedPackage, RemnantConfidence,
+    AppRemnant, BrowserExtensionInfo, InstalledApp, OrphanedAppEntry, OutdatedPackage,
+    RemnantConfidence,
 };
+use broomie_core::cleaners::CleanItem;
 use broomie_core::platform::PrivilegeLevel;
-use broomie_core::{OptimizationAction, OptimizationRecommendation};
+use broomie_core::{OptimizationAction, OptimizationRecommendation, clean_item_from_remnant};
 
 use super::GuiState;
 use super::modals::{
@@ -19,14 +21,16 @@ pub enum AppsSubView {
     Orphans,
     Outdated,
     Startup,
+    Extensions,
 }
 
 impl AppsSubView {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Uninstaller,
         Self::Orphans,
         Self::Outdated,
         Self::Startup,
+        Self::Extensions,
     ];
 
     pub const fn i18n_key(self) -> &'static str {
@@ -35,6 +39,7 @@ impl AppsSubView {
             Self::Orphans => "gui.apps.tab_orphaned",
             Self::Outdated => "gui.apps.tab_outdated",
             Self::Startup => "gui.apps.tab_startup",
+            Self::Extensions => "privacy.extensions",
         }
     }
 }
@@ -310,5 +315,45 @@ impl GuiState {
         if !self.selected_slim_paths.remove(path) {
             self.selected_slim_paths.insert(path.to_path_buf());
         }
+    }
+
+    /// Returns filtered browser extensions matching [`Self::search_query`].
+    pub fn filtered_browser_extensions(&self) -> Vec<&BrowserExtensionInfo> {
+        let query = self.search_query.trim().to_ascii_lowercase();
+        self.browser_extensions
+            .iter()
+            .filter(|ext| {
+                if query.is_empty() {
+                    return true;
+                }
+                let hay = format!(
+                    "{} {} {} {} {} {}",
+                    ext.name,
+                    ext.id,
+                    ext.browser,
+                    ext.profile,
+                    ext.permissions.join(" "),
+                    ext.risk_flags.join(" ")
+                )
+                .to_ascii_lowercase();
+                hay.contains(&query)
+            })
+            .collect()
+    }
+
+    /// Converts pending `factory_reset_preview` remnants into [`CleanItem`]s for Trash confirmation.
+    pub fn factory_reset_clean_items(&self) -> Vec<CleanItem> {
+        self.factory_reset_preview
+            .as_ref()
+            .map(|(_, remnants)| remnants.iter().map(clean_item_from_remnant).collect())
+            .unwrap_or_default()
+    }
+
+    /// Converts pending `forced_uninstall_preview` remnants into [`CleanItem`]s for Trash confirmation.
+    pub fn forced_uninstall_clean_items(&self) -> Vec<CleanItem> {
+        self.forced_uninstall_preview
+            .as_ref()
+            .map(|(_, remnants)| remnants.iter().map(clean_item_from_remnant).collect())
+            .unwrap_or_default()
     }
 }

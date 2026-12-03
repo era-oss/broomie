@@ -4,31 +4,67 @@ use std::sync::Arc;
 
 use broomie_core::monitor::{SentinelStatus, existing_sentinel_watch_paths, run_sentinel_watcher};
 use broomie_core::storage::{SentinelEventRecord, StorageDb};
-use broomie_core::{CoreBackend, CoreCommand, CoreEvent, handle_sentinel_candidate};
+use broomie_core::{
+    CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, handle_sentinel_candidate,
+};
 use miette::{IntoDiagnostic, miette};
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{SentinelArgs, SentinelSubcommand};
-use crate::commands::{CtrlCGuard, run_command};
+use crate::commands::scan_clean::{
+    build_dry_run_clean_summary, ensure_clean_did_not_fail_all, extract_clean_summary,
+    write_clean_human,
+};
+use crate::commands::{ConfirmPolicy, CtrlCGuard, run_command};
 use crate::output::{format_bytes, pad_display, write_json, write_json_line};
 
-/// Dispatches `broomie sentinel <run|status|events|install|uninstall>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SentinelCleanOutput {
+    pub event_id: i64,
+    pub item_count: usize,
+    #[serde(flatten)]
+    pub summary: CleanSummary,
+}
+
+/// Dispatches `broomie sentinel <run|status|events|install|uninstall|clean>`.
 pub async fn run_sentinel(
     args: SentinelArgs,
     backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     let cancel = CancellationToken::new();
-    run_sentinel_with_cancel(args, backend, cancel, true, out).await
+    run_sentinel_with_cancel_and_confirm(args, backend, cancel, true, confirm, out).await
 }
 
 /// Dispatches `broomie sentinel` using an explicit [`CancellationToken`] for deterministic tests.
+#[cfg(test)]
 pub(crate) async fn run_sentinel_with_cancel(
     args: SentinelArgs,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
     listen_ctrl_c: bool,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    run_sentinel_with_cancel_and_confirm(
+        args,
+        backend,
+        cancel,
+        listen_ctrl_c,
+        &ConfirmPolicy::Interactive,
+        out,
+    )
+    .await
+}
+
+async fn run_sentinel_with_cancel_and_confirm(
+    args: SentinelArgs,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+    listen_ctrl_c: bool,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
@@ -65,7 +101,81 @@ pub(crate) async fn run_sentinel_with_cancel(
             let status = extract_sentinel_status(events)?;
             write_sentinel_status(out, &status, json)
         }
+        SentinelSubcommand::Clean {
+            event_id,
+            dry_run,
+            yes,
+            json,
+        } => run_sentinel_clean(event_id, dry_run, yes, json, backend, confirm, out).await,
     }
+}
+
+async fn run_sentinel_clean(
+    event_id: i64,
+    dry_run: bool,
+    yes: bool,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let events = run_command(
+        backend,
+        CoreCommand::BuildSentinelLeftoverItems { event_id },
+    )
+    .await?;
+    let items = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SentinelLeftoverItemsReady { items, .. } => Some(items),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit SentinelLeftoverItemsReady event"))?;
+
+    let item_count = items.len();
+    if !dry_run && !yes && !items.is_empty() {
+        let total_bytes: u64 = items
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        let prompt = format!(
+            "Move {item_count} Sentinel leftover item(s) ({}) for event #{event_id} to Trash?",
+            format_bytes(total_bytes)
+        );
+        if !confirm.confirm_destructive(&prompt, DeletionMode::Trash)? {
+            return Err(miette!("sentinel clean aborted by user"));
+        }
+    }
+
+    let summary = if dry_run {
+        build_dry_run_clean_summary(items)
+    } else {
+        let clean_events = run_command(
+            backend,
+            CoreCommand::CleanItems {
+                items,
+                mode: DeletionMode::Trash,
+                allow_active: false,
+            },
+        )
+        .await?;
+        extract_clean_summary(clean_events)?
+    };
+
+    if json {
+        write_json(
+            out,
+            &SentinelCleanOutput {
+                event_id,
+                item_count,
+                summary: summary.clone(),
+            },
+        )?;
+    } else {
+        writeln!(out, "Sentinel Leftover Clean (event #{event_id})").into_diagnostic()?;
+        write_clean_human(out, &summary)?;
+    }
+
+    ensure_clean_did_not_fail_all(&summary)
 }
 
 async fn run_sentinel_daemon(

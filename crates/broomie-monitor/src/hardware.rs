@@ -67,6 +67,88 @@ pub struct HardwareHealthSnapshot {
     pub smart_disks: Vec<DiskSmartHealth>,
 }
 
+/// Predictive S.M.A.R.T. health grade derived from Backblaze/Scrutiny failure thresholds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SmartHealthGrade {
+    /// Explicit S.M.A.R.T. telemetry present with zero failure or warning indicators.
+    Healthy,
+    /// Early degradation, thermal/wear elevation, or worsening sector trend detected.
+    Warning,
+    /// Critical Backblaze/Scrutiny failure threshold breached; image disk immediately.
+    Failing,
+    /// Insufficient or unavailable S.M.A.R.T. telemetry.
+    #[default]
+    Unknown,
+}
+
+/// Physical storage transport protocol reported by S.M.A.R.T. tooling or OS probes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SmartProtocol {
+    /// NVM Express SSD.
+    Nvme,
+    /// Serial ATA / ATA drive.
+    Sata,
+    /// Serial Attached SCSI drive.
+    Sas,
+    /// Unknown or unreported protocol.
+    #[default]
+    Unknown,
+}
+
+/// Deep predictive S.M.A.R.T. report modeling Backblaze/Scrutiny ATA + NVMe failure indicators.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartPredictiveReport {
+    /// OS device identifier (e.g. `/dev/sda`, `/dev/nvme0`, `PhysicalDrive0`).
+    pub device_id: String,
+    /// Reported drive model name.
+    pub model: String,
+    /// Detected drive transport protocol.
+    pub protocol: SmartProtocol,
+    /// Backblaze/Scrutiny predictive health grade.
+    pub grade: SmartHealthGrade,
+    /// Current drive temperature in degrees Celsius.
+    pub temperature_c: Option<i32>,
+    /// Rated SSD wear consumed (`0..=100`, or `> 100` if past rated endurance).
+    pub wear_percent: Option<u8>,
+    /// ATA ID 5 (`Reallocated_Sector_Ct`).
+    pub reallocated_sectors: Option<u64>,
+    /// ATA ID 187 (`Reported_Uncorrect`).
+    pub reported_uncorrect: Option<u64>,
+    /// ATA ID 188 (`Command_Timeout`).
+    pub command_timeouts: Option<u64>,
+    /// ATA ID 197 (`Current_Pending_Sector`).
+    pub pending_sectors: Option<u64>,
+    /// ATA ID 198 (`Offline_Uncorrectable`).
+    pub uncorrectable_sectors: Option<u64>,
+    /// NVMe `critical_warning` bitmask.
+    pub nvme_critical_warning: Option<u8>,
+    /// NVMe `available_spare` percentage (`0..=100`).
+    pub nvme_available_spare: Option<u8>,
+    /// NVMe `media_errors` count.
+    pub nvme_media_errors: Option<u64>,
+    /// Human-readable predictive failure/warning reasons.
+    pub reasons: Vec<String>,
+    /// `true` when the drive is failing and direct recovery should create a `.img` copy first.
+    pub recommend_image_first: bool,
+}
+
+/// Longitudinal delta comparing a historical [`SmartPredictiveReport`] snapshot against current telemetry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartTrendDelta {
+    /// Change in ATA ID 5 reallocated sectors (`current - previous`).
+    pub reallocated_delta: i64,
+    /// Change in ATA ID 197 current pending sectors (`current - previous`).
+    pub pending_delta: i64,
+    /// Change in ATA ID 198 offline uncorrectable sectors (`current - previous`).
+    pub uncorrectable_delta: i64,
+    /// Change in NVMe `media_errors` (`current - previous`).
+    pub nvme_media_errors_delta: i64,
+    /// `true` if any critical error/sector counter increased between snapshots.
+    pub worsening: bool,
+    /// Concise human-readable trend summary.
+    pub summary: String,
+}
+
 fn parse_trimmed_f64(raw: Option<&str>) -> Option<f64> {
     let val: f64 = raw?.trim().parse().ok()?;
     val.is_finite().then_some(val)
@@ -511,6 +593,471 @@ pub fn parse_nvme_smart_json(device: &str, raw: &str) -> Option<DiskSmartHealth>
     })
 }
 
+/// Evaluates Backblaze/Scrutiny predictive S.M.A.R.T. thresholds on `report`, updating
+/// `report.grade`, `report.reasons`, and `report.recommend_image_first`.
+pub fn grade_smart_report(report: &mut SmartPredictiveReport, smart_passed: Option<bool>) {
+    let mut failing_reasons = Vec::new();
+    let mut warning_reasons = Vec::new();
+
+    if smart_passed == Some(false) {
+        failing_reasons.push("SMART overall-health self-assessment failed".to_string());
+    }
+    if let Some(cw) = report.nvme_critical_warning
+        && cw > 0
+    {
+        failing_reasons.push(format!("NVMe critical_warning flag active (0x{cw:02X})"));
+    }
+    if let Some(spare) = report.nvme_available_spare
+        && spare < 10
+    {
+        failing_reasons.push(format!(
+            "NVMe available_spare critically low ({spare}% < 10%)"
+        ));
+    }
+    if let Some(media) = report.nvme_media_errors
+        && media > 0
+    {
+        failing_reasons.push(format!("NVMe media_errors detected ({media})"));
+    }
+    if let Some(pending) = report.pending_sectors
+        && pending > 0
+    {
+        failing_reasons.push(format!(
+            "ATA ID 197 Current_Pending_Sector = {pending} (> 0)"
+        ));
+    }
+    if let Some(uncorr) = report.uncorrectable_sectors
+        && uncorr > 0
+    {
+        failing_reasons.push(format!("ATA ID 198 Offline_Uncorrectable = {uncorr} (> 0)"));
+    }
+    if let Some(reallocated) = report.reallocated_sectors {
+        if reallocated >= 10 {
+            failing_reasons.push(format!(
+                "ATA ID 5 Reallocated_Sector_Ct = {reallocated} (>= 10)"
+            ));
+        } else if reallocated > 0 {
+            warning_reasons.push(format!(
+                "ATA ID 5 Reallocated_Sector_Ct = {reallocated} (> 0)"
+            ));
+        }
+    }
+    if let Some(rep_uncorr) = report.reported_uncorrect {
+        if rep_uncorr >= 5 {
+            failing_reasons.push(format!(
+                "ATA ID 187 uncorrectable errors = {rep_uncorr} (>= 5)"
+            ));
+        } else if rep_uncorr > 0 {
+            warning_reasons.push(format!(
+                "ATA ID 187 uncorrectable errors = {rep_uncorr} (> 0)"
+            ));
+        }
+    }
+    if let Some(timeouts) = report.command_timeouts
+        && timeouts > 0
+    {
+        warning_reasons.push(format!("ATA ID 188 Command_Timeout = {timeouts} (> 0)"));
+    }
+    if let Some(wear) = report.wear_percent
+        && wear >= 85
+    {
+        warning_reasons.push(format!("SSD wear level elevated ({wear}% >= 85%)"));
+    }
+    if let Some(temp) = report.temperature_c
+        && temp >= 65
+    {
+        warning_reasons.push(format!("Drive temperature elevated ({temp}°C >= 65°C)"));
+    }
+
+    let has_explicit_smart = smart_passed.is_some()
+        || report.wear_percent.is_some()
+        || report.reallocated_sectors.is_some()
+        || report.reported_uncorrect.is_some()
+        || report.command_timeouts.is_some()
+        || report.pending_sectors.is_some()
+        || report.uncorrectable_sectors.is_some()
+        || report.nvme_critical_warning.is_some()
+        || report.nvme_available_spare.is_some()
+        || report.nvme_media_errors.is_some();
+
+    let mut reasons = Vec::with_capacity(failing_reasons.len() + warning_reasons.len());
+    reasons.extend(failing_reasons.iter().cloned());
+    reasons.extend(warning_reasons.iter().cloned());
+    report.reasons = reasons;
+
+    if !failing_reasons.is_empty() {
+        report.grade = SmartHealthGrade::Failing;
+        report.recommend_image_first = true;
+    } else if !warning_reasons.is_empty() {
+        report.grade = SmartHealthGrade::Warning;
+        report.recommend_image_first = false;
+    } else if has_explicit_smart {
+        report.grade = SmartHealthGrade::Healthy;
+        report.recommend_image_first = false;
+    } else {
+        report.grade = SmartHealthGrade::Unknown;
+        report.recommend_image_first = false;
+    }
+}
+
+fn signed_counter_delta(previous: Option<u64>, current: Option<u64>) -> i64 {
+    match (previous, current) {
+        (Some(p), Some(c)) => {
+            let p_i = i64::try_from(p).unwrap_or(i64::MAX);
+            let c_i = i64::try_from(c).unwrap_or(i64::MAX);
+            c_i.saturating_sub(p_i)
+        }
+        _ => 0,
+    }
+}
+
+/// Compares a prior historical [`SmartPredictiveReport`] snapshot against `current` and
+/// detects worsening error/sector counters.
+#[must_use]
+pub fn compute_smart_trend(
+    previous: &SmartPredictiveReport,
+    current: &SmartPredictiveReport,
+) -> SmartTrendDelta {
+    let reallocated_delta =
+        signed_counter_delta(previous.reallocated_sectors, current.reallocated_sectors);
+    let pending_delta = signed_counter_delta(previous.pending_sectors, current.pending_sectors);
+    let uncorrectable_delta = signed_counter_delta(
+        previous.uncorrectable_sectors,
+        current.uncorrectable_sectors,
+    );
+    let nvme_media_errors_delta =
+        signed_counter_delta(previous.nvme_media_errors, current.nvme_media_errors);
+
+    let worsening = reallocated_delta > 0
+        || pending_delta > 0
+        || uncorrectable_delta > 0
+        || nvme_media_errors_delta > 0;
+
+    let summary = if worsening {
+        let mut parts = Vec::new();
+        if reallocated_delta > 0 {
+            parts.push(format!("reallocated +{reallocated_delta}"));
+        }
+        if pending_delta > 0 {
+            parts.push(format!("pending +{pending_delta}"));
+        }
+        if uncorrectable_delta > 0 {
+            parts.push(format!("uncorrectable +{uncorrectable_delta}"));
+        }
+        if nvme_media_errors_delta > 0 {
+            parts.push(format!("nvme_media_errors +{nvme_media_errors_delta}"));
+        }
+        format!("Worsening S.M.A.R.T. trend: {}", parts.join(", "))
+    } else {
+        "Stable S.M.A.R.T. error counters".to_string()
+    };
+
+    SmartTrendDelta {
+        reallocated_delta,
+        pending_delta,
+        uncorrectable_delta,
+        nvme_media_errors_delta,
+        worsening,
+        summary,
+    }
+}
+
+/// Applies a [`SmartTrendDelta`] to `report`, upgrading non-failing grades to
+/// [`SmartHealthGrade::Warning`] when sector/media error counters are worsening.
+pub fn apply_smart_trend_to_report(report: &mut SmartPredictiveReport, trend: &SmartTrendDelta) {
+    if !trend.worsening {
+        return;
+    }
+    if !report.reasons.iter().any(|r| r == &trend.summary) {
+        report.reasons.push(trend.summary.clone());
+    }
+    if report.grade != SmartHealthGrade::Failing {
+        report.grade = SmartHealthGrade::Warning;
+    }
+}
+
+fn parse_ata_raw_u64(attr: &Value) -> Option<u64> {
+    let raw = attr.get("raw")?;
+    if let Some(val) = raw.get("value").and_then(json_u64) {
+        return Some(val);
+    }
+    let s = raw.get("string").and_then(Value::as_str)?;
+    s.split_whitespace().next()?.parse::<u64>().ok()
+}
+
+fn parse_ata_temperature_c(attr: &Value) -> Option<i32> {
+    if let Some(raw_str) = attr
+        .get("raw")
+        .and_then(|r| r.get("string"))
+        .and_then(Value::as_str)
+        && let Some(first) = raw_str.split_whitespace().next()
+        && let Ok(temp) = first.parse::<i32>()
+        && (-40..=150).contains(&temp)
+    {
+        return Some(temp);
+    }
+    let val = parse_ata_raw_u64(attr)?;
+    // Some HDDs pack min/max/current in upper 16-bit words of raw.value (low byte = current °C).
+    let candidate = if val > 200 { val & 0xFF } else { val };
+    let temp = i32::try_from(candidate).ok()?;
+    (-40..=150).contains(&temp).then_some(temp)
+}
+
+fn parse_ata_wear_percent(attr: &Value) -> Option<u8> {
+    // ATA IDs 231 (SSD_Life_Left) and 233 (Media_Wearout_Indicator) report normalized `value`
+    // counting down from 100 (brand new = 0% wear) toward 0 (100% wear).
+    if let Some(norm) = attr.get("value").and_then(json_u64)
+        && norm <= 100
+    {
+        return Some(100u8.saturating_sub(norm as u8));
+    }
+    if let Some(raw_val) = parse_ata_raw_u64(attr)
+        && raw_val <= 100
+    {
+        return Some(100u8.saturating_sub(raw_val as u8));
+    }
+    None
+}
+
+fn detect_smartctl_protocol(obj: &serde_json::Map<String, Value>) -> SmartProtocol {
+    let dev_obj = obj.get("device").and_then(Value::as_object);
+    let proto_str = dev_obj
+        .and_then(|d| d.get("protocol").or_else(|| d.get("type")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+
+    let lower = proto_str.to_ascii_lowercase();
+    if lower.contains("nvme") {
+        return SmartProtocol::Nvme;
+    }
+    if lower == "ata" || lower == "sata" || lower.starts_with("sat") {
+        return SmartProtocol::Sata;
+    }
+    if lower == "sas" || lower == "scsi" {
+        return SmartProtocol::Sas;
+    }
+    if obj.get("nvme_smart_health_information_log").is_some() {
+        return SmartProtocol::Nvme;
+    }
+    if obj.get("ata_smart_attributes").is_some() {
+        return SmartProtocol::Sata;
+    }
+    if obj.get("scsi_error_counter_log").is_some() || obj.get("scsi_model_name").is_some() {
+        return SmartProtocol::Sas;
+    }
+    SmartProtocol::Unknown
+}
+
+/// Parses `smartctl -j -H -A` JSON output (both ATA/SATA and NVMe) into a Backblaze/Scrutiny
+/// graded [`SmartPredictiveReport`].
+pub fn parse_smartctl_predictive_json(
+    device_id: &str,
+    json_str: &str,
+) -> Option<SmartPredictiveReport> {
+    let root: Value = serde_json::from_str(json_str).ok()?;
+    let obj = root.as_object()?;
+
+    let model = obj
+        .get("model_name")
+        .or_else(|| obj.get("scsi_model_name"))
+        .or_else(|| obj.get("product"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+
+    let smart_passed = obj
+        .get("smart_status")
+        .and_then(|s| s.get("passed"))
+        .and_then(Value::as_bool);
+
+    let protocol = detect_smartctl_protocol(obj);
+    let nvme_log = obj.get("nvme_smart_health_information_log");
+
+    let nvme_critical_warning = nvme_log
+        .and_then(|l| l.get("critical_warning"))
+        .and_then(json_u8_clamped);
+    let nvme_available_spare = nvme_log
+        .and_then(|l| l.get("available_spare").or_else(|| l.get("avail_spare")))
+        .and_then(json_u8_clamped);
+    let nvme_media_errors = nvme_log
+        .and_then(|l| l.get("media_errors"))
+        .and_then(json_u64);
+    let mut wear_percent = nvme_log
+        .and_then(|l| l.get("percentage_used").or_else(|| l.get("percent_used")))
+        .and_then(json_u8_clamped);
+
+    let mut reallocated_sectors: Option<u64> = None;
+    let mut reported_uncorrect: Option<u64> = None;
+    let mut command_timeouts: Option<u64> = None;
+    let mut pending_sectors: Option<u64> = None;
+    let mut uncorrectable_sectors: Option<u64> = None;
+    let mut ata_temp_194: Option<i32> = None;
+    let mut ata_temp_190: Option<i32> = None;
+    let mut ata_wear_231: Option<u8> = None;
+    let mut ata_wear_233: Option<u8> = None;
+
+    if let Some(table) = obj
+        .get("ata_smart_attributes")
+        .and_then(|a| a.get("table"))
+        .and_then(Value::as_array)
+    {
+        for attr in table {
+            let Some(id) = attr.get("id").and_then(json_u64) else {
+                continue;
+            };
+            match id {
+                5 => reallocated_sectors = parse_ata_raw_u64(attr),
+                187 => reported_uncorrect = parse_ata_raw_u64(attr),
+                188 => command_timeouts = parse_ata_raw_u64(attr),
+                190 => ata_temp_190 = parse_ata_temperature_c(attr),
+                194 => ata_temp_194 = parse_ata_temperature_c(attr),
+                197 => pending_sectors = parse_ata_raw_u64(attr),
+                198 => uncorrectable_sectors = parse_ata_raw_u64(attr),
+                231 => ata_wear_231 = parse_ata_wear_percent(attr),
+                233 => ata_wear_233 = parse_ata_wear_percent(attr),
+                _ => {}
+            }
+        }
+    }
+
+    if wear_percent.is_none() {
+        wear_percent = ata_wear_231.or(ata_wear_233);
+    }
+
+    let temperature_c = obj
+        .get("temperature")
+        .and_then(|t| t.get("current"))
+        .and_then(json_f64)
+        .or_else(|| {
+            nvme_log
+                .and_then(|l| l.get("temperature"))
+                .and_then(json_f64)
+        })
+        .map(|t| t.round() as i32)
+        .or(ata_temp_194)
+        .or(ata_temp_190);
+
+    let has_any_signal = !model.is_empty()
+        || smart_passed.is_some()
+        || temperature_c.is_some()
+        || wear_percent.is_some()
+        || reallocated_sectors.is_some()
+        || reported_uncorrect.is_some()
+        || command_timeouts.is_some()
+        || pending_sectors.is_some()
+        || uncorrectable_sectors.is_some()
+        || nvme_critical_warning.is_some()
+        || nvme_available_spare.is_some()
+        || nvme_media_errors.is_some();
+
+    if !has_any_signal {
+        return None;
+    }
+
+    let mut report = SmartPredictiveReport {
+        device_id: device_id.to_string(),
+        model,
+        protocol,
+        grade: SmartHealthGrade::Unknown,
+        temperature_c,
+        wear_percent,
+        reallocated_sectors,
+        reported_uncorrect,
+        command_timeouts,
+        pending_sectors,
+        uncorrectable_sectors,
+        nvme_critical_warning,
+        nvme_available_spare,
+        nvme_media_errors,
+        reasons: Vec::new(),
+        recommend_image_first: false,
+    };
+    grade_smart_report(&mut report, smart_passed);
+    Some(report)
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_nvme_cli_predictive_json(device_id: &str, raw: &str) -> Option<SmartPredictiveReport> {
+    let root: Value = serde_json::from_str(raw).ok()?;
+    let obj = root.as_object()?;
+
+    let model = obj
+        .get("model")
+        .or_else(|| obj.get("mn"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let nvme_critical_warning = obj.get("critical_warning").and_then(json_u8_clamped);
+    let nvme_available_spare = obj
+        .get("avail_spare")
+        .or_else(|| obj.get("available_spare"))
+        .and_then(json_u8_clamped);
+    let nvme_media_errors = obj.get("media_errors").and_then(json_u64);
+    let wear_percent = obj
+        .get("percent_used")
+        .or_else(|| obj.get("percentage_used"))
+        .and_then(json_u8_clamped);
+    let temperature_c = obj
+        .get("temperature")
+        .and_then(json_f64)
+        .map(|t| if t > 200.0 { t - 273.15 } else { t })
+        .map(|t| t.round() as i32);
+
+    if model.is_empty()
+        && nvme_critical_warning.is_none()
+        && nvme_available_spare.is_none()
+        && nvme_media_errors.is_none()
+        && wear_percent.is_none()
+        && temperature_c.is_none()
+    {
+        return None;
+    }
+
+    let mut report = SmartPredictiveReport {
+        device_id: device_id.to_string(),
+        model,
+        protocol: SmartProtocol::Nvme,
+        grade: SmartHealthGrade::Unknown,
+        temperature_c,
+        wear_percent,
+        nvme_critical_warning,
+        nvme_available_spare,
+        nvme_media_errors,
+        ..SmartPredictiveReport::default()
+    };
+    grade_smart_report(&mut report, None);
+    Some(report)
+}
+
+/// Samples predictive ATA + NVMe S.M.A.R.T. reports for physical drives on the current host.
+///
+/// Uses bounded command timeouts (`<= 2s` on Unix, bounded PowerShell timeout on Windows)
+/// and falls back to OS-native sysfs / `diskutil` / `Get-StorageReliabilityCounter` probes
+/// when `smartctl` is absent or lacks permissions.
+pub fn sample_smart_predictive_reports() -> Vec<SmartPredictiveReport> {
+    #[cfg(target_os = "linux")]
+    {
+        sample_predictive_linux()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        sample_predictive_macos()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        sample_predictive_windows()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
 /// Samples read-only battery and S.M.A.R.T. disk health on the current host.
 ///
 /// Degrades gracefully on VMs, desktops without batteries, and unprivileged users,
@@ -733,10 +1280,6 @@ fn enrich_linux_disk(
     parsed
 }
 
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
-    allow(dead_code)
-)]
 fn parse_smartctl_scan_devices(raw: &str, max_devices: usize) -> Vec<String> {
     let Ok(scan_json) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
@@ -965,6 +1508,510 @@ fn sample_windows() -> HardwareHealthSnapshot {
     snapshot
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn collect_smartctl_predictive_reports(
+    deadline: std::time::Instant,
+    max_devices: usize,
+) -> Vec<SmartPredictiveReport> {
+    use std::time::Instant;
+
+    let mut reports = Vec::new();
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return reports;
+    }
+
+    let scan_raw = run_command_bounded(
+        "smartctl",
+        &["--scan-open", "-j"],
+        rem.min(HARDWARE_CMD_TIMEOUT),
+        MAX_CMD_OUTPUT_BYTES,
+    )
+    .or_else(|| {
+        let rem2 = deadline.saturating_duration_since(Instant::now());
+        if rem2.is_zero() {
+            return None;
+        }
+        run_command_bounded(
+            "smartctl",
+            &["--scan", "-j"],
+            rem2.min(HARDWARE_CMD_TIMEOUT),
+            MAX_CMD_OUTPUT_BYTES,
+        )
+    });
+
+    let Some(scan_json) = scan_raw else {
+        return reports;
+    };
+
+    for dev_name in parse_smartctl_scan_devices(&scan_json, max_devices) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        if let Some(out) = run_command_bounded(
+            "smartctl",
+            &["-j", "-H", "-A", &dev_name],
+            rem.min(HARDWARE_CMD_TIMEOUT),
+            MAX_CMD_OUTPUT_BYTES,
+        ) && let Some(report) = parse_smartctl_predictive_json(&dev_name, &out)
+        {
+            reports.push(report);
+        }
+    }
+
+    reports
+}
+
+#[cfg(target_os = "linux")]
+fn sample_predictive_linux() -> Vec<SmartPredictiveReport> {
+    use std::collections::HashSet;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    let deadline = Instant::now() + HARDWARE_BUDGET;
+    let mut reports = collect_smartctl_predictive_reports(deadline, 8);
+    let mut seen_devices: HashSet<String> = reports.iter().map(|r| r.device_id.clone()).collect();
+
+    // Sysfs NVMe fallback (with optional nvme-cli telemetry when smartctl wasn't available).
+    if let Ok(entries) = fs::read_dir("/sys/class/nvme") {
+        let mut nvme_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("nvme"))
+            })
+            .collect();
+        nvme_dirs.sort();
+
+        for nvme_dir in nvme_dirs.into_iter().take(8) {
+            let Some(name) = nvme_dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let device = format!("/dev/{name}");
+            let sysfs_model = fs::read_to_string(nvme_dir.join("model"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let sysfs_temp = read_linux_nvme_hwmon_temp(&nvme_dir).map(|t| t.round() as i32);
+
+            if let Some(existing) = reports
+                .iter_mut()
+                .find(|r| r.device_id == device || r.device_id.starts_with(&format!("{device}n")))
+            {
+                if existing.model.is_empty()
+                    && let Some(m) = sysfs_model
+                {
+                    existing.model = m;
+                }
+                if existing.temperature_c.is_none()
+                    && let Some(t) = sysfs_temp
+                {
+                    existing.temperature_c = Some(t);
+                    grade_smart_report(existing, None);
+                }
+                seen_devices.insert(device);
+                continue;
+            }
+
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let mut report = if !rem.is_zero() {
+                run_command_bounded(
+                    "nvme",
+                    &["smart-log", &device, "-o", "json"],
+                    rem.min(HARDWARE_CMD_TIMEOUT),
+                    MAX_CMD_OUTPUT_BYTES,
+                )
+                .and_then(|out| parse_nvme_cli_predictive_json(&device, &out))
+            } else {
+                None
+            }
+            .unwrap_or_else(|| {
+                let mut r = SmartPredictiveReport {
+                    device_id: device.clone(),
+                    model: sysfs_model.clone().unwrap_or_default(),
+                    protocol: SmartProtocol::Nvme,
+                    temperature_c: sysfs_temp,
+                    ..SmartPredictiveReport::default()
+                };
+                grade_smart_report(&mut r, None);
+                r
+            });
+
+            if report.model.is_empty()
+                && let Some(m) = sysfs_model
+            {
+                report.model = m;
+            }
+            if report.temperature_c.is_none()
+                && let Some(t) = sysfs_temp
+            {
+                report.temperature_c = Some(t);
+                grade_smart_report(&mut report, None);
+            }
+            seen_devices.insert(device);
+            reports.push(report);
+        }
+    }
+
+    // Sysfs ATA/SATA/SAS block device fallback for drives missed by smartctl.
+    if let Ok(entries) = fs::read_dir("/sys/block") {
+        let mut block_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    !n.starts_with("loop")
+                        && !n.starts_with("ram")
+                        && !n.starts_with("zram")
+                        && !n.starts_with("dm-")
+                        && !n.starts_with("nvme")
+                })
+            })
+            .collect();
+        block_dirs.sort();
+
+        for blk_dir in block_dirs.into_iter().take(8) {
+            let Some(name) = blk_dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let device = format!("/dev/{name}");
+            if seen_devices.contains(&device) {
+                continue;
+            }
+            let model = fs::read_to_string(blk_dir.join("device/model"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let Some(model_str) = model else {
+                continue;
+            };
+            let temp =
+                read_linux_nvme_hwmon_temp(&blk_dir.join("device")).map(|t| t.round() as i32);
+            let mut r = SmartPredictiveReport {
+                device_id: device.clone(),
+                model: model_str,
+                protocol: if name.starts_with("sd") || name.starts_with("hd") {
+                    SmartProtocol::Sata
+                } else {
+                    SmartProtocol::Unknown
+                },
+                temperature_c: temp,
+                ..SmartPredictiveReport::default()
+            };
+            grade_smart_report(&mut r, None);
+            seen_devices.insert(device);
+            reports.push(r);
+        }
+    }
+
+    reports
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn parse_macos_nvme_profiler_json(raw: &str) -> Vec<SmartPredictiveReport> {
+    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(items) = root.get("SPNVMeDataType").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for controller in items {
+        let Some(disks) = controller.get("_items").and_then(Value::as_array) else {
+            continue;
+        };
+        for disk in disks {
+            let bsd = disk
+                .get("bsd_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let device_id = bsd
+                .map(|b| {
+                    if b.starts_with("/dev/") {
+                        b.to_string()
+                    } else {
+                        format!("/dev/{b}")
+                    }
+                })
+                .unwrap_or_else(|| "nvme".to_string());
+            let model = disk
+                .get("device_model")
+                .or_else(|| disk.get("_name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let smart_passed = disk
+                .get("smart_status")
+                .and_then(Value::as_str)
+                .and_then(|s| {
+                    let l = s.trim().to_ascii_lowercase();
+                    if l == "verified" || l == "passed" {
+                        Some(true)
+                    } else if l == "failing" || l == "failed" {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                });
+            if model.is_empty() && smart_passed.is_none() {
+                continue;
+            }
+            let mut r = SmartPredictiveReport {
+                device_id,
+                model,
+                protocol: SmartProtocol::Nvme,
+                ..SmartPredictiveReport::default()
+            };
+            grade_smart_report(&mut r, smart_passed);
+            out.push(r);
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn parse_macos_diskutil_smart(device_id: &str, raw: &str) -> Option<SmartPredictiveReport> {
+    let mut model = String::new();
+    let mut smart_passed = None;
+    let mut protocol = SmartProtocol::Unknown;
+
+    for line in raw.lines() {
+        let Some((lhs, rhs)) = line.split_once(':') else {
+            continue;
+        };
+        let key = lhs.trim();
+        let val = rhs.trim();
+        if key.eq_ignore_ascii_case("Device / Media Name") && !val.is_empty() {
+            model = val.to_string();
+        } else if key.eq_ignore_ascii_case("Protocol") {
+            let lower = val.to_ascii_lowercase();
+            if lower.contains("nvme") || lower.contains("apple fabric") {
+                protocol = SmartProtocol::Nvme;
+            } else if lower.contains("sata") || lower.contains("ata") {
+                protocol = SmartProtocol::Sata;
+            } else if lower.contains("sas") {
+                protocol = SmartProtocol::Sas;
+            }
+        } else if key.eq_ignore_ascii_case("SMART Status") {
+            let lower = val.to_ascii_lowercase();
+            if lower == "verified" {
+                smart_passed = Some(true);
+            } else if lower == "failing" {
+                smart_passed = Some(false);
+            }
+        }
+    }
+
+    if model.is_empty() && smart_passed.is_none() {
+        return None;
+    }
+    let mut r = SmartPredictiveReport {
+        device_id: device_id.to_string(),
+        model,
+        protocol,
+        ..SmartPredictiveReport::default()
+    };
+    grade_smart_report(&mut r, smart_passed);
+    Some(r)
+}
+
+#[cfg(target_os = "macos")]
+fn sample_predictive_macos() -> Vec<SmartPredictiveReport> {
+    use std::time::Instant;
+
+    let deadline = Instant::now() + HARDWARE_BUDGET;
+    let mut reports = collect_smartctl_predictive_reports(deadline, 4);
+    if !reports.is_empty() {
+        return reports;
+    }
+
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if !rem.is_zero()
+        && let Some(out) = run_command_bounded(
+            "system_profiler",
+            &["SPNVMeDataType", "-json"],
+            rem.min(HARDWARE_CMD_TIMEOUT),
+            MAX_CMD_OUTPUT_BYTES,
+        )
+    {
+        reports.extend(parse_macos_nvme_profiler_json(&out));
+    }
+
+    if reports.is_empty() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if !rem.is_zero()
+            && let Some(out) = run_command_bounded(
+                "diskutil",
+                &["info", "/dev/disk0"],
+                rem.min(HARDWARE_CMD_TIMEOUT),
+                MAX_CMD_OUTPUT_BYTES,
+            )
+            && let Some(r) = parse_macos_diskutil_smart("/dev/disk0", &out)
+        {
+            reports.push(r);
+        }
+    }
+
+    reports
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn parse_windows_predictive_json(raw: &str) -> Vec<SmartPredictiveReport> {
+    let Ok(root) = serde_json::from_str::<Value>(raw.trim()) else {
+        return Vec::new();
+    };
+    let disk_entries: Vec<&Value> = match root.get("Disks") {
+        Some(Value::Array(arr)) => arr.iter().collect(),
+        Some(obj @ Value::Object(_)) => vec![obj],
+        _ => match &root {
+            Value::Array(arr) => arr.iter().collect(),
+            obj @ Value::Object(_)
+                if obj.get("DeviceId").is_some() || obj.get("FriendlyName").is_some() =>
+            {
+                vec![obj]
+            }
+            _ => Vec::new(),
+        },
+    };
+
+    let mut out = Vec::new();
+    for disk in disk_entries {
+        if !disk.is_object() {
+            continue;
+        }
+        let dev_id_opt = disk.get("DeviceId").and_then(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| json_u64(v).map(|n| n.to_string()))
+        });
+        let model = disk
+            .get("FriendlyName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
+        let smart_passed = disk
+            .get("HealthStatus")
+            .and_then(parse_windows_health_status);
+        let wear_percent = disk.get("Wear").and_then(json_u8_clamped);
+        let temperature_c = disk
+            .get("Temperature")
+            .and_then(json_f64)
+            .map(|t| t.round() as i32);
+        let read_errors_uncorrected = disk.get("ReadErrorsUncorrected").and_then(json_u64);
+        let write_errors_uncorrected = disk.get("WriteErrorsUncorrected").and_then(json_u64);
+        let bus_str = disk
+            .get("BusType")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if dev_id_opt.is_none()
+            && model.is_empty()
+            && smart_passed.is_none()
+            && wear_percent.is_none()
+            && temperature_c.is_none()
+            && read_errors_uncorrected.is_none()
+        {
+            continue;
+        }
+
+        let protocol = if bus_str.contains("nvme") {
+            SmartProtocol::Nvme
+        } else if bus_str.contains("sata") || bus_str.contains("ata") {
+            SmartProtocol::Sata
+        } else if bus_str.contains("sas") {
+            SmartProtocol::Sas
+        } else {
+            SmartProtocol::Unknown
+        };
+
+        let total_uncorr = match (read_errors_uncorrected, write_errors_uncorrected) {
+            (Some(r), Some(w)) => Some(r.saturating_add(w)),
+            (Some(r), None) => Some(r),
+            (None, Some(w)) => Some(w),
+            (None, None) => None,
+        };
+
+        let device_id = format!(
+            "PhysicalDrive{}",
+            dev_id_opt.unwrap_or_else(|| "0".to_string())
+        );
+        let mut r = SmartPredictiveReport {
+            device_id,
+            model,
+            protocol,
+            temperature_c,
+            wear_percent,
+            uncorrectable_sectors: if protocol != SmartProtocol::Nvme {
+                total_uncorr
+            } else {
+                None
+            },
+            nvme_media_errors: if protocol == SmartProtocol::Nvme {
+                total_uncorr
+            } else {
+                None
+            },
+            ..SmartPredictiveReport::default()
+        };
+        grade_smart_report(&mut r, smart_passed);
+        out.push(r);
+    }
+
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn sample_predictive_windows() -> Vec<SmartPredictiveReport> {
+    use std::time::Instant;
+
+    let ps_script = concat!(
+        "$disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ } | ForEach-Object {",
+        "  $rel = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue;",
+        "  [PSCustomObject]@{ DeviceId=$_.DeviceId; FriendlyName=$_.FriendlyName; BusType=\"$($_.BusType)\"; HealthStatus=\"$($_.HealthStatus)\"; Wear=$rel.Wear; Temperature=$rel.Temperature; ReadErrorsUncorrected=$rel.ReadErrorsUncorrected; WriteErrorsUncorrected=$rel.WriteErrorsUncorrected }",
+        "});",
+        "[PSCustomObject]@{ Disks=@($disks | Where-Object { $null -ne $_ }) } | ConvertTo-Json -Compress -Depth 4"
+    );
+
+    let mut reports = run_command_bounded(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", ps_script],
+        WINDOWS_PS_TIMEOUT,
+        MAX_CMD_OUTPUT_BYTES,
+    )
+    .map(|out| parse_windows_predictive_json(&out))
+    .unwrap_or_default();
+
+    let deadline = Instant::now() + HARDWARE_BUDGET;
+    let smartctl_reports = collect_smartctl_predictive_reports(deadline, 8);
+    if reports.is_empty() {
+        return smartctl_reports;
+    }
+    if !smartctl_reports.is_empty() {
+        for sc in smartctl_reports {
+            if !reports
+                .iter()
+                .any(|r| !r.model.is_empty() && r.model.eq_ignore_ascii_case(&sc.model))
+            {
+                reports.push(sc);
+            }
+        }
+    }
+
+    reports
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1100,5 +2147,226 @@ mod tests {
             parsed_mixed.smart_disks[0].model.as_deref(),
             Some("Real NVMe")
         );
+    }
+
+    #[test]
+    fn predictive_smartctl_parses_healthy_warning_and_failing_sata_fixtures() {
+        let sata_healthy = r#"{
+            "device": { "name": "/dev/sda", "type": "sat", "protocol": "ATA" },
+            "model_name": "ST8000VN004-2M2101",
+            "smart_status": { "passed": true },
+            "temperature": { "current": 34 },
+            "ata_smart_attributes": {
+                "table": [
+                    { "id": 5, "name": "Reallocated_Sector_Ct", "value": 100, "raw": { "value": 0, "string": "0" } },
+                    { "id": 187, "name": "Reported_Uncorrectable", "value": 100, "raw": { "value": 0, "string": "0" } },
+                    { "id": 188, "name": "Command_Timeout", "value": 100, "raw": { "value": 0, "string": "0 0 0" } },
+                    { "id": 194, "name": "Temperature_Celsius", "value": 66, "raw": { "value": 206158430242, "string": "34 (Min/Max 20/48)" } },
+                    { "id": 197, "name": "Current_Pending_Sector", "value": 100, "raw": { "value": 0, "string": "0" } },
+                    { "id": 198, "name": "Offline_Uncorrectable", "value": 100, "raw": { "value": 0, "string": "0" } },
+                    { "id": 231, "name": "SSD_Life_Left", "value": 97, "raw": { "value": 97, "string": "97" } }
+                ]
+            }
+        }"#;
+
+        let healthy =
+            parse_smartctl_predictive_json("/dev/sda", sata_healthy).expect("sata healthy");
+        assert_eq!(healthy.protocol, SmartProtocol::Sata);
+        assert_eq!(healthy.grade, SmartHealthGrade::Healthy);
+        assert_eq!(healthy.model, "ST8000VN004-2M2101");
+        assert_eq!(healthy.temperature_c, Some(34));
+        assert_eq!(healthy.wear_percent, Some(3));
+        assert_eq!(healthy.reallocated_sectors, Some(0));
+        assert!(!healthy.recommend_image_first);
+        assert!(healthy.reasons.is_empty());
+
+        let sata_warning = r#"{
+            "device": { "name": "/dev/sdb", "type": "sat", "protocol": "ATA" },
+            "model_name": "Crucial MX500",
+            "smart_status": { "passed": true },
+            "ata_smart_attributes": {
+                "table": [
+                    { "id": 5, "name": "Reallocated_Sector_Ct", "value": 99, "raw": { "value": 3, "string": "3" } },
+                    { "id": 187, "name": "Reported_Uncorrectable", "value": 98, "raw": { "value": 2, "string": "2" } },
+                    { "id": 188, "name": "Command_Timeout", "value": 100, "raw": { "value": 1, "string": "1" } },
+                    { "id": 194, "name": "Temperature_Celsius", "value": 34, "raw": { "value": 66, "string": "66" } },
+                    { "id": 197, "name": "Current_Pending_Sector", "value": 100, "raw": { "value": 0, "string": "0" } },
+                    { "id": 198, "name": "Offline_Uncorrectable", "value": 100, "raw": { "value": 0, "string": "0" } },
+                    { "id": 233, "name": "Media_Wearout_Indicator", "value": 12, "raw": { "value": 0, "string": "0" } }
+                ]
+            }
+        }"#;
+
+        let warning =
+            parse_smartctl_predictive_json("/dev/sdb", sata_warning).expect("sata warning");
+        assert_eq!(warning.grade, SmartHealthGrade::Warning);
+        assert_eq!(warning.wear_percent, Some(88));
+        assert_eq!(warning.temperature_c, Some(66));
+        assert!(!warning.recommend_image_first);
+        assert_eq!(warning.reasons.len(), 5);
+
+        let sata_failing = r#"{
+            "device": { "name": "/dev/sdc", "type": "sat", "protocol": "ATA" },
+            "model_name": "WDC WD40EFRX",
+            "smart_status": { "passed": true },
+            "ata_smart_attributes": {
+                "table": [
+                    { "id": 5, "name": "Reallocated_Sector_Ct", "value": 90, "raw": { "value": 12, "string": "12" } },
+                    { "id": 187, "name": "Reported_Uncorrectable", "value": 95, "raw": { "value": 5, "string": "5" } },
+                    { "id": 197, "name": "Current_Pending_Sector", "value": 99, "raw": { "value": 4, "string": "4" } },
+                    { "id": 198, "name": "Offline_Uncorrectable", "value": 99, "raw": { "value": 2, "string": "2" } }
+                ]
+            }
+        }"#;
+
+        let failing =
+            parse_smartctl_predictive_json("/dev/sdc", sata_failing).expect("sata failing");
+        assert_eq!(failing.grade, SmartHealthGrade::Failing);
+        assert!(failing.recommend_image_first);
+        assert_eq!(failing.reallocated_sectors, Some(12));
+        assert_eq!(failing.reported_uncorrect, Some(5));
+        assert_eq!(failing.pending_sectors, Some(4));
+        assert_eq!(failing.uncorrectable_sectors, Some(2));
+        assert_eq!(failing.reasons.len(), 4);
+    }
+
+    #[test]
+    fn predictive_smartctl_parses_nvme_and_trend_deltas() {
+        let nvme_healthy = r#"{
+            "device": { "name": "/dev/nvme0", "type": "nvme", "protocol": "NVMe" },
+            "model_name": "Samsung SSD 990 PRO 2TB",
+            "smart_status": { "passed": true },
+            "nvme_smart_health_information_log": {
+                "critical_warning": 0,
+                "temperature": 42,
+                "available_spare": 100,
+                "percentage_used": 4,
+                "media_errors": 0
+            }
+        }"#;
+        let ok = parse_smartctl_predictive_json("/dev/nvme0", nvme_healthy).expect("nvme ok");
+        assert_eq!(ok.protocol, SmartProtocol::Nvme);
+        assert_eq!(ok.grade, SmartHealthGrade::Healthy);
+        assert_eq!(ok.nvme_available_spare, Some(100));
+        assert_eq!(ok.wear_percent, Some(4));
+        assert!(!ok.recommend_image_first);
+
+        let nvme_failing = r#"{
+            "device": { "name": "/dev/nvme1", "type": "nvme", "protocol": "NVMe" },
+            "model_name": "Failing NVMe",
+            "smart_status": { "passed": true },
+            "nvme_smart_health_information_log": {
+                "critical_warning": 4,
+                "temperature": 71,
+                "available_spare": 8,
+                "percentage_used": 92,
+                "media_errors": 3
+            }
+        }"#;
+        let bad = parse_smartctl_predictive_json("/dev/nvme1", nvme_failing).expect("nvme bad");
+        assert_eq!(bad.grade, SmartHealthGrade::Failing);
+        assert!(bad.recommend_image_first);
+        assert_eq!(bad.nvme_critical_warning, Some(4));
+        assert_eq!(bad.nvme_available_spare, Some(8));
+        assert_eq!(bad.nvme_media_errors, Some(3));
+
+        // Trend comparison: stable vs worsening
+        let prev = SmartPredictiveReport {
+            device_id: "/dev/sda".to_string(),
+            model: "Test".to_string(),
+            protocol: SmartProtocol::Sata,
+            grade: SmartHealthGrade::Healthy,
+            reallocated_sectors: Some(0),
+            pending_sectors: Some(0),
+            uncorrectable_sectors: Some(0),
+            nvme_media_errors: None,
+            ..SmartPredictiveReport::default()
+        };
+        let mut curr = SmartPredictiveReport {
+            reallocated_sectors: Some(2),
+            pending_sectors: Some(0),
+            uncorrectable_sectors: Some(0),
+            ..prev.clone()
+        };
+        let trend = compute_smart_trend(&prev, &curr);
+        assert!(trend.worsening);
+        assert_eq!(trend.reallocated_delta, 2);
+        assert_eq!(trend.pending_delta, 0);
+        apply_smart_trend_to_report(&mut curr, &trend);
+        assert_eq!(curr.grade, SmartHealthGrade::Warning);
+        assert!(curr.reasons.iter().any(|r| r.contains("reallocated +2")));
+
+        let stable = compute_smart_trend(&prev, &prev);
+        assert!(!stable.worsening);
+    }
+
+    #[test]
+    fn predictive_platform_fallback_parsers_handle_macos_windows_and_nvme_cli() {
+        let nvme_cli = r#"{
+            "model": "WD Black SN850X",
+            "critical_warning": 0,
+            "temperature": 312,
+            "avail_spare": 100,
+            "percent_used": 6,
+            "media_errors": 0
+        }"#;
+        let parsed_cli = parse_nvme_cli_predictive_json("/dev/nvme0", nvme_cli).expect("nvme cli");
+        assert_eq!(parsed_cli.grade, SmartHealthGrade::Healthy);
+        assert_eq!(parsed_cli.temperature_c, Some(39));
+
+        let mac_profiler = r#"{
+            "SPNVMeDataType": [{
+                "_items": [{
+                    "bsd_name": "disk0",
+                    "device_model": "APPLE SSD AP1024Z",
+                    "smart_status": "Verified"
+                }]
+            }]
+        }"#;
+        let mac_list = parse_macos_nvme_profiler_json(mac_profiler);
+        assert_eq!(mac_list.len(), 1);
+        assert_eq!(mac_list[0].device_id, "/dev/disk0");
+        assert_eq!(mac_list[0].grade, SmartHealthGrade::Healthy);
+
+        let diskutil_fail = "\
+   Device / Media Name:      APPLE SSD AP0512Q
+   Protocol:                 Apple Fabric
+   SMART Status:             Failing
+";
+        let mac_du = parse_macos_diskutil_smart("/dev/disk0", diskutil_fail).expect("diskutil");
+        assert_eq!(mac_du.grade, SmartHealthGrade::Failing);
+        assert!(mac_du.recommend_image_first);
+
+        let win_json = r#"{
+            "Disks": [
+                {
+                    "DeviceId": "0",
+                    "FriendlyName": "Samsung 980 PRO",
+                    "BusType": "NVMe",
+                    "HealthStatus": "Healthy",
+                    "Wear": 5,
+                    "Temperature": 40,
+                    "ReadErrorsUncorrected": 0,
+                    "WriteErrorsUncorrected": 0
+                },
+                {
+                    "DeviceId": "1",
+                    "FriendlyName": "Old Seagate",
+                    "BusType": "SATA",
+                    "HealthStatus": "Warning",
+                    "Wear": 0,
+                    "Temperature": 38,
+                    "ReadErrorsUncorrected": 3,
+                    "WriteErrorsUncorrected": 0
+                }
+            ]
+        }"#;
+        let win_reports = parse_windows_predictive_json(win_json);
+        assert_eq!(win_reports.len(), 2);
+        assert_eq!(win_reports[0].grade, SmartHealthGrade::Healthy);
+        assert_eq!(win_reports[0].protocol, SmartProtocol::Nvme);
+        assert_eq!(win_reports[1].grade, SmartHealthGrade::Failing);
+        assert!(win_reports[1].recommend_image_first);
+        assert_eq!(win_reports[1].uncorrectable_sectors, Some(3));
     }
 }

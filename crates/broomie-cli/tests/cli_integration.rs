@@ -151,7 +151,25 @@ fn binary_mcp_stdio_initialize_list_and_call() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 11, "expected exactly 11 MCP tools: {tools:?}");
+    assert_eq!(tools.len(), 14, "expected exactly 14 MCP tools: {tools:?}");
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"].as_str() == Some("broomie_cloud_storage_summary")),
+        "expected broomie_cloud_storage_summary in tools/list: {tools:?}"
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"].as_str() == Some("broomie_diff_disk_snapshots")),
+        "expected broomie_diff_disk_snapshots in tools/list: {tools:?}"
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"].as_str() == Some("broomie_list_browser_extensions")),
+        "expected broomie_list_browser_extensions in tools/list: {tools:?}"
+    );
     assert!(
         tools
             .iter()
@@ -734,4 +752,122 @@ fn binary_daemon_start_warns_on_flag_mismatch() {
         !match_stderr.contains("Warning:"),
         "matching flags should not emit warning, got: {match_stderr}"
     );
+}
+
+#[test]
+fn binary_v0_3_0_commands_end_to_end() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    let payload = vec![b'Z'; 4096];
+    let f1 = work.join("dup1.bin");
+    let f2 = work.join("dup2.bin");
+    std::fs::write(&f1, &payload).expect("write f1");
+    std::fs::write(&f2, &payload).expect("write f2");
+
+    // 1. analyze --save-snapshot, --list-snapshots, --diff, --export-ncdu (relative path), --delete-snapshot
+    let save_out = broomie_cmd(home.path())
+        .args([
+            "analyze",
+            &work.to_string_lossy(),
+            "--save-snapshot",
+            "baseline",
+            "--json",
+        ])
+        .output()
+        .expect("analyze save snapshot");
+    assert!(
+        save_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&save_out.stderr)
+    );
+    let save_val: Value = serde_json::from_slice(&save_out.stdout).expect("save json");
+    let snap_id = save_val["id"].as_str().expect("id");
+
+    std::fs::write(work.join("added.bin"), vec![b'Y'; 8192]).expect("write added");
+
+    let diff_out = broomie_cmd(home.path())
+        .args(["analyze", "--diff", snap_id, "--json"])
+        .output()
+        .expect("analyze diff");
+    assert!(diff_out.status.success());
+    let diff_val: Value = serde_json::from_slice(&diff_out.stdout).expect("diff json");
+    assert!(diff_val["net_delta_bytes"].as_i64().unwrap_or(0) > 0);
+
+    let export_out = broomie_cmd(home.path())
+        .current_dir(&work)
+        .args([
+            "analyze",
+            &work.to_string_lossy(),
+            "--export-ncdu",
+            "./tree.ncdu.json",
+            "--json",
+        ])
+        .output()
+        .expect("analyze export ncdu");
+    assert!(
+        export_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    assert!(work.join("tree.ncdu.json").exists());
+
+    let del_out = broomie_cmd(home.path())
+        .args(["analyze", "--delete-snapshot", snap_id, "--json"])
+        .output()
+        .expect("analyze delete snapshot");
+    assert!(del_out.status.success());
+    let del_val: Value = serde_json::from_slice(&del_out.stdout).expect("del json");
+    assert_eq!(del_val["deleted"], true);
+
+    // 2. dupes --action hardlink -y --json merges inodes on real filesystem
+    let dupes_out = broomie_cmd(home.path())
+        .args([
+            "dupes",
+            &work.to_string_lossy(),
+            "--min-size",
+            "1K",
+            "--action",
+            "hardlink",
+            "-y",
+            "--json",
+        ])
+        .output()
+        .expect("dupes hardlink");
+    assert!(
+        dupes_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dupes_out.stderr)
+    );
+    let dupes_val: Value = serde_json::from_slice(&dupes_out.stdout).expect("dupes json");
+    assert_eq!(dupes_val["dedupe_execution"]["action"], "Hardlink");
+    assert_eq!(dupes_val["dedupe_execution"]["succeeded_count"], 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            std::fs::metadata(&f1).expect("f1 meta").ino(),
+            std::fs::metadata(&f2).expect("f2 meta").ino()
+        );
+    }
+
+    // 3. Read-only v0.3.0 commands: smart, cloud summary, privacy domains, extensions list
+    for args in [
+        vec!["smart", "--json"],
+        vec!["cloud", "summary", "--json"],
+        vec!["privacy", "domains", "--json"],
+        vec!["extensions", "list", "--json"],
+    ] {
+        let out = broomie_cmd(home.path())
+            .args(&args)
+            .output()
+            .unwrap_or_else(|e| panic!("run {args:?}: {e}"));
+        assert!(
+            out.status.success(),
+            "command {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("invalid JSON for {args:?}: {e}"));
+    }
 }

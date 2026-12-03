@@ -422,6 +422,68 @@ impl CoreBackend for RealCoreBackend {
                 Ok(())
             }
 
+            CoreCommand::ScanCloudStorage => self.cmd_scan_cloud_storage(events, cancel).await,
+            CoreCommand::DeduplicateGroupZeroLoss {
+                keep,
+                targets,
+                action,
+                dry_run,
+            } => {
+                self.cmd_deduplicate_group_zero_loss(keep, targets, action, dry_run, events, cancel)
+                    .await
+            }
+            CoreCommand::SaveDiskSnapshot {
+                root,
+                label,
+                max_depth,
+            } => {
+                self.cmd_save_disk_snapshot(root, label, max_depth, events, cancel)
+                    .await
+            }
+            CoreCommand::ListDiskSnapshots { root, limit } => {
+                self.cmd_list_disk_snapshots(root, limit, events).await
+            }
+            CoreCommand::DiffDiskSnapshots {
+                before_id,
+                after_id,
+                root,
+                max_entries,
+            } => {
+                self.cmd_diff_disk_snapshots(before_id, after_id, root, max_entries, events, cancel)
+                    .await
+            }
+            CoreCommand::DeleteDiskSnapshot { id } => {
+                self.cmd_delete_disk_snapshot(id, events).await
+            }
+            CoreCommand::ExportDiskSnapshotNcdu {
+                snapshot_id,
+                root,
+                out_path,
+            } => {
+                self.cmd_export_disk_snapshot_ncdu(snapshot_id, root, out_path, events, cancel)
+                    .await
+            }
+            CoreCommand::ScanAppFactoryReset { app } => {
+                self.cmd_scan_app_factory_reset(*app, events, cancel).await
+            }
+            CoreCommand::ScanForcedUninstall { target } => {
+                self.cmd_scan_forced_uninstall(target, events, cancel).await
+            }
+            CoreCommand::BuildSentinelLeftoverItems { event_id } => {
+                self.cmd_build_sentinel_leftover_items(event_id, events)
+                    .await
+            }
+            CoreCommand::InspectBrowserDomainStorage => {
+                self.cmd_inspect_browser_domain_storage(events, cancel)
+                    .await
+            }
+            CoreCommand::ListBrowserExtensions => {
+                self.cmd_list_browser_extensions(events, cancel).await
+            }
+            CoreCommand::SamplePredictiveSmart => {
+                self.cmd_sample_predictive_smart(events, cancel).await
+            }
+
             cmd @ (CoreCommand::ScanTrashAndAuditUndo
             | CoreCommand::RestoreTrashItems { .. }
             | CoreCommand::ListSnapshots

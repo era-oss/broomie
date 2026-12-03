@@ -4,8 +4,9 @@
 //! 3. Duplicates & Hygiene: Exact BLAKE3 vs Perceptual Media (Hamming distance 0..=16, Video switch, cache stats, `[Keep]` guard)
 //!    + Empty Dirs & Broken Symlinks + Broken Files & Bad Extensions inspector & caution clean.
 
+use broomie_core::analyzer::DedupeAction;
 use broomie_i18n::tr;
-use rune::{Cx, El, Tx, col, row, text};
+use rune::{Cx, El, Tx, col, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Progress, SegmentedControl, Switch, Tree,
     TreeItem,
@@ -13,13 +14,14 @@ use rune_kit::{
 
 use crate::components::charts::interactive_treemap;
 use crate::components::inspector::{
-    deletion_mode_bar, empty_state, kv_row, risk_badge, section_card, status_pill,
+    deletion_mode_bar, empty_state, kv_row, neutral_badge, risk_badge, section_card, status_pill,
 };
 use crate::state::{
     AgeThresholdFilter, DiskSubView, DupesMode, FolderPickTarget, GUI_LARGE_FILE_THRESHOLDS_MB,
-    GuiAction, GuiState, format_bytes, format_deletion_mode,
+    GuiAction, GuiState, format_bytes, format_deletion_mode, format_signed_i128_bytes,
 };
 use crate::theme::BroomieTheme;
+use crate::views::cleaner::render_cloud_storage_card;
 use crate::widgets::GuiHost;
 
 const HAMMING_PRESETS: [u32; 5] = [0, 4, 6, 10, 16];
@@ -363,7 +365,286 @@ fn render_space_lens<S: GuiHost>(
         ));
     }
 
+    out = out
+        .child(render_disk_snapshots_panel(state, theme, dispatch))
+        .child(render_cloud_storage_card(state, theme, dispatch));
+
     out
+}
+
+fn render_disk_snapshots_panel<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.config.lang;
+    let selected_id = state.selected_disk_snapshot().map(|s| s.id.clone());
+
+    let save_btn = Button::new(tr(lang, "snapshot.save"))
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::SaveDiskSnapshot { label: None });
+        })
+        .build(k)
+        .key("disk-snapshot-save-btn");
+
+    let diff_selected_btn = {
+        let bid = selected_id.clone();
+        Button::new(tr(lang, "snapshot.diff"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .disabled(bid.is_none())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                if let Some(before_id) = bid.clone() {
+                    dispatch(s, tx, GuiAction::DiffDiskSnapshotVsLive { before_id });
+                }
+            })
+            .build(k)
+            .key("disk-snapshot-diff-live-btn")
+    };
+
+    let export_btn = {
+        let sid = selected_id.clone();
+        Button::new(tr(lang, "snapshot.export_ncdu"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::ExportDiskSnapshotNcdu {
+                        snapshot_id: sid.clone(),
+                        out_path: None,
+                    },
+                );
+            })
+            .build(k)
+            .key("disk-snapshot-export-btn")
+    };
+
+    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RefreshDiskSnapshots);
+        })
+        .build(k)
+        .key("disk-snapshot-refresh-btn");
+
+    let mut body = col().w_full().gap(8.0);
+    if state.disk_snapshots.is_empty() {
+        body = body.child(empty_state(
+            theme,
+            "disk-snapshots-empty",
+            tr(lang, "snapshot.list"),
+            tr(lang, "snapshot.empty"),
+        ));
+    } else {
+        for (idx, snap) in state.disk_snapshots.iter().take(15).enumerate() {
+            let sid_sel = snap.id.clone();
+            let sid_diff = snap.id.clone();
+            let sid_exp = snap.id.clone();
+            let sid_del = snap.id.clone();
+            let active = selected_id.as_deref() == Some(snap.id.as_str());
+            let title = snap.label.as_deref().unwrap_or(snap.id.as_str());
+            body = body.child(
+                row()
+                    .key(format!("disk-snapshot-row-{idx}"))
+                    .role("group")
+                    .label(format!(
+                        "{title} ({}) • {}",
+                        snap.root_path,
+                        format_bytes(snap.total_bytes)
+                    ))
+                    .w_full()
+                    .padding(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .radius(k.radius.sm)
+                    .fill(if active { k.c.layer_02 } else { k.c.layer_01 })
+                    .border(
+                        1.0,
+                        if active {
+                            k.c.border_focus
+                        } else {
+                            k.c.border_muted
+                        },
+                    )
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SelectDiskSnapshot(Some(sid_sel.clone())));
+                    })
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .gap(2.0)
+                            .child(
+                                row()
+                                    .gap(6.0)
+                                    .center_y()
+                                    .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+                                    .child(neutral_badge(theme, format_bytes(snap.total_bytes))),
+                            )
+                            .child(
+                                text(format!(
+                                    "{} • {} files • {} dirs",
+                                    snap.root_path, snap.file_count, snap.dir_count
+                                ))
+                                .font(k.ty.mono)
+                                .color(k.c.text_muted)
+                                .truncate(),
+                            ),
+                    )
+                    .child(
+                        Button::new(tr(lang, "snapshot.diff"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::DiffDiskSnapshotVsLive {
+                                        before_id: sid_diff.clone(),
+                                    },
+                                );
+                            })
+                            .build(k)
+                            .key(format!("disk-snapshot-diff-btn-{idx}")),
+                    )
+                    .child(
+                        Button::new(tr(lang, "snapshot.export_ncdu"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::ExportDiskSnapshotNcdu {
+                                        snapshot_id: Some(sid_exp.clone()),
+                                        out_path: None,
+                                    },
+                                );
+                            })
+                            .build(k)
+                            .key(format!("disk-snapshot-export-btn-{idx}")),
+                    )
+                    .child(
+                        Button::new(tr(lang, "settings.remove_item"))
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::RequestDeleteDiskSnapshot(sid_del.clone()),
+                                );
+                            })
+                            .build(k)
+                            .key(format!("disk-snapshot-delete-btn-{idx}")),
+                    ),
+            );
+        }
+    }
+
+    if let Some(diff) = &state.disk_snapshot_diff {
+        let mut diff_col = col()
+            .key("disk-snapshot-diff-panel")
+            .w_full()
+            .padding(10.0)
+            .gap(6.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_muted)
+            .child(kv_row(
+                theme,
+                tr(lang, "snapshot.diff"),
+                format!(
+                    "{} -> {} ({})",
+                    format_bytes(diff.before_total_bytes),
+                    format_bytes(diff.after_total_bytes),
+                    format_signed_i128_bytes(diff.net_delta_bytes)
+                ),
+                true,
+            ));
+
+        if !diff.top_grew.is_empty() {
+            diff_col = diff_col.child(
+                text(tr(lang, "snapshot.grew"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.warning.fg),
+            );
+            for g in diff.top_grew.iter().take(5) {
+                diff_col = diff_col.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            text(&g.relative_path)
+                                .font(k.ty.mono)
+                                .color(k.c.text_base)
+                                .truncate(),
+                        )
+                        .child(spacer())
+                        .child(
+                            text(format_signed_i128_bytes(g.delta_bytes))
+                                .font(k.ty.mono)
+                                .color(k.c.warning.fg),
+                        ),
+                );
+            }
+        }
+
+        if !diff.top_shrunk.is_empty() {
+            diff_col = diff_col.child(
+                text(tr(lang, "snapshot.shrunk"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.success.fg),
+            );
+            for sh in diff.top_shrunk.iter().take(5) {
+                diff_col = diff_col.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            text(&sh.relative_path)
+                                .font(k.ty.mono)
+                                .color(k.c.text_base)
+                                .truncate(),
+                        )
+                        .child(spacer())
+                        .child(
+                            text(format_signed_i128_bytes(sh.delta_bytes))
+                                .font(k.ty.mono)
+                                .color(k.c.success.fg),
+                        ),
+                );
+            }
+        }
+        body = body.child(diff_col);
+    }
+
+    if let Some((out_path, bytes)) = &state.last_disk_snapshot_export {
+        body = body.child(kv_row(
+            theme,
+            tr(lang, "snapshot.export_ncdu"),
+            format!("{} ({})", out_path.display(), format_bytes(*bytes)),
+            true,
+        ));
+    }
+
+    section_card(
+        theme,
+        "disk-snapshots-card",
+        tr(lang, "snapshot.list"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        vec![save_btn, diff_selected_btn, export_btn, refresh_btn],
+        body,
+    )
 }
 
 fn render_large_old<S: GuiHost>(
@@ -624,8 +905,43 @@ fn render_dupes_hygiene<S: GuiHost>(
                     dispatch(s, tx, GuiAction::RequestCleanExactDuplicates);
                 })
                 .build(k);
-            let body = if let Some(rep) = &state.duplicates {
-                let mut gcol = col().w_full().gap(6.0);
+            let reflink_btn = Button::new(tr(lang, "dedupe.action_reflink"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(state.selected_dupe_paths.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestDedupeZeroLoss {
+                            action: DedupeAction::Reflink,
+                        },
+                    );
+                })
+                .build(k)
+                .key("disk-dupes-reflink-btn");
+            let hardlink_btn = Button::new(tr(lang, "dedupe.action_hardlink"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .disabled(state.selected_dupe_paths.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestDedupeZeroLoss {
+                            action: DedupeAction::Hardlink,
+                        },
+                    );
+                })
+                .build(k)
+                .key("disk-dupes-hardlink-btn");
+            let mut body = if let Some(rep) = &state.duplicates {
+                let mut gcol = col().w_full().gap(6.0).child(
+                    text(tr(lang, "dedupe.reflink_desc"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                );
                 for (gi, grp) in rep.groups.iter().take(20).enumerate() {
                     let mut paths_col = col().w_full().gap(4.0);
                     for (pi, p) in grp.paths.iter().enumerate() {
@@ -668,6 +984,26 @@ fn render_dupes_hygiene<S: GuiHost>(
                     "Scan for byte-identical BLAKE3 duplicate files.",
                 )
             };
+            if let Some(dedupe) = &state.last_zero_loss_dedupe {
+                body = col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(status_pill(
+                        theme,
+                        format!(
+                            "{}: {} ({} ok, {} skipped, {} failed)",
+                            tr(lang, "dedupe.reclaimed_zero_loss"),
+                            format_bytes(dedupe.total_reclaimed_bytes),
+                            dedupe.succeeded_count,
+                            dedupe.skipped_unsupported_count,
+                            dedupe.failed_count
+                        ),
+                        k.c.success.fg,
+                        k.c.success.bg,
+                        k.c.success.border,
+                    ))
+                    .child(body);
+            }
             section_card(
                 theme,
                 "disk-exact-dupes",
@@ -675,7 +1011,7 @@ fn render_dupes_hygiene<S: GuiHost>(
                 None,
                 None,
                 None,
-                vec![scan_btn, clean_btn],
+                vec![scan_btn, reflink_btn, hardlink_btn, clean_btn],
                 body,
             )
         }

@@ -59,6 +59,16 @@ pub struct LargeFileEntry {
     pub modified_at: DateTime<Utc>,
 }
 
+/// Summary of cloud-only placeholder files (`SF_DATALESS` / Cloud Filter) encountered during
+/// a disk scan without triggering cloud downloads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskTreeCloudStats {
+    /// Number of cloud-only placeholder files encountered (counted as `0` allocated bytes).
+    pub placeholder_files: u64,
+    /// Total logical/apparent size of those cloud-only placeholder files in bytes.
+    pub placeholder_apparent_bytes: u64,
+}
+
 /// High-value heavy directory or storage bucket surfaced for user review.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HiddenSpaceInsight {
@@ -240,12 +250,18 @@ struct TempNode {
 
 #[cfg(unix)]
 fn physical_size(meta: &Metadata) -> u64 {
+    if broomie_platform::is_cloud_placeholder_metadata(meta) {
+        return 0;
+    }
     use std::os::unix::fs::MetadataExt;
     meta.blocks().saturating_mul(512)
 }
 
 #[cfg(not(unix))]
 fn physical_size(meta: &Metadata) -> u64 {
+    if broomie_platform::is_cloud_placeholder_metadata(meta) {
+        return 0;
+    }
     meta.len()
 }
 
@@ -945,6 +961,17 @@ pub fn scan_disk_tree(
     max_depth: Option<usize>,
     cancel: &CancellationToken,
 ) -> Result<DiskTreeNode, AnalyzerError> {
+    scan_disk_tree_with_cloud_stats(root, max_depth, cancel).map(|(tree, _stats)| tree)
+}
+
+/// Scans `root` like [`scan_disk_tree`], also returning [`DiskTreeCloudStats`] tracking
+/// cloud-only placeholders (`SF_DATALESS` / Windows Cloud Filter) whose allocated bytes are
+/// counted as `0`.
+pub fn scan_disk_tree_with_cloud_stats(
+    root: &Path,
+    max_depth: Option<usize>,
+    cancel: &CancellationToken,
+) -> Result<(DiskTreeNode, DiskTreeCloudStats), AnalyzerError> {
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
     }
@@ -952,7 +979,7 @@ pub fn scan_disk_tree(
     #[cfg(target_os = "windows")]
     {
         if let Some(tree) = windows_mft::try_scan_ntfs_volume(root, max_depth, cancel) {
-            return Ok(tree);
+            return Ok((tree, DiskTreeCloudStats::default()));
         }
         if cancel.is_cancelled() {
             return Err(AnalyzerError::Cancelled);
@@ -970,17 +997,25 @@ pub fn scan_disk_tree(
 
     if !root_meta.is_dir() {
         let is_file = root_meta.is_file();
-        return Ok(DiskTreeNode {
-            name: node_name(root),
-            path: root.to_path_buf(),
-            size_bytes: physical_size(&root_meta),
-            apparent_bytes: root_meta.len(),
-            file_count: u64::from(is_file),
-            dir_count: 0,
-            is_dir: false,
-            modified_at: modified_utc(&root_meta),
-            children: Vec::new(),
-        });
+        let mut cloud_stats = DiskTreeCloudStats::default();
+        if is_file && broomie_platform::is_cloud_placeholder_metadata(&root_meta) {
+            cloud_stats.placeholder_files = 1;
+            cloud_stats.placeholder_apparent_bytes = root_meta.len();
+        }
+        return Ok((
+            DiskTreeNode {
+                name: node_name(root),
+                path: root.to_path_buf(),
+                size_bytes: physical_size(&root_meta),
+                apparent_bytes: root_meta.len(),
+                file_count: u64::from(is_file),
+                dir_count: 0,
+                is_dir: false,
+                modified_at: modified_utc(&root_meta),
+                children: Vec::new(),
+            },
+            cloud_stats,
+        ));
     }
 
     let root_is_symlink = std::fs::symlink_metadata(root)
@@ -1026,6 +1061,7 @@ pub fn scan_disk_tree(
     let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
     #[cfg(target_os = "macos")]
     let mut clone_tracker = ApfsCloneTracker::new();
+    let mut cloud_stats = DiskTreeCloudStats::default();
 
     for entry_res in walker {
         if cancel.is_cancelled() {
@@ -1063,7 +1099,18 @@ pub fn scan_disk_tree(
                 }
             }
         }
-        let raw_phys = if is_dir { 0 } else { physical_size(&meta) };
+        let is_placeholder = !is_dir && broomie_platform::is_cloud_placeholder_metadata(&meta);
+        if is_placeholder {
+            cloud_stats.placeholder_files = cloud_stats.placeholder_files.saturating_add(1);
+            cloud_stats.placeholder_apparent_bytes = cloud_stats
+                .placeholder_apparent_bytes
+                .saturating_add(meta.len());
+        }
+        let raw_phys = if is_dir || is_placeholder {
+            0
+        } else {
+            physical_size(&meta)
+        };
         let raw_apparent = if is_dir { 0 } else { meta.len() };
         #[cfg(target_os = "macos")]
         let (phys, apparent) = {
@@ -1183,12 +1230,13 @@ pub fn scan_disk_tree(
     drop(last_parent);
     drop(by_depth);
 
-    build_tree_node_iterative(root, &walk_root, &mut arena).ok_or_else(|| {
+    let tree = build_tree_node_iterative(root, &walk_root, &mut arena).ok_or_else(|| {
         AnalyzerError::InvalidRoot {
             path: root.to_path_buf(),
             reason: "root missing after scan".to_string(),
         }
-    })
+    })?;
+    Ok((tree, cloud_stats))
 }
 
 fn build_tree_node_iterative(
@@ -1415,6 +1463,10 @@ pub fn find_large_old_files(
                 continue;
             }
         };
+
+        if broomie_platform::is_cloud_placeholder_metadata(&meta) {
+            continue;
+        }
 
         let size_bytes = meta.len();
         if size_bytes < filter.min_size_bytes {

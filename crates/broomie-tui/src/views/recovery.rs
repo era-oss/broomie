@@ -709,7 +709,7 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
 
     // Source / Drive list with SSD TRIM / Locked Encryption / System Volume warnings
     let mut drive_lines = Vec::new();
-    drive_lines.push(Line::from(vec![
+    let mut header_spans = vec![
         Span::styled(
             format!("{}: ", tr(state.language, "recovery.scan.source_label")),
             Style::default()
@@ -720,7 +720,15 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
             format!("[s] {}", tr(state.language, "recovery.scan.start")),
             palette.pill_accent_style(),
         ),
-    ]));
+    ];
+    if state.recovery_allow_failing_drive {
+        header_spans.push(Span::raw(" "));
+        header_spans.push(Span::styled(
+            format!(" [F] {} ", tr(state.language, "smart.failing")),
+            palette.pill_danger_style(),
+        ));
+    }
+    drive_lines.push(Line::from(header_spans));
     if state.recovery_drives.is_empty() {
         drive_lines.push(Line::from(Span::styled("—", palette.muted_style())));
     } else {
@@ -781,7 +789,17 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
     if filtered.is_empty() {
         state.list_body_area = Rect::default();
         state.recovery_table_state.select(None);
-        let msg = if let Some(prog) = &state.recovery_scan_progress {
+        let msg = if let Some((blocked_src, blocked_reason)) = &state.recovery_blocked_drive_reason
+        {
+            format!(
+                "{}\n{}: {}\n\n[i] {}  |  [F] {}",
+                tr(state.language, "smart.gate_blocked"),
+                blocked_src.display(),
+                blocked_reason,
+                tr(state.language, "smart.image_first_cta"),
+                tr(state.language, "smart.override_failing"),
+            )
+        } else if let Some(prog) = &state.recovery_scan_progress {
             format!(
                 "{} — {} ({} / {})",
                 tr(state.language, "recovery.status.scanning"),
@@ -905,6 +923,32 @@ fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut App
                 Style::default().fg(palette.warning),
             )));
         }
+    }
+
+    if let Some((blocked_src, blocked_reason)) = &state.recovery_blocked_drive_reason {
+        lines.push(Line::from(Span::styled(
+            format!(" {} ", tr(state.language, "smart.failing")),
+            palette.pill_danger_style(),
+        )));
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "smart.gate_blocked"),
+            Style::default()
+                .fg(palette.danger)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("{}: {blocked_reason}", blocked_src.display()),
+            palette.muted_style(),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("[i] {}", tr(state.language, "smart.image_first_cta")),
+            Style::default().fg(palette.success),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("[F] {}", tr(state.language, "smart.override_failing")),
+            Style::default().fg(palette.warning),
+        )));
+        lines.push(Line::from(""));
     }
 
     if let Some((_, _, DestinationCheck::SameDrive { reason })) = &state.recovery_dest_check {

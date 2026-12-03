@@ -53,6 +53,32 @@ pub fn list_drives() -> Result<Vec<DriveEntry>, RecoveryError> {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn resolve_whole_physical_disks(source: &Path) -> Vec<String> {
+    let start_id = resolve_device_bsd_disk(source)
+        .or_else(|_| resolve_mount_bsd_disk(source))
+        .ok();
+    let Some(start) = start_id else {
+        return Vec::new();
+    };
+    let apfs_map = query_diskutil_apfs_list().unwrap_or_default();
+    let mut cache: BTreeMap<String, DiskUtilInfo> = BTreeMap::new();
+    let mut fetch_info = |disk_id: &str| -> Result<DiskUtilInfo, String> {
+        if let Some(cached) = cache.get(disk_id) {
+            return Ok(cached.clone());
+        }
+        let info = query_diskutil_info(disk_id)?;
+        cache.insert(disk_id.to_string(), info.clone());
+        Ok(info)
+    };
+    if let Ok(disks) = resolve_physical_disks_with(&start, &apfs_map, &mut fetch_info) {
+        return disks.into_iter().map(|d| format!("/dev/{d}")).collect();
+    }
+    bsd_whole_disk(&start)
+        .map(|d| vec![format!("/dev/{d}")])
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
 pub fn check_destination(source: &Path, dest_dir: &Path) -> DestinationCheck {
     use std::os::unix::fs::MetadataExt;
 

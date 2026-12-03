@@ -693,6 +693,7 @@ impl SafetyGuard {
                 let needs_path_validation = matches!(
                     item.method,
                     CleanMethod::FileDelete
+                        | CleanMethod::CloudDehydrate
                         | CleanMethod::SqliteVacuum
                         | CleanMethod::SqliteDomainPrune { .. }
                 );
@@ -879,11 +880,28 @@ impl SafetyGuard {
         let needs_path_validation = matches!(
             item.method,
             CleanMethod::FileDelete
+                | CleanMethod::CloudDehydrate
                 | CleanMethod::SqliteVacuum
                 | CleanMethod::SqliteDomainPrune { .. }
         );
         if needs_path_validation
             && let Err(err) = self.validate_path(&item.path, item.allowed_root.as_deref())
+        {
+            let err_msg = err.to_string();
+            batch.push_audit(item, mode, "Failed", Some(err_msg.clone()));
+            if matches!(
+                err,
+                SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }
+            ) {
+                return Err(BroomieError::SafetyViolation(err));
+            }
+            batch.push_failed(item, err_msg);
+            return Ok(());
+        }
+
+        if matches!(item.method, CleanMethod::CloudDehydrate)
+            && let Err(err) =
+                self.validate_cloud_dehydrate_target(&item.path, item.allowed_root.as_deref())
         {
             let err_msg = err.to_string();
             batch.push_audit(item, mode, "Failed", Some(err_msg.clone()));
@@ -959,11 +977,33 @@ impl SafetyGuard {
                         .to_string(),
                     )
                 }),
+            CleanMethod::CloudDehydrate => broomie_platform::dehydrate_cloud_file(&item.path)
+                .map(|outcome| {
+                    let label = if outcome.already_dataless {
+                        "AlreadyDataless"
+                    } else {
+                        "Dehydrated"
+                    };
+                    (label.to_string(), outcome.freed_bytes)
+                })
+                .map_err(BroomieError::Platform),
+        };
+
+        let audit_mode_label = if matches!(item.method, CleanMethod::CloudDehydrate) {
+            "cloud_dehydrate"
+        } else {
+            deletion_mode_str(mode)
         };
 
         match exec_result {
             Ok((outcome_label, item_freed)) => {
-                batch.push_audit_with_size(item, item_freed, mode, &outcome_label, None);
+                batch.push_audit_with_mode_label(
+                    item,
+                    item_freed,
+                    audit_mode_label,
+                    &outcome_label,
+                    None,
+                );
                 batch.push_succeeded(item, outcome_label, item_freed);
             }
             Err(BroomieError::Cancelled) => {
@@ -971,16 +1011,54 @@ impl SafetyGuard {
             }
             Err(BroomieError::SafetyViolation(err)) => {
                 let err_msg = err.to_string();
-                batch.push_audit(item, mode, "Failed", Some(err_msg));
+                batch.push_audit_with_mode_label(
+                    item,
+                    item.size_bytes,
+                    audit_mode_label,
+                    "Failed",
+                    Some(err_msg),
+                );
                 return Err(BroomieError::SafetyViolation(err));
             }
             Err(err) => {
                 let err_msg = err.to_string();
-                batch.push_audit(item, mode, "Failed", Some(err_msg.clone()));
+                batch.push_audit_with_mode_label(
+                    item,
+                    item.size_bytes,
+                    audit_mode_label,
+                    "Failed",
+                    Some(err_msg.clone()),
+                );
                 batch.push_failed(item, err_msg);
             }
         }
 
+        Ok(())
+    }
+
+    fn validate_cloud_dehydrate_target(
+        &self,
+        target: &Path,
+        allowed_root: Option<&Path>,
+    ) -> Result<(), SafetyError> {
+        let meta = std::fs::symlink_metadata(target).map_err(|source| SafetyError::Io {
+            path: target.to_path_buf(),
+            source,
+        })?;
+        if meta.file_type().is_symlink() {
+            let resolved = resolve_symlink_target(target).unwrap_or_else(|_| target.to_path_buf());
+            return Err(SafetyError::SymlinkEscape {
+                path: target.to_path_buf(),
+                target: resolved,
+                allowed_root: allowed_root.unwrap_or(target).to_path_buf(),
+            });
+        }
+        if !meta.is_file() {
+            return Err(SafetyError::InvalidPath {
+                path: target.to_path_buf(),
+                reason: "cloud dehydration requires a regular file".to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -1486,6 +1564,12 @@ impl SafetyGuard {
             }
             CleanMethod::SqliteVacuum | CleanMethod::SqliteDomainPrune { .. } => {
                 check_bound_path_args(target_args, false)?;
+            }
+            CleanMethod::CloudDehydrate => {
+                return Err(SafetyError::InvalidPath {
+                    path: item.path.clone(),
+                    reason: "cloud dehydration does not execute elevated plans".to_string(),
+                });
             }
             CleanMethod::CliCommand { program, args } => {
                 if target_prog != program || target_args != args.as_slice() {

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use broomie_core::Language;
+use broomie_core::monitor::SmartHealthGrade;
 use broomie_core::recovery::{DestinationCheck, PartitionEntry};
 use broomie_i18n::tr;
 use rune::{El, Tx, col, row, text};
@@ -21,28 +22,76 @@ pub(super) fn render_imaging<S: GuiHost>(
     let k = &theme.kit;
     let rec = &state.recovery;
 
+    let smart_match = rec.matching_smart_report(
+        &state.predictive_smart_reports,
+        &state.predictive_smart_trends,
+    );
+
     // 1. Partition Table & Drive Health
     let part_body = if let Some(insp) = &rec.inspection {
-        let mut pcol = col().w_full().gap(6.0).child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .flex_wrap()
-                .child(neutral_badge(theme, format!("{:?}", insp.drive.scheme)))
-                .child(neutral_badge(theme, format!("{:?}", insp.drive.encryption)))
-                .child(neutral_badge(
+        let mut badges = row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .child(neutral_badge(theme, format!("{:?}", insp.drive.scheme)))
+            .child(neutral_badge(theme, format!("{:?}", insp.drive.encryption)))
+            .child(neutral_badge(
+                theme,
+                if insp.drive.is_ssd == Some(true) {
+                    "SSD"
+                } else {
+                    "HDD/Image"
+                },
+            ))
+            .child(neutral_badge(
+                theme,
+                format!("{} sector", insp.drive.sector_size),
+            ));
+        if let Some((rep, trend_opt)) = smart_match {
+            let (grade_lbl, role) = match rep.grade {
+                SmartHealthGrade::Healthy => (tr(lang, "smart.healthy"), k.c.success),
+                SmartHealthGrade::Warning => (tr(lang, "smart.warning"), k.c.warning),
+                SmartHealthGrade::Failing => (tr(lang, "smart.failing"), k.c.danger),
+                SmartHealthGrade::Unknown => (tr(lang, "monitor.smart_unknown"), k.c.info),
+            };
+            badges = badges.child(
+                status_pill(
                     theme,
-                    if insp.drive.is_ssd == Some(true) {
-                        "SSD"
-                    } else {
-                        "HDD/Image"
-                    },
-                ))
-                .child(neutral_badge(
+                    format!("{}: {grade_lbl}", tr(lang, "smart.title")),
+                    role.fg,
+                    role.bg,
+                    role.border,
+                )
+                .key("imaging-smart-badge"),
+            );
+            if let Some(trend) = trend_opt
+                && trend.worsening
+            {
+                badges = badges.child(status_pill(
                     theme,
-                    format!("{} sector", insp.drive.sector_size),
-                )),
-        );
+                    &trend.summary,
+                    k.c.danger.fg,
+                    k.c.danger.bg,
+                    k.c.danger.border,
+                ));
+            }
+        }
+        let mut pcol = col().w_full().gap(6.0).child(badges);
+        if let Some((rep, _)) = smart_match
+            && (rep.grade == SmartHealthGrade::Failing || rep.recommend_image_first)
+        {
+            let reasons = if rep.reasons.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", rep.reasons.join("; "))
+            };
+            pcol = pcol.child(safety_banner(
+                theme,
+                "imaging-smart-failing-banner",
+                format!("{}{reasons}", tr(lang, "smart.image_first_cta")),
+                true,
+            ));
+        }
         if let Some(free) = insp.free_bytes_estimate {
             pcol = pcol.child(kv_row(theme, "Est. Free", format_bytes(free), true));
         }
@@ -51,12 +100,56 @@ pub(super) fn render_imaging<S: GuiHost>(
         }
         pcol
     } else {
-        empty_state(
+        let mut fallback = col().w_full().gap(8.0);
+        if let Some((rep, trend_opt)) = smart_match {
+            let (grade_lbl, role) = match rep.grade {
+                SmartHealthGrade::Healthy => (tr(lang, "smart.healthy"), k.c.success),
+                SmartHealthGrade::Warning => (tr(lang, "smart.warning"), k.c.warning),
+                SmartHealthGrade::Failing => (tr(lang, "smart.failing"), k.c.danger),
+                SmartHealthGrade::Unknown => (tr(lang, "monitor.smart_unknown"), k.c.info),
+            };
+            let mut srow = row().w_full().gap(8.0).flex_wrap().child(
+                status_pill(
+                    theme,
+                    format!("{}: {grade_lbl}", tr(lang, "smart.title")),
+                    role.fg,
+                    role.bg,
+                    role.border,
+                )
+                .key("imaging-smart-badge"),
+            );
+            if let Some(trend) = trend_opt
+                && trend.worsening
+            {
+                srow = srow.child(status_pill(
+                    theme,
+                    &trend.summary,
+                    k.c.danger.fg,
+                    k.c.danger.bg,
+                    k.c.danger.border,
+                ));
+            }
+            fallback = fallback.child(srow);
+            if rep.grade == SmartHealthGrade::Failing || rep.recommend_image_first {
+                let reasons = if rep.reasons.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", rep.reasons.join("; "))
+                };
+                fallback = fallback.child(safety_banner(
+                    theme,
+                    "imaging-smart-failing-banner",
+                    format!("{}{reasons}", tr(lang, "smart.image_first_cta")),
+                    true,
+                ));
+            }
+        }
+        fallback.child(empty_state(
             theme,
             "recovery-partitions-empty",
             tr(lang, "recovery.imaging.partitions"),
             "Select a drive or disk image in Deep Scan to inspect its partition table.",
-        )
+        ))
     };
 
     let part_card = section_card(

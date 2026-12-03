@@ -2,6 +2,7 @@ pub mod agents;
 pub mod analyze;
 pub mod autostart;
 pub mod care;
+pub mod cloud;
 pub mod daemon;
 pub mod doctor;
 pub mod history;
@@ -18,6 +19,7 @@ pub mod touchid;
 #[cfg(test)]
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
+use std::path::{Component, PathBuf};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
@@ -32,9 +34,10 @@ use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::cli::{
-    AgentsSubcommand, AutostartSubcommand, Cli, Commands, DaemonSubcommand, HygieneSubcommand,
-    OptimizeSubcommand, RadarSubcommand, RecoverSessionsSubcommand, RecoverSnapshotsSubcommand,
-    RecoverSubcommand, ReportFormatArg, SentinelSubcommand, StartupSubcommand,
+    AgentsSubcommand, AutostartSubcommand, Cli, CloudSubcommand, Commands, DaemonSubcommand,
+    ExtensionsSubcommand, HygieneSubcommand, OptimizeSubcommand, PrivacySubcommand,
+    RadarSubcommand, RecoverSessionsSubcommand, RecoverSnapshotsSubcommand, RecoverSubcommand,
+    ReportFormatArg, SentinelSubcommand, StartupSubcommand,
 };
 
 /// Policy governing interactive confirmation prompts for destructive operations.
@@ -419,7 +422,8 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
             SentinelSubcommand::Status { json }
             | SentinelSubcommand::Events { json, .. }
             | SentinelSubcommand::Install { json }
-            | SentinelSubcommand::Uninstall { json } => !*json,
+            | SentinelSubcommand::Uninstall { json }
+            | SentinelSubcommand::Clean { json, .. } => !*json,
         },
         Some(Commands::Startup(a)) => match &a.command {
             StartupSubcommand::List { json }
@@ -433,6 +437,16 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
         },
         Some(Commands::Uninstall(a)) => !a.json,
         Some(Commands::Status(a)) => !a.json,
+        Some(Commands::Smart(a)) => !a.json,
+        Some(Commands::Cloud(a)) => match &a.command {
+            CloudSubcommand::Summary { json } | CloudSubcommand::Dehydrate { json, .. } => !*json,
+        },
+        Some(Commands::Privacy(a)) => match &a.command {
+            PrivacySubcommand::Domains { json } => !*json,
+        },
+        Some(Commands::Extensions(a)) => match &a.command {
+            ExtensionsSubcommand::List { json } => !*json,
+        },
         Some(Commands::Outdated(a)) => !a.json,
         Some(Commands::Optimize(a)) => {
             !a.json && !matches!(&a.command, Some(OptimizeSubcommand::Apply(sub)) if sub.json)
@@ -556,15 +570,23 @@ pub async fn execute_cli_with_policies(
         Some(Commands::Analyze(args)) => {
             analyze::run_analyze(args, &backend, standalone, out).await
         }
-        Some(Commands::Dupes(args)) => analyze::run_dupes(args, &backend, standalone, out).await,
+        Some(Commands::Dupes(args)) => {
+            analyze::run_dupes(args, &backend, standalone, confirm, out).await
+        }
         Some(Commands::Agents(args)) => agents::run(args, &backend, confirm, out).await,
         Some(Commands::Report(args)) => radar::run_report(args, &backend, out).await,
         Some(Commands::Radar(args)) => radar::run_radar(args, &backend, out).await,
-        Some(Commands::Sentinel(args)) => sentinel::run_sentinel(args, &backend, out).await,
+        Some(Commands::Sentinel(args)) => {
+            sentinel::run_sentinel(args, &backend, confirm, out).await
+        }
         Some(Commands::Startup(args)) => tools::run_startup(args, &backend, out).await,
         Some(Commands::Autostart(args)) => autostart::run_autostart(args, &backend, out).await,
         Some(Commands::Uninstall(args)) => tools::run_uninstall(args, &backend, confirm, out).await,
         Some(Commands::Status(args)) => status::run_status(args, &backend, out).await,
+        Some(Commands::Smart(args)) => status::run_smart(args, &backend, out).await,
+        Some(Commands::Cloud(args)) => cloud::run_cloud(args, &backend, confirm, out).await,
+        Some(Commands::Privacy(args)) => tools::run_privacy(args, &backend, out).await,
+        Some(Commands::Extensions(args)) => tools::run_extensions(args, &backend, out).await,
         Some(Commands::Update(args)) => status::run_update(args, &backend, confirm, out).await,
         Some(Commands::Outdated(args)) => status::run_outdated(args, &backend, out).await,
         Some(Commands::Optimize(args)) => {
@@ -668,6 +690,34 @@ pub(crate) async fn run_command(
     run_command_core(backend, cmd)
         .await
         .map_err(miette::Report::new)
+}
+
+/// Resolves relative CLI paths against the current working directory and lexically normalizes
+/// `.` / `..` components so core safety checks never reject `./out` or `../out`.
+pub(crate) fn resolve_cwd_path(path: PathBuf) -> miette::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Ok(path);
+    }
+    let joined = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir().into_diagnostic()?.join(path)
+    };
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                } else if !matches!(stack.last(), Some(Component::RootDir)) {
+                    stack.push(comp);
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    Ok(stack.into_iter().collect())
 }
 
 #[cfg(test)]

@@ -23,12 +23,17 @@ pub use linux::{
     parse_fstrim_timer_needs_enable, parse_luks_missing_discard, should_recommend_btrfs_balance,
 };
 pub use macos::{
-    OversizedMacosDb, find_oversized_macos_system_dbs, parse_defaults_bool,
+    OversizedMacosDb, build_macos_font_cache_reset_recommendation,
+    build_macos_launchservices_rebuild_recommendation, build_macos_quicklook_reset_recommendation,
+    build_macos_spotlight_reindex_advisory, find_oversized_macos_system_dbs, parse_defaults_bool,
     parse_plist_launch_program, parse_plutil_lint_failures, parse_spotlight_orphan_bundle_ids,
 };
 pub use windows::{
-    build_vm_disk_compaction_recommendation, build_wsl_vhdx_recommendation,
-    measure_windows_explorer_caches, parse_windows_trim_disabled, parse_wslconfig_sparse_vhd,
+    VssShadowStorageInfo, build_hibernation_disable_recommendation,
+    build_vm_disk_compaction_recommendation, build_vss_shadowstorage_recommendation,
+    build_winsxs_cleanup_recommendation, build_wsl_vhdx_recommendation,
+    measure_windows_explorer_caches, parse_vss_shadowstorage_output, parse_windows_trim_disabled,
+    parse_wslconfig_sparse_vhd,
 };
 
 use dns_network::{
@@ -41,10 +46,15 @@ use linux::{
     VmDiscardAdvisoryRule,
 };
 use macos::{
-    MacosCorruptPlistsRule, MacosDsStoreNetworkRule, MacosLaunchAgentsAuditRule,
-    MacosQuickLookCacheRule, MacosSpotlightOrphanRulesRule, MacosSystemDbsPruneRule,
+    MacosCorruptPlistsRule, MacosDsStoreNetworkRule, MacosFontCacheResetRule,
+    MacosLaunchAgentsAuditRule, MacosLaunchServicesRebuildRule, MacosQuickLookCacheRule,
+    MacosQuickLookResetRule, MacosSpotlightOrphanRulesRule, MacosSpotlightReindexAdvisoryRule,
+    MacosSystemDbsPruneRule,
 };
-use windows::{WindowsExplorerIconCacheRule, WindowsTrimDisabledRule, WslVhdxCompactRule};
+use windows::{
+    WindowsExplorerIconCacheRule, WindowsHibernationDisableRule, WindowsTrimDisabledRule,
+    WindowsVssShadowStorageCapRule, WindowsWinSxSCleanupRule, WslVhdxCompactRule,
+};
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PROBE_OUTPUT_BYTES: usize = 512 * 1024;
@@ -210,10 +220,17 @@ impl OptimizationRegistry {
         reg.register(Box::new(MacosSqliteVacuumRule));
         reg.register(Box::new(MacosSpotlightOrphanRulesRule));
         reg.register(Box::new(MacosSystemDbsPruneRule));
+        reg.register(Box::new(MacosLaunchServicesRebuildRule));
+        reg.register(Box::new(MacosQuickLookResetRule));
+        reg.register(Box::new(MacosFontCacheResetRule));
+        reg.register(Box::new(MacosSpotlightReindexAdvisoryRule));
         // Windows / macOS VM disk compaction & Windows safe rules
         reg.register(Box::new(WindowsTrimDisabledRule));
         reg.register(Box::new(WindowsDnsFlushRule));
         reg.register(Box::new(WindowsExplorerIconCacheRule));
+        reg.register(Box::new(WindowsWinSxSCleanupRule));
+        reg.register(Box::new(WindowsVssShadowStorageCapRule));
+        reg.register(Box::new(WindowsHibernationDisableRule));
         reg.register(Box::new(WslVhdxCompactRule));
         reg
     }

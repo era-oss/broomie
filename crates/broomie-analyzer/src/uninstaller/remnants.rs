@@ -763,3 +763,229 @@ pub fn is_personal_user_data_remnant(path: &Path, kind: RemnantKind) -> bool {
     // preserved under `--keep-data`.
     true
 }
+
+fn is_protected_parent_or_personal_dir(path: &Path, paths: &StandardPaths) -> bool {
+    if path == paths.home || paths.home.starts_with(path) {
+        return true;
+    }
+    if is_system_scoped_path(path) {
+        return true;
+    }
+
+    let path_str = path.to_string_lossy().replace('\\', "/");
+    let lower = path_str.trim_end_matches('/').to_ascii_lowercase();
+    if lower.is_empty() || lower == "/" || (lower.len() == 2 && lower.ends_with(':')) {
+        return true;
+    }
+
+    let protected_exact = [
+        "/applications",
+        "/usr",
+        "/usr/local",
+        "/opt",
+        "/bin",
+        "/sbin",
+        "/etc",
+        "/var",
+        "/library",
+        "/system",
+        "c:/program files",
+        "c:/program files (x86)",
+        "c:/programdata",
+        "c:/windows",
+    ];
+    if protected_exact.contains(&lower.as_str()) {
+        return true;
+    }
+
+    let personal_subdirs = [
+        "Documents",
+        "Desktop",
+        "Downloads",
+        "Pictures",
+        "Movies",
+        "Music",
+        "Videos",
+        "OneDrive",
+    ];
+    for sub in personal_subdirs {
+        let dir = paths.home.join(sub);
+        if path == dir || path.starts_with(&dir) {
+            return true;
+        }
+    }
+
+    let protected_home_roots = [
+        paths.home.join("Applications"),
+        paths.home.join("Library"),
+        paths.home.join("AppData"),
+        paths.home.join("AppData/Roaming"),
+        paths.home.join("AppData/Local"),
+        paths.home.join("AppData/LocalLow"),
+        paths.home.join(".config"),
+        paths.home.join(".cache"),
+        paths.home.join(".local"),
+        paths.home.join(".local/share"),
+        paths.home.join(".local/state"),
+    ];
+    protected_home_roots.iter().any(|r| path == r)
+}
+
+fn derive_forced_target_name(target_dir_or_name: &Path) -> Option<String> {
+    let raw = target_dir_or_name
+        .file_name()
+        .and_then(|n| n.to_str())
+        .or_else(|| target_dir_or_name.to_str())?
+        .trim();
+    if raw.is_empty() || raw == "." || raw == ".." {
+        return None;
+    }
+    let stripped = strip_bundle_entry_suffix(raw);
+    let name = if stripped.is_empty() { raw } else { stripped }.trim();
+    if name.len() < 2 {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// Discovers remnants for a broken, partially uninstalled, or unregistered application given either
+/// an installation folder/bundle path or an application name.
+///
+/// Matches config, cache, data, log, and LaunchAgent remnants while preserving sibling protection,
+/// and includes `target_dir_or_name` itself when it exists on disk as a non-protected app target.
+#[must_use]
+pub fn find_forced_uninstall_remnants(
+    target_dir_or_name: &Path,
+    paths: &StandardPaths,
+    installed: &[InstalledApp],
+) -> Vec<AppRemnant> {
+    let Some(app_name) = derive_forced_target_name(target_dir_or_name) else {
+        return Vec::new();
+    };
+
+    let mut remnants = find_app_remnants(paths, installed, Some(&app_name)).unwrap_or_default();
+    let mut seen_paths: HashSet<std::path::PathBuf> =
+        remnants.iter().map(|r| r.path.clone()).collect();
+
+    if target_dir_or_name.exists()
+        && !is_protected_parent_or_personal_dir(target_dir_or_name, paths)
+        && !seen_paths.contains(target_dir_or_name)
+    {
+        let target_norm = normalize_token(&app_name);
+        let owned_by_other_installed = installed.iter().any(|app| {
+            let same_install = app
+                .install_path
+                .as_deref()
+                .is_some_and(|p| p == target_dir_or_name);
+            !same_install
+                && (normalize_token(&app.name) == target_norm
+                    || normalize_token(&app.identifier) == target_norm)
+        });
+
+        if !owned_by_other_installed {
+            seen_paths.insert(target_dir_or_name.to_path_buf());
+            remnants.push(AppRemnant {
+                app_name,
+                path: target_dir_or_name.to_path_buf(),
+                size_bytes: entry_size_bytes(target_dir_or_name),
+                kind: RemnantKind::Data,
+            });
+        }
+    }
+
+    remnants.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    remnants
+}
+
+fn path_overlaps_install_root(remnant_path: &Path, install_path: &Path) -> bool {
+    if remnant_path == install_path
+        || remnant_path.starts_with(install_path)
+        || install_path.starts_with(remnant_path)
+    {
+        return true;
+    }
+    if let (Ok(r_can), Ok(i_can)) = (
+        std::fs::canonicalize(remnant_path),
+        std::fs::canonicalize(install_path),
+    ) {
+        return r_can == i_can || r_can.starts_with(&i_can) || i_can.starts_with(&r_can);
+    }
+    false
+}
+
+fn is_application_binary_or_bundle(path: &Path) -> bool {
+    let lower = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if lower.ends_with(".app")
+        || lower.ends_with(".exe")
+        || lower.ends_with(".appimage")
+        || lower.ends_with(".msi")
+    {
+        return true;
+    }
+    lower.starts_with("/applications/")
+        || lower.starts_with("/usr/")
+        || lower.starts_with("/opt/")
+        || lower.contains("/program files/")
+        || lower.contains("/program files (x86)/")
+}
+
+/// Finds user-level Preferences, Caches, Logs, and SavedState remnants for an app factory reset,
+/// strictly excluding the application binary/bundle itself, system-scoped paths, LaunchAgents, and
+/// personal documents or user databases.
+#[must_use]
+pub fn find_app_factory_reset_remnants(
+    app: &InstalledApp,
+    paths: &StandardPaths,
+) -> Vec<AppRemnant> {
+    let installed_slice = std::slice::from_ref(app);
+    let mut candidates =
+        find_app_remnants(paths, installed_slice, Some(&app.name)).unwrap_or_default();
+
+    if !app.identifier.trim().is_empty() && !app.identifier.eq_ignore_ascii_case(&app.name) {
+        let by_id =
+            find_app_remnants(paths, installed_slice, Some(&app.identifier)).unwrap_or_default();
+        candidates.extend(by_id);
+    }
+
+    let mut seen_paths = HashSet::new();
+    let mut reset_remnants = Vec::new();
+    for remnant in candidates {
+        if !seen_paths.insert(remnant.path.clone()) {
+            continue;
+        }
+        if remnant.is_system_scoped() || remnant.kind == RemnantKind::LaunchAgent {
+            continue;
+        }
+        if is_protected_parent_or_personal_dir(&remnant.path, paths) {
+            continue;
+        }
+        if is_application_binary_or_bundle(&remnant.path) {
+            continue;
+        }
+        if app
+            .install_path
+            .as_deref()
+            .is_some_and(|inst| path_overlaps_install_root(&remnant.path, inst))
+        {
+            continue;
+        }
+        if is_personal_user_data_remnant(&remnant.path, remnant.kind) {
+            continue;
+        }
+        reset_remnants.push(remnant);
+    }
+
+    reset_remnants.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    reset_remnants
+}

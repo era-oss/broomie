@@ -23,10 +23,14 @@ pub use macos::{
 };
 pub use orphans::find_orphaned_app_data;
 pub use remnants::{
-    find_app_remnants, is_personal_user_data_remnant, official_uninstaller_warning,
-    scan_config_references,
+    find_app_factory_reset_remnants, find_app_remnants, find_forced_uninstall_remnants,
+    is_personal_user_data_remnant, official_uninstaller_warning, scan_config_references,
 };
-pub use windows::{find_orphaned_windows_entries, parse_windows_uninstall_entries};
+pub use windows::{
+    SilentUninstallPlan, build_windows_reg_backup_command, find_orphaned_windows_entries,
+    infer_windows_silent_uninstall_plan, parse_windows_silent_uninstall_plan,
+    parse_windows_uninstall_entries,
+};
 
 /// Package or bundle source of an installed application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

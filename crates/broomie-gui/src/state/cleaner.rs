@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use broomie_core::cleaners::dev::docker::{
     conflicting_prune_item_ids, deduplicate_overlapping_prune_items,
 };
-use broomie_core::cleaners::{CleanItem, CleanerCategory, ProjectActivityStatus, RiskLevel};
+use broomie_core::cleaners::{
+    CleanItem, CleanerCategory, DomainStorageEntry, ProjectActivityStatus, RiskLevel,
+};
 use broomie_core::platform::ElevationPlan;
 use broomie_core::{CleanSummary, DeletionMode, DiagnosticLevel, ScanProfile, ScanSummary};
 
@@ -511,7 +513,11 @@ impl GuiState {
             .outcomes
             .iter()
             .filter(|outcome| {
-                outcome.error.is_none() && matches!(outcome.outcome.as_str(), "Deleted" | "Trashed")
+                outcome.error.is_none()
+                    && matches!(
+                        outcome.outcome.as_str(),
+                        "Deleted" | "Trashed" | "Dehydrated"
+                    )
             })
             .map(|outcome| outcome.item_id.clone())
             .collect();
@@ -542,7 +548,11 @@ impl GuiState {
             .outcomes
             .iter()
             .filter(|outcome| {
-                outcome.error.is_none() && matches!(outcome.outcome.as_str(), "Deleted" | "Trashed")
+                outcome.error.is_none()
+                    && matches!(
+                        outcome.outcome.as_str(),
+                        "Deleted" | "Trashed" | "Dehydrated"
+                    )
             })
             .map(|outcome| outcome.path.clone())
             .collect();
@@ -610,9 +620,43 @@ impl GuiState {
             }
             self.orphaned_app_data
                 .retain(|o| !pruned_paths.contains(&o.path));
+            if let Some((_, remnants)) = &mut self.factory_reset_preview {
+                remnants.retain(|r| !pruned_paths.contains(&r.path));
+            }
+            if let Some((_, remnants)) = &mut self.forced_uninstall_preview {
+                remnants.retain(|r| !pruned_paths.contains(&r.path));
+            }
+            if let Some((_, items)) = &mut self.sentinel_leftover_items {
+                items.retain(|item| !pruned_paths.contains(&item.path));
+            }
             self.prune_media_selection();
             self.prune_dupe_selection();
         }
+    }
+
+    /// Returns `true` if `domain` is currently present in `config.whitelist_domains`.
+    pub fn is_domain_allowlisted(&self, domain: &str) -> bool {
+        let needle = domain.trim();
+        self.config
+            .whitelist_domains
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(needle))
+    }
+
+    /// Returns browser domain storage entries filtered by [`Self::search_query`].
+    pub fn filtered_browser_domains(&self) -> Vec<&DomainStorageEntry> {
+        let query = self.search_query.trim().to_ascii_lowercase();
+        self.browser_domains
+            .iter()
+            .filter(|entry| {
+                if query.is_empty() {
+                    return true;
+                }
+                let hay =
+                    format!("{} {}", entry.domain, entry.browsers.join(" ")).to_ascii_lowercase();
+                hay.contains(&query)
+            })
+            .collect()
     }
 
     pub(crate) fn record_clean_failures(

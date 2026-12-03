@@ -1019,4 +1019,48 @@ i18n_entries! {
     "recovery.status.exporting" => { en: "Exporting recovered files safely...", vi: "Đang xuất các tệp đã khôi phục một cách an toàn..." },
     "recovery.status.imaging" => { en: "Imaging source device with bad-sector skip...", vi: "Đang tạo ảnh thiết bị và bỏ qua sector lỗi..." },
     "recovery.status.restored" => { en: "Selected items restored successfully.", vi: "Đã khôi phục thành công các mục đã chọn." },
+
+    // Milestone v0.3.0 (F01 / F02 / F04 / F09 / F10 / F14 / F16)
+    "dedupe.action_trash" => { en: "Move Duplicates to Trash", vi: "Chuyển bản trùng vào Thùng rác" },
+    "dedupe.action_reflink" => { en: "CoW Reflink (Zero-Loss)", vi: "Liên kết CoW Reflink (Không mất dữ liệu)" },
+    "dedupe.action_hardlink" => { en: "Hardlink (Shared Inode)", vi: "Liên kết cứng Hardlink (Chung Inode)" },
+    "dedupe.reflink_desc" => { en: "Clone extents with Copy-on-Write so edits to one copy never affect others (APFS / Btrfs / XFS / ReFS).", vi: "Nhân bản khối dữ liệu bằng Copy-on-Write để sửa một bản không ảnh hưởng bản khác (APFS / Btrfs / XFS / ReFS)." },
+    "dedupe.hardlink_warn" => { en: "Hardlinked files share the same inode; modifying one copy will modify all linked copies.", vi: "Các tệp hardlink dùng chung một inode; chỉnh sửa một bản sẽ thay đổi toàn bộ các bản liên kết." },
+    "dedupe.reclaimed_zero_loss" => { en: "Reclaimed via Zero-Loss Deduplication", vi: "Đã thu hồi qua khử trùng không mất dữ liệu" },
+
+    "cloud.title" => { en: "Cloud Storage & Local Cache", vi: "Lưu trữ đám mây & Bộ nhớ đệm cục bộ" },
+    "cloud.dehydrate" => { en: "Dehydrate Local Files", vi: "Giải phóng bản cục bộ (Dehydrate)" },
+    "cloud.placeholder_skipped" => { en: "Skipped cloud-only placeholder (no download triggered)", vi: "Đã bỏ qua tệp giữ chỗ đám mây (không kích hoạt tải xuống)" },
+    "cloud.reclaim_local" => { en: "Reclaim Local Cloud Cache", vi: "Thu hồi bộ nhớ đệm đám mây cục bộ" },
+    "cloud.empty" => { en: "No hydrated cloud storage files or local sync caches detected.", vi: "Không phát hiện tệp đám mây lưu cục bộ hoặc bộ nhớ đệm đồng bộ nào." },
+
+    "snapshot.save" => { en: "Save Snapshot", vi: "Lưu mốc dung lượng" },
+    "snapshot.diff" => { en: "Compare Snapshots", vi: "So sánh mốc dung lượng" },
+    "snapshot.export_ncdu" => { en: "Export ncdu JSON", vi: "Xuất JSON ncdu" },
+    "snapshot.list" => { en: "Saved Disk Snapshots", vi: "Các mốc ổ đĩa đã lưu" },
+    "snapshot.grew" => { en: "Grew", vi: "Tăng" },
+    "snapshot.shrunk" => { en: "Shrunk", vi: "Giảm" },
+    "snapshot.empty" => { en: "No saved disk snapshots yet. Capture one to track folder growth over time.", vi: "Chưa có mốc ổ đĩa nào được lưu. Hãy chụp một mốc để theo dõi mức tăng dung lượng theo thời gian." },
+
+    "apps.factory_reset" => { en: "Factory Reset App", vi: "Đặt lại cấu hình ứng dụng" },
+    "apps.forced_uninstall" => { en: "Forced Uninstall (Remnants)", vi: "Gỡ cài đặt cưỡng bức (Dữ liệu thừa)" },
+    "apps.sentinel_clean_leftovers" => { en: "Clean Leftover Files", vi: "Dọn dẹp tệp còn sót lại" },
+    "apps.silent_uninstall" => { en: "Silent Uninstall", vi: "Gỡ cài đặt im lặng" },
+
+    "optimize.winsxs" => { en: "WinSxS Component Store Cleanup", vi: "Dọn kho thành phần WinSxS" },
+    "optimize.macos_maintenance" => { en: "macOS System Maintenance", vi: "Bảo trì hệ thống macOS" },
+
+    "privacy.domains" => { en: "Domain Storage Inspector", vi: "Kiểm tra lưu trữ theo tên miền" },
+    "privacy.allowlist" => { en: "Login Cookie Allowlist", vi: "Danh sách giữ lại cookie đăng nhập" },
+    "privacy.extensions" => { en: "Browser Extensions", vi: "Tiện ích trình duyệt" },
+    "privacy.extension_high_risk" => { en: "High-Risk Permissions", vi: "Quyền rủi ro cao" },
+    "privacy.suggest_logins" => { en: "Suggest Login Domains", vi: "Gợi ý tên miền đăng nhập" },
+
+    "smart.title" => { en: "Predictive S.M.A.R.T. Disk Health", vi: "Dự báo sức khỏe ổ đĩa S.M.A.R.T." },
+    "smart.healthy" => { en: "Healthy", vi: "Tốt" },
+    "smart.warning" => { en: "Warning", vi: "Cảnh báo" },
+    "smart.failing" => { en: "Failing", vi: "Sắp hỏng" },
+    "smart.gate_blocked" => { en: "Deep scan blocked: S.M.A.R.T. indicates this drive is failing. Create a disk image first to avoid permanent data loss.", vi: "Đã chặn quét sâu: S.M.A.R.T. báo ổ đĩa sắp hỏng. Hãy tạo ảnh đĩa trước để tránh mất dữ liệu vĩnh viễn." },
+    "smart.image_first_cta" => { en: "Create Disk Image First", vi: "Tạo ảnh đĩa trước" },
+    "smart.override_failing" => { en: "Proceed Anyway (Unsafe Override)", vi: "Vẫn tiếp tục (Bỏ qua cảnh báo an toàn)" },
 }

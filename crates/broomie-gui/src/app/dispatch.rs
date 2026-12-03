@@ -1,15 +1,15 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use broomie_core::analyzer::LargeOldFilter;
+use broomie_core::analyzer::{DedupeAction, LargeOldFilter};
 use broomie_core::cleaners::CleanItem;
 use broomie_core::platform::{ElevationCredential, ElevationPassword, PrivilegeLevel};
 use broomie_core::recovery::MediaCategory;
 use broomie_core::{
-    CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, DeletionMode, InstallPackaging, ScanProfile,
-    ThemeKind, UpdatePackage, format_bug_report, read_recent_log_file,
+    CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, DeletionMode, InstallPackaging, Language,
+    ScanProfile, ThemeKind, UpdatePackage, format_bug_report, read_recent_log_file,
 };
 use broomie_i18n::{next_language, tr};
-use rune::Tx;
+use rune::{FileDialogOptions, Tx};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -258,6 +258,151 @@ fn build_delete_recovery_session_modal(
     }
 }
 
+fn build_zero_loss_dedupe_modal(
+    gui: &GuiState,
+    action: DedupeAction,
+    dry_run: bool,
+) -> Option<GuiConfirmModal> {
+    let groups_with_size = gui.selected_zero_loss_dedupe_groups();
+    if groups_with_size.is_empty() {
+        return None;
+    }
+    let lang = gui.active_lang();
+    let item_count: usize = groups_with_size.iter().map(|(_, t, _)| t.len()).sum();
+    let total_bytes: u64 = groups_with_size.iter().fold(0u64, |acc, (_, t, sz)| {
+        acc.saturating_add(sz.saturating_mul(t.len() as u64))
+    });
+    let groups: Vec<(PathBuf, Vec<PathBuf>)> = groups_with_size
+        .into_iter()
+        .map(|(keep, targets, _)| (keep, targets))
+        .collect();
+    let (title, message, is_danger, requires_checkbox, mode) = match action {
+        DedupeAction::Hardlink => (
+            tr(lang, "dedupe.action_hardlink").to_string(),
+            format!(
+                "{}\n({item_count} file(s), {}{})",
+                tr(lang, "dedupe.hardlink_warn"),
+                format_bytes(total_bytes),
+                if dry_run { " [Dry-Run]" } else { "" }
+            ),
+            true,
+            true,
+            None,
+        ),
+        DedupeAction::Trash => (
+            tr(lang, "dedupe.action_trash").to_string(),
+            format!(
+                "Move {item_count} duplicate file(s) ({}) to Trash{}?",
+                format_bytes(total_bytes),
+                if dry_run { " [Dry-Run]" } else { "" }
+            ),
+            false,
+            false,
+            Some(if dry_run {
+                DeletionMode::DryRun
+            } else {
+                DeletionMode::Trash
+            }),
+        ),
+        DedupeAction::Reflink => (
+            tr(lang, "dedupe.action_reflink").to_string(),
+            format!(
+                "{}\n({item_count} file(s), {})",
+                tr(lang, "dedupe.reflink_desc"),
+                format_bytes(total_bytes)
+            ),
+            false,
+            false,
+            None,
+        ),
+    };
+    Some(GuiConfirmModal {
+        title,
+        message,
+        is_danger,
+        requires_checkbox,
+        danger_acknowledged: false,
+        item_count,
+        total_bytes,
+        mode,
+        action: GuiConfirmAction::DedupeZeroLoss {
+            groups,
+            action,
+            dry_run,
+        },
+    })
+}
+
+fn build_delete_disk_snapshot_modal(lang: Language, id: String) -> GuiConfirmModal {
+    GuiConfirmModal {
+        title: tr(lang, "snapshot.list").to_string(),
+        message: format!("Delete saved disk snapshot `{id}`?"),
+        is_danger: true,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::DeleteDiskSnapshot { id },
+    }
+}
+
+fn build_override_failing_drive_modal(lang: Language, source: &Path) -> GuiConfirmModal {
+    GuiConfirmModal {
+        title: tr(lang, "smart.override_failing").to_string(),
+        message: format!("{}\n{}", tr(lang, "smart.gate_blocked"), source.display()),
+        is_danger: true,
+        requires_checkbox: true,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::EnableAllowFailingDriveOverride,
+    }
+}
+
+fn build_clean_factory_reset_modal(gui: &GuiState) -> Option<GuiConfirmModal> {
+    let items = gui.factory_reset_clean_items();
+    if items.is_empty() {
+        return None;
+    }
+    Some(confirm_modal_for_clean(
+        gui,
+        items.clone(),
+        DeletionMode::Trash,
+        GuiConfirmAction::CleanItems {
+            section: GuiSection::AppsStartup,
+            items,
+            mode: DeletionMode::Trash,
+        },
+    ))
+}
+
+fn build_clean_forced_uninstall_modal(gui: &GuiState) -> Option<GuiConfirmModal> {
+    let items = gui.forced_uninstall_clean_items();
+    if items.is_empty() {
+        return None;
+    }
+    Some(confirm_modal_for_clean(
+        gui,
+        items.clone(),
+        DeletionMode::Trash,
+        GuiConfirmAction::CleanItems {
+            section: GuiSection::AppsStartup,
+            items,
+            mode: DeletionMode::Trash,
+        },
+    ))
+}
+
+fn effective_disk_root(gui: &GuiState, home_dir: &Path) -> PathBuf {
+    if gui.disk_root.as_os_str().is_empty() {
+        home_dir.to_path_buf()
+    } else {
+        gui.disk_root.clone()
+    }
+}
+
 fn recovery_scan_categories(
     selected: &std::collections::BTreeSet<MediaCategory>,
 ) -> Vec<MediaCategory> {
@@ -453,6 +598,49 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::ToggleBrokenFile(path) => {
             gui.toggle_broken_file_selection(path);
+        }
+        GuiAction::SelectDiskSnapshot(id) => {
+            gui.selected_disk_snapshot_id = id.clone();
+        }
+        GuiAction::ToggleDomainAllowlist(domain) => {
+            let trimmed = domain.trim();
+            if !trimmed.is_empty() {
+                let exists = gui
+                    .config
+                    .whitelist_domains
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(trimmed));
+                if exists {
+                    gui.config
+                        .whitelist_domains
+                        .retain(|d| !d.eq_ignore_ascii_case(trimmed));
+                    gui.settings_draft
+                        .whitelist_domains
+                        .retain(|d| !d.eq_ignore_ascii_case(trimmed));
+                } else {
+                    gui.config.whitelist_domains.push(trimmed.to_string());
+                    if !gui
+                        .settings_draft
+                        .whitelist_domains
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(trimmed))
+                    {
+                        gui.settings_draft
+                            .whitelist_domains
+                            .push(trimmed.to_string());
+                    }
+                }
+                for entry in &mut gui.browser_domains {
+                    if entry.domain.eq_ignore_ascii_case(trimmed) {
+                        entry.is_allowlisted = !exists;
+                    }
+                }
+                gui.status_message = if exists {
+                    format!("Removed {trimmed} from login cookie allowlist")
+                } else {
+                    format!("Added {trimmed} to login cookie allowlist")
+                };
+            }
         }
         GuiAction::ToggleMonitorLive => {
             gui.monitor_live = !gui.monitor_live;
@@ -709,6 +897,10 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.recovery.image_dest_check = None;
             gui.recovery.allow_unknown_destination = false;
             gui.recovery.image_allow_unknown_dest = false;
+            gui.recovery.allow_failing_drive = false;
+        }
+        GuiAction::SetRecoveryAllowFailingDrive(allow) => {
+            gui.recovery.allow_failing_drive = *allow;
         }
         GuiAction::SetRecoveryScanMode(mode) => {
             gui.recovery.scan_mode = *mode;
@@ -997,8 +1189,52 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
                     GuiConfirmAction::DeleteRecoverySession { session_id } => {
                         gui.recovery.sessions.retain(|s| s.id != session_id);
                     }
+                    GuiConfirmAction::DeleteDiskSnapshot { id } => {
+                        gui.disk_snapshots.retain(|s| s.id != id);
+                        if gui.selected_disk_snapshot_id.as_deref() == Some(id.as_str()) {
+                            gui.selected_disk_snapshot_id =
+                                gui.disk_snapshots.first().map(|s| s.id.clone());
+                        }
+                    }
+                    GuiConfirmAction::EnableAllowFailingDriveOverride => {
+                        gui.recovery.allow_failing_drive = true;
+                        gui.status_message =
+                            tr(gui.config.lang, "smart.override_failing").to_string();
+                    }
                     _ => {}
                 }
+            }
+        }
+        GuiAction::RequestDedupeZeroLoss { action } => {
+            let groups = gui.selected_zero_loss_dedupe_groups();
+            if groups.is_empty() {
+                gui.status_message = "No duplicates selected".to_string();
+            } else if action == DedupeAction::Reflink {
+                gui.status_message = tr(gui.config.lang, "dedupe.action_reflink").to_string();
+            } else {
+                let dry_run = gui.deletion_mode == DeletionMode::DryRun;
+                gui.confirm_modal = build_zero_loss_dedupe_modal(gui, action, dry_run);
+            }
+        }
+        GuiAction::RequestDeleteDiskSnapshot(id) => {
+            gui.confirm_modal = Some(build_delete_disk_snapshot_modal(gui.config.lang, id));
+        }
+        GuiAction::RequestCleanFactoryResetRemnants => {
+            if let Some(modal) = build_clean_factory_reset_modal(gui) {
+                gui.confirm_modal = Some(modal);
+            }
+        }
+        GuiAction::RequestCleanForcedUninstallRemnants => {
+            if let Some(modal) = build_clean_forced_uninstall_modal(gui) {
+                gui.confirm_modal = Some(modal);
+            }
+        }
+        GuiAction::RequestOverrideFailingDrive => {
+            if gui.recovery.allow_failing_drive {
+                gui.recovery.allow_failing_drive = false;
+                gui.status_message = "Failing-drive scan override disabled".to_string();
+            } else if let Some(src) = &gui.recovery.selected_source_path {
+                gui.confirm_modal = Some(build_override_failing_drive_modal(gui.config.lang, src));
             }
         }
         GuiAction::RequestUndoAuditSession(session_id) => {
@@ -1509,9 +1745,135 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 ));
             }
         }
+        GuiAction::RequestDedupeZeroLoss { action } => {
+            let groups = s.gui.selected_zero_loss_dedupe_groups();
+            if groups.is_empty() {
+                s.gui.status_message = "No duplicates selected".to_string();
+            } else {
+                let dry_run = s.gui.deletion_mode == DeletionMode::DryRun;
+                if action == DedupeAction::Reflink {
+                    let cmds: Vec<CoreCommand> = groups
+                        .into_iter()
+                        .map(|(keep, targets, _)| CoreCommand::DeduplicateGroupZeroLoss {
+                            keep,
+                            targets,
+                            action: DedupeAction::Reflink,
+                            dry_run,
+                        })
+                        .collect();
+                    s.tasks.spawn_commands(TaskSlot::Mutation, cmds);
+                } else {
+                    s.gui.confirm_modal = build_zero_loss_dedupe_modal(&s.gui, action, dry_run);
+                }
+            }
+        }
+        GuiAction::SaveDiskSnapshot { label } => {
+            let root = effective_disk_root(&s.gui, &s.home_dir);
+            s.tasks.spawn_command(
+                TaskSlot::DiskTree,
+                CoreCommand::SaveDiskSnapshot {
+                    root,
+                    label,
+                    max_depth: None,
+                },
+            );
+        }
+        GuiAction::RefreshDiskSnapshots => {
+            let root = effective_disk_root(&s.gui, &s.home_dir);
+            s.tasks.spawn_command(
+                TaskSlot::DiskTree,
+                CoreCommand::ListDiskSnapshots {
+                    root: Some(root),
+                    limit: 30,
+                },
+            );
+        }
+        GuiAction::DiffDiskSnapshotVsLive { before_id } => {
+            let root = effective_disk_root(&s.gui, &s.home_dir);
+            s.tasks.spawn_command(
+                TaskSlot::DiskTree,
+                CoreCommand::DiffDiskSnapshots {
+                    before_id,
+                    after_id: None,
+                    root: Some(root),
+                    max_entries: 25,
+                },
+            );
+        }
+        GuiAction::ExportDiskSnapshotNcdu {
+            snapshot_id,
+            out_path,
+        } => {
+            if let Some(path) = out_path {
+                let root = if snapshot_id.is_none() {
+                    Some(effective_disk_root(&s.gui, &s.home_dir))
+                } else {
+                    None
+                };
+                s.tasks.spawn_command(
+                    TaskSlot::DiskTree,
+                    CoreCommand::ExportDiskSnapshotNcdu {
+                        snapshot_id,
+                        root,
+                        out_path: path,
+                    },
+                );
+            } else {
+                let mut opts = FileDialogOptions::default().filter("ncdu JSON", &["json"]);
+                opts.title = tr(s.gui.active_lang(), "snapshot.export_ncdu").to_string();
+                opts.directory = Some(s.home_dir.clone());
+                opts.file_name = Some("broomie-disk-snapshot.ncdu.json".to_string());
+                tx.save_file(
+                    opts,
+                    move |app: &mut RuneAppState, res, inner_tx: &mut Tx| {
+                        if let Ok(Some(path)) = res {
+                            dispatch_live(
+                                app,
+                                inner_tx,
+                                GuiAction::ExportDiskSnapshotNcdu {
+                                    snapshot_id: snapshot_id.clone(),
+                                    out_path: Some(path),
+                                },
+                            );
+                        }
+                    },
+                );
+            }
+        }
+        GuiAction::RequestDeleteDiskSnapshot(id) => {
+            s.gui.confirm_modal = Some(build_delete_disk_snapshot_modal(s.gui.active_lang(), id));
+        }
+        GuiAction::ScanCloudStorage => {
+            s.tasks
+                .spawn_command(TaskSlot::CleanerScan, CoreCommand::ScanCloudStorage);
+        }
+        GuiAction::InspectBrowserDomainStorage => {
+            s.tasks.spawn_command(
+                TaskSlot::CleanerScan,
+                CoreCommand::InspectBrowserDomainStorage,
+            );
+        }
+        GuiAction::ToggleDomainAllowlist(_) => {
+            let cfg = s.gui.config.clone();
+            s.tasks.spawn_commands(
+                TaskSlot::Mutation,
+                vec![
+                    CoreCommand::SaveConfig(cfg),
+                    CoreCommand::InspectBrowserDomainStorage,
+                ],
+            );
+        }
+        GuiAction::ListBrowserExtensions => {
+            s.tasks
+                .spawn_command(TaskSlot::Apps, CoreCommand::ListBrowserExtensions);
+        }
         GuiAction::RefreshMonitorNow => {
             let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, GuiSection::Monitor);
             s.spawn_commands(slot, cmds);
+        }
+        GuiAction::SamplePredictiveSmart => {
+            s.tasks
+                .spawn_command(TaskSlot::MonitorInit, CoreCommand::SamplePredictiveSmart);
         }
         GuiAction::RequestReapAgents { action, dry_run } => {
             if dry_run {
@@ -1587,6 +1949,12 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 CoreCommand::AcknowledgeSentinelEvent { id },
             );
         }
+        GuiAction::BuildSentinelLeftoverItems(event_id) => {
+            s.tasks.spawn_command(
+                TaskSlot::Radar,
+                CoreCommand::BuildSentinelLeftoverItems { event_id },
+            );
+        }
         GuiAction::InspectSentinelAppInUninstaller(app_name) => {
             s.gui.section = GuiSection::AppsStartup;
             s.gui.apps_subview = crate::state::AppsSubView::Uninstaller;
@@ -1636,6 +2004,28 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::RequestCleanOrphans => {
             handle_request_clean_orphans(&mut s.gui);
+        }
+        GuiAction::ScanAppFactoryReset => {
+            if let Some(app) = s.gui.selected_installed_app().cloned() {
+                s.tasks.spawn_command(
+                    TaskSlot::Apps,
+                    CoreCommand::ScanAppFactoryReset { app: Box::new(app) },
+                );
+            }
+        }
+        GuiAction::RequestCleanFactoryResetRemnants => {
+            if let Some(modal) = build_clean_factory_reset_modal(&s.gui) {
+                s.gui.confirm_modal = Some(modal);
+            }
+        }
+        GuiAction::ScanForcedUninstall(target) => {
+            s.tasks
+                .spawn_command(TaskSlot::Apps, CoreCommand::ScanForcedUninstall { target });
+        }
+        GuiAction::RequestCleanForcedUninstallRemnants => {
+            if let Some(modal) = build_clean_forced_uninstall_modal(&s.gui) {
+                s.gui.confirm_modal = Some(modal);
+            }
         }
         GuiAction::SetStartupEnabled { id, enabled } => {
             if let Some(entry) = s.gui.startup_entries.iter().find(|e| e.id == id).cloned() {
@@ -1994,8 +2384,13 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::RefreshRecoveryDrives => {
-            s.tasks
-                .spawn_command(TaskSlot::RecoveryMeta, CoreCommand::ListRecoveryDrives);
+            s.tasks.spawn_commands(
+                TaskSlot::RecoveryMeta,
+                vec![
+                    CoreCommand::ListRecoveryDrives,
+                    CoreCommand::SamplePredictiveSmart,
+                ],
+            );
         }
         GuiAction::SelectRecoverySource(source_path) => {
             s.last_auto_fetched_source = Some(source_path.clone());
@@ -2023,6 +2418,15 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
             s.spawn_commands(TaskSlot::RecoveryMeta, cmds);
         }
+        GuiAction::RequestOverrideFailingDrive => {
+            if s.gui.recovery.allow_failing_drive {
+                s.gui.recovery.allow_failing_drive = false;
+                s.gui.status_message = "Failing-drive scan override disabled".to_string();
+            } else if let Some(src) = &s.gui.recovery.selected_source_path {
+                s.gui.confirm_modal =
+                    Some(build_override_failing_drive_modal(s.gui.active_lang(), src));
+            }
+        }
         GuiAction::StartRecoveryScan => {
             if !s.gui.recovery.is_source_locked_encrypted()
                 && let Some(source_path) = s.gui.recovery.selected_source_path.clone()
@@ -2047,6 +2451,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                         mode: s.gui.recovery.scan_mode,
                         categories,
                         resume_session_id: None,
+                        allow_failing_drive: s.gui.recovery.allow_failing_drive,
                     },
                 );
                 s.gui.recovery.scanning = true;
@@ -2065,6 +2470,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                         mode: s.gui.recovery.scan_mode,
                         categories,
                         resume_session_id: None,
+                        allow_failing_drive: s.gui.recovery.allow_failing_drive,
                     },
                 );
             }
@@ -2194,6 +2600,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                         mode: s.gui.recovery.scan_mode,
                         categories,
                         resume_session_id: Some(session_id),
+                        allow_failing_drive: s.gui.recovery.allow_failing_drive,
                     },
                 );
                 s.gui.recovery.scanning = true;
@@ -2437,6 +2844,30 @@ fn execute_confirmed_action(s: &mut RuneAppState, action: GuiConfirmAction) {
                 TaskSlot::RecoveryMeta,
                 CoreCommand::DeleteRecoverySession { session_id },
             );
+        }
+        GuiConfirmAction::DedupeZeroLoss {
+            groups,
+            action,
+            dry_run,
+        } => {
+            let cmds: Vec<CoreCommand> = groups
+                .into_iter()
+                .map(|(keep, targets)| CoreCommand::DeduplicateGroupZeroLoss {
+                    keep,
+                    targets,
+                    action,
+                    dry_run,
+                })
+                .collect();
+            s.tasks.spawn_commands(TaskSlot::Mutation, cmds);
+        }
+        GuiConfirmAction::DeleteDiskSnapshot { id } => {
+            s.tasks
+                .spawn_command(TaskSlot::DiskTree, CoreCommand::DeleteDiskSnapshot { id });
+        }
+        GuiConfirmAction::EnableAllowFailingDriveOverride => {
+            s.gui.recovery.allow_failing_drive = true;
+            s.gui.status_message = tr(s.gui.active_lang(), "smart.override_failing").to_string();
         }
         GuiConfirmAction::ApplyUpdate => {
             s.gui.busy = true;

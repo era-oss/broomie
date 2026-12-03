@@ -1,22 +1,31 @@
 //! Disk space analyzer, BLAKE3 duplicate finder, media deduplication, treemap, deep hygiene,
 //! uninstaller remnants, and startup manager.
 
+pub mod browser_extensions;
+pub mod disk_snapshot;
 pub mod disk_tree;
 pub mod duplicates;
 pub mod error;
 pub mod hygiene_deep;
 pub mod media_dedupe;
 pub mod outdated;
+pub mod reflink;
 pub mod startup;
 pub mod treemap;
 pub mod uninstaller;
 
+pub use browser_extensions::{BrowserExtensionInfo, list_browser_extensions};
+pub use disk_snapshot::{
+    DiskPathDelta, DiskSnapshotDiff, NcduExportError, diff_disk_snapshots, export_ncdu_json,
+    import_ncdu_json,
+};
 #[cfg(target_os = "macos")]
 pub use disk_tree::query_apfs_clone_info;
 pub use disk_tree::{
-    ApfsCloneInfo, ApfsCloneTracker, DiskTreeNode, HiddenSpaceInsight, LargeFileEntry,
-    LargeOldFilter, MftRecordEntry, build_disk_tree_from_mft_records,
+    ApfsCloneInfo, ApfsCloneTracker, DiskTreeCloudStats, DiskTreeNode, HiddenSpaceInsight,
+    LargeFileEntry, LargeOldFilter, MftRecordEntry, build_disk_tree_from_mft_records,
     collect_hidden_space_insights, find_large_old_files, scan_disk_tree,
+    scan_disk_tree_with_cloud_stats,
 };
 pub use duplicates::{
     DuplicateGroup, DuplicateReport, HygieneScanReport, find_duplicates, find_empty_and_broken,
@@ -33,13 +42,19 @@ pub use outdated::{
     OutdatedPackage, OutdatedReport, collect_outdated_packages, parse_brew_outdated_json,
     parse_flatpak_updates, parse_mise_outdated_json, parse_pacman_qu, parse_winget_upgrade,
 };
+pub use reflink::{
+    DedupeAction, ZeroLossDedupeItemResult, ZeroLossDedupeReport, deduplicate_group_zero_loss,
+    query_file_physical_offset,
+};
 pub use startup::{StartupBackend, StartupEntry, list_startup_entries, set_startup_enabled};
 pub use treemap::{NestedBarRow, TreemapRect, build_nested_bar_rows, compute_squarified_treemap};
 pub use uninstaller::{
     AppRemnant, AppSource, ConfigReference, InstalledApp, OrphanedAppEntry, RemnantConfidence,
-    RemnantKind, WindowsEntryKind, WindowsUninstallEntry, find_app_remnants,
-    find_orphaned_app_data, find_orphaned_windows_entries, is_personal_user_data_remnant,
-    is_system_scoped_path, list_installed_apps, matches_bundle_id_dot_boundary,
-    official_uninstaller_warning, parse_info_plist_strings_name, parse_lsbom_paths,
+    RemnantKind, SilentUninstallPlan, WindowsEntryKind, WindowsUninstallEntry,
+    build_windows_reg_backup_command, find_app_factory_reset_remnants, find_app_remnants,
+    find_forced_uninstall_remnants, find_orphaned_app_data, find_orphaned_windows_entries,
+    infer_windows_silent_uninstall_plan, is_personal_user_data_remnant, is_system_scoped_path,
+    list_installed_apps, matches_bundle_id_dot_boundary, official_uninstaller_warning,
+    parse_info_plist_strings_name, parse_lsbom_paths, parse_windows_silent_uninstall_plan,
     parse_windows_uninstall_entries, scan_config_references,
 };

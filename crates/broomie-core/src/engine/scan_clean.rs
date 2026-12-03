@@ -8,7 +8,8 @@ use broomie_cleaners::dev::docker::{
 };
 use broomie_cleaners::{
     CleanItem, CleanerCategory, CleanerProgress, ProjectActivityStatus, ScanContext, ScanFilter,
-    cargo_sweep_items_for_target, scan_external_volume,
+    cargo_sweep_items_for_target, inspect_browser_domain_storage_with_cancel,
+    scan_cloud_storage_summary, scan_external_volume,
 };
 use broomie_monitor::OsTimerCommandRunner;
 use broomie_platform::ElevationCredential;
@@ -662,6 +663,51 @@ impl RealCoreBackend {
             },
         )
         .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_scan_cloud_storage(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let paths = self.paths.clone();
+        let cancel_bg = cancel.clone();
+        let summary =
+            tokio::task::spawn_blocking(move || scan_cloud_storage_summary(&paths, &cancel_bg))
+                .await
+                .map_err(|e| BroomieError::Other(format!("scan cloud storage join error: {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::CloudStorageReady(Box::new(summary))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_inspect_browser_domain_storage(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let cfg = self.read_config();
+        let paths = self.paths.clone();
+        let allowlist = cfg.whitelist_domains;
+        let cancel_bg = cancel.clone();
+        let entries = tokio::task::spawn_blocking(move || {
+            inspect_browser_domain_storage_with_cancel(&paths, &allowlist, &cancel_bg)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("inspect browser domains join error: {e}")))??;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::BrowserDomainStorageReady(entries)).await;
         Ok(())
     }
 }

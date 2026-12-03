@@ -3,14 +3,16 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use broomie_analyzer::{
-    AppRemnant, BrokenFilesReport, ConfigReference, DiskTreeNode, DuplicateReport,
-    HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry, LargeOldFilter,
-    MediaDuplicateReport, OrphanedAppEntry, OutdatedReport, StartupEntry,
+    AppRemnant, BrokenFilesReport, BrowserExtensionInfo, ConfigReference, DedupeAction,
+    DiskSnapshotDiff, DiskTreeNode, DuplicateReport, HiddenSpaceInsight, HygieneScanReport,
+    InstalledApp, LargeFileEntry, LargeOldFilter, MediaDuplicateReport, OrphanedAppEntry,
+    OutdatedReport, StartupEntry, ZeroLossDedupeReport,
 };
-use broomie_cleaners::{CleanItem, ScanFilter};
+use broomie_cleaners::{CleanItem, CloudStorageSummary, DomainStorageEntry, ScanFilter};
 use broomie_monitor::{
     AgentTreeSnapshot, HardwareHealthSnapshot, JunkReport, ProcessSocketSummary, ReapAction,
-    ReapReport, ResourceSnapshot, SentinelStatus, TimerStatus,
+    ReapReport, ResourceSnapshot, SentinelStatus, SmartPredictiveReport, SmartTrendDelta,
+    TimerStatus,
 };
 use broomie_platform::{ElevationCredential, PlatformProfile, StandardPaths};
 use broomie_recovery::{
@@ -19,7 +21,7 @@ use broomie_recovery::{
     RecoveryExportSummary, RecoveryScanProgress, RecoveryScanSummary, ScanMode, SnapshotEntry,
     SnapshotInfo, TrashItem, VirtualTreeNode,
 };
-use broomie_storage::{AuditRecord, SentinelEventRecord};
+use broomie_storage::{AuditRecord, DiskSnapshotSummary, SentinelEventRecord};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -286,6 +288,8 @@ pub enum CoreCommand {
         mode: ScanMode,
         categories: Vec<MediaCategory>,
         resume_session_id: Option<String>,
+        #[serde(default)]
+        allow_failing_drive: bool,
     },
     CreateDiskImage {
         source_path: PathBuf,
@@ -320,6 +324,49 @@ pub enum CoreCommand {
         session_id: String,
     },
     SaveConfig(BroomieConfig),
+    // v0.3.0 commands
+    ScanCloudStorage,
+    DeduplicateGroupZeroLoss {
+        keep: PathBuf,
+        targets: Vec<PathBuf>,
+        action: DedupeAction,
+        dry_run: bool,
+    },
+    SaveDiskSnapshot {
+        root: PathBuf,
+        label: Option<String>,
+        max_depth: Option<usize>,
+    },
+    ListDiskSnapshots {
+        root: Option<PathBuf>,
+        limit: usize,
+    },
+    DiffDiskSnapshots {
+        before_id: String,
+        after_id: Option<String>,
+        root: Option<PathBuf>,
+        max_entries: usize,
+    },
+    DeleteDiskSnapshot {
+        id: String,
+    },
+    ExportDiskSnapshotNcdu {
+        snapshot_id: Option<String>,
+        root: Option<PathBuf>,
+        out_path: PathBuf,
+    },
+    ScanAppFactoryReset {
+        app: Box<InstalledApp>,
+    },
+    ScanForcedUninstall {
+        target: PathBuf,
+    },
+    BuildSentinelLeftoverItems {
+        event_id: i64,
+    },
+    InspectBrowserDomainStorage,
+    ListBrowserExtensions,
+    SamplePredictiveSmart,
 }
 
 /// Asynchronous events emitted by a [`CoreBackend`] in response to [`CoreCommand`].
@@ -464,6 +511,38 @@ pub enum CoreEvent {
         deleted: bool,
     },
     ConfigUpdated(BroomieConfig),
+    // v0.3.0 events
+    CloudStorageReady(Box<CloudStorageSummary>),
+    ZeroLossDedupeCompleted(Box<ZeroLossDedupeReport>),
+    DiskSnapshotSaved(DiskSnapshotSummary),
+    DiskSnapshotsReady(Vec<DiskSnapshotSummary>),
+    DiskSnapshotDiffReady(Box<DiskSnapshotDiff>),
+    DiskSnapshotDeleted {
+        id: String,
+        deleted: bool,
+    },
+    DiskSnapshotExported {
+        out_path: PathBuf,
+        bytes_written: u64,
+    },
+    AppFactoryResetReady {
+        app: Box<InstalledApp>,
+        remnants: Vec<AppRemnant>,
+    },
+    ForcedUninstallReady {
+        target: PathBuf,
+        remnants: Vec<AppRemnant>,
+    },
+    SentinelLeftoverItemsReady {
+        event_id: i64,
+        items: Vec<CleanItem>,
+    },
+    BrowserDomainStorageReady(Vec<DomainStorageEntry>),
+    BrowserExtensionsReady(Vec<BrowserExtensionInfo>),
+    PredictiveSmartReady {
+        reports: Vec<SmartPredictiveReport>,
+        trends: Vec<SmartTrendDelta>,
+    },
     Error(String),
 }
 

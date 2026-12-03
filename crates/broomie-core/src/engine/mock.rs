@@ -4,23 +4,31 @@ use std::sync::RwLock;
 
 use async_trait::async_trait;
 use broomie_analyzer::{
-    AppRemnant, AppSource, BadExtensionEntry, BrokenFileEntry, BrokenFilesReport, ConfigReference,
-    DiskTreeNode, DuplicateGroup, DuplicateReport, HiddenSpaceInsight, HygieneScanReport,
-    InstalledApp, LargeFileEntry, MediaDuplicateGroup, MediaDuplicateReport, MediaItem, MediaKind,
-    OrphanedAppEntry, OutdatedPackage, OutdatedReport, RemnantConfidence, RemnantKind,
-    StartupBackend, StartupEntry, is_personal_user_data_remnant, official_uninstaller_warning,
+    AppRemnant, AppSource, BadExtensionEntry, BrokenFileEntry, BrokenFilesReport,
+    BrowserExtensionInfo, ConfigReference, DiskTreeNode, DuplicateGroup, DuplicateReport,
+    HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry, MediaDuplicateGroup,
+    MediaDuplicateReport, MediaItem, MediaKind, OrphanedAppEntry, OutdatedPackage, OutdatedReport,
+    RemnantConfidence, RemnantKind, StartupBackend, StartupEntry, ZeroLossDedupeItemResult,
+    ZeroLossDedupeReport, diff_disk_snapshots, export_ncdu_json, is_personal_user_data_remnant,
+    official_uninstaller_warning,
 };
-use broomie_cleaners::{CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel};
+use broomie_cleaners::{
+    CleanItem, CleanMethod, CleanerCategory, CloudProviderSummary, CloudStorageSummary,
+    DomainStorageEntry, ProjectActivityStatus, RiskLevel,
+};
 use broomie_monitor::{
     AgentNode, AgentRole, AgentState, AgentTreeSnapshot, BatteryHealth, DiskSmartHealth, DiskStats,
     HardwareHealthSnapshot, JunkReport, ProcessSocketSummary, ReapAction, ReapReport,
-    ResourceSnapshot, SentinelStatus, TimerStatus, TopProcessEntry,
+    ResourceSnapshot, SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartProtocol,
+    SmartTrendDelta, TimerStatus, TopProcessEntry,
 };
 use broomie_platform::{
-    DevToolchain, ElevationCredential, ElevationPlan, ElevationTool, LinuxDistro, OsKind,
-    PackageManager, PlatformProfile, PrivilegeLevel, StandardPaths,
+    CloudProvider, DevToolchain, ElevationCredential, ElevationPlan, ElevationTool, LinuxDistro,
+    OsKind, PackageManager, PlatformProfile, PrivilegeLevel, StandardPaths,
 };
-use broomie_storage::{AuditRecord, DirGrowthRecord, ProcessWriteSummary, SentinelEventRecord};
+use broomie_storage::{
+    AuditRecord, DirGrowthRecord, DiskSnapshotSummary, ProcessWriteSummary, SentinelEventRecord,
+};
 use chrono::{Duration as ChronoDuration, Utc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -69,6 +77,7 @@ pub struct MockCoreBackend {
     sentinel_status: RwLock<SentinelStatus>,
     sentinel_events: RwLock<Vec<SentinelEventRecord>>,
     auto_start: RwLock<(bool, AutoStartMode)>,
+    disk_snapshots: RwLock<Vec<(DiskSnapshotSummary, DiskTreeNode)>>,
     expected_elevation_password: Option<String>,
     passwordless_elevation: bool,
 }
@@ -239,6 +248,17 @@ impl MockCoreBackend {
             ),
         );
 
+        let initial_tree = Self::build_fixture_disk_tree(home.clone());
+        let initial_snapshot = DiskSnapshotSummary {
+            id: "mock-disksnap-1".to_string(),
+            root_path: initial_tree.path.to_string_lossy().into_owned(),
+            label: Some("Baseline".to_string()),
+            captured_at_ms: (Utc::now() - ChronoDuration::days(1)).timestamp_millis(),
+            total_bytes: initial_tree.size_bytes,
+            file_count: initial_tree.file_count,
+            dir_count: initial_tree.dir_count,
+        };
+
         Self {
             profile,
             paths,
@@ -255,6 +275,7 @@ impl MockCoreBackend {
             sentinel_status: RwLock::new(sentinel_status),
             sentinel_events: RwLock::new(sentinel_events),
             auto_start: RwLock::new((false, AutoStartMode::Gui)),
+            disk_snapshots: RwLock::new(vec![(initial_snapshot, initial_tree)]),
             expected_elevation_password: None,
             passwordless_elevation: false,
         }
@@ -733,6 +754,10 @@ impl MockCoreBackend {
     }
 
     fn fixture_disk_tree(&self, root: PathBuf) -> DiskTreeNode {
+        Self::build_fixture_disk_tree(root)
+    }
+
+    fn build_fixture_disk_tree(root: PathBuf) -> DiskTreeNode {
         DiskTreeNode {
             name: root
                 .file_name()
@@ -2277,6 +2302,404 @@ impl CoreBackend for MockCoreBackend {
                     *guard = new_cfg.clone();
                 }
                 RealCoreBackend::emit(&events, CoreEvent::ConfigUpdated(new_cfg)).await;
+                Ok(())
+            }
+            CoreCommand::ScanCloudStorage => {
+                let summary = CloudStorageSummary {
+                    providers: vec![
+                        CloudProviderSummary {
+                            provider: CloudProvider::ICloud,
+                            hydrated_bytes: 2_400 * 1024 * 1024,
+                            hydrated_files: 148,
+                            dataless_placeholders: 820,
+                            cache_bytes: 0,
+                            roots: vec![
+                                self.paths
+                                    .home
+                                    .join("Library/Mobile Documents/com~apple~CloudDocs"),
+                            ],
+                        },
+                        CloudProviderSummary {
+                            provider: CloudProvider::Dropbox,
+                            hydrated_bytes: 640 * 1024 * 1024,
+                            hydrated_files: 42,
+                            dataless_placeholders: 0,
+                            cache_bytes: 185 * 1024 * 1024,
+                            roots: vec![self.paths.home.join("Dropbox")],
+                        },
+                    ],
+                    total_hydrated_bytes: 3_040 * 1024 * 1024,
+                    total_hydrated_files: 190,
+                    total_dataless_placeholders: 820,
+                    total_cache_bytes: 185 * 1024 * 1024,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::CloudStorageReady(Box::new(summary)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::DeduplicateGroupZeroLoss {
+                keep,
+                targets,
+                action,
+                dry_run,
+            } => {
+                let per_file = 4 * 1024 * 1024_u64;
+                let results: Vec<ZeroLossDedupeItemResult> = targets
+                    .iter()
+                    .map(|target| ZeroLossDedupeItemResult {
+                        target: target.clone(),
+                        action,
+                        succeeded: true,
+                        skipped_unsupported: false,
+                        dry_run,
+                        reclaimed_bytes: per_file,
+                        error: None,
+                    })
+                    .collect();
+                let succeeded_count = results.len();
+                let total_reclaimed_bytes = per_file.saturating_mul(succeeded_count as u64);
+                if !dry_run && let Ok(mut logs) = self.audit_logs.write() {
+                    let next_id = (logs.len() + 1) as i64;
+                    logs.insert(
+                        0,
+                        AuditRecord {
+                            id: Some(next_id),
+                            session_id: format!("mock-dedupe-{}", Utc::now().timestamp_millis()),
+                            timestamp: Utc::now(),
+                            cleaner_id: "analyzer.dedupe_zero_loss".to_string(),
+                            path: keep.to_string_lossy().into_owned(),
+                            size_bytes: total_reclaimed_bytes,
+                            deletion_mode: format!("{action:?}"),
+                            risk_level: "Safe".to_string(),
+                            outcome: "Deduplicated".to_string(),
+                            error_msg: None,
+                        },
+                    );
+                }
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::ZeroLossDedupeCompleted(Box::new(ZeroLossDedupeReport {
+                        keep,
+                        action,
+                        dry_run,
+                        results,
+                        total_reclaimed_bytes,
+                        succeeded_count,
+                        skipped_unsupported_count: 0,
+                        failed_count: 0,
+                    })),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::SaveDiskSnapshot {
+                root,
+                label,
+                max_depth: _,
+            } => {
+                let tree = self.fixture_disk_tree(root.clone());
+                let seq = self.disk_snapshots.read().map(|g| g.len() + 1).unwrap_or(1);
+                let summary = DiskSnapshotSummary {
+                    id: format!("mock-disksnap-{seq}"),
+                    root_path: root.to_string_lossy().into_owned(),
+                    label,
+                    captured_at_ms: Utc::now().timestamp_millis(),
+                    total_bytes: tree.size_bytes,
+                    file_count: tree.file_count,
+                    dir_count: tree.dir_count,
+                };
+                if let Ok(mut guard) = self.disk_snapshots.write() {
+                    guard.insert(0, (summary.clone(), tree));
+                }
+                RealCoreBackend::emit(&events, CoreEvent::DiskSnapshotSaved(summary)).await;
+                Ok(())
+            }
+            CoreCommand::ListDiskSnapshots { root, limit } => {
+                let root_str = root.as_deref().map(|p| p.to_string_lossy().into_owned());
+                let list: Vec<DiskSnapshotSummary> = self
+                    .disk_snapshots
+                    .read()
+                    .map(|guard| {
+                        guard
+                            .iter()
+                            .map(|(s, _)| s)
+                            .filter(|s| root_str.as_deref().is_none_or(|r| s.root_path == r))
+                            .take(limit)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                RealCoreBackend::emit(&events, CoreEvent::DiskSnapshotsReady(list)).await;
+                Ok(())
+            }
+            CoreCommand::DiffDiskSnapshots {
+                before_id,
+                after_id,
+                root,
+                max_entries,
+            } => {
+                let (before_tree, after_tree) = {
+                    let guard = self.disk_snapshots.read().map_err(|_| {
+                        BroomieError::Other("mock disk snapshots lock poisoned".to_string())
+                    })?;
+                    let (_, before_tree) = guard
+                        .iter()
+                        .find(|(s, _)| s.id == before_id)
+                        .cloned()
+                        .ok_or_else(|| {
+                        BroomieError::NotFound(format!("disk snapshot `{before_id}` not found"))
+                    })?;
+                    let after_tree = if let Some(aid) = after_id {
+                        guard
+                            .iter()
+                            .find(|(s, _)| s.id == aid)
+                            .map(|(_, t)| t.clone())
+                            .ok_or_else(|| {
+                                BroomieError::NotFound(format!("disk snapshot `{aid}` not found"))
+                            })?
+                    } else {
+                        let scan_root = root.unwrap_or_else(|| before_tree.path.clone());
+                        let mut live = self.fixture_disk_tree(scan_root);
+                        live.size_bytes = live.size_bytes.saturating_add(128 * 1024 * 1024);
+                        live
+                    };
+                    (before_tree, after_tree)
+                };
+                let diff = diff_disk_snapshots(&before_tree, &after_tree, max_entries);
+                RealCoreBackend::emit(&events, CoreEvent::DiskSnapshotDiffReady(Box::new(diff)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::DeleteDiskSnapshot { id } => {
+                let deleted = if let Ok(mut guard) = self.disk_snapshots.write() {
+                    let before_len = guard.len();
+                    guard.retain(|(s, _)| s.id != id);
+                    guard.len() != before_len
+                } else {
+                    false
+                };
+                RealCoreBackend::emit(&events, CoreEvent::DiskSnapshotDeleted { id, deleted })
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ExportDiskSnapshotNcdu {
+                snapshot_id,
+                root,
+                out_path,
+            } => {
+                let tree = if let Some(sid) = snapshot_id {
+                    let guard = self.disk_snapshots.read().map_err(|_| {
+                        BroomieError::Other("mock disk snapshots lock poisoned".to_string())
+                    })?;
+                    guard
+                        .iter()
+                        .find(|(s, _)| s.id == sid)
+                        .map(|(_, t)| t.clone())
+                        .ok_or_else(|| {
+                            BroomieError::NotFound(format!("disk snapshot `{sid}` not found"))
+                        })?
+                } else {
+                    let scan_root = root.unwrap_or_else(|| self.paths.home.clone());
+                    self.fixture_disk_tree(scan_root)
+                };
+                let mut buf = Vec::new();
+                export_ncdu_json(&tree, &mut buf)?;
+                let bytes_written = buf.len() as u64;
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::DiskSnapshotExported {
+                        out_path,
+                        bytes_written,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ScanAppFactoryReset { app } => {
+                let slug = app.name.to_ascii_lowercase().replace(' ', "-");
+                let remnants = vec![
+                    AppRemnant {
+                        app_name: app.name.clone(),
+                        path: self.paths.home.join(".config").join(&slug),
+                        size_bytes: 4 * 1024 * 1024,
+                        kind: RemnantKind::Config,
+                    },
+                    AppRemnant {
+                        app_name: app.name.clone(),
+                        path: self.paths.home.join(".cache").join(&slug),
+                        size_bytes: 32 * 1024 * 1024,
+                        kind: RemnantKind::Cache,
+                    },
+                ];
+                RealCoreBackend::emit(&events, CoreEvent::AppFactoryResetReady { app, remnants })
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ScanForcedUninstall { target } => {
+                let name = target
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("target-app")
+                    .to_string();
+                let remnants = vec![
+                    AppRemnant {
+                        app_name: name.clone(),
+                        path: self.paths.home.join(".config").join(&name),
+                        size_bytes: 12 * 1024 * 1024,
+                        kind: RemnantKind::Config,
+                    },
+                    AppRemnant {
+                        app_name: name,
+                        path: target.clone(),
+                        size_bytes: 96 * 1024 * 1024,
+                        kind: RemnantKind::Data,
+                    },
+                ];
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::ForcedUninstallReady { target, remnants },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::BuildSentinelLeftoverItems { event_id } => {
+                let event = self
+                    .sentinel_events
+                    .read()
+                    .ok()
+                    .and_then(|guard| guard.iter().find(|e| e.id == Some(event_id)).cloned())
+                    .ok_or_else(|| BroomieError::NotFound(format!("sentinel event {event_id}")))?;
+                let items = crate::sentinel::sentinel_record_to_clean_items(&event, None);
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::SentinelLeftoverItemsReady { event_id, items },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::InspectBrowserDomainStorage => {
+                let entries = vec![
+                    DomainStorageEntry {
+                        domain: "github.com".to_string(),
+                        browsers: vec!["Firefox".to_string(), "Chrome".to_string()],
+                        cookie_count: 18,
+                        history_count: 240,
+                        local_storage_bytes: 512 * 1024,
+                        indexed_db_bytes: 2 * 1024 * 1024,
+                        service_worker_bytes: 0,
+                        total_bytes: 2_560 * 1024,
+                        is_allowlisted: true,
+                        is_suggested_login: true,
+                    },
+                    DomainStorageEntry {
+                        domain: "tracker.example.com".to_string(),
+                        browsers: vec!["Chrome".to_string()],
+                        cookie_count: 44,
+                        history_count: 12,
+                        local_storage_bytes: 128 * 1024,
+                        indexed_db_bytes: 8 * 1024 * 1024,
+                        service_worker_bytes: 4 * 1024 * 1024,
+                        total_bytes: 12_416 * 1024,
+                        is_allowlisted: false,
+                        is_suggested_login: false,
+                    },
+                ];
+                RealCoreBackend::emit(&events, CoreEvent::BrowserDomainStorageReady(entries)).await;
+                Ok(())
+            }
+            CoreCommand::ListBrowserExtensions => {
+                let extensions = vec![
+                    BrowserExtensionInfo {
+                        browser: "Chrome".to_string(),
+                        profile: "Default".to_string(),
+                        id: "cjpalhdlnbpafiamejdnhcphjbkeiagm".to_string(),
+                        name: "uBlock Origin".to_string(),
+                        version: "1.60.0".to_string(),
+                        description: Some("Efficient wide-spectrum content blocker.".to_string()),
+                        path: self.paths.home.join(".config/google-chrome/Default/Extensions/cjpalhdlnbpafiamejdnhcphjbkeiagm/1.60.0"),
+                        permissions: vec!["storage".to_string(), "webRequest".to_string()],
+                        host_permissions: vec!["<all_urls>".to_string()],
+                        risk_flags: vec!["webRequest".to_string(), "<all_urls>".to_string()],
+                        size_bytes: 14 * 1024 * 1024,
+                        enabled: Some(true),
+                    },
+                    BrowserExtensionInfo {
+                        browser: "Firefox".to_string(),
+                        profile: "default-release".to_string(),
+                        id: "{446900e4-71c2-419f-a6a7-df9c091e268b}".to_string(),
+                        name: "Bitwarden Password Manager".to_string(),
+                        version: "2024.11.0".to_string(),
+                        description: Some("A secure and free password manager.".to_string()),
+                        path: self.paths.home.join(".mozilla/firefox/default-release/extensions/{446900e4-71c2-419f-a6a7-df9c091e268b}.xpi"),
+                        permissions: vec!["storage".to_string(), "clipboardWrite".to_string()],
+                        host_permissions: Vec::new(),
+                        risk_flags: Vec::new(),
+                        size_bytes: 9 * 1024 * 1024,
+                        enabled: Some(true),
+                    },
+                ];
+                RealCoreBackend::emit(&events, CoreEvent::BrowserExtensionsReady(extensions)).await;
+                Ok(())
+            }
+            CoreCommand::SamplePredictiveSmart => {
+                let reports = vec![
+                    SmartPredictiveReport {
+                        device_id: "/dev/nvme0n1".to_string(),
+                        model: "Samsung SSD 990 PRO 2TB".to_string(),
+                        protocol: SmartProtocol::Nvme,
+                        grade: SmartHealthGrade::Healthy,
+                        temperature_c: Some(41),
+                        wear_percent: Some(4),
+                        reallocated_sectors: None,
+                        reported_uncorrect: None,
+                        command_timeouts: None,
+                        pending_sectors: None,
+                        uncorrectable_sectors: None,
+                        nvme_critical_warning: Some(0),
+                        nvme_available_spare: Some(100),
+                        nvme_media_errors: Some(0),
+                        reasons: Vec::new(),
+                        recommend_image_first: false,
+                    },
+                    SmartPredictiveReport {
+                        device_id: "/dev/sda".to_string(),
+                        model: "WDC WD40EFRX-68N32N0".to_string(),
+                        protocol: SmartProtocol::Sata,
+                        grade: SmartHealthGrade::Warning,
+                        temperature_c: Some(39),
+                        wear_percent: None,
+                        reallocated_sectors: Some(2),
+                        reported_uncorrect: Some(0),
+                        command_timeouts: Some(0),
+                        pending_sectors: Some(0),
+                        uncorrectable_sectors: Some(0),
+                        nvme_critical_warning: None,
+                        nvme_available_spare: None,
+                        nvme_media_errors: None,
+                        reasons: vec!["ATA ID 5 Reallocated_Sector_Ct = 2 (> 0)".to_string()],
+                        recommend_image_first: false,
+                    },
+                ];
+                let trends = vec![
+                    SmartTrendDelta {
+                        reallocated_delta: 0,
+                        pending_delta: 0,
+                        uncorrectable_delta: 0,
+                        nvme_media_errors_delta: 0,
+                        worsening: false,
+                        summary: "Stable S.M.A.R.T. error counters".to_string(),
+                    },
+                    SmartTrendDelta {
+                        reallocated_delta: 1,
+                        pending_delta: 0,
+                        uncorrectable_delta: 0,
+                        nvme_media_errors_delta: 0,
+                        worsening: true,
+                        summary: "Worsening S.M.A.R.T. trend: reallocated +1".to_string(),
+                    },
+                ];
+                RealCoreBackend::emit(&events, CoreEvent::PredictiveSmartReady { reports, trends })
+                    .await;
                 Ok(())
             }
             cmd @ (CoreCommand::ScanTrashAndAuditUndo

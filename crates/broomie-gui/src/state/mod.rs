@@ -13,17 +13,22 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 use broomie_core::analyzer::{
-    AppRemnant, BrokenFilesReport, ConfigReference, DiskTreeNode, DuplicateReport,
-    HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry, MediaDuplicateReport,
-    OrphanedAppEntry, OutdatedReport, StartupEntry,
+    AppRemnant, BrokenFilesReport, BrowserExtensionInfo, ConfigReference, DiskSnapshotDiff,
+    DiskTreeNode, DuplicateReport, HiddenSpaceInsight, HygieneScanReport, InstalledApp,
+    LargeFileEntry, MediaDuplicateReport, OrphanedAppEntry, OutdatedReport, StartupEntry,
+    ZeroLossDedupeReport,
 };
-use broomie_core::cleaners::{CleanItem, CleanerCategory, ProjectActivityStatus, RiskLevel};
+use broomie_core::cleaners::{
+    CleanItem, CleanerCategory, CloudStorageSummary, DomainStorageEntry, ProjectActivityStatus,
+    RiskLevel,
+};
 use broomie_core::monitor::{
     AgentRole, AgentState, AgentTreeSnapshot, HardwareHealthSnapshot, JunkReport,
-    ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus, TimerStatus,
+    ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus, SmartHealthGrade,
+    SmartPredictiveReport, SmartTrendDelta, TimerStatus,
 };
 use broomie_core::platform::{LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel};
-use broomie_core::storage::{AuditRecord, SentinelEventRecord};
+use broomie_core::storage::{AuditRecord, DiskSnapshotSummary, SentinelEventRecord};
 use broomie_core::{
     AutoStartBackend, AutoStartMode, AutoStartStatus, BackendMode, BackendRuntimeInfo,
     BackgroundJobInfo, BroomieConfig, CleanSummary, CoreBackend, CoreEvent, DaemonStatusInfo,
@@ -283,6 +288,8 @@ pub struct GuiState {
     pub selected_external_ids: BTreeSet<String>,
     pub external_total_bytes: u64,
     pub external_scan_duration_ms: Option<u64>,
+    pub cloud_storage: Option<CloudStorageSummary>,
+    pub browser_domains: Vec<DomainStorageEntry>,
 
     // Dashboard & Smart Care
     pub smart_care_report: Option<SmartCareReport>,
@@ -292,6 +299,8 @@ pub struct GuiState {
     // Monitor
     pub resources: Option<ResourceSnapshot>,
     pub hardware_health: Option<HardwareHealthSnapshot>,
+    pub predictive_smart_reports: Vec<SmartPredictiveReport>,
+    pub predictive_smart_trends: Vec<SmartTrendDelta>,
     pub process_network: Vec<ProcessSocketSummary>,
     pub cpu_history: VecDeque<f32>,
     pub net_rx_history: VecDeque<f32>,
@@ -330,6 +339,11 @@ pub struct GuiState {
     pub media_include_video: bool,
     pub broken_files: Option<BrokenFilesReport>,
     pub selected_broken_paths: BTreeSet<PathBuf>,
+    pub last_zero_loss_dedupe: Option<ZeroLossDedupeReport>,
+    pub disk_snapshots: Vec<DiskSnapshotSummary>,
+    pub selected_disk_snapshot_id: Option<String>,
+    pub disk_snapshot_diff: Option<DiskSnapshotDiff>,
+    pub last_disk_snapshot_export: Option<(PathBuf, u64)>,
 
     // Junk Radar & Sentinel & Audit
     pub radar_subview: RadarSubView,
@@ -339,6 +353,7 @@ pub struct GuiState {
     pub radar_timer: Option<TimerStatus>,
     pub sentinel_status: Option<SentinelStatus>,
     pub sentinel_events: Vec<SentinelEventRecord>,
+    pub sentinel_leftover_items: Option<(i64, Vec<CleanItem>)>,
     pub audit_logs: Vec<AuditRecord>,
     pub audit_mode_filter: Option<String>,
     pub audit_outcome_filter: Option<String>,
@@ -359,6 +374,9 @@ pub struct GuiState {
     pub outdated_report: Option<OutdatedReport>,
     pub outdated_manager_filter: Option<String>,
     pub startup_entries: Vec<StartupEntry>,
+    pub browser_extensions: Vec<BrowserExtensionInfo>,
+    pub factory_reset_preview: Option<(InstalledApp, Vec<AppRemnant>)>,
+    pub forced_uninstall_preview: Option<(PathBuf, Vec<AppRemnant>)>,
 
     // Optimize, Auto-Hygiene & Utilities
     pub optimize_subview: OptimizeSubView,
@@ -450,11 +468,15 @@ impl GuiState {
             selected_external_ids: BTreeSet::new(),
             external_total_bytes: 0,
             external_scan_duration_ms: None,
+            cloud_storage: None,
+            browser_domains: Vec::new(),
             smart_care_report: None,
             last_smart_care_result: None,
             auto_start_status: None,
             resources: None,
             hardware_health: None,
+            predictive_smart_reports: Vec::new(),
+            predictive_smart_trends: Vec::new(),
             process_network: Vec::new(),
             cpu_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
             net_rx_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
@@ -489,6 +511,11 @@ impl GuiState {
             media_include_video: false,
             broken_files: None,
             selected_broken_paths: BTreeSet::new(),
+            last_zero_loss_dedupe: None,
+            disk_snapshots: Vec::new(),
+            selected_disk_snapshot_id: None,
+            disk_snapshot_diff: None,
+            last_disk_snapshot_export: None,
             radar_subview: RadarSubView::WritersGrowth,
             radar_window: RadarWindow::Days7,
             radar_since_hours: 168,
@@ -496,6 +523,7 @@ impl GuiState {
             radar_timer: None,
             sentinel_status: None,
             sentinel_events: Vec::new(),
+            sentinel_leftover_items: None,
             audit_logs: Vec::new(),
             audit_mode_filter: None,
             audit_outcome_filter: None,
@@ -514,6 +542,9 @@ impl GuiState {
             outdated_report: None,
             outdated_manager_filter: None,
             startup_entries: Vec::new(),
+            browser_extensions: Vec::new(),
+            factory_reset_preview: None,
+            forced_uninstall_preview: None,
             optimize_subview: OptimizeSubView::Rules,
             optimizations: None,
             selected_opt_id: None,
@@ -742,6 +773,13 @@ impl GuiState {
                 self.config = config.clone();
                 self.settings_draft = config;
                 self.settings_dirty = false;
+                for entry in &mut self.browser_domains {
+                    entry.is_allowlisted = self
+                        .config
+                        .whitelist_domains
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(&entry.domain));
+                }
                 self.busy = false;
             }
             CoreEvent::AutoStartStatusReady(status) => {
@@ -1608,6 +1646,230 @@ impl GuiState {
                 }
                 self.busy = false;
             }
+            CoreEvent::CloudStorageReady(summary) => {
+                self.status_message = format!(
+                    "Cloud storage: {} hydrated ({} file(s), {} placeholders)",
+                    format_bytes(summary.total_hydrated_bytes),
+                    summary.total_hydrated_files,
+                    summary.total_dataless_placeholders
+                );
+                self.cloud_storage = Some(*summary);
+                self.busy = false;
+            }
+            CoreEvent::ZeroLossDedupeCompleted(report) => {
+                let title = broomie_i18n::tr(self.config.lang, "dedupe.reclaimed_zero_loss");
+                let summary_msg = format!(
+                    "{title}: {} ({} succeeded, {} skipped, {} failed){}",
+                    format_bytes(report.total_reclaimed_bytes),
+                    report.succeeded_count,
+                    report.skipped_unsupported_count,
+                    report.failed_count,
+                    if report.dry_run { " [Dry-Run]" } else { "" }
+                );
+                let level = if report.failed_count > 0
+                    || (report.skipped_unsupported_count > 0 && report.succeeded_count == 0)
+                {
+                    GuiToastLevel::Warn
+                } else {
+                    GuiToastLevel::Success
+                };
+                if !report.dry_run {
+                    for item in &report.results {
+                        if item.succeeded {
+                            self.selected_dupe_paths.remove(&item.target);
+                        }
+                    }
+                }
+                self.status_message = summary_msg.clone();
+                self.push_toast(level, "Deduplicate", summary_msg, None);
+                self.last_zero_loss_dedupe = Some(*report);
+                self.busy = false;
+            }
+            CoreEvent::DiskSnapshotSaved(summary) => {
+                let id = summary.id.clone();
+                self.disk_snapshots.retain(|s| s.id != id);
+                self.disk_snapshots.insert(0, summary.clone());
+                self.selected_disk_snapshot_id = Some(id.clone());
+                self.status_message = format!(
+                    "Saved disk snapshot {id} ({}, {})",
+                    summary.root_path,
+                    format_bytes(summary.total_bytes)
+                );
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    "Disk Snapshot",
+                    self.status_message.clone(),
+                    None,
+                );
+                self.busy = false;
+            }
+            CoreEvent::DiskSnapshotsReady(snapshots) => {
+                let keep_sel = self
+                    .selected_disk_snapshot_id
+                    .as_ref()
+                    .is_some_and(|id| snapshots.iter().any(|s| &s.id == id));
+                if !keep_sel {
+                    self.selected_disk_snapshot_id = snapshots.first().map(|s| s.id.clone());
+                }
+                self.status_message = format!("Loaded {} disk snapshot(s)", snapshots.len());
+                self.disk_snapshots = snapshots;
+                self.busy = false;
+            }
+            CoreEvent::DiskSnapshotDiffReady(diff) => {
+                self.status_message = format!(
+                    "Disk snapshot diff: {} -> {} (net {})",
+                    format_bytes(diff.before_total_bytes),
+                    format_bytes(diff.after_total_bytes),
+                    format_signed_i128_bytes(diff.net_delta_bytes)
+                );
+                self.disk_snapshot_diff = Some(*diff);
+                self.busy = false;
+            }
+            CoreEvent::DiskSnapshotDeleted { id, deleted } => {
+                if deleted {
+                    self.disk_snapshots.retain(|s| s.id != id);
+                    if self.selected_disk_snapshot_id.as_deref() == Some(id.as_str()) {
+                        self.selected_disk_snapshot_id =
+                            self.disk_snapshots.first().map(|s| s.id.clone());
+                    }
+                    self.status_message = format!("Deleted disk snapshot {id}");
+                    self.push_toast(
+                        GuiToastLevel::Info,
+                        "Disk Snapshot",
+                        self.status_message.clone(),
+                        None,
+                    );
+                }
+                self.busy = false;
+            }
+            CoreEvent::DiskSnapshotExported {
+                out_path,
+                bytes_written,
+            } => {
+                self.status_message = format!(
+                    "Exported ncdu snapshot to {} ({})",
+                    out_path.display(),
+                    format_bytes(bytes_written)
+                );
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    "Disk Snapshot",
+                    self.status_message.clone(),
+                    None,
+                );
+                self.last_disk_snapshot_export = Some((out_path, bytes_written));
+                self.busy = false;
+            }
+            CoreEvent::AppFactoryResetReady { app, remnants } => {
+                let total_bytes: u64 = remnants
+                    .iter()
+                    .fold(0u64, |acc, r| acc.saturating_add(r.size_bytes));
+                self.status_message = format!(
+                    "Factory reset for {}: {} remnant(s) ({})",
+                    app.name,
+                    remnants.len(),
+                    format_bytes(total_bytes)
+                );
+                if remnants.is_empty() {
+                    self.push_toast(
+                        GuiToastLevel::Info,
+                        "Apps",
+                        format!("No resettable config/cache remnants found for {}", app.name),
+                        None,
+                    );
+                }
+                self.factory_reset_preview = Some((*app, remnants));
+                self.busy = false;
+            }
+            CoreEvent::ForcedUninstallReady { target, remnants } => {
+                let total_bytes: u64 = remnants
+                    .iter()
+                    .fold(0u64, |acc, r| acc.saturating_add(r.size_bytes));
+                self.status_message = format!(
+                    "Forced uninstall scan for {}: {} remnant(s) ({})",
+                    target.display(),
+                    remnants.len(),
+                    format_bytes(total_bytes)
+                );
+                self.forced_uninstall_preview = Some((target, remnants));
+                self.busy = false;
+            }
+            CoreEvent::SentinelLeftoverItemsReady { event_id, items } => {
+                let total_bytes: u64 = items
+                    .iter()
+                    .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+                self.status_message = format!(
+                    "Sentinel event #{event_id}: {} leftover item(s) ({})",
+                    items.len(),
+                    format_bytes(total_bytes)
+                );
+                self.sentinel_leftover_items = Some((event_id, items.clone()));
+                if items.is_empty() {
+                    self.push_toast(
+                        GuiToastLevel::Info,
+                        "Sentinel",
+                        format!("No cleanable leftover files found for event #{event_id}"),
+                        None,
+                    );
+                } else {
+                    let lang = self.config.lang;
+                    self.confirm_modal = Some(GuiConfirmModal {
+                        title: broomie_i18n::tr(lang, "apps.sentinel_clean_leftovers").to_string(),
+                        message: format!(
+                            "Move {} leftover item(s) ({}) from Sentinel event #{event_id} to Trash?",
+                            items.len(),
+                            format_bytes(total_bytes)
+                        ),
+                        is_danger: false,
+                        requires_checkbox: false,
+                        danger_acknowledged: false,
+                        item_count: items.len(),
+                        total_bytes,
+                        mode: Some(DeletionMode::Trash),
+                        action: GuiConfirmAction::CleanItems {
+                            section: GuiSection::JunkRadar,
+                            items,
+                            mode: DeletionMode::Trash,
+                        },
+                    });
+                }
+                self.busy = false;
+            }
+            CoreEvent::BrowserDomainStorageReady(entries) => {
+                self.status_message =
+                    format!("Browser domain storage: {} domain(s)", entries.len());
+                self.browser_domains = entries;
+                self.busy = false;
+            }
+            CoreEvent::BrowserExtensionsReady(extensions) => {
+                let risky = extensions
+                    .iter()
+                    .filter(|e| !e.risk_flags.is_empty())
+                    .count();
+                self.status_message = format!(
+                    "Browser extensions: {} installed ({risky} flagged)",
+                    extensions.len()
+                );
+                self.browser_extensions = extensions;
+                self.busy = false;
+            }
+            CoreEvent::PredictiveSmartReady { reports, trends } => {
+                let failing = reports
+                    .iter()
+                    .filter(|r| r.grade == SmartHealthGrade::Failing)
+                    .count();
+                let warning = reports
+                    .iter()
+                    .filter(|r| r.grade == SmartHealthGrade::Warning)
+                    .count();
+                self.status_message = format!(
+                    "Predictive S.M.A.R.T.: {} drive(s) ({failing} failing, {warning} warning)",
+                    reports.len()
+                );
+                self.predictive_smart_reports = reports;
+                self.predictive_smart_trends = trends;
+                self.busy = false;
+            }
             CoreEvent::Error(msg) => {
                 if let Some(prompt) = &mut self.elevation_prompt
                     && prompt.submitting
@@ -1953,6 +2215,19 @@ pub fn format_signed_bytes(delta: i64) -> String {
         format!("-{}", format_bytes(delta.unsigned_abs()))
     } else if delta > 0 {
         format!("+{}", format_bytes(delta.unsigned_abs()))
+    } else {
+        "0 B".to_string()
+    }
+}
+
+/// Formats a signed 128-bit byte delta with explicit sign prefix.
+pub fn format_signed_i128_bytes(delta: i128) -> String {
+    if delta < 0 {
+        let mag = u64::try_from(delta.unsigned_abs()).unwrap_or(u64::MAX);
+        format!("-{}", format_bytes(mag))
+    } else if delta > 0 {
+        let mag = u64::try_from(delta.unsigned_abs()).unwrap_or(u64::MAX);
+        format!("+{}", format_bytes(mag))
     } else {
         "0 B".to_string()
     }

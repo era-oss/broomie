@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use broomie_core::analyzer::DedupeAction;
 use broomie_core::cleaners::RiskLevel;
 use broomie_core::monitor::ReapAction;
 use broomie_core::recovery::{ConflictPolicy, MediaCategory, ScanMode};
@@ -119,10 +120,33 @@ pub enum GuiAction {
     ScanBrokenFiles,
     ToggleBrokenFile(PathBuf),
     RequestCleanBrokenFiles,
+    RequestDedupeZeroLoss {
+        action: DedupeAction,
+    },
+    SaveDiskSnapshot {
+        label: Option<String>,
+    },
+    RefreshDiskSnapshots,
+    SelectDiskSnapshot(Option<String>),
+    DiffDiskSnapshotVsLive {
+        before_id: String,
+    },
+    ExportDiskSnapshotNcdu {
+        snapshot_id: Option<String>,
+        out_path: Option<PathBuf>,
+    },
+    RequestDeleteDiskSnapshot(String),
+
+    // Cloud Storage & Browser Privacy (F02 / F14)
+    ScanCloudStorage,
+    InspectBrowserDomainStorage,
+    ToggleDomainAllowlist(String),
+    ListBrowserExtensions,
 
     // Monitor
     ToggleMonitorLive,
     RefreshMonitorNow,
+    SamplePredictiveSmart,
     SetProcessSort(ProcessSort),
 
     // Coding Agents
@@ -141,6 +165,7 @@ pub enum GuiAction {
     UninstallRadarTimer,
     ToggleSentinelService,
     AcknowledgeSentinelEvent(i64),
+    BuildSentinelLeftoverItems(i64),
     InspectSentinelAppInUninstaller(String),
     RefreshAuditLogs,
     SetAuditModeFilter(Option<String>),
@@ -154,6 +179,10 @@ pub enum GuiAction {
     ToggleUninstallKeepData,
     ToggleUninstallRemnantsOnly,
     RequestUninstallApp,
+    ScanAppFactoryReset,
+    RequestCleanFactoryResetRemnants,
+    ScanForcedUninstall(PathBuf),
+    RequestCleanForcedUninstallRemnants,
     SetOrphanConfidenceFilter(Option<RemnantConfidenceFilter>),
     ToggleOrphanEntry(String),
     RequestCleanOrphans,
@@ -259,6 +288,8 @@ pub enum GuiAction {
     SetRecoveryScanMode(ScanMode),
     ToggleRecoveryCategory(MediaCategory),
     ClearRecoveryCategories,
+    SetRecoveryAllowFailingDrive(bool),
+    RequestOverrideFailingDrive,
     StartRecoveryScan,
     SubmitRecoveryScanBackgroundJob,
     CancelRecoveryScan,

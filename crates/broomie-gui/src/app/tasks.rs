@@ -376,13 +376,17 @@ pub(super) fn build_section_commands(
         ),
         GuiSection::Cleaner => (
             TaskSlot::CleanerScan,
-            vec![CoreCommand::ScanCleaners {
-                profile: ScanProfile::Quick,
-                filter: None,
-                idle_days_override: None,
-                include_recent_projects: false,
-                sweep_days: None,
-            }],
+            vec![
+                CoreCommand::ScanCleaners {
+                    profile: ScanProfile::Quick,
+                    filter: None,
+                    idle_days_override: None,
+                    include_recent_projects: false,
+                    sweep_days: None,
+                },
+                CoreCommand::ScanCloudStorage,
+                CoreCommand::InspectBrowserDomainStorage,
+            ],
         ),
         GuiSection::DevCaches => (
             TaskSlot::DevScan,
@@ -408,7 +412,7 @@ pub(super) fn build_section_commands(
                         max_depth: Some(3),
                     },
                     CoreCommand::FindLargeOld {
-                        root,
+                        root: root.clone(),
                         filter: LargeOldFilter {
                             min_size_bytes: gui.large_min_size_mb.saturating_mul(1024 * 1024),
                             min_age_days: gui.large_age_filter.min_age_days(),
@@ -416,6 +420,11 @@ pub(super) fn build_section_commands(
                         },
                     },
                     CoreCommand::ListHiddenSpaceInsights,
+                    CoreCommand::ScanCloudStorage,
+                    CoreCommand::ListDiskSnapshots {
+                        root: Some(root),
+                        limit: 30,
+                    },
                 ],
             )
         }
@@ -426,6 +435,7 @@ pub(super) fn build_section_commands(
                 CoreCommand::ListSnapshots,
                 CoreCommand::ListRecoveryDrives,
                 CoreCommand::ListRecoverySessions { limit: 30 },
+                CoreCommand::SamplePredictiveSmart,
             ],
         ),
         GuiSection::Monitor => (
@@ -433,6 +443,7 @@ pub(super) fn build_section_commands(
             vec![
                 CoreCommand::SampleResources,
                 CoreCommand::SampleHardwareHealth,
+                CoreCommand::SamplePredictiveSmart,
                 CoreCommand::SampleProcessNetwork { top: 10 },
             ],
         ),
@@ -457,6 +468,7 @@ pub(super) fn build_section_commands(
                 CoreCommand::ScanOrphanedAppData,
                 CoreCommand::ScanOutdatedPackages,
                 CoreCommand::ListStartup,
+                CoreCommand::ListBrowserExtensions,
             ],
         ),
         GuiSection::Optimize => {

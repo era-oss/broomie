@@ -2,15 +2,17 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use broomie_analyzer::{
-    AppRemnant, AppSource, ConfigReference, InstalledApp, OrphanedAppEntry, OutdatedReport,
-    StartupEntry, collect_outdated_packages, find_app_remnants, find_orphaned_app_data,
-    is_personal_user_data_remnant, list_installed_apps, list_startup_entries,
+    AppRemnant, AppSource, BrowserExtensionInfo, ConfigReference, InstalledApp, OrphanedAppEntry,
+    OutdatedReport, StartupEntry, build_windows_reg_backup_command, collect_outdated_packages,
+    find_app_factory_reset_remnants, find_app_remnants, find_forced_uninstall_remnants,
+    find_orphaned_app_data, infer_windows_silent_uninstall_plan, is_personal_user_data_remnant,
+    list_browser_extensions, list_installed_apps, list_startup_entries,
     official_uninstaller_warning, scan_config_references, set_startup_enabled,
 };
 use broomie_cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_platform::{
-    ElevationCredential, ElevationExecOutcome, ElevationPlan, ElevationRunner, OsKind,
-    PlatformProfile, PrivilegeLevel, ProcessInspector, StandardPaths,
+    ElevationCredential, ElevationExecOutcome, ElevationPlan, ElevationRunner, ElevationTool,
+    OsKind, PlatformProfile, PrivilegeLevel, ProcessInspector, StandardPaths,
 };
 use broomie_storage::{AuditRecord, StorageDb};
 use chrono::Utc;
@@ -200,6 +202,7 @@ impl RealCoreBackend {
         let profile = self.profile.clone();
         let paths = self.paths.clone();
         let guard = self.guard.clone();
+        let elevation_runner = self.elevation_runner.clone();
         let inspector = self.inspector.clone();
         let storage = self.storage.clone();
         let cancel_bg = cancel.clone();
@@ -303,26 +306,55 @@ impl RealCoreBackend {
                     && let Some(app) = matched_app
                     && let Some(app_item) = build_app_uninstall_item(app, &profile, &paths)
                 {
+                    if mode != DeletionMode::DryRun
+                        && app.source == AppSource::WindowsUninstall
+                        && let Some(plan) = infer_windows_silent_uninstall_plan(app)
+                        && let Some(ref reg_key) = plan.reg_backup_key
+                    {
+                        backup_windows_uninstall_reg_key(&paths, app, reg_key, &cancel_bg);
+                    }
                     items.push(app_item);
                 }
 
-                let summary = guard.execute_clean_with_progress(
-                    &items,
-                    mode,
-                    false,
-                    inspector.as_ref(),
-                    storage.as_deref(),
-                    &cancel_bg,
-                    Some(&|completed, total, freed_bytes| {
-                        if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
-                            completed,
-                            total,
-                            freed_bytes,
-                        }) {
-                            tracing::trace!(%err, "clean progress event dropped");
-                        }
-                    }),
-                )?;
+                let use_windows_elevated = matched_app
+                    .is_some_and(|a| a.source == AppSource::WindowsUninstall)
+                    && items.iter().any(|i| i.requires_elevation.is_some())
+                    && (mode == DeletionMode::DryRun
+                        || profile.preferred_elevation() == Some(ElevationTool::WindowsUac));
+
+                let progress_cb = |completed: usize, total: usize, freed_bytes: u64| {
+                    if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
+                        completed,
+                        total,
+                        freed_bytes,
+                    }) {
+                        tracing::trace!(%err, "clean progress event dropped");
+                    }
+                };
+
+                let summary = if use_windows_elevated {
+                    guard.execute_clean_elevated_with_progress(
+                        &items,
+                        mode,
+                        false,
+                        &ElevationCredential::NativePrompt,
+                        elevation_runner.as_ref(),
+                        inspector.as_ref(),
+                        storage.as_deref(),
+                        &cancel_bg,
+                        Some(&progress_cb),
+                    )?
+                } else {
+                    guard.execute_clean_with_progress(
+                        &items,
+                        mode,
+                        false,
+                        inspector.as_ref(),
+                        storage.as_deref(),
+                        &cancel_bg,
+                        Some(&progress_cb),
+                    )?
+                };
                 let refs = scan_config_references(&paths.home, &tokens);
                 Ok((summary, refs, official_warning))
             },
@@ -872,6 +904,85 @@ impl RealCoreBackend {
             Err(err) => Err(err),
         }
     }
+
+    pub(super) async fn cmd_scan_app_factory_reset(
+        &self,
+        app: InstalledApp,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let paths = self.paths.clone();
+        let app_bg = app.clone();
+        let remnants =
+            tokio::task::spawn_blocking(move || find_app_factory_reset_remnants(&app_bg, &paths))
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("scan app factory reset join error: {e}"))
+                })?;
+        Self::emit(
+            &events,
+            CoreEvent::AppFactoryResetReady {
+                app: Box::new(app),
+                remnants,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_scan_forced_uninstall(
+        &self,
+        target: PathBuf,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        let target_bg = target.clone();
+        let remnants =
+            tokio::task::spawn_blocking(move || -> Result<Vec<AppRemnant>, BroomieError> {
+                let installed = list_installed_apps(&profile, &paths).unwrap_or_default();
+                Ok(find_forced_uninstall_remnants(
+                    &target_bg, &paths, &installed,
+                ))
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("scan forced uninstall join error: {e}")))??;
+        Self::emit(
+            &events,
+            CoreEvent::ForcedUninstallReady { target, remnants },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_list_browser_extensions(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let paths = self.paths.clone();
+        let extensions: Vec<BrowserExtensionInfo> =
+            tokio::task::spawn_blocking(move || list_browser_extensions(&paths))
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("list browser extensions join error: {e}"))
+                })?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::BrowserExtensionsReady(extensions)).await;
+        Ok(())
+    }
 }
 
 fn resolve_target_binary_for_package(package: UpdatePackage) -> Result<PathBuf, BroomieError> {
@@ -1172,7 +1283,130 @@ fn build_app_uninstall_item(
                 notes: Some(format!("Runs dnf remove -y {}", app.identifier)),
             })
         }
-        AppSource::WindowsUninstall => None,
+        AppSource::WindowsUninstall => Some(build_windows_uninstall_item(app, profile, paths)),
+    }
+}
+
+fn backup_windows_uninstall_reg_key(
+    paths: &StandardPaths,
+    app: &InstalledApp,
+    reg_key: &str,
+    cancel: &CancellationToken,
+) {
+    let backup_dir = paths.data_dir.join("backups").join("windows-uninstall");
+    if let Err(err) = std::fs::create_dir_all(&backup_dir) {
+        tracing::warn!(%err, dir = %backup_dir.display(), "failed to create Windows uninstall registry backup dir");
+        return;
+    }
+    let safe_id: String = app
+        .identifier
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let safe_id = if safe_id.is_empty() {
+        "app".to_string()
+    } else {
+        safe_id
+    };
+    let backup_file = backup_dir.join(format!("{safe_id}-{}.reg", Utc::now().timestamp_millis()));
+    let Some((prog, args)) = build_windows_reg_backup_command(reg_key, &backup_file) else {
+        return;
+    };
+    if let Err(err) = run_bounded_cli_command(&prog, &args, DEFAULT_CLI_TIMEOUT, None, cancel) {
+        tracing::debug!(%err, key = %reg_key, "registry export backup did not complete");
+    }
+}
+
+pub(crate) fn build_windows_uninstall_item(
+    app: &InstalledApp,
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+) -> CleanItem {
+    let needs_elev = profile.privilege == PrivilegeLevel::User;
+    let item_path = app
+        .install_path
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&app.identifier));
+
+    if let Some(plan) = infer_windows_silent_uninstall_plan(app) {
+        let is_user_local = app
+            .install_path
+            .as_ref()
+            .is_some_and(|p| p.starts_with(&paths.home))
+            && plan
+                .reg_backup_key
+                .as_deref()
+                .is_none_or(|k| k.to_ascii_uppercase().starts_with("HKCU\\"));
+
+        let arg_refs: Vec<&str> = plan.args.iter().map(String::as_str).collect();
+        let elevation = if !plan.is_uwp_msix && needs_elev && !is_user_local {
+            ElevationPlan::for_command(
+                profile,
+                &plan.program,
+                &arg_refs,
+                format!("Uninstall {} ({})", app.name, plan.framework),
+            )
+        } else {
+            None
+        };
+        let note = match plan.reg_backup_key {
+            Some(ref key) => format!(
+                "Windows {} silent uninstall (registry backup: {key})",
+                plan.framework
+            ),
+            None => format!("Windows {} silent uninstall", plan.framework),
+        };
+        return CleanItem {
+            id: format!("app.windows:{}", app.identifier),
+            cleaner_id: "uninstaller.app".to_string(),
+            label: format!("Uninstall Application: {} ({})", app.name, plan.framework),
+            path: item_path,
+            allowed_root: None,
+            size_bytes: app.estimated_size_bytes.unwrap_or(0),
+            file_count: 1,
+            category: CleanerCategory::Remnant,
+            risk: RiskLevel::Caution,
+            method: CleanMethod::CliCommand {
+                program: plan.program,
+                args: plan.args,
+            },
+            selected_by_default: false,
+            requires_elevation: elevation,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: Some(note),
+        };
+    }
+
+    CleanItem {
+        id: format!("app.windows:{}", app.identifier),
+        cleaner_id: "uninstaller.app".to_string(),
+        label: format!("Interactive Uninstall: {}", app.name),
+        path: item_path,
+        allowed_root: None,
+        size_bytes: app.estimated_size_bytes.unwrap_or(0),
+        file_count: 1,
+        category: CleanerCategory::Remnant,
+        risk: RiskLevel::Caution,
+        method: CleanMethod::CliCommand {
+            program: "control.exe".to_string(),
+            args: vec!["appwiz.cpl".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: Some(
+            "Silent uninstall plan unavailable; opens Windows Programs and Features (appwiz.cpl)"
+                .to_string(),
+        ),
     }
 }
 
@@ -1462,5 +1696,82 @@ fn execute_optimization_command(
                 dry_run: false,
             })
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use broomie_analyzer::{AppSource, InstalledApp};
+    use broomie_platform::ElevationTool;
+
+    use super::*;
+
+    fn win_user_profile() -> PlatformProfile {
+        PlatformProfile {
+            os: OsKind::Windows {
+                build: "26100".to_string(),
+            },
+            arch: "x86_64".to_string(),
+            hostname: "win-unit".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: Some("WindowsExplorer".to_string()),
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: vec![ElevationTool::WindowsUac],
+        }
+    }
+
+    #[test]
+    fn build_windows_uninstall_item_covers_msi_uwp_and_interactive_fallback() {
+        let profile = win_user_profile();
+        let paths = StandardPaths::for_home(PathBuf::from("/tmp/win-home"));
+
+        let msi_app = InstalledApp {
+            name: "Example MSI".to_string(),
+            identifier: "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}".to_string(),
+            version: Some("1.0".to_string()),
+            install_path: Some(PathBuf::from(r"C:\Program Files\Example")),
+            estimated_size_bytes: Some(1024),
+            source: AppSource::WindowsUninstall,
+        };
+        let msi_item = build_windows_uninstall_item(&msi_app, &profile, &paths);
+        assert!(msi_item.requires_elevation.is_some());
+        assert!(matches!(
+            msi_item.method,
+            CleanMethod::CliCommand { ref program, .. } if program == "msiexec.exe"
+        ));
+
+        let uwp_app = InstalledApp {
+            name: "Calculator".to_string(),
+            identifier: "Microsoft.WindowsCalculator_11.2401.0.0_x64__8wekyb3d8bbwe".to_string(),
+            version: Some("11.2401.0.0".to_string()),
+            install_path: None,
+            estimated_size_bytes: None,
+            source: AppSource::WindowsUninstall,
+        };
+        let uwp_item = build_windows_uninstall_item(&uwp_app, &profile, &paths);
+        assert!(uwp_item.requires_elevation.is_none());
+        assert!(matches!(
+            uwp_item.method,
+            CleanMethod::CliCommand { ref program, .. } if program == "powershell.exe"
+        ));
+
+        let generic_app = InstalledApp {
+            name: "Unknown Installer".to_string(),
+            identifier: "UnknownInstaller".to_string(),
+            version: None,
+            install_path: None,
+            estimated_size_bytes: None,
+            source: AppSource::WindowsUninstall,
+        };
+        let fallback_item = build_windows_uninstall_item(&generic_app, &profile, &paths);
+        assert!(matches!(
+            fallback_item.method,
+            CleanMethod::CliCommand { ref program, ref args }
+                if program == "control.exe" && args == &["appwiz.cpl"]
+        ));
     }
 }

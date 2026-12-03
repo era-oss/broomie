@@ -110,13 +110,42 @@ pub fn list_drives() -> Result<Vec<DriveEntry>, RecoveryError> {
 }
 
 #[cfg(target_os = "windows")]
-pub fn check_destination(source: &Path, dest_dir: &Path) -> DestinationCheck {
-    use std::collections::BTreeSet;
+fn resolve_volume_root(path: &Path) -> Option<String> {
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetVolumePathNameW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut vol_buf = vec![0u16; 260];
+    // SAFETY: `wide` is null-terminated and `vol_buf` has 260 `u16` capacity.
+    let ok = unsafe {
+        GetVolumePathNameW(
+            wide.as_ptr(),
+            vol_buf.as_mut_ptr(),
+            u32::try_from(vol_buf.len()).unwrap_or(260),
+        )
     };
+    if ok == 0 {
+        return None;
+    }
+    let len = vol_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(vol_buf.len());
+    let vol = String::from_utf16_lossy(&vol_buf[..len]);
+    let trimmed = vol.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn resolve_win_disk_numbers(path: &Path) -> Option<std::collections::BTreeSet<u32>> {
+    use std::collections::BTreeSet;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS;
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{DISK_EXTENT, VOLUME_DISK_EXTENTS};
 
@@ -125,74 +154,47 @@ pub fn check_destination(source: &Path, dest_dir: &Path) -> DestinationCheck {
     const _: () = assert!(std::mem::size_of::<DISK_EXTENT>() == 24);
     const _: () = assert!(std::mem::offset_of!(DISK_EXTENT, DiskNumber) == 0);
 
-    fn resolve_volume_root(path: &Path) -> Option<String> {
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        wide.push(0);
-        let mut vol_buf = vec![0u16; 260];
-        // SAFETY: `wide` is null-terminated and `vol_buf` has 260 `u16` capacity.
-        let ok = unsafe {
-            GetVolumePathNameW(
-                wide.as_ptr(),
-                vol_buf.as_mut_ptr(),
-                u32::try_from(vol_buf.len()).unwrap_or(260),
-            )
-        };
-        if ok == 0 {
-            return None;
-        }
-        let len = vol_buf
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(vol_buf.len());
-        let vol = String::from_utf16_lossy(&vol_buf[..len]);
-        let trimmed = vol.trim_end_matches('\\');
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
+    let path_str = path.to_string_lossy();
+    if let Some(disk_num) = parse_windows_physical_drive_number(&path_str) {
+        return Some(BTreeSet::from([disk_num]));
     }
 
-    fn resolve_win_disk_numbers(path: &Path) -> Option<BTreeSet<u32>> {
-        let path_str = path.to_string_lossy();
-        if let Some(disk_num) = parse_windows_physical_drive_number(&path_str) {
-            return Some(BTreeSet::from([disk_num]));
-        }
+    let vol_dev = if path_str.starts_with(r"\\.\") || path_str.starts_with(r"\\?\") {
+        path_str.trim_end_matches('\\').to_string()
+    } else {
+        let trimmed = resolve_volume_root(path)?;
+        format!(r"\\.\{trimmed}")
+    };
 
-        let vol_dev = if path_str.starts_with(r"\\.\") || path_str.starts_with(r"\\?\") {
-            path_str.trim_end_matches('\\').to_string()
-        } else {
-            let trimmed = resolve_volume_root(path)?;
-            format!(r"\\.\{trimmed}")
-        };
-
-        let file = open_readonly_device(Path::new(&vol_dev)).ok()?;
-        // 8-byte-aligned buffer (`VOLUME_DISK_EXTENTS` has align 8); 1024 bytes holds up to 42 extents.
-        let mut buf = vec![0u64; 128];
-        let buf_bytes = buf.len() * std::mem::size_of::<u64>();
-        let mut bytes_ret = 0u32;
-        // SAFETY: `file` is an open volume handle and `buf` is 8-byte aligned and `buf_bytes` long.
-        let ok = unsafe {
-            DeviceIoControl(
-                file.as_raw_handle() as _,
-                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-                std::ptr::null(),
-                0,
-                buf.as_mut_ptr().cast(),
-                u32::try_from(buf_bytes).unwrap_or(0),
-                &mut bytes_ret,
-                std::ptr::null_mut(),
-            )
-        };
-        let ret_len = (bytes_ret as usize).min(buf_bytes);
-        if ok == 0 || ret_len < std::mem::size_of::<u32>() {
-            return None;
-        }
-        // SAFETY: `buf` is a live `Vec<u64>` of `buf_bytes` bytes and `ret_len <= buf_bytes`.
-        let raw_bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), ret_len) };
-        parse_volume_disk_extents_bytes(raw_bytes)
+    let file = open_readonly_device(Path::new(&vol_dev)).ok()?;
+    // 8-byte-aligned buffer (`VOLUME_DISK_EXTENTS` has align 8); 1024 bytes holds up to 42 extents.
+    let mut buf = vec![0u64; 128];
+    let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+    let mut bytes_ret = 0u32;
+    // SAFETY: `file` is an open volume handle and `buf` is 8-byte aligned and `buf_bytes` long.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle() as _,
+            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            std::ptr::null(),
+            0,
+            buf.as_mut_ptr().cast(),
+            u32::try_from(buf_bytes).unwrap_or(0),
+            &mut bytes_ret,
+            std::ptr::null_mut(),
+        )
+    };
+    let ret_len = (bytes_ret as usize).min(buf_bytes);
+    if ok == 0 || ret_len < std::mem::size_of::<u32>() {
+        return None;
     }
+    // SAFETY: `buf` is a live `Vec<u64>` of `buf_bytes` bytes and `ret_len <= buf_bytes`.
+    let raw_bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), ret_len) };
+    parse_volume_disk_extents_bytes(raw_bytes)
+}
 
+#[cfg(target_os = "windows")]
+pub fn check_destination(source: &Path, dest_dir: &Path) -> DestinationCheck {
     let mut cur = Some(dest_dir);
     let mut existing = None;
     while let Some(p) = cur {

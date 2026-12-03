@@ -2,9 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use broomie_core::analyzer::{RemnantConfidence, StartupBackend};
+use broomie_core::analyzer::{BrowserExtensionInfo, RemnantConfidence, StartupBackend};
 use broomie_i18n::tr;
-use rune::{Cx, El, ScrollSpec, Tx, col, row, text};
+use rune::{Cx, El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, SegmentedControl, SplitPane, Switch, glyphs,
 };
@@ -53,7 +53,7 @@ pub fn render<S: GuiHost>(
     let counts_pill = neutral_badge(
         theme,
         format!(
-            "{} apps • {} orphans • {} updates • {} startup",
+            "{} apps • {} orphans • {} updates • {} startup • {} ext",
             state.installed_apps.len(),
             state.orphaned_app_data.len(),
             state
@@ -61,6 +61,7 @@ pub fn render<S: GuiHost>(
                 .as_ref()
                 .map_or(0, |r| r.packages.len()),
             state.startup_entries.len(),
+            state.browser_extensions.len(),
         ),
     );
 
@@ -98,6 +99,7 @@ pub fn render<S: GuiHost>(
         AppsSubView::Orphans => render_orphans(state, theme, dispatch),
         AppsSubView::Outdated => render_outdated(state, theme, dispatch),
         AppsSubView::Startup => render_startup(state, theme, dispatch),
+        AppsSubView::Extensions => render_extensions(state, theme, dispatch),
     };
 
     col()
@@ -327,20 +329,159 @@ fn render_uninstaller<S: GuiHost>(
                             .key("apps-remnants-only"),
                     ),
             )
-            .child(
-                Button::new(if state.uninstall_remnants_only {
-                    tr(lang, "gui.apps.remove_remnants")
-                } else {
-                    tr(lang, "gui.apps.uninstall_app")
-                })
-                .variant(ButtonVariant::Danger)
+            .child({
+                let mut action_btns = row()
+                    .w_full()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(
+                        Button::new(if state.uninstall_remnants_only {
+                            tr(lang, "gui.apps.remove_remnants")
+                        } else {
+                            tr(lang, "gui.apps.uninstall_app")
+                        })
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RequestUninstallApp);
+                        })
+                        .build(k)
+                        .key("apps-uninstall-btn"),
+                    )
+                    .child(
+                        Button::new(tr(lang, "apps.factory_reset"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ScanAppFactoryReset);
+                            })
+                            .build(k)
+                            .key("apps-factory-reset-btn"),
+                    );
+                if let Some(inst_path) = app.install_path.clone() {
+                    action_btns = action_btns.child(
+                        Button::new(tr(lang, "apps.forced_uninstall"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ScanForcedUninstall(inst_path.clone()));
+                            })
+                            .build(k)
+                            .key("apps-forced-uninstall-btn"),
+                    );
+                }
+                action_btns
+            });
+
+        if let Some((reset_app, reset_remnants)) = &state.factory_reset_preview
+            && reset_app.identifier == app.identifier
+        {
+            let reset_total: u64 = reset_remnants
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(r.size_bytes));
+            let mut fcol = col().w_full().gap(6.0);
+            if reset_remnants.is_empty() {
+                fcol = fcol.child(
+                    text("No factory-reset config/cache remnants detected.")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                );
+            } else {
+                for (ri, rem) in reset_remnants.iter().enumerate() {
+                    fcol = fcol.child(
+                        row()
+                            .key(format!("factory-reset-remnant-{ri}"))
+                            .w_full()
+                            .padding(6.0)
+                            .gap(8.0)
+                            .center_y()
+                            .radius(k.radius.xs)
+                            .fill(k.c.layer_02)
+                            .child(neutral_badge(theme, format_remnant_kind(rem.kind)))
+                            .child(el_wrap_mono(theme, rem.path.display().to_string()))
+                            .child(
+                                text(format_bytes(rem.size_bytes))
+                                    .font(k.ty.mono)
+                                    .color(k.c.text_accent),
+                            ),
+                    );
+                }
+            }
+            let clean_reset_btn = Button::new(tr(lang, "apps.sentinel_clean_leftovers"))
+                .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
+                .disabled(reset_remnants.is_empty())
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RequestUninstallApp);
+                    dispatch(s, tx, GuiAction::RequestCleanFactoryResetRemnants);
                 })
                 .build(k)
-                .key("apps-uninstall-btn"),
-            );
+                .key("apps-factory-reset-clean-btn");
+            rcol = rcol.child(section_card(
+                theme,
+                "app-factory-reset-card",
+                tr(lang, "apps.factory_reset"),
+                Some(format!(
+                    "{} remnant(s) • {}",
+                    reset_remnants.len(),
+                    format_bytes(reset_total)
+                )),
+                Some(k.c.warning.fg),
+                None,
+                vec![clean_reset_btn],
+                fcol,
+            ));
+        }
+
+        if let Some((target_path, forced_remnants)) = &state.forced_uninstall_preview {
+            let forced_total: u64 = forced_remnants
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(r.size_bytes));
+            let mut ucol = col().w_full().gap(6.0);
+            for (ri, rem) in forced_remnants.iter().enumerate() {
+                ucol = ucol.child(
+                    row()
+                        .key(format!("forced-uninstall-remnant-{ri}"))
+                        .w_full()
+                        .padding(6.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(k.radius.xs)
+                        .fill(k.c.layer_02)
+                        .child(neutral_badge(theme, format_remnant_kind(rem.kind)))
+                        .child(el_wrap_mono(theme, rem.path.display().to_string()))
+                        .child(
+                            text(format_bytes(rem.size_bytes))
+                                .font(k.ty.mono)
+                                .color(k.c.text_accent),
+                        ),
+                );
+            }
+            let clean_forced_btn = Button::new(tr(lang, "apps.sentinel_clean_leftovers"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .disabled(forced_remnants.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestCleanForcedUninstallRemnants);
+                })
+                .build(k)
+                .key("apps-forced-uninstall-clean-btn");
+            rcol = rcol.child(section_card(
+                theme,
+                "app-forced-uninstall-card",
+                tr(lang, "apps.forced_uninstall"),
+                Some(format!(
+                    "{} • {} remnant(s) ({})",
+                    target_path.display(),
+                    forced_remnants.len(),
+                    format_bytes(forced_total)
+                )),
+                Some(k.c.danger.fg),
+                None,
+                vec![clean_forced_btn],
+                ucol,
+            ));
+        }
 
         // Correlated Remnants list
         let mut rem_col = col().w_full().gap(6.0);
@@ -1008,4 +1149,207 @@ fn render_startup<S: GuiHost>(
         );
     }
     out
+}
+
+fn is_critical_extension_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "<all_urls>"
+            | "*://*/*"
+            | "http://*/*"
+            | "https://*/*"
+            | "debugger"
+            | "webRequestBlocking"
+            | "cookies"
+            | "nativeMessaging"
+    )
+}
+
+fn render_extensions<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.config.lang;
+    let exts: Vec<&BrowserExtensionInfo> = state.filtered_browser_extensions();
+    let flagged_count = exts.iter().filter(|e| !e.risk_flags.is_empty()).count();
+
+    let bar = row()
+        .key("extensions-toolbar")
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(neutral_badge(
+            theme,
+            format!("{} {}", exts.len(), tr(lang, "privacy.extensions")),
+        ))
+        .child(status_pill(
+            theme,
+            format!(
+                "{flagged_count} {}",
+                tr(lang, "privacy.extension_high_risk")
+            ),
+            if flagged_count > 0 {
+                k.c.danger.fg
+            } else {
+                k.c.success.fg
+            },
+            if flagged_count > 0 {
+                k.c.danger.bg
+            } else {
+                k.c.success.bg
+            },
+            if flagged_count > 0 {
+                k.c.danger.border
+            } else {
+                k.c.success.border
+            },
+        ))
+        .child(spacer())
+        .child(
+            Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ListBrowserExtensions);
+                })
+                .build(k)
+                .key("extensions-refresh-btn"),
+        );
+
+    if exts.is_empty() {
+        return col()
+            .w_full()
+            .min_h(0.0)
+            .gap(8.0)
+            .child(bar)
+            .child(empty_state(
+                theme,
+                "extensions-empty",
+                tr(lang, "privacy.extensions"),
+                tr(lang, "privacy.extension_high_risk"),
+            ));
+    }
+
+    let mut list_col = col().w_full().min_h(0.0).gap(6.0);
+    for (idx, ext) in exts.iter().take(60).enumerate() {
+        let has_critical = ext
+            .risk_flags
+            .iter()
+            .any(|f| is_critical_extension_flag(f.as_str()));
+        let mut badge_row = row()
+            .w_full()
+            .gap(6.0)
+            .flex_wrap()
+            .center_y()
+            .child(text(&ext.name).font(k.ty.ui_medium).color(k.c.text_base))
+            .child(neutral_badge(theme, format!("v{}", ext.version)))
+            .child(neutral_badge(
+                theme,
+                format!("{} ({})", ext.browser, ext.profile),
+            ));
+
+        if let Some(enabled) = ext.enabled {
+            badge_row = badge_row.child(neutral_badge(
+                theme,
+                if enabled {
+                    tr(lang, "gui.apps.startup_enabled")
+                } else {
+                    tr(lang, "gui.apps.startup_disabled")
+                },
+            ));
+        }
+
+        if !ext.risk_flags.is_empty() {
+            let role = if has_critical {
+                k.c.danger
+            } else {
+                k.c.warning
+            };
+            badge_row = badge_row.child(
+                status_pill(
+                    theme,
+                    tr(lang, "privacy.extension_high_risk"),
+                    role.fg,
+                    role.bg,
+                    role.border,
+                )
+                .key(format!("browser-ext-risk-{idx}")),
+            );
+            for flag in &ext.risk_flags {
+                let flag_role = if is_critical_extension_flag(flag.as_str()) {
+                    k.c.danger
+                } else {
+                    k.c.warning
+                };
+                badge_row = badge_row.child(status_pill(
+                    theme,
+                    flag,
+                    flag_role.fg,
+                    flag_role.bg,
+                    flag_role.border,
+                ));
+            }
+        }
+
+        list_col = list_col.child(
+            row()
+                .key(format!("browser-ext-row-{idx}"))
+                .role("group")
+                .label(format!(
+                    "{} ({} {}) — {} flags",
+                    ext.name,
+                    ext.browser,
+                    ext.profile,
+                    ext.risk_flags.len()
+                ))
+                .w_full()
+                .padding(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(k.c.layer_01)
+                .border(
+                    1.0,
+                    if has_critical {
+                        k.c.danger.border
+                    } else if !ext.risk_flags.is_empty() {
+                        k.c.warning.border
+                    } else {
+                        k.c.border_muted
+                    },
+                )
+                .child(
+                    col().grow(1.0).shrink().gap(4.0).child(badge_row).child(
+                        text(format!(
+                            "{} • {} • perms: {}",
+                            ext.id,
+                            ext.path.display(),
+                            if ext.permissions.is_empty() {
+                                "—".to_string()
+                            } else {
+                                ext.permissions.join(", ")
+                            }
+                        ))
+                        .font(k.ty.mono)
+                        .color(k.c.text_muted)
+                        .truncate(),
+                    ),
+                )
+                .child(
+                    text(format_bytes(ext.size_bytes))
+                        .font(k.ty.mono)
+                        .color(k.c.text_accent),
+                ),
+        );
+    }
+
+    col()
+        .w_full()
+        .min_h(0.0)
+        .gap(8.0)
+        .child(bar)
+        .child(list_col)
 }

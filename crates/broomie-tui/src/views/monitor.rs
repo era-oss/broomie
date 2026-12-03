@@ -1,5 +1,8 @@
 use broomie_core::Language;
-use broomie_core::monitor::{BatteryHealth, DiskSmartHealth, HealthGrade};
+use broomie_core::monitor::{
+    BatteryHealth, DiskSmartHealth, HealthGrade, SmartHealthGrade, SmartPredictiveReport,
+    SmartProtocol, SmartTrendDelta,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -164,7 +167,32 @@ fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             format!("{}/100 ({grade_lbl})", health.score),
             h_style,
         ));
-        if let Some(warn) = health.warnings.first() {
+        if let Some(failing) = state
+            .predictive_smart_reports
+            .iter()
+            .find(|r| r.grade == SmartHealthGrade::Failing || r.recommend_image_first)
+        {
+            let g = glyphs(state.icon_set);
+            spans.push(Span::styled("  │  ", palette.subtle_border_style()));
+            let used_w: usize = spans.iter().map(Span::width).sum();
+            let avail = (area.width as usize).saturating_sub(used_w + 1);
+            let alert = truncate_display(
+                &format!(
+                    "{} {}: {} — {}",
+                    g.warn,
+                    failing.device_id,
+                    tr(state.language, "smart.failing"),
+                    tr(state.language, "smart.image_first_cta")
+                ),
+                avail,
+            );
+            spans.push(Span::styled(
+                alert,
+                Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else if let Some(warn) = health.warnings.first() {
             let g = glyphs(state.icon_set);
             let warn_style = if health.grade == HealthGrade::Critical {
                 Style::default()
@@ -572,6 +600,120 @@ fn format_battery_line(
     ])
 }
 
+fn format_smart_grade(
+    grade: SmartHealthGrade,
+    lang: Language,
+    palette: &ThemePalette,
+) -> (&'static str, Style) {
+    match grade {
+        SmartHealthGrade::Healthy => (
+            tr(lang, "smart.healthy"),
+            Style::default()
+                .fg(palette.success)
+                .add_modifier(Modifier::BOLD),
+        ),
+        SmartHealthGrade::Warning => (
+            tr(lang, "smart.warning"),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        SmartHealthGrade::Failing => (
+            tr(lang, "smart.failing"),
+            Style::default()
+                .fg(palette.danger)
+                .add_modifier(Modifier::BOLD),
+        ),
+        SmartHealthGrade::Unknown => (tr(lang, "monitor.smart_unknown"), palette.muted_style()),
+    }
+}
+
+fn format_smart_protocol(proto: SmartProtocol) -> &'static str {
+    match proto {
+        SmartProtocol::Nvme => "NVMe",
+        SmartProtocol::Sata => "SATA",
+        SmartProtocol::Sas => "SAS",
+        SmartProtocol::Unknown => "Unknown",
+    }
+}
+
+fn format_predictive_smart_sectors(report: &SmartPredictiveReport) -> Vec<String> {
+    let mut parts = Vec::new();
+    if let Some(v) = report.reallocated_sectors {
+        parts.push(format!("Realloc:{v}"));
+    }
+    if let Some(v) = report.reported_uncorrect {
+        parts.push(format!("Uncorr:{v}"));
+    }
+    if let Some(v) = report.command_timeouts {
+        parts.push(format!("CmdTO:{v}"));
+    }
+    if let Some(v) = report.pending_sectors {
+        parts.push(format!("Pend:{v}"));
+    }
+    if let Some(v) = report.uncorrectable_sectors {
+        parts.push(format!("OffUncorr:{v}"));
+    }
+    if let Some(v) = report.nvme_available_spare {
+        parts.push(format!("Spare:{v}%"));
+    }
+    if let Some(v) = report.nvme_media_errors {
+        parts.push(format!("MediaErr:{v}"));
+    }
+    if let Some(v) = report.nvme_critical_warning
+        && v > 0
+    {
+        parts.push(format!("CritWarn:0x{v:02x}"));
+    }
+    parts
+}
+
+fn format_predictive_smart_compact_line(
+    report: &SmartPredictiveReport,
+    trend: Option<&SmartTrendDelta>,
+    lang: Language,
+    palette: &ThemePalette,
+) -> Line<'static> {
+    let (grade_lbl, grade_style) = format_smart_grade(report.grade, lang, palette);
+    let mut extra = format_predictive_smart_sectors(report);
+    if let Some(t) = report.temperature_c {
+        extra.push(format!("{t}°C"));
+    }
+    if let Some(w) = report.wear_percent {
+        extra.push(format!("{w}% {}", tr(lang, "monitor.smart_wear")));
+    }
+    let mut spans = vec![
+        Span::styled(
+            format!("{} {}: ", tr(lang, "monitor.smart_label"), report.device_id),
+            palette.muted_style(),
+        ),
+        Span::styled(format!("[{grade_lbl}]"), grade_style),
+    ];
+    if !extra.is_empty() {
+        spans.push(Span::styled(
+            format!(" {}", extra.join(" ")),
+            palette.muted_style(),
+        ));
+    }
+    if let Some(trd) = trend
+        && trd.worsening
+    {
+        spans.push(Span::styled(
+            format!(" ({})", trd.summary),
+            Style::default().fg(palette.warning),
+        ));
+    }
+    if report.recommend_image_first {
+        spans.push(Span::styled(
+            format!(" · {}", tr(lang, "smart.image_first_cta")),
+            Style::default()
+                .fg(palette.danger)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    Line::from(spans)
+}
+
 fn format_smart_disk_line(
     disk: &DiskSmartHealth,
     lang: Language,
@@ -641,6 +783,11 @@ fn render_disk_io_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         return;
     }
 
+    let pred_reports = if state.last_layout_tier.shows_inspector() {
+        state.predictive_smart_reports.as_slice()
+    } else {
+        &[]
+    };
     let smart_disks = if state.last_layout_tier.shows_inspector() {
         state
             .hardware_health
@@ -651,18 +798,26 @@ fn render_disk_io_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         &[]
     };
 
+    let mut ordered_pred: Vec<(usize, &SmartPredictiveReport)> =
+        pred_reports.iter().enumerate().collect();
+    ordered_pred.sort_by_key(|(_, r)| match r.grade {
+        SmartHealthGrade::Failing => 0u8,
+        SmartHealthGrade::Warning => 1,
+        SmartHealthGrade::Healthy => 2,
+        SmartHealthGrade::Unknown => 3,
+    });
+
+    let avail_h = inner.height as usize;
     let disk_count = state.resources.as_ref().map_or(0, |r| r.disks.len());
-    let smart_slots = if smart_disks.is_empty() {
+    let total_smart_lines = smart_disks.len() + ordered_pred.len();
+    let smart_slots = if total_smart_lines == 0 {
         0
     } else if disk_count > 0 {
-        smart_disks
-            .len()
-            .min(2)
-            .min(inner.height.saturating_sub(1) as usize)
+        total_smart_lines.min(avail_h.saturating_sub(disk_count.min(2)).max(1))
     } else {
-        smart_disks.len().min(inner.height as usize)
+        total_smart_lines.min(avail_h)
     };
-    let max_disk_rows = (inner.height as usize).saturating_sub(smart_slots);
+    let max_disk_rows = avail_h.saturating_sub(smart_slots);
     let bar_w = if inner.width < 42 { 6 } else { 10 };
 
     let mut lines: Vec<Line<'_>> = if let Some(res) = &state.resources {
@@ -716,8 +871,25 @@ fn render_disk_io_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         Vec::new()
     };
 
-    for disk in smart_disks.iter().take(smart_slots) {
+    let mut remaining_smart = smart_slots;
+    for disk in smart_disks {
+        if remaining_smart == 0 {
+            break;
+        }
         lines.push(format_smart_disk_line(disk, state.language, &palette));
+        remaining_smart -= 1;
+    }
+    for (idx, report) in ordered_pred {
+        if remaining_smart == 0 {
+            break;
+        }
+        lines.push(format_predictive_smart_compact_line(
+            report,
+            state.predictive_smart_trends.get(idx),
+            state.language,
+            &palette,
+        ));
+        remaining_smart -= 1;
     }
 
     if !lines.is_empty() {
@@ -859,7 +1031,11 @@ fn render_compact_hw_net_detail(frame: &mut Frame<'_>, area: Rect, state: &mut A
 
     // 2. Disk S.M.A.R.T. & Storage
     lines.push(Line::from(Span::styled(
-        tr(state.language, "monitor.smart_section"),
+        if !state.predictive_smart_reports.is_empty() {
+            tr(state.language, "smart.title")
+        } else {
+            tr(state.language, "monitor.smart_section")
+        },
         palette.title_style(),
     )));
     let smart_disks = state
@@ -867,7 +1043,74 @@ fn render_compact_hw_net_detail(frame: &mut Frame<'_>, area: Rect, state: &mut A
         .as_ref()
         .map(|hw| hw.smart_disks.as_slice())
         .unwrap_or(&[]);
-    if smart_disks.is_empty() {
+    if !state.predictive_smart_reports.is_empty() {
+        for (idx, report) in state.predictive_smart_reports.iter().enumerate() {
+            let (grade_lbl, grade_style) =
+                format_smart_grade(report.grade, state.language, &palette);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(
+                        "{} [{}] ",
+                        report.device_id,
+                        format_smart_protocol(report.protocol)
+                    ),
+                    Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("[{grade_lbl}]"), grade_style),
+                Span::styled(format!(" {}", report.model), palette.muted_style()),
+            ]));
+            let mut metrics = format_predictive_smart_sectors(report);
+            if let Some(temp) = report.temperature_c {
+                metrics.push(format!("{temp}°C"));
+            }
+            if let Some(wear) = report.wear_percent {
+                metrics.push(format!(
+                    "{wear}% {}",
+                    tr(state.language, "monitor.smart_wear")
+                ));
+            }
+            if !metrics.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(metrics.join(" · "), palette.muted_style()),
+                ]));
+            }
+            if let Some(trend) = state.predictive_smart_trends.get(idx) {
+                let trend_style = if trend.worsening {
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    palette.muted_style()
+                };
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(trend.summary.clone(), trend_style),
+                ]));
+            }
+            for reason in &report.reasons {
+                lines.push(Line::from(vec![
+                    Span::raw("  • "),
+                    Span::styled(reason.clone(), Style::default().fg(palette.warning)),
+                ]));
+            }
+            if report.recommend_image_first {
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        format!(
+                            "{} — {}",
+                            tr(state.language, "smart.image_first_cta"),
+                            tr(state.language, "smart.gate_blocked")
+                        ),
+                        Style::default()
+                            .fg(palette.danger)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            }
+        }
+    } else if smart_disks.is_empty() {
         lines.push(Line::from(Span::styled(
             tr(state.language, "monitor.no_smart_disks"),
             palette.muted_style(),

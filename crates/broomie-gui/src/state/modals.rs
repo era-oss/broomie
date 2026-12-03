@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use broomie_core::analyzer::DedupeAction;
 use broomie_core::cleaners::CleanItem;
 use broomie_core::monitor::ReapAction;
 use broomie_core::platform::ElevationPlan;
@@ -113,6 +114,15 @@ pub enum GuiConfirmAction {
     DeleteRecoverySession {
         session_id: String,
     },
+    DedupeZeroLoss {
+        groups: Vec<(PathBuf, Vec<PathBuf>)>,
+        action: DedupeAction,
+        dry_run: bool,
+    },
+    DeleteDiskSnapshot {
+        id: String,
+    },
+    EnableAllowFailingDriveOverride,
     ApplyUpdate,
     StopDaemon,
 }

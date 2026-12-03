@@ -5,15 +5,18 @@
 use broomie_core::Language;
 use broomie_core::monitor::{
     DiskSmartHealth, DiskStats, HardwareHealthSnapshot, ProcessSocketSummary, ResourceSnapshot,
-    SystemHealthScore, TopProcessEntry,
+    SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta, SystemHealthScore,
+    TopProcessEntry,
 };
 use broomie_i18n::tr;
 use rune::{Cx, El, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress, SegmentedControl, Switch};
 
 use crate::components::charts::sparkline_chart;
-use crate::components::inspector::{empty_state, kv_row, section_card, status_pill};
-use crate::state::{GuiAction, GuiState, ProcessSort, format_bytes, format_rate};
+use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
+use crate::state::{
+    GuiAction, GuiSection, GuiState, ProcessSort, RecoverySubTab, format_bytes, format_rate,
+};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
 
@@ -58,6 +61,16 @@ pub fn render<S: GuiHost>(
 
     if let Some(hw) = &state.hardware_health {
         root_col = root_col.child(render_hardware_health(theme, lang, hw));
+    }
+
+    if !state.predictive_smart_reports.is_empty() {
+        root_col = root_col.child(render_predictive_smart_section(
+            theme,
+            lang,
+            &state.predictive_smart_reports,
+            &state.predictive_smart_trends,
+            dispatch,
+        ));
     }
 
     if !state.process_network.is_empty() || state.resources.is_some() {
@@ -921,6 +934,206 @@ fn render_smart_disk_row(
             .font(k.ty.mono)
             .color(k.c.text_muted),
         )
+}
+
+fn render_predictive_smart_section<S: GuiHost>(
+    theme: &BroomieTheme,
+    lang: Language,
+    reports: &[SmartPredictiveReport],
+    trends: &[SmartTrendDelta],
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::SamplePredictiveSmart);
+        })
+        .build(k)
+        .key("monitor-predictive-smart-refresh-btn");
+
+    let mut cards_col = col().w_full().gap(8.0);
+    for (idx, rep) in reports.iter().enumerate() {
+        let trend = trends.get(idx);
+        let (grade_lbl, grade_role) = match rep.grade {
+            SmartHealthGrade::Healthy => (tr(lang, "smart.healthy"), k.c.success),
+            SmartHealthGrade::Warning => (tr(lang, "smart.warning"), k.c.warning),
+            SmartHealthGrade::Failing => (tr(lang, "smart.failing"), k.c.danger),
+            SmartHealthGrade::Unknown => (tr(lang, "monitor.smart_unknown"), k.c.info),
+        };
+        let proto_lbl = match rep.protocol {
+            SmartProtocol::Nvme => "NVMe",
+            SmartProtocol::Sata => "SATA",
+            SmartProtocol::Sas => "SAS",
+            SmartProtocol::Unknown => "Unknown",
+        };
+
+        let mut header_row = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(format!("{} ({})", rep.device_id, rep.model))
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base),
+            )
+            .child(neutral_badge(theme, proto_lbl))
+            .child(
+                status_pill(
+                    theme,
+                    grade_lbl,
+                    grade_role.fg,
+                    grade_role.bg,
+                    grade_role.border,
+                )
+                .key(format!("monitor-smart-grade-{idx}")),
+            );
+        if let Some(temp) = rep.temperature_c {
+            header_row = header_row.child(neutral_badge(theme, format!("{temp}°C")));
+        }
+        if let Some(wear) = rep.wear_percent {
+            header_row = header_row.child(neutral_badge(
+                theme,
+                format!("{wear}% {}", tr(lang, "monitor.smart_wear")),
+            ));
+        }
+        if let Some(tr_delta) = trend
+            && tr_delta.worsening
+        {
+            header_row = header_row.child(
+                status_pill(
+                    theme,
+                    &tr_delta.summary,
+                    k.c.danger.fg,
+                    k.c.danger.bg,
+                    k.c.danger.border,
+                )
+                .key(format!("monitor-smart-trend-{idx}")),
+            );
+        }
+
+        let mut card_col = col()
+            .key(format!("monitor-predictive-smart-card-{idx}"))
+            .w_full()
+            .padding(10.0)
+            .gap(6.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(
+                1.0,
+                if rep.grade == SmartHealthGrade::Failing {
+                    k.c.danger.border
+                } else {
+                    k.c.border_muted
+                },
+            )
+            .child(header_row);
+
+        let has_ata = rep.protocol == SmartProtocol::Sata
+            || rep.protocol == SmartProtocol::Sas
+            || rep.reallocated_sectors.is_some()
+            || rep.reported_uncorrect.is_some()
+            || rep.command_timeouts.is_some()
+            || rep.pending_sectors.is_some()
+            || rep.uncorrectable_sectors.is_some();
+        if has_ata {
+            let fmt_opt = |v: Option<u64>| v.map(|n| n.to_string()).unwrap_or_else(|| "—".into());
+            card_col = card_col.child(
+                text(format!(
+                    "ATA Backblaze Sectors — ID5 Realloc: {} • ID187 Uncorr: {} • ID188 Timeout: {} • ID197 Pending: {} • ID198 Offline: {}",
+                    fmt_opt(rep.reallocated_sectors),
+                    fmt_opt(rep.reported_uncorrect),
+                    fmt_opt(rep.command_timeouts),
+                    fmt_opt(rep.pending_sectors),
+                    fmt_opt(rep.uncorrectable_sectors),
+                ))
+                .font(k.ty.mono)
+                .color(k.c.text_muted)
+                .wrap(),
+            );
+        }
+
+        let has_nvme = rep.protocol == SmartProtocol::Nvme
+            || rep.nvme_available_spare.is_some()
+            || rep.nvme_media_errors.is_some()
+            || rep.nvme_critical_warning.is_some();
+        if has_nvme {
+            let spare = rep
+                .nvme_available_spare
+                .map(|s| format!("{s}%"))
+                .unwrap_or_else(|| "—".into());
+            let media = rep
+                .nvme_media_errors
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "—".into());
+            let crit = rep
+                .nvme_critical_warning
+                .map(|c| format!("0x{c:02x}"))
+                .unwrap_or_else(|| "—".into());
+            card_col = card_col.child(
+                text(format!(
+                    "NVMe Health — Available Spare: {spare} • Media Errors: {media} • Critical Warning: {crit}"
+                ))
+                .font(k.ty.mono)
+                .color(k.c.text_muted)
+                .wrap(),
+            );
+        }
+
+        if let Some(tr_delta) = trend
+            && !tr_delta.worsening
+        {
+            card_col = card_col.child(
+                text(&tr_delta.summary)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            );
+        }
+
+        if !rep.reasons.is_empty() {
+            card_col = card_col.child(
+                text(rep.reasons.join(" • "))
+                    .font(k.ty.small)
+                    .color(if rep.grade == SmartHealthGrade::Failing {
+                        k.c.danger.fg
+                    } else {
+                        k.c.warning.fg
+                    })
+                    .wrap(),
+            );
+        }
+
+        if rep.recommend_image_first {
+            card_col = card_col.child(
+                row().w_full().gap(8.0).center_y().child(
+                    Button::new(tr(lang, "smart.image_first_cta"))
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetRecoverySubTab(RecoverySubTab::Imaging));
+                            dispatch(s, tx, GuiAction::Navigate(GuiSection::Recovery));
+                        })
+                        .build(k)
+                        .key(format!("monitor-smart-image-first-{idx}")),
+                ),
+            );
+        }
+
+        cards_col = cards_col.child(card_col);
+    }
+
+    section_card(
+        theme,
+        "monitor-predictive-smart-section",
+        tr(lang, "smart.title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        vec![refresh_btn],
+        cards_col,
+    )
 }
 
 fn render_network_processes(

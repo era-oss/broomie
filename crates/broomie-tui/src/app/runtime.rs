@@ -564,6 +564,19 @@ pub(super) enum TaskKind {
     RecoverySessions,
     RecoverySessionLoad,
     RecoverySessionDelete,
+    CloudStorage,
+    ZeroLossDedupe,
+    SaveDiskSnapshot,
+    ListDiskSnapshots,
+    DiffDiskSnapshots,
+    DeleteDiskSnapshot,
+    ExportDiskSnapshotNcdu,
+    AppFactoryReset,
+    ForcedUninstall,
+    SentinelLeftovers,
+    BrowserDomainStorage,
+    BrowserExtensions,
+    PredictiveSmart,
 }
 
 impl TaskKind {
@@ -640,6 +653,19 @@ impl TaskKind {
             CoreCommand::ListRecoverySessions { .. } => Self::RecoverySessions,
             CoreCommand::LoadRecoverySession { .. } => Self::RecoverySessionLoad,
             CoreCommand::DeleteRecoverySession { .. } => Self::RecoverySessionDelete,
+            CoreCommand::ScanCloudStorage => Self::CloudStorage,
+            CoreCommand::DeduplicateGroupZeroLoss { .. } => Self::ZeroLossDedupe,
+            CoreCommand::SaveDiskSnapshot { .. } => Self::SaveDiskSnapshot,
+            CoreCommand::ListDiskSnapshots { .. } => Self::ListDiskSnapshots,
+            CoreCommand::DiffDiskSnapshots { .. } => Self::DiffDiskSnapshots,
+            CoreCommand::DeleteDiskSnapshot { .. } => Self::DeleteDiskSnapshot,
+            CoreCommand::ExportDiskSnapshotNcdu { .. } => Self::ExportDiskSnapshotNcdu,
+            CoreCommand::ScanAppFactoryReset { .. } => Self::AppFactoryReset,
+            CoreCommand::ScanForcedUninstall { .. } => Self::ForcedUninstall,
+            CoreCommand::BuildSentinelLeftoverItems { .. } => Self::SentinelLeftovers,
+            CoreCommand::InspectBrowserDomainStorage => Self::BrowserDomainStorage,
+            CoreCommand::ListBrowserExtensions => Self::BrowserExtensions,
+            CoreCommand::SamplePredictiveSmart => Self::PredictiveSmart,
         }
     }
 
@@ -686,6 +712,15 @@ impl TaskKind {
                 | Self::RecoveryScan
                 | Self::RecoverySessions
                 | Self::RecoverySessionLoad
+                | Self::CloudStorage
+                | Self::ListDiskSnapshots
+                | Self::DiffDiskSnapshots
+                | Self::AppFactoryReset
+                | Self::ForcedUninstall
+                | Self::SentinelLeftovers
+                | Self::BrowserDomainStorage
+                | Self::BrowserExtensions
+                | Self::PredictiveSmart
         )
     }
 
@@ -735,11 +770,24 @@ impl TaskKind {
             Self::RecoverySessions => Some(BusyOp::RecoverySessions),
             Self::RecoverySessionLoad => Some(BusyOp::RecoverySessionLoad),
             Self::RecoverySessionDelete => Some(BusyOp::RecoverySessionDelete),
+            Self::ZeroLossDedupe => Some(BusyOp::ZeroLossDedupe),
+            Self::SaveDiskSnapshot => Some(BusyOp::DiskSnapshotSave),
+            Self::DiffDiskSnapshots => Some(BusyOp::DiskSnapshotDiff),
+            Self::DeleteDiskSnapshot => Some(BusyOp::DiskSnapshotDelete),
+            Self::ExportDiskSnapshotNcdu => Some(BusyOp::DiskSnapshotExport),
+            Self::AppFactoryReset => Some(BusyOp::AppFactoryReset),
+            Self::ForcedUninstall => Some(BusyOp::ForcedUninstall),
+            Self::SentinelLeftovers => Some(BusyOp::SentinelLeftovers),
             Self::DetectPlatform
             | Self::Resources
             | Self::HardwareHealth
             | Self::ProcessNetwork
             | Self::HiddenSpaceInsights
+            | Self::CloudStorage
+            | Self::ListDiskSnapshots
+            | Self::BrowserDomainStorage
+            | Self::BrowserExtensions
+            | Self::PredictiveSmart
             | Self::ElevatedAudit
             | Self::RadarTimerStatus
             | Self::HygieneTimerStatus

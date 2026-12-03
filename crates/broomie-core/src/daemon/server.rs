@@ -310,6 +310,15 @@ pub fn is_background_job_allowed(cmd: &CoreCommand) -> bool {
             | CoreCommand::StartRecoveryScan { .. }
             | CoreCommand::CreateDiskImage { .. }
             | CoreCommand::PreviewRecoveryCandidate { .. }
+            | CoreCommand::ScanCloudStorage
+            | CoreCommand::ListDiskSnapshots { .. }
+            | CoreCommand::DiffDiskSnapshots { .. }
+            | CoreCommand::ScanAppFactoryReset { .. }
+            | CoreCommand::ScanForcedUninstall { .. }
+            | CoreCommand::BuildSentinelLeftoverItems { .. }
+            | CoreCommand::InspectBrowserDomainStorage
+            | CoreCommand::ListBrowserExtensions
+            | CoreCommand::SamplePredictiveSmart
     )
 }
 

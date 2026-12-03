@@ -696,6 +696,21 @@ fn render_sentinel_event_row<S: GuiHost>(
         );
     }
 
+    if let Some(id) = ev_id
+        && ev.remnant_count > 0
+    {
+        actions = actions.child(
+            Button::new(tr(lang, "apps.sentinel_clean_leftovers"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::BuildSentinelLeftoverItems(id));
+                })
+                .build(k)
+                .key(format!("sentinel-clean-leftovers-{idx}")),
+        );
+    }
+
     actions = actions.child(
         Button::new(tr(lang, "gui.radar.sentinel_open_apps"))
             .variant(ButtonVariant::Ghost)

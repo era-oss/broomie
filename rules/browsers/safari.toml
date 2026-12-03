@@ -1,16 +1,27 @@
 id = "browser.safari"
 name = "Safari Caches"
-description = "Safari web cache, favicon cache, and metadata caches on macOS"
+description = "Safari web cache, WebKit networking cache, favicon cache, and SafeBrowsing caches on macOS"
 category = "Browser"
 risk = "Safe"
 os = ["macos"]
-process_names = ["Safari", "com.apple.WebKit.WebContent"]
+process_names = [
+  "Safari",
+  "com.apple.WebKit.WebContent",
+  "com.apple.WebKit.Networking",
+]
 
 [[targets]]
 label = "Safari Browser Cache"
 paths = [
   "~/Library/Caches/com.apple.Safari",
   "~/Library/Caches/com.apple.Safari.SafeBrowsing",
+  "~/Library/Caches/com.apple.WebKit.Networking",
+  "~/Library/Caches/com.apple.WebKit.WebContent",
+  "~/Library/Containers/com.apple.Safari/Data/Library/Caches/com.apple.Safari",
+  "~/Library/Containers/com.apple.Safari/Data/Library/Caches/com.apple.WebKit.Networking",
   "~/Library/Safari/Favicon Cache",
+  "~/Library/Safari/Touch Icons Cache",
+  "~/Library/Safari/Template Icons",
 ]
 risk = "Safe"
+notes = "Caches and icon caches only; Safari cookies, bookmarks, history, and WebKit WebsiteData are untouched"

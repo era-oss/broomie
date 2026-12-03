@@ -1,16 +1,27 @@
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use broomie_core::analyzer::{
-    AppRemnant, ConfigReference, InstalledApp, OrphanedAppEntry, RemnantConfidence, StartupEntry,
-    official_uninstaller_warning,
+    AppRemnant, AppSource, BrowserExtensionInfo, ConfigReference, InstalledApp, OrphanedAppEntry,
+    RemnantConfidence, StartupEntry, official_uninstaller_warning,
 };
-use broomie_core::{CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode};
+use broomie_core::cleaners::{CleanItem, DomainStorageEntry};
+use broomie_core::{
+    CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, clean_item_from_remnant,
+};
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
-use crate::cli::{StartupArgs, StartupSubcommand, UninstallArgs};
-use crate::commands::{ConfirmPolicy, run_command};
+use crate::cli::{
+    ExtensionsArgs, ExtensionsSubcommand, PrivacyArgs, PrivacySubcommand, StartupArgs,
+    StartupSubcommand, UninstallArgs,
+};
+use crate::commands::scan_clean::{
+    build_dry_run_clean_summary, ensure_clean_did_not_fail_all, extract_clean_summary,
+    write_clean_human,
+};
+use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
 use crate::output::{format_bytes, pad_display, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +42,17 @@ pub struct UninstallOutput {
     pub summary: CleanSummary,
     pub official_warning: Option<String>,
     pub config_refs: Vec<ConfigReference>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemnantCleanOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<InstalledApp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<PathBuf>,
+    pub remnants: Vec<AppRemnant>,
+    #[serde(flatten)]
+    pub summary: CleanSummary,
 }
 
 pub async fn run_startup(
@@ -149,6 +171,36 @@ pub async fn run_uninstall(
             return write_json(out, &entries);
         }
         return write_orphaned_app_data_human(out, &entries);
+    }
+
+    if args.reset {
+        let app_identifier = args
+            .app
+            .ok_or_else(|| miette!("--reset requires an application name or identifier"))?;
+        return run_app_factory_reset(
+            app_identifier,
+            args.dry_run,
+            args.yes,
+            args.json,
+            backend,
+            confirm,
+            out,
+        )
+        .await;
+    }
+
+    if let Some(raw_target) = args.force {
+        let target = resolve_cwd_path(raw_target)?;
+        return run_forced_uninstall(
+            target,
+            args.dry_run,
+            args.yes,
+            args.json,
+            backend,
+            confirm,
+            out,
+        )
+        .await;
     }
 
     let Some(app_identifier) = args.app else {
@@ -468,5 +520,333 @@ fn write_orphaned_app_data_human(
         .into_diagnostic()?;
     }
 
+    Ok(())
+}
+
+async fn run_app_factory_reset(
+    app_identifier: String,
+    dry_run: bool,
+    yes: bool,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let apps_events = run_command(backend, CoreCommand::ListInstalledApps).await?;
+    let apps = apps_events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::UninstallerReady { apps, .. } => Some(apps),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit UninstallerReady event"))?;
+
+    let matched_app = apps
+        .into_iter()
+        .find(|a| {
+            a.identifier.eq_ignore_ascii_case(&app_identifier)
+                || a.name.eq_ignore_ascii_case(&app_identifier)
+        })
+        .unwrap_or_else(|| InstalledApp {
+            name: app_identifier.clone(),
+            identifier: app_identifier,
+            version: None,
+            install_path: None,
+            estimated_size_bytes: None,
+            source: AppSource::Other,
+        });
+
+    let reset_events = run_command(
+        backend,
+        CoreCommand::ScanAppFactoryReset {
+            app: Box::new(matched_app),
+        },
+    )
+    .await?;
+    let (app, remnants) = reset_events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::AppFactoryResetReady { app, remnants } => Some((*app, remnants)),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit AppFactoryResetReady event"))?;
+
+    let scope = format!("factory-reset '{}' remnants", app.name);
+    let summary = execute_remnant_trash(&remnants, dry_run, yes, &scope, backend, confirm).await?;
+
+    if json {
+        write_json(
+            out,
+            &RemnantCleanOutput {
+                app: Some(app),
+                target: None,
+                remnants,
+                summary: summary.clone(),
+            },
+        )?;
+    } else {
+        writeln!(
+            out,
+            "App Factory Reset: {} (remnants: {})",
+            app.name,
+            remnants.len()
+        )
+        .into_diagnostic()?;
+        write_remnant_preview_human(out, &remnants)?;
+        writeln!(out).into_diagnostic()?;
+        write_clean_human(out, &summary)?;
+    }
+
+    ensure_clean_did_not_fail_all(&summary)
+}
+
+async fn run_forced_uninstall(
+    target: PathBuf,
+    dry_run: bool,
+    yes: bool,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let forced_events = run_command(
+        backend,
+        CoreCommand::ScanForcedUninstall {
+            target: target.clone(),
+        },
+    )
+    .await?;
+    let (resolved_target, remnants) = forced_events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::ForcedUninstallReady { target, remnants } => Some((target, remnants)),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit ForcedUninstallReady event"))?;
+
+    let scope = format!("force-uninstall '{}'", resolved_target.display());
+    let summary = execute_remnant_trash(&remnants, dry_run, yes, &scope, backend, confirm).await?;
+
+    if json {
+        write_json(
+            out,
+            &RemnantCleanOutput {
+                app: None,
+                target: Some(resolved_target),
+                remnants,
+                summary: summary.clone(),
+            },
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Forced Uninstall: {} (targets: {})",
+            resolved_target.display(),
+            remnants.len()
+        )
+        .into_diagnostic()?;
+        write_remnant_preview_human(out, &remnants)?;
+        writeln!(out).into_diagnostic()?;
+        write_clean_human(out, &summary)?;
+    }
+
+    ensure_clean_did_not_fail_all(&summary)
+}
+
+async fn execute_remnant_trash(
+    remnants: &[AppRemnant],
+    dry_run: bool,
+    yes: bool,
+    scope: &str,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+) -> miette::Result<CleanSummary> {
+    let items: Vec<CleanItem> = remnants.iter().map(clean_item_from_remnant).collect();
+    if !dry_run && !yes && !items.is_empty() {
+        let total_bytes: u64 = items
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        let prompt = format!(
+            "Proceed to {scope} — move {} item(s) ({}) to Trash?",
+            items.len(),
+            format_bytes(total_bytes)
+        );
+        if !confirm.confirm_destructive(&prompt, DeletionMode::Trash)? {
+            return Err(miette!("{scope} aborted by user"));
+        }
+    }
+
+    if dry_run {
+        return Ok(build_dry_run_clean_summary(items));
+    }
+
+    let clean_events = run_command(
+        backend,
+        CoreCommand::CleanItems {
+            items,
+            mode: DeletionMode::Trash,
+            allow_active: false,
+        },
+    )
+    .await?;
+    extract_clean_summary(clean_events)
+}
+
+fn write_remnant_preview_human(out: &mut dyn Write, remnants: &[AppRemnant]) -> miette::Result<()> {
+    if remnants.is_empty() {
+        writeln!(out, "(no matching remnants found)").into_diagnostic()?;
+        return Ok(());
+    }
+    writeln!(out, "{:<20} {:<12} {:>10}  PATH", "APP", "KIND", "SIZE").into_diagnostic()?;
+    for rem in remnants {
+        writeln!(
+            out,
+            "{} {:<12} {:>10}  {}",
+            pad_display(&rem.app_name, 20),
+            format!("{:?}", rem.kind),
+            format_bytes(rem.size_bytes),
+            rem.path.display()
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
+}
+
+/// Runs `broomie privacy <domains>`.
+pub async fn run_privacy(
+    args: PrivacyArgs,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    match args.command {
+        PrivacySubcommand::Domains { json } => {
+            let events = run_command(backend, CoreCommand::InspectBrowserDomainStorage).await?;
+            let entries = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::BrowserDomainStorageReady(list) => Some(list),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit BrowserDomainStorageReady event"))?;
+
+            if json {
+                return write_json(out, &entries);
+            }
+            write_privacy_domains_human(out, &entries)
+        }
+    }
+}
+
+fn write_privacy_domains_human(
+    out: &mut dyn Write,
+    entries: &[DomainStorageEntry],
+) -> miette::Result<()> {
+    writeln!(out, "Browser Domain Storage ({} domain(s))", entries.len()).into_diagnostic()?;
+    if entries.is_empty() {
+        writeln!(out, "(no browser domain storage found)").into_diagnostic()?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "{:<28} {:<20} {:>8} {:>12} {:<12} SUGGESTED LOGIN",
+        "DOMAIN", "BROWSERS", "COOKIES", "STORAGE", "ALLOWLISTED"
+    )
+    .into_diagnostic()?;
+    for entry in entries {
+        let browsers = if entry.browsers.is_empty() {
+            "-".to_string()
+        } else {
+            entry.browsers.join(", ")
+        };
+        writeln!(
+            out,
+            "{} {} {:>8} {:>12} {:<12} {}",
+            pad_display(&entry.domain, 28),
+            pad_display(&browsers, 20),
+            entry.cookie_count,
+            format_bytes(entry.total_bytes),
+            if entry.is_allowlisted { "yes" } else { "no" },
+            if entry.is_suggested_login {
+                "yes"
+            } else {
+                "no"
+            }
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
+}
+
+/// Runs `broomie extensions <list>`.
+pub async fn run_extensions(
+    args: ExtensionsArgs,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    match args.command {
+        ExtensionsSubcommand::List { json } => {
+            let events = run_command(backend, CoreCommand::ListBrowserExtensions).await?;
+            let extensions = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::BrowserExtensionsReady(list) => Some(list),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit BrowserExtensionsReady event"))?;
+
+            if json {
+                return write_json(out, &extensions);
+            }
+            write_extensions_human(out, &extensions)
+        }
+    }
+}
+
+fn write_extensions_human(
+    out: &mut dyn Write,
+    extensions: &[BrowserExtensionInfo],
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Browser Extensions ({} extension(s))",
+        extensions.len()
+    )
+    .into_diagnostic()?;
+    if extensions.is_empty() {
+        writeln!(out, "(no browser extensions detected)").into_diagnostic()?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "{:<10} {:<16} {:<28} {:<12} {:>10} {:<9} HIGH-RISK FLAGS",
+        "BROWSER", "PROFILE", "NAME", "VERSION", "SIZE", "STATE"
+    )
+    .into_diagnostic()?;
+    for ext in extensions {
+        let state = match ext.enabled {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "unknown",
+        };
+        let flags = if ext.risk_flags.is_empty() {
+            "-".to_string()
+        } else {
+            ext.risk_flags.join(", ")
+        };
+        writeln!(
+            out,
+            "{} {} {} {} {:>10} {:<9} {}",
+            pad_display(&ext.browser, 10),
+            pad_display(&ext.profile, 16),
+            pad_display(&ext.name, 28),
+            pad_display(&ext.version, 12),
+            format_bytes(ext.size_bytes),
+            state,
+            flags
+        )
+        .into_diagnostic()?;
+    }
     Ok(())
 }

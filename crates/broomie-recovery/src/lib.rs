@@ -29,7 +29,8 @@ use tokio_util::sync::CancellationToken;
 
 pub use carver::export_candidates;
 pub use drives::{
-    check_destination, inspect_source, list_drives, open_source_readonly, read_sector_hex,
+    check_destination, enforce_smart_recovery_gate, evaluate_smartctl_json_status, inspect_source,
+    list_drives, open_source_readonly, probe_source_smart_status, read_sector_hex,
 };
 pub use io_engine::{
     MemorySource, ReadAt, ResilientReader, SourceFile, SourceReader, create_disk_image,
@@ -53,7 +54,8 @@ use drives::detect_encryption_from_header;
 use fs_meta::{FilesystemKind, finalize_metadata_candidates, scan_filesystem_metadata};
 
 /// Runs a full Tier 3 (filesystem metadata undelete) + Tier 4 (unused-space or full-raw carving)
-/// recovery scan over `config.source_path`.
+/// recovery scan over `config.source_path`, enforcing the mandatory S.M.A.R.T. safety gate on
+/// physical volumes (`allow_failing_drive = false`).
 pub fn scan_source<P, C>(
     config: &RecoveryScanConfig,
     cancel: &CancellationToken,
@@ -64,6 +66,27 @@ where
     P: FnMut(RecoveryScanProgress),
     C: FnMut(&RecoveryCandidate),
 {
+    scan_source_with_smart_override(config, false, cancel, on_progress, on_candidate)
+}
+
+/// Runs a full Tier 3 + Tier 4 recovery scan over `config.source_path`, enforcing the mandatory
+/// S.M.A.R.T. safety gate on physical volumes unless `allow_failing_drive` is `true`.
+pub fn scan_source_with_smart_override<P, C>(
+    config: &RecoveryScanConfig,
+    allow_failing_drive: bool,
+    cancel: &CancellationToken,
+    on_progress: P,
+    on_candidate: C,
+) -> Result<RecoveryScanSummary, RecoveryError>
+where
+    P: FnMut(RecoveryScanProgress),
+    C: FnMut(&RecoveryCandidate),
+{
+    if config.source_kind == RecoverySourceKind::Volume {
+        let smart_status = probe_source_smart_status(&config.source_path);
+        enforce_smart_recovery_gate(&config.source_path, &smart_status, allow_failing_drive)?;
+    }
+
     let source = SourceFile::open(&config.source_path)?;
     let sector_size = source.sector_size();
 

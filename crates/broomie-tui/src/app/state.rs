@@ -3,19 +3,23 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use broomie_core::analyzer::{
-    AppRemnant, BadExtensionEntry, BrokenFileEntry, BrokenFilesReport, ConfigReference,
-    DiskTreeNode, DuplicateGroup, DuplicateReport, HiddenSpaceInsight, HygieneScanReport,
-    InstalledApp, LargeFileEntry, MediaDuplicateGroup, MediaDuplicateReport, MediaItem, MediaKind,
-    NestedBarRow, OrphanedAppEntry, OutdatedReport, StartupEntry, build_nested_bar_rows,
+    AppRemnant, BadExtensionEntry, BrokenFileEntry, BrokenFilesReport, BrowserExtensionInfo,
+    ConfigReference, DedupeAction, DiskSnapshotDiff, DiskTreeNode, DuplicateGroup, DuplicateReport,
+    HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry, MediaDuplicateGroup,
+    MediaDuplicateReport, MediaItem, MediaKind, NestedBarRow, OrphanedAppEntry, OutdatedReport,
+    StartupEntry, ZeroLossDedupeReport, build_nested_bar_rows,
 };
 use broomie_core::cleaners::dev::docker::{
     DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
 };
-use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+use broomie_core::cleaners::{
+    CleanItem, CleanMethod, CleanerCategory, CloudStorageSummary, DomainStorageEntry, RiskLevel,
+};
 use broomie_core::monitor::{
     AgentNode, AgentTreeSnapshot, HardwareHealthSnapshot, JunkReport, ProcessSocketSummary,
-    ReapAction, ReapReport, ResourceSnapshot, SentinelStatus, SystemHealthScore, TimerStatus,
-    TopProcessEntry, compute_health_score_with_hardware,
+    ReapAction, ReapReport, ResourceSnapshot, SentinelStatus, SmartPredictiveReport,
+    SmartTrendDelta, SystemHealthScore, TimerStatus, TopProcessEntry,
+    compute_health_score_with_hardware,
 };
 use broomie_core::platform::{ElevationPlan, ElevationTool, PlatformProfile, StandardPaths};
 use broomie_core::recovery::{
@@ -25,7 +29,7 @@ use broomie_core::recovery::{
     VirtualTreeNode,
 };
 use broomie_core::storage::{
-    AuditRecord, DirGrowthRecord, ProcessWriteSummary, SentinelEventRecord,
+    AuditRecord, DirGrowthRecord, DiskSnapshotSummary, ProcessWriteSummary, SentinelEventRecord,
 };
 use broomie_core::{
     AutoStartStatus, BackendMode, BackendRuntimeInfo, BroomieConfig, CleanSummary, CoreCommand,
@@ -174,7 +178,7 @@ pub struct StatusBanner {
 }
 
 /// Confirmed action pending user approval inside [`ConfirmModal`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum ConfirmAction {
     CleanSelected,
     CleanLargeFiles,
@@ -213,7 +217,167 @@ pub enum ConfirmAction {
         source_path: PathBuf,
         dest_img_path: PathBuf,
     },
+    RecoveryOverrideFailingDrive {
+        source_path: PathBuf,
+    },
+    DeduplicateZeroLoss {
+        keep: PathBuf,
+        targets: Vec<PathBuf>,
+        action: DedupeAction,
+    },
+    CleanFactoryResetItems {
+        app_name: String,
+        items: Vec<CleanItem>,
+    },
+    CleanForcedUninstallItems {
+        target: PathBuf,
+        items: Vec<CleanItem>,
+    },
+    CleanSentinelLeftovers {
+        event_id: i64,
+        items: Vec<CleanItem>,
+    },
 }
+
+fn clean_items_eq(a: &[CleanItem], b: &[CleanItem]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.id == y.id && x.path == y.path && x.size_bytes == y.size_bytes)
+}
+
+impl PartialEq for ConfirmAction {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::CleanSelected, Self::CleanSelected)
+            | (Self::CleanLargeFiles, Self::CleanLargeFiles)
+            | (Self::CleanDuplicatesAndHygiene, Self::CleanDuplicatesAndHygiene)
+            | (Self::ApplySmartCareSafe, Self::ApplySmartCareSafe)
+            | (Self::ApplyUpdate, Self::ApplyUpdate) => true,
+            (Self::ReapAgent(a), Self::ReapAgent(b)) => a == b,
+            (
+                Self::UninstallApp {
+                    identifier: ia,
+                    remnants_only: ra,
+                },
+                Self::UninstallApp {
+                    identifier: ib,
+                    remnants_only: rb,
+                },
+            ) => ia == ib && ra == rb,
+            (Self::ApplyOptimization(a), Self::ApplyOptimization(b)) => a == b,
+            (
+                Self::RecoveryUndoSession {
+                    session_id: sa,
+                    item_ids: ia,
+                },
+                Self::RecoveryUndoSession {
+                    session_id: sb,
+                    item_ids: ib,
+                },
+            ) => sa == sb && ia == ib,
+            (
+                Self::RecoveryRestoreTrash {
+                    item_ids: ia,
+                    dest_dir: da,
+                },
+                Self::RecoveryRestoreTrash {
+                    item_ids: ib,
+                    dest_dir: db,
+                },
+            ) => ia == ib && da == db,
+            (
+                Self::RecoveryRestoreSnapshot {
+                    snapshot_id: sa,
+                    rel_paths: ra,
+                    dest_dir: da,
+                },
+                Self::RecoveryRestoreSnapshot {
+                    snapshot_id: sb,
+                    rel_paths: rb,
+                    dest_dir: db,
+                },
+            ) => sa == sb && ra == rb && da == db,
+            (
+                Self::RecoveryExport {
+                    session_id: sa,
+                    candidate_ids: ca,
+                    dest_dir: da,
+                    allow_unknown_destination: ua,
+                },
+                Self::RecoveryExport {
+                    session_id: sb,
+                    candidate_ids: cb,
+                    dest_dir: db,
+                    allow_unknown_destination: ub,
+                },
+            ) => sa == sb && ca == cb && da == db && ua == ub,
+            (
+                Self::RecoveryDeleteSession { session_id: a },
+                Self::RecoveryDeleteSession { session_id: b },
+            ) => a == b,
+            (
+                Self::RecoveryCreateImage {
+                    source_path: sa,
+                    dest_img_path: da,
+                },
+                Self::RecoveryCreateImage {
+                    source_path: sb,
+                    dest_img_path: db,
+                },
+            ) => sa == sb && da == db,
+            (
+                Self::RecoveryOverrideFailingDrive { source_path: a },
+                Self::RecoveryOverrideFailingDrive { source_path: b },
+            ) => a == b,
+            (
+                Self::DeduplicateZeroLoss {
+                    keep: ka,
+                    targets: ta,
+                    action: aa,
+                },
+                Self::DeduplicateZeroLoss {
+                    keep: kb,
+                    targets: tb,
+                    action: ab,
+                },
+            ) => ka == kb && ta == tb && aa == ab,
+            (
+                Self::CleanFactoryResetItems {
+                    app_name: na,
+                    items: ia,
+                },
+                Self::CleanFactoryResetItems {
+                    app_name: nb,
+                    items: ib,
+                },
+            ) => na == nb && clean_items_eq(ia, ib),
+            (
+                Self::CleanForcedUninstallItems {
+                    target: ta,
+                    items: ia,
+                },
+                Self::CleanForcedUninstallItems {
+                    target: tb,
+                    items: ib,
+                },
+            ) => ta == tb && clean_items_eq(ia, ib),
+            (
+                Self::CleanSentinelLeftovers {
+                    event_id: ea,
+                    items: ia,
+                },
+                Self::CleanSentinelLeftovers {
+                    event_id: eb,
+                    items: ib,
+                },
+            ) => ea == eb && clean_items_eq(ia, ib),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ConfirmAction {}
 
 /// Flattened visual row in `4: Disk -> Duplicates`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -630,6 +794,30 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             hint: "",
             action: Action::ToggleAutoStart,
         },
+        PaletteCommand {
+            id: "disk.snapshot_save",
+            label: tr(lang, "snapshot.save"),
+            hint: "n",
+            action: Action::SaveDiskSnapshot,
+        },
+        PaletteCommand {
+            id: "disk.snapshot_list",
+            label: tr(lang, "snapshot.list"),
+            hint: "",
+            action: Action::ListDiskSnapshots,
+        },
+        PaletteCommand {
+            id: "disk.snapshot_diff",
+            label: tr(lang, "snapshot.diff"),
+            hint: "D",
+            action: Action::DiffDiskSnapshots,
+        },
+        PaletteCommand {
+            id: "disk.snapshot_export",
+            label: tr(lang, "snapshot.export_ncdu"),
+            hint: "E",
+            action: Action::ExportDiskSnapshotNcdu,
+        },
     ]
 }
 
@@ -647,6 +835,7 @@ pub enum RadarSubView {
     Writers,
     Growth,
     Audit,
+    Sentinel,
 }
 
 /// Active subview within Tab `[8] Tools`.
@@ -695,6 +884,11 @@ pub(super) enum BusyOp {
     DiskDuplicates,
     DiskMediaDuplicates,
     DiskBrokenFiles,
+    ZeroLossDedupe,
+    DiskSnapshotSave,
+    DiskSnapshotDiff,
+    DiskSnapshotDelete,
+    DiskSnapshotExport,
     AgentsScan,
     Snapshot,
     JunkReport,
@@ -706,9 +900,12 @@ pub(super) enum BusyOp {
     ToolsOrphans,
     ToolsOutdated,
     ToolsStartup,
+    AppFactoryReset,
+    ForcedUninstall,
     SentinelStatus,
     SentinelService,
     SentinelEvents,
+    SentinelLeftovers,
     AutoStartStatus,
     AutoStartSet,
     Optimizations,
@@ -765,6 +962,8 @@ pub struct AppState {
 
     pub resources: Option<ResourceSnapshot>,
     pub hardware_health: Option<HardwareHealthSnapshot>,
+    pub predictive_smart_reports: Vec<SmartPredictiveReport>,
+    pub predictive_smart_trends: Vec<SmartTrendDelta>,
     pub process_network: Vec<ProcessSocketSummary>,
     pub cpu_history: Vec<u64>,
     pub net_rx_history: Vec<u64>,
@@ -779,6 +978,9 @@ pub struct AppState {
     pub last_reap_report: Option<ReapReport>,
 
     pub scan_summary: Option<ScanSummary>,
+    pub cloud_storage: Option<CloudStorageSummary>,
+    pub browser_domains: Vec<DomainStorageEntry>,
+    pub browser_extensions: Vec<BrowserExtensionInfo>,
     pub smart_care_report: Option<SmartCareReport>,
     pub last_smart_care_result: Option<SmartCareApplyResult>,
     pub selected_item_ids: HashSet<String>,
@@ -810,6 +1012,11 @@ pub struct AppState {
     pub media_selected: BTreeSet<PathBuf>,
     pub media_cursor: usize,
     pub collapsed_media_groups: HashSet<String>,
+    pub last_zero_loss_dedupe: Option<ZeroLossDedupeReport>,
+    pub disk_snapshots: Vec<DiskSnapshotSummary>,
+    pub disk_snapshot_diff: Option<DiskSnapshotDiff>,
+    pub disk_snapshot_selected: usize,
+    pub last_disk_snapshot_export: Option<(PathBuf, u64)>,
 
     pub junk_report: Option<JunkReport>,
     pub audit_logs: Vec<AuditRecord>,
@@ -861,6 +1068,7 @@ pub struct AppState {
     pub radar_writers_table_state: TableState,
     pub radar_growth_table_state: TableState,
     pub radar_audit_table_state: TableState,
+    pub radar_sentinel_table_state: TableState,
     pub tools_apps_table_state: TableState,
     pub tools_startup_table_state: TableState,
     pub tools_optimize_list_state: ListState,
@@ -884,6 +1092,8 @@ pub struct AppState {
     pub recovery_drives: Vec<DriveEntry>,
     pub recovery_drive_selected: usize,
     pub recovery_inspection: Option<DriveInspection>,
+    pub recovery_allow_failing_drive: bool,
+    pub recovery_blocked_drive_reason: Option<(PathBuf, String)>,
     pub recovery_scan_mode: ScanMode,
     pub recovery_scan_session_id: Option<String>,
     pub recovery_scan_source_path: Option<PathBuf>,
@@ -965,6 +1175,8 @@ impl AppState {
             help_max_scroll: None,
             resources: None,
             hardware_health: None,
+            predictive_smart_reports: Vec::new(),
+            predictive_smart_trends: Vec::new(),
             process_network: Vec::new(),
             cpu_history: Vec::new(),
             net_rx_history: Vec::new(),
@@ -977,6 +1189,9 @@ impl AppState {
             seen_agent_paths: HashSet::new(),
             last_reap_report: None,
             scan_summary: None,
+            cloud_storage: None,
+            browser_domains: Vec::new(),
+            browser_extensions: Vec::new(),
             smart_care_report: None,
             last_smart_care_result: None,
             selected_item_ids: HashSet::new(),
@@ -1007,6 +1222,11 @@ impl AppState {
             media_selected: BTreeSet::new(),
             media_cursor: 0,
             collapsed_media_groups: HashSet::new(),
+            last_zero_loss_dedupe: None,
+            disk_snapshots: Vec::new(),
+            disk_snapshot_diff: None,
+            disk_snapshot_selected: 0,
+            last_disk_snapshot_export: None,
             junk_report: None,
             audit_logs: Vec::new(),
             radar_timer: None,
@@ -1053,6 +1273,7 @@ impl AppState {
             radar_writers_table_state: TableState::default(),
             radar_growth_table_state: TableState::default(),
             radar_audit_table_state: TableState::default(),
+            radar_sentinel_table_state: TableState::default(),
             tools_apps_table_state: TableState::default(),
             tools_startup_table_state: TableState::default(),
             tools_optimize_list_state: ListState::default(),
@@ -1075,6 +1296,8 @@ impl AppState {
             recovery_drives: Vec::new(),
             recovery_drive_selected: 0,
             recovery_inspection: None,
+            recovery_allow_failing_drive: false,
+            recovery_blocked_drive_reason: None,
             recovery_scan_mode: ScanMode::UnusedOnly,
             recovery_scan_session_id: None,
             recovery_scan_source_path: None,
@@ -1879,6 +2102,19 @@ impl AppState {
             .collect()
     }
 
+    pub fn filtered_sentinel_events(&self) -> Vec<&SentinelEventRecord> {
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        self.sentinel_events
+            .iter()
+            .filter(|ev| {
+                needle.is_empty()
+                    || ev.app_name.to_ascii_lowercase().contains(&needle)
+                    || ev.trigger_path.to_ascii_lowercase().contains(&needle)
+                    || ev.event_kind.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
     pub fn filtered_installed_apps(&self) -> Vec<&InstalledApp> {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
         self.installed_apps
@@ -2124,8 +2360,11 @@ impl AppState {
             RadarSubView::Writers => self.filtered_writers().len(),
             RadarSubView::Growth => self.filtered_growth().len(),
             RadarSubView::Audit => self.filtered_audit_logs().len(),
+            RadarSubView::Sentinel => self.filtered_sentinel_events().len(),
         };
         self.radar_selected = clamp_index(self.radar_selected, radar_len);
+        self.disk_snapshot_selected =
+            clamp_index(self.disk_snapshot_selected, self.disk_snapshots.len());
         let tools_len = match self.tools_subview {
             ToolsSubView::Apps => self.filtered_installed_apps().len(),
             ToolsSubView::Startup => self.filtered_startup_entries().len(),

@@ -4926,3 +4926,269 @@ fn agent_cache_and_treemap_memoization_work_across_repeated_queries() {
     let _r3 = state.disk_treemap_rects(800.0, 220.0, 14);
     assert_eq!(state.treemap_cache_stats(), (1, 2));
 }
+
+#[tokio::test]
+async fn v0_3_0_adapter_commands_and_events_headless_integration() {
+    use broomie_core::analyzer::{DedupeAction, InstalledApp};
+    use broomie_core::monitor::SmartHealthGrade;
+    use broomie_core::recovery::{MediaCategory, ScanMode};
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+
+    // allow_failing_drive must default to false
+    assert!(!state.recovery.allow_failing_drive);
+
+    // Cleaner refresh populates cloud_storage & browser_domains
+    adapter
+        .refresh_section(&mut state, GuiSection::Cleaner)
+        .await
+        .expect("refresh cleaner");
+    assert!(state.cloud_storage.is_some());
+    assert!(!state.browser_domains.is_empty());
+
+    // Disk refresh populates disk_snapshots & cloud_storage
+    adapter
+        .refresh_section(&mut state, GuiSection::Disk)
+        .await
+        .expect("refresh disk");
+    assert!(!state.disk_snapshots.is_empty());
+
+    // Monitor refresh populates predictive_smart_reports & trends
+    adapter
+        .refresh_section(&mut state, GuiSection::Monitor)
+        .await
+        .expect("refresh monitor");
+    assert_eq!(state.predictive_smart_reports.len(), 2);
+    assert_eq!(state.predictive_smart_trends.len(), 2);
+    assert!(state.predictive_smart_trends[1].worsening);
+
+    // AppsStartup refresh populates browser_extensions
+    adapter
+        .refresh_section(&mut state, GuiSection::AppsStartup)
+        .await
+        .expect("refresh apps");
+    assert_eq!(state.browser_extensions.len(), 2);
+
+    // Recovery refresh populates predictive_smart_reports and keeps allow_failing_drive false
+    adapter
+        .refresh_section(&mut state, GuiSection::Recovery)
+        .await
+        .expect("refresh recovery");
+    assert!(!state.recovery.allow_failing_drive);
+    assert_eq!(state.predictive_smart_reports.len(), 2);
+
+    // Matching smart report works on partition device path and ignores .img files
+    state.recovery.selected_source_path = Some(PathBuf::from("/dev/sda1"));
+    let (matched_rep, matched_trend) = state
+        .recovery
+        .matching_smart_report(
+            &state.predictive_smart_reports,
+            &state.predictive_smart_trends,
+        )
+        .expect("should match /dev/sda for /dev/sda1");
+    assert_eq!(matched_rep.grade, SmartHealthGrade::Warning);
+    assert!(matched_trend.is_some_and(|t| t.worsening));
+
+    state.recovery.selected_source_path = Some(PathBuf::from("/tmp/backup.img"));
+    assert!(
+        state
+            .recovery
+            .matching_smart_report(
+                &state.predictive_smart_reports,
+                &state.predictive_smart_trends
+            )
+            .is_none()
+    );
+
+    // F01: DeduplicateGroupZeroLoss -> ZeroLossDedupeCompleted
+    let home = adapter.backend().paths().home;
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::DeduplicateGroupZeroLoss {
+                keep: home.join("keep.bin"),
+                targets: vec![home.join("dup.bin")],
+                action: DedupeAction::Reflink,
+                dry_run: true,
+            },
+        )
+        .await
+        .expect("zero-loss dedupe");
+    let dedupe_rep = state
+        .last_zero_loss_dedupe
+        .as_ref()
+        .expect("ZeroLossDedupeCompleted");
+    assert_eq!(dedupe_rep.succeeded_count, 1);
+    assert_eq!(dedupe_rep.action, DedupeAction::Reflink);
+
+    // F04: DiskSnapshot* commands
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::SaveDiskSnapshot {
+                root: home.clone(),
+                label: Some("TestSnap".to_string()),
+                max_depth: Some(2),
+            },
+        )
+        .await
+        .expect("save disk snapshot");
+    let saved_id = state.disk_snapshots[0].id.clone();
+
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::DiffDiskSnapshots {
+                before_id: saved_id.clone(),
+                after_id: None,
+                root: Some(home.clone()),
+                max_entries: 10,
+            },
+        )
+        .await
+        .expect("diff disk snapshots");
+    assert!(state.disk_snapshot_diff.is_some());
+
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::ExportDiskSnapshotNcdu {
+                snapshot_id: Some(saved_id.clone()),
+                root: None,
+                out_path: home.join("snap.ncdu.json"),
+            },
+        )
+        .await
+        .expect("export ncdu");
+    assert!(
+        state
+            .last_disk_snapshot_export
+            .as_ref()
+            .is_some_and(|(_, bytes)| *bytes > 0)
+    );
+
+    let before_count = state.disk_snapshots.len();
+    adapter
+        .dispatch_command(&mut state, CoreCommand::DeleteDiskSnapshot { id: saved_id })
+        .await
+        .expect("delete disk snapshot");
+    assert_eq!(state.disk_snapshots.len(), before_count - 1);
+
+    // F09: ScanAppFactoryReset, ScanForcedUninstall, BuildSentinelLeftoverItems
+    let app: InstalledApp = state.installed_apps[0].clone();
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::ScanAppFactoryReset { app: Box::new(app) },
+        )
+        .await
+        .expect("scan app factory reset");
+    assert!(
+        state
+            .factory_reset_preview
+            .as_ref()
+            .is_some_and(|(_, r)| !r.is_empty())
+    );
+    assert!(!state.factory_reset_clean_items().is_empty());
+
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::ScanForcedUninstall {
+                target: home.join("Applications/OldApp.app"),
+            },
+        )
+        .await
+        .expect("scan forced uninstall");
+    assert!(
+        state
+            .forced_uninstall_preview
+            .as_ref()
+            .is_some_and(|(_, r)| !r.is_empty())
+    );
+
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::BuildSentinelLeftoverItems { event_id: 1 },
+        )
+        .await
+        .expect("build sentinel leftover items");
+    assert!(
+        state
+            .sentinel_leftover_items
+            .as_ref()
+            .is_some_and(|(id, items)| *id == 1 && !items.is_empty())
+    );
+    assert_eq!(
+        state.confirm_modal.as_ref().and_then(|m| m.mode),
+        Some(DeletionMode::Trash)
+    );
+    state.confirm_modal = None;
+
+    // F16: StartRecoveryScan passes allow_failing_drive
+    let allow_failing = state.recovery.allow_failing_drive;
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::StartRecoveryScan {
+                source_path: PathBuf::from("/dev/loop0"),
+                mode: ScanMode::UnusedOnly,
+                categories: vec![MediaCategory::Image],
+                resume_session_id: None,
+                allow_failing_drive: allow_failing,
+            },
+        )
+        .await
+        .expect("start recovery scan");
+    assert!(state.recovery.scan_summary.is_some());
+
+    // CloudDehydrate CleanCompleted outcome ("Dehydrated") prunes item from scan_summary
+    let dehydrated_path = home.join("iCloud/big.iso");
+    state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Quick,
+        items: vec![CleanItem {
+            id: "cloud:big_iso".to_string(),
+            cleaner_id: "cloud.dehydrate".to_string(),
+            label: "big.iso".to_string(),
+            path: dehydrated_path.clone(),
+            allowed_root: None,
+            size_bytes: 1024,
+            file_count: 1,
+            category: CleanerCategory::Disk,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::CloudDehydrate,
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        }],
+        total_bytes: 1024,
+        selected_bytes: 0,
+        duration_ms: 1,
+    }));
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "dehydrate-1".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 1024,
+        succeeded_count: 1,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: vec![CleanItemOutcome {
+            item_id: "cloud:big_iso".to_string(),
+            path: dehydrated_path,
+            size_bytes: 1024,
+            outcome: "Dehydrated".to_string(),
+            error: None,
+        }],
+    }));
+    assert!(
+        state
+            .scan_summary
+            .as_ref()
+            .is_some_and(|s| !s.items.iter().any(|i| i.id == "cloud:big_iso"))
+    );
+}

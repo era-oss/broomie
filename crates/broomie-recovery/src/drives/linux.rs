@@ -242,7 +242,7 @@ pub fn check_destination(source: &Path, dest_dir: &Path) -> DestinationCheck {
     DestinationCheck::Separate
 }
 
-fn resolve_backing_disks(path: &Path) -> Result<BTreeSet<String>, String> {
+pub(crate) fn resolve_backing_disks(path: &Path) -> Result<BTreeSet<String>, String> {
     use std::os::unix::fs::FileTypeExt;
     use std::os::unix::fs::MetadataExt;
 

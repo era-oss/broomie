@@ -2,14 +2,18 @@
 //!
 //! Stores clean audit logs ([`AuditRecord`]), directory size snapshots ([`DirSnapshot`]),
 //! process disk-write telemetry ([`ProcessWriteSample`]), media hash cache entries
-//! ([`MediaHashRecord`]), sentinel events ([`SentinelEventRecord`]), and file recovery
-//! sessions/candidates ([`RecoverySessionRecord`], [`RecoveryCandidateRecord`]) in `telemetry.db`.
+//! ([`MediaHashRecord`]), sentinel events ([`SentinelEventRecord`]), file recovery
+//! sessions/candidates ([`RecoverySessionRecord`], [`RecoveryCandidateRecord`]),
+//! exportable disk tree snapshots ([`DiskSnapshotRecord`]), and predictive S.M.A.R.T.
+//! health samples ([`SmartSampleRecord`]) in `telemetry.db`.
 
 pub mod audit;
+pub mod disk_snapshots;
 pub mod error;
 pub mod media_cache;
 pub mod recovery;
 pub mod sentinel;
+pub mod smart_samples;
 pub mod snapshots;
 
 use std::path::Path;
@@ -23,10 +27,12 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 pub use audit::AuditRecord;
 /// Alias for [`AuditRecord`].
 pub type AuditEntry = AuditRecord;
+pub use disk_snapshots::{DiskSnapshotRecord, DiskSnapshotSummary};
 pub use error::StorageError;
 pub use media_cache::MediaHashRecord;
 pub use recovery::{RecoveryCandidateFilter, RecoveryCandidateRecord, RecoverySessionRecord};
 pub use sentinel::SentinelEventRecord;
+pub use smart_samples::SmartSampleRecord;
 pub use snapshots::{DirGrowthRecord, DirSnapshot, ProcessWriteSample, ProcessWriteSummary};
 
 const SCHEMA_V1: &str = r#"
@@ -158,10 +164,49 @@ DROP INDEX IF EXISTS idx_audit_logs_session;
 DROP INDEX IF EXISTS idx_media_hashes_kind;
 "#;
 
+const SCHEMA_V5: &str = r#"
+CREATE TABLE IF NOT EXISTS disk_snapshots (
+    id             TEXT PRIMARY KEY,
+    root_path      TEXT NOT NULL,
+    label          TEXT,
+    captured_at_ms INTEGER NOT NULL,
+    total_bytes    INTEGER NOT NULL,
+    file_count     INTEGER NOT NULL,
+    dir_count      INTEGER NOT NULL,
+    payload_json   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_disk_snapshots_root_time
+    ON disk_snapshots (root_path, captured_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS smart_samples (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id             TEXT NOT NULL,
+    model                 TEXT NOT NULL,
+    protocol              TEXT NOT NULL,
+    sampled_at_ms         INTEGER NOT NULL,
+    grade                 TEXT NOT NULL,
+    temperature_c         INTEGER,
+    wear_percent          INTEGER,
+    reallocated_sectors   INTEGER,
+    pending_sectors       INTEGER,
+    uncorrectable_sectors INTEGER,
+    command_timeouts      INTEGER,
+    reported_uncorrect    INTEGER,
+    nvme_critical_warning INTEGER,
+    nvme_available_spare  INTEGER,
+    nvme_media_errors     INTEGER,
+    reasons_json          TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_smart_samples_device_time
+    ON smart_samples (device_id, sampled_at_ms DESC);
+"#;
+
 /// Current SQLite schema version supported by this build.
-pub const LATEST_SCHEMA_VERSION: i64 = 4;
+pub const LATEST_SCHEMA_VERSION: i64 = 5;
 
 const DEFAULT_TELEMETRY_RETENTION_DAYS: i64 = 30;
+const DISK_SNAPSHOT_RETENTION_DAYS: i64 = 90;
+const SMART_SAMPLE_RETENTION_DAYS: i64 = 180;
 static OPEN_MUTEX: Mutex<()> = Mutex::new(());
 
 /// Thread-safe bundled SQLite database handle for audit logs and Junk Radar telemetry.
@@ -279,7 +324,8 @@ impl StorageDb {
     }
 
     /// Prunes expired rows across `dir_snapshots`, `process_write_samples`, finished
-    /// `recovery_sessions` (plus their candidates), and `media_hashes` older than `cutoff`.
+    /// `recovery_sessions` (plus their candidates), `media_hashes` older than `cutoff`,
+    /// `disk_snapshots` (keeping at least 90 days), and `smart_samples` (keeping at least 180 days).
     /// Returns the total number of deleted rows across those tables.
     pub fn prune_retention_all(&self, cutoff: DateTime<Utc>) -> Result<usize, StorageError> {
         let mut guard = self
@@ -566,6 +612,106 @@ impl StorageDb {
             .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
         recovery::select_recovery_candidates_by_ids(&guard, session_id, ids)
     }
+
+    /// Inserts or updates a persisted [`DiskSnapshotRecord`] keyed by `id`.
+    pub fn insert_disk_snapshot(&self, rec: &DiskSnapshotRecord) -> Result<(), StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        disk_snapshots::insert_disk_snapshot(&guard, rec)
+    }
+
+    /// Lists up to `limit` [`DiskSnapshotSummary`] entries ordered newest first, optionally
+    /// filtered by `root_path`.
+    ///
+    /// Returns `Ok(Vec::new())` if `disk_snapshots` is absent in a legacy read-only DB.
+    pub fn list_disk_snapshots(
+        &self,
+        root_path: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DiskSnapshotSummary>, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        disk_snapshots::list_disk_snapshots(&guard, root_path, limit)
+    }
+
+    /// Loads a full [`DiskSnapshotRecord`] (including `payload_json`) by `id`.
+    ///
+    /// Returns `Ok(None)` if not found or if `disk_snapshots` is absent in a legacy read-only DB.
+    pub fn load_disk_snapshot(&self, id: &str) -> Result<Option<DiskSnapshotRecord>, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        disk_snapshots::load_disk_snapshot(&guard, id)
+    }
+
+    /// Deletes a persisted disk snapshot by `id`.
+    ///
+    /// Returns `Ok(true)` if a matching row was deleted, or `Ok(false)` otherwise.
+    pub fn delete_disk_snapshot(&self, id: &str) -> Result<bool, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        disk_snapshots::delete_disk_snapshot(&guard, id)
+    }
+
+    /// Deletes `disk_snapshots` rows whose `captured_at_ms` is strictly older than `cutoff_ms`.
+    pub fn prune_disk_snapshots_older_than(&self, cutoff_ms: i64) -> Result<usize, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        disk_snapshots::prune_disk_snapshots_older_than(&guard, cutoff_ms)
+    }
+
+    /// Inserts a [`SmartSampleRecord`] and returns its assigned row ID.
+    pub fn insert_smart_sample(&self, rec: &SmartSampleRecord) -> Result<i64, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        smart_samples::insert_smart_sample(&guard, rec)
+    }
+
+    /// Lists up to `limit` most recent [`SmartSampleRecord`] entries for `device_id`.
+    ///
+    /// Returns `Ok(Vec::new())` if `smart_samples` is absent in a legacy read-only DB.
+    pub fn list_smart_samples(
+        &self,
+        device_id: &str,
+        limit: usize,
+    ) -> Result<Vec<SmartSampleRecord>, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        smart_samples::list_smart_samples(&guard, device_id, limit)
+    }
+
+    /// Returns the most recent [`SmartSampleRecord`] for each distinct `device_id`.
+    ///
+    /// Returns `Ok(Vec::new())` if `smart_samples` is absent in a legacy read-only DB.
+    pub fn latest_smart_samples(&self) -> Result<Vec<SmartSampleRecord>, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        smart_samples::latest_smart_samples(&guard)
+    }
+
+    /// Deletes `smart_samples` rows whose `sampled_at_ms` is strictly older than `cutoff_ms`.
+    pub fn prune_smart_samples_older_than(&self, cutoff_ms: i64) -> Result<usize, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        smart_samples::prune_smart_samples_older_than(&guard, cutoff_ms)
+    }
 }
 
 pub(crate) fn is_missing_table_error(err: &rusqlite::Error) -> bool {
@@ -618,7 +764,26 @@ fn prune_retention_all_conn(
         Err(StorageError::Sqlite(err)) if is_missing_table_error(&err) => 0,
         Err(err) => return Err(err),
     };
-    Ok(del_dirs + del_writes + del_sessions + del_media)
+    let now = Utc::now();
+    let disk_snapshot_cutoff_ms = cutoff
+        .min(now - Duration::days(DISK_SNAPSHOT_RETENTION_DAYS))
+        .timestamp_millis();
+    let del_disk_snapshots =
+        match disk_snapshots::prune_disk_snapshots_older_than(conn, disk_snapshot_cutoff_ms) {
+            Ok(n) => n,
+            Err(StorageError::Sqlite(err)) if is_missing_table_error(&err) => 0,
+            Err(err) => return Err(err),
+        };
+    let smart_cutoff_ms = cutoff
+        .min(now - Duration::days(SMART_SAMPLE_RETENTION_DAYS))
+        .timestamp_millis();
+    let del_smart_samples =
+        match smart_samples::prune_smart_samples_older_than(conn, smart_cutoff_ms) {
+            Ok(n) => n,
+            Err(StorageError::Sqlite(err)) if is_missing_table_error(&err) => 0,
+            Err(err) => return Err(err),
+        };
+    Ok(del_dirs + del_writes + del_sessions + del_media + del_disk_snapshots + del_smart_samples)
 }
 
 fn read_schema_version_if_present(conn: &Connection) -> Result<Option<i64>, StorageError> {
@@ -728,6 +893,10 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         }
         tx.execute_batch(SCHEMA_V4_INDEXES)?;
         tx.execute("INSERT INTO schema_migrations (version) VALUES (4)", [])?;
+    }
+    if current_version < 5 {
+        tx.execute_batch(SCHEMA_V5)?;
+        tx.execute("INSERT INTO schema_migrations (version) VALUES (5)", [])?;
     }
     tx.commit()?;
     Ok(())
@@ -1085,7 +1254,7 @@ mod tests {
                     r.get(0)
                 })
                 .unwrap_or_else(|e| panic!("query max version: {e}"));
-            assert_eq!(max_ver, 4);
+            assert_eq!(max_ver, LATEST_SCHEMA_VERSION);
             for ver in 1..=4_i64 {
                 let count: i64 = guard
                     .query_row(
@@ -1437,7 +1606,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap_or_else(|e| panic!("max version: {e}"));
-        assert_eq!(max_ver, 4);
+        assert_eq!(max_ver, LATEST_SCHEMA_VERSION);
 
         let count_v4: i64 = guard
             .query_row(
@@ -2063,5 +2232,370 @@ mod tests {
             .expect("prune all");
         assert_eq!(total_pruned, 2);
         db.wal_checkpoint_passive().expect("wal checkpoint passive");
+    }
+
+    fn make_disk_snapshot(
+        id: &str,
+        root_path: &str,
+        label: Option<&str>,
+        captured_at_ms: i64,
+        total_bytes: u64,
+    ) -> DiskSnapshotRecord {
+        DiskSnapshotRecord {
+            id: id.to_string(),
+            root_path: root_path.to_string(),
+            label: label.map(ToString::to_string),
+            captured_at_ms,
+            total_bytes,
+            file_count: 120,
+            dir_count: 14,
+            payload_json: format!(r#"{{"name":"{root_path}","size_bytes":{total_bytes}}}"#),
+        }
+    }
+
+    fn make_smart_sample(
+        device_id: &str,
+        protocol: &str,
+        sampled_at_ms: i64,
+        grade: &str,
+    ) -> SmartSampleRecord {
+        SmartSampleRecord {
+            id: None,
+            device_id: device_id.to_string(),
+            model: format!("Model-{device_id}"),
+            protocol: protocol.to_string(),
+            sampled_at_ms,
+            grade: grade.to_string(),
+            temperature_c: Some(41),
+            wear_percent: Some(7),
+            reallocated_sectors: Some(0),
+            pending_sectors: Some(0),
+            uncorrectable_sectors: Some(0),
+            command_timeouts: Some(0),
+            reported_uncorrect: Some(0),
+            nvme_critical_warning: if protocol == "nvme" { Some(0) } else { None },
+            nvme_available_spare: if protocol == "nvme" { Some(100) } else { None },
+            nvme_media_errors: if protocol == "nvme" { Some(0) } else { None },
+            reasons_json: "[]".to_string(),
+        }
+    }
+
+    #[test]
+    fn schema_v4_to_v5_upgrade_is_idempotent_and_readonly_v4_degrades_gracefully() {
+        let tmp = TempDir::new().expect("tempdir");
+        let v4_path = tmp.path().join("legacy_v4.db");
+
+        {
+            let conn = Connection::open(&v4_path).expect("create raw v4");
+            conn.execute_batch(SCHEMA_V1).expect("v1");
+            conn.execute_batch(SCHEMA_V2).expect("v2");
+            conn.execute_batch(SCHEMA_V3).expect("v3");
+            conn.execute(
+                "ALTER TABLE recovery_sessions ADD COLUMN last_scanned_offset INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .expect("v4 col 1");
+            conn.execute(
+                "ALTER TABLE media_hashes ADD COLUMN is_lossless INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .expect("v4 col 2");
+            conn.execute_batch(SCHEMA_V4_INDEXES).expect("v4 indexes");
+            for v in 1..=4 {
+                conn.execute("INSERT INTO schema_migrations (version) VALUES (?1)", [v])
+                    .expect("record migration");
+            }
+            conn.execute(
+                "INSERT INTO audit_logs (
+                    session_id, timestamp_ms, cleaner_id, path, size_bytes,
+                    deletion_mode, risk_level, outcome, error_msg
+                ) VALUES ('v4-s1', 1000, 'c.v4', '/tmp/v4', 512, 'Trash', 'Safe', 'Trashed', NULL)",
+                [],
+            )
+            .expect("seed v4 audit");
+        }
+
+        // Read-only V4 database opens cleanly and V5 queries degrade gracefully.
+        let ro_v4 = StorageDb::open_read_only(&v4_path)
+            .expect("open v4 ro")
+            .expect("v4 exists");
+        assert!(
+            ro_v4
+                .list_disk_snapshots(None, 10)
+                .expect("v4 ro list disk snapshots")
+                .is_empty()
+        );
+        assert!(
+            ro_v4
+                .load_disk_snapshot("missing")
+                .expect("v4 ro load disk snapshot")
+                .is_none()
+        );
+        assert!(
+            ro_v4
+                .list_smart_samples("/dev/nvme0n1", 10)
+                .expect("v4 ro list smart samples")
+                .is_empty()
+        );
+        assert!(
+            ro_v4
+                .latest_smart_samples()
+                .expect("v4 ro latest smart samples")
+                .is_empty()
+        );
+        drop(ro_v4);
+
+        // RW open upgrades V4 -> V5 and preserves existing V4 rows.
+        let db1 = StorageDb::open(&v4_path).expect("upgrade v4 -> v5");
+        assert_eq!(
+            db1.list_audit_logs(10).expect("v4 audit preserved").len(),
+            1
+        );
+        drop(db1);
+
+        // Reopening is idempotent and registers schema v5 + new indexes once.
+        let db2 = StorageDb::open(&v4_path).expect("reopen v5");
+        let guard = db2.conn.lock().expect("lock");
+        let max_ver: i64 = guard
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .expect("max version");
+        assert_eq!(max_ver, LATEST_SCHEMA_VERSION);
+        let v5_count: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = 5",
+                [],
+                |r| r.get(0),
+            )
+            .expect("v5 count");
+        assert_eq!(v5_count, 1);
+
+        for idx_name in [
+            "idx_disk_snapshots_root_time",
+            "idx_smart_samples_device_time",
+        ] {
+            let exists: i64 = guard
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [idx_name],
+                    |r| r.get(0),
+                )
+                .expect("check v5 index");
+            assert_eq!(exists, 1, "index {idx_name} must exist");
+        }
+    }
+
+    #[test]
+    fn disk_snapshots_crud_filtering_ordering_and_pruning() {
+        let db = StorageDb::open_in_memory().expect("in-memory db");
+
+        let s1 = make_disk_snapshot("snap-1", "/Users/alice", Some("baseline"), 1_000, 10_000);
+        let s2 = make_disk_snapshot("snap-2", "/Users/alice", None, 3_000, 14_000);
+        let s3 = make_disk_snapshot("snap-3", "/var/log", Some("logs"), 2_000, 2_500);
+
+        db.insert_disk_snapshot(&s1).expect("insert s1");
+        db.insert_disk_snapshot(&s2).expect("insert s2");
+        db.insert_disk_snapshot(&s3).expect("insert s3");
+
+        // Upsert updates existing snapshot by ID.
+        let mut s1_updated = s1.clone();
+        s1_updated.label = Some("updated-baseline".to_string());
+        s1_updated.total_bytes = 11_000;
+        db.insert_disk_snapshot(&s1_updated).expect("upsert s1");
+
+        let loaded = db
+            .load_disk_snapshot("snap-1")
+            .expect("load s1")
+            .expect("s1 present");
+        assert_eq!(loaded, s1_updated);
+        assert!(
+            db.load_disk_snapshot("no-such-id")
+                .expect("missing")
+                .is_none()
+        );
+
+        // List all newest first with limit.
+        let all = db.list_disk_snapshots(None, 10).expect("list all");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].id, "snap-2");
+        assert_eq!(all[1].id, "snap-3");
+        assert_eq!(all[2].id, "snap-1");
+        assert_eq!(all[2].label.as_deref(), Some("updated-baseline"));
+        assert_eq!(all[2].total_bytes, 11_000);
+
+        let top1 = db.list_disk_snapshots(None, 1).expect("list top 1");
+        assert_eq!(top1.len(), 1);
+        assert_eq!(top1[0].id, "snap-2");
+        assert!(db.list_disk_snapshots(None, 0).expect("limit 0").is_empty());
+
+        // Filter by root_path.
+        let alice_snaps = db
+            .list_disk_snapshots(Some("/Users/alice"), 10)
+            .expect("list alice");
+        assert_eq!(alice_snaps.len(), 2);
+        assert_eq!(alice_snaps[0].id, "snap-2");
+        assert_eq!(alice_snaps[1].id, "snap-1");
+
+        // Delete one snapshot.
+        assert!(db.delete_disk_snapshot("snap-3").expect("delete s3"));
+        assert!(!db.delete_disk_snapshot("snap-3").expect("delete s3 again"));
+        assert!(db.load_disk_snapshot("snap-3").expect("load s3").is_none());
+
+        // Prune strictly older than cutoff_ms (2_000 removes snap-1 at 1_000, keeps snap-2 at 3_000).
+        let pruned = db
+            .prune_disk_snapshots_older_than(2_000)
+            .expect("prune old snapshots");
+        assert_eq!(pruned, 1);
+        let remaining = db.list_disk_snapshots(None, 10).expect("remaining");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "snap-2");
+    }
+
+    #[test]
+    fn smart_samples_crud_latest_per_device_and_pruning() {
+        let db = StorageDb::open_in_memory().expect("in-memory db");
+
+        let mut nvme_old = make_smart_sample("/dev/nvme0n1", "nvme", 1_000, "healthy");
+        nvme_old.wear_percent = Some(5);
+        let mut nvme_new = make_smart_sample("/dev/nvme0n1", "nvme", 5_000, "warning");
+        nvme_new.temperature_c = Some(68);
+        nvme_new.reasons_json = r#"["Temperature >= 65C"]"#.to_string();
+
+        // Two SATA samples with identical sampled_at_ms: tie-break by id DESC picks second insert.
+        let mut sda_1 = make_smart_sample("/dev/sda", "sata", 3_000, "warning");
+        sda_1.reallocated_sectors = Some(2);
+        let mut sda_2 = make_smart_sample("/dev/sda", "sata", 3_000, "failing");
+        sda_2.reallocated_sectors = Some(12);
+        sda_2.pending_sectors = Some(3);
+        sda_2.reasons_json = r#"["Reallocated >= 10","Pending > 0"]"#.to_string();
+
+        let id_nvme_old = db.insert_smart_sample(&nvme_old).expect("insert nvme old");
+        let id_nvme_new = db.insert_smart_sample(&nvme_new).expect("insert nvme new");
+        let id_sda_1 = db.insert_smart_sample(&sda_1).expect("insert sda 1");
+        let id_sda_2 = db.insert_smart_sample(&sda_2).expect("insert sda 2");
+
+        let nvme_hist = db
+            .list_smart_samples("/dev/nvme0n1", 10)
+            .expect("list nvme");
+        assert_eq!(nvme_hist.len(), 2);
+        assert_eq!(nvme_hist[0].id, Some(id_nvme_new));
+        assert_eq!(nvme_hist[0].grade, "warning");
+        assert_eq!(nvme_hist[0].temperature_c, Some(68));
+        assert_eq!(nvme_hist[1].id, Some(id_nvme_old));
+
+        let sda_top1 = db.list_smart_samples("/dev/sda", 1).expect("list sda top1");
+        assert_eq!(sda_top1.len(), 1);
+        assert_eq!(sda_top1[0].id, Some(id_sda_2));
+        assert_eq!(sda_top1[0].grade, "failing");
+        assert_eq!(sda_top1[0].reallocated_sectors, Some(12));
+        assert_eq!(sda_top1[0].pending_sectors, Some(3));
+        assert_ne!(id_sda_1, id_sda_2);
+
+        // Latest per device returns exactly 2 rows ordered by device_id ASC.
+        let latest = db.latest_smart_samples().expect("latest smart samples");
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0].device_id, "/dev/nvme0n1");
+        assert_eq!(latest[0].id, Some(id_nvme_new));
+        assert_eq!(latest[1].device_id, "/dev/sda");
+        assert_eq!(latest[1].id, Some(id_sda_2));
+
+        // Prune strictly older than 3_000 removes nvme_old (1_000) and keeps the rest.
+        let pruned = db
+            .prune_smart_samples_older_than(3_000)
+            .expect("prune old smart");
+        assert_eq!(pruned, 1);
+        assert_eq!(
+            db.list_smart_samples("/dev/nvme0n1", 10)
+                .expect("nvme after prune")
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.list_smart_samples("/dev/sda", 10)
+                .expect("sda after prune")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn prune_retention_all_preserves_90d_snapshots_and_180d_smart_samples() {
+        let db = StorageDb::open_in_memory().expect("in-memory db");
+        let now = utc_ms(Utc::now());
+
+        let snap_keep_60d = make_disk_snapshot(
+            "snap-60d",
+            "/home",
+            None,
+            (now - Duration::days(60)).timestamp_millis(),
+            500,
+        );
+        let snap_old_95d = make_disk_snapshot(
+            "snap-95d",
+            "/home",
+            None,
+            (now - Duration::days(95)).timestamp_millis(),
+            400,
+        );
+        db.insert_disk_snapshot(&snap_keep_60d).expect("snap 60d");
+        db.insert_disk_snapshot(&snap_old_95d).expect("snap 95d");
+
+        let smart_keep_120d = make_smart_sample(
+            "/dev/nvme0n1",
+            "nvme",
+            (now - Duration::days(120)).timestamp_millis(),
+            "healthy",
+        );
+        let smart_old_185d = make_smart_sample(
+            "/dev/nvme0n1",
+            "nvme",
+            (now - Duration::days(185)).timestamp_millis(),
+            "healthy",
+        );
+        db.insert_smart_sample(&smart_keep_120d)
+            .expect("smart 120d");
+        db.insert_smart_sample(&smart_old_185d).expect("smart 185d");
+
+        let pruned = db
+            .prune_retention_all(now - Duration::days(30))
+            .expect("prune retention all");
+        assert_eq!(pruned, 2);
+
+        let snaps = db.list_disk_snapshots(None, 10).expect("list snaps");
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].id, "snap-60d");
+
+        let smarts = db
+            .list_smart_samples("/dev/nvme0n1", 10)
+            .expect("list smart");
+        assert_eq!(smarts.len(), 1);
+        assert_eq!(
+            smarts[0].sampled_at_ms,
+            (now - Duration::days(120)).timestamp_millis()
+        );
+
+        // Read-only DB handles V5 tables cleanly and rejects writes.
+        let tmp = TempDir::new().expect("tempdir");
+        let v5_path = tmp.path().join("v5_ro.db");
+        {
+            let rw = StorageDb::open(&v5_path).expect("open v5 rw");
+            rw.insert_disk_snapshot(&snap_keep_60d).expect("seed snap");
+            rw.insert_smart_sample(&smart_keep_120d)
+                .expect("seed smart");
+        }
+        let ro = StorageDb::open_read_only(&v5_path)
+            .expect("open v5 ro")
+            .expect("exists");
+        assert_eq!(ro.list_disk_snapshots(None, 10).expect("ro snaps").len(), 1);
+        assert!(
+            ro.load_disk_snapshot("snap-60d")
+                .expect("ro load")
+                .is_some()
+        );
+        assert_eq!(ro.latest_smart_samples().expect("ro smart").len(), 1);
+        assert!(ro.insert_disk_snapshot(&snap_old_95d).is_err());
+        assert!(ro.delete_disk_snapshot("snap-60d").is_err());
+        assert!(ro.insert_smart_sample(&smart_old_185d).is_err());
     }
 }

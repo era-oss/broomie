@@ -1,4 +1,6 @@
-use broomie_core::cleaners::{CleanItem, CleanerCategory};
+use broomie_core::Language;
+use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory};
+use broomie_core::platform::CloudProvider;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -154,7 +156,7 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         return;
     }
 
-    let list_area = if searching && inner.height >= 2 {
+    let mut body_area = if searching && inner.height >= 2 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
@@ -173,6 +175,40 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         chunks[1]
     } else {
         inner
+    };
+
+    let list_area = if let Some(cs) = &state.cloud_storage
+        && (cs.total_hydrated_bytes > 0 || cs.total_dataless_placeholders > 0)
+        && body_area.height >= 3
+    {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(body_area);
+        let cloud_line = Line::from(vec![
+            Span::styled(
+                format!(" {} ", tr(state.language, "cloud.title")),
+                palette.pill_secondary_style(),
+            ),
+            Span::styled(
+                format!(
+                    " {} ({} {}) · {} placeholders",
+                    format_bytes(cs.total_hydrated_bytes),
+                    cs.total_hydrated_files,
+                    tr(state.language, "cleaner.files"),
+                    cs.total_dataless_placeholders,
+                ),
+                palette.muted_style(),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(cloud_line).style(palette.surface_style()),
+            chunks[0],
+        );
+        body_area = chunks[1];
+        body_area
+    } else {
+        body_area
     };
 
     if items_len == 0 {
@@ -297,10 +333,110 @@ fn render_inspector_pane(
     }
 
     let items = state.cleaner_items();
-    let Some(item) = items
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(item) = items
         .get(state.cleaner_selected.min(items.len().saturating_sub(1)))
         .copied()
-    else {
+    {
+        lines.extend([
+            Line::from(vec![
+                Span::styled("ID: ", palette.muted_style()),
+                Span::raw(item.id.clone()),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "cleaner.category")),
+                    palette.muted_style(),
+                ),
+                Span::styled(
+                    format_category_label(item.category, state.language),
+                    Style::default().fg(palette.info),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "cleaner.path")),
+                    palette.muted_style(),
+                ),
+                Span::raw(item.path.display().to_string()),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "cleaner.size")),
+                    palette.muted_style(),
+                ),
+                Span::styled(
+                    format!(
+                        "{} ({} {}: {})",
+                        format_bytes(item.size_bytes),
+                        item.file_count,
+                        tr(state.language, "cleaner.files"),
+                        item.cleaner_id
+                    ),
+                    Style::default().fg(palette.warning),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "cleaner.risk")),
+                    palette.muted_style(),
+                ),
+                risk_badge(item.risk, &palette),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "cleaner.method")),
+                    palette.muted_style(),
+                ),
+                Span::raw(format_method_label(&item.method, state.language)),
+            ]),
+        ]);
+
+        if matches!(item.method, CleanMethod::CloudDehydrate) {
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "cloud.reclaim_local"),
+                Style::default().fg(palette.info),
+            )));
+        }
+
+        if let Some(plan) = &item.requires_elevation {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "{} ({}): {}",
+                    tr(state.language, "cleaner.elevation_required"),
+                    format_elevation_tool_label(plan.tool),
+                    plan.display_command()
+                ),
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if !item.active_pids.is_empty() {
+            let pids_str = item
+                .active_pids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "{}: PIDs {pids_str}",
+                    tr(state.language, "cleaner.active_guard")
+                ),
+                Style::default().fg(palette.danger),
+            )));
+        }
+        if let Some(notes) = &item.notes {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "cleaner.notes")),
+                    palette.muted_style(),
+                ),
+                Span::raw(notes.clone()),
+            ]));
+        }
+    } else if state.cloud_storage.is_none() && state.browser_domains.is_empty() {
         frame.render_widget(
             Paragraph::new(tr(state.language, "cleaner.no_scan"))
                 .style(palette.muted_style())
@@ -308,99 +444,10 @@ fn render_inspector_pane(
             preview_inner,
         );
         return;
-    };
+    }
 
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("ID: ", palette.muted_style()),
-            Span::raw(item.id.clone()),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                format!("{}: ", tr(state.language, "cleaner.category")),
-                palette.muted_style(),
-            ),
-            Span::styled(
-                format_category_label(item.category, state.language),
-                Style::default().fg(palette.info),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                format!("{}: ", tr(state.language, "cleaner.path")),
-                palette.muted_style(),
-            ),
-            Span::raw(item.path.display().to_string()),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                format!("{}: ", tr(state.language, "cleaner.size")),
-                palette.muted_style(),
-            ),
-            Span::styled(
-                format!(
-                    "{} ({} {}: {})",
-                    format_bytes(item.size_bytes),
-                    item.file_count,
-                    tr(state.language, "cleaner.files"),
-                    item.cleaner_id
-                ),
-                Style::default().fg(palette.warning),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                format!("{}: ", tr(state.language, "cleaner.risk")),
-                palette.muted_style(),
-            ),
-            risk_badge(item.risk, &palette),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                format!("{}: ", tr(state.language, "cleaner.method")),
-                palette.muted_style(),
-            ),
-            Span::raw(format_method_label(&item.method, state.language)),
-        ]),
-    ];
-
-    if let Some(plan) = &item.requires_elevation {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{} ({}): {}",
-                tr(state.language, "cleaner.elevation_required"),
-                format_elevation_tool_label(plan.tool),
-                plan.display_command()
-            ),
-            Style::default()
-                .fg(palette.warning)
-                .add_modifier(Modifier::BOLD),
-        )));
-    }
-    if !item.active_pids.is_empty() {
-        let pids_str = item
-            .active_pids
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{}: PIDs {pids_str}",
-                tr(state.language, "cleaner.active_guard")
-            ),
-            Style::default().fg(palette.danger),
-        )));
-    }
-    if let Some(notes) = &item.notes {
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{}: ", tr(state.language, "cleaner.notes")),
-                palette.muted_style(),
-            ),
-            Span::raw(notes.clone()),
-        ]));
-    }
+    append_cloud_storage_inspector(&mut lines, state, &palette);
+    append_browser_domains_inspector(&mut lines, state, &palette);
 
     let max_scroll = render_scrollable_paragraph(
         frame,
@@ -410,4 +457,144 @@ fn render_inspector_pane(
         None,
     );
     state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn append_cloud_storage_inspector(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let Some(cs) = &state.cloud_storage else {
+        return;
+    };
+    if !lines.is_empty() {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        tr(state.language, "cloud.title"),
+        palette.title_style(),
+    )));
+    if cs.providers.is_empty()
+        && cs.total_hydrated_bytes == 0
+        && cs.total_dataless_placeholders == 0
+    {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "cloud.empty"),
+            palette.muted_style(),
+        )));
+        return;
+    }
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{}: ", tr(state.language, "cloud.reclaim_local")),
+            palette.muted_style(),
+        ),
+        Span::styled(
+            format!(
+                "{} ({} {}) · {} placeholders",
+                format_bytes(cs.total_hydrated_bytes),
+                cs.total_hydrated_files,
+                tr(state.language, "cleaner.files"),
+                cs.total_dataless_placeholders
+            ),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    for p in &cs.providers {
+        let name = match p.provider {
+            CloudProvider::ICloud => "iCloud Drive",
+            CloudProvider::OneDrive => "OneDrive",
+            CloudProvider::Dropbox => "Dropbox",
+            CloudProvider::GoogleDrive => "Google Drive",
+            CloudProvider::Other => "Cloud Storage",
+        };
+        lines.push(Line::from(vec![
+            Span::styled("  • ", palette.muted_style()),
+            Span::styled(format!("{name}: "), Style::default().fg(palette.fg)),
+            Span::styled(
+                format!(
+                    "{} ({} files, {} placeholders)",
+                    format_bytes(p.hydrated_bytes),
+                    p.hydrated_files,
+                    p.dataless_placeholders
+                ),
+                palette.muted_style(),
+            ),
+        ]));
+    }
+}
+
+fn append_browser_domains_inspector(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    if state.browser_domains.is_empty() {
+        return;
+    }
+    if !lines.is_empty() {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} ({})",
+            tr(state.language, "privacy.domains"),
+            state.browser_domains.len()
+        ),
+        palette.title_style(),
+    )));
+    for entry in state.browser_domains.iter().take(6) {
+        lines.push(Line::from(vec![
+            Span::styled("  • ", palette.muted_style()),
+            Span::styled(
+                format!("{} ", entry.domain),
+                Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "{} ({} cookies)",
+                    format_bytes(entry.total_bytes),
+                    entry.cookie_count
+                ),
+                Style::default().fg(palette.info),
+            ),
+        ]));
+        let mut badge_spans = vec![Span::raw("    ")];
+        if entry.is_allowlisted {
+            badge_spans.push(Span::styled(
+                format!("[{}] ", tr(state.language, "privacy.allowlist")),
+                Style::default()
+                    .fg(palette.success)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else if entry.is_suggested_login {
+            badge_spans.push(Span::styled(
+                format!("[{}] ", tr(state.language, "privacy.suggest_logins")),
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if !entry.browsers.is_empty() {
+            badge_spans.push(Span::styled(
+                entry.browsers.join(", "),
+                palette.muted_style(),
+            ));
+        }
+        if badge_spans.len() > 1 {
+            lines.push(Line::from(badge_spans));
+        }
+    }
+    if state.browser_domains.len() > 6 {
+        let more_lbl = match state.language {
+            Language::En => "more",
+            Language::Vi => "mục nữa",
+        };
+        lines.push(Line::from(Span::styled(
+            format!("  +{} {more_lbl}", state.browser_domains.len() - 6),
+            palette.muted_style(),
+        )));
+    }
 }

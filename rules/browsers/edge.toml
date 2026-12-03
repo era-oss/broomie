@@ -1,0 +1,38 @@
+id = "browser.edge"
+name = "Microsoft Edge Caches"
+description = "Microsoft Edge HTTP cache, code cache, GPU shader cache, and Crashpad reports"
+category = "Browser"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = [
+  "msedge",
+  "microsoft-edge",
+  "microsoft-edge-stable",
+  "msedge.exe",
+  "Microsoft Edge",
+]
+
+[[targets]]
+label = "Microsoft Edge Cache"
+paths = [
+  "$XDG_CACHE_HOME/microsoft-edge/*/Cache",
+  "$XDG_CACHE_HOME/microsoft-edge/*/Code Cache",
+  "$XDG_CONFIG_HOME/microsoft-edge/*/GPUCache",
+  "$XDG_CONFIG_HOME/microsoft-edge/*/ShaderCache",
+  "~/Library/Caches/Microsoft Edge/*/Cache",
+  "~/Library/Caches/Microsoft Edge/*/Code Cache",
+  "~/Library/Application Support/Microsoft Edge/*/GPUCache",
+  "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/Cache",
+  "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/Code Cache",
+  "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/GPUCache",
+]
+risk = "Safe"
+
+[[targets]]
+label = "Microsoft Edge Crashpad Reports"
+paths = [
+  "$XDG_CONFIG_HOME/microsoft-edge/Crashpad/completed",
+  "~/Library/Application Support/Microsoft Edge/Crashpad/completed",
+  "%LOCALAPPDATA%/Microsoft/Edge/User Data/Crashpad/completed",
+]
+risk = "Safe"

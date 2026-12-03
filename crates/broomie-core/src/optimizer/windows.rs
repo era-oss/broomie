@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use broomie_cleaners::dev::vm_compact::{VmDiskImage, VmDiskKind, discover_vm_disk_images};
+use broomie_cleaners::{WinSxSComponentStoreInfo, probe_winsxs_component_store};
 use broomie_platform::{OsKind, PlatformProfile};
 
 use super::{
@@ -10,6 +11,9 @@ use super::{
 };
 
 const WINDOWS_EXPLORER_CACHE_THRESHOLD_BYTES: u64 = 200 * 1024 * 1024;
+const WINDOWS_WINSXS_MIN_RECLAIM_BYTES: u64 = 512 * 1024 * 1024;
+const WINDOWS_HIBERFIL_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const WINDOWS_VSS_LARGE_ALLOCATED_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 /// Parses `fsutil behavior query DisableDeleteNotify` output on Windows.
 /// Returns `Some(true)` if TRIM is disabled (`DisableDeleteNotify != 0`), `Some(false)` if enabled (`0`),
@@ -449,4 +453,401 @@ pub fn build_vm_disk_compaction_recommendation(
         },
         reversible: true,
     })
+}
+
+/// Builds the `win.winsxs_cleanup` optimization recommendation when `DISM` reports
+/// reclaimable WinSxS component store space (`cleanup_recommended` or `>= 512 MiB`).
+pub fn build_winsxs_cleanup_recommendation(
+    info: &WinSxSComponentStoreInfo,
+    profile: &PlatformProfile,
+) -> Option<OptimizationRecommendation> {
+    if !info.cleanup_recommended && info.reclaimable_bytes < WINDOWS_WINSXS_MIN_RECLAIM_BYTES {
+        return None;
+    }
+
+    let mut evidence = Vec::new();
+    if let Some(actual) = info.actual_bytes {
+        evidence.push(format!(
+            "Actual Component Store size: {}",
+            format_gib(actual)
+        ));
+    }
+    if let Some(backups) = info.backups_and_disabled_features_bytes {
+        evidence.push(format!(
+            "Backups and disabled features: {}",
+            format_mib(backups)
+        ));
+    }
+    if let Some(cache) = info.cache_and_temp_bytes {
+        evidence.push(format!("Cache and temporary data: {}", format_mib(cache)));
+    }
+    if let Some(pkgs) = info.reclaimable_packages {
+        evidence.push(format!("Reclaimable packages: {pkgs}"));
+    }
+    evidence.push(format!(
+        "Total reclaimable WinSxS space: {}",
+        format_mib(info.reclaimable_bytes)
+    ));
+    if let Some(ref last) = info.last_cleanup {
+        evidence.push(format!("Date of last cleanup: {last}"));
+    }
+
+    let severity = if info.cleanup_recommended || info.reclaimable_bytes >= 2 * 1024 * 1024 * 1024 {
+        OptimizationSeverity::Warning
+    } else {
+        OptimizationSeverity::Info
+    };
+
+    let args = vec![
+        "/Online".to_string(),
+        "/Cleanup-Image".to_string(),
+        "/StartComponentCleanup".to_string(),
+    ];
+    let requires_elevation = {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        elevation_if_user(
+            profile,
+            "dism.exe",
+            &arg_refs,
+            "Run DISM StartComponentCleanup to reclaim WinSxS space",
+        )
+    };
+
+    Some(OptimizationRecommendation {
+        id: "win.winsxs_cleanup".to_string(),
+        title: "Clean Up Superseded Windows WinSxS Components (DISM)".to_string(),
+        category: OptimizationCategory::Storage,
+        severity,
+        risk: OptimizationRisk::Moderate,
+        summary: OptimizationSummary {
+            root_cause: format!(
+                "Windows Component Store (WinSxS) has {} of superseded update/component backups.",
+                format_mib(info.reclaimable_bytes)
+            ),
+            evidence,
+            why_it_matters: "Accumulated superseded Windows Update payloads inflate C:\\Windows\\WinSxS over time and consume gigabytes of SSD space.".to_string(),
+            expected_outcome: "Runs `DISM /Online /Cleanup-Image /StartComponentCleanup` to safely purge superseded component versions while keeping installed updates intact.".to_string(),
+            rollback_note: Some("Requires elevation. Superseded Windows Update versions removed by StartComponentCleanup cannot be uninstalled later.".to_string()),
+        },
+        action: OptimizationAction::Command {
+            program: "dism.exe".to_string(),
+            args,
+            requires_elevation,
+        },
+        reversible: false,
+    })
+}
+
+pub(super) struct WindowsWinSxSCleanupRule;
+
+impl OptimizationRule for WindowsWinSxSCleanupRule {
+    fn id(&self) -> &'static str {
+        "win.winsxs_cleanup"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Windows { .. })
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let Some(info) = probe_winsxs_component_store(ctx.profile) else {
+            return Vec::new();
+        };
+        build_winsxs_cleanup_recommendation(&info, ctx.profile)
+            .into_iter()
+            .collect()
+    }
+}
+
+/// Parsed Volume Shadow Copy (`vssadmin list shadowstorage`) entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VssShadowStorageInfo {
+    pub volume: String,
+    pub allocated_bytes: u64,
+    pub max_bytes: Option<u64>,
+    pub unbounded: bool,
+}
+
+fn parse_vss_size_bytes(raw: &str) -> (Option<u64>, bool) {
+    let trimmed = raw.trim();
+    if trimmed.to_ascii_uppercase().contains("UNBOUNDED") {
+        return (None, true);
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(num_raw) = parts.next() else {
+        return (None, false);
+    };
+    let Some(unit_raw) = parts.next() else {
+        return (None, false);
+    };
+    let Ok(val) = num_raw.replace(',', ".").parse::<f64>() else {
+        return (None, false);
+    };
+    if !val.is_finite() || val < 0.0 {
+        return (None, false);
+    }
+    let mult = match unit_raw.to_ascii_lowercase().as_str() {
+        "b" | "bytes" => 1.0,
+        "kb" | "kib" => 1024.0,
+        "mb" | "mib" => 1024.0 * 1024.0,
+        "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return (None, false),
+    };
+    (Some((val * mult).round() as u64), false)
+}
+
+fn extract_drive_token(line: &str) -> Option<String> {
+    for token in line.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';'));
+        let bytes = cleaned.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Some(format!("{}:", bytes[0].to_ascii_uppercase() as char));
+        }
+    }
+    None
+}
+
+/// Parses `vssadmin list shadowstorage` output into [`VssShadowStorageInfo`] records.
+pub fn parse_vss_shadowstorage_output(output: &str) -> Vec<VssShadowStorageInfo> {
+    let mut entries = Vec::new();
+    let mut cur_volume: Option<String> = None;
+    let mut cur_allocated: Option<u64> = None;
+    let mut cur_max: Option<u64> = None;
+    let mut cur_unbounded = false;
+
+    let flush = |entries: &mut Vec<VssShadowStorageInfo>,
+                 vol: &mut Option<String>,
+                 alloc: &mut Option<u64>,
+                 max_b: &mut Option<u64>,
+                 unbounded: &mut bool| {
+        if let Some(v) = vol.take() {
+            entries.push(VssShadowStorageInfo {
+                volume: v,
+                allocated_bytes: alloc.unwrap_or(0),
+                max_bytes: *max_b,
+                unbounded: *unbounded,
+            });
+        }
+        *alloc = None;
+        *max_b = None;
+        *unbounded = false;
+    };
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("for volume:") {
+            flush(
+                &mut entries,
+                &mut cur_volume,
+                &mut cur_allocated,
+                &mut cur_max,
+                &mut cur_unbounded,
+            );
+            cur_volume = extract_drive_token(line);
+        } else if lower.starts_with("allocated shadow copy storage space:")
+            && let Some((_, rhs)) = line.split_once(':')
+        {
+            let (bytes, _) = parse_vss_size_bytes(rhs);
+            cur_allocated = bytes;
+        } else if lower.starts_with("maximum shadow copy storage space:")
+            && let Some((_, rhs)) = line.split_once(':')
+        {
+            let (bytes, unb) = parse_vss_size_bytes(rhs);
+            cur_max = bytes;
+            cur_unbounded = unb;
+        }
+    }
+    flush(
+        &mut entries,
+        &mut cur_volume,
+        &mut cur_allocated,
+        &mut cur_max,
+        &mut cur_unbounded,
+    );
+    entries
+}
+
+/// Builds the `win.vss_shadowstorage_cap` advisory recommendation when any volume has unbounded
+/// or oversized (`>= 10 GiB`) Volume Shadow Copy storage.
+pub fn build_vss_shadowstorage_recommendation(
+    entries: &[VssShadowStorageInfo],
+) -> Option<OptimizationRecommendation> {
+    let flagged: Vec<&VssShadowStorageInfo> = entries
+        .iter()
+        .filter(|e| {
+            e.allocated_bytes >= WINDOWS_VSS_LARGE_ALLOCATED_BYTES
+                || (e.unbounded && e.allocated_bytes >= 2 * 1024 * 1024 * 1024)
+        })
+        .collect();
+    if flagged.is_empty() {
+        return None;
+    }
+
+    let evidence: Vec<String> = flagged
+        .iter()
+        .map(|e| {
+            let max_desc = if e.unbounded {
+                "UNBOUNDED".to_string()
+            } else {
+                e.max_bytes
+                    .map(format_gib)
+                    .unwrap_or_else(|| "unknown".to_string())
+            };
+            format!(
+                "Volume {}: allocated {}, max {}",
+                e.volume,
+                format_gib(e.allocated_bytes),
+                max_desc
+            )
+        })
+        .collect();
+
+    let manual_steps: Vec<String> = flagged
+        .iter()
+        .take(4)
+        .map(|e| {
+            format!(
+                "Elevated Command Prompt: `vssadmin resize shadowstorage /for={} /on={} /maxsize=10GB` (or `5%`)",
+                e.volume, e.volume
+            )
+        })
+        .collect();
+
+    Some(OptimizationRecommendation {
+        id: "win.vss_shadowstorage_cap".to_string(),
+        title: "Cap Oversized Windows Volume Shadow Copy (VSS) Storage".to_string(),
+        category: OptimizationCategory::Storage,
+        severity: OptimizationSeverity::Warning,
+        risk: OptimizationRisk::Caution,
+        summary: OptimizationSummary {
+            root_cause: "Windows Volume Shadow Copy (System Restore) storage is unbounded or exceeds 10 GiB.".to_string(),
+            evidence,
+            why_it_matters: "Unbounded VSS shadow storage can silently consume tens of gigabytes of SSD space for old System Restore points.".to_string(),
+            expected_outcome: "Capping shadow storage via `vssadmin resize shadowstorage` bounds System Restore footprint while preserving recent restore points.".to_string(),
+            rollback_note: Some("Advisory-only because resizing VSS shadow storage deletes oldest System Restore points. Re-expand anytime with `/maxsize=UNBOUNDED`.".to_string()),
+        },
+        action: OptimizationAction::Advisory {
+            manual_steps,
+            docs_hint: Some("Advisory-only so existing System Restore points are never purged automatically.".to_string()),
+        },
+        reversible: true,
+    })
+}
+
+pub(super) struct WindowsVssShadowStorageCapRule;
+
+impl OptimizationRule for WindowsVssShadowStorageCapRule {
+    fn id(&self) -> &'static str {
+        "win.vss_shadowstorage_cap"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Windows { .. })
+    }
+
+    fn inspect(&self, _ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        if !has_in_path("vssadmin") {
+            return Vec::new();
+        }
+        let Some((ok, stdout, _)) =
+            probe_command_output("vssadmin", &["list", "shadowstorage"], PROBE_TIMEOUT)
+        else {
+            return Vec::new();
+        };
+        if !ok {
+            return Vec::new();
+        }
+        let entries = parse_vss_shadowstorage_output(&stdout);
+        build_vss_shadowstorage_recommendation(&entries)
+            .into_iter()
+            .collect()
+    }
+}
+
+/// Builds the `win.hibernation_disable` advisory recommendation when `hiberfil.sys` is huge
+/// (`>= 4 GiB`) on desktop/non-battery systems.
+pub fn build_hibernation_disable_recommendation(
+    hiberfil_path: &Path,
+    hiberfil_bytes: u64,
+    has_battery: Option<bool>,
+) -> Option<OptimizationRecommendation> {
+    if hiberfil_bytes < WINDOWS_HIBERFIL_THRESHOLD_BYTES || has_battery == Some(true) {
+        return None;
+    }
+
+    Some(OptimizationRecommendation {
+        id: "win.hibernation_disable".to_string(),
+        title: "Disable Windows Hibernation (`hiberfil.sys`) on Desktop System".to_string(),
+        category: OptimizationCategory::Storage,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Moderate,
+        summary: OptimizationSummary {
+            root_cause: format!(
+                "`{}` is occupying {} on a system without an active battery.",
+                hiberfil_path.display(),
+                format_gib(hiberfil_bytes)
+            ),
+            evidence: vec![
+                format!("Hibernation file: {} ({})", hiberfil_path.display(), format_gib(hiberfil_bytes)),
+                format!(
+                    "Battery detected: {}",
+                    match has_battery {
+                        Some(false) => "no (desktop / AC-powered host)",
+                        None => "unknown",
+                        Some(true) => "yes",
+                    }
+                ),
+            ],
+            why_it_matters: "Windows reserves ~40% of system RAM in `hiberfil.sys` even on desktops that never hibernate, locking up 4–32+ GiB of fast NVMe space.".to_string(),
+            expected_outcome: "Running `powercfg /h off` from an Administrator prompt immediately removes `hiberfil.sys` and reclaims its space (or `powercfg /h /type reduced` keeps Fast Startup with a smaller file).".to_string(),
+            rollback_note: Some("Disabling hibernation also disables Windows Fast Startup. Re-enable anytime with `powercfg /h on`.".to_string()),
+        },
+        action: OptimizationAction::Advisory {
+            manual_steps: vec![
+                "Elevated Command Prompt to disable hibernation completely: `powercfg /h off`".to_string(),
+                "Or keep Fast Startup with reduced footprint: `powercfg /h /type reduced`".to_string(),
+            ],
+            docs_hint: Some("Advisory-only so hibernation/Fast Startup state is only changed with explicit user confirmation.".to_string()),
+        },
+        reversible: true,
+    })
+}
+
+pub(super) struct WindowsHibernationDisableRule;
+
+impl OptimizationRule for WindowsHibernationDisableRule {
+    fn id(&self) -> &'static str {
+        "win.hibernation_disable"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Windows { .. })
+    }
+
+    fn inspect(&self, _ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let sys_drive = std::env::var_os("SystemDrive")
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "C:".to_string());
+        let hiberfil_path = PathBuf::from(format!(
+            "{}\\hiberfil.sys",
+            sys_drive.trim_end_matches(['\\', '/'])
+        ));
+        let Ok(meta) = std::fs::symlink_metadata(&hiberfil_path) else {
+            return Vec::new();
+        };
+        if !meta.is_file() {
+            return Vec::new();
+        }
+        let hw = broomie_monitor::sample_hardware_health();
+        let has_battery = hw.battery.map(|b| b.present);
+        build_hibernation_disable_recommendation(&hiberfil_path, meta.len(), has_battery)
+            .into_iter()
+            .collect()
+    }
 }

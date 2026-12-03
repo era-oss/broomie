@@ -754,3 +754,451 @@ fn large_cleaner_list_pagination_caps_dom_and_pages() {
     rt.frame(0.0);
     assert!(rt.find("cleaner-item-0").is_some());
 }
+
+#[test]
+fn v0_3_0_predictive_smart_monitor_and_recovery_gate_ui() {
+    use broomie_core::monitor::{
+        SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
+    };
+    use broomie_core::recovery::{DriveEntry, EncryptionStatus, PartitionScheme};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    assert!(!state.recovery.allow_failing_drive);
+
+    let (_, monitor_cmds) =
+        build_section_commands(&state, &backend.paths().home, GuiSection::Monitor);
+    assert!(
+        monitor_cmds
+            .iter()
+            .any(|c| matches!(c, CoreCommand::SamplePredictiveSmart))
+    );
+    let (_, recovery_cmds) =
+        build_section_commands(&state, &backend.paths().home, GuiSection::Recovery);
+    assert!(
+        recovery_cmds
+            .iter()
+            .any(|c| matches!(c, CoreCommand::SamplePredictiveSmart))
+    );
+
+    state.apply_event(CoreEvent::PredictiveSmartReady {
+        reports: vec![
+            SmartPredictiveReport {
+                device_id: "/dev/nvme0n1".to_string(),
+                model: "Samsung 990 PRO".to_string(),
+                protocol: SmartProtocol::Nvme,
+                grade: SmartHealthGrade::Healthy,
+                temperature_c: Some(40),
+                wear_percent: Some(3),
+                nvme_available_spare: Some(100),
+                nvme_media_errors: Some(0),
+                nvme_critical_warning: Some(0),
+                ..Default::default()
+            },
+            SmartPredictiveReport {
+                device_id: "/dev/sdb".to_string(),
+                model: "Failing HDD".to_string(),
+                protocol: SmartProtocol::Sata,
+                grade: SmartHealthGrade::Failing,
+                temperature_c: Some(48),
+                reallocated_sectors: Some(120),
+                reported_uncorrect: Some(5),
+                command_timeouts: Some(2),
+                pending_sectors: Some(14),
+                uncorrectable_sectors: Some(9),
+                reasons: vec!["ATA ID 5 Reallocated_Sector_Ct = 120".to_string()],
+                recommend_image_first: true,
+                ..Default::default()
+            },
+        ],
+        trends: vec![
+            SmartTrendDelta {
+                reallocated_delta: 0,
+                pending_delta: 0,
+                uncorrectable_delta: 0,
+                nvme_media_errors_delta: 0,
+                worsening: false,
+                summary: "Stable".to_string(),
+            },
+            SmartTrendDelta {
+                reallocated_delta: 12,
+                pending_delta: 3,
+                uncorrectable_delta: 2,
+                nvme_media_errors_delta: 0,
+                worsening: true,
+                summary: "Worsening S.M.A.R.T. trend: reallocated +12".to_string(),
+            },
+        ],
+    });
+
+    state.section = GuiSection::Monitor;
+    let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+    rt.frame(0.0);
+    assert!(rt.find("monitor-predictive-smart-card-0").is_some());
+    assert!(rt.find("monitor-predictive-smart-card-1").is_some());
+    assert!(rt.find("monitor-smart-trend-1").is_some());
+
+    // Switch to Recovery -> Deep Scan on failing /dev/sdb1
+    rt.update(|s, _tx| {
+        s.section = GuiSection::Recovery;
+        s.recovery.sub_tab = crate::state::RecoverySubTab::DeepScan;
+        s.recovery.drives = vec![DriveEntry {
+            id: "sdb1".to_string(),
+            name: "Data".to_string(),
+            device_path: PathBuf::from("/dev/sdb1"),
+            mount_points: Vec::new(),
+            total_bytes: 1_000_000_000,
+            sector_size: 512,
+            filesystem: Some("ext4".to_string()),
+            removable: false,
+            is_ssd: Some(false),
+            is_system_volume: false,
+            encryption: EncryptionStatus::Unencrypted,
+            scheme: PartitionScheme::Gpt,
+        }];
+        s.recovery.selected_source_path = Some(PathBuf::from("/dev/sdb1"));
+    });
+    rt.frame(0.0);
+
+    assert!(rt.find("recovery-smart-badge").is_some());
+    assert!(rt.find("recovery-warn-smart-failing").is_some());
+    assert!(rt.find("recovery-image-first-btn").is_some());
+    assert!(rt.find("recovery-override-failing-btn").is_some());
+
+    // Click Image First CTA -> switches to Imaging tab with failing banner
+    let (img_x, img_y) = rt
+        .find("recovery-image-first-btn")
+        .expect("image first btn");
+    rt.pointer_down(img_x, img_y);
+    rt.pointer_up(img_x, img_y);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.recovery.sub_tab,
+        crate::state::RecoverySubTab::Imaging
+    );
+    assert!(rt.find("imaging-smart-badge").is_some());
+    assert!(rt.find("imaging-smart-failing-banner").is_some());
+
+    // Switch back to DeepScan and click override -> opens confirm modal with danger checkbox
+    rt.update(|s, _tx| {
+        s.recovery.sub_tab = crate::state::RecoverySubTab::DeepScan;
+    });
+    rt.frame(0.0);
+    let (ox, oy) = rt
+        .find("recovery-override-failing-btn")
+        .expect("override btn");
+    rt.pointer_down(ox, oy);
+    rt.pointer_up(ox, oy);
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(GuiConfirmAction::EnableAllowFailingDriveOverride)
+    ));
+    assert!(
+        rt.state
+            .confirm_modal
+            .as_ref()
+            .is_some_and(|m| m.is_danger && m.requires_checkbox)
+    );
+
+    let (cx, cy) = rt.find("confirm-danger-ack").expect("danger ack");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.0);
+    let (ex, ey) = rt.find("confirm-execute-btn").expect("confirm execute");
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    rt.frame(0.0);
+    assert!(rt.state.recovery.allow_failing_drive);
+}
+
+#[test]
+fn v0_3_0_zero_loss_dedupe_cloud_domains_snapshots_apps_sentinel_ui() {
+    use broomie_core::ScanSummary;
+    use broomie_core::analyzer::{
+        AppRemnant, AppSource, BrowserExtensionInfo, DedupeAction, DiskPathDelta, DiskSnapshotDiff,
+        DuplicateGroup, DuplicateReport, InstalledApp, RemnantKind, ZeroLossDedupeItemResult,
+        ZeroLossDedupeReport,
+    };
+    use broomie_core::cleaners::{
+        CleanItem, CleanMethod, CleanerCategory, CloudProviderSummary, CloudStorageSummary,
+        DomainStorageEntry, RiskLevel,
+    };
+    use broomie_core::platform::CloudProvider;
+    use broomie_core::storage::{DiskSnapshotSummary, SentinelEventRecord};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+
+    // 1. Cleaner: Cloud storage + CloudDehydrate badge + Browser Domain Storage allowlist toggle
+    state.section = GuiSection::Cleaner;
+    state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Quick,
+        items: vec![CleanItem {
+            id: "cloud.icloud:old_iso".to_string(),
+            cleaner_id: "cloud.dehydrate".to_string(),
+            label: "Old ISO in iCloud".to_string(),
+            path: PathBuf::from("/tmp/iCloud/old.iso"),
+            allowed_root: Some(PathBuf::from("/tmp/iCloud")),
+            size_bytes: 512 * 1024 * 1024,
+            file_count: 1,
+            category: CleanerCategory::Disk,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::CloudDehydrate,
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        }],
+        total_bytes: 512 * 1024 * 1024,
+        selected_bytes: 0,
+        duration_ms: 4,
+    }));
+    state.apply_event(CoreEvent::CloudStorageReady(Box::new(
+        CloudStorageSummary {
+            providers: vec![CloudProviderSummary {
+                provider: CloudProvider::ICloud,
+                hydrated_bytes: 1024 * 1024 * 1024,
+                hydrated_files: 12,
+                dataless_placeholders: 85,
+                cache_bytes: 0,
+                roots: vec![PathBuf::from("/tmp/iCloud")],
+            }],
+            total_hydrated_bytes: 1024 * 1024 * 1024,
+            total_hydrated_files: 12,
+            total_dataless_placeholders: 85,
+            total_cache_bytes: 0,
+        },
+    )));
+    state.apply_event(CoreEvent::BrowserDomainStorageReady(vec![
+        DomainStorageEntry {
+            domain: "tracker.example.com".to_string(),
+            browsers: vec!["Chrome".to_string()],
+            cookie_count: 15,
+            history_count: 3,
+            local_storage_bytes: 4096,
+            indexed_db_bytes: 8192,
+            service_worker_bytes: 0,
+            total_bytes: 12288,
+            is_allowlisted: false,
+            is_suggested_login: false,
+        },
+    ]));
+
+    let mut rt = new_headless_runtime(state, (1280.0, 2000.0));
+    rt.frame(0.0);
+    assert!(rt.find("cleaner-dehydrate-badge-0").is_some());
+    assert!(rt.find("cloud-storage-card").is_some());
+    assert!(rt.find("cloud-provider-row-0").is_some());
+    assert!(rt.find("cleaner-browser-domains-card").is_some());
+    assert!(rt.find("browser-domain-row-0").is_some());
+
+    let (ax, ay) = rt
+        .find("browser-domain-allowlist-btn-0")
+        .expect("allowlist toggle");
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(0.0);
+    assert!(rt.state.is_domain_allowlisted("tracker.example.com"));
+    assert!(rt.state.browser_domains[0].is_allowlisted);
+
+    // 2. Disk: Snapshots & Diff panel + Zero-Loss Reflink / Hardlink modal
+    rt.update(|s, _tx| {
+        s.section = GuiSection::Disk;
+        s.disk_subview = DiskSubView::SpaceLens;
+        s.apply_event(CoreEvent::DiskSnapshotSaved(DiskSnapshotSummary {
+            id: "snap-1".to_string(),
+            root_path: "/tmp".to_string(),
+            label: Some("Before".to_string()),
+            captured_at_ms: 1000,
+            total_bytes: 10_000,
+            file_count: 5,
+            dir_count: 2,
+        }));
+        s.apply_event(CoreEvent::DiskSnapshotDiffReady(Box::new(
+            DiskSnapshotDiff {
+                before_total_bytes: 10_000,
+                after_total_bytes: 14_000,
+                net_delta_bytes: 4_000,
+                top_grew: vec![DiskPathDelta {
+                    relative_path: "logs".to_string(),
+                    path: PathBuf::from("/tmp/logs"),
+                    before_bytes: 1_000,
+                    after_bytes: 5_000,
+                    delta_bytes: 4_000,
+                    is_dir: true,
+                }],
+                top_shrunk: Vec::new(),
+                added_paths: Vec::new(),
+                removed_paths: Vec::new(),
+            },
+        )));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("disk-snapshots-card").is_some());
+    assert!(rt.find("disk-snapshot-row-0").is_some());
+    assert!(rt.find("disk-snapshot-diff-panel").is_some());
+
+    let (dx, dy) = rt
+        .find("disk-snapshot-delete-btn-0")
+        .expect("delete snap btn");
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(GuiConfirmAction::DeleteDiskSnapshot { .. })
+    ));
+    let (cex, cey) = rt.find("confirm-execute-btn").expect("confirm delete");
+    rt.pointer_down(cex, cey);
+    rt.pointer_up(cex, cey);
+    rt.frame(0.0);
+    assert!(rt.state.disk_snapshots.is_empty());
+
+    // Exact duplicates -> Hardlink confirm modal & Reflink dispatch
+    let keep_p = PathBuf::from("/tmp/dup_keep.bin");
+    let drop_p = PathBuf::from("/tmp/dup_drop.bin");
+    rt.update(|s, _tx| {
+        s.disk_subview = DiskSubView::Duplicates;
+        s.duplicates = Some(DuplicateReport {
+            scanned_files: 2,
+            groups: vec![DuplicateGroup {
+                hash_hex: "abc".to_string(),
+                file_size: 4096,
+                paths: vec![keep_p.clone(), drop_p.clone()],
+                wasted_bytes: 4096,
+            }],
+            total_wasted_bytes: 4096,
+        });
+        s.selected_dupe_paths.insert(drop_p.clone());
+    });
+    rt.frame(0.0);
+
+    let (hx, hy) = rt.find("disk-dupes-hardlink-btn").expect("hardlink btn");
+    rt.pointer_down(hx, hy);
+    rt.pointer_up(hx, hy);
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(GuiConfirmAction::DedupeZeroLoss {
+            action: DedupeAction::Hardlink,
+            ..
+        })
+    ));
+    assert!(
+        rt.state
+            .confirm_modal
+            .as_ref()
+            .is_some_and(|m| m.is_danger && m.requires_checkbox)
+    );
+
+    rt.update(|s, _tx| {
+        s.confirm_modal = None;
+        s.apply_event(CoreEvent::ZeroLossDedupeCompleted(Box::new(
+            ZeroLossDedupeReport {
+                keep: keep_p.clone(),
+                action: DedupeAction::Reflink,
+                dry_run: false,
+                results: vec![ZeroLossDedupeItemResult {
+                    target: drop_p.clone(),
+                    action: DedupeAction::Reflink,
+                    succeeded: true,
+                    skipped_unsupported: false,
+                    dry_run: false,
+                    reclaimed_bytes: 4096,
+                    error: None,
+                }],
+                total_reclaimed_bytes: 4096,
+                succeeded_count: 1,
+                skipped_unsupported_count: 0,
+                failed_count: 0,
+            },
+        )));
+    });
+    assert!(!rt.state.selected_dupe_paths.contains(&drop_p));
+    assert!(!rt.state.toasts.is_empty());
+
+    // 3. AppsStartup: Factory Reset, Forced Uninstall, Extensions sub-tab
+    let app = InstalledApp {
+        name: "Slack".to_string(),
+        identifier: "com.tinyspeck.slackmacgap".to_string(),
+        version: Some("4.39.0".to_string()),
+        install_path: Some(PathBuf::from("/opt/Slack")),
+        estimated_size_bytes: Some(120 * 1024 * 1024),
+        source: AppSource::Flatpak,
+    };
+    rt.update(|s, _tx| {
+        s.section = GuiSection::AppsStartup;
+        s.apps_subview = crate::state::AppsSubView::Uninstaller;
+        s.apply_event(CoreEvent::UninstallerReady {
+            apps: vec![app.clone()],
+            remnants: Vec::new(),
+        });
+        s.apply_event(CoreEvent::AppFactoryResetReady {
+            app: Box::new(app.clone()),
+            remnants: vec![AppRemnant {
+                app_name: "Slack".to_string(),
+                path: PathBuf::from("/tmp/SlackConfig"),
+                size_bytes: 4096,
+                kind: RemnantKind::Config,
+            }],
+        });
+    });
+    rt.frame(0.0);
+    assert!(rt.find("apps-factory-reset-btn").is_some());
+    assert!(rt.find("app-factory-reset-card").is_some());
+    let (fx, fy) = rt
+        .find("apps-factory-reset-clean-btn")
+        .expect("factory reset clean btn");
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.confirm_modal.as_ref().and_then(|m| m.mode),
+        Some(DeletionMode::Trash)
+    );
+
+    rt.update(|s, _tx| {
+        s.confirm_modal = None;
+        s.apps_subview = crate::state::AppsSubView::Extensions;
+        s.apply_event(CoreEvent::BrowserExtensionsReady(vec![
+            BrowserExtensionInfo {
+                browser: "Chrome".to_string(),
+                profile: "Default".to_string(),
+                id: "ext-1".to_string(),
+                name: "AdBlocker".to_string(),
+                version: "1.0".to_string(),
+                description: None,
+                path: PathBuf::from("/tmp/ext-1"),
+                permissions: vec!["webRequest".to_string()],
+                host_permissions: vec!["<all_urls>".to_string()],
+                risk_flags: vec!["webRequest".to_string(), "<all_urls>".to_string()],
+                size_bytes: 2048,
+                enabled: Some(true),
+            },
+        ]));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("browser-ext-row-0").is_some());
+    assert!(rt.find("browser-ext-risk-0").is_some());
+
+    // 4. JunkRadar -> Sentinel Leftover Clean
+    rt.update(|s, _tx| {
+        s.section = GuiSection::JunkRadar;
+        s.radar_subview = crate::state::RadarSubView::Sentinel;
+        s.apply_event(CoreEvent::SentinelEventsReady(vec![SentinelEventRecord {
+            id: Some(7),
+            captured_at: chrono::Utc::now(),
+            app_name: "Slack".to_string(),
+            trigger_path: "/tmp/Slack.desktop".to_string(),
+            event_kind: "app_trashed".to_string(),
+            remnant_count: 1,
+            remnant_bytes: 4096,
+            detail_json: "{}".to_string(),
+            acknowledged: false,
+        }]));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("sentinel-clean-leftovers-0").is_some());
+}

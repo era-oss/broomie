@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-use crate::hardware::HardwareHealthSnapshot;
+use crate::hardware::{HardwareHealthSnapshot, SmartHealthGrade, SmartPredictiveReport};
 use crate::resources::{DiskStats, ResourceSnapshot};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -14,8 +14,10 @@ const CRITICAL_DISK_FREE_BYTES: u64 = 30 * GIB;
 const CRITICAL_DISK_OVERALL_CAP: u8 = 49;
 const CRITICAL_DISK_FACTOR_CAP: u8 = 4;
 const CRITICAL_SMART_OVERALL_CAP: u8 = 44;
+const WARNING_SMART_OVERALL_CAP: u8 = 64;
 const CRITICAL_SMART_WEAR_PERCENT: u8 = 95;
 const WARNING_SMART_WEAR_PERCENT: u8 = 80;
+const WARNING_SMART_TEMP_C: f32 = 65.0;
 const WARNING_BATTERY_HEALTH_PERCENT: f32 = 75.0;
 
 const CPU_MAX_SCORE: u8 = 25;
@@ -182,6 +184,17 @@ pub fn compute_health_score_with_hardware(
                 disk.device
             ));
         }
+
+        if !(is_failing || critical_wear)
+            && let Some(temp) = disk.temperature_celsius
+            && temp.is_finite()
+            && temp >= WARNING_SMART_TEMP_C
+        {
+            base.warnings.push(format!(
+                "Warning: Disk {} temperature elevated ({temp:.0}°C)",
+                disk.device
+            ));
+        }
     }
 
     if let Some(ref battery) = hw.battery
@@ -199,6 +212,71 @@ pub fn compute_health_score_with_hardware(
         base.grade = HealthGrade::from_score(base.score);
     }
 
+    base
+}
+
+/// Applies predictive S.M.A.R.T. grades ([`SmartHealthGrade::Failing`] / [`SmartHealthGrade::Warning`])
+/// onto an existing [`SystemHealthScore`], capping overall health and appending actionable warnings.
+pub fn apply_smart_predictive_reports(
+    score: &mut SystemHealthScore,
+    reports: &[SmartPredictiveReport],
+) {
+    let mut any_failing = false;
+    let mut any_warning = false;
+
+    for report in reports {
+        let reason_str = if report.reasons.is_empty() {
+            match report.grade {
+                SmartHealthGrade::Failing => "S.M.A.R.T. predictive failure".to_string(),
+                SmartHealthGrade::Warning => "S.M.A.R.T. predictive warning".to_string(),
+                SmartHealthGrade::Healthy | SmartHealthGrade::Unknown => String::new(),
+            }
+        } else {
+            report.reasons.join("; ")
+        };
+
+        match report.grade {
+            SmartHealthGrade::Failing => {
+                any_failing = true;
+                let suffix = if report.recommend_image_first {
+                    "; create disk image first"
+                } else {
+                    ""
+                };
+                score.warnings.push(format!(
+                    "Critical: Disk {} ({reason_str}{suffix})",
+                    report.device_id
+                ));
+            }
+            SmartHealthGrade::Warning => {
+                any_warning = true;
+                score
+                    .warnings
+                    .push(format!("Warning: Disk {} ({reason_str})", report.device_id));
+            }
+            SmartHealthGrade::Healthy | SmartHealthGrade::Unknown => {}
+        }
+    }
+
+    if any_failing {
+        score.score = score.score.min(CRITICAL_SMART_OVERALL_CAP);
+        score.grade = HealthGrade::from_score(score.score);
+    } else if any_warning {
+        score.score = score.score.min(WARNING_SMART_OVERALL_CAP);
+        score.grade = HealthGrade::from_score(score.score);
+    }
+}
+
+/// Computes a deterministic 0–100 [`SystemHealthScore`] incorporating both [`HardwareHealthSnapshot`]
+/// and predictive [`SmartPredictiveReport`] assessments.
+pub fn compute_health_score_with_smart_reports(
+    snapshot: &ResourceSnapshot,
+    agent_anomalies: usize,
+    hardware: Option<&HardwareHealthSnapshot>,
+    predictive_reports: &[SmartPredictiveReport],
+) -> SystemHealthScore {
+    let mut base = compute_health_score_with_hardware(snapshot, agent_anomalies, hardware);
+    apply_smart_predictive_reports(&mut base, predictive_reports);
     base
 }
 

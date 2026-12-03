@@ -3,16 +3,17 @@
 
 use std::collections::BTreeMap;
 
-use broomie_core::cleaners::{CleanItem, CleanerCategory};
+use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory};
+use broomie_core::platform::CloudProvider;
 use broomie_i18n::tr;
-use rune::{Cx, El, Tx, col, el, row, text};
+use rune::{Cx, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Progress, SegmentedControl, SplitPane, glyphs,
 };
 
 use crate::components::inspector::{
-    copyable_command_box, deletion_mode_bar, empty_state, kv_row, risk_badge, section_card,
-    status_pill,
+    copyable_command_box, deletion_mode_bar, empty_state, kv_row, neutral_badge, risk_badge,
+    section_card, status_pill,
 };
 use crate::state::{
     CleanerCategoryFilter, FolderPickTarget, GuiAction, GuiListKind, GuiState, RiskFilter,
@@ -307,6 +308,18 @@ pub fn render<S: GuiHost>(
                             )
                             .child(Progress::new(Some(size_ratio)).build(k)),
                     )
+                    .child(if matches!(item.method, CleanMethod::CloudDehydrate) {
+                        status_pill(
+                            theme,
+                            tr(lang, "cloud.dehydrate"),
+                            k.c.info.fg,
+                            k.c.info.bg,
+                            k.c.info.border,
+                        )
+                        .key(format!("cleaner-dehydrate-badge-{idx}"))
+                    } else {
+                        el().w(0.0).h(0.0).a11y_hidden()
+                    })
                     .child(risk_badge(theme, item.risk));
 
                 let mut outer_row = row()
@@ -406,6 +419,16 @@ pub fn render<S: GuiHost>(
             details = details.child(kv_row(theme, "Notes", notes, false));
         }
 
+        if matches!(item.method, CleanMethod::CloudDehydrate) {
+            details = details.child(status_pill(
+                theme,
+                tr(lang, "cloud.dehydrate"),
+                k.c.info.fg,
+                k.c.info.bg,
+                k.c.info.border,
+            ));
+        }
+
         section_card(
             theme,
             "cleaner-inspector",
@@ -440,6 +463,278 @@ pub fn render<S: GuiHost>(
         .gap(12.0)
         .child(toolbar)
         .child(split)
+        .child(render_cloud_storage_card(state, theme, dispatch))
+        .child(render_browser_domains_card(state, theme, dispatch))
+}
+
+fn format_cloud_provider(provider: CloudProvider) -> &'static str {
+    match provider {
+        CloudProvider::ICloud => "iCloud Drive",
+        CloudProvider::OneDrive => "OneDrive",
+        CloudProvider::Dropbox => "Dropbox",
+        CloudProvider::GoogleDrive => "Google Drive",
+        CloudProvider::Other => "Cloud Storage",
+    }
+}
+
+/// Renders the Cloud Storage & Local Cache summary card (`F02`) shared by Cleaner and Disk views.
+pub(crate) fn render_cloud_storage_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.config.lang;
+    let scan_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ScanCloudStorage);
+        })
+        .build(k)
+        .key("cloud-storage-refresh-btn");
+
+    let body = if let Some(summary) = &state.cloud_storage {
+        if summary.providers.is_empty()
+            && summary.total_hydrated_bytes == 0
+            && summary.total_dataless_placeholders == 0
+            && summary.total_cache_bytes == 0
+        {
+            empty_state(
+                theme,
+                "cloud-storage-empty",
+                tr(lang, "cloud.title"),
+                tr(lang, "cloud.empty"),
+            )
+        } else {
+            let mut ccol = col().w_full().gap(6.0).child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(neutral_badge(
+                        theme,
+                        format!(
+                            "{}: {} ({} files)",
+                            tr(lang, "cloud.reclaim_local"),
+                            format_bytes(summary.total_hydrated_bytes),
+                            summary.total_hydrated_files
+                        ),
+                    ))
+                    .child(neutral_badge(
+                        theme,
+                        format!("{} dataless", summary.total_dataless_placeholders),
+                    ))
+                    .child(neutral_badge(
+                        theme,
+                        format!("Cache: {}", format_bytes(summary.total_cache_bytes)),
+                    )),
+            );
+
+            for (idx, prov) in summary.providers.iter().enumerate() {
+                let name = format_cloud_provider(prov.provider);
+                ccol = ccol.child(
+                    row()
+                        .key(format!("cloud-provider-row-{idx}"))
+                        .role("group")
+                        .label(format!(
+                            "{name}: {} hydrated ({} files), {} dataless placeholders, {} cache",
+                            format_bytes(prov.hydrated_bytes),
+                            prov.hydrated_files,
+                            prov.dataless_placeholders,
+                            format_bytes(prov.cache_bytes)
+                        ))
+                        .w_full()
+                        .padding(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .flex_wrap()
+                        .radius(k.radius.sm)
+                        .fill(k.c.layer_02)
+                        .child(text(name).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(status_pill(
+                            theme,
+                            tr(lang, "cloud.dehydrate"),
+                            k.c.info.fg,
+                            k.c.info.bg,
+                            k.c.info.border,
+                        ))
+                        .child(spacer())
+                        .child(
+                            text(format!(
+                                "{} ({} files) • {} dataless • {} cache",
+                                format_bytes(prov.hydrated_bytes),
+                                prov.hydrated_files,
+                                prov.dataless_placeholders,
+                                format_bytes(prov.cache_bytes)
+                            ))
+                            .font(k.ty.mono)
+                            .color(k.c.text_muted),
+                        ),
+                );
+            }
+            ccol
+        }
+    } else {
+        empty_state(
+            theme,
+            "cloud-storage-empty",
+            tr(lang, "cloud.title"),
+            tr(lang, "cloud.empty"),
+        )
+    };
+
+    section_card(
+        theme,
+        "cloud-storage-card",
+        tr(lang, "cloud.title"),
+        Some(tr(lang, "cloud.reclaim_local").to_string()),
+        Some(k.c.info.fg),
+        None,
+        vec![scan_btn],
+        body,
+    )
+}
+
+fn render_browser_domains_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.config.lang;
+    let domains = state.filtered_browser_domains();
+
+    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::InspectBrowserDomainStorage);
+        })
+        .build(k)
+        .key("privacy-domains-refresh-btn");
+
+    let body = if domains.is_empty() {
+        empty_state(
+            theme,
+            "privacy-domains-empty",
+            tr(lang, "privacy.domains"),
+            tr(lang, "privacy.allowlist"),
+        )
+    } else {
+        let mut dcol = col().w_full().gap(6.0);
+        for (idx, entry) in domains.iter().take(30).enumerate() {
+            let dom = entry.domain.clone();
+            let allowlisted = entry.is_allowlisted || state.is_domain_allowlisted(&entry.domain);
+            let mut r = row()
+                .key(format!("browser-domain-row-{idx}"))
+                .role("group")
+                .label(format!(
+                    "{} ({}) — {} cookies, {}",
+                    entry.domain,
+                    entry.browsers.join(", "),
+                    entry.cookie_count,
+                    format_bytes(entry.total_bytes)
+                ))
+                .w_full()
+                .padding(8.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .flex_wrap()
+                                .child(
+                                    text(&entry.domain)
+                                        .font(k.ty.ui_medium)
+                                        .color(k.c.text_base),
+                                )
+                                .child(neutral_badge(theme, entry.browsers.join(", ")))
+                                .child(if allowlisted {
+                                    status_pill(
+                                        theme,
+                                        tr(lang, "privacy.allowlist"),
+                                        k.c.success.fg,
+                                        k.c.success.bg,
+                                        k.c.success.border,
+                                    )
+                                } else {
+                                    el().w(0.0).h(0.0).a11y_hidden()
+                                })
+                                .child(if entry.is_suggested_login {
+                                    status_pill(
+                                        theme,
+                                        tr(lang, "privacy.suggest_logins"),
+                                        k.c.info.fg,
+                                        k.c.info.bg,
+                                        k.c.info.border,
+                                    )
+                                } else {
+                                    el().w(0.0).h(0.0).a11y_hidden()
+                                }),
+                        )
+                        .child(
+                            text(format!(
+                                "{} cookies • {} history • LS {} • IDB {} • SW {} • Total {}",
+                                entry.cookie_count,
+                                entry.history_count,
+                                format_bytes(entry.local_storage_bytes),
+                                format_bytes(entry.indexed_db_bytes),
+                                format_bytes(entry.service_worker_bytes),
+                                format_bytes(entry.total_bytes),
+                            ))
+                            .font(k.ty.mono)
+                            .color(k.c.text_muted)
+                            .truncate(),
+                        ),
+                )
+                .child(
+                    Button::new(tr(lang, "privacy.allowlist"))
+                        .variant(if allowlisted {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleDomainAllowlist(dom.clone()));
+                        })
+                        .build(k)
+                        .key(format!("browser-domain-allowlist-btn-{idx}")),
+                );
+            r = r.border(
+                1.0,
+                if allowlisted {
+                    k.c.success.border
+                } else {
+                    k.c.border_muted
+                },
+            );
+            dcol = dcol.child(r);
+        }
+        dcol
+    };
+
+    section_card(
+        theme,
+        "cleaner-browser-domains-card",
+        tr(lang, "privacy.domains"),
+        Some(tr(lang, "privacy.allowlist").to_string()),
+        Some(k.c.info.fg),
+        None,
+        vec![refresh_btn],
+        body,
+    )
 }
 
 fn render_external_volume<S: GuiHost>(

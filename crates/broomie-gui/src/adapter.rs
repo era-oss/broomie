@@ -87,8 +87,7 @@ impl GuiAdapter {
                     .await?;
             }
             GuiSection::Cleaner => {
-                self.dispatch_command_cancellable(
-                    state,
+                let cmds = [
                     CoreCommand::ScanCleaners {
                         profile: ScanProfile::Quick,
                         filter: None,
@@ -96,9 +95,11 @@ impl GuiAdapter {
                         include_recent_projects: false,
                         sweep_days: None,
                     },
-                    cancel,
-                )
-                .await?;
+                    CoreCommand::ScanCloudStorage,
+                    CoreCommand::InspectBrowserDomainStorage,
+                ];
+                self.dispatch_section_commands(state, "Cleaner", cmds, cancel)
+                    .await?;
             }
             GuiSection::DevCaches => {
                 self.dispatch_command_cancellable(
@@ -126,7 +127,7 @@ impl GuiAdapter {
                         max_depth: Some(3),
                     },
                     CoreCommand::FindLargeOld {
-                        root,
+                        root: root.clone(),
                         filter: LargeOldFilter {
                             min_size_bytes: state.large_min_size_mb.saturating_mul(1024 * 1024),
                             min_age_days: state.large_age_filter.min_age_days(),
@@ -134,6 +135,11 @@ impl GuiAdapter {
                         },
                     },
                     CoreCommand::ListHiddenSpaceInsights,
+                    CoreCommand::ScanCloudStorage,
+                    CoreCommand::ListDiskSnapshots {
+                        root: Some(root),
+                        limit: 30,
+                    },
                 ];
                 self.dispatch_section_commands(state, "Disk scan", cmds, cancel)
                     .await?;
@@ -146,6 +152,7 @@ impl GuiAdapter {
                     CoreCommand::ListSnapshots,
                     CoreCommand::ListRecoveryDrives,
                     CoreCommand::ListRecoverySessions { limit: 30 },
+                    CoreCommand::SamplePredictiveSmart,
                 ];
                 self.dispatch_section_commands(state, "Recovery", cmds, cancel.clone())
                     .await?;
@@ -190,6 +197,7 @@ impl GuiAdapter {
                 let cmds = [
                     CoreCommand::SampleResources,
                     CoreCommand::SampleHardwareHealth,
+                    CoreCommand::SamplePredictiveSmart,
                     CoreCommand::SampleProcessNetwork { top: 10 },
                 ];
                 self.dispatch_section_commands(state, "Monitor", cmds, cancel)
@@ -219,6 +227,7 @@ impl GuiAdapter {
                     CoreCommand::ScanOrphanedAppData,
                     CoreCommand::ScanOutdatedPackages,
                     CoreCommand::ListStartup,
+                    CoreCommand::ListBrowserExtensions,
                 ];
                 self.dispatch_section_commands(state, "Apps & Startup", cmds, cancel)
                     .await?;

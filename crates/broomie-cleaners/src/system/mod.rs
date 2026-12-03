@@ -15,4 +15,7 @@ pub use mail_attachments::{
     DEFAULT_MIN_ATTACHMENT_AGE_DAYS, DEFAULT_MIN_ATTACHMENT_BYTES, MailAttachmentsCleaner,
     scan_heavy_attachments_in,
 };
-pub use windows::WindowsSystemCleaner;
+pub use windows::{
+    WinSxSComponentStoreInfo, WindowsSystemCleaner, parse_dism_component_store_output,
+    probe_winsxs_component_store,
+};

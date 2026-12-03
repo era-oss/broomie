@@ -3,14 +3,16 @@ use std::path::{Path, PathBuf};
 
 use broomie_analyzer::uninstaller::parse_macos_info_plist;
 use broomie_analyzer::{
-    AppRemnant, AppSource, InstalledApp, find_app_remnants, list_installed_apps,
+    AppRemnant, AppSource, InstalledApp, RemnantKind, find_app_remnants, list_installed_apps,
 };
+use broomie_cleaners::CleanItem;
 use broomie_monitor::{SentinelCandidate, SentinelTriggerKind, send_sentinel_notification};
 use broomie_platform::{PlatformProfile, StandardPaths};
 use broomie_storage::{SentinelEventRecord, StorageDb};
 use chrono::Utc;
 
 use crate::error::BroomieError;
+use crate::safety::{SafetyGuard, clean_item_from_remnant};
 
 /// Handles an observed [`SentinelCandidate`] removal or trash event in strictly read-only mode.
 ///
@@ -137,6 +139,67 @@ pub fn handle_sentinel_candidate_with_profile(
     }
 
     Ok(record)
+}
+
+pub(crate) fn sentinel_record_to_clean_items(
+    event: &SentinelEventRecord,
+    guard: Option<&SafetyGuard>,
+) -> Vec<CleanItem> {
+    let Ok(detail) = serde_json::from_str::<serde_json::Value>(&event.detail_json) else {
+        return Vec::new();
+    };
+    let Some(entries) = detail.get("remnants").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+
+    let mut items = Vec::with_capacity(entries.len());
+    let mut seen = HashSet::new();
+    for entry in entries {
+        let Some(raw_path) = entry.get("path").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let path = PathBuf::from(raw_path);
+        if raw_path.trim().is_empty() || !seen.insert(path.clone()) {
+            continue;
+        }
+        if let Some(safety) = guard {
+            if safety.is_protected_path(&path) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if safety.validate_path(&path, path.parent()).is_err() {
+                continue;
+            }
+        }
+        let size_bytes = entry
+            .get("size_bytes")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let kind = match entry
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Data")
+        {
+            "Config" => RemnantKind::Config,
+            "Cache" => RemnantKind::Cache,
+            "Log" => RemnantKind::Log,
+            "LaunchAgent" => RemnantKind::LaunchAgent,
+            _ => RemnantKind::Data,
+        };
+        let remnant = AppRemnant {
+            app_name: event.app_name.clone(),
+            path,
+            size_bytes,
+            kind,
+        };
+        items.push(clean_item_from_remnant(&remnant));
+    }
+    items
 }
 
 fn synthesize_installed_app(candidate: &SentinelCandidate) -> InstalledApp {

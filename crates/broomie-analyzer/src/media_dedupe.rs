@@ -311,6 +311,11 @@ pub fn find_media_duplicates(
             }
         };
 
+        if broomie_platform::is_cloud_placeholder_metadata(&meta) {
+            tracing::debug!(path = %path.display(), "skipping cloud-only placeholder during media dedupe scan");
+            continue;
+        }
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -639,6 +644,9 @@ fn strict_image_limits() -> Limits {
 }
 
 fn decode_image_metadata(path: &Path) -> Option<(u32, u32, Option<u64>)> {
+    if broomie_platform::is_cloud_placeholder(path) {
+        return None;
+    }
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(err) => {
@@ -711,6 +719,9 @@ fn is_mp4_lossless(path: &Path) -> bool {
 }
 
 fn decode_audio_metadata(path: &Path, default_is_lossless: bool) -> Option<DecodedAudioMetadata> {
+    if broomie_platform::is_cloud_placeholder(path) {
+        return None;
+    }
     let tagged = match lofty::read_from_path(path) {
         Ok(t) => t,
         Err(err) => {
@@ -847,6 +858,9 @@ fn probe_video_metadata(
     path: &Path,
     cancel: &CancellationToken,
 ) -> (Option<u32>, Option<u32>, Option<f64>) {
+    if broomie_platform::is_cloud_placeholder(path) {
+        return (None, None, None);
+    }
     let input_arg = ffmpeg_input_arg(path);
     let mut cmd = Command::new("ffprobe");
     cmd.args([
@@ -919,6 +933,9 @@ fn extract_video_frame_dhash(
     path: &Path,
     cancel: &CancellationToken,
 ) -> Option<(Option<u32>, Option<u32>, Option<u64>)> {
+    if broomie_platform::is_cloud_placeholder(path) {
+        return None;
+    }
     let (width, height, duration) = probe_video_metadata(path, cancel);
     let timestamps = video_probe_timestamps(duration);
     let mut decoded_any_frame = false;

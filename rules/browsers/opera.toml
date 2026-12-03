@@ -1,0 +1,31 @@
+id = "browser.opera"
+name = "Opera Caches"
+description = "Opera browser HTTP cache, code cache, and GPU shader cache"
+category = "Browser"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["opera", "opera.exe", "Opera"]
+
+[[targets]]
+label = "Opera Cache"
+paths = [
+  "$XDG_CACHE_HOME/opera/Cache",
+  "$XDG_CACHE_HOME/opera/Code Cache",
+  "$XDG_CONFIG_HOME/opera/GPUCache",
+  "$XDG_CACHE_HOME/opera/*/Cache",
+  "$XDG_CACHE_HOME/opera/*/Code Cache",
+  "$XDG_CONFIG_HOME/opera/*/GPUCache",
+  "~/Library/Caches/com.operasoftware.Opera/Cache",
+  "~/Library/Caches/com.operasoftware.Opera/Code Cache",
+  "~/Library/Application Support/com.operasoftware.Opera/GPUCache",
+  "~/Library/Caches/com.operasoftware.Opera/*/Cache",
+  "~/Library/Caches/com.operasoftware.Opera/*/Code Cache",
+  "~/Library/Application Support/com.operasoftware.Opera/*/GPUCache",
+  "%LOCALAPPDATA%/Opera Software/Opera Stable/Cache",
+  "%LOCALAPPDATA%/Opera Software/Opera Stable/Code Cache",
+  "%APPDATA%/Opera Software/Opera Stable/GPUCache",
+  "%LOCALAPPDATA%/Opera Software/Opera Stable/*/Cache",
+  "%LOCALAPPDATA%/Opera Software/Opera Stable/*/Code Cache",
+  "%APPDATA%/Opera Software/Opera Stable/*/GPUCache",
+]
+risk = "Safe"

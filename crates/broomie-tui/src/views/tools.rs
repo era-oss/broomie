@@ -355,6 +355,14 @@ fn render_remnants_pane(
                 Style::default().fg(palette.success),
             )));
         }
+        lines.push(Line::from(Span::styled(
+            format!(
+                "[f] {} · [x] {}",
+                tr(state.language, "apps.factory_reset"),
+                tr(state.language, "apps.forced_uninstall"),
+            ),
+            Style::default().fg(palette.info),
+        )));
         lines.push(Line::from(""));
     }
 
@@ -606,6 +614,129 @@ fn render_remnants_pane(
             tr(state.language, "tools.sentinel_toggle_hint"),
             Style::default().fg(palette.info),
         )));
+        lines.push(Line::from(""));
+    }
+
+    if !state.browser_extensions.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} ({})",
+                tr(state.language, "privacy.extensions"),
+                state.browser_extensions.len()
+            ),
+            palette.title_style(),
+        )));
+        for ext in state.browser_extensions.iter().take(6) {
+            let state_tag = match ext.enabled {
+                Some(true) => tr(state.language, "tools.on"),
+                Some(false) => tr(state.language, "tools.off"),
+                None => "—",
+            };
+            lines.push(Line::from(vec![
+                Span::styled("  • ", palette.muted_style()),
+                Span::styled(
+                    format!("[{}] ", ext.browser),
+                    Style::default().fg(palette.accent),
+                ),
+                Span::styled(
+                    format!("{} ", ext.name),
+                    Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "v{} · {} · {state_tag}",
+                        ext.version,
+                        format_bytes(ext.size_bytes)
+                    ),
+                    palette.muted_style(),
+                ),
+            ]));
+            if !ext.risk_flags.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(
+                        format!(
+                            "[{}] ({})",
+                            tr(state.language, "privacy.extension_high_risk"),
+                            ext.risk_flags.join(", ")
+                        ),
+                        Style::default()
+                            .fg(palette.danger)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            }
+        }
+        if state.browser_extensions.len() > 6 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  +{} {}",
+                    state.browser_extensions.len() - 6,
+                    tr(state.language, "tools.more_suffix")
+                ),
+                palette.muted_style(),
+            )));
+        }
+        lines.push(Line::from(""));
+    }
+
+    if !state.browser_domains.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} ({})",
+                tr(state.language, "privacy.domains"),
+                state.browser_domains.len()
+            ),
+            palette.title_style(),
+        )));
+        for entry in state.browser_domains.iter().take(5) {
+            lines.push(Line::from(vec![
+                Span::styled("  • ", palette.muted_style()),
+                Span::styled(
+                    format!("{} ", entry.domain),
+                    Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "{} ({} cookies)",
+                        format_bytes(entry.total_bytes),
+                        entry.cookie_count
+                    ),
+                    Style::default().fg(palette.info),
+                ),
+            ]));
+            if entry.is_allowlisted {
+                lines.push(Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(
+                        format!("[{}]", tr(state.language, "privacy.allowlist")),
+                        Style::default()
+                            .fg(palette.success)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            } else if entry.is_suggested_login {
+                lines.push(Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(
+                        format!("[{}]", tr(state.language, "privacy.suggest_logins")),
+                        Style::default()
+                            .fg(palette.warning)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            }
+        }
+        if state.browser_domains.len() > 5 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  +{} {}",
+                    state.browser_domains.len() - 5,
+                    tr(state.language, "tools.more_suffix")
+                ),
+                palette.muted_style(),
+            )));
+        }
         lines.push(Line::from(""));
     }
 

@@ -2,16 +2,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use broomie_core::analyzer::{
-    BrokenFilesReport, HiddenSpaceInsight, LargeFileEntry, LargeOldFilter, MediaDuplicateReport,
+    BrokenFilesReport, BrowserExtensionInfo, DiskSnapshotDiff, HiddenSpaceInsight, LargeFileEntry,
+    LargeOldFilter, MediaDuplicateReport,
 };
-use broomie_core::cleaners::CleanItem;
+use broomie_core::cleaners::{CleanItem, CloudStorageSummary, DomainStorageEntry};
 use broomie_core::monitor::{
     AgentNode, AgentState, HardwareHealthSnapshot, JunkReport, ProcessSocketSummary,
-    ResourceSnapshot, SentinelStatus, SystemHealthScore, compute_health_score_with_hardware,
+    ResourceSnapshot, SentinelStatus, SmartPredictiveReport, SmartTrendDelta, SystemHealthScore,
+    compute_health_score_with_hardware,
 };
 use broomie_core::platform::PlatformProfile;
 use broomie_core::recovery::{AuditUndoSession, SnapshotInfo, TrashItem};
-use broomie_core::storage::SentinelEventRecord;
+use broomie_core::storage::{DiskSnapshotSummary, SentinelEventRecord};
 use broomie_core::{
     AutoStartStatus, BroomieError, CoreBackend, CoreCommand, CoreEvent, OptimizationReport,
     ScanProfile, ScanSummary, SmartCareReport,
@@ -35,22 +37,27 @@ pub const TOOL_SCAN_MEDIA_DUPLICATES: &str = "scan_media_duplicates";
 pub const TOOL_SCAN_BROKEN_FILES: &str = "scan_broken_files";
 pub const TOOL_LIST_TRASH: &str = "broomie_list_trash";
 pub const TOOL_LIST_SNAPSHOTS: &str = "broomie_list_snapshots";
+pub const TOOL_CLOUD_STORAGE_SUMMARY: &str = "broomie_cloud_storage_summary";
+pub const TOOL_DIFF_DISK_SNAPSHOTS: &str = "broomie_diff_disk_snapshots";
+pub const TOOL_LIST_BROWSER_EXTENSIONS: &str = "broomie_list_browser_extensions";
 
 const DEFAULT_MIN_SIZE_MB: u64 = 100;
 const DEFAULT_TOP_FILES: usize = 25;
 const MAX_TOP_FILES: u64 = 200;
+const DEFAULT_DISK_SNAPSHOT_LIMIT: usize = 25;
+const MAX_DISK_SNAPSHOT_LIMIT: u64 = 200;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 const DEFAULT_MAX_HAMMING_DISTANCE: u32 = 6;
 const MAX_HAMMING_DISTANCE: i64 = 16;
 const DEFAULT_SENTINEL_EVENTS_LIMIT: usize = 10;
 
-/// Returns the 11 strictly read-only MCP tool descriptors for `tools/list`.
+/// Returns the 14 strictly read-only MCP tool descriptors for `tools/list`.
 pub fn list_tools() -> Vec<ToolDefinition> {
     let ro = ToolAnnotations::read_only();
     vec![
         ToolDefinition {
             name: TOOL_SYSTEM_HEALTH.to_string(),
-            description: "Inspect detected platform profile, live CPU/RAM/swap/disk/network/temperature telemetry, threshold-based health alerts, hidden disk-space insights, hardware health, process network telemetry, uninstall sentinel status/events, and OS login auto-start status (read-only).".to_string(),
+            description: "Inspect detected platform profile, live CPU/RAM/swap/disk/network/temperature telemetry, threshold-based health alerts, hidden disk-space insights, hardware health, predictive S.M.A.R.T. reports/trends, process network telemetry, uninstall sentinel status/events, and OS login auto-start status (read-only).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -218,6 +225,66 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "properties": {},
                 "additionalProperties": false
             }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_CLOUD_STORAGE_SUMMARY.to_string(),
+            description: "Strictly read-only audit of synced cloud storage providers (iCloud, Dropbox, OneDrive, Google Drive) reporting hydrated local bytes, hydrated file counts, dataless placeholder counts, and sync cache sizes. Never dehydrates or modifies files.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_DIFF_DISK_SNAPSHOTS.to_string(),
+            description: "Strictly read-only disk-tree snapshot listing and temporal diffing. When 'before_id' is omitted, lists saved disk snapshots; when 'before_id' is provided, diffs it against 'after_id' (or the live filesystem under 'root') and returns top grown, shrunk, added, and removed paths. Never saves, deletes, or exports snapshots.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "before_id": {
+                        "type": "string",
+                        "description": "Baseline disk snapshot ID to compare from. When omitted, lists saved disk snapshots instead."
+                    },
+                    "after_id": {
+                        "type": "string",
+                        "description": "Optional target disk snapshot ID to compare against (requires 'before_id'). Defaults to scanning the live directory."
+                    },
+                    "root": {
+                        "type": "string",
+                        "description": "Optional directory root filter when listing snapshots, or live scan root when diffing without 'after_id'."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Maximum number of saved snapshots to return when listing (default: 25)."
+                    },
+                    "max_entries": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Maximum number of entries per diff category (top_grew, top_shrunk, added_paths, removed_paths) when diffing (default: 25)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_LIST_BROWSER_EXTENSIONS.to_string(),
+            description: "Strictly read-only inventory of installed browser extensions across Chrome, Edge, Brave, Firefox, Zen, and Safari with permission risk flags, optionally including a browser domain storage summary (cookies, history, localStorage, IndexedDB, Service Workers). Never uninstalls extensions or clears browser data.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "include_domains": {
+                        "type": "boolean",
+                        "description": "When true, also inspect read-only browser domain storage footprints and allowlist status. Defaults to false."
+                    }
+                },
+                "additionalProperties": false
+            }),
             annotations: ro,
         },
     ]
@@ -270,8 +337,15 @@ pub(crate) async fn call_tool_rpc_cancellable(
         TOOL_SCAN_BROKEN_FILES => handle_scan_broken_files(arguments, backend, cancel).await,
         TOOL_LIST_TRASH => handle_list_trash(arguments, backend, cancel).await,
         TOOL_LIST_SNAPSHOTS => handle_list_snapshots(arguments, backend, cancel).await,
+        TOOL_CLOUD_STORAGE_SUMMARY => {
+            handle_cloud_storage_summary(arguments, backend, cancel).await
+        }
+        TOOL_DIFF_DISK_SNAPSHOTS => handle_diff_disk_snapshots(arguments, backend, cancel).await,
+        TOOL_LIST_BROWSER_EXTENSIONS => {
+            handle_list_browser_extensions(arguments, backend, cancel).await
+        }
         other => Ok(CallToolResult::err_message(format!(
-            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}, {TOOL_SMART_CARE}, {TOOL_SCAN_MEDIA_DUPLICATES}, {TOOL_SCAN_BROKEN_FILES}, {TOOL_LIST_TRASH}, {TOOL_LIST_SNAPSHOTS}."
+            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}, {TOOL_SMART_CARE}, {TOOL_SCAN_MEDIA_DUPLICATES}, {TOOL_SCAN_BROKEN_FILES}, {TOOL_LIST_TRASH}, {TOOL_LIST_SNAPSHOTS}, {TOOL_CLOUD_STORAGE_SUMMARY}, {TOOL_DIFF_DISK_SNAPSHOTS}, {TOOL_LIST_BROWSER_EXTENSIONS}."
         ))),
     }
 }
@@ -303,6 +377,12 @@ async fn run_command(
 }
 
 #[derive(Debug, Serialize)]
+struct PredictiveSmartOutput {
+    reports: Vec<SmartPredictiveReport>,
+    trends: Vec<SmartTrendDelta>,
+}
+
+#[derive(Debug, Serialize)]
 struct SystemHealthOutput {
     platform: PlatformProfile,
     resources: ResourceSnapshot,
@@ -310,6 +390,7 @@ struct SystemHealthOutput {
     health_score: SystemHealthScore,
     hidden_space_insights: Vec<HiddenSpaceInsight>,
     hardware_health: Option<HardwareHealthSnapshot>,
+    predictive_smart: Option<PredictiveSmartOutput>,
     process_network: Vec<ProcessSocketSummary>,
     sentinel_status: Option<SentinelStatus>,
     recent_sentinel_events: Vec<SentinelEventRecord>,
@@ -420,6 +501,19 @@ async fn handle_system_health(
         },
     );
 
+    let predictive_smart_fut = run_optional_command(
+        backend,
+        CoreCommand::SamplePredictiveSmart,
+        cancel.clone(),
+        "predictive SMART health",
+        |ev| match ev {
+            CoreEvent::PredictiveSmartReady { reports, trends } => {
+                Some(PredictiveSmartOutput { reports, trends })
+            }
+            _ => None,
+        },
+    );
+
     let network_fut = async {
         Ok::<Vec<ProcessSocketSummary>, McpError>(
             run_optional_command(
@@ -484,6 +578,7 @@ async fn handle_system_health(
         anomalies,
         hidden_space_insights,
         hardware_health,
+        predictive_smart,
         process_network,
         sentinel_status,
         recent_sentinel_events,
@@ -494,6 +589,7 @@ async fn handle_system_health(
         anomalies_fut,
         hidden_fut,
         hardware_fut,
+        predictive_smart_fut,
         network_fut,
         sentinel_status_fut,
         sentinel_events_fut,
@@ -510,6 +606,7 @@ async fn handle_system_health(
         health_score,
         hidden_space_insights,
         hardware_health,
+        predictive_smart,
         process_network,
         sentinel_status,
         recent_sentinel_events,
@@ -1116,6 +1213,299 @@ async fn handle_list_snapshots(
         .ok_or(McpError::MissingEvent("SnapshotsReady"))?;
 
     Ok(CallToolResult::ok_json(&ListSnapshotsOutput { snapshots })?)
+}
+
+async fn handle_cloud_storage_summary(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let _: EmptyArgs = serde_json::from_value(Value::Object(arguments)).map_err(|err| {
+        McpError::InvalidParams(format!(
+            "Invalid arguments for {TOOL_CLOUD_STORAGE_SUMMARY}: {err}"
+        ))
+    })?;
+
+    let events = run_command(backend, CoreCommand::ScanCloudStorage, cancel).await?;
+    let summary: CloudStorageSummary = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::CloudStorageReady(summary) => Some(*summary),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("CloudStorageReady"))?;
+
+    Ok(CallToolResult::ok_json(&summary)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiffDiskSnapshotsArgs {
+    #[serde(default)]
+    before_id: Option<String>,
+    #[serde(default)]
+    after_id: Option<String>,
+    #[serde(default)]
+    root: Option<String>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    max_entries: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ListDiskSnapshotsOutput {
+    mode: &'static str,
+    root: Option<PathBuf>,
+    limit: usize,
+    count: usize,
+    snapshots: Vec<DiskSnapshotSummary>,
+}
+
+#[derive(Debug, Serialize)]
+struct DiffDiskSnapshotsOutput {
+    mode: &'static str,
+    before_id: String,
+    after_id: Option<String>,
+    root: Option<PathBuf>,
+    max_entries: usize,
+    #[serde(flatten)]
+    diff: DiskSnapshotDiff,
+}
+
+fn parse_optional_non_empty(
+    value: Option<String>,
+    field: &str,
+    tool_name: &str,
+) -> Result<Option<String>, McpError> {
+    match value {
+        Some(s) => {
+            if s.trim().is_empty() {
+                return Err(McpError::InvalidParams(format!(
+                    "Invalid arguments for {tool_name}: '{field}' must not be empty"
+                )));
+            }
+            Ok(Some(s))
+        }
+        None => Ok(None),
+    }
+}
+
+fn parse_positive_bounded_usize(
+    value: Option<i64>,
+    field: &str,
+    tool_name: &str,
+    max: u64,
+) -> Result<Option<usize>, McpError> {
+    match value {
+        None => Ok(None),
+        Some(v) if v >= 1 => Ok(Some((v as u64).clamp(1, max) as usize)),
+        Some(_) => Err(McpError::InvalidParams(format!(
+            "Invalid arguments for {tool_name}: '{field}' must be at least 1"
+        ))),
+    }
+}
+
+async fn handle_diff_disk_snapshots(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: DiffDiskSnapshotsArgs =
+        serde_json::from_value(Value::Object(arguments)).map_err(|err| {
+            McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_DIFF_DISK_SNAPSHOTS}: {err}"
+            ))
+        })?;
+
+    let before_id =
+        parse_optional_non_empty(args.before_id, "before_id", TOOL_DIFF_DISK_SNAPSHOTS)?;
+    let after_id = parse_optional_non_empty(args.after_id, "after_id", TOOL_DIFF_DISK_SNAPSHOTS)?;
+    let root =
+        parse_optional_non_empty(args.root, "root", TOOL_DIFF_DISK_SNAPSHOTS)?.map(PathBuf::from);
+    let parsed_limit = parse_positive_bounded_usize(
+        args.limit,
+        "limit",
+        TOOL_DIFF_DISK_SNAPSHOTS,
+        MAX_DISK_SNAPSHOT_LIMIT,
+    )?;
+    let parsed_max_entries = parse_positive_bounded_usize(
+        args.max_entries,
+        "max_entries",
+        TOOL_DIFF_DISK_SNAPSHOTS,
+        MAX_DISK_SNAPSHOT_LIMIT,
+    )?;
+
+    match before_id {
+        None => {
+            if after_id.is_some() {
+                return Err(McpError::InvalidParams(format!(
+                    "Invalid arguments for {TOOL_DIFF_DISK_SNAPSHOTS}: 'after_id' requires 'before_id'"
+                )));
+            }
+            let limit = parsed_limit
+                .or(parsed_max_entries)
+                .unwrap_or(DEFAULT_DISK_SNAPSHOT_LIMIT);
+            let events = run_command(
+                backend,
+                CoreCommand::ListDiskSnapshots {
+                    root: root.clone(),
+                    limit,
+                },
+                cancel,
+            )
+            .await?;
+            let snapshots = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::DiskSnapshotsReady(snapshots) => Some(snapshots),
+                    _ => None,
+                })
+                .ok_or(McpError::MissingEvent("DiskSnapshotsReady"))?;
+
+            let output = ListDiskSnapshotsOutput {
+                mode: "list",
+                root,
+                limit,
+                count: snapshots.len(),
+                snapshots,
+            };
+            Ok(CallToolResult::ok_json(&output)?)
+        }
+        Some(before_id) => {
+            let max_entries = parsed_max_entries
+                .or(parsed_limit)
+                .unwrap_or(DEFAULT_DISK_SNAPSHOT_LIMIT);
+            let events = run_command(
+                backend,
+                CoreCommand::DiffDiskSnapshots {
+                    before_id: before_id.clone(),
+                    after_id: after_id.clone(),
+                    root: root.clone(),
+                    max_entries,
+                },
+                cancel,
+            )
+            .await?;
+            let diff = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::DiskSnapshotDiffReady(diff) => Some(*diff),
+                    _ => None,
+                })
+                .ok_or(McpError::MissingEvent("DiskSnapshotDiffReady"))?;
+
+            let output = DiffDiskSnapshotsOutput {
+                mode: "diff",
+                before_id,
+                after_id,
+                root,
+                max_entries,
+                diff,
+            };
+            Ok(CallToolResult::ok_json(&output)?)
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListBrowserExtensionsArgs {
+    #[serde(default)]
+    include_domains: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct BrowserDomainStorageSummary {
+    domain_count: usize,
+    total_bytes: u64,
+    allowlisted_count: usize,
+    suggested_login_count: usize,
+    domains: Vec<DomainStorageEntry>,
+}
+
+#[derive(Debug, Serialize)]
+struct ListBrowserExtensionsOutput {
+    extension_count: usize,
+    flagged_extension_count: usize,
+    include_domains: bool,
+    extensions: Vec<BrowserExtensionInfo>,
+    domain_storage: Option<BrowserDomainStorageSummary>,
+}
+
+async fn handle_list_browser_extensions(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: ListBrowserExtensionsArgs = serde_json::from_value(Value::Object(arguments))
+        .map_err(|err| {
+            McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_LIST_BROWSER_EXTENSIONS}: {err}"
+            ))
+        })?;
+    let include_domains = args.include_domains.unwrap_or(false);
+
+    let extensions_fut = async {
+        let events =
+            run_command(backend, CoreCommand::ListBrowserExtensions, cancel.clone()).await?;
+        events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::BrowserExtensionsReady(extensions) => Some(extensions),
+                _ => None,
+            })
+            .ok_or(McpError::MissingEvent("BrowserExtensionsReady"))
+    };
+
+    let (extensions, domain_storage) = if include_domains {
+        let domains_fut = async {
+            let events = run_command(
+                backend,
+                CoreCommand::InspectBrowserDomainStorage,
+                cancel.clone(),
+            )
+            .await?;
+            let domains = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::BrowserDomainStorageReady(entries) => Some(entries),
+                    _ => None,
+                })
+                .ok_or(McpError::MissingEvent("BrowserDomainStorageReady"))?;
+
+            let total_bytes = domains
+                .iter()
+                .fold(0_u64, |acc, d| acc.saturating_add(d.total_bytes));
+            let allowlisted_count = domains.iter().filter(|d| d.is_allowlisted).count();
+            let suggested_login_count = domains.iter().filter(|d| d.is_suggested_login).count();
+
+            Ok::<Option<BrowserDomainStorageSummary>, McpError>(Some(BrowserDomainStorageSummary {
+                domain_count: domains.len(),
+                total_bytes,
+                allowlisted_count,
+                suggested_login_count,
+                domains,
+            }))
+        };
+        tokio::try_join!(extensions_fut, domains_fut)?
+    } else {
+        (extensions_fut.await?, None)
+    };
+
+    let flagged_extension_count = extensions
+        .iter()
+        .filter(|ext| !ext.risk_flags.is_empty())
+        .count();
+
+    let output = ListBrowserExtensionsOutput {
+        extension_count: extensions.len(),
+        flagged_extension_count,
+        include_domains,
+        extensions,
+        domain_storage,
+    };
+    Ok(CallToolResult::ok_json(&output)?)
 }
 
 #[cfg(test)]

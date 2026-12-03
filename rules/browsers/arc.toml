@@ -1,0 +1,24 @@
+id = "browser.arc"
+name = "Arc Browser Caches"
+description = "Arc browser HTTP cache, code cache, and GPU shader cache"
+category = "Browser"
+risk = "Safe"
+os = ["macos", "windows"]
+process_names = ["Arc", "Arc.exe", "arc"]
+
+[[targets]]
+label = "Arc Cache"
+paths = [
+  "~/Library/Caches/Arc/*/Cache",
+  "~/Library/Caches/Arc/*/Code Cache",
+  "~/Library/Application Support/Arc/User Data/*/Cache",
+  "~/Library/Application Support/Arc/User Data/*/Code Cache",
+  "~/Library/Application Support/Arc/User Data/*/GPUCache",
+  "%LOCALAPPDATA%/Arc/User Data/*/Cache",
+  "%LOCALAPPDATA%/Arc/User Data/*/Code Cache",
+  "%LOCALAPPDATA%/Arc/User Data/*/GPUCache",
+  "%LOCALAPPDATA%/Packages/TheBrowserCompany.Arc_ttt1ap7aakyb4/LocalCache/Local/Arc/User Data/*/Cache",
+  "%LOCALAPPDATA%/Packages/TheBrowserCompany.Arc_ttt1ap7aakyb4/LocalCache/Local/Arc/User Data/*/Code Cache",
+  "%LOCALAPPDATA%/Packages/TheBrowserCompany.Arc_ttt1ap7aakyb4/LocalCache/Local/Arc/User Data/*/GPUCache",
+]
+risk = "Safe"

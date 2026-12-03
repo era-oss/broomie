@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use broomie_core::analyzer::DedupeAction;
 use broomie_core::recovery::{ConflictPolicy, MediaCategory, ScanMode};
 use broomie_core::{AutoStartMode, ScanProfile};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -66,6 +67,14 @@ pub enum Commands {
     Uninstall(UninstallArgs),
     /// Show live system health, resource telemetry, hardware status, and top networked processes
     Status(StatusArgs),
+    /// Sample predictive S.M.A.R.T. drive health, Backblaze counters, and longitudinal trends
+    Smart(SmartArgs),
+    /// Inspect cloud sync storage or dehydrate aged local cloud copies without deleting cloud data
+    Cloud(CloudArgs),
+    /// Inspect per-domain browser storage, cookies, and login allowlist suggestions
+    Privacy(PrivacyArgs),
+    /// Inspect installed browser extensions and permission risk flags
+    Extensions(ExtensionsArgs),
     /// Check GitHub Releases for a newer version of broomie or apply a verified update
     Update(UpdateArgs),
     /// Check installed package managers for outdated packages
@@ -332,12 +341,50 @@ pub struct AnalyzeArgs {
     /// Optional minimum file age in days
     #[arg(long)]
     pub age_days: Option<u64>,
+    /// Save a persistent disk tree snapshot with an optional label
+    #[arg(long, value_name = "LABEL")]
+    pub save_snapshot: Option<Option<String>>,
+    /// List saved disk tree snapshots
+    #[arg(long)]
+    pub list_snapshots: bool,
+    /// Diff a saved snapshot ID against the live directory (or --after snapshot)
+    #[arg(long, value_name = "BEFORE_ID")]
+    pub diff: Option<String>,
+    /// Optional second snapshot ID when running --diff
+    #[arg(long, value_name = "AFTER_ID", requires = "diff")]
+    pub after: Option<String>,
+    /// Delete a saved disk tree snapshot by ID
+    #[arg(long, value_name = "ID")]
+    pub delete_snapshot: Option<String>,
+    /// Export a disk tree (live target or --snapshot ID) to ncdu JSON format at PATH
+    #[arg(long, value_name = "PATH")]
+    pub export_ncdu: Option<PathBuf>,
+    /// Specific saved snapshot ID to export with --export-ncdu
+    #[arg(long, value_name = "ID", requires = "export_ncdu")]
+    pub snapshot: Option<String>,
     /// Submit the disk scan to the background daemon as a detached job and return immediately
     #[arg(long)]
     pub detach: bool,
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DedupeActionArg {
+    Trash,
+    Reflink,
+    Hardlink,
+}
+
+impl From<DedupeActionArg> for DedupeAction {
+    fn from(value: DedupeActionArg) -> Self {
+        match value {
+            DedupeActionArg::Trash => Self::Trash,
+            DedupeActionArg::Reflink => Self::Reflink,
+            DedupeActionArg::Hardlink => Self::Hardlink,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -368,6 +415,18 @@ pub struct DupesArgs {
     /// Scan for files whose extension disagrees with their magic-byte signature
     #[arg(long)]
     pub bad_extensions: bool,
+    /// Clean discovered duplicate groups (defaults to --action trash unless --action is set)
+    #[arg(long)]
+    pub clean: bool,
+    /// Deduplication strategy for exact duplicate groups (trash, reflink, or hardlink; implies --clean)
+    #[arg(long, value_enum)]
+    pub action: Option<DedupeActionArg>,
+    /// Simulate deduplication without modifying files or moving duplicates to Trash
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt when deduplicating
+    #[arg(short = 'y', long)]
+    pub yes: bool,
     /// Submit the scan to the background daemon as a detached job and return immediately
     #[arg(long)]
     pub detach: bool,
@@ -507,6 +566,20 @@ pub enum SentinelSubcommand {
         #[arg(long)]
         json: bool,
     },
+    /// Clean safe leftover remnants recorded for a Sentinel event ID (moves to Trash by default)
+    Clean {
+        /// Sentinel event ID to clean leftovers for
+        event_id: i64,
+        /// Simulate cleanup without moving files to Trash
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -602,6 +675,12 @@ pub struct UninstallArgs {
     /// Scan and display confidence-tagged orphaned application data leftovers
     #[arg(long)]
     pub orphans: bool,
+    /// Factory-reset an installed app by trashing caches/preferences while preserving user data and the app binary
+    #[arg(long, conflicts_with_all = ["orphans", "remnants_only", "force"])]
+    pub reset: bool,
+    /// Force-uninstall an app or bundle by target path (scans related remnants and trashes target + leftovers)
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["orphans", "remnants_only", "reset"])]
+    pub force: Option<PathBuf>,
     /// Simulate uninstallation without deleting files or running package uninstallers
     #[arg(long)]
     pub dry_run: bool,
@@ -627,6 +706,73 @@ pub struct StatusArgs {
     /// Optional maximum number of ticks to emit in --watch mode
     #[arg(long)]
     pub count: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+pub struct SmartArgs {
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CloudArgs {
+    #[command(subcommand)]
+    pub command: CloudSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CloudSubcommand {
+    /// Show read-only local hydrated storage and placeholder summary across cloud providers
+    Summary {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evict local SSD blocks of aged hydrated cloud files without deleting authoritative cloud copies
+    Dehydrate {
+        /// Simulate cloud dehydration without evicting local file blocks
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct PrivacyArgs {
+    #[command(subcommand)]
+    pub command: PrivacySubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PrivacySubcommand {
+    /// Inspect per-domain cookies, history, and local/IndexedDB/ServiceWorker storage across browsers
+    Domains {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ExtensionsArgs {
+    #[command(subcommand)]
+    pub command: ExtensionsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ExtensionsSubcommand {
+    /// List installed browser extensions with version, size, enabled state, and high-risk permission flags
+    List {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -987,6 +1133,9 @@ pub struct RecoverScanArgs {
     /// Resume an existing recovery session ID
     #[arg(long)]
     pub resume: Option<String>,
+    /// Explicitly allow scanning a drive whose S.M.A.R.T. health is Failing (recommended: image drive first)
+    #[arg(long)]
+    pub allow_failing_drive: bool,
     /// Submit the scan to the background daemon as a detached job and return immediately
     #[arg(long)]
     pub detach: bool,
