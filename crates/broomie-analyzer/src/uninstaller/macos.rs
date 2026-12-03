@@ -211,11 +211,21 @@ fn read_info_plist_as_xml(path: &Path) -> Option<String> {
     if bytes.starts_with(b"bplist") {
         #[cfg(target_os = "macos")]
         {
-            let output = Command::new("plutil")
-                .args(["-convert", "xml1", "-o", "-"])
-                .arg(path)
-                .output()
-                .ok()?;
+            let args = [
+                std::ffi::OsStr::new("-convert"),
+                std::ffi::OsStr::new("xml1"),
+                std::ffi::OsStr::new("-o"),
+                std::ffi::OsStr::new("-"),
+                path.as_os_str(),
+            ];
+            let output = broomie_platform::run_command_bounded_os(
+                "plutil",
+                &args,
+                &[],
+                std::time::Duration::from_secs(3),
+                2 * 1024 * 1024,
+            )
+            .ok()?;
             if output.status.success() {
                 return String::from_utf8(output.stdout).ok();
             }

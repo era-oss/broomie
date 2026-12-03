@@ -69,6 +69,7 @@ windows-sys = { version = "0.101.0", features = [
   "Win32_Security",
   "Win32_System_IO",
   "Win32_System_Ioctl",
+  "Win32_System_Console",
   "Win32_Security_Authorization",
 ] }
 trash = "5.4.0"

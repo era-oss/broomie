@@ -54,8 +54,10 @@ fn write_sized_file(path: &Path, size: usize) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("create parent dirs");
     }
-    let f = fs::File::create(path).expect("create sized file");
-    f.set_len(size as u64).expect("set file length");
+    // Write real non-zero bytes rather than `File::set_len` so APFS allocates
+    // physical blocks (`st_blocks() > 0`) instead of classifying sparse files
+    // as dataless iCloud placeholders.
+    fs::write(path, vec![0x42u8; size]).expect("write sized file");
 }
 
 #[allow(clippy::expect_used)]

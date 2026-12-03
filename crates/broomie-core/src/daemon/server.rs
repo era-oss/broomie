@@ -771,8 +771,12 @@ fn spawn_signal_handlers(shutdown: CancellationToken) -> tokio::task::JoinHandle
         {
             tokio::select! {
                 _ = shutdown.cancelled() => {}
-                _ = tokio::signal::ctrl_c() => {
-                    shutdown.cancel();
+                res = tokio::signal::ctrl_c() => {
+                    if res.is_ok() {
+                        shutdown.cancel();
+                    } else {
+                        shutdown.cancelled().await;
+                    }
                 }
             }
         }

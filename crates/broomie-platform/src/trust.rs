@@ -1,11 +1,35 @@
 //! Local-first binary code-signature/package-owner trust verification, pure-Rust FIPS 180-4
 //! SHA-256 hashing, and NIST SP 800-88 Rev. 2 storage media honesty probes.
 
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::cmd::BoundedCommandError;
+use crate::cmd::run_command_bounded_os;
+
+const TRUST_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const TRUST_PROBE_MAX_BYTES: usize = 128 * 1024;
+const TRUST_CACHE_MAX_ENTRIES: usize = 2048;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TrustCacheKey {
+    path: PathBuf,
+    len: u64,
+    mtime_nanos: Option<u128>,
+}
+
+fn trust_cache() -> &'static Mutex<HashMap<TrustCacheKey, BinaryTrustInfo>> {
+    static CACHE: OnceLock<Mutex<HashMap<TrustCacheKey, BinaryTrustInfo>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Local OS trust verification verdict for a persistence/startup executable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -107,31 +131,59 @@ pub fn verify_binary_trust_local(binary_path: &Path) -> BinaryTrustInfo {
         };
     }
 
+    let canonical =
+        std::fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    let cache_key = TrustCacheKey {
+        path: canonical,
+        len: meta.len(),
+        mtime_nanos,
+    };
+    if let Ok(guard) = trust_cache().lock()
+        && let Some(cached) = guard.get(&cache_key)
+    {
+        return cached.clone();
+    }
+
     // Cap local hashing at 256 MiB to keep audits responsive.
     let sha256 = sha256_file_hex(binary_path, 256 * 1024 * 1024);
 
-    #[cfg(target_os = "macos")]
-    {
-        verify_macos_codesign(binary_path, sha256)
-    }
-    #[cfg(target_os = "windows")]
-    {
-        verify_windows_authenticode(binary_path, sha256)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        verify_linux_package_owner(binary_path, sha256)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    {
-        BinaryTrustInfo {
-            status: TrustStatus::Unknown,
-            publisher: None,
-            authority: None,
-            sha256,
-            detail: "trust verification unavailable on this OS".to_string(),
+    let result = {
+        #[cfg(target_os = "macos")]
+        {
+            verify_macos_codesign(binary_path, sha256)
         }
+        #[cfg(target_os = "windows")]
+        {
+            verify_windows_authenticode(binary_path, sha256)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            verify_linux_package_owner(binary_path, sha256)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            BinaryTrustInfo {
+                status: TrustStatus::Unknown,
+                publisher: None,
+                authority: None,
+                sha256,
+                detail: "trust verification unavailable on this OS".to_string(),
+            }
+        }
+    };
+
+    if let Ok(mut guard) = trust_cache().lock() {
+        if guard.len() >= TRUST_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(cache_key, result.clone());
     }
+    result
 }
 
 /// Evaluates NIST SP 800-88 Rev. 2 (2025) media/CoW properties for a target path.
@@ -163,17 +215,33 @@ pub fn probe_volume_sanitization_profile(path: &Path) -> VolumeSanitizationProfi
 
 #[cfg(target_os = "macos")]
 fn verify_macos_codesign(binary_path: &Path, sha256: Option<String>) -> BinaryTrustInfo {
-    let verify_ok = std::process::Command::new("codesign")
-        .args(["--verify", "--strict"])
-        .arg(binary_path)
-        .output();
+    let verify_args = [
+        OsStr::new("--verify"),
+        OsStr::new("--strict"),
+        binary_path.as_os_str(),
+    ];
+    let verify_ok = run_command_bounded_os(
+        "codesign",
+        &verify_args,
+        &[],
+        TRUST_PROBE_TIMEOUT,
+        TRUST_PROBE_MAX_BYTES,
+    );
     match verify_ok {
         Ok(out) if out.status.success() => {
-            let info_out = std::process::Command::new("codesign")
-                .args(["-dv", "--verbose=2"])
-                .arg(binary_path)
-                .output()
-                .ok();
+            let info_args = [
+                OsStr::new("-dv"),
+                OsStr::new("--verbose=2"),
+                binary_path.as_os_str(),
+            ];
+            let info_out = run_command_bounded_os(
+                "codesign",
+                &info_args,
+                &[],
+                TRUST_PROBE_TIMEOUT,
+                TRUST_PROBE_MAX_BYTES,
+            )
+            .ok();
             let stderr = info_out
                 .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
                 .unwrap_or_default();
@@ -199,6 +267,13 @@ fn verify_macos_codesign(binary_path: &Path, sha256: Option<String>) -> BinaryTr
                 },
             }
         }
+        Err(BoundedCommandError::TimedOut) => BinaryTrustInfo {
+            status: TrustStatus::Unknown,
+            publisher: None,
+            authority: None,
+            sha256,
+            detail: "codesign verification timed out".to_string(),
+        },
         Err(err) => BinaryTrustInfo {
             status: TrustStatus::Unknown,
             publisher: None,
@@ -263,10 +338,21 @@ pub fn parse_macos_codesign_info(stderr: &str, sha256: Option<String>) -> Binary
 #[cfg(target_os = "windows")]
 fn verify_windows_authenticode(binary_path: &Path, sha256: Option<String>) -> BinaryTrustInfo {
     let script = "param([string]$p); $s = Get-AuthenticodeSignature -LiteralPath $p; [PSCustomObject]@{ Status = [string]$s.Status; Subject = if ($s.SignerCertificate) { $s.SignerCertificate.Subject } else { $null } } | ConvertTo-Json -Compress";
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script, "-p"])
-        .arg(binary_path)
-        .output();
+    let args = [
+        OsStr::new("-NoProfile"),
+        OsStr::new("-NonInteractive"),
+        OsStr::new("-Command"),
+        OsStr::new(script),
+        OsStr::new("-p"),
+        binary_path.as_os_str(),
+    ];
+    let out = run_command_bounded_os(
+        "powershell.exe",
+        &args,
+        &[],
+        TRUST_PROBE_TIMEOUT,
+        TRUST_PROBE_MAX_BYTES,
+    );
     match out {
         Ok(o) if o.status.success() => {
             let stdout = String::from_utf8_lossy(&o.stdout);
@@ -278,6 +364,13 @@ fn verify_windows_authenticode(binary_path: &Path, sha256: Option<String>) -> Bi
             authority: None,
             sha256,
             detail: format!("Authenticode probe failed (exit {})", o.status),
+        },
+        Err(BoundedCommandError::TimedOut) => BinaryTrustInfo {
+            status: TrustStatus::Unknown,
+            publisher: None,
+            authority: None,
+            sha256,
+            detail: "Authenticode probe timed out".to_string(),
         },
         Err(err) => BinaryTrustInfo {
             status: TrustStatus::Unknown,
@@ -363,12 +456,15 @@ fn verify_linux_package_owner(binary_path: &Path, sha256: Option<String>) -> Bin
         ("dpkg", vec!["-S"], "dpkg"),
         ("rpm", vec!["-qf", "--qf", "%{NAME}\n"], "rpm"),
     ] {
-        if let Ok(out) = std::process::Command::new(prog)
-            .args(&args)
-            .arg(&canonical)
-            .env("LC_ALL", "C")
-            .output()
-            && out.status.success()
+        let mut os_args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        os_args.push(canonical.as_os_str());
+        if let Ok(out) = run_command_bounded_os(
+            prog,
+            &os_args,
+            &[("LC_ALL", "C")],
+            TRUST_PROBE_TIMEOUT,
+            TRUST_PROBE_MAX_BYTES,
+        ) && out.status.success()
         {
             let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !text.is_empty() {

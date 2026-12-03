@@ -5,6 +5,7 @@
 //! and cross-platform process inspection/signaling ([`ProcessInspector`], [`ProcessSignaler`]).
 
 pub mod cloud;
+pub mod cmd;
 pub mod detect;
 pub mod elevation;
 pub mod error;
@@ -16,6 +17,9 @@ pub use cloud::{
     CloudHydrationState, CloudProvider, DehydrateOutcome, dehydrate_cloud_file,
     detect_cloud_provider_for_path, is_cloud_placeholder, is_cloud_placeholder_metadata,
 };
+pub use cmd::{
+    BoundedCommandError, BoundedCommandOutput, run_command_bounded, run_command_bounded_os,
+};
 pub use detect::{
     DevToolchain, ElevationTool, LinuxDistro, OsKind, PackageManager, PlatformProfile,
     PrivilegeLevel,
@@ -25,7 +29,7 @@ pub use elevation::{
     MockElevationRunner, SupportStatus, SystemElevationRunner,
 };
 pub use error::PlatformError;
-pub use paths::StandardPaths;
+pub use paths::{StandardPaths, is_real_home_dir};
 pub use process::mock::{MockProcessBackend, RecordedSignal};
 pub use process::{
     ProcessInfo, ProcessInspector, ProcessSignaler, ProcessStatus, SignalKind, SysProcessBackend,

@@ -50,10 +50,7 @@ fn xdg_config_root(paths: &StandardPaths) -> PathBuf {
 }
 
 fn is_real_home(home: &Path) -> bool {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .is_some_and(|real| real == home)
+    broomie_platform::is_real_home_dir(home)
 }
 
 /// Lists startup apps and user background services for the target platform.
@@ -275,15 +272,19 @@ fn collect_linux_systemd_user(paths: &StandardPaths, out: &mut Vec<StartupEntry>
     }
 
     if is_real_home(&paths.home)
-        && let Ok(output) = Command::new("systemctl")
-            .args([
+        && let Ok(output) = broomie_platform::run_command_bounded(
+            "systemctl",
+            &[
                 "--user",
                 "list-unit-files",
                 "--type=service",
                 "--no-pager",
                 "--no-legend",
-            ])
-            .output()
+            ],
+            &[],
+            std::time::Duration::from_secs(3),
+            4 * 1024 * 1024,
+        )
         && output.status.success()
     {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -415,11 +416,21 @@ fn read_plist_as_xml_text(path: &Path) -> Option<String> {
     if bytes.starts_with(b"bplist") {
         #[cfg(target_os = "macos")]
         {
-            let output = Command::new("plutil")
-                .args(["-convert", "xml1", "-o", "-"])
-                .arg(path)
-                .output()
-                .ok()?;
+            let args = [
+                std::ffi::OsStr::new("-convert"),
+                std::ffi::OsStr::new("xml1"),
+                std::ffi::OsStr::new("-o"),
+                std::ffi::OsStr::new("-"),
+                path.as_os_str(),
+            ];
+            let output = broomie_platform::run_command_bounded_os(
+                "plutil",
+                &args,
+                &[],
+                std::time::Duration::from_secs(3),
+                2 * 1024 * 1024,
+            )
+            .ok()?;
             if output.status.success() {
                 return String::from_utf8(output.stdout).ok();
             }
@@ -432,7 +443,13 @@ fn read_plist_as_xml_text(path: &Path) -> Option<String> {
 #[cfg(target_os = "macos")]
 fn query_macos_disabled_launch_agents() -> std::collections::HashMap<String, bool> {
     let mut map = std::collections::HashMap::new();
-    let uid_out = Command::new("id").arg("-u").output();
+    let uid_out = broomie_platform::run_command_bounded(
+        "id",
+        &["-u"],
+        &[],
+        std::time::Duration::from_secs(2),
+        1024,
+    );
     let Ok(uid_res) = uid_out else {
         return map;
     };
@@ -441,10 +458,13 @@ fn query_macos_disabled_launch_agents() -> std::collections::HashMap<String, boo
     }
     let uid = String::from_utf8_lossy(&uid_res.stdout).trim().to_string();
     let target = format!("gui/{uid}");
-    let Ok(out) = Command::new("launchctl")
-        .args(["print-disabled", &target])
-        .output()
-    else {
+    let Ok(out) = broomie_platform::run_command_bounded(
+        "launchctl",
+        &["print-disabled", &target],
+        &[],
+        std::time::Duration::from_secs(3),
+        2 * 1024 * 1024,
+    ) else {
         return map;
     };
     if !out.status.success() {

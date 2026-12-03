@@ -466,11 +466,21 @@ fn read_plist_xml_text(plist_path: &Path) -> Option<String> {
     if bytes.starts_with(b"bplist") {
         #[cfg(target_os = "macos")]
         {
-            let output = std::process::Command::new("plutil")
-                .args(["-convert", "xml1", "-o", "-"])
-                .arg(plist_path)
-                .output()
-                .ok()?;
+            let args = [
+                std::ffi::OsStr::new("-convert"),
+                std::ffi::OsStr::new("xml1"),
+                std::ffi::OsStr::new("-o"),
+                std::ffi::OsStr::new("-"),
+                plist_path.as_os_str(),
+            ];
+            let output = broomie_platform::run_command_bounded_os(
+                "plutil",
+                &args,
+                &[],
+                std::time::Duration::from_secs(3),
+                usize::try_from(MAX_PLIST_BYTES).unwrap_or(2 * 1024 * 1024),
+            )
+            .ok()?;
             if output.status.success() {
                 return Some(String::from_utf8_lossy(&output.stdout).into_owned());
             }
@@ -587,10 +597,7 @@ fn scan_safari_extensions_dir(apps_dir: &Path, out: &mut Vec<BrowserExtensionInf
 }
 
 fn is_real_home(home: &Path) -> bool {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .is_some_and(|real| real == home)
+    broomie_platform::is_real_home_dir(home)
 }
 
 /// Discovers installed browser extensions across Chromium-family browsers (Chrome, Edge, Brave,

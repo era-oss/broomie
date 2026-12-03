@@ -16,9 +16,11 @@ use crate::daemon::protocol::{
     BackgroundJobInfo, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION, DaemonStatusInfo,
     ServerFrame, read_frame, write_frame,
 };
+#[cfg(unix)]
+use crate::daemon::transport::ensure_secure_socket_dir;
 use crate::daemon::transport::{
-    DaemonEndpoint, DaemonLock, connect_stream, ensure_secure_socket_dir,
-    remove_stale_socket_if_dead, resolve_daemon_endpoint, spawn_detached_daemon,
+    DaemonEndpoint, DaemonLock, connect_stream, remove_stale_socket_if_dead,
+    resolve_daemon_endpoint, spawn_detached_daemon,
 };
 use crate::daemon::{
     BROOMIE_DAEMON_CHILD_ENV, BROOMIE_NO_DAEMON_ENV, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, build_id,
@@ -1202,6 +1204,7 @@ where
             ));
         }
 
+        #[cfg(unix)]
         if let Some(parent) = config.endpoint.socket_path.parent()
             && !parent.as_os_str().is_empty()
         {

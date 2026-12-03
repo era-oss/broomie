@@ -6,7 +6,6 @@ mod windows;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use broomie_platform::{OsKind, PlatformProfile, StandardPaths};
 use jwalk::WalkDir;
@@ -227,12 +226,14 @@ fn run_command_optional_with_env(
     args: &[&str],
     envs: &[(&str, &str)],
 ) -> Option<String> {
-    let mut cmd = Command::new(program);
-    cmd.args(args);
-    for &(k, v) in envs {
-        cmd.env(k, v);
-    }
-    let output = cmd.output().ok()?;
+    let output = broomie_platform::run_command_bounded(
+        program,
+        args,
+        envs,
+        std::time::Duration::from_secs(5),
+        8 * 1024 * 1024,
+    )
+    .ok()?;
     if !output.status.success() {
         tracing::debug!(program, status = ?output.status.code(), "app query command exited non-zero");
         return None;
@@ -241,10 +242,7 @@ fn run_command_optional_with_env(
 }
 
 fn is_real_home(home: &Path) -> bool {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .is_some_and(|real| real == home)
+    broomie_platform::is_real_home_dir(home)
 }
 
 fn parent_or_self_for_app_root(dir: &Path) -> PathBuf {

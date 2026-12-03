@@ -4,7 +4,7 @@
 //! and Windows `CapabilityAccessManager\ConsentStore` registry permissions.
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use broomie_platform::StandardPaths;
 use serde::{Deserialize, Serialize};
@@ -97,10 +97,7 @@ pub fn audit_privacy_permissions(paths: &StandardPaths) -> PrivacyPermissionsRep
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn is_real_home(home: &Path) -> bool {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .is_some_and(|real| real == home)
+    broomie_platform::is_real_home_dir(home)
 }
 
 // ---------------------------------------------------------------------------
@@ -331,11 +328,20 @@ fn collect_macos_tcc_permissions(paths: &StandardPaths, report: &mut PrivacyPerm
         return;
     }
 
-    let output = std::process::Command::new("sqlite3")
-        .args(["-readonly", "-separator", "|"])
-        .arg(&tcc_db)
-        .arg("SELECT service, client, auth_value FROM access;")
-        .output();
+    let args = [
+        std::ffi::OsStr::new("-readonly"),
+        std::ffi::OsStr::new("-separator"),
+        std::ffi::OsStr::new("|"),
+        tcc_db.as_os_str(),
+        std::ffi::OsStr::new("SELECT service, client, auth_value FROM access;"),
+    ];
+    let output = broomie_platform::run_command_bounded_os(
+        "sqlite3",
+        &args,
+        &[],
+        std::time::Duration::from_secs(3),
+        4 * 1024 * 1024,
+    );
 
     match output {
         Ok(out) if out.status.success() => {
@@ -445,10 +451,13 @@ fn collect_windows_consent_store_permissions(
     }
     let root_key =
         r"HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
-    match std::process::Command::new("reg")
-        .args(["query", root_key, "/s"])
-        .output()
-    {
+    match broomie_platform::run_command_bounded(
+        "reg",
+        &["query", root_key, "/s"],
+        &[],
+        std::time::Duration::from_secs(3),
+        4 * 1024 * 1024,
+    ) {
         Ok(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);
             report.entries.extend(parse_windows_consent_store(&text));

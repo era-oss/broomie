@@ -7,8 +7,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use broomie_platform::StandardPaths;
 use broomie_platform::trust::{BinaryTrustInfo, TrustStatus, verify_binary_trust_local};
+use broomie_platform::{StandardPaths, is_real_home_dir};
 use serde::{Deserialize, Serialize};
 
 use crate::startup::parse_launch_agent_plist;
@@ -460,10 +460,7 @@ fn xdg_config_root(paths: &StandardPaths) -> PathBuf {
 }
 
 fn is_real_home(home: &Path) -> bool {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .is_some_and(|real| real == home)
+    is_real_home_dir(home)
 }
 
 // ---------------------------------------------------------------------------
@@ -501,8 +498,13 @@ fn collect_linux_persistence(paths: &StandardPaths, out: &mut Vec<PersistenceEnt
 
     // 3. Cron jobs (user crontab + /etc/cron.d/*).
     if real_home {
-        if let Ok(output) = std::process::Command::new("crontab").arg("-l").output()
-            && output.status.success()
+        if let Ok(output) = broomie_platform::run_command_bounded(
+            "crontab",
+            &["-l"],
+            &[],
+            std::time::Duration::from_secs(3),
+            1024 * 1024,
+        ) && output.status.success()
         {
             let text = String::from_utf8_lossy(&output.stdout);
             out.extend(parse_cron_entries(
@@ -844,10 +846,13 @@ fn collect_macos_persistence(paths: &StandardPaths, out: &mut Vec<PersistenceEnt
     }
 
     if real_home {
-        if let Ok(output) = std::process::Command::new("sfltool")
-            .arg("dumpbtm")
-            .output()
-            && output.status.success()
+        if let Ok(output) = broomie_platform::run_command_bounded(
+            "sfltool",
+            &["dumpbtm"],
+            &[],
+            std::time::Duration::from_secs(3),
+            4 * 1024 * 1024,
+        ) && output.status.success()
         {
             let text = String::from_utf8_lossy(&output.stdout);
             out.extend(parse_sfltool_dumpbtm(&text));
@@ -864,11 +869,21 @@ fn collect_macos_persistence(paths: &StandardPaths, out: &mut Vec<PersistenceEnt
 fn read_plist_as_xml_text(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     if bytes.starts_with(b"bplist") {
-        let output = std::process::Command::new("plutil")
-            .args(["-convert", "xml1", "-o", "-"])
-            .arg(path)
-            .output()
-            .ok()?;
+        let args = [
+            std::ffi::OsStr::new("-convert"),
+            std::ffi::OsStr::new("xml1"),
+            std::ffi::OsStr::new("-o"),
+            std::ffi::OsStr::new("-"),
+            path.as_os_str(),
+        ];
+        let output = broomie_platform::run_command_bounded_os(
+            "plutil",
+            &args,
+            &[],
+            std::time::Duration::from_secs(3),
+            2 * 1024 * 1024,
+        )
+        .ok()?;
         if output.status.success() {
             return String::from_utf8(output.stdout).ok();
         }
@@ -1157,10 +1172,13 @@ fn collect_windows_persistence(paths: &StandardPaths, out: &mut Vec<PersistenceE
         }
 
         // 2. Scheduled Tasks via `schtasks` CSV verbose output.
-        if let Ok(output) = std::process::Command::new("schtasks")
-            .args(["/Query", concat!("/F", "O"), "CSV", "/V"])
-            .output()
-            && output.status.success()
+        if let Ok(output) = broomie_platform::run_command_bounded(
+            "schtasks",
+            &["/Query", concat!("/F", "O"), "CSV", "/V"],
+            &[],
+            std::time::Duration::from_secs(5),
+            8 * 1024 * 1024,
+        ) && output.status.success()
         {
             let text = String::from_utf8_lossy(&output.stdout);
             out.extend(parse_windows_schtasks_csv(&text));
@@ -1193,10 +1211,13 @@ fn collect_windows_persistence(paths: &StandardPaths, out: &mut Vec<PersistenceE
             ),
         ] {
             let _ = (hive_label, scope);
-            if let Ok(output) = std::process::Command::new("reg")
-                .args(["query", subkey, "/s"])
-                .output()
-                && output.status.success()
+            if let Ok(output) = broomie_platform::run_command_bounded(
+                "reg",
+                &["query", subkey, "/s"],
+                &[],
+                std::time::Duration::from_secs(3),
+                4 * 1024 * 1024,
+            ) && output.status.success()
             {
                 let text = String::from_utf8_lossy(&output.stdout);
                 out.extend(parse_windows_shell_context_menu_text(&text));

@@ -64,11 +64,16 @@ jobs:
       - name: Clippy headless GUI (--no-default-features)
         run: cargo clippy -p broomie-gui --no-default-features --all-targets -- -D warnings
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
       - name: Run tests
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo nextest run --workspace --locked --profile ci
 
       - name: Run headless GUI tests (--no-default-features)
-        run: cargo test -p broomie-gui --no-default-features --locked
+        run: cargo nextest run -p broomie-gui --no-default-features --locked --profile ci
 
       - name: Install cargo-deny (Linux)
         if: runner.os == 'Linux'

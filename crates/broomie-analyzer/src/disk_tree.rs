@@ -1525,10 +1525,7 @@ pub fn find_large_old_files(
 }
 
 fn is_real_home_dir(home: &Path) -> bool {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .is_some_and(|real| real == home)
+    broomie_platform::is_real_home_dir(home)
 }
 
 #[allow(dead_code)]

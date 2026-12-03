@@ -8,6 +8,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::PlatformError;
 
+/// Returns `true` when `home` matches the host OS user home directory and is NOT an isolated
+/// `BROOMIE_HOME` override (such as synthetic test homes or sandboxed runs).
+#[must_use]
+pub fn is_real_home_dir(home: &Path) -> bool {
+    if env::var_os("BROOMIE_HOME")
+        .map(PathBuf::from)
+        .is_some_and(|p| p.is_absolute())
+    {
+        return false;
+    }
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .is_some_and(|real| real == home)
+}
+
 /// Resolved OS-standard and user directories for `broomie` and path template expansion.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StandardPaths {
@@ -28,6 +44,13 @@ pub struct StandardPaths {
 }
 
 impl StandardPaths {
+    /// Returns `true` when `self.home` is the real host user home (not an isolated
+    /// `BROOMIE_HOME` override or synthetic `StandardPaths::for_home(...)` test directory).
+    #[must_use]
+    pub fn is_real_home(&self) -> bool {
+        is_real_home_dir(&self.home)
+    }
+
     /// Resolves OS-standard paths: uses `~/.config/broomie/` (XDG) on Linux, and
     /// `directories::ProjectDirs` / `BaseDirs` on macOS/Windows while also checking
     /// `~/.config/broomie/` as a compatibility fallback if config/rules exist there.

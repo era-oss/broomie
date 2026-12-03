@@ -658,10 +658,19 @@ pub fn spawn_detached_daemon(
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        // Prevent the detached daemon child from inheriting parent stdout/stderr pipes
+        // (e.g. when `broomie daemon start` is invoked via `Command::output()`), which
+        // would otherwise keep the caller's pipe open until the daemon exits.
+        let _stdio_guard = windows_platform::StdioInheritGuard::suppress();
+        let _child = cmd.spawn()?;
+        Ok(())
     }
 
-    let _child = cmd.spawn()?;
-    Ok(())
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _child = cmd.spawn()?;
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -674,7 +683,10 @@ mod windows_platform {
     use tokio::net::windows::named_pipe::{
         ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
     };
-    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HLOCAL, LocalFree};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL,
+        INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
+    };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
         GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
@@ -687,7 +699,61 @@ mod windows_platform {
         LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, SECURITY_IDENTIFICATION,
         SECURITY_SQOS_PRESENT,
     };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// Temporarily clears `HANDLE_FLAG_INHERIT` on the current process's standard handles
+    /// across a detached child `spawn()`, restoring any previously-inheritable handles on drop.
+    pub struct StdioInheritGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        restore: Vec<HANDLE>,
+    }
+
+    impl StdioInheritGuard {
+        pub fn suppress() -> Self {
+            static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+            let lock = LOCK
+                .get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut restore = Vec::with_capacity(3);
+            for std_id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                // SAFETY: `GetStdHandle` is safe for standard handle constants; we validate
+                // non-null / non-invalid before calling `GetHandleInformation` and `SetHandleInformation`.
+                unsafe {
+                    let handle = GetStdHandle(std_id);
+                    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                        continue;
+                    }
+                    let mut flags: u32 = 0;
+                    if GetHandleInformation(handle, &mut flags) != 0
+                        && (flags & HANDLE_FLAG_INHERIT) != 0
+                        && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0
+                    {
+                        restore.push(handle);
+                    }
+                }
+            }
+            Self {
+                _lock: lock,
+                restore,
+            }
+        }
+    }
+
+    impl Drop for StdioInheritGuard {
+        fn drop(&mut self) {
+            for &handle in &self.restore {
+                // SAFETY: `handle` is one of this process's standard handles whose
+                // `HANDLE_FLAG_INHERIT` bit was set before `suppress()` cleared it.
+                unsafe {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                }
+            }
+        }
+    }
 
     use super::{DaemonLock, DaemonStream};
     use crate::error::BroomieError;

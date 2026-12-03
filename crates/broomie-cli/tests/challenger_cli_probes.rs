@@ -379,9 +379,19 @@ fn non_interactive_recover_destructive_subcommands_fail_closed_and_guard_overwri
     );
     let parsed: Value = serde_json::from_slice(&dry_out.stdout).expect("valid dry-run json");
     assert_eq!(parsed["dry_run"], true);
+    let actual_image_path = std::path::PathBuf::from(
+        parsed["image_path"]
+            .as_str()
+            .expect("image_path string in dry-run json"),
+    );
     assert_eq!(
-        parsed["image_path"].as_str(),
-        work.path().join("planned.img").to_str()
+        actual_image_path.file_name().and_then(|n| n.to_str()),
+        Some("planned.img")
+    );
+    let actual_parent = actual_image_path.parent().expect("image_path parent");
+    assert_eq!(
+        std::fs::canonicalize(actual_parent).expect("canonicalize actual parent"),
+        std::fs::canonicalize(work.path()).expect("canonicalize work dir"),
     );
     assert!(!work.path().join("planned.img").exists());
 }
