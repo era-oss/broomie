@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-analyzer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "broomie-platform",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-cleaners"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "broomie-platform",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "broomie-core",
  "broomie-mcp",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "broomie-analyzer",
@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "broomie-core",
  "chrono",
@@ -672,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "broomie-core",
  "serde",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-monitor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "broomie-platform",
  "broomie-storage",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "nix 0.32.0",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "broomie-tui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "broomie-core",

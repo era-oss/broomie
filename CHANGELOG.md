@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1](https://github.com/era-oss/broomie/releases/tag/v0.1.1) - 2026-12-03
+
+### Miscellaneous
+
+- Merge upstream Rust.gitignore rules ([91ff71f](https://github.com/era-oss/broomie/commit/91ff71f10343c901b7cfa9b641a0b6da62987d3d))
 ## [0.1.0](https://github.com/era-oss/broomie/releases/tag/v0.1.0) - 2026-12-03
 
 ### Added
