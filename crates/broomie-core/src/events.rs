@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use broomie_analyzer::{
@@ -12,6 +13,12 @@ use broomie_monitor::{
     ReapReport, ResourceSnapshot, SentinelStatus, TimerStatus,
 };
 use broomie_platform::{ElevationCredential, PlatformProfile, StandardPaths};
+use broomie_recovery::{
+    AuditUndoSession, ConflictPolicy, DestinationCheck, DiskImageProgress, DiskImageSummary,
+    DriveEntry, DriveInspection, Extent, MediaCategory, PreviewPayload, RecoveryCandidate,
+    RecoveryExportSummary, RecoveryScanProgress, RecoveryScanSummary, ScanMode, SnapshotEntry,
+    SnapshotInfo, TrashItem, VirtualTreeNode,
+};
 use broomie_storage::{AuditRecord, SentinelEventRecord};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -19,10 +26,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::autostart::{AutoStartMode, AutoStartStatus};
 use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
+use crate::daemon::protocol::{BackgroundJobInfo, DaemonStatusInfo};
 use crate::diagnostics::DiagnosticEntry;
 use crate::error::BroomieError;
 use crate::optimizer::{OptimizationApplyResult, OptimizationRecommendation, OptimizationReport};
+use crate::slim::{SlimCandidate, SlimExecutionOutcome};
 use crate::smart_care::{SmartCareApplyResult, SmartCareReport};
+use crate::touchid::TouchIdStatus;
+use crate::update::{UpdateApplyResult, UpdateCheckResult, UpdatePackage};
 
 /// Summary emitted after a cleaner scan completes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +67,24 @@ pub struct CleanSummary {
     pub outcomes: Vec<CleanItemOutcome>,
 }
 
+/// Summary DTO for a persisted recovery scan/imaging session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoverySessionSummary {
+    pub id: String,
+    pub source_path: String,
+    pub source_kind: String,
+    pub filesystem: String,
+    pub scan_mode: String,
+    pub tier_mask: u32,
+    pub total_bytes: u64,
+    pub scanned_bytes: u64,
+    pub status: String,
+    pub bad_ranges: Vec<Extent>,
+    pub candidate_count: u64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 /// Commands dispatched by UI/CLI/MCP frontends to a [`CoreBackend`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
@@ -66,6 +95,8 @@ pub enum CoreCommand {
         filter: Option<ScanFilter>,
         idle_days_override: Option<u64>,
         include_recent_projects: bool,
+        #[serde(default)]
+        sweep_days: Option<u64>,
     },
     CleanItems {
         items: Vec<CleanItem>,
@@ -176,6 +207,119 @@ pub enum CoreCommand {
         profile_name: String,
         dry_run: bool,
     },
+    RadarTimerStatus,
+    AcknowledgeSentinelEvent {
+        id: i64,
+    },
+    HygieneTimerStatus {
+        profile_name: String,
+    },
+    InstallHygieneTimer {
+        profile_name: String,
+        interval_hours: Option<u64>,
+    },
+    UninstallHygieneTimer {
+        profile_name: String,
+    },
+    ScanExternalVolume {
+        root: PathBuf,
+    },
+    CheckUpdate {
+        repo: String,
+        target_package: UpdatePackage,
+        #[serde(default)]
+        force: bool,
+    },
+    ApplyUpdate {
+        repo: String,
+        target_package: UpdatePackage,
+    },
+    GetTouchIdStatus,
+    SetTouchId {
+        enabled: bool,
+        dry_run: bool,
+        #[serde(skip)]
+        credential: ElevationCredential,
+    },
+    ScanUniversalApps {
+        root: Option<PathBuf>,
+    },
+    SlimUniversalApps {
+        paths: Vec<PathBuf>,
+        dry_run: bool,
+        #[serde(skip)]
+        credential: ElevationCredential,
+    },
+    ScanTrashAndAuditUndo,
+    RestoreTrashItems {
+        item_ids: Vec<String>,
+        dest_dir: Option<PathBuf>,
+        conflict_policy: ConflictPolicy,
+        dry_run: bool,
+    },
+    ListSnapshots,
+    BrowseSnapshotDir {
+        snapshot_id: String,
+        rel_path: PathBuf,
+    },
+    RestoreSnapshotItems {
+        snapshot_id: String,
+        rel_paths: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        conflict_policy: ConflictPolicy,
+        dry_run: bool,
+    },
+    ListRecoveryDrives,
+    InspectRecoverySource {
+        source_path: PathBuf,
+    },
+    ReadRecoverySourceHex {
+        source_path: PathBuf,
+        offset: u64,
+        length: usize,
+    },
+    CheckRecoveryDestination {
+        source_path: PathBuf,
+        dest_dir: PathBuf,
+    },
+    StartRecoveryScan {
+        source_path: PathBuf,
+        mode: ScanMode,
+        categories: Vec<MediaCategory>,
+        resume_session_id: Option<String>,
+    },
+    CreateDiskImage {
+        source_path: PathBuf,
+        dest_img_path: PathBuf,
+        resume_map_path: Option<PathBuf>,
+        allow_unknown_destination: bool,
+    },
+    PreviewRecoveryCandidate {
+        session_id: String,
+        candidate_id: u64,
+    },
+    ExportRecoveryCandidates {
+        session_id: String,
+        candidate_ids: Vec<u64>,
+        dest_dir: PathBuf,
+        conflict_policy: ConflictPolicy,
+        allow_unknown_destination: bool,
+        dry_run: bool,
+    },
+    ListRecoverySessions {
+        limit: usize,
+    },
+    LoadRecoverySession {
+        session_id: String,
+        category: Option<MediaCategory>,
+        recoverability: Option<String>,
+        search: Option<String>,
+        limit: usize,
+        offset: usize,
+    },
+    DeleteRecoverySession {
+        session_id: String,
+    },
     SaveConfig(BroomieConfig),
 }
 
@@ -245,8 +389,108 @@ pub enum CoreEvent {
         profile_name: String,
         summary: CleanSummary,
     },
+    SentinelEventAcknowledged {
+        id: i64,
+    },
+    HygieneTimerUpdated {
+        profile_name: String,
+        status: TimerStatus,
+    },
+    ExternalVolumeScanned {
+        root: PathBuf,
+        items: Vec<CleanItem>,
+        total_bytes: u64,
+        duration_ms: u64,
+    },
+    UpdateCheckReady(UpdateCheckResult),
+    UpdateApplied(UpdateApplyResult),
+    TouchIdStatusReady(TouchIdStatus),
+    TouchIdUpdated {
+        status: TouchIdStatus,
+        dry_run: bool,
+        detail: String,
+    },
+    SlimCandidatesReady(Vec<SlimCandidate>),
+    SlimApplied(Vec<SlimExecutionOutcome>),
+    TrashUndoReady {
+        sessions: Vec<AuditUndoSession>,
+        items: Vec<TrashItem>,
+    },
+    SnapshotsReady(Vec<SnapshotInfo>),
+    SnapshotEntriesReady {
+        snapshot_id: String,
+        rel_path: PathBuf,
+        entries: Vec<SnapshotEntry>,
+    },
+    RecoveryDrivesReady(Vec<DriveEntry>),
+    DriveInspectionReady(DriveInspection),
+    RecoverySourceHexReady {
+        source_path: PathBuf,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    RecoveryDestinationChecked {
+        source_path: PathBuf,
+        dest_dir: PathBuf,
+        check: DestinationCheck,
+    },
+    RecoveryScanProgress {
+        session_id: String,
+        progress: RecoveryScanProgress,
+    },
+    RecoveryCandidateFound {
+        session_id: String,
+        candidate: RecoveryCandidate,
+    },
+    RecoveryScanCompleted {
+        session_id: String,
+        summary: RecoveryScanSummary,
+        virtual_tree: Vec<VirtualTreeNode>,
+    },
+    DiskImageProgress(DiskImageProgress),
+    DiskImageCompleted(DiskImageSummary),
+    RecoveryPreviewReady {
+        session_id: String,
+        candidate_id: u64,
+        preview: PreviewPayload,
+    },
+    RecoveryExportCompleted(RecoveryExportSummary),
+    RecoverySessionsReady(Vec<RecoverySessionSummary>),
+    RecoverySessionLoaded {
+        session: RecoverySessionSummary,
+        candidates: Vec<RecoveryCandidate>,
+        virtual_tree: Vec<VirtualTreeNode>,
+    },
+    RecoverySessionDeleted {
+        session_id: String,
+        deleted: bool,
+    },
     ConfigUpdated(BroomieConfig),
     Error(String),
+}
+
+/// Optional daemon management interface exposed by daemon-backed [`CoreBackend`] instances.
+#[async_trait]
+pub trait DaemonControl: Send + Sync {
+    async fn daemon_status(&self) -> Result<DaemonStatusInfo, BroomieError>;
+    async fn list_background_jobs(&self) -> Result<Vec<BackgroundJobInfo>, BroomieError>;
+    async fn submit_background_job(
+        &self,
+        label: String,
+        cmd: CoreCommand,
+    ) -> Result<BackgroundJobInfo, BroomieError>;
+    async fn attach_background_job(
+        &self,
+        job_id: String,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<BackgroundJobInfo, BroomieError>;
+    async fn cancel_background_job(&self, job_id: String) -> Result<bool, BroomieError>;
+    async fn request_shutdown(
+        &self,
+        graceful: bool,
+        force: bool,
+    ) -> Result<(bool, String), BroomieError>;
 }
 
 /// UI-agnostic async execution contract implemented by [`crate::RealCoreBackend`] and [`crate::MockCoreBackend`].
@@ -274,6 +518,11 @@ pub trait CoreBackend: Send + Sync {
             mode: BackendMode::Standalone,
             build_id: crate::daemon::build_id().to_string(),
         }
+    }
+
+    /// Returns a [`DaemonControl`] handle when this backend is connected to the Broomie daemon.
+    fn daemon_control(&self) -> Option<Arc<dyn DaemonControl>> {
+        None
     }
 }
 

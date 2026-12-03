@@ -10,6 +10,7 @@ pub mod events;
 pub mod hygiene;
 pub mod media_cache;
 pub mod optimizer;
+mod recovery_bridge;
 pub mod safety;
 pub mod sentinel;
 pub mod slim;
@@ -29,6 +30,7 @@ pub use broomie_analyzer as analyzer;
 pub use broomie_cleaners as cleaners;
 pub use broomie_monitor as monitor;
 pub use broomie_platform as platform;
+pub use broomie_recovery as recovery;
 pub use broomie_storage as storage;
 
 pub use config::{
@@ -37,12 +39,12 @@ pub use config::{
 };
 pub use daemon::{
     BROOMIE_DAEMON_CHILD_ENV, BROOMIE_DAEMON_SOCKET_ENV, BROOMIE_NO_DAEMON_ENV, BackgroundJobInfo,
-    BackgroundJobState, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION,
+    BackgroundJobState, CORE_BUILD_FINGERPRINT, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION,
     DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DaemonClientConfig, DaemonCoreBackend, DaemonEndpoint,
     DaemonLock, DaemonServer, DaemonServerConfig, DaemonStatusInfo, MAX_DAEMON_FRAME_BYTES,
     ServerFrame, build_id, connect_existing, connect_or_fallback, connect_or_spawn,
     daemon_protocol_schema, ensure_secure_socket_dir, init_startup_exe, resolve_daemon_endpoint,
-    spawn_detached_daemon, startup_exe,
+    resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with, spawn_detached_daemon, startup_exe,
 };
 pub use diagnostics::{
     DEFAULT_DIAGNOSTIC_CAPACITY, DiagnosticCounts, DiagnosticEntry, DiagnosticLevel,
@@ -53,13 +55,13 @@ pub use engine::{MockCoreBackend, RealCoreBackend};
 pub use error::{BroomieError, SafetyError};
 pub use events::{
     BackendMode, BackendRuntimeInfo, CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand,
-    CoreEvent, ScanSummary,
+    CoreEvent, DaemonControl, RecoverySessionSummary, ScanSummary,
 };
 pub use hygiene::{
-    install_hygiene_timer, install_hygiene_timer_with_runner, render_launchd_hygiene_plist,
-    render_schtasks_hygiene_args, render_systemd_hygiene_service, render_systemd_hygiene_timer,
-    select_hygiene_items, uninstall_hygiene_timer, uninstall_hygiene_timer_with_runner,
-    validate_hygiene_profile_name,
+    hygiene_timer_status, hygiene_timer_status_with_runner, install_hygiene_timer,
+    install_hygiene_timer_with_runner, render_launchd_hygiene_plist, render_schtasks_hygiene_args,
+    render_systemd_hygiene_service, render_systemd_hygiene_timer, select_hygiene_items,
+    uninstall_hygiene_timer, uninstall_hygiene_timer_with_runner, validate_hygiene_profile_name,
 };
 pub use media_cache::StorageMediaHashCache;
 pub use optimizer::{
@@ -73,7 +75,7 @@ pub use optimizer::{
 };
 pub use safety::{
     SafetyGuard, clean_item_from_duplicate_path, clean_item_from_hygiene_path,
-    clean_item_from_large_file, clean_item_from_remnant,
+    clean_item_from_large_file, clean_item_from_remnant, write_clean_report_ledger,
 };
 pub use sentinel::{handle_sentinel_candidate, handle_sentinel_candidate_with_profile};
 pub use slim::{
@@ -90,8 +92,13 @@ pub use touchid::{
     parse_pam_tid_enabled, render_sudo_local_with_tid,
 };
 pub use update::{
-    UpdateApplyResult, UpdateCheckInfo, UpdateCheckResult, apply_github_release_update,
-    atomic_swap_binary_with_rollback, check_github_release, extract_binary_from_archive_bytes,
-    host_dist_target_triple, is_newer_version, parse_github_release_json, parse_semver_triple,
-    parse_sha256_checksum, sha256_hex, verify_sha256_bytes,
+    BROOMIE_NO_UPDATE_CHECK_ENV, DEFAULT_UPDATE_REPO, InstallPackaging, UPDATE_CHECK_INTERVAL_SECS,
+    UpdateApplyResult, UpdateCheckInfo, UpdateCheckResult, UpdatePackage,
+    apply_github_release_update, apply_github_release_update_for_package,
+    atomic_swap_binary_with_rollback, check_github_release, check_github_release_cached,
+    check_github_release_for_package, detect_install_packaging, detect_install_packaging_with,
+    extract_binary_from_archive_bytes, host_dist_target_triple, is_newer_version,
+    load_cached_update_check, parse_github_release_json, parse_github_release_json_for_package,
+    parse_semver_triple, parse_sha256_checksum, save_cached_update_check, sha256_hex,
+    update_check_cache_path, verify_sha256_bytes,
 };

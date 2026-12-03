@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use broomie_core::recovery::{ConflictPolicy, MediaCategory, ScanMode};
 use broomie_core::{AutoStartMode, ScanProfile};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
@@ -73,6 +74,8 @@ pub enum Commands {
     Optimize(OptimizeArgs),
     /// Show recent cleaning and optimization audit history
     History(HistoryArgs),
+    /// Data recovery: 1-click Undo, OS Trash, Snapshots, Deep Scan, Disk Imaging, and Sessions
+    Recover(RecoverArgs),
     /// Run the read-only MCP server over stdio (JSON-RPC 2.0)
     Mcp,
     /// Manage or run the Broomie background daemon and detached jobs
@@ -631,6 +634,9 @@ pub struct UpdateArgs {
     /// Check GitHub Releases without downloading or modifying binaries (default)
     #[arg(long)]
     pub check: bool,
+    /// Bypass the 12-hour update check cache and query GitHub Releases live
+    #[arg(long)]
+    pub force: bool,
     /// Download, SHA-256 verify, extract, and atomically install the latest GitHub release
     #[arg(long, conflicts_with = "check")]
     pub apply: bool,
@@ -783,6 +789,290 @@ pub struct CompletionsArgs {
     /// Target shell for completion script generation
     #[arg(value_enum)]
     pub shell: Shell,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ConflictPolicyArg {
+    Rename,
+    Skip,
+}
+
+impl From<ConflictPolicyArg> for ConflictPolicy {
+    fn from(value: ConflictPolicyArg) -> Self {
+        match value {
+            ConflictPolicyArg::Rename => ConflictPolicy::Rename,
+            ConflictPolicyArg::Skip => ConflictPolicy::Skip,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ScanModeArg {
+    Unused,
+    Full,
+}
+
+impl From<ScanModeArg> for ScanMode {
+    fn from(value: ScanModeArg) -> Self {
+        match value {
+            ScanModeArg::Unused => ScanMode::UnusedOnly,
+            ScanModeArg::Full => ScanMode::FullRaw,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MediaCategoryArg {
+    Image,
+    #[value(alias = "document")]
+    Doc,
+    Archive,
+    Audio,
+    Video,
+    #[value(alias = "database")]
+    Db,
+    Other,
+}
+
+impl From<MediaCategoryArg> for MediaCategory {
+    fn from(value: MediaCategoryArg) -> Self {
+        match value {
+            MediaCategoryArg::Image => MediaCategory::Image,
+            MediaCategoryArg::Doc => MediaCategory::Document,
+            MediaCategoryArg::Archive => MediaCategory::Archive,
+            MediaCategoryArg::Audio => MediaCategory::Audio,
+            MediaCategoryArg::Video => MediaCategory::Video,
+            MediaCategoryArg::Db => MediaCategory::Database,
+            MediaCategoryArg::Other => MediaCategory::Other,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverArgs {
+    #[command(subcommand)]
+    pub command: RecoverSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RecoverSubcommand {
+    /// 1-click undo of a Broomie Trash audit session
+    Undo(RecoverUndoArgs),
+    /// Search or restore items in the OS Trash / Recycle Bin
+    Trash(RecoverTrashArgs),
+    /// List, browse, or restore from read-only filesystem/OS snapshots
+    Snapshots(RecoverSnapshotsArgs),
+    /// List recovery drives/volumes or inspect a block device or disk image
+    Drives(RecoverDrivesArgs),
+    /// Deep-scan a volume or disk image for deleted/carved files
+    Scan(RecoverScanArgs),
+    /// Safely export recovered candidates from a scan session to another drive
+    Export(RecoverExportArgs),
+    /// Create or resume a byte-to-byte disk image (.img + .map)
+    Image(RecoverImageArgs),
+    /// List, inspect, or delete saved recovery scan sessions
+    Sessions(RecoverSessionsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverUndoArgs {
+    /// Specific Broomie clean session ID to undo (defaults to most recent)
+    #[arg(long)]
+    pub session: Option<String>,
+    /// Preview restore operations without writing files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverTrashArgs {
+    /// Filter listed Trash items by name or path substring
+    #[arg(long)]
+    pub search: Option<String>,
+    /// Trash item ID(s) to restore
+    #[arg(long, num_args = 1.., value_delimiter = ',')]
+    pub restore: Vec<String>,
+    /// Optional destination directory (defaults to original path when known)
+    #[arg(long)]
+    pub dest: Option<PathBuf>,
+    /// File collision policy when destination already exists
+    #[arg(long, value_enum, default_value_t = ConflictPolicyArg::Rename)]
+    pub conflict: ConflictPolicyArg,
+    /// Preview restore operations without writing files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverSnapshotsArgs {
+    #[command(subcommand)]
+    pub command: RecoverSnapshotsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RecoverSnapshotsSubcommand {
+    /// List discovered read-only snapshots (Snapper, Timeshift, ZFS, APFS, VSS)
+    List {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Browse entries inside a read-only snapshot
+    Browse {
+        /// Snapshot identifier (e.g. snapper:42)
+        snapshot_id: String,
+        /// Relative path inside the snapshot (defaults to root)
+        rel_path: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Copy selected paths from a read-only snapshot to a safe destination directory
+    Restore {
+        /// Snapshot identifier
+        snapshot_id: String,
+        /// Relative paths inside the snapshot to restore
+        #[arg(required = true, num_args = 1..)]
+        rel_paths: Vec<PathBuf>,
+        /// Destination directory
+        #[arg(long)]
+        dest: PathBuf,
+        /// File collision policy when destination already exists
+        #[arg(long, value_enum, default_value_t = ConflictPolicyArg::Rename)]
+        conflict: ConflictPolicyArg,
+        /// Preview restore operations without writing files
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverDrivesArgs {
+    /// Inspect a specific block device or .img file (partitions, encryption, sector-0 hex)
+    #[arg(long)]
+    pub inspect: Option<PathBuf>,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverScanArgs {
+    /// Block device, volume, or .img file path to scan (read-only)
+    pub source: PathBuf,
+    /// Scan mode: unused-space/metadata (default) or full raw sector scan
+    #[arg(long, value_enum, default_value_t = ScanModeArg::Unused)]
+    pub mode: ScanModeArg,
+    /// Comma-separated media categories to include
+    #[arg(long, value_delimiter = ',')]
+    pub types: Vec<MediaCategoryArg>,
+    /// Resume an existing recovery session ID
+    #[arg(long)]
+    pub resume: Option<String>,
+    /// Submit the scan to the background daemon as a detached job and return immediately
+    #[arg(long)]
+    pub detach: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverExportArgs {
+    /// Recovery scan session ID
+    pub session_id: String,
+    /// Destination directory on a separate physical drive
+    #[arg(long)]
+    pub dest: PathBuf,
+    /// Candidate IDs to export (exports all session candidates if omitted)
+    #[arg(long, num_args = 1.., value_delimiter = ',')]
+    pub ids: Vec<u64>,
+    /// File collision policy when destination already exists
+    #[arg(long, value_enum, default_value_t = ConflictPolicyArg::Rename)]
+    pub conflict: ConflictPolicyArg,
+    /// Explicitly allow export when backing physical drive relationship is Unknown (SameDrive remains blocked)
+    #[arg(long)]
+    pub allow_unknown_dest: bool,
+    /// Preview export without writing files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverImageArgs {
+    /// Source block device or disk image to copy (read-only)
+    pub source: PathBuf,
+    /// Destination .img output file (must be on a separate drive)
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Optional .map resume file path
+    #[arg(long)]
+    pub map: Option<PathBuf>,
+    /// Explicitly allow imaging when backing physical drive relationship is Unknown (SameDrive remains blocked)
+    #[arg(long)]
+    pub allow_unknown_dest: bool,
+    /// Submit the disk imaging job to the background daemon and return immediately
+    #[arg(long)]
+    pub detach: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverSessionsArgs {
+    #[command(subcommand)]
+    pub command: RecoverSessionsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RecoverSessionsSubcommand {
+    /// List saved recovery sessions
+    List {
+        /// Maximum number of sessions to display
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show details and candidates for a saved recovery session
+    Show {
+        /// Recovery session ID
+        session_id: String,
+        /// Filter candidates by media category
+        #[arg(long, value_enum)]
+        category: Option<MediaCategoryArg>,
+        /// Maximum number of candidates to display
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a saved recovery session
+    Delete {
+        /// Recovery session ID
+        session_id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Parses human-readable byte sizes such as `1024`, `512K`, `100M`, `1G`, `2GiB`, or `10MB`.

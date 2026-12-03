@@ -88,6 +88,10 @@ pub enum BroomieError {
     #[error("analyzer error: {0}")]
     Analyzer(#[from] broomie_analyzer::AnalyzerError),
 
+    /// Data recovery engine failed.
+    #[error("recovery error: {0}")]
+    Recovery(#[from] broomie_recovery::RecoveryError),
+
     /// Failed to parse `config.toml`.
     #[error("failed to parse configuration TOML: {0}")]
     ConfigParse(#[from] toml::de::Error),

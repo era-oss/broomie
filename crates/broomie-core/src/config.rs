@@ -148,6 +148,9 @@ pub struct BroomieConfig {
     pub daemon_idle_timeout_secs: u64,
     /// Whether the persistent daemon also embeds the read-only Sentinel watcher.
     pub daemon_embed_sentinel: bool,
+    /// Whether closing the desktop GUI window minimizes to the system tray instead of quitting.
+    #[serde(default)]
+    pub minimize_to_tray: bool,
 }
 
 impl Default for BroomieConfig {
@@ -168,6 +171,7 @@ impl Default for BroomieConfig {
             daemon_auto_start: true,
             daemon_idle_timeout_secs: 300,
             daemon_embed_sentinel: false,
+            minimize_to_tray: false,
         }
     }
 }

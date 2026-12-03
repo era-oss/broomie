@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.2"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-only"
 repository = "https://github.com/era-oss/broomie"
 
 [workspace.lints.rust]
@@ -28,7 +28,9 @@ broomie-storage = { path = "crates/broomie-storage" }
 broomie-cleaners = { path = "crates/broomie-cleaners" }
 broomie-monitor = { path = "crates/broomie-monitor" }
 broomie-analyzer = { path = "crates/broomie-analyzer" }
+broomie-recovery = { path = "crates/broomie-recovery" }
 broomie-core = { path = "crates/broomie-core" }
+broomie-i18n = { path = "crates/broomie-i18n" }
 broomie-mcp = { path = "crates/broomie-mcp" }
 broomie-tui = { path = "crates/broomie-tui" }
 
@@ -91,6 +93,8 @@ image = { version = "0.25.10", default-features = false, features = [
 lofty = "0.25.5"
 notify = "9.0.0"
 infer = "0.22.0"
+crc32fast = "1.5.6"
+flate2 = "1.1.11"
 
 # Errors & observability
 tracing = "0.1.44"
@@ -112,21 +116,23 @@ clap = { version = "4.6.10", features = ["derive"] }
 clap_complete = "4.6.12"
 
 # GUI (Phase 5)
-rune = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410", default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "3845da27466cc649437e1543cb51b8ec115df99c", default-features = false }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "3845da27466cc649437e1543cb51b8ec115df99c" }
+winresource = "0.1.34"
 
 # Dev / test
 tempfile = "3.27.0"
 
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "c8d492ddab64e6f0040e41f24a019078fd0da410" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "3845da27466cc649437e1543cb51b8ec115df99c" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "3845da27466cc649437e1543cb51b8ec115df99c" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "3845da27466cc649437e1543cb51b8ec115df99c" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "3845da27466cc649437e1543cb51b8ec115df99c" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "3845da27466cc649437e1543cb51b8ec115df99c" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "3845da27466cc649437e1543cb51b8ec115df99c" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "3845da27466cc649437e1543cb51b8ec115df99c" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "3845da27466cc649437e1543cb51b8ec115df99c" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "3845da27466cc649437e1543cb51b8ec115df99c" }
 
 # The profile that 'dist' will build with
 [profile.dist]

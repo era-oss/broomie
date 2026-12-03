@@ -28,15 +28,22 @@ use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, PlatformProfile,
     PrivilegeLevel, StandardPaths,
 };
+use broomie_core::recovery::{
+    AuditUndoSession, ConflictPolicy, DestinationCheck, DiskImageProgress, DiskImageSummary,
+    DriveEntry, DriveInspection, PreviewPayload, RecoveryCandidate, RecoveryExportSummary,
+    RecoveryScanProgress, RecoveryScanSummary, ScanMode, SnapshotEntry, SnapshotInfo, TrashItem,
+    VirtualTreeNode,
+};
 use broomie_core::storage::{
     AuditRecord, DirGrowthRecord, ProcessWriteSummary, SentinelEventRecord,
 };
 use broomie_core::{
     AutoStartMode, AutoStartStatus, BackendMode, BackendRuntimeInfo, BroomieConfig, BroomieError,
-    CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, DiagnosticCounts,
-    DiagnosticEntry, DiagnosticLevel, IconSet, Language, OptimizationAction, OptimizationOutcome,
-    OptimizationRecommendation, OptimizationReport, ScanProfile, ScanSummary, SmartCareApplyResult,
-    SmartCareReport, ThemeKind, clean_item_from_duplicate_path, clean_item_from_hygiene_path,
+    CleanSummary, CoreBackend, CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, DeletionMode,
+    DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, IconSet, Language, OptimizationAction,
+    OptimizationOutcome, OptimizationRecommendation, OptimizationReport, RecoverySessionSummary,
+    ScanProfile, ScanSummary, SmartCareApplyResult, SmartCareReport, ThemeKind, UpdateApplyResult,
+    UpdateCheckResult, UpdatePackage, clean_item_from_duplicate_path, clean_item_from_hygiene_path,
     format_bug_report, global_diagnostics,
 };
 use chrono::Utc;
@@ -90,7 +97,7 @@ pub const SETTINGS_COUNT: usize = 13;
 /// Number of interactive Quick Actions on `1: Dashboard`.
 pub const DASHBOARD_ACTIONS_COUNT: usize = 5;
 
-/// Identifies the 9 top-level tabs of `broomie-tui`.
+/// Identifies the 11 top-level tabs of `broomie-tui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TabId {
     Dashboard,
@@ -102,10 +109,12 @@ pub enum TabId {
     JunkRadar,
     Tools,
     Logs,
+    Update,
+    Recovery,
 }
 
 impl TabId {
-    pub const ALL: [TabId; 9] = [
+    pub const ALL: [TabId; 11] = [
         TabId::Dashboard,
         TabId::Cleaner,
         TabId::DevCaches,
@@ -115,6 +124,8 @@ impl TabId {
         TabId::JunkRadar,
         TabId::Tools,
         TabId::Logs,
+        TabId::Update,
+        TabId::Recovery,
     ];
 
     pub fn index(self) -> usize {
@@ -128,6 +139,8 @@ impl TabId {
             TabId::JunkRadar => 6,
             TabId::Tools => 7,
             TabId::Logs => 8,
+            TabId::Update => 9,
+            TabId::Recovery => 10,
         }
     }
 
@@ -150,6 +163,8 @@ impl TabId {
             TabId::JunkRadar => "tab.junk_radar",
             TabId::Tools => "tab.tools",
             TabId::Logs => "tab.logs",
+            TabId::Update => "tab.update",
+            TabId::Recovery => "tab.recovery",
         }
     }
 }
@@ -209,6 +224,29 @@ pub enum ConfirmAction {
     },
     ApplyOptimization(Box<OptimizationRecommendation>),
     ApplySmartCareSafe,
+    ApplyUpdate,
+    RecoveryUndoSession {
+        session_id: String,
+        item_ids: Vec<String>,
+    },
+    RecoveryRestoreTrash {
+        item_ids: Vec<String>,
+        dest_dir: Option<PathBuf>,
+    },
+    RecoveryRestoreSnapshot {
+        snapshot_id: String,
+        rel_paths: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
+    RecoveryExport {
+        session_id: String,
+        candidate_ids: Vec<u64>,
+        dest_dir: PathBuf,
+        allow_unknown_destination: bool,
+    },
+    RecoveryDeleteSession {
+        session_id: String,
+    },
 }
 
 /// Flattened visual row in `4: Disk -> Duplicates`.
@@ -531,6 +569,18 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             action: Action::SelectTab(TabId::Logs),
         },
         PaletteCommand {
+            id: "tab.update",
+            label: tr(lang, "palette.tab_update"),
+            hint: "0",
+            action: Action::SelectTab(TabId::Update),
+        },
+        PaletteCommand {
+            id: "tab.recovery",
+            label: tr(lang, "recovery.title"),
+            hint: "R",
+            action: Action::SelectTab(TabId::Recovery),
+        },
+        PaletteCommand {
             id: "logs.clear",
             label: tr(lang, "palette.logs_clear"),
             hint: "x",
@@ -642,6 +692,15 @@ pub enum ToolsSubView {
     Settings,
 }
 
+/// Active subview within Tab `[R] Recovery`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoverySubView {
+    TrashUndo,
+    Snapshots,
+    DeepScan,
+    SessionsImaging,
+}
+
 /// Side-effect returned by [`AppState::apply_action`] for the runtime loop to execute.
 #[derive(Debug, Clone)]
 pub enum TuiEffect {
@@ -681,9 +740,18 @@ enum BusyOp {
     Optimizations,
     ApplyOptimization,
     Uninstall,
+    UpdateCheck,
+    UpdateApply,
+    RecoveryTrash,
+    RecoverySnapshots,
+    RecoveryDrives,
+    RecoveryScan,
+    RecoveryExport,
+    RecoveryImage,
+    RecoverySessions,
 }
 
-/// Complete Elm/TEA state for the 9-tab `broomie` terminal UI.
+/// Complete Elm/TEA state for the 10-tab `broomie` terminal UI.
 pub struct AppState {
     pub active_tab: TabId,
     pub theme_kind: ThemeKind,
@@ -789,6 +857,10 @@ pub struct AppState {
     pub log_filter: LogFilter,
     pub logs_selected: usize,
     pub unread_error_count: usize,
+    pub update_check: Option<UpdateCheckResult>,
+    pub last_update_apply: Option<UpdateApplyResult>,
+    pub update_notified: bool,
+    pub update_cooldown_notice: bool,
     pub toasts: Vec<ToastNotification>,
     pub toast_areas: Vec<(u64, Rect)>,
 
@@ -818,12 +890,52 @@ pub struct AppState {
     pub logs_table_state: TableState,
     pub palette_list_state: ListState,
 
+    pub recovery_subview: RecoverySubView,
+    pub recovery_undo_sessions: Vec<AuditUndoSession>,
+    pub recovery_trash_items: Vec<TrashItem>,
+    pub recovery_trash_selected: usize,
+    pub recovery_selected_trash_ids: HashSet<String>,
+    pub recovery_snapshots: Vec<SnapshotInfo>,
+    pub recovery_snapshot_selected: usize,
+    pub recovery_snapshot_browsing: Option<String>,
+    pub recovery_snapshot_rel_path: PathBuf,
+    pub recovery_snapshot_entries: Vec<SnapshotEntry>,
+    pub recovery_snapshot_entry_selected: usize,
+    pub recovery_selected_snapshot_paths: BTreeSet<PathBuf>,
+    pub recovery_restore_dest: PathBuf,
+    pub recovery_drives: Vec<DriveEntry>,
+    pub recovery_drive_selected: usize,
+    pub recovery_inspection: Option<DriveInspection>,
+    pub recovery_scan_mode: ScanMode,
+    pub recovery_scan_session_id: Option<String>,
+    pub recovery_scan_source_path: Option<PathBuf>,
+    pub recovery_scan_progress: Option<RecoveryScanProgress>,
+    pub recovery_scan_summary: Option<RecoveryScanSummary>,
+    pub recovery_candidates: Vec<RecoveryCandidate>,
+    pub recovery_virtual_tree: Vec<VirtualTreeNode>,
+    pub recovery_candidate_selected: usize,
+    pub recovery_selected_candidate_ids: BTreeSet<u64>,
+    pub recovery_view_tree_mode: bool,
+    pub recovery_preview: Option<PreviewPayload>,
+    pub recovery_dest_check: Option<(PathBuf, PathBuf, DestinationCheck)>,
+    pub recovery_export_dest: PathBuf,
+    pub recovery_pending_export: bool,
+    pub recovery_last_export: Option<RecoveryExportSummary>,
+    pub recovery_sessions: Vec<RecoverySessionSummary>,
+    pub recovery_session_selected: usize,
+    pub recovery_image_progress: Option<DiskImageProgress>,
+    pub recovery_image_summary: Option<DiskImageSummary>,
+    pub recovery_source_hex: Option<(PathBuf, u64, Vec<u8>)>,
+    pub recovery_table_state: TableState,
+    pub recovery_list_state: ListState,
+
     busy_ops: HashSet<BusyOp>,
     cleaner_scanned: bool,
     dev_scanned: bool,
     logs_loaded: bool,
     sentinel_toggle_pending: bool,
     auto_start_toggle_pending: bool,
+    update_manual_recheck: bool,
     next_toast_id: u64,
 }
 
@@ -835,6 +947,8 @@ impl AppState {
         paths: StandardPaths,
         initial_tab: Option<TabId>,
     ) -> Self {
+        let recovery_restore_dest = paths.home.join("broomie-recovered");
+        let recovery_export_dest = std::env::temp_dir().join("broomie-recovery-export");
         Self {
             active_tab: initial_tab.unwrap_or(TabId::Dashboard),
             theme_kind: config.theme,
@@ -934,6 +1048,10 @@ impl AppState {
             log_filter: LogFilter::default(),
             logs_selected: 0,
             unread_error_count: 0,
+            update_check: None,
+            last_update_apply: None,
+            update_notified: false,
+            update_cooldown_notice: false,
             toasts: Vec::new(),
             toast_areas: Vec::new(),
             tab_bar_areas: Vec::new(),
@@ -960,12 +1078,51 @@ impl AppState {
             tools_settings_list_state: ListState::default(),
             logs_table_state: TableState::default(),
             palette_list_state: ListState::default(),
+            recovery_subview: RecoverySubView::TrashUndo,
+            recovery_undo_sessions: Vec::new(),
+            recovery_trash_items: Vec::new(),
+            recovery_trash_selected: 0,
+            recovery_selected_trash_ids: HashSet::new(),
+            recovery_snapshots: Vec::new(),
+            recovery_snapshot_selected: 0,
+            recovery_snapshot_browsing: None,
+            recovery_snapshot_rel_path: PathBuf::new(),
+            recovery_snapshot_entries: Vec::new(),
+            recovery_snapshot_entry_selected: 0,
+            recovery_selected_snapshot_paths: BTreeSet::new(),
+            recovery_restore_dest,
+            recovery_drives: Vec::new(),
+            recovery_drive_selected: 0,
+            recovery_inspection: None,
+            recovery_scan_mode: ScanMode::UnusedOnly,
+            recovery_scan_session_id: None,
+            recovery_scan_source_path: None,
+            recovery_scan_progress: None,
+            recovery_scan_summary: None,
+            recovery_candidates: Vec::new(),
+            recovery_virtual_tree: Vec::new(),
+            recovery_candidate_selected: 0,
+            recovery_selected_candidate_ids: BTreeSet::new(),
+            recovery_view_tree_mode: false,
+            recovery_preview: None,
+            recovery_dest_check: None,
+            recovery_export_dest,
+            recovery_pending_export: false,
+            recovery_last_export: None,
+            recovery_sessions: Vec::new(),
+            recovery_session_selected: 0,
+            recovery_image_progress: None,
+            recovery_image_summary: None,
+            recovery_source_hex: None,
+            recovery_table_state: TableState::default(),
+            recovery_list_state: ListState::default(),
             busy_ops: HashSet::new(),
             cleaner_scanned: false,
             dev_scanned: false,
             logs_loaded: false,
             sentinel_toggle_pending: false,
             auto_start_toggle_pending: false,
+            update_manual_recheck: false,
             next_toast_id: 1,
         }
     }
@@ -986,7 +1143,9 @@ impl AppState {
             | TabId::Disk
             | TabId::Agents
             | TabId::JunkRadar
-            | TabId::Logs => true,
+            | TabId::Logs
+            | TabId::Update
+            | TabId::Recovery => true,
             TabId::Monitor => self.last_layout_tier == LayoutTier::Compact,
             TabId::Tools => matches!(
                 self.tools_subview,
@@ -1935,6 +2094,193 @@ impl AppState {
         }
         let logs_len = self.filtered_diagnostic_logs().len();
         self.logs_selected = clamp_index(self.logs_selected, logs_len);
+        let trash_len = self.filtered_recovery_trash_items().len();
+        self.recovery_trash_selected = clamp_index(self.recovery_trash_selected, trash_len);
+        let snap_len = if self.recovery_snapshot_browsing.is_some() {
+            let parent_row = usize::from(!self.recovery_snapshot_rel_path.as_os_str().is_empty());
+            self.recovery_snapshot_entries.len() + parent_row
+        } else {
+            self.recovery_snapshots.len()
+        };
+        if self.recovery_snapshot_browsing.is_some() {
+            self.recovery_snapshot_entry_selected =
+                clamp_index(self.recovery_snapshot_entry_selected, snap_len);
+        } else {
+            self.recovery_snapshot_selected =
+                clamp_index(self.recovery_snapshot_selected, snap_len);
+        }
+        self.recovery_drive_selected =
+            clamp_index(self.recovery_drive_selected, self.recovery_drives.len());
+        let cand_len = self.filtered_recovery_candidates().len();
+        self.recovery_candidate_selected = clamp_index(self.recovery_candidate_selected, cand_len);
+        self.recovery_session_selected =
+            clamp_index(self.recovery_session_selected, self.recovery_sessions.len());
+    }
+
+    pub fn filtered_recovery_trash_items(&self) -> Vec<&TrashItem> {
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        self.recovery_trash_items
+            .iter()
+            .filter(|item| {
+                needle.is_empty()
+                    || item.name.to_ascii_lowercase().contains(&needle)
+                    || item
+                        .original_path
+                        .as_ref()
+                        .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase().contains(&needle))
+                    || item
+                        .trash_path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .collect()
+    }
+
+    pub fn filtered_recovery_candidates(&self) -> Vec<&RecoveryCandidate> {
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        self.recovery_candidates
+            .iter()
+            .filter(|cand| {
+                needle.is_empty()
+                    || cand.kind.to_ascii_lowercase().contains(&needle)
+                    || cand.extension.to_ascii_lowercase().contains(&needle)
+                    || cand
+                        .original_name
+                        .as_ref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
+                    || cand
+                        .virtual_path
+                        .as_ref()
+                        .is_some_and(|p| p.to_ascii_lowercase().contains(&needle))
+            })
+            .collect()
+    }
+
+    /// Evaluates a [`DestinationCheck`] for Recovery candidate export:
+    /// - `SameDrive` is hard-blocked (banner + error toast, no modal).
+    /// - `Unknown` opens an explicit confirmation modal warning the user.
+    /// - `Separate` opens the standard export confirmation modal.
+    pub fn open_recovery_export_confirm(&mut self, check: DestinationCheck) {
+        let Some(session_id) = self.recovery_scan_session_id.clone() else {
+            self.set_banner(
+                StatusLevel::Warning,
+                tr(self.language, "recovery.scan.empty"),
+            );
+            return;
+        };
+        let candidate_ids: Vec<u64> = if !self.recovery_selected_candidate_ids.is_empty() {
+            self.recovery_selected_candidate_ids
+                .iter()
+                .copied()
+                .collect()
+        } else {
+            let filtered = self.filtered_recovery_candidates();
+            filtered
+                .get(clamp_index(
+                    self.recovery_candidate_selected,
+                    filtered.len(),
+                ))
+                .map(|c| vec![c.id])
+                .unwrap_or_default()
+        };
+        if candidate_ids.is_empty() {
+            self.set_banner(
+                StatusLevel::Warning,
+                tr(self.language, "status.nothing_selected"),
+            );
+            return;
+        }
+        let dest_dir = self.recovery_export_dest.clone();
+        match check {
+            DestinationCheck::SameDrive { reason } => {
+                let msg = format!(
+                    "{}\n{reason}",
+                    tr(self.language, "recovery.warn.same_drive_blocked")
+                );
+                self.confirm_modal = None;
+                self.set_banner(StatusLevel::Error, msg);
+            }
+            DestinationCheck::Unknown { reason } => {
+                let title = tr(self.language, "recovery.warn.unknown_drive_title").to_string();
+                let message = format!(
+                    "{}\n\n{}\n-> {} ({} item(s))",
+                    tr(self.language, "recovery.warn.unknown_drive_confirm"),
+                    reason,
+                    dest_dir.display(),
+                    candidate_ids.len(),
+                );
+                self.confirm_modal = Some(ConfirmModal {
+                    title,
+                    message,
+                    action: ConfirmAction::RecoveryExport {
+                        session_id,
+                        candidate_ids,
+                        dest_dir,
+                        allow_unknown_destination: true,
+                    },
+                });
+            }
+            DestinationCheck::Separate => {
+                let title = tr(self.language, "recovery.confirm.export_title").to_string();
+                let message = match self.language {
+                    Language::En => format!(
+                        "Export {} recovered file(s) to:\n{}",
+                        candidate_ids.len(),
+                        dest_dir.display()
+                    ),
+                    Language::Vi => format!(
+                        "Xuất {} tệp đã khôi phục tới:\n{}",
+                        candidate_ids.len(),
+                        dest_dir.display()
+                    ),
+                };
+                self.confirm_modal = Some(ConfirmModal {
+                    title,
+                    message,
+                    action: ConfirmAction::RecoveryExport {
+                        session_id,
+                        candidate_ids,
+                        dest_dir,
+                        allow_unknown_destination: false,
+                    },
+                });
+            }
+        }
+    }
+
+    /// Triggers destination safety check (or opens export modal if already checked for the same source/dest).
+    pub fn request_recovery_export(&mut self) -> Vec<TuiEffect> {
+        let Some(source_path) = self.recovery_scan_source_path.clone().or_else(|| {
+            let drives = &self.recovery_drives;
+            drives
+                .get(clamp_index(self.recovery_drive_selected, drives.len()))
+                .map(|d| d.device_path.clone())
+        }) else {
+            self.set_banner(
+                StatusLevel::Warning,
+                tr(self.language, "recovery.scan.empty"),
+            );
+            return Vec::new();
+        };
+
+        let dest_dir = self.recovery_export_dest.clone();
+        if let Some((cached_src, cached_dst, cached_check)) = &self.recovery_dest_check
+            && *cached_src == source_path
+            && *cached_dst == dest_dir
+        {
+            let check = cached_check.clone();
+            self.open_recovery_export_confirm(check);
+            return Vec::new();
+        }
+
+        self.recovery_pending_export = true;
+        vec![TuiEffect::DispatchCore(
+            CoreCommand::CheckRecoveryDestination {
+                source_path,
+                dest_dir,
+            },
+        )]
     }
 
     /// Removes cleaned item IDs from `scan_summary`, `smart_care_report`, and `selected_item_ids`, recomputing totals.
@@ -2776,12 +3122,253 @@ impl AppState {
                 }
                 self.auto_start_status = Some(status);
             }
+            CoreEvent::UpdateCheckReady(result) => {
+                self.finish_busy(BusyOp::UpdateCheck);
+                let manual_recheck = std::mem::take(&mut self.update_manual_recheck);
+                self.update_cooldown_notice = manual_recheck && result.from_cache;
+                if result.update_available && !self.update_notified {
+                    self.update_notified = true;
+                    let ver = result.latest_version.trim_start_matches(['v', 'V']);
+                    let msg = format!(
+                        "{}: v{ver} ({})",
+                        tr(self.language, "update.banner_available"),
+                        tr(self.language, "update.open_tab_hint"),
+                    );
+                    self.push_toast(StatusLevel::Info, "update", msg);
+                }
+                if self.update_cooldown_notice {
+                    self.set_banner(
+                        StatusLevel::Info,
+                        tr(self.language, "update.cooldown_notice"),
+                    );
+                }
+                self.update_check = Some(result);
+            }
+            CoreEvent::UpdateApplied(res) => {
+                self.finish_busy(BusyOp::UpdateApply);
+                let msg = format!(
+                    "{} (v{} → v{})",
+                    tr(self.language, "update.applied_restart"),
+                    res.previous_version.trim_start_matches(['v', 'V']),
+                    res.new_version.trim_start_matches(['v', 'V']),
+                );
+                self.set_banner(StatusLevel::Success, msg);
+                if let Some(check) = &mut self.update_check {
+                    check.current_version = res.new_version.clone();
+                    check.update_available = false;
+                }
+                self.last_update_apply = Some(res);
+            }
+            CoreEvent::SentinelEventAcknowledged { .. }
+            | CoreEvent::HygieneTimerUpdated { .. }
+            | CoreEvent::ExternalVolumeScanned { .. }
+            | CoreEvent::TouchIdStatusReady(_)
+            | CoreEvent::TouchIdUpdated { .. }
+            | CoreEvent::SlimCandidatesReady(_)
+            | CoreEvent::SlimApplied(_) => {}
+            CoreEvent::TrashUndoReady { sessions, items } => {
+                self.finish_busy(BusyOp::RecoveryTrash);
+                let valid_ids: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
+                self.recovery_selected_trash_ids
+                    .retain(|id| valid_ids.contains(id.as_str()));
+                self.recovery_undo_sessions = sessions;
+                self.recovery_trash_items = items;
+                self.clamp_selections();
+            }
+            CoreEvent::SnapshotsReady(snapshots) => {
+                self.finish_busy(BusyOp::RecoverySnapshots);
+                self.recovery_snapshots = snapshots;
+                self.clamp_selections();
+            }
+            CoreEvent::SnapshotEntriesReady {
+                snapshot_id,
+                rel_path,
+                entries,
+            } => {
+                self.finish_busy(BusyOp::RecoverySnapshots);
+                self.recovery_snapshot_browsing = Some(snapshot_id);
+                self.recovery_snapshot_rel_path = rel_path;
+                self.recovery_snapshot_entries = entries;
+                self.recovery_snapshot_entry_selected = 0;
+                self.clamp_selections();
+            }
+            CoreEvent::RecoveryDrivesReady(drives) => {
+                self.finish_busy(BusyOp::RecoveryDrives);
+                self.recovery_drives = drives;
+                self.clamp_selections();
+            }
+            CoreEvent::DriveInspectionReady(inspection) => {
+                self.finish_busy(BusyOp::RecoveryDrives);
+                self.recovery_inspection = Some(inspection);
+            }
+            CoreEvent::RecoverySourceHexReady {
+                source_path,
+                offset,
+                bytes,
+            } => {
+                self.recovery_source_hex = Some((source_path, offset, bytes));
+            }
+            CoreEvent::RecoveryDestinationChecked {
+                source_path,
+                dest_dir,
+                check,
+            } => {
+                self.recovery_dest_check = Some((source_path, dest_dir, check.clone()));
+                if std::mem::take(&mut self.recovery_pending_export) {
+                    self.open_recovery_export_confirm(check);
+                }
+            }
+            CoreEvent::RecoveryScanProgress {
+                session_id,
+                progress,
+            } => {
+                self.recovery_scan_session_id = Some(session_id);
+                let label = format!(
+                    "{} ({} / {})",
+                    tr(self.language, "recovery.status.scanning"),
+                    progress.candidates_found,
+                    progress.phase
+                );
+                self.start_busy(BusyOp::RecoveryScan, Some(label));
+                self.recovery_scan_progress = Some(progress);
+            }
+            CoreEvent::RecoveryCandidateFound {
+                session_id,
+                candidate,
+            } => {
+                self.recovery_scan_session_id = Some(session_id);
+                if !self
+                    .recovery_candidates
+                    .iter()
+                    .any(|c| c.id == candidate.id)
+                {
+                    self.recovery_candidates.push(candidate);
+                }
+            }
+            CoreEvent::RecoveryScanCompleted {
+                session_id,
+                summary,
+                virtual_tree,
+            } => {
+                self.finish_busy(BusyOp::RecoveryScan);
+                self.recovery_scan_session_id = Some(session_id);
+                self.recovery_scan_source_path = Some(summary.source_path.clone());
+                self.recovery_candidates = summary.candidates.clone();
+                self.recovery_virtual_tree = virtual_tree;
+                self.recovery_scan_summary = Some(summary);
+                self.recovery_scan_progress = None;
+                self.recovery_selected_candidate_ids.clear();
+                self.clamp_selections();
+                let count = self.recovery_candidates.len();
+                let msg = match self.language {
+                    Language::En => format!("Recovery scan finished: {count} candidate(s) found."),
+                    Language::Vi => format!("Quét khôi phục hoàn tất: tìm thấy {count} mục."),
+                };
+                self.set_banner(StatusLevel::Success, msg);
+            }
+            CoreEvent::DiskImageProgress(progress) => {
+                self.start_busy(
+                    BusyOp::RecoveryImage,
+                    Some(tr(self.language, "recovery.status.imaging").to_string()),
+                );
+                self.recovery_image_progress = Some(progress);
+            }
+            CoreEvent::DiskImageCompleted(summary) => {
+                self.finish_busy(BusyOp::RecoveryImage);
+                let bad = summary.bad_ranges.len();
+                self.recovery_image_progress = None;
+                self.recovery_image_summary = Some(summary);
+                let msg = match self.language {
+                    Language::En => format!("Disk image complete ({bad} bad sector range(s))."),
+                    Language::Vi => format!("Tạo ảnh đĩa hoàn tất ({bad} vùng sector lỗi)."),
+                };
+                self.set_banner(StatusLevel::Success, msg);
+            }
+            CoreEvent::RecoveryPreviewReady {
+                session_id: _,
+                candidate_id: _,
+                preview,
+            } => {
+                self.recovery_preview = Some(preview);
+            }
+            CoreEvent::RecoveryExportCompleted(summary) => {
+                self.finish_busy(BusyOp::RecoveryExport);
+                let succeeded = summary.succeeded;
+                let failed = summary.failed;
+                let dry = summary.dry_run;
+                self.recovery_last_export = Some(summary);
+                let msg = match self.language {
+                    Language::En => format!(
+                        "{} {succeeded} item(s) ({failed} failed).",
+                        if dry { "Dry-run verified" } else { "Recovered" }
+                    ),
+                    Language::Vi => format!(
+                        "{} {succeeded} mục ({failed} lỗi).",
+                        if dry {
+                            "Chạy thử hợp lệ"
+                        } else {
+                            "Đã khôi phục"
+                        }
+                    ),
+                };
+                let level = if failed > 0 {
+                    StatusLevel::Warning
+                } else {
+                    StatusLevel::Success
+                };
+                self.set_banner(level, msg);
+            }
+            CoreEvent::RecoverySessionsReady(sessions) => {
+                self.finish_busy(BusyOp::RecoverySessions);
+                self.recovery_sessions = sessions;
+                self.clamp_selections();
+            }
+            CoreEvent::RecoverySessionLoaded {
+                session,
+                candidates,
+                virtual_tree,
+            } => {
+                self.finish_busy(BusyOp::RecoverySessions);
+                self.recovery_scan_session_id = Some(session.id.clone());
+                self.recovery_scan_source_path = Some(PathBuf::from(&session.source_path));
+                self.recovery_candidates = candidates;
+                self.recovery_virtual_tree = virtual_tree;
+                self.recovery_selected_candidate_ids.clear();
+                self.recovery_candidate_selected = 0;
+                self.recovery_preview = None;
+                self.recovery_subview = RecoverySubView::DeepScan;
+                self.clamp_selections();
+                let msg = match self.language {
+                    Language::En => format!(
+                        "Loaded session {} ({} candidate(s)).",
+                        session.id,
+                        self.recovery_candidates.len()
+                    ),
+                    Language::Vi => format!(
+                        "Đã nạp phiên {} ({} mục).",
+                        session.id,
+                        self.recovery_candidates.len()
+                    ),
+                };
+                self.set_banner(StatusLevel::Success, msg);
+            }
+            CoreEvent::RecoverySessionDeleted {
+                session_id,
+                deleted,
+            } => {
+                self.finish_busy(BusyOp::RecoverySessions);
+                if deleted {
+                    self.recovery_sessions.retain(|s| s.id != session_id);
+                    self.clamp_selections();
+                }
+            }
             CoreEvent::Error(msg) => {
                 self.busy_ops.clear();
                 self.is_busy = false;
                 self.busy_label = None;
                 self.sentinel_toggle_pending = false;
                 self.auto_start_toggle_pending = false;
+                self.recovery_pending_export = false;
                 self.handle_elevation_submit_error(&msg);
                 self.record_core_error(msg);
             }
@@ -3068,6 +3655,79 @@ impl AppState {
                                 ));
                             }
                         }
+                        ConfirmAction::ApplyUpdate => {
+                            let label = tr(self.language, "update.applying").to_string();
+                            self.start_busy(BusyOp::UpdateApply, Some(label));
+                            effects.push(TuiEffect::DispatchCore(CoreCommand::ApplyUpdate {
+                                repo: DEFAULT_UPDATE_REPO.to_string(),
+                                target_package: UpdatePackage::Cli,
+                            }));
+                        }
+                        ConfirmAction::RecoveryUndoSession {
+                            session_id: _,
+                            item_ids,
+                        } => {
+                            let label = tr(self.language, "recovery.status.restored").to_string();
+                            self.start_busy(BusyOp::RecoveryExport, Some(label));
+                            effects.push(TuiEffect::DispatchCore(CoreCommand::RestoreTrashItems {
+                                item_ids,
+                                dest_dir: None,
+                                conflict_policy: ConflictPolicy::Rename,
+                                dry_run: false,
+                            }));
+                        }
+                        ConfirmAction::RecoveryRestoreTrash { item_ids, dest_dir } => {
+                            let label = tr(self.language, "recovery.status.exporting").to_string();
+                            self.start_busy(BusyOp::RecoveryExport, Some(label));
+                            effects.push(TuiEffect::DispatchCore(CoreCommand::RestoreTrashItems {
+                                item_ids,
+                                dest_dir,
+                                conflict_policy: ConflictPolicy::Rename,
+                                dry_run: false,
+                            }));
+                        }
+                        ConfirmAction::RecoveryRestoreSnapshot {
+                            snapshot_id,
+                            rel_paths,
+                            dest_dir,
+                        } => {
+                            let label = tr(self.language, "recovery.status.exporting").to_string();
+                            self.start_busy(BusyOp::RecoveryExport, Some(label));
+                            effects.push(TuiEffect::DispatchCore(
+                                CoreCommand::RestoreSnapshotItems {
+                                    snapshot_id,
+                                    rel_paths,
+                                    dest_dir,
+                                    conflict_policy: ConflictPolicy::Rename,
+                                    dry_run: false,
+                                },
+                            ));
+                        }
+                        ConfirmAction::RecoveryExport {
+                            session_id,
+                            candidate_ids,
+                            dest_dir,
+                            allow_unknown_destination,
+                        } => {
+                            let label = tr(self.language, "recovery.status.exporting").to_string();
+                            self.start_busy(BusyOp::RecoveryExport, Some(label));
+                            effects.push(TuiEffect::DispatchCore(
+                                CoreCommand::ExportRecoveryCandidates {
+                                    session_id,
+                                    candidate_ids,
+                                    dest_dir,
+                                    conflict_policy: ConflictPolicy::Rename,
+                                    allow_unknown_destination,
+                                    dry_run: false,
+                                },
+                            ));
+                        }
+                        ConfirmAction::RecoveryDeleteSession { session_id } => {
+                            self.start_busy(BusyOp::RecoverySessions, None);
+                            effects.push(TuiEffect::DispatchCore(
+                                CoreCommand::DeleteRecoverySession { session_id },
+                            ));
+                        }
                     }
                 }
             }
@@ -3082,6 +3742,26 @@ impl AppState {
                 if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::Tree {
                     self.disk_breadcrumb.pop();
                     self.disk_selected = 0;
+                } else if self.active_tab == TabId::Recovery
+                    && self.recovery_subview == RecoverySubView::Snapshots
+                    && let Some(snap_id) = self.recovery_snapshot_browsing.clone()
+                {
+                    if let Some(parent) = self
+                        .recovery_snapshot_rel_path
+                        .parent()
+                        .map(PathBuf::from)
+                        .filter(|_| !self.recovery_snapshot_rel_path.as_os_str().is_empty())
+                    {
+                        self.start_busy(BusyOp::RecoverySnapshots, None);
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::BrowseSnapshotDir {
+                            snapshot_id: snap_id,
+                            rel_path: parent,
+                        }));
+                    } else {
+                        self.recovery_snapshot_browsing = None;
+                        self.recovery_snapshot_entries.clear();
+                        self.recovery_snapshot_rel_path = PathBuf::new();
+                    }
                 }
             }
             Action::ToggleSelect => {
@@ -3155,6 +3835,114 @@ impl AppState {
                             message,
                             action: ConfirmAction::CleanDuplicatesAndHygiene,
                         });
+                    }
+                } else if self.active_tab == TabId::Recovery {
+                    match self.recovery_subview {
+                        RecoverySubView::TrashUndo => {
+                            let item_ids: Vec<String> = if !self
+                                .recovery_selected_trash_ids
+                                .is_empty()
+                            {
+                                self.recovery_selected_trash_ids.iter().cloned().collect()
+                            } else {
+                                let filtered = self.filtered_recovery_trash_items();
+                                filtered
+                                    .get(clamp_index(self.recovery_trash_selected, filtered.len()))
+                                    .map(|i| vec![i.id.clone()])
+                                    .unwrap_or_default()
+                            };
+                            if item_ids.is_empty() {
+                                self.set_banner(
+                                    StatusLevel::Warning,
+                                    tr(self.language, "status.nothing_selected"),
+                                );
+                            } else {
+                                self.confirm_modal = Some(ConfirmModal {
+                                    title: tr(self.language, "recovery.confirm.restore_title")
+                                        .to_string(),
+                                    message: match self.language {
+                                        Language::En => format!(
+                                            "Restore {} selected Trash item(s)?",
+                                            item_ids.len()
+                                        ),
+                                        Language::Vi => format!(
+                                            "Khôi phục {} mục Thùng rác đã chọn?",
+                                            item_ids.len()
+                                        ),
+                                    },
+                                    action: ConfirmAction::RecoveryRestoreTrash {
+                                        item_ids,
+                                        dest_dir: None,
+                                    },
+                                });
+                            }
+                        }
+                        RecoverySubView::Snapshots => {
+                            if let Some(snapshot_id) = self.recovery_snapshot_browsing.clone() {
+                                let rel_paths: Vec<PathBuf> =
+                                    if !self.recovery_selected_snapshot_paths.is_empty() {
+                                        self.recovery_selected_snapshot_paths
+                                            .iter()
+                                            .cloned()
+                                            .collect()
+                                    } else {
+                                        let has_parent =
+                                            !self.recovery_snapshot_rel_path.as_os_str().is_empty();
+                                        let idx = clamp_index(
+                                            self.recovery_snapshot_entry_selected,
+                                            self.recovery_snapshot_entries.len()
+                                                + usize::from(has_parent),
+                                        );
+                                        if has_parent && idx == 0 {
+                                            Vec::new()
+                                        } else {
+                                            let entry_idx = if has_parent { idx - 1 } else { idx };
+                                            self.recovery_snapshot_entries
+                                                .get(entry_idx)
+                                                .map(|e| vec![e.rel_path.clone()])
+                                                .unwrap_or_default()
+                                        }
+                                    };
+                                if rel_paths.is_empty() {
+                                    self.set_banner(
+                                        StatusLevel::Warning,
+                                        tr(self.language, "status.nothing_selected"),
+                                    );
+                                } else {
+                                    let dest_dir = self.recovery_restore_dest.clone();
+                                    self.confirm_modal = Some(ConfirmModal {
+                                        title: tr(self.language, "recovery.confirm.restore_title")
+                                            .to_string(),
+                                        message: match self.language {
+                                            Language::En => format!(
+                                                "Restore {} snapshot item(s) to:\n{}",
+                                                rel_paths.len(),
+                                                dest_dir.display()
+                                            ),
+                                            Language::Vi => format!(
+                                                "Khôi phục {} mục bản chụp tới:\n{}",
+                                                rel_paths.len(),
+                                                dest_dir.display()
+                                            ),
+                                        },
+                                        action: ConfirmAction::RecoveryRestoreSnapshot {
+                                            snapshot_id,
+                                            rel_paths,
+                                            dest_dir,
+                                        },
+                                    });
+                                }
+                            } else {
+                                self.set_banner(
+                                    StatusLevel::Info,
+                                    tr(self.language, "recovery.snapshots.browse"),
+                                );
+                            }
+                        }
+                        RecoverySubView::DeepScan => {
+                            effects.extend(self.request_recovery_export());
+                        }
+                        RecoverySubView::SessionsImaging => {}
                     }
                 } else if !matches!(
                     self.active_tab,
@@ -3370,6 +4158,22 @@ impl AppState {
             Action::CopyOptimizationCmd => {
                 effects.extend(self.copy_selected_optimization());
             }
+            Action::CopyReleaseUrl => {
+                let url = self
+                    .update_check
+                    .as_ref()
+                    .map(|c| c.release_url.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        format!("https://github.com/{DEFAULT_UPDATE_REPO}/releases")
+                    });
+                effects.push(TuiEffect::CopyClipboard(url));
+            }
+            Action::ApplyUpdate => {
+                if self.active_tab == TabId::Update {
+                    effects.extend(self.request_apply_update());
+                }
+            }
             Action::ReapSelected => {
                 let flat = self.flattened_agents();
                 if let Some((_, node)) = flat
@@ -3584,6 +4388,115 @@ impl AppState {
                     self.clamp_selections();
                 }
             }
+            Action::RecoveryUndo => {
+                if let Some(session) = self.recovery_undo_sessions.first() {
+                    let item_ids: Vec<String> =
+                        session.matched_items.iter().map(|i| i.id.clone()).collect();
+                    if item_ids.is_empty() {
+                        self.set_banner(
+                            StatusLevel::Warning,
+                            tr(self.language, "recovery.undo.empty"),
+                        );
+                    } else {
+                        self.confirm_modal = Some(ConfirmModal {
+                            title: tr(self.language, "recovery.confirm.restore_title").to_string(),
+                            message: match self.language {
+                                Language::En => format!(
+                                    "1-Click Undo clean session `{}` ({} item(s), {})?",
+                                    session.session_id,
+                                    item_ids.len(),
+                                    format_bytes(session.total_bytes),
+                                ),
+                                Language::Vi => format!(
+                                    "Hoàn tác phiên dọn `{}` ({} mục, {})?",
+                                    session.session_id,
+                                    item_ids.len(),
+                                    format_bytes(session.total_bytes),
+                                ),
+                            },
+                            action: ConfirmAction::RecoveryUndoSession {
+                                session_id: session.session_id.clone(),
+                                item_ids,
+                            },
+                        });
+                    }
+                } else {
+                    self.set_banner(StatusLevel::Info, tr(self.language, "recovery.undo.empty"));
+                }
+            }
+            Action::RecoveryToggleScanMode => {
+                self.recovery_scan_mode = match self.recovery_scan_mode {
+                    ScanMode::UnusedOnly => ScanMode::FullRaw,
+                    ScanMode::FullRaw => ScanMode::UnusedOnly,
+                };
+            }
+            Action::RecoveryToggleTreeView => {
+                self.recovery_view_tree_mode = !self.recovery_view_tree_mode;
+            }
+            Action::RecoveryPreview => {
+                if let Some(session_id) = self.recovery_scan_session_id.clone() {
+                    let filtered = self.filtered_recovery_candidates();
+                    if let Some(cand) = filtered.get(clamp_index(
+                        self.recovery_candidate_selected,
+                        filtered.len(),
+                    )) {
+                        effects.push(TuiEffect::DispatchCore(
+                            CoreCommand::PreviewRecoveryCandidate {
+                                session_id,
+                                candidate_id: cand.id,
+                            },
+                        ));
+                    }
+                }
+            }
+            Action::RecoveryCreateImage => {
+                if let Some(drive) = self
+                    .recovery_drives
+                    .get(clamp_index(
+                        self.recovery_drive_selected,
+                        self.recovery_drives.len(),
+                    ))
+                    .cloned()
+                {
+                    let dest_img_path = self
+                        .recovery_export_dest
+                        .join(format!("{}.img", drive.id.replace('/', "_")));
+                    self.start_busy(
+                        BusyOp::RecoveryImage,
+                        Some(tr(self.language, "recovery.status.imaging").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::CreateDiskImage {
+                        source_path: drive.device_path,
+                        dest_img_path,
+                        resume_map_path: None,
+                        allow_unknown_destination: false,
+                    }));
+                } else {
+                    self.start_busy(BusyOp::RecoveryDrives, None);
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives));
+                }
+            }
+            Action::RecoveryDeleteSession => {
+                if let Some(session) = self.recovery_sessions.get(clamp_index(
+                    self.recovery_session_selected,
+                    self.recovery_sessions.len(),
+                )) {
+                    self.confirm_modal = Some(ConfirmModal {
+                        title: tr(self.language, "recovery.sessions.delete").to_string(),
+                        message: match self.language {
+                            Language::En => {
+                                format!("Delete saved recovery session `{}`?", session.id)
+                            }
+                            Language::Vi => {
+                                format!("Xóa phiên khôi phục đã lưu `{}`?", session.id)
+                            }
+                        },
+                        action: ConfirmAction::RecoveryDeleteSession {
+                            session_id: session.id.clone(),
+                        },
+                    });
+                }
+            }
             Action::MouseClick(col, row) => {
                 if self.show_help
                     || self.command_palette.is_some()
@@ -3749,6 +4662,48 @@ impl AppState {
                 self.radar_selected = 0;
                 self.tools_selected = 0;
                 self.logs_selected = 0;
+                self.recovery_trash_selected = 0;
+                self.recovery_candidate_selected = 0;
+            }
+        }
+    }
+
+    fn effects_for_recovery_subview(&mut self) -> Vec<TuiEffect> {
+        let label = tr(self.language, "status.scanning").to_string();
+        match self.recovery_subview {
+            RecoverySubView::TrashUndo => {
+                if self.recovery_trash_items.is_empty() && self.recovery_undo_sessions.is_empty() {
+                    self.start_busy(BusyOp::RecoveryTrash, Some(label));
+                    vec![TuiEffect::DispatchCore(CoreCommand::ScanTrashAndAuditUndo)]
+                } else {
+                    Vec::new()
+                }
+            }
+            RecoverySubView::Snapshots => {
+                if self.recovery_snapshots.is_empty() {
+                    self.start_busy(BusyOp::RecoverySnapshots, Some(label));
+                    vec![TuiEffect::DispatchCore(CoreCommand::ListSnapshots)]
+                } else {
+                    Vec::new()
+                }
+            }
+            RecoverySubView::DeepScan => {
+                if self.recovery_drives.is_empty() {
+                    self.start_busy(BusyOp::RecoveryDrives, Some(label));
+                    vec![TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives)]
+                } else {
+                    Vec::new()
+                }
+            }
+            RecoverySubView::SessionsImaging => {
+                self.start_busy(BusyOp::RecoverySessions, Some(label));
+                let mut eff = vec![TuiEffect::DispatchCore(CoreCommand::ListRecoverySessions {
+                    limit: 50,
+                })];
+                if self.recovery_drives.is_empty() {
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives));
+                }
+                eff
             }
         }
     }
@@ -3856,6 +4811,17 @@ impl AppState {
                     Vec::new()
                 }
             }
+            TabId::Update => {
+                self.update_manual_recheck = false;
+                let label = tr(self.language, "update.checking").to_string();
+                self.start_busy(BusyOp::UpdateCheck, Some(label));
+                vec![TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
+                    repo: DEFAULT_UPDATE_REPO.to_string(),
+                    target_package: UpdatePackage::Cli,
+                    force: false,
+                })]
+            }
+            TabId::Recovery => self.effects_for_recovery_subview(),
         }
     }
 
@@ -3869,6 +4835,7 @@ impl AppState {
                     filter: None,
                     idle_days_override: None,
                     include_recent_projects: true,
+                    sweep_days: None,
                 })]
             }
             TabId::DevCaches => {
@@ -3886,6 +4853,7 @@ impl AppState {
                     }),
                     idle_days_override: None,
                     include_recent_projects: true,
+                    sweep_days: None,
                 })]
             }
             TabId::Disk => {
@@ -3994,6 +4962,58 @@ impl AppState {
                     limit: 200,
                 })]
             }
+            TabId::Update => {
+                self.update_manual_recheck = true;
+                let label = tr(self.language, "update.checking").to_string();
+                self.start_busy(BusyOp::UpdateCheck, Some(label));
+                vec![TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
+                    repo: DEFAULT_UPDATE_REPO.to_string(),
+                    target_package: UpdatePackage::Cli,
+                    force: false,
+                })]
+            }
+            TabId::Recovery => match self.recovery_subview {
+                RecoverySubView::TrashUndo => {
+                    self.start_busy(BusyOp::RecoveryTrash, Some(scan_label));
+                    vec![TuiEffect::DispatchCore(CoreCommand::ScanTrashAndAuditUndo)]
+                }
+                RecoverySubView::Snapshots => {
+                    self.start_busy(BusyOp::RecoverySnapshots, Some(scan_label));
+                    vec![TuiEffect::DispatchCore(CoreCommand::ListSnapshots)]
+                }
+                RecoverySubView::DeepScan => {
+                    if let Some(drive) = self.recovery_drives.get(clamp_index(
+                        self.recovery_drive_selected,
+                        self.recovery_drives.len(),
+                    )) {
+                        let source_path = drive.device_path.clone();
+                        self.recovery_scan_source_path = Some(source_path.clone());
+                        self.recovery_candidates.clear();
+                        self.recovery_virtual_tree.clear();
+                        self.recovery_preview = None;
+                        self.start_busy(
+                            BusyOp::RecoveryScan,
+                            Some(tr(self.language, "recovery.status.scanning").to_string()),
+                        );
+                        vec![TuiEffect::DispatchCore(CoreCommand::StartRecoveryScan {
+                            source_path,
+                            mode: self.recovery_scan_mode,
+                            categories: Vec::new(),
+                            resume_session_id: None,
+                        })]
+                    } else {
+                        self.start_busy(BusyOp::RecoveryDrives, Some(scan_label));
+                        vec![TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives)]
+                    }
+                }
+                RecoverySubView::SessionsImaging => {
+                    self.start_busy(BusyOp::RecoverySessions, Some(scan_label));
+                    vec![
+                        TuiEffect::DispatchCore(CoreCommand::ListRecoverySessions { limit: 50 }),
+                        TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives),
+                    ]
+                }
+            },
         }
     }
 
@@ -4112,6 +5132,54 @@ impl AppState {
                 let len = self.filtered_top_processes().len();
                 self.monitor_selected = shift_index(self.monitor_selected, delta, len);
             }
+            TabId::Update => {
+                if delta < 0 {
+                    self.inspector_scroll = self
+                        .inspector_scroll
+                        .saturating_sub(delta.unsigned_abs() as u16);
+                } else {
+                    let next = self.inspector_scroll.saturating_add(delta as u16);
+                    self.inspector_scroll = match self.inspector_max_scroll {
+                        Some(max) => next.min(max),
+                        None => next,
+                    };
+                }
+            }
+            TabId::Recovery => match self.recovery_subview {
+                RecoverySubView::TrashUndo => {
+                    let len = self.filtered_recovery_trash_items().len();
+                    self.recovery_trash_selected =
+                        shift_index(self.recovery_trash_selected, delta, len);
+                }
+                RecoverySubView::Snapshots => {
+                    if self.recovery_snapshot_browsing.is_some() {
+                        let has_parent = !self.recovery_snapshot_rel_path.as_os_str().is_empty();
+                        let len = self.recovery_snapshot_entries.len() + usize::from(has_parent);
+                        self.recovery_snapshot_entry_selected =
+                            shift_index(self.recovery_snapshot_entry_selected, delta, len);
+                    } else {
+                        let len = self.recovery_snapshots.len();
+                        self.recovery_snapshot_selected =
+                            shift_index(self.recovery_snapshot_selected, delta, len);
+                    }
+                }
+                RecoverySubView::DeepScan => {
+                    let cand_len = self.filtered_recovery_candidates().len();
+                    if cand_len > 0 {
+                        self.recovery_candidate_selected =
+                            shift_index(self.recovery_candidate_selected, delta, cand_len);
+                    } else {
+                        let drv_len = self.recovery_drives.len();
+                        self.recovery_drive_selected =
+                            shift_index(self.recovery_drive_selected, delta, drv_len);
+                    }
+                }
+                RecoverySubView::SessionsImaging => {
+                    let len = self.recovery_sessions.len();
+                    self.recovery_session_selected =
+                        shift_index(self.recovery_session_selected, delta, len);
+                }
+            },
         }
     }
 
@@ -4152,7 +5220,13 @@ impl AppState {
                 ToolsSubView::Settings => self.tools_settings_list_state.offset(),
             },
             TabId::Logs => self.logs_table_state.offset(),
-            TabId::Dashboard => 0,
+            TabId::Dashboard | TabId::Update => 0,
+            TabId::Recovery => match self.recovery_subview {
+                RecoverySubView::DeepScan if !self.recovery_candidates.is_empty() => {
+                    self.recovery_table_state.offset()
+                }
+                _ => self.recovery_list_state.offset(),
+            },
         }
     }
 
@@ -4209,6 +5283,18 @@ impl AppState {
                 if let Some(&filter) = order.get(idx) {
                     self.log_filter = filter;
                     self.logs_selected = 0;
+                }
+            }
+            TabId::Recovery => {
+                let order = [
+                    RecoverySubView::TrashUndo,
+                    RecoverySubView::Snapshots,
+                    RecoverySubView::DeepScan,
+                    RecoverySubView::SessionsImaging,
+                ];
+                if let Some(&sub) = order.get(idx) {
+                    self.recovery_subview = sub;
+                    effects.extend(self.effects_for_recovery_subview());
                 }
             }
             _ => {}
@@ -4300,6 +5386,45 @@ impl AppState {
                     self.logs_selected = index.min(len - 1);
                 }
             }
+            TabId::Recovery => match self.recovery_subview {
+                RecoverySubView::TrashUndo => {
+                    let len = self.filtered_recovery_trash_items().len();
+                    if len > 0 {
+                        self.recovery_trash_selected = index.min(len - 1);
+                    }
+                }
+                RecoverySubView::Snapshots => {
+                    if self.recovery_snapshot_browsing.is_some() {
+                        let has_parent = !self.recovery_snapshot_rel_path.as_os_str().is_empty();
+                        let len = self.recovery_snapshot_entries.len() + usize::from(has_parent);
+                        if len > 0 {
+                            self.recovery_snapshot_entry_selected = index.min(len - 1);
+                        }
+                    } else {
+                        let len = self.recovery_snapshots.len();
+                        if len > 0 {
+                            self.recovery_snapshot_selected = index.min(len - 1);
+                        }
+                    }
+                }
+                RecoverySubView::DeepScan => {
+                    let cand_len = self.filtered_recovery_candidates().len();
+                    if cand_len > 0 {
+                        self.recovery_candidate_selected = index.min(cand_len - 1);
+                    } else {
+                        let drv_len = self.recovery_drives.len();
+                        if drv_len > 0 {
+                            self.recovery_drive_selected = index.min(drv_len - 1);
+                        }
+                    }
+                }
+                RecoverySubView::SessionsImaging => {
+                    let len = self.recovery_sessions.len();
+                    if len > 0 {
+                        self.recovery_session_selected = index.min(len - 1);
+                    }
+                }
+            },
             _ => {}
         }
     }
@@ -4379,6 +5504,20 @@ impl AppState {
                 self.log_filter = order[shift_wrap(idx, dir, order.len())];
                 self.logs_selected = 0;
             }
+            TabId::Recovery => {
+                let order = [
+                    RecoverySubView::TrashUndo,
+                    RecoverySubView::Snapshots,
+                    RecoverySubView::DeepScan,
+                    RecoverySubView::SessionsImaging,
+                ];
+                let idx = order
+                    .iter()
+                    .position(|&v| v == self.recovery_subview)
+                    .unwrap_or(0);
+                self.recovery_subview = order[shift_wrap(idx, dir, order.len())];
+                effects.extend(self.effects_for_recovery_subview());
+            }
             _ => {}
         }
         effects
@@ -4423,6 +5562,7 @@ impl AppState {
                             filter: None,
                             idle_days_override: None,
                             include_recent_projects: true,
+                            sweep_days: None,
                         })]
                     }
                     2 => {
@@ -4432,6 +5572,7 @@ impl AppState {
                             filter: None,
                             idle_days_override: None,
                             include_recent_projects: true,
+                            sweep_days: None,
                         })]
                     }
                     3 => {
@@ -4597,6 +5738,93 @@ impl AppState {
                 }
                 Vec::new()
             }
+            TabId::Update => self.request_apply_update(),
+            TabId::Recovery => match self.recovery_subview {
+                RecoverySubView::TrashUndo => self.apply_action(Action::RecoveryUndo),
+                RecoverySubView::Snapshots => {
+                    if let Some(snapshot_id) = self.recovery_snapshot_browsing.clone() {
+                        let has_parent = !self.recovery_snapshot_rel_path.as_os_str().is_empty();
+                        let idx = clamp_index(
+                            self.recovery_snapshot_entry_selected,
+                            self.recovery_snapshot_entries.len() + usize::from(has_parent),
+                        );
+                        if has_parent && idx == 0 {
+                            let parent = self
+                                .recovery_snapshot_rel_path
+                                .parent()
+                                .map(PathBuf::from)
+                                .unwrap_or_default();
+                            self.start_busy(BusyOp::RecoverySnapshots, None);
+                            vec![TuiEffect::DispatchCore(CoreCommand::BrowseSnapshotDir {
+                                snapshot_id,
+                                rel_path: parent,
+                            })]
+                        } else {
+                            let entry_idx = if has_parent { idx - 1 } else { idx };
+                            if let Some(entry) = self.recovery_snapshot_entries.get(entry_idx)
+                                && entry.is_dir
+                            {
+                                let rel_path = entry.rel_path.clone();
+                                self.start_busy(BusyOp::RecoverySnapshots, None);
+                                vec![TuiEffect::DispatchCore(CoreCommand::BrowseSnapshotDir {
+                                    snapshot_id,
+                                    rel_path,
+                                })]
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                    } else if let Some(snap) = self.recovery_snapshots.get(clamp_index(
+                        self.recovery_snapshot_selected,
+                        self.recovery_snapshots.len(),
+                    )) {
+                        let snapshot_id = snap.id.clone();
+                        self.start_busy(BusyOp::RecoverySnapshots, None);
+                        vec![TuiEffect::DispatchCore(CoreCommand::BrowseSnapshotDir {
+                            snapshot_id,
+                            rel_path: PathBuf::new(),
+                        })]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                RecoverySubView::DeepScan => {
+                    let cand_len = self.filtered_recovery_candidates().len();
+                    if cand_len > 0 {
+                        self.apply_action(Action::RecoveryPreview)
+                    } else if let Some(drive) = self.recovery_drives.get(clamp_index(
+                        self.recovery_drive_selected,
+                        self.recovery_drives.len(),
+                    )) {
+                        let source_path = drive.device_path.clone();
+                        self.start_busy(BusyOp::RecoveryDrives, None);
+                        vec![TuiEffect::DispatchCore(
+                            CoreCommand::InspectRecoverySource { source_path },
+                        )]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                RecoverySubView::SessionsImaging => {
+                    if let Some(session) = self.recovery_sessions.get(clamp_index(
+                        self.recovery_session_selected,
+                        self.recovery_sessions.len(),
+                    )) {
+                        let session_id = session.id.clone();
+                        self.start_busy(BusyOp::RecoverySessions, None);
+                        vec![TuiEffect::DispatchCore(CoreCommand::LoadRecoverySession {
+                            session_id,
+                            category: None,
+                            recoverability: None,
+                            search: None,
+                            limit: 200,
+                            offset: 0,
+                        })]
+                    } else {
+                        Vec::new()
+                    }
+                }
+            },
             _ => Vec::new(),
         }
     }
@@ -4723,6 +5951,50 @@ impl AppState {
             TabId::Tools if self.tools_subview == ToolsSubView::Settings => {
                 self.activate_selected_setting()
             }
+            TabId::Recovery => match self.recovery_subview {
+                RecoverySubView::TrashUndo => {
+                    let filtered = self.filtered_recovery_trash_items();
+                    let idx = clamp_index(self.recovery_trash_selected, filtered.len());
+                    if let Some(item) = filtered.get(idx) {
+                        let id = item.id.clone();
+                        if !self.recovery_selected_trash_ids.remove(&id) {
+                            self.recovery_selected_trash_ids.insert(id);
+                        }
+                    }
+                    Vec::new()
+                }
+                RecoverySubView::Snapshots => {
+                    if self.recovery_snapshot_browsing.is_some() {
+                        let has_parent = !self.recovery_snapshot_rel_path.as_os_str().is_empty();
+                        let idx = clamp_index(
+                            self.recovery_snapshot_entry_selected,
+                            self.recovery_snapshot_entries.len() + usize::from(has_parent),
+                        );
+                        if !(has_parent && idx == 0) {
+                            let entry_idx = if has_parent { idx - 1 } else { idx };
+                            if let Some(entry) = self.recovery_snapshot_entries.get(entry_idx) {
+                                let p = entry.rel_path.clone();
+                                if !self.recovery_selected_snapshot_paths.remove(&p) {
+                                    self.recovery_selected_snapshot_paths.insert(p);
+                                }
+                            }
+                        }
+                    }
+                    Vec::new()
+                }
+                RecoverySubView::DeepScan => {
+                    let filtered = self.filtered_recovery_candidates();
+                    let idx = clamp_index(self.recovery_candidate_selected, filtered.len());
+                    if let Some(cand) = filtered.get(idx) {
+                        let id = cand.id;
+                        if !self.recovery_selected_candidate_ids.remove(&id) {
+                            self.recovery_selected_candidate_ids.insert(id);
+                        }
+                    }
+                    Vec::new()
+                }
+                RecoverySubView::SessionsImaging => Vec::new(),
+            },
             _ => Vec::new(),
         }
     }
@@ -4738,6 +6010,46 @@ impl AppState {
         if !self.selected_item_ids.remove(id) {
             self.select_item_id(id);
         }
+    }
+
+    fn request_apply_update(&mut self) -> Vec<TuiEffect> {
+        let Some(check) = &self.update_check else {
+            self.update_manual_recheck = false;
+            let label = tr(self.language, "update.checking").to_string();
+            self.start_busy(BusyOp::UpdateCheck, Some(label));
+            return vec![TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
+                repo: DEFAULT_UPDATE_REPO.to_string(),
+                target_package: UpdatePackage::Cli,
+                force: false,
+            })];
+        };
+
+        if !check.update_available {
+            self.set_banner(StatusLevel::Info, tr(self.language, "update.up_to_date"));
+            return Vec::new();
+        }
+
+        let cur = check.current_version.trim_start_matches(['v', 'V']);
+        let lat = check.latest_version.trim_start_matches(['v', 'V']);
+        let asset_line = check
+            .asset_name
+            .as_deref()
+            .unwrap_or("(auto-detected release archive)");
+        let sha_note = tr(self.language, "update.sha256_verified_note");
+        let message = match self.language {
+            Language::En => {
+                format!("Upgrade broomie v{cur} → v{lat}?\n\nAsset: {asset_line}\n{sha_note}")
+            }
+            Language::Vi => {
+                format!("Nâng cấp broomie v{cur} → v{lat}?\n\nGói tải: {asset_line}\n{sha_note}")
+            }
+        };
+        self.confirm_modal = Some(ConfirmModal {
+            title: tr(self.language, "update.apply_confirm_title").to_string(),
+            message,
+            action: ConfirmAction::ApplyUpdate,
+        });
+        Vec::new()
     }
 
     fn toggle_selected_startup(&mut self) -> Vec<TuiEffect> {
@@ -5483,6 +6795,8 @@ fn render_active_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         TabId::JunkRadar => views::junk_radar::render(frame, area, state),
         TabId::Tools => views::tools::render(frame, area, state),
         TabId::Logs => views::logs::render(frame, area, state),
+        TabId::Update => views::update::render(frame, area, state),
+        TabId::Recovery => views::recovery::render(frame, area, state),
     }
 }
 
@@ -5765,7 +7079,17 @@ enum TaskKind {
     StartupToggle,
     ScanOptimizations,
     ApplyOptimization,
+    UpdateCheck,
+    UpdateApply,
     SaveConfig,
+    RecoveryTrash,
+    RecoverySnapshots,
+    RecoveryDrives,
+    RecoverySourceInspect,
+    RecoveryScan,
+    RecoveryExport,
+    RecoveryImage,
+    RecoverySessions,
 }
 
 impl TaskKind {
@@ -5796,9 +7120,20 @@ impl TaskKind {
             CoreCommand::ScanAgents => Self::AgentsScan,
             CoreCommand::TakeJunkSnapshot => Self::Snapshot,
             CoreCommand::GenerateJunkReport { .. } => Self::JunkReport,
-            CoreCommand::InstallRadarTimer { .. } | CoreCommand::UninstallRadarTimer => {
-                Self::RadarTimer
-            }
+            CoreCommand::InstallRadarTimer { .. }
+            | CoreCommand::UninstallRadarTimer
+            | CoreCommand::RadarTimerStatus
+            | CoreCommand::HygieneTimerStatus { .. }
+            | CoreCommand::InstallHygieneTimer { .. }
+            | CoreCommand::UninstallHygieneTimer { .. } => Self::RadarTimer,
+            CoreCommand::AcknowledgeSentinelEvent { .. } => Self::SentinelEvents,
+            CoreCommand::ScanExternalVolume { .. } => Self::CleanerScan,
+            CoreCommand::CheckUpdate { .. } => Self::UpdateCheck,
+            CoreCommand::ApplyUpdate { .. } => Self::UpdateApply,
+            CoreCommand::GetTouchIdStatus
+            | CoreCommand::SetTouchId { .. }
+            | CoreCommand::ScanUniversalApps { .. }
+            | CoreCommand::SlimUniversalApps { .. } => Self::AutoStartStatus,
             CoreCommand::ListAuditLogs { .. } => Self::AuditLogs,
             CoreCommand::ListDiagnosticLogs { .. } => Self::DiagnosticLogs,
             CoreCommand::ListStartup => Self::ToolsStartup,
@@ -5813,6 +7148,23 @@ impl TaskKind {
                 Self::Clean
             }
             CoreCommand::SaveConfig(_) => Self::SaveConfig,
+            CoreCommand::ScanTrashAndAuditUndo => Self::RecoveryTrash,
+            CoreCommand::RestoreTrashItems { .. }
+            | CoreCommand::RestoreSnapshotItems { .. }
+            | CoreCommand::ExportRecoveryCandidates { .. } => Self::RecoveryExport,
+            CoreCommand::ListSnapshots | CoreCommand::BrowseSnapshotDir { .. } => {
+                Self::RecoverySnapshots
+            }
+            CoreCommand::ListRecoveryDrives => Self::RecoveryDrives,
+            CoreCommand::InspectRecoverySource { .. }
+            | CoreCommand::ReadRecoverySourceHex { .. }
+            | CoreCommand::CheckRecoveryDestination { .. }
+            | CoreCommand::PreviewRecoveryCandidate { .. } => Self::RecoverySourceInspect,
+            CoreCommand::StartRecoveryScan { .. } => Self::RecoveryScan,
+            CoreCommand::CreateDiskImage { .. } => Self::RecoveryImage,
+            CoreCommand::ListRecoverySessions { .. }
+            | CoreCommand::LoadRecoverySession { .. }
+            | CoreCommand::DeleteRecoverySession { .. } => Self::RecoverySessions,
         }
     }
 
@@ -5839,6 +7191,14 @@ impl TaskKind {
                 | Self::SentinelEvents
                 | Self::AutoStartStatus
                 | Self::ScanOptimizations
+                | Self::UpdateCheck
+                | Self::RecoveryTrash
+                | Self::RecoverySnapshots
+                | Self::RecoveryDrives
+                | Self::RecoverySourceInspect
+                | Self::RecoveryScan
+                | Self::RecoveryImage
+                | Self::RecoverySessions
         )
     }
 
@@ -5868,6 +7228,15 @@ impl TaskKind {
             Self::Uninstall => Some(BusyOp::Uninstall),
             Self::ScanOptimizations => Some(BusyOp::Optimizations),
             Self::ApplyOptimization => Some(BusyOp::ApplyOptimization),
+            Self::UpdateCheck => Some(BusyOp::UpdateCheck),
+            Self::UpdateApply => Some(BusyOp::UpdateApply),
+            Self::RecoveryTrash => Some(BusyOp::RecoveryTrash),
+            Self::RecoverySnapshots => Some(BusyOp::RecoverySnapshots),
+            Self::RecoveryDrives => Some(BusyOp::RecoveryDrives),
+            Self::RecoveryScan => Some(BusyOp::RecoveryScan),
+            Self::RecoveryExport => Some(BusyOp::RecoveryExport),
+            Self::RecoveryImage => Some(BusyOp::RecoveryImage),
+            Self::RecoverySessions => Some(BusyOp::RecoverySessions),
             Self::DetectPlatform
             | Self::Resources
             | Self::HardwareHealth
@@ -5875,7 +7244,8 @@ impl TaskKind {
             | Self::HiddenSpaceInsights
             | Self::ElevatedAudit
             | Self::StartupToggle
-            | Self::SaveConfig => None,
+            | Self::SaveConfig
+            | Self::RecoverySourceInspect => None,
         }
     }
 }
@@ -6109,6 +7479,17 @@ pub async fn run_tui(
         core_tx.clone(),
     );
     tracker.spawn(backend.clone(), CoreCommand::ScanAgents, core_tx.clone());
+    if state.active_tab != TabId::Update {
+        tracker.spawn(
+            backend.clone(),
+            CoreCommand::CheckUpdate {
+                repo: DEFAULT_UPDATE_REPO.to_string(),
+                target_package: UpdatePackage::Cli,
+                force: false,
+            },
+            core_tx.clone(),
+        );
+    }
     for effect in state.effects_for_tab_entry() {
         if let TuiEffect::DispatchCore(cmd) = effect {
             tracker.spawn(backend.clone(), cmd, core_tx.clone());
@@ -6143,6 +7524,13 @@ pub async fn run_tui(
                     } => {
                         if tracker.is_current(kind, generation) {
                             match *event {
+                                CoreEvent::SentinelEventAcknowledged { .. }
+                                | CoreEvent::HygieneTimerUpdated { .. }
+                                | CoreEvent::ExternalVolumeScanned { .. }
+                                | CoreEvent::TouchIdStatusReady(_)
+                                | CoreEvent::TouchIdUpdated { .. }
+                                | CoreEvent::SlimCandidatesReady(_)
+                                | CoreEvent::SlimApplied(_) => {}
                                 CoreEvent::Error(msg) => {
                                     if let Some(op) = kind.busy_op() {
                                         state.finish_busy(op);
@@ -6259,6 +7647,34 @@ pub async fn run_tui(
                             state.set_banner(
                                 StatusLevel::Warning,
                                 tr(state.language, "status.clipboard_fallback_generic"),
+                            );
+                        }
+                    }
+                } else if clip_res.cmd.starts_with("https://")
+                    || clip_res.cmd.starts_with("http://")
+                {
+                    match clip_res.result {
+                        Ok(()) => {
+                            let msg = match state.language {
+                                Language::En => format!(
+                                    "Copied release URL to clipboard ({})",
+                                    clip_res.cmd
+                                ),
+                                Language::Vi => format!(
+                                    "Đã sao chép URL phát hành vào clipboard ({})",
+                                    clip_res.cmd
+                                ),
+                            };
+                            state.set_banner(StatusLevel::Success, msg);
+                        }
+                        Err(_) => {
+                            state.set_banner(
+                                StatusLevel::Warning,
+                                format!(
+                                    "{}{}",
+                                    tr(state.language, "status.clipboard_fallback"),
+                                    clip_res.cmd
+                                ),
                             );
                         }
                     }

@@ -72,7 +72,10 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let palette = state.palette();
     apply_backdrop_scrim(frame, area, &palette);
 
-    let popup = if matches!(modal.action, ConfirmAction::ApplyOptimization(_)) {
+    let popup = if matches!(
+        modal.action,
+        ConfirmAction::ApplyOptimization(_) | ConfirmAction::ApplyUpdate
+    ) {
         adaptive_modal_rect(area, 74, 58, 56, 12)
     } else {
         adaptive_modal_rect(area, 64, 42, 54, 10)
@@ -579,16 +582,25 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
     frame.render_widget(Clear, popup);
 
     let active_tab_name = tr(state.language, state.active_tab.i18n_key());
-    let active_tab_key = match state.active_tab {
-        TabId::Dashboard => "help.tab_dashboard",
-        TabId::Cleaner => "help.tab_cleaner",
-        TabId::DevCaches => "help.tab_dev",
-        TabId::Disk => "help.tab_disk",
-        TabId::Monitor => "help.tab_monitor",
-        TabId::Agents => "help.tab_agents",
-        TabId::JunkRadar => "help.tab_radar",
-        TabId::Tools => "help.tab_tools",
-        TabId::Logs => "help.tab_logs",
+    let active_tab_line = match state.active_tab {
+        TabId::Dashboard => tr(state.language, "help.tab_dashboard"),
+        TabId::Cleaner => tr(state.language, "help.tab_cleaner"),
+        TabId::DevCaches => tr(state.language, "help.tab_dev"),
+        TabId::Disk => tr(state.language, "help.tab_disk"),
+        TabId::Monitor => tr(state.language, "help.tab_monitor"),
+        TabId::Agents => tr(state.language, "help.tab_agents"),
+        TabId::JunkRadar => tr(state.language, "help.tab_radar"),
+        TabId::Tools => tr(state.language, "help.tab_tools"),
+        TabId::Logs => tr(state.language, "help.tab_logs"),
+        TabId::Update => tr(state.language, "help.tab_update"),
+        TabId::Recovery => match state.language {
+            broomie_core::Language::En => {
+                "  [/]  Subview  [u] 1-Click Undo  [Space/c] Select/Export  [s/m/p] Scan/Mode/Preview"
+            }
+            broomie_core::Language::Vi => {
+                "  [/]  Mục  [u] Hoàn tác 1 chạm  [Space/c] Chọn/Xuất  [s/m/p] Quét/Chế độ/Xem trước"
+            }
+        },
     };
 
     let help_lines = vec![
@@ -601,7 +613,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
                 .fg(palette.accent_secondary)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from(tr(state.language, active_tab_key)),
+        Line::from(active_tab_line),
         Line::from(""),
         Line::from(Span::styled(
             tr(state.language, "help.sec_global"),

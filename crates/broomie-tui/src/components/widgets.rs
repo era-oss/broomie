@@ -3,8 +3,8 @@ use broomie_core::cleaners::{CleanMethod, CleanerCategory, ProjectActivityStatus
 use broomie_core::monitor::{AgentRole, AgentState, HealthGrade};
 use broomie_core::platform::{ElevationTool, LinuxDistro, OsKind, PrivilegeLevel};
 use broomie_core::{
-    AutoStartBackend, AutoStartMode, DeletionMode, IconSet, Language, OptimizationCategory,
-    OptimizationRisk, OptimizationSeverity, ScanProfile,
+    AutoStartBackend, AutoStartMode, DeletionMode, IconSet, InstallPackaging, Language,
+    OptimizationCategory, OptimizationRisk, OptimizationSeverity, ScanProfile,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -55,7 +55,7 @@ impl LayoutTier {
 /// Fixed-width icon glyph set for tabs, status indicators, and checkboxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Glyphs {
-    // 9 tabs
+    // 11 tabs
     pub dashboard: &'static str,
     pub cleaner: &'static str,
     pub dev: &'static str,
@@ -65,6 +65,8 @@ pub struct Glyphs {
     pub radar: &'static str,
     pub tools: &'static str,
     pub logs: &'static str,
+    pub update: &'static str,
+    pub recovery: &'static str,
     // Status & UI
     pub ok: &'static str,
     pub warn: &'static str,
@@ -96,6 +98,8 @@ const NERD_FONT_GLYPHS: Glyphs = Glyphs {
     radar: "󰐷",
     tools: "󰒓",
     logs: "󰌱",
+    update: "󰚰",
+    recovery: "󰁯",
     ok: "✓",
     warn: "▲",
     error: "✖",
@@ -125,6 +129,8 @@ const UNICODE_SAFE_GLYPHS: Glyphs = Glyphs {
     radar: "◉",
     tools: "⚙",
     logs: "≡",
+    update: "⬆",
+    recovery: "↺",
     ok: "✓",
     warn: "▲",
     error: "✖",
@@ -154,6 +160,8 @@ const ASCII_GLYPHS: Glyphs = Glyphs {
     radar: "~",
     tools: "+",
     logs: "!",
+    update: "^",
+    recovery: "&",
     ok: "+",
     warn: "!",
     error: "x",
@@ -803,6 +811,20 @@ pub fn format_autostart_backend_label(backend: AutoStartBackend) -> &'static str
         AutoStartBackend::LinuxXdgAutostart => "Linux XDG Autostart",
         AutoStartBackend::MacOsLaunchAgent => "macOS LaunchAgent",
         AutoStartBackend::WindowsRegistryRun => "Windows Registry Run",
+    }
+}
+
+/// Human-readable localized label for [`InstallPackaging`] (zero `{:?}` leaks).
+pub fn format_install_packaging_label(packaging: InstallPackaging, lang: Language) -> &'static str {
+    match (packaging, lang) {
+        (InstallPackaging::StandaloneBinary, Language::En) => {
+            "Standalone Binary (in-place atomic swap)"
+        }
+        (InstallPackaging::StandaloneBinary, Language::Vi) => {
+            "Nhị phân độc lập (thay thế nguyên tử)"
+        }
+        (InstallPackaging::PackagedBundle, Language::En) => "Packaged Bundle",
+        (InstallPackaging::PackagedBundle, Language::Vi) => "Gói ứng dụng đóng gói",
     }
 }
 

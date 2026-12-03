@@ -7,6 +7,7 @@ pub mod doctor;
 pub mod history;
 pub mod optimize;
 pub mod radar;
+pub mod recover;
 pub mod scan_clean;
 pub mod sentinel;
 pub mod slim;
@@ -30,7 +31,11 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::cli::{Cli, Commands};
+use crate::cli::{
+    AgentsSubcommand, AutostartSubcommand, Cli, Commands, DaemonSubcommand, HygieneSubcommand,
+    OptimizeSubcommand, RadarSubcommand, RecoverSessionsSubcommand, RecoverSnapshotsSubcommand,
+    RecoverSubcommand, ReportFormatArg, SentinelSubcommand, StartupSubcommand,
+};
 
 /// Policy governing interactive confirmation prompts for destructive operations.
 #[derive(Debug, Clone)]
@@ -375,6 +380,94 @@ fn read_password_from_stdin() -> miette::Result<ElevationPassword> {
     Ok(ElevationPassword::new(password))
 }
 
+/// Returns `true` when `cmd` is a human-readable interactive CLI command eligible for
+/// emitting the post-command `stderr` update banner (excludes TUI, MCP, Completions,
+/// Update, Monitor, Daemon `Run`/`Schema`, Sentinel `Run`, and all `--json` outputs).
+pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
+    match cmd {
+        None
+        | Some(
+            Commands::Mcp | Commands::Completions(_) | Commands::Update(_) | Commands::Monitor,
+        ) => false,
+        Some(Commands::Care(a)) => !a.json,
+        Some(Commands::Hygiene(a)) => match &a.command {
+            HygieneSubcommand::List { json }
+            | HygieneSubcommand::Run { json, .. }
+            | HygieneSubcommand::InstallTimer { json, .. }
+            | HygieneSubcommand::UninstallTimer { json, .. } => !*json,
+        },
+        Some(Commands::Doctor(a)) => !a.json,
+        Some(Commands::Scan(a)) => !a.json,
+        Some(Commands::Clean(a)) => !a.json,
+        Some(Commands::Dev(a)) => !a.json,
+        Some(Commands::Installers(a)) => !a.json,
+        Some(Commands::Touchid(a)) => !a.json,
+        Some(Commands::Slim(a)) => !a.json,
+        Some(Commands::Analyze(a)) => !a.json,
+        Some(Commands::Dupes(a)) => !a.json,
+        Some(Commands::Agents(a)) => match &a.command {
+            AgentsSubcommand::List { json, .. } | AgentsSubcommand::Reap { json, .. } => !*json,
+        },
+        Some(Commands::Report(a)) => !matches!(a.format, ReportFormatArg::Json),
+        Some(Commands::Radar(a)) => match &a.command {
+            RadarSubcommand::Snapshot { json } | RadarSubcommand::InstallTimer { json, .. } => {
+                !*json
+            }
+        },
+        Some(Commands::Sentinel(a)) => match &a.command {
+            SentinelSubcommand::Run { .. } => false,
+            SentinelSubcommand::Status { json }
+            | SentinelSubcommand::Events { json, .. }
+            | SentinelSubcommand::Install { json }
+            | SentinelSubcommand::Uninstall { json } => !*json,
+        },
+        Some(Commands::Startup(a)) => match &a.command {
+            StartupSubcommand::List { json }
+            | StartupSubcommand::Enable { json, .. }
+            | StartupSubcommand::Disable { json, .. } => !*json,
+        },
+        Some(Commands::Autostart(a)) => match &a.command {
+            AutostartSubcommand::Status { json }
+            | AutostartSubcommand::Enable { json, .. }
+            | AutostartSubcommand::Disable { json } => !*json,
+        },
+        Some(Commands::Uninstall(a)) => !a.json,
+        Some(Commands::Status(a)) => !a.json,
+        Some(Commands::Outdated(a)) => !a.json,
+        Some(Commands::Optimize(a)) => {
+            !a.json && !matches!(&a.command, Some(OptimizeSubcommand::Apply(sub)) if sub.json)
+        }
+        Some(Commands::History(a)) => !a.json,
+        Some(Commands::Recover(a)) => match &a.command {
+            RecoverSubcommand::Undo(u) => !u.json,
+            RecoverSubcommand::Trash(t) => !t.json,
+            RecoverSubcommand::Snapshots(s) => match &s.command {
+                RecoverSnapshotsSubcommand::List { json }
+                | RecoverSnapshotsSubcommand::Browse { json, .. }
+                | RecoverSnapshotsSubcommand::Restore { json, .. } => !*json,
+            },
+            RecoverSubcommand::Drives(d) => !d.json,
+            RecoverSubcommand::Scan(s) => !s.json,
+            RecoverSubcommand::Export(e) => !e.json,
+            RecoverSubcommand::Image(i) => !i.json,
+            RecoverSubcommand::Sessions(s) => match &s.command {
+                RecoverSessionsSubcommand::List { json, .. }
+                | RecoverSessionsSubcommand::Show { json, .. }
+                | RecoverSessionsSubcommand::Delete { json, .. } => !*json,
+            },
+        },
+        Some(Commands::Daemon(a)) => match &a.command {
+            DaemonSubcommand::Run { .. } | DaemonSubcommand::Schema { .. } => false,
+            DaemonSubcommand::Start { json, .. }
+            | DaemonSubcommand::Stop { json, .. }
+            | DaemonSubcommand::Status { json }
+            | DaemonSubcommand::Jobs { json }
+            | DaemonSubcommand::Attach { json, .. }
+            | DaemonSubcommand::Cancel { json, .. } => !*json,
+        },
+    }
+}
+
 /// Dispatches a detached scan (`analyze --detach`, `dupes --detach`, `scan --detach`) without constructing a fallback local backend.
 pub async fn execute_detached_scan(cli: Cli, out: &mut dyn Write) -> miette::Result<()> {
     let standalone = cli.standalone;
@@ -382,6 +475,7 @@ pub async fn execute_detached_scan(cli: Cli, out: &mut dyn Write) -> miette::Res
         Some(Commands::Scan(args)) => scan_clean::run_scan_detached(args, standalone, out).await,
         Some(Commands::Analyze(args)) => analyze::run_analyze_detached(args, standalone, out).await,
         Some(Commands::Dupes(args)) => analyze::run_dupes_detached(args, standalone, out).await,
+        Some(Commands::Recover(args)) => recover::run_recover_detached(args, standalone, out).await,
         _ => Err(miette!("command does not support --detach")),
     }
 }
@@ -477,6 +571,9 @@ pub async fn execute_cli_with_policies(
             optimize::run(args, &backend, confirm, password, out).await
         }
         Some(Commands::History(args)) => history::run(args, &backend, out).await,
+        Some(Commands::Recover(args)) => {
+            recover::run_recover(args, &backend, standalone, confirm, out).await
+        }
     }
 }
 

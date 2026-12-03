@@ -10,9 +10,9 @@ use broomie_core::{
 };
 use broomie_mcp::{
     MAX_JSON_RPC_LINE_BYTES, MCP_PROTOCOL_VERSION, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT,
-    TOOL_LIST_AGENTS, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES,
-    TOOL_SCAN_OPTIMIZATIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH, error_codes,
-    handle_json_rpc_line, run_reader_writer,
+    TOOL_LIST_AGENTS, TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK,
+    TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH,
+    error_codes, handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -123,6 +123,13 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
         "broomie_apply_optimization",
         "apply_smart_care_safe",
         "broomie_apply_smart_care_safe",
+        "broomie_restore_trash",
+        "broomie_restore_snapshot",
+        "broomie_recover_undo",
+        "broomie_export_recovery",
+        "broomie_create_disk_image",
+        "broomie_scan_raw_device",
+        "broomie_read_block_device",
         "",
     ] {
         let req = json!({
@@ -236,6 +243,25 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
     .expect("json");
     assert_eq!(resp_smart_care["result"]["isError"], true);
 
+    for (id, tool_name) in [(42, TOOL_LIST_TRASH), (43, TOOL_LIST_SNAPSHOTS)] {
+        let extra_arg_rec = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": { "restore": true }
+            }
+        });
+        let resp_rec: Value = serde_json::from_str(
+            &handle_json_rpc_line(&extra_arg_rec.to_string(), &backend)
+                .await
+                .unwrap_or_else(|| panic!("response for {tool_name}")),
+        )
+        .unwrap_or_else(|e| panic!("json for {tool_name}: {e}"));
+        assert_eq!(resp_rec["error"]["code"], error_codes::INVALID_PARAMS);
+    }
+
     // Invalid `since` window and wrong argument type on `anomalies_only`
     let bad_since = json!({
         "jsonrpc": "2.0",
@@ -273,7 +299,7 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
 }
 
 #[tokio::test]
-async fn sequential_multi_message_session_full_handshake_and_all_nine_tools() {
+async fn sequential_multi_message_session_full_handshake_and_all_eleven_tools() {
     let backend = mock_backend();
 
     let session = [
@@ -362,6 +388,20 @@ async fn sequential_multi_message_session_full_handshake_and_all_nine_tools() {
             "params": { "name": TOOL_SCAN_BROKEN_FILES, "arguments": { "check_bad_extensions": true } }
         })
         .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": TOOL_LIST_TRASH, "arguments": {} }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": { "name": TOOL_LIST_SNAPSHOTS, "arguments": {} }
+        })
+        .to_string(),
     ];
 
     let input = format!("{}\n", session.join("\n"));
@@ -376,8 +416,8 @@ async fn sequential_multi_message_session_full_handshake_and_all_nine_tools() {
         .map(|l| serde_json::from_str(l).expect("valid response JSON line"))
         .collect();
 
-    // 12 messages sent, 1 notification -> 11 responses expected
-    assert_eq!(responses.len(), 11);
+    // 14 messages sent, 1 notification -> 13 responses expected
+    assert_eq!(responses.len(), 13);
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(
         responses[0]["result"]["protocolVersion"],
@@ -387,7 +427,7 @@ async fn sequential_multi_message_session_full_handshake_and_all_nine_tools() {
     assert_eq!(responses[1]["id"], 2);
     assert_eq!(
         responses[1]["result"]["tools"].as_array().map(Vec::len),
-        Some(9)
+        Some(11)
     );
 
     for (idx, expected_id) in [
@@ -400,6 +440,8 @@ async fn sequential_multi_message_session_full_handshake_and_all_nine_tools() {
         (8, 9),
         (9, 10),
         (10, 11),
+        (11, 12),
+        (12, 13),
     ] {
         assert_eq!(responses[idx]["id"], expected_id);
         assert_eq!(responses[idx]["result"]["isError"], false);

@@ -2,11 +2,13 @@
 //!
 //! Stores clean audit logs ([`AuditRecord`]), directory size snapshots ([`DirSnapshot`]),
 //! process disk-write telemetry ([`ProcessWriteSample`]), media hash cache entries
-//! ([`MediaHashRecord`]), and sentinel events ([`SentinelEventRecord`]) in `telemetry.db`.
+//! ([`MediaHashRecord`]), sentinel events ([`SentinelEventRecord`]), and file recovery
+//! sessions/candidates ([`RecoverySessionRecord`], [`RecoveryCandidateRecord`]) in `telemetry.db`.
 
 pub mod audit;
 pub mod error;
 pub mod media_cache;
+pub mod recovery;
 pub mod sentinel;
 pub mod snapshots;
 
@@ -19,6 +21,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 pub use audit::AuditRecord;
 pub use error::StorageError;
 pub use media_cache::MediaHashRecord;
+pub use recovery::{RecoveryCandidateFilter, RecoveryCandidateRecord, RecoverySessionRecord};
 pub use sentinel::SentinelEventRecord;
 pub use snapshots::{DirGrowthRecord, DirSnapshot, ProcessWriteSample, ProcessWriteSummary};
 
@@ -103,6 +106,47 @@ CREATE TABLE IF NOT EXISTS sentinel_events (
 CREATE INDEX IF NOT EXISTS idx_sentinel_events_ts ON sentinel_events (captured_at_ms DESC, id DESC);
 "#;
 
+const SCHEMA_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS recovery_sessions (
+    id              TEXT PRIMARY KEY,
+    source_path     TEXT NOT NULL,
+    source_kind     TEXT NOT NULL,
+    filesystem      TEXT NOT NULL,
+    scan_mode       TEXT NOT NULL,
+    tier_mask       INTEGER NOT NULL,
+    total_bytes     INTEGER NOT NULL,
+    scanned_bytes   INTEGER NOT NULL,
+    status          TEXT NOT NULL,
+    bad_ranges_json TEXT NOT NULL DEFAULT '[]',
+    candidate_count INTEGER NOT NULL DEFAULT 0,
+    created_at_ms   INTEGER NOT NULL,
+    updated_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_sessions_updated
+    ON recovery_sessions (updated_at_ms DESC, created_at_ms DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS recovery_candidates (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id       TEXT NOT NULL REFERENCES recovery_sessions(id) ON DELETE CASCADE,
+    tier             INTEGER NOT NULL,
+    offset           INTEGER NOT NULL,
+    extents_json     TEXT NOT NULL,
+    size_bytes       INTEGER NOT NULL,
+    kind             TEXT NOT NULL,
+    category         TEXT NOT NULL,
+    original_name    TEXT,
+    virtual_path     TEXT,
+    validation_level TEXT NOT NULL,
+    recoverability   TEXT NOT NULL,
+    intact_pct       INTEGER,
+    timestamps_json  TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_candidates_session
+    ON recovery_candidates (session_id, id);
+CREATE INDEX IF NOT EXISTS idx_recovery_candidates_session_cat
+    ON recovery_candidates (session_id, category, recoverability);
+"#;
+
 const DEFAULT_TELEMETRY_RETENTION_DAYS: i64 = 30;
 static OPEN_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -133,10 +177,12 @@ impl StorageDb {
                 conn.pragma_update(None, "journal_mode", "WAL")?;
             }
             conn.pragma_update(None, "synchronous", "NORMAL")?;
+            conn.pragma_update(None, "foreign_keys", "ON")?;
             apply_migrations(&mut conn)
         })?;
         let cutoff = Utc::now() - Duration::days(DEFAULT_TELEMETRY_RETENTION_DAYS);
         let _ = retry_on_busy(|| snapshots::delete_telemetry_before(&conn, cutoff))?;
+        let _ = retry_on_busy(|| recovery::delete_finished_sessions_before(&mut conn, cutoff))?;
         tracing::debug!(path = %path.display(), "opened broomie storage database");
         Ok(Self {
             conn: Mutex::new(conn),
@@ -167,23 +213,41 @@ impl StorageDb {
     /// Opens an isolated in-memory SQLite database with all schema migrations applied.
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let mut conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         apply_migrations(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
-    /// Deletes telemetry rows (`dir_snapshots` and `process_write_samples`) older than `cutoff`.
+    /// Deletes telemetry rows (`dir_snapshots`, `process_write_samples`) and finished
+    /// recovery sessions older than `cutoff`.
     /// Returns `(deleted_dir_snapshots, deleted_process_write_samples)`.
     pub fn prune_telemetry_before(
         &self,
         cutoff: DateTime<Utc>,
     ) -> Result<(usize, usize), StorageError> {
-        let guard = self
+        let mut guard = self
             .conn
             .lock()
             .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
-        snapshots::delete_telemetry_before(&guard, cutoff)
+        let telemetry_deleted = snapshots::delete_telemetry_before(&guard, cutoff)?;
+        let _ = recovery::delete_finished_sessions_before(&mut guard, cutoff)?;
+        Ok(telemetry_deleted)
+    }
+
+    /// Deletes finished recovery sessions (`Completed`, `Cancelled`, `Failed`) whose
+    /// `updated_at` timestamp is older than `cutoff`, along with their candidates.
+    /// Active (`Running`, `Paused`) sessions are never deleted.
+    pub fn prune_recovery_sessions_before(
+        &self,
+        cutoff: DateTime<Utc>,
+    ) -> Result<usize, StorageError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        recovery::delete_finished_sessions_before(&mut guard, cutoff)
     }
 
     /// Inserts an [`AuditRecord`] and returns its assigned row ID.
@@ -339,6 +403,99 @@ impl StorageDb {
             .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
         sentinel::mark_sentinel_event_acknowledged(&guard, id)
     }
+
+    /// Inserts or updates a [`RecoverySessionRecord`] in-place without cascading child deletion.
+    pub fn upsert_recovery_session(
+        &self,
+        session: &RecoverySessionRecord,
+    ) -> Result<(), StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        recovery::upsert_recovery_session(&guard, session)
+    }
+
+    /// Fetches a [`RecoverySessionRecord`] by `id`.
+    ///
+    /// Returns `Ok(None)` if not found or if `recovery_sessions` is absent in a legacy read-only DB.
+    pub fn get_recovery_session(
+        &self,
+        id: &str,
+    ) -> Result<Option<RecoverySessionRecord>, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        recovery::select_recovery_session(&guard, id)
+    }
+
+    /// Lists up to `limit` most recently updated [`RecoverySessionRecord`] entries.
+    ///
+    /// Returns `Ok(Vec::new())` if `recovery_sessions` is absent in a legacy read-only DB.
+    pub fn list_recovery_sessions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<RecoverySessionRecord>, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        recovery::select_recovery_sessions(&guard, limit)
+    }
+
+    /// Atomically deletes a recovery session and all of its persisted candidates.
+    ///
+    /// Returns `Ok(true)` if the session existed and was deleted, or `Ok(false)` otherwise.
+    pub fn delete_recovery_session(&self, id: &str) -> Result<bool, StorageError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        recovery::delete_recovery_session(&mut guard, id)
+    }
+
+    /// Inserts a batch of [`RecoveryCandidateRecord`] rows for `session_id` in one transaction,
+    /// updates `candidate_count` and `updated_at_ms` on the session, and returns inserted row IDs.
+    pub fn insert_recovery_candidates(
+        &self,
+        session_id: &str,
+        candidates: &[RecoveryCandidateRecord],
+    ) -> Result<Vec<i64>, StorageError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        recovery::insert_recovery_candidates(&mut guard, session_id, candidates)
+    }
+
+    /// Lists recovery candidates for `session_id` matching `filter`, ordered by row ID ascending.
+    pub fn list_recovery_candidates(
+        &self,
+        session_id: &str,
+        filter: &RecoveryCandidateFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<RecoveryCandidateRecord>, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        recovery::select_recovery_candidates(&guard, session_id, filter, limit, offset)
+    }
+
+    /// Fetches specific recovery candidates by `ids` belonging to `session_id`.
+    pub fn get_recovery_candidates_by_ids(
+        &self,
+        session_id: &str,
+        ids: &[i64],
+    ) -> Result<Vec<RecoveryCandidateRecord>, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        recovery::select_recovery_candidates_by_ids(&guard, session_id, ids)
+    }
 }
 
 pub(crate) fn is_missing_table_error(err: &rusqlite::Error) -> bool {
@@ -386,6 +543,10 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
     if current_version < 2 {
         tx.execute_batch(SCHEMA_V2)?;
         tx.execute("INSERT INTO schema_migrations (version) VALUES (2)", [])?;
+    }
+    if current_version < 3 {
+        tx.execute_batch(SCHEMA_V3)?;
+        tx.execute("INSERT INTO schema_migrations (version) VALUES (3)", [])?;
     }
     tx.commit()?;
     Ok(())
@@ -703,16 +864,17 @@ mod tests {
     }
 
     #[test]
-    fn schema_v1_to_v2_migration_is_idempotent() {
-        let tmp = TempDir::new().expect("tempdir");
+    fn schema_v1_to_v2_to_v3_migration_is_idempotent() {
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
         let db_path = tmp.path().join("legacy_v1.db");
 
         // Create a V1-only database first.
         {
-            let conn = Connection::open(&db_path).expect("open raw v1");
-            conn.execute_batch(SCHEMA_V1).expect("apply v1");
+            let conn = Connection::open(&db_path).unwrap_or_else(|e| panic!("open raw v1: {e}"));
+            conn.execute_batch(SCHEMA_V1)
+                .unwrap_or_else(|e| panic!("apply v1: {e}"));
             conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
-                .expect("record v1");
+                .unwrap_or_else(|e| panic!("record v1: {e}"));
             conn.execute(
                 "INSERT INTO audit_logs (
                     session_id, timestamp_ms, cleaner_id, path, size_bytes,
@@ -720,32 +882,39 @@ mod tests {
                 ) VALUES ('s1', 1000, 'c1', '/tmp/a', 42, 'DryRun', 'Safe', 'DryRun', NULL)",
                 [],
             )
-            .expect("insert v1 row");
+            .unwrap_or_else(|e| panic!("insert v1 row: {e}"));
         }
 
-        // Opening via StorageDb upgrades V1 -> V2 while preserving V1 data.
-        let db1 = StorageDb::open(&db_path).expect("upgrade v1 to v2");
-        assert_eq!(db1.list_audit_logs(10).expect("v1 data intact").len(), 1);
+        // Opening via StorageDb upgrades V1 -> V2 -> V3 while preserving V1 data.
+        let db1 = StorageDb::open(&db_path).unwrap_or_else(|e| panic!("upgrade v1 to v3: {e}"));
+        assert_eq!(
+            db1.list_audit_logs(10)
+                .unwrap_or_else(|e| panic!("v1 data intact: {e}"))
+                .len(),
+            1
+        );
         drop(db1);
 
-        // Reopening is idempotent and leaves schema version at 2.
-        let db2 = StorageDb::open(&db_path).expect("reopen v2");
+        // Reopening is idempotent and leaves schema version at 3.
+        let db2 = StorageDb::open(&db_path).unwrap_or_else(|e| panic!("reopen v3: {e}"));
         {
-            let guard = db2.conn.lock().expect("lock");
+            let guard = db2.conn.lock().unwrap_or_else(|e| panic!("lock: {e}"));
             let max_ver: i64 = guard
                 .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                     r.get(0)
                 })
-                .expect("query max version");
-            assert_eq!(max_ver, 2);
-            let count_v2: i64 = guard
-                .query_row(
-                    "SELECT COUNT(*) FROM schema_migrations WHERE version = 2",
-                    [],
-                    |r| r.get(0),
-                )
-                .expect("count v2 migration rows");
-            assert_eq!(count_v2, 1);
+                .unwrap_or_else(|e| panic!("query max version: {e}"));
+            assert_eq!(max_ver, 3);
+            for ver in 1..=3_i64 {
+                let count: i64 = guard
+                    .query_row(
+                        "SELECT COUNT(*) FROM schema_migrations WHERE version = ?1",
+                        [ver],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_else(|e| panic!("count v{ver} migration rows: {e}"));
+                assert_eq!(count, 1, "migration version {ver} must appear once");
+            }
         }
     }
 
@@ -989,6 +1158,529 @@ mod tests {
             ro_v1
                 .list_sentinel_events(10)
                 .expect("legacy v1 sentinel query must not fail")
+                .is_empty()
+        );
+    }
+
+    fn make_session(
+        id: &str,
+        status: &str,
+        created_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+    ) -> RecoverySessionRecord {
+        RecoverySessionRecord {
+            id: id.to_string(),
+            source_path: "/dev/nvme0n1p2".to_string(),
+            source_kind: "Volume".to_string(),
+            filesystem: "ext4".to_string(),
+            scan_mode: "UnusedOnly".to_string(),
+            tier_mask: 0b1111,
+            total_bytes: 1_000_000_000,
+            scanned_bytes: 250_000_000,
+            status: status.to_string(),
+            bad_ranges_json: "[[4096, 512]]".to_string(),
+            candidate_count: 0,
+            created_at,
+            updated_at,
+        }
+    }
+
+    fn make_candidate(
+        session_id: &str,
+        tier: u8,
+        offset: u64,
+        size_bytes: u64,
+        kind: &str,
+        category: &str,
+        recoverability: &str,
+    ) -> RecoveryCandidateRecord {
+        RecoveryCandidateRecord {
+            id: None,
+            session_id: session_id.to_string(),
+            tier,
+            offset,
+            extents_json: format!("[[{offset},{size_bytes}]]"),
+            size_bytes,
+            kind: kind.to_string(),
+            category: category.to_string(),
+            original_name: None,
+            virtual_path: None,
+            validation_level: "ParsedStructure".to_string(),
+            recoverability: recoverability.to_string(),
+            intact_pct: Some(100),
+            timestamps_json: r#"{"modified":1700000000}"#.to_string(),
+        }
+    }
+
+    #[test]
+    fn schema_v2_to_v3_upgrade_preserves_v2_data_and_is_idempotent() {
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let db_path = tmp.path().join("legacy_v2.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap_or_else(|e| panic!("open raw v2: {e}"));
+            conn.execute_batch(SCHEMA_V1)
+                .unwrap_or_else(|e| panic!("apply v1: {e}"));
+            conn.execute_batch(SCHEMA_V2)
+                .unwrap_or_else(|e| panic!("apply v2: {e}"));
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
+                .unwrap_or_else(|e| panic!("record v1: {e}"));
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (2)", [])
+                .unwrap_or_else(|e| panic!("record v2: {e}"));
+            conn.execute(
+                "INSERT INTO media_hashes (
+                    path, mtime_secs, size_bytes, kind, dhash, audio_key,
+                    width, height, bitrate, duration_ms, updated_at_ms
+                ) VALUES ('/img/keep.png', 100, 2048, 'image', 42, NULL, 64, 64, NULL, NULL, 5000)",
+                [],
+            )
+            .unwrap_or_else(|e| panic!("insert v2 media row: {e}"));
+        }
+
+        let db1 = StorageDb::open(&db_path).unwrap_or_else(|e| panic!("upgrade v2 to v3: {e}"));
+        let kept = db1
+            .get_media_hash("/img/keep.png", 100, 2048)
+            .unwrap_or_else(|e| panic!("read v2 media: {e}"));
+        assert!(kept.is_some());
+        drop(db1);
+
+        let db2 = StorageDb::open(&db_path).unwrap_or_else(|e| panic!("reopen v3: {e}"));
+        let guard = db2.conn.lock().unwrap_or_else(|e| panic!("lock: {e}"));
+        let max_ver: i64 = guard
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or_else(|e| panic!("max version: {e}"));
+        assert_eq!(max_ver, 3);
+
+        let count_v3: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = 3",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("count v3: {e}"));
+        assert_eq!(count_v3, 1);
+
+        for idx_name in [
+            "idx_recovery_candidates_session",
+            "idx_recovery_candidates_session_cat",
+        ] {
+            let exists: i64 = guard
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [idx_name],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|e| panic!("check index {idx_name}: {e}"));
+            assert_eq!(exists, 1, "index {idx_name} must exist");
+        }
+    }
+
+    #[test]
+    fn recovery_sessions_upsert_list_and_delete_cascade() {
+        let db = StorageDb::open_in_memory().unwrap_or_else(|e| panic!("in-memory db: {e}"));
+        let t0 = utc_ms(Utc::now() - Duration::minutes(10));
+        let t1 = utc_ms(Utc::now() - Duration::minutes(5));
+        let t2 = utc_ms(Utc::now());
+
+        let mut s1 = make_session("sess-1", "Running", t0, t0);
+        let s2 = make_session("sess-2", "Paused", t1, t2);
+        db.upsert_recovery_session(&s1)
+            .unwrap_or_else(|e| panic!("upsert s1: {e}"));
+        db.upsert_recovery_session(&s2)
+            .unwrap_or_else(|e| panic!("upsert s2: {e}"));
+
+        // Foreign key enforcement rejects candidates for unknown sessions.
+        let mut orphan = make_candidate("missing-sess", 3, 1024, 512, "png", "Images", "High");
+        orphan.original_name = Some("orphan.png".to_string());
+        assert!(
+            db.insert_recovery_candidates("missing-sess", &[orphan])
+                .is_err()
+        );
+
+        let mut c1 = make_candidate("sess-1", 3, 4096, 1024, "jpg", "Images", "High");
+        c1.original_name = Some("photo.jpg".to_string());
+        c1.virtual_path = Some("/Users/a/photo.jpg".to_string());
+        let mut c2 = make_candidate("sess-2", 4, 8192, 2048, "pdf", "Documents", "Partial");
+        c2.original_name = Some("report.pdf".to_string());
+        c2.virtual_path = Some("/Users/a/report.pdf".to_string());
+        db.insert_recovery_candidates("sess-1", &[c1])
+            .unwrap_or_else(|e| panic!("insert s1 candidate: {e}"));
+        db.insert_recovery_candidates("sess-2", &[c2])
+            .unwrap_or_else(|e| panic!("insert s2 candidate: {e}"));
+
+        // Upserting s1 in-place must preserve its child candidates (no CASCADE delete).
+        s1.status = "Paused".to_string();
+        s1.scanned_bytes = 500_000_000;
+        s1.candidate_count = 1;
+        s1.updated_at = t1;
+        db.upsert_recovery_session(&s1)
+            .unwrap_or_else(|e| panic!("update s1: {e}"));
+
+        let loaded_s1 = db
+            .get_recovery_session("sess-1")
+            .unwrap_or_else(|e| panic!("get s1: {e}"))
+            .unwrap_or_else(|| panic!("s1 should exist"));
+        assert_eq!(loaded_s1, s1);
+        assert_eq!(
+            db.list_recovery_candidates("sess-1", &RecoveryCandidateFilter::default(), 10, 0)
+                .unwrap_or_else(|e| panic!("list s1 candidates: {e}"))
+                .len(),
+            1
+        );
+
+        let listed_top1 = db
+            .list_recovery_sessions(1)
+            .unwrap_or_else(|e| panic!("list top 1: {e}"));
+        assert_eq!(listed_top1.len(), 1);
+        assert_eq!(listed_top1[0].id, "sess-2");
+
+        let listed_all = db
+            .list_recovery_sessions(10)
+            .unwrap_or_else(|e| panic!("list all: {e}"));
+        assert_eq!(listed_all.len(), 2);
+        assert_eq!(listed_all[0].id, "sess-2");
+        assert_eq!(listed_all[1].id, "sess-1");
+
+        // Deleting s1 cascades to s1 candidates, leaves s2 + s2 candidates intact.
+        assert!(
+            db.delete_recovery_session("sess-1")
+                .unwrap_or_else(|e| panic!("delete s1: {e}"))
+        );
+        assert!(
+            !db.delete_recovery_session("sess-1")
+                .unwrap_or_else(|e| panic!("delete s1 again: {e}"))
+        );
+        assert!(
+            db.get_recovery_session("sess-1")
+                .unwrap_or_else(|e| panic!("get deleted s1: {e}"))
+                .is_none()
+        );
+        assert!(
+            db.list_recovery_candidates("sess-1", &RecoveryCandidateFilter::default(), 10, 0)
+                .unwrap_or_else(|e| panic!("list deleted s1 candidates: {e}"))
+                .is_empty()
+        );
+        assert_eq!(
+            db.list_recovery_candidates("sess-2", &RecoveryCandidateFilter::default(), 10, 0)
+                .unwrap_or_else(|e| panic!("list s2 candidates: {e}"))
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn recovery_candidates_batch_insert_filter_pagination_and_by_ids() {
+        let db = StorageDb::open_in_memory().unwrap_or_else(|e| panic!("in-memory db: {e}"));
+        let t0 = utc_ms(Utc::now() - Duration::hours(1));
+
+        db.upsert_recovery_session(&make_session("s-main", "Running", t0, t0))
+            .unwrap_or_else(|e| panic!("upsert s-main: {e}"));
+        db.upsert_recovery_session(&make_session("s-other", "Running", t0, t0))
+            .unwrap_or_else(|e| panic!("upsert s-other: {e}"));
+
+        // Empty batch is a no-op.
+        let empty_ids = db
+            .insert_recovery_candidates("s-main", &[])
+            .unwrap_or_else(|e| panic!("empty insert: {e}"));
+        assert!(empty_ids.is_empty());
+
+        let mut b0 = make_candidate("s-main", 3, 1000, 500, "jpg", "Images", "High");
+        b0.original_name = Some("Vacation_100%.JPG".to_string());
+        b0.virtual_path = Some("/Pictures/Vacation_100%.JPG".to_string());
+        let mut b1 = make_candidate("s-main", 4, 2000, 4096, "pdf", "Documents", "Partial");
+        b1.original_name = Some("tax_2025.pdf".to_string());
+        b1.virtual_path = Some("/Docs/tax_2025.pdf".to_string());
+        let mut b2 = make_candidate("s-main", 4, 3000, 8192, "zip", "Archives", "TrimSuspected");
+        b2.original_name = Some("backup.zip".to_string());
+        b2.virtual_path = Some("/Backups/backup.zip".to_string());
+        let mut b3 = make_candidate("s-main", 2, 4000, 128_000, "jpg", "Images", "Unverified");
+        b3.virtual_path = Some("/Recovered/carved_001.jpg".to_string());
+        let batch = vec![b0, b1, b2, b3];
+        let ids = db
+            .insert_recovery_candidates("s-main", &batch)
+            .unwrap_or_else(|e| panic!("batch insert: {e}"));
+        assert_eq!(ids.len(), 4);
+
+        let mut other_cand = make_candidate("s-other", 3, 9000, 256, "txt", "Documents", "High");
+        other_cand.original_name = Some("other.txt".to_string());
+        let other_ids = db
+            .insert_recovery_candidates("s-other", &[other_cand])
+            .unwrap_or_else(|e| panic!("insert s-other: {e}"));
+        assert_eq!(other_ids.len(), 1);
+
+        let updated_session = db
+            .get_recovery_session("s-main")
+            .unwrap_or_else(|e| panic!("get s-main: {e}"))
+            .unwrap_or_else(|| panic!("s-main present"));
+        assert_eq!(updated_session.candidate_count, 4);
+        assert!(updated_session.updated_at >= t0);
+
+        // Pagination
+        let page1 = db
+            .list_recovery_candidates("s-main", &RecoveryCandidateFilter::default(), 2, 0)
+            .unwrap_or_else(|e| panic!("page 1: {e}"));
+        let page2 = db
+            .list_recovery_candidates("s-main", &RecoveryCandidateFilter::default(), 2, 2)
+            .unwrap_or_else(|e| panic!("page 2: {e}"));
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page2.len(), 2);
+        assert_eq!(page1[0].id, Some(ids[0]));
+        assert_eq!(page1[1].id, Some(ids[1]));
+        assert_eq!(page2[0].id, Some(ids[2]));
+        assert_eq!(page2[1].id, Some(ids[3]));
+
+        // Filters: category + min_size_bytes
+        let large_images = db
+            .list_recovery_candidates(
+                "s-main",
+                &RecoveryCandidateFilter {
+                    category: Some("Images".to_string()),
+                    min_size_bytes: Some(10_000),
+                    ..Default::default()
+                },
+                10,
+                0,
+            )
+            .unwrap_or_else(|e| panic!("filter large images: {e}"));
+        assert_eq!(large_images.len(), 1);
+        assert_eq!(large_images[0].id, Some(ids[3]));
+
+        // Filter: LIKE escaping for literal `%` and `_`
+        let escaped_search = db
+            .list_recovery_candidates(
+                "s-main",
+                &RecoveryCandidateFilter {
+                    search: Some("100%".to_string()),
+                    ..Default::default()
+                },
+                10,
+                0,
+            )
+            .unwrap_or_else(|e| panic!("filter search 100%: {e}"));
+        assert_eq!(escaped_search.len(), 1);
+        assert_eq!(escaped_search[0].id, Some(ids[0]));
+
+        // Filter: tier + recoverability
+        let tier4_partial = db
+            .list_recovery_candidates(
+                "s-main",
+                &RecoveryCandidateFilter {
+                    tier: Some(4),
+                    recoverability: Some("Partial".to_string()),
+                    ..Default::default()
+                },
+                10,
+                0,
+            )
+            .unwrap_or_else(|e| panic!("filter tier4 partial: {e}"));
+        assert_eq!(tier4_partial.len(), 1);
+        assert_eq!(tier4_partial[0].id, Some(ids[1]));
+
+        // get_recovery_candidates_by_ids enforces session_id scope & handles empty input.
+        assert!(
+            db.get_recovery_candidates_by_ids("s-main", &[])
+                .unwrap_or_else(|e| panic!("empty by ids: {e}"))
+                .is_empty()
+        );
+        let fetched = db
+            .get_recovery_candidates_by_ids("s-main", &[ids[2], ids[0], other_ids[0]])
+            .unwrap_or_else(|e| panic!("by ids: {e}"));
+        assert_eq!(fetched.len(), 2);
+        assert_eq!(fetched[0].id, Some(ids[0]));
+        assert_eq!(fetched[1].id, Some(ids[2]));
+    }
+
+    #[test]
+    fn recovery_retention_pruning_keeps_running_and_paused_sessions() {
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let db_path = tmp.path().join("recovery_retention.db");
+        let now = utc_ms(Utc::now());
+        let old = now - Duration::days(45);
+        let recent = now - Duration::days(2);
+
+        {
+            let db = StorageDb::open(&db_path).unwrap_or_else(|e| panic!("open db: {e}"));
+            let sessions = [
+                ("old-completed", "Completed", old),
+                ("old-cancelled", "Cancelled", old),
+                ("old-failed", "Failed", old),
+                ("old-paused", "Paused", old),
+                ("old-running", "Running", old),
+                ("recent-completed", "Completed", recent),
+            ];
+            for (id, status, ts) in sessions {
+                db.upsert_recovery_session(&make_session(id, status, ts, ts))
+                    .unwrap_or_else(|e| panic!("upsert {id}: {e}"));
+                let mut c = make_candidate(id, 3, 1024, 512, "png", "Images", "High");
+                c.original_name = Some("file.png".to_string());
+                db.insert_recovery_candidates(id, &[c])
+                    .unwrap_or_else(|e| panic!("insert candidate {id}: {e}"));
+                // Re-stamp updated_at back to `ts` because insert_recovery_candidates bumps updated_at_ms.
+                let mut s = make_session(id, status, ts, ts);
+                s.candidate_count = 1;
+                db.upsert_recovery_session(&s)
+                    .unwrap_or_else(|e| panic!("restamp {id}: {e}"));
+            }
+        }
+
+        // Reopening runs default 30-day retention pruning automatically.
+        let reopened = StorageDb::open(&db_path).unwrap_or_else(|e| panic!("reopen db: {e}"));
+        for deleted_id in ["old-completed", "old-cancelled", "old-failed"] {
+            assert!(
+                reopened
+                    .get_recovery_session(deleted_id)
+                    .unwrap_or_else(|e| panic!("check {deleted_id}: {e}"))
+                    .is_none(),
+                "{deleted_id} must be pruned"
+            );
+            assert!(
+                reopened
+                    .list_recovery_candidates(
+                        deleted_id,
+                        &RecoveryCandidateFilter::default(),
+                        10,
+                        0,
+                    )
+                    .unwrap_or_else(|e| panic!("check candidates {deleted_id}: {e}"))
+                    .is_empty(),
+                "candidates of {deleted_id} must be pruned"
+            );
+        }
+
+        for kept_id in ["old-paused", "old-running", "recent-completed"] {
+            assert!(
+                reopened
+                    .get_recovery_session(kept_id)
+                    .unwrap_or_else(|e| panic!("check {kept_id}: {e}"))
+                    .is_some(),
+                "{kept_id} must be preserved"
+            );
+            assert_eq!(
+                reopened
+                    .list_recovery_candidates(kept_id, &RecoveryCandidateFilter::default(), 10, 0,)
+                    .unwrap_or_else(|e| panic!("check candidates {kept_id}: {e}"))
+                    .len(),
+                1,
+                "candidates of {kept_id} must be preserved"
+            );
+        }
+
+        // Explicit prune_telemetry_before with a tighter cutoff prunes recent-completed too,
+        // while still keeping old-paused and old-running.
+        let _ = reopened
+            .prune_telemetry_before(now - Duration::days(1))
+            .unwrap_or_else(|e| panic!("prune_telemetry_before: {e}"));
+        assert!(
+            reopened
+                .get_recovery_session("recent-completed")
+                .unwrap_or_else(|e| panic!("check recent-completed: {e}"))
+                .is_none()
+        );
+        assert!(
+            reopened
+                .get_recovery_session("old-paused")
+                .unwrap_or_else(|e| panic!("check old-paused: {e}"))
+                .is_some()
+        );
+        assert!(
+            reopened
+                .get_recovery_session("old-running")
+                .unwrap_or_else(|e| panic!("check old-running: {e}"))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn open_read_only_v3_and_legacy_v1_recovery_queries() {
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let v3_path = tmp.path().join("v3.db");
+        let now = utc_ms(Utc::now());
+        let sess = make_session("ro-sess", "Paused", now, now);
+        let mut cand = make_candidate("ro-sess", 3, 512, 1024, "jpg", "Images", "High");
+        cand.original_name = Some("ro.jpg".to_string());
+
+        {
+            let rw = StorageDb::open(&v3_path).unwrap_or_else(|e| panic!("open rw: {e}"));
+            rw.upsert_recovery_session(&sess)
+                .unwrap_or_else(|e| panic!("upsert: {e}"));
+            rw.insert_recovery_candidates("ro-sess", std::slice::from_ref(&cand))
+                .unwrap_or_else(|e| panic!("insert cand: {e}"));
+        }
+
+        let ro_v3 = StorageDb::open_read_only(&v3_path)
+            .unwrap_or_else(|e| panic!("open ro: {e}"))
+            .unwrap_or_else(|| panic!("v3 exists"));
+        assert!(
+            ro_v3
+                .get_recovery_session("ro-sess")
+                .unwrap_or_else(|e| panic!("ro get: {e}"))
+                .is_some()
+        );
+        assert_eq!(
+            ro_v3
+                .list_recovery_sessions(10)
+                .unwrap_or_else(|e| panic!("ro list sessions: {e}"))
+                .len(),
+            1
+        );
+        let ro_cands = ro_v3
+            .list_recovery_candidates("ro-sess", &RecoveryCandidateFilter::default(), 10, 0)
+            .unwrap_or_else(|e| panic!("ro list cands: {e}"));
+        assert_eq!(ro_cands.len(), 1);
+        let cid = ro_cands[0].id.unwrap_or_else(|| panic!("candidate id"));
+        assert_eq!(
+            ro_v3
+                .get_recovery_candidates_by_ids("ro-sess", &[cid])
+                .unwrap_or_else(|e| panic!("ro by ids: {e}"))
+                .len(),
+            1
+        );
+
+        assert!(ro_v3.upsert_recovery_session(&sess).is_err());
+        assert!(ro_v3.delete_recovery_session("ro-sess").is_err());
+        assert!(
+            ro_v3
+                .insert_recovery_candidates("ro-sess", &[cand])
+                .is_err()
+        );
+        assert!(ro_v3.prune_recovery_sessions_before(now).is_err());
+
+        // Legacy V1 read-only DB handles missing V3 tables gracefully.
+        let v1_path = tmp.path().join("legacy_v1_ro.db");
+        {
+            let conn = Connection::open(&v1_path).unwrap_or_else(|e| panic!("create v1: {e}"));
+            conn.execute_batch(SCHEMA_V1)
+                .unwrap_or_else(|e| panic!("apply v1: {e}"));
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
+                .unwrap_or_else(|e| panic!("insert v1 version: {e}"));
+        }
+        let ro_v1 = StorageDb::open_read_only(&v1_path)
+            .unwrap_or_else(|e| panic!("open v1 ro: {e}"))
+            .unwrap_or_else(|| panic!("v1 exists"));
+        assert!(
+            ro_v1
+                .get_recovery_session("any")
+                .unwrap_or_else(|e| panic!("v1 get session: {e}"))
+                .is_none()
+        );
+        assert!(
+            ro_v1
+                .list_recovery_sessions(10)
+                .unwrap_or_else(|e| panic!("v1 list sessions: {e}"))
+                .is_empty()
+        );
+        assert!(
+            ro_v1
+                .list_recovery_candidates("any", &RecoveryCandidateFilter::default(), 10, 0)
+                .unwrap_or_else(|e| panic!("v1 list cands: {e}"))
+                .is_empty()
+        );
+        assert!(
+            ro_v1
+                .get_recovery_candidates_by_ids("any", &[1, 2])
+                .unwrap_or_else(|e| panic!("v1 by ids: {e}"))
                 .is_empty()
         );
     }

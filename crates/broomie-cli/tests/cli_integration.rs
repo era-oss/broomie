@@ -151,7 +151,19 @@ fn binary_mcp_stdio_initialize_list_and_call() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 9, "expected exactly 9 MCP tools: {tools:?}");
+    assert_eq!(tools.len(), 11, "expected exactly 11 MCP tools: {tools:?}");
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"].as_str() == Some("broomie_list_trash")),
+        "expected broomie_list_trash in tools/list: {tools:?}"
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"].as_str() == Some("broomie_list_snapshots")),
+        "expected broomie_list_snapshots in tools/list: {tools:?}"
+    );
     assert!(
         tools
             .iter()

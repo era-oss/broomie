@@ -1,0 +1,774 @@
+//! Core data transfer objects and error types for `broomie-recovery`.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Errors returned by `broomie-recovery` operations.
+#[derive(Debug, Error)]
+pub enum RecoveryError {
+    /// Underlying filesystem or device I/O error.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// Platform abstraction error from `broomie-platform`.
+    #[error("platform error: {0}")]
+    Platform(#[from] broomie_platform::PlatformError),
+
+    /// Permission denied when opening a raw block device or protected directory.
+    #[error("permission denied opening {path}: {hint}")]
+    PermissionDenied {
+        /// Path that failed to open.
+        path: PathBuf,
+        /// Actionable guidance (e.g. UDisks2/polkit or `.img` workflow).
+        hint: String,
+    },
+
+    /// Destination path resides on the same backing physical volume as the scan source.
+    #[error("refused destination {dest} on same physical drive as source {source_path}: {reason}")]
+    SameDriveDestination {
+        /// Recovery source path.
+        source_path: PathBuf,
+        /// Target destination directory.
+        dest: PathBuf,
+        /// Explanation of why the backing volumes collide.
+        reason: String,
+    },
+
+    /// Destination backing drive could not be verified and explicit override was not set.
+    #[error("cannot prove destination {dest} is separate from source {source_path}: {reason}")]
+    UnknownDestination {
+        /// Recovery source path.
+        source_path: PathBuf,
+        /// Target destination directory.
+        dest: PathBuf,
+        /// Explanation of why the backing drive could not be verified.
+        reason: String,
+    },
+
+    /// Target restore or export path failed safety validation.
+    #[error("unsafe target path {path}: {reason}")]
+    UnsafeTargetPath {
+        /// Rejected path.
+        path: PathBuf,
+        /// Reason the path was rejected.
+        reason: String,
+    },
+
+    /// Path traversal or null-byte injection detected in untrusted metadata.
+    #[error("path traversal rejected: {0}")]
+    PathTraversal(String),
+
+    /// Source volume is encrypted and must be unlocked before raw/metadata recovery.
+    #[error("encrypted volume ({provider}) cannot be scanned directly: {hint}")]
+    EncryptedVolume {
+        /// Detected encryption provider (`LUKS`, `BitLocker`, `FileVault`, etc.).
+        provider: String,
+        /// Guidance for unlocking before scanning.
+        hint: String,
+    },
+
+    /// Filesystem is recognized as unsupported for metadata/unused-space scanning.
+    #[error("unsupported filesystem for unused-space recovery: {0}")]
+    UnsupportedFilesystem(String),
+
+    /// Disk image `.map` file is invalid or incompatible with source/image.
+    #[error("invalid disk image map: {0}")]
+    InvalidImageMap(String),
+
+    /// Operation was cancelled via `CancellationToken`.
+    #[error("recovery operation cancelled")]
+    Cancelled,
+
+    /// Requested item, snapshot, or path was not found.
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    /// Corrupt or malformed binary format in metadata, partition table, or container.
+    #[error("invalid format: {0}")]
+    InvalidFormat(String),
+
+    /// Insufficient free space on the destination volume.
+    #[error("insufficient free space: need {required} bytes, only {available} bytes available")]
+    InsufficientSpace {
+        /// Required byte count.
+        required: u64,
+        /// Available free bytes on destination filesystem.
+        available: u64,
+    },
+
+    /// JSON serialization/deserialization error.
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Recovery tier classification (1 = highest reliability/unprivileged, 4 = deep raw carving).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum RecoveryTier {
+    /// Tier 1: OS Trash / Recycle Bin and Broomie audit-log 1-click Undo.
+    TrashUndo = 1,
+    /// Tier 2: Read-only CoW snapshots & Volume Shadow Copies.
+    Snapshot = 2,
+    /// Tier 3: Filesystem metadata undelete (NTFS `$MFT`, FAT/exFAT, ext journal/indirect, HFS+).
+    FilesystemMetadata = 3,
+    /// Tier 4: Unused-space or full-raw signature file carving.
+    RawCarving = 4,
+}
+
+impl RecoveryTier {
+    /// Numeric tier value (`1..=4`).
+    #[must_use]
+    pub const fn tier_number(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Type of recovery scan source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoverySourceKind {
+    /// Mounted or raw block device / partition volume.
+    Volume,
+    /// Raw `.img` disk or partition image file.
+    Image,
+}
+
+/// Deep scan mode for Tier 3/4 recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScanMode {
+    /// Default safe mode: reads allocation map and carves only unallocated clusters/blocks.
+    UnusedOnly,
+    /// Explicit deep mode: scans every sector of the source regardless of allocation bitmap.
+    FullRaw,
+}
+
+/// High-level media category for filtering carved or undeleted candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum MediaCategory {
+    /// Raster images and camera RAW photos.
+    Image,
+    /// Office documents and PDFs.
+    Document,
+    /// Compressed archives and package containers.
+    Archive,
+    /// Audio files.
+    Audio,
+    /// Video containers.
+    Video,
+    /// Database files (e.g. SQLite).
+    Database,
+    /// Any other / unknown file type.
+    Other,
+}
+
+/// Set/bitmask of [`MediaCategory`] values enabled for scanning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanCategories {
+    /// Enabled categories.
+    pub categories: BTreeSet<MediaCategory>,
+}
+
+impl Default for ScanCategories {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl ScanCategories {
+    /// Enables every [`MediaCategory`].
+    #[must_use]
+    pub fn all() -> Self {
+        let mut categories = BTreeSet::new();
+        categories.insert(MediaCategory::Image);
+        categories.insert(MediaCategory::Document);
+        categories.insert(MediaCategory::Archive);
+        categories.insert(MediaCategory::Audio);
+        categories.insert(MediaCategory::Video);
+        categories.insert(MediaCategory::Database);
+        categories.insert(MediaCategory::Other);
+        Self { categories }
+    }
+
+    /// Empty category set.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            categories: BTreeSet::new(),
+        }
+    }
+
+    /// Builds a category set from a slice.
+    #[must_use]
+    pub fn from_slice(items: &[MediaCategory]) -> Self {
+        Self {
+            categories: items.iter().copied().collect(),
+        }
+    }
+
+    /// Inserts a category.
+    pub fn insert(&mut self, category: MediaCategory) {
+        self.categories.insert(category);
+    }
+
+    /// Returns `true` if `category` is enabled.
+    #[must_use]
+    pub fn contains(&self, category: MediaCategory) -> bool {
+        self.categories.contains(&category)
+    }
+
+    /// Returns `true` if no categories are selected.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.categories.is_empty()
+    }
+}
+
+/// Estimated probability that a candidate can be recovered intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Recoverability {
+    /// All blocks/clusters are unallocated and contain non-zero payload (or resident/verified).
+    High,
+    /// Some clusters have been reallocated to active files.
+    Partial {
+        /// Percentage (`1..=99`) of candidate bytes still residing in free clusters.
+        intact_pct: u8,
+    },
+    /// All clusters have been reallocated / overwritten.
+    Overwritten,
+    /// Clusters are free, but sampled payload is all zeroes (typical after SSD TRIM/UNMAP).
+    TrimSuspected,
+    /// Recoverability could not be verified against an allocation bitmap.
+    Unverified,
+}
+
+/// Structural validation confidence for a candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValidationLevel {
+    /// Full container/chunk/footer/CRC structural verification succeeded.
+    Validated,
+    /// Header and partial structure matched, but full end-to-end validation was bounded/skipped.
+    Heuristic,
+    /// Signature or metadata only; payload integrity was not verified.
+    Unverified,
+}
+
+/// Behavior when a restored or exported filename already exists at the destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictPolicy {
+    /// Automatically append ` (1)`, ` (2)`, etc. without ever overwriting existing files.
+    Rename,
+    /// Leave existing file untouched and skip the conflicting item.
+    Skip,
+}
+
+/// Result of comparing source and destination physical backing volumes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DestinationCheck {
+    /// Destination provably lives on a different backing physical device than the source.
+    Separate,
+    /// Destination shares a backing physical device or filesystem with the source.
+    SameDrive {
+        /// Human-readable reason explaining the collision.
+        reason: String,
+    },
+    /// Backing physical device relationship could not be determined.
+    Unknown {
+        /// Human-readable reason explaining why provenance is unknown.
+        reason: String,
+    },
+}
+
+/// Lightweight DTO bridging `broomie-storage` `AuditRecord` into Layer 1 `broomie-recovery`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditDeletionRef {
+    /// Cleaning session identifier.
+    pub session_id: String,
+    /// UTC timestamp when the clean action occurred.
+    pub timestamp: DateTime<Utc>,
+    /// Cleaner or rule identifier.
+    pub cleaner_id: String,
+    /// Original filesystem path passed to Trash/Clean.
+    pub path: String,
+    /// Size in bytes recorded at deletion time.
+    pub size_bytes: u64,
+    /// Deletion mode (e.g. `"Trash"`, `"Permanent"`, `"DryRun"`).
+    pub deletion_mode: String,
+    /// Outcome (e.g. `"Trashed"`, `"Deleted"`).
+    pub outcome: String,
+}
+
+/// An item currently sitting in an OS Trash / Recycle Bin directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashItem {
+    /// Deterministic item identifier within the trash listing.
+    pub id: String,
+    /// Display filename.
+    pub name: String,
+    /// Current path of the trashed payload on disk.
+    pub trash_path: PathBuf,
+    /// Optional metadata file path (`.trashinfo`, `$I*`, etc.).
+    pub metadata_path: Option<PathBuf>,
+    /// Original path before deletion, if known from metadata.
+    pub original_path: Option<PathBuf>,
+    /// Deletion timestamp, if recorded.
+    pub deleted_at: Option<DateTime<Utc>>,
+    /// Size in bytes (from metadata or filesystem stat).
+    pub size_bytes: u64,
+    /// Whether the trashed item is a directory.
+    pub is_dir: bool,
+    /// Root trash directory containing this entry.
+    pub source_trash_dir: PathBuf,
+}
+
+/// A Broomie cleaning session correlated with live OS Trash entries for 1-Click Undo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditUndoSession {
+    /// Broomie `session_id`.
+    pub session_id: String,
+    /// Distinct cleaner IDs involved in this session.
+    pub cleaner_ids: Vec<String>,
+    /// Session timestamp (earliest or latest record timestamp in the session).
+    pub timestamp: DateTime<Utc>,
+    /// Live trash items matched to this audit session.
+    pub matched_items: Vec<TrashItem>,
+    /// Audited paths from the session no longer found in live Trash.
+    pub unmatched_paths: Vec<String>,
+    /// Combined byte size of `matched_items`.
+    pub total_bytes: u64,
+}
+
+/// Snapshot backend provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SnapshotProvider {
+    /// Btrfs Snapper (`/.snapshots/<id>/snapshot` + `info.xml`).
+    Snapper,
+    /// Timeshift Btrfs/RSYNC snapshots.
+    Timeshift,
+    /// ZFS read-only `.zfs/snapshot` directories.
+    Zfs,
+    /// macOS APFS Time Machine local snapshots (`tmutil`).
+    ApfsTimeMachine,
+    /// Windows Volume Shadow Copy Service (`vssadmin`).
+    WindowsVss,
+}
+
+/// Metadata describing a discovered read-only point-in-time snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotInfo {
+    /// Stable identifier (e.g. `snapper:42`, `zfs:tank/home@daily`, `vss:1`).
+    pub id: String,
+    /// Snapshot provider type.
+    pub provider: SnapshotProvider,
+    /// Snapshot label or timestamp name.
+    pub name: String,
+    /// Snapshot creation timestamp if available.
+    pub created_at: Option<DateTime<Utc>>,
+    /// Read-only filesystem path or device root for browsing.
+    pub root_path: PathBuf,
+    /// Associated volume / subvolume / dataset description.
+    pub volume: String,
+    /// Optional human-readable description.
+    pub description: Option<String>,
+    /// Whether the snapshot root is read-only.
+    pub is_read_only: bool,
+}
+
+/// Single directory or file entry returned when browsing inside a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotEntry {
+    /// Entry basename.
+    pub name: String,
+    /// Path relative to the snapshot root.
+    pub rel_path: PathBuf,
+    /// `true` if this entry is a directory.
+    pub is_dir: bool,
+    /// Size in bytes (0 for directories).
+    pub size_bytes: u64,
+    /// Last modification timestamp if available.
+    pub modified_at: Option<DateTime<Utc>>,
+}
+
+/// Detected full-disk or volume encryption state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncryptionStatus {
+    /// No encryption header detected.
+    Unencrypted,
+    /// Linux LUKS container (`version` 1 or 2).
+    Luks {
+        /// LUKS header version (`1` or `2`).
+        version: u8,
+    },
+    /// Windows BitLocker (`-FVE-FS-`).
+    BitLocker,
+    /// macOS APFS FileVault.
+    FileVault,
+    /// Unlocked or detected `dm-crypt` device-mapper target.
+    DmCrypt,
+    /// Encryption state could not be determined (e.g. unreadable header).
+    Unknown,
+}
+
+/// Partition table layout scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PartitionScheme {
+    /// GUID Partition Table.
+    Gpt,
+    /// Master Boot Record (DOS partition table).
+    Mbr,
+    /// Unpartitioned volume with a filesystem header directly at LBA 0.
+    Superfloppy,
+    /// Unknown or unreadable partition layout.
+    Unknown,
+}
+
+/// A parsed MBR or GPT partition entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionEntry {
+    /// 1-based partition index.
+    pub index: u32,
+    /// Optional partition label (UTF-16LE from GPT).
+    pub name: Option<String>,
+    /// Human-readable partition type description.
+    pub type_name: String,
+    /// Optional GPT type GUID string or MBR hex type.
+    pub type_guid: Option<String>,
+    /// Byte offset from the start of the disk/image.
+    pub start_offset: u64,
+    /// Partition length in bytes.
+    pub size_bytes: u64,
+    /// Bootable / active flag (MBR `0x80` or GPT legacy BIOS bootable attribute).
+    pub bootable: bool,
+    /// Optional probed filesystem name.
+    pub filesystem_hint: Option<String>,
+}
+
+/// Discovered block device or mounted volume available for inspection/recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveEntry {
+    /// Stable device identifier (e.g. `sda1`, `nvme0n1p2`, `C:`).
+    pub id: String,
+    /// Friendly display name or model/label.
+    pub name: String,
+    /// Device node path (e.g. `/dev/nvme0n1p2`, `\\.\C:`, `/dev/disk2s1`).
+    pub device_path: PathBuf,
+    /// Active mount points, if currently mounted.
+    pub mount_points: Vec<PathBuf>,
+    /// Total capacity in bytes.
+    pub total_bytes: u64,
+    /// Logical sector size in bytes (typically 512 or 4096).
+    pub sector_size: u32,
+    /// Detected filesystem type if known.
+    pub filesystem: Option<String>,
+    /// `true` if device is removable (USB/SD card).
+    pub removable: bool,
+    /// `Some(true)` if non-rotational SSD/NVMe, `Some(false)` if spinning HDD, `None` if unknown.
+    pub is_ssd: Option<bool>,
+    /// `true` if this volume hosts the running OS (`/`, `/boot`, `C:\`, etc.).
+    pub is_system_volume: bool,
+    /// Detected encryption status.
+    pub encryption: EncryptionStatus,
+    /// Partition scheme if applicable.
+    pub scheme: PartitionScheme,
+}
+
+/// Detailed inspection report for a drive or disk image file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveInspection {
+    /// Summary entry for the inspected source.
+    pub drive: DriveEntry,
+    /// Parsed MBR/GPT partitions (if partitioned).
+    pub partitions: Vec<PartitionEntry>,
+    /// Optional formatted sector-0 hex preview.
+    pub header_hex: Option<String>,
+    /// Safety and hardware warnings (SSD TRIM, system volume, encryption, permissions).
+    pub warnings: Vec<String>,
+    /// Estimated unallocated bytes if filesystem bitmap could be probed.
+    pub free_bytes_estimate: Option<u64>,
+}
+
+/// Contiguous byte extent on the source device/image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Extent {
+    /// Byte offset from the start of the source.
+    pub offset: u64,
+    /// Length in bytes.
+    pub length: u64,
+}
+
+/// File timestamps recovered from filesystem metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryTimestamps {
+    /// Creation / birth timestamp.
+    pub created: Option<DateTime<Utc>>,
+    /// Content modification timestamp.
+    pub modified: Option<DateTime<Utc>>,
+    /// Last access timestamp.
+    pub accessed: Option<DateTime<Utc>>,
+    /// Metadata / MFT entry change timestamp.
+    pub mft_changed: Option<DateTime<Utc>>,
+}
+
+/// A recoverable file candidate discovered by Tier 3 metadata parsing or Tier 4 carving.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryCandidate {
+    /// Unique candidate ID within a scan session.
+    pub id: u64,
+    /// Discovery tier (`FilesystemMetadata` or `RawCarving`).
+    pub tier: RecoveryTier,
+    /// Format or kind name (e.g. `"PNG"`, `"NTFS Deleted File"`, `"MP4"`).
+    pub kind: String,
+    /// Media category for filtering.
+    pub category: MediaCategory,
+    /// Suggested file extension without leading dot (e.g. `"png"`, `"pdf"`).
+    pub extension: String,
+    /// Original filename if recovered from metadata.
+    pub original_name: Option<String>,
+    /// Reconstructed virtual directory path if available.
+    pub virtual_path: Option<String>,
+    /// Primary start byte offset on source (0 for inline resident-only files).
+    pub offset: u64,
+    /// Byte extents storing the file's data on the source.
+    pub extents: Vec<Extent>,
+    /// Logical file size in bytes.
+    pub size_bytes: u64,
+    /// Structural validation confidence.
+    pub validation: ValidationLevel,
+    /// Estimated recoverability health.
+    pub recoverability: Recoverability,
+    /// Recovered timestamps if available.
+    pub timestamps: RecoveryTimestamps,
+    /// Optional inline resident payload (e.g. small NTFS `$DATA`), capped to memory budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_data: Option<Vec<u8>>,
+}
+
+/// Node in a reconstructed virtual directory hierarchy for Tier 3 undelete results.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualTreeNode {
+    /// Display name of the folder or file.
+    pub name: String,
+    /// Full reconstructed virtual path.
+    pub virtual_path: String,
+    /// `true` for directory nodes.
+    pub is_dir: bool,
+    /// Associated [`RecoveryCandidate::id`] for file leaf nodes.
+    pub candidate_id: Option<u64>,
+    /// Cumulative size in bytes.
+    pub size_bytes: u64,
+    /// Child nodes (sorted directories first, then descending by size / ascending by name).
+    pub children: Vec<VirtualTreeNode>,
+}
+
+/// Configuration for running a Tier 3 + Tier 4 recovery scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryScanConfig {
+    /// Path to block device, partition, or `.img` file.
+    pub source_path: PathBuf,
+    /// Source kind (`Volume` or `Image`).
+    pub source_kind: RecoverySourceKind,
+    /// Unused-space default vs explicit full-raw carving.
+    pub mode: ScanMode,
+    /// Media categories to keep.
+    pub categories: ScanCategories,
+    /// Optional hard cap on candidate count.
+    pub max_candidates: Option<usize>,
+    /// Optional per-carved-file size cap in bytes.
+    pub max_file_size: Option<u64>,
+    /// Whether to cache small resident NTFS `$DATA` payloads in candidate DTOs.
+    pub include_resident_data: bool,
+}
+
+/// Incremental progress update emitted during a recovery scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryScanProgress {
+    /// Current phase description (`"metadata"`, `"carving"`, `"tree"`).
+    pub phase: String,
+    /// Bytes processed so far.
+    pub bytes_scanned: u64,
+    /// Total target bytes to scan.
+    pub total_bytes: u64,
+    /// Total candidates found so far.
+    pub candidates_found: usize,
+    /// Count of unreadable bad-sector ranges encountered.
+    pub bad_sector_ranges: usize,
+}
+
+/// Final summary returned when a Tier 3 + Tier 4 recovery scan completes or is cancelled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryScanSummary {
+    /// Scanned source path.
+    pub source_path: PathBuf,
+    /// Source kind.
+    pub source_kind: RecoverySourceKind,
+    /// Detected filesystem label (e.g. `"NTFS"`, `"FAT32"`, `"Unknown"`).
+    pub filesystem: String,
+    /// Scan mode used.
+    pub mode: ScanMode,
+    /// Total size of source in bytes.
+    pub total_bytes: u64,
+    /// Total bytes scanned.
+    pub bytes_scanned: u64,
+    /// Discovered candidates.
+    pub candidates: Vec<RecoveryCandidate>,
+    /// Reconstructed virtual directory tree (when metadata entries exist).
+    pub virtual_tree: Option<VirtualTreeNode>,
+    /// Recorded unreadable sector ranges.
+    pub bad_ranges: Vec<Extent>,
+    /// Non-fatal warnings (e.g. SSD TRIM note, fallback notices, skipped corrupted records).
+    pub warnings: Vec<String>,
+    /// `true` if cancelled before full completion.
+    pub cancelled: bool,
+}
+
+/// Processing state of a byte range in a [`DiskImageMap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiskImageRangeState {
+    /// Successfully read and written to `.img`.
+    Finished,
+    /// Failed media read; zero-filled in `.img`.
+    Unreadable,
+    /// Not yet copied.
+    Pending,
+}
+
+/// Single tracked range in a [`DiskImageMap`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskImageMapRange {
+    /// Byte offset from start of source.
+    pub offset: u64,
+    /// Byte length of this range.
+    pub length: u64,
+    /// Current state.
+    pub state: DiskImageRangeState,
+}
+
+/// Persistent JSON `.map` file enabling pause/resume byte-to-byte disk imaging.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskImageMap {
+    /// Schema version (`1`).
+    pub version: u32,
+    /// Source device or image path.
+    pub source_path: PathBuf,
+    /// Destination `.img` path.
+    pub image_path: PathBuf,
+    /// Total source length in bytes.
+    pub total_bytes: u64,
+    /// Logical sector size used when subdividing unreadable blocks.
+    pub sector_size: u32,
+    /// Primary chunk/block size in bytes.
+    pub block_size: u64,
+    /// Ordered list of contiguous ranges covering `0..total_bytes`.
+    pub ranges: Vec<DiskImageMapRange>,
+}
+
+/// Incremental progress update emitted during disk imaging.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskImageProgress {
+    /// Total bytes handled (`Finished + Unreadable`).
+    pub bytes_done: u64,
+    /// Total unreadable bytes zero-filled so far.
+    pub bytes_unreadable: u64,
+    /// Total bytes in the source.
+    pub total_bytes: u64,
+    /// Current byte offset being copied.
+    pub current_offset: u64,
+}
+
+/// Summary returned when [`crate::create_disk_image`] finishes or is cancelled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskImageSummary {
+    /// Source path.
+    pub source_path: PathBuf,
+    /// Output `.img` path.
+    pub image_path: PathBuf,
+    /// Output `.map` path.
+    pub map_path: PathBuf,
+    /// Total source length in bytes.
+    pub total_bytes: u64,
+    /// Bytes successfully written from source (excluding unreadable zero-fills).
+    pub bytes_written: u64,
+    /// Unreadable bytes zero-filled in the image.
+    pub bytes_unreadable: u64,
+    /// Coalesced unreadable extents.
+    pub bad_ranges: Vec<Extent>,
+    /// `true` when zero `Pending` ranges remain.
+    pub completed: bool,
+    /// `true` if stopped early via cancellation.
+    pub cancelled: bool,
+}
+
+/// Kind of preview payload generated for a candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PreviewKind {
+    /// Resized PNG thumbnail (max 320×320).
+    ImageThumbnailPng,
+    /// UTF-8 printable text or metadata snippet.
+    TextSnippet,
+    /// Formatted hexadecimal + ASCII dump.
+    HexDump,
+    /// Candidate could not be previewed (e.g. empty or unreadable).
+    Unsupported,
+}
+
+/// Preview payload returned by [`crate::preview_candidate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewPayload {
+    /// Candidate ID previewed.
+    pub candidate_id: u64,
+    /// Preview representation kind.
+    pub kind: PreviewKind,
+    /// Raw bytes (PNG bytes for `ImageThumbnailPng`, raw sample otherwise).
+    pub data: Vec<u8>,
+    /// Formatted text for `TextSnippet` or `HexDump`.
+    pub text: Option<String>,
+    /// Thumbnail width when `kind == ImageThumbnailPng`.
+    pub width: Option<u32>,
+    /// Thumbnail height when `kind == ImageThumbnailPng`.
+    pub height: Option<u32>,
+    /// `true` if the candidate exceeded the preview byte cap and was truncated.
+    pub truncated: bool,
+    /// Optional informational note.
+    pub note: Option<String>,
+}
+
+/// Per-item outcome of restoring Trash/Snapshot items or exporting carved candidates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryExportItemResult {
+    /// Optional candidate ID (for Tier 3/4 exports).
+    pub candidate_id: Option<u64>,
+    /// Item label or filename.
+    pub label: String,
+    /// Description of the source (trash path, snapshot relative path, or offset).
+    pub source_desc: String,
+    /// Destination path written (or planned in `dry_run`).
+    pub destination: Option<PathBuf>,
+    /// Bytes written (or planned in `dry_run`).
+    pub bytes_written: u64,
+    /// `true` if skipped due to `ConflictPolicy::Skip`.
+    pub skipped: bool,
+    /// `true` if executed in dry-run mode.
+    pub dry_run: bool,
+    /// Error message if this specific item failed.
+    pub error: Option<String>,
+}
+
+/// Aggregate summary of a restore or export operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryExportSummary {
+    /// Number of items requested.
+    pub total_requested: usize,
+    /// Number of items restored/exported (or validated in `dry_run`).
+    pub succeeded: usize,
+    /// Number of items skipped by conflict policy.
+    pub skipped: usize,
+    /// Number of items that failed.
+    pub failed: usize,
+    /// Total bytes written (or planned in `dry_run`).
+    pub bytes_written: u64,
+    /// Whether this was a dry-run preview without filesystem writes.
+    pub dry_run: bool,
+    /// Individual item outcomes.
+    pub items: Vec<RecoveryExportItemResult>,
+}

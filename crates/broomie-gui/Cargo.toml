@@ -4,33 +4,63 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+authors = ["Broomie Contributors"]
 publish = false
 description = "Native GPU desktop UI for broomie built with anomalyco/rune"
 
 [lints]
 workspace = true
 
+[[bin]]
+name = "broomie-gui"
+path = "src/main.rs"
+
 [features]
 default = ["rune-ui"]
-rune-ui = ["dep:rune", "dep:zeroize"]
+rune-ui = ["dep:rune", "dep:rune-kit", "dep:zeroize", "dep:image"]
 
 [dependencies]
 broomie-core = { workspace = true }
+broomie-i18n = { workspace = true }
 chrono = { workspace = true }
+image = { workspace = true, optional = true }
 rune = { workspace = true, features = [
   "accessibility",
   "embedded-fonts",
   "png",
+  "svg",
+  "native-file-dialog",
 ], optional = true }
+rune-kit = { workspace = true, optional = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 zeroize = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rune = { workspace = true, features = ["x11"], optional = true }
+rune = { workspace = true, features = [
+  "x11",
+  "dbus",
+  "wayland-csd-title",
+], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rune = { workspace = true, features = ["metal-backend"], optional = true }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[package.metadata.dist]
+dist = true
+
+[package.metadata.wix]
+upgrade-guid = "8F3E4B2A-7C19-4D8E-9A5B-1C2D3E4F5A6B"
+path-guid = "3A7C9E1D-4B82-4F6A-B2D1-9E8C7A6B5D4F"
+license = false
+eula = false

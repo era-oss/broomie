@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="55%" stop-color="#0F2942"/>
+      <stop offset="100%" stop-color="#0D3B4C"/>
+    </linearGradient>
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0.25"/>
+    </linearGradient>
+    <linearGradient id="handleGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="collarGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5EEAD4"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="bristleGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FCD34D"/>
+      <stop offset="60%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="sparkleGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A5F3FC"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded squircle base -->
+  <rect x="24" y="24" width="464" height="464" rx="108" ry="108" fill="url(#bgGrad)" stroke="url(#rimGrad)" stroke-width="8"/>
+
+  <!-- Subtle sweep arc accent -->
+  <path d="M 102 390 C 175 428, 286 426, 368 386" fill="none" stroke="#38BDF8" stroke-opacity="0.28" stroke-width="14" stroke-linecap="round"/>
+
+  <!-- Broom handle (diagonal top-right to center) -->
+  <path d="M 382 104 C 392 114, 392 130, 382 140 L 266 256 L 234 224 L 346 104 C 356 94, 372 94, 382 104 Z" fill="url(#handleGrad)"/>
+
+  <!-- Collar / ferrule binding bristles -->
+  <path d="M 224 214 L 276 266 L 252 290 L 200 238 Z" fill="url(#collarGrad)"/>
+
+  <!-- Flared broom bristles -->
+  <path d="M 200 242 L 250 292 C 232 332, 206 368, 174 396 C 154 396, 138 388, 124 374 C 110 360, 102 342, 104 322 C 132 290, 164 262, 200 242 Z" fill="url(#bristleGrad)"/>
+
+  <!-- Crisp bristle separation grooves for 16px legibility -->
+  <path d="M 208 272 L 136 356" fill="none" stroke="#0F2942" stroke-width="10" stroke-linecap="round"/>
+  <path d="M 226 288 L 160 378" fill="none" stroke="#0F2942" stroke-width="10" stroke-linecap="round"/>
+
+  <!-- Primary 4-point sparkle (top-left) -->
+  <path d="M 142 112 L 154 146 L 188 158 L 154 170 L 142 204 L 130 170 L 96 158 L 130 146 Z" fill="url(#sparkleGrad)"/>
+
+  <!-- Secondary 4-point sparkle (bottom-right) -->
+  <path d="M 372 284 L 380 308 L 404 316 L 380 324 L 372 348 L 364 324 L 340 316 L 364 308 Z" fill="#FEF08A"/>
+
+  <!-- Small dot accent -->
+  <circle cx="212" cy="128" r="10" fill="#67E8F9" fill-opacity="0.85"/>
+</svg>

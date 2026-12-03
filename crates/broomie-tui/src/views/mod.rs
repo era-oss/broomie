@@ -6,4 +6,6 @@ pub mod disk;
 pub mod junk_radar;
 pub mod logs;
 pub mod monitor;
+pub mod recovery;
 pub mod tools;
+pub mod update;

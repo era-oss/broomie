@@ -10,6 +10,7 @@ use broomie_core::monitor::{
     ResourceSnapshot, SentinelStatus, SystemHealthScore, compute_health_score_with_hardware,
 };
 use broomie_core::platform::PlatformProfile;
+use broomie_core::recovery::{AuditUndoSession, SnapshotInfo, TrashItem};
 use broomie_core::storage::SentinelEventRecord;
 use broomie_core::{
     AutoStartStatus, BroomieError, CoreBackend, CoreCommand, CoreEvent, OptimizationReport,
@@ -32,6 +33,8 @@ pub const TOOL_SCAN_OPTIMIZATIONS: &str = "scan_optimizations";
 pub const TOOL_SMART_CARE: &str = "broomie_smart_care";
 pub const TOOL_SCAN_MEDIA_DUPLICATES: &str = "scan_media_duplicates";
 pub const TOOL_SCAN_BROKEN_FILES: &str = "scan_broken_files";
+pub const TOOL_LIST_TRASH: &str = "broomie_list_trash";
+pub const TOOL_LIST_SNAPSHOTS: &str = "broomie_list_snapshots";
 
 const DEFAULT_MIN_SIZE_MB: u64 = 100;
 const DEFAULT_TOP_FILES: usize = 25;
@@ -41,7 +44,7 @@ const DEFAULT_MAX_HAMMING_DISTANCE: u32 = 6;
 const MAX_HAMMING_DISTANCE: i64 = 16;
 const DEFAULT_SENTINEL_EVENTS_LIMIT: usize = 10;
 
-/// Returns the 9 read-only MCP tool descriptors for `tools/list`.
+/// Returns the 11 strictly read-only MCP tool descriptors for `tools/list`.
 pub fn list_tools() -> Vec<ToolDefinition> {
     let ro = ToolAnnotations::read_only();
     vec![
@@ -195,6 +198,26 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_LIST_TRASH.to_string(),
+            description: "Strictly read-only listing of OS Trash / Recycle Bin entries and Broomie audit-log undoable sessions (never restores or modifies files; guide users to `broomie recover undo` or GUI).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_LIST_SNAPSHOTS.to_string(),
+            description: "Strictly read-only listing of available point-in-time CoW/shadow snapshots (Btrfs/ZFS/APFS/VSS). Never mounts, browses raw devices, or restores files.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
             annotations: ro,
         },
     ]
@@ -245,8 +268,10 @@ pub(crate) async fn call_tool_rpc_cancellable(
             handle_scan_media_duplicates(arguments, backend, cancel).await
         }
         TOOL_SCAN_BROKEN_FILES => handle_scan_broken_files(arguments, backend, cancel).await,
+        TOOL_LIST_TRASH => handle_list_trash(arguments, backend, cancel).await,
+        TOOL_LIST_SNAPSHOTS => handle_list_snapshots(arguments, backend, cancel).await,
         other => Ok(CallToolResult::err_message(format!(
-            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}, {TOOL_SMART_CARE}, {TOOL_SCAN_MEDIA_DUPLICATES}, {TOOL_SCAN_BROKEN_FILES}."
+            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}, {TOOL_SMART_CARE}, {TOOL_SCAN_MEDIA_DUPLICATES}, {TOOL_SCAN_BROKEN_FILES}, {TOOL_LIST_TRASH}, {TOOL_LIST_SNAPSHOTS}."
         ))),
     }
 }
@@ -555,6 +580,7 @@ async fn handle_scan_junk(
             filter: None,
             idle_days_override: None,
             include_recent_projects: false,
+            sweep_days: None,
         },
         cancel,
     )
@@ -988,6 +1014,68 @@ async fn handle_scan_broken_files(
         .ok_or(McpError::MissingEvent("BrokenFilesReady"))?;
 
     Ok(CallToolResult::ok_json(&report)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+#[derive(Debug, Serialize)]
+struct ListTrashOutput {
+    sessions: Vec<AuditUndoSession>,
+    items: Vec<TrashItem>,
+}
+
+async fn handle_list_trash(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let _: EmptyArgs = serde_json::from_value(Value::Object(arguments)).map_err(|err| {
+        McpError::InvalidParams(format!("Invalid arguments for {TOOL_LIST_TRASH}: {err}"))
+    })?;
+
+    let events = run_command(backend, CoreCommand::ScanTrashAndAuditUndo, cancel).await?;
+    let (sessions, items) = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::TrashUndoReady { sessions, items } => Some((sessions, items)),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("TrashUndoReady"))?;
+
+    Ok(CallToolResult::ok_json(&ListTrashOutput {
+        sessions,
+        items,
+    })?)
+}
+
+#[derive(Debug, Serialize)]
+struct ListSnapshotsOutput {
+    snapshots: Vec<SnapshotInfo>,
+}
+
+async fn handle_list_snapshots(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let _: EmptyArgs = serde_json::from_value(Value::Object(arguments)).map_err(|err| {
+        McpError::InvalidParams(format!(
+            "Invalid arguments for {TOOL_LIST_SNAPSHOTS}: {err}"
+        ))
+    })?;
+
+    let events = run_command(backend, CoreCommand::ListSnapshots, cancel).await?;
+    let snapshots = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SnapshotsReady(snapshots) => Some(snapshots),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("SnapshotsReady"))?;
+
+    Ok(CallToolResult::ok_json(&ListSnapshotsOutput { snapshots })?)
 }
 
 #[cfg(test)]

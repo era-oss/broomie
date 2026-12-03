@@ -11,8 +11,8 @@ use broomie_core::{
 };
 use broomie_tui::{
     Action, AppState, ConfirmAction, ConfirmModal, DiskSubView, ElevationModal, ElevationTarget,
-    FocusPane, LayoutTier, RadarSubView, StatusLevel, TabId, ThemePalette, ToolsSubView, TuiEffect,
-    map_key_event, render_app,
+    FocusPane, LayoutTier, RadarSubView, RecoverySubView, StatusLevel, TabId, ThemePalette,
+    ToolsSubView, TuiEffect, map_key_event, render_app,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
@@ -51,6 +51,8 @@ const FORBIDDEN_DEBUG_STRINGS: &[&str] = &[
     "BackendMode::",
     "BackendRuntimeInfo",
     "Daemon {",
+    "StandaloneBinary",
+    "PackagedBundle",
 ];
 
 fn buffer_to_string(buf: &Buffer) -> String {
@@ -121,6 +123,7 @@ async fn populated_state_with(backend: Arc<dyn CoreBackend>) -> (Arc<dyn CoreBac
             filter: None,
             idle_days_override: None,
             include_recent_projects: true,
+            sweep_days: None,
         },
         CoreCommand::ScanAgents,
         CoreCommand::ScanDisk {
@@ -161,6 +164,11 @@ async fn populated_state_with(backend: Arc<dyn CoreBackend>) -> (Arc<dyn CoreBac
         CoreCommand::GetAutoStartStatus,
         CoreCommand::ScanOptimizations,
         CoreCommand::ListDiagnosticLogs { limit: 50 },
+        CoreCommand::CheckUpdate {
+            repo: broomie_core::DEFAULT_UPDATE_REPO.to_string(),
+            target_package: broomie_core::UpdatePackage::Cli,
+            force: false,
+        },
     ];
     for cmd in cmds {
         dispatch_into_state(&backend, &mut state, cmd)
@@ -173,8 +181,9 @@ async fn populated_state_with(backend: Arc<dyn CoreBackend>) -> (Arc<dyn CoreBac
 fn assert_chrome_geometry(state: &AppState, width: u16) {
     assert_eq!(
         state.tab_bar_areas.len(),
-        9,
-        "all 9 tabs must have hit areas at width={width}"
+        TabId::ALL.len(),
+        "all {} tabs must have hit areas at width={width}",
+        TabId::ALL.len()
     );
     if width >= 120 {
         assert_eq!(state.last_layout_tier, LayoutTier::Wide);
@@ -318,6 +327,22 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             );
                         }
                     }
+                    TabId::Recovery => {
+                        for sub in [
+                            RecoverySubView::TrashUndo,
+                            RecoverySubView::Snapshots,
+                            RecoverySubView::DeepScan,
+                            RecoverySubView::SessionsImaging,
+                        ] {
+                            empty_state.recovery_subview = sub;
+                            let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
+                            assert_chrome_geometry(&empty_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("empty {tab:?}/{sub:?} {lang:?} {w}x{h}"),
+                            );
+                        }
+                    }
                     _ => {
                         let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
                         assert_chrome_geometry(&empty_state, w);
@@ -393,6 +418,22 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             ToolsSubView::Settings,
                         ] {
                             pop_state.tools_subview = sub;
+                            let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
+                            assert_chrome_geometry(&pop_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("pop {tab:?}/{sub:?} {lang:?} {w}x{h}"),
+                            );
+                        }
+                    }
+                    TabId::Recovery => {
+                        for sub in [
+                            RecoverySubView::TrashUndo,
+                            RecoverySubView::Snapshots,
+                            RecoverySubView::DeepScan,
+                            RecoverySubView::SessionsImaging,
+                        ] {
+                            pop_state.recovery_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
                             assert_chrome_geometry(&pop_state, w);
                             assert_no_debug_leaks(
@@ -860,6 +901,19 @@ async fn wave3_visual_compact_monitor_hw_net_and_vi_localization_matrix() {
     let (_b_log, txt_log) = draw_to_string(&mut state, 140, 40);
     assert!(txt_log.contains("Mức") && txt_log.contains("Thông báo"));
     assert_no_debug_leaks(&txt_log, "VI Logs");
+
+    state.active_tab = TabId::Update;
+    let (_b_upd_vi_80, txt_upd_vi_80) = draw_to_string(&mut state, 80, 24);
+    assert_chrome_geometry(&state, 80);
+    assert!(txt_upd_vi_80.contains("Cập nhật phần mềm"));
+    assert_no_debug_leaks(&txt_upd_vi_80, "VI Update 80x24");
+
+    state.language = Language::En;
+    let (_b_upd_en_80, txt_upd_en_80) = draw_to_string(&mut state, 80, 24);
+    assert_chrome_geometry(&state, 80);
+    assert!(txt_upd_en_80.contains("Software Updates"));
+    assert_no_debug_leaks(&txt_upd_en_80, "EN Update 80x24");
+    state.language = Language::Vi;
 
     state.active_tab = TabId::Disk;
     state.disk_subview = DiskSubView::Duplicates;

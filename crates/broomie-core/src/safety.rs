@@ -300,6 +300,95 @@ impl SafetyGuard {
         Ok(())
     }
 
+    /// Validates a recovery restore, export, or disk-image destination path (which may not exist
+    /// yet on disk), rejecting traversal, non-absolute paths, protected OS/home/credential/`.git`/`.env`
+    /// paths, and symlink escapes into protected prefixes.
+    pub fn validate_recovery_target(&self, target: &Path) -> Result<PathBuf, SafetyError> {
+        if target.as_os_str().is_empty() || target.to_string_lossy().contains('\0') {
+            return Err(SafetyError::InvalidPath {
+                path: target.to_path_buf(),
+                reason: "recovery target path is empty or contains null bytes".to_string(),
+            });
+        }
+        if target
+            .components()
+            .any(|comp| matches!(comp, Component::ParentDir))
+        {
+            return Err(SafetyError::InvalidPath {
+                path: target.to_path_buf(),
+                reason: "parent traversal '..' is not permitted in recovery targets".to_string(),
+            });
+        }
+
+        let lex = lexical_normalize(target);
+        if !lex.is_absolute() {
+            return Err(SafetyError::InvalidPath {
+                path: target.to_path_buf(),
+                reason: "recovery target must be an absolute path".to_string(),
+            });
+        }
+
+        if self.is_protected_path(&lex) {
+            return Err(SafetyError::ProtectedPath {
+                path: target.to_path_buf(),
+                reason: "matches protected OS, home, credential, .git, or .env path".to_string(),
+            });
+        }
+
+        let mut cursor = lex.as_path();
+        loop {
+            if let Ok(meta) = std::fs::symlink_metadata(cursor)
+                && meta.file_type().is_symlink()
+            {
+                let resolved = resolve_symlink_target(cursor)?;
+                if self.is_protected_path(&resolved) {
+                    return Err(SafetyError::ProtectedPath {
+                        path: resolved,
+                        reason: "symlink resolves into a protected path".to_string(),
+                    });
+                }
+            }
+            match cursor.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() && parent != cursor => {
+                    cursor = parent;
+                }
+                _ => break,
+            }
+        }
+
+        let resolved = canonicalize_with_existing_prefix(&lex);
+        if self.is_protected_path(&resolved) {
+            return Err(SafetyError::ProtectedPath {
+                path: resolved,
+                reason: "path resolves into a protected path".to_string(),
+            });
+        }
+
+        Ok(lex)
+    }
+
+    /// Returns forbidden prefix paths derived from this guard's protected OS and credential roots
+    /// (excluding `home_dir` itself so subdirectories like `~/Recovered` remain permitted).
+    pub fn recovery_forbidden_prefixes(&self) -> Vec<PathBuf> {
+        let mut prefixes = self.prefix_protected.clone();
+        for extra_cred in [".kube", ".docker"] {
+            let p = self.home_dir.join(extra_cred);
+            if !prefixes.contains(&p) {
+                prefixes.push(p);
+            }
+        }
+        #[cfg(windows)]
+        {
+            for win in &self.win_prefix_protected {
+                let p = PathBuf::from(win);
+                if !prefixes.contains(&p) {
+                    prefixes.push(p);
+                }
+            }
+        }
+        prefixes
+    }
+
     /// Verifies no active process is using `item` unless `allow_active` is `true`.
     ///
     /// Uses tri-state process probing: if `inspector.list_processes()` fails/is inconclusive for an
@@ -1882,6 +1971,102 @@ impl CleanBatchAcc {
             outcomes: self.outcomes,
         }
     }
+}
+
+fn format_bytes_ledger(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut val = bytes as f64;
+    let mut idx = 0;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    format!("{val:.1} {}", UNITS[idx])
+}
+
+/// Writes a human-readable Broomie Clean Ledger report to `report_path`, creating parent
+/// directories if needed.
+pub fn write_clean_report_ledger(
+    report_path: &Path,
+    summary: &CleanSummary,
+    selected_items: &[CleanItem],
+) -> Result<(), BroomieError> {
+    use std::collections::{HashMap, HashSet};
+    use std::fmt::Write as _;
+
+    if let Some(parent) = report_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut risk_by_pair: HashMap<(&str, &Path), RiskLevel> = HashMap::new();
+    let mut risk_by_id: HashMap<&str, RiskLevel> = HashMap::new();
+    for item in selected_items {
+        risk_by_pair.insert((item.id.as_str(), item.path.as_path()), item.risk);
+        risk_by_id.insert(item.id.as_str(), item.risk);
+    }
+
+    let mut seen: HashSet<(String, PathBuf)> = HashSet::new();
+    let mut rows = Vec::new();
+    for outcome in &summary.outcomes {
+        let key = (outcome.item_id.clone(), outcome.path.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        let risk = risk_by_pair
+            .get(&(outcome.item_id.as_str(), outcome.path.as_path()))
+            .or_else(|| risk_by_id.get(outcome.item_id.as_str()))
+            .map(|r| format!("{r:?}"))
+            .unwrap_or_else(|| "Unknown".to_string());
+        rows.push((outcome, risk));
+    }
+
+    let mut buf = String::new();
+    let fmt_err = |e: std::fmt::Error| BroomieError::Other(format!("ledger format error: {e}"));
+    writeln!(buf, "Broomie Clean Ledger").map_err(fmt_err)?;
+    writeln!(buf, "Session: {}", summary.session_id).map_err(fmt_err)?;
+    writeln!(buf, "Mode: {:?}", summary.mode).map_err(fmt_err)?;
+    writeln!(
+        buf,
+        "Items: {} | Total Size: {} | Succeeded: {} | Skipped: {} | Failed: {}",
+        rows.len(),
+        format_bytes_ledger(summary.freed_bytes),
+        summary.succeeded_count,
+        summary.skipped_count,
+        summary.failed_count
+    )
+    .map_err(fmt_err)?;
+    writeln!(buf).map_err(fmt_err)?;
+
+    if rows.is_empty() {
+        writeln!(buf, "(no items selected)").map_err(fmt_err)?;
+    } else {
+        writeln!(
+            buf,
+            "{:<36} {:>10} {:<8} {:<10} PATH",
+            "ID", "SIZE", "RISK", "OUTCOME"
+        )
+        .map_err(fmt_err)?;
+        for (o, risk) in rows {
+            writeln!(
+                buf,
+                "{:<36} {:>10} {:<8} {:<10} {}",
+                o.item_id,
+                format_bytes_ledger(o.size_bytes),
+                risk,
+                o.outcome,
+                o.path.display()
+            )
+            .map_err(fmt_err)?;
+        }
+    }
+
+    std::fs::write(report_path, buf)?;
+    Ok(())
 }
 
 #[cfg(test)]

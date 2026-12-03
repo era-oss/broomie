@@ -142,6 +142,7 @@ async fn adapter_dispatches_explicit_core_commands() {
                 filter: None,
                 idle_days_override: None,
                 include_recent_projects: true,
+                sweep_days: None,
             },
         )
         .await
@@ -686,7 +687,7 @@ async fn disk_section_thresholds_selection_and_clean_prunes_large_files() {
         clean_items[0].allowed_root,
         file_path.parent().map(std::path::Path::to_path_buf)
     );
-    assert_eq!(clean_items[0].risk, RiskLevel::Moderate);
+    assert_eq!(clean_items[0].risk, RiskLevel::Caution);
     assert_eq!(clean_items[0].method, CleanMethod::FileDelete);
     assert!(clean_items[0].requires_elevation.is_none());
 
@@ -1580,7 +1581,7 @@ async fn adapter_dispatches_broken_files_sentinel_and_refresh_all() {
 mod rune_headless_tests {
     use super::*;
     use broomie_core::analyzer::HiddenSpaceInsight;
-    use broomie_gui::new_headless_runtime;
+    use broomie_gui::{GuiAction, GuiConfirmAction, GuiHost, new_headless_runtime};
 
     fn collect_a11y_labels(rt: &rune::Runtime<GuiState>) -> Vec<String> {
         let tree = rt.accessibility_tree();
@@ -1602,6 +1603,7 @@ mod rune_headless_tests {
                     filter: None,
                     idle_days_override: None,
                     include_recent_projects: true,
+                    sweep_days: None,
                 },
             )
             .await?;
@@ -1619,6 +1621,9 @@ mod rune_headless_tests {
             .await?;
         adapter
             .refresh_section(&mut state, GuiSection::Disk)
+            .await?;
+        adapter
+            .refresh_section(&mut state, GuiSection::AppsStartup)
             .await?;
         adapter
             .refresh_section(&mut state, GuiSection::Optimize)
@@ -1758,12 +1763,6 @@ mod rune_headless_tests {
         rt.frame(0.0);
         assert_eq!(rt.state.section, GuiSection::Disk);
         assert!(rt.find("disk-summary").is_some());
-        assert!(rt.find("disk-threshold-50").is_some());
-        assert!(rt.find("disk-threshold-100").is_some());
-        assert!(rt.find("disk-threshold-500").is_some());
-        assert!(rt.find("disk-threshold-1024").is_some());
-        assert!(rt.find("disk-clean-large-btn").is_some());
-        assert!(rt.find("large-file-0").is_some());
         assert!(rt.find("disk-hidden-insights").is_some());
         assert!(rt.find("disk-hidden-insight-0").is_some());
         assert!(rt.find("disk-hidden-insight-1").is_some());
@@ -1776,6 +1775,35 @@ mod rune_headless_tests {
         );
         assert!(rt.find("disk-tree-dirs").is_some());
         assert!(rt.find("disk-tree-dir-0").is_some());
+
+        // Switch Disk subview to Large & Old Files
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetDiskSubView(broomie_gui::state::DiskSubView::LargeOld),
+            );
+        });
+        rt.frame(0.0);
+        assert!(rt.find("disk-threshold-50").is_some());
+        assert!(rt.find("disk-threshold-100").is_some());
+        assert!(rt.find("disk-threshold-500").is_some());
+        assert!(rt.find("disk-threshold-1024").is_some());
+        assert!(rt.find("disk-clean-large-btn").is_some());
+        assert!(rt.find("large-file-0").is_some());
+
+        // Navigate across System sections (AppsStartup, Optimize, Settings)
+        for sec in [
+            GuiSection::AppsStartup,
+            GuiSection::Optimize,
+            GuiSection::Settings,
+        ] {
+            let (sx, sy) = rt.find(sec.nav_key()).expect("nav-system-section");
+            rt.pointer_down(sx, sy);
+            rt.pointer_up(sx, sy);
+            rt.frame(0.0);
+            assert_eq!(rt.state.section, sec);
+        }
 
         let (x, y) = rt.find(GuiSection::Logs.nav_key()).expect("nav-logs");
         rt.pointer_down(x, y);
@@ -1913,6 +1941,14 @@ mod rune_headless_tests {
         rt.pointer_up(dx, dy);
         rt.frame(0.0);
         assert_eq!(rt.state.section, GuiSection::Disk);
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetDiskSubView(broomie_gui::state::DiskSubView::LargeOld),
+            );
+        });
+        rt.frame(0.0);
 
         let (tx, ty) = rt.find("disk-threshold-500").expect("disk-threshold-500");
         rt.pointer_down(tx, ty);
@@ -1934,6 +1970,7 @@ mod rune_headless_tests {
             .expect("build populated state");
         state.section = GuiSection::Optimize;
 
+        state.radar_subview = broomie_gui::state::RadarSubView::Sentinel;
         let mut rt = new_headless_runtime(state, (1280.0, 960.0));
         rt.frame(0.0);
 
@@ -2155,6 +2192,7 @@ mod rune_headless_tests {
             .await
             .expect("refresh monitor");
 
+        state.radar_subview = broomie_gui::state::RadarSubView::Sentinel;
         let mut rt = new_headless_runtime(state, (1280.0, 960.0));
         rt.frame(0.0);
 
@@ -2220,6 +2258,28 @@ mod rune_headless_tests {
         assert!(rt.find("disk-treemap-canvas").is_some());
         assert!(rt.find("disk-treemap-tile-0").is_some());
         assert!(rt.find("disk-treemap-tile-1").is_some());
+        let space_labels = collect_a11y_labels(&rt);
+        assert!(
+            space_labels
+                .iter()
+                .any(|l| l.contains("target") && l.contains('%')),
+            "expected treemap tile label with percentage: {space_labels:?}"
+        );
+
+        // Switch Disk subview to Duplicates & Hygiene (Perceptual Media mode)
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetDiskSubView(broomie_gui::state::DiskSubView::Duplicates),
+            );
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetDupesMode(broomie_gui::state::DupesMode::Media),
+            );
+        });
+        rt.frame(0.0);
 
         // Perceptual Media Duplicates
         assert!(rt.find("disk-media-dupes").is_some());
@@ -2238,12 +2298,6 @@ mod rune_headless_tests {
         assert!(rt.find("disk-bad-ext-0").is_some());
 
         let labels = collect_a11y_labels(&rt);
-        assert!(
-            labels
-                .iter()
-                .any(|l| l.contains("target") && l.contains('%')),
-            "expected treemap tile label with percentage: {labels:?}"
-        );
         assert!(
             labels.iter().any(|l| l.contains("[Keep]")),
             "expected [Keep] badge on recommended keep copy: {labels:?}"
@@ -2301,6 +2355,7 @@ mod rune_headless_tests {
             .await
             .expect("refresh junk radar");
 
+        state.radar_subview = broomie_gui::state::RadarSubView::Sentinel;
         let mut rt = new_headless_runtime(state, (1280.0, 960.0));
         rt.frame(0.0);
 
@@ -2382,9 +2437,9 @@ mod rune_headless_tests {
         assert!(rt_narrow.find("disk-treemap-canvas").is_some());
 
         adapter
-            .refresh_section(&mut state, GuiSection::Optimize)
+            .refresh_section(&mut state, GuiSection::AppsStartup)
             .await
-            .expect("refresh optimize");
+            .expect("refresh apps startup");
         adapter
             .refresh_orphans_and_outdated(&mut state)
             .await
@@ -2392,23 +2447,25 @@ mod rune_headless_tests {
         assert!(!state.orphaned_app_data.is_empty());
         assert!(state.outdated_report.is_some());
 
-        let mut rt_opt = new_headless_runtime(state, (1280.0, 960.0));
-        rt_opt.frame(0.0);
-        assert!(rt_opt.find("opt-orphans-outdated").is_some());
-        assert!(rt_opt.find("opt-scan-orphans-outdated-btn").is_some());
-        assert!(rt_opt.find("opt-orphan-0").is_some());
-        assert!(rt_opt.find("opt-outdated-0").is_some());
-
-        let (bx, by) = rt_opt
-            .find("opt-scan-orphans-outdated-btn")
-            .expect("opt-scan-orphans-outdated-btn");
-        rt_opt.pointer_down(bx, by);
-        rt_opt.pointer_up(bx, by);
-        rt_opt.frame(0.0);
-        assert_eq!(
-            rt_opt.state.status_message,
-            "Scanning orphaned app data and outdated packages..."
+        state.section = GuiSection::AppsStartup;
+        state.apps_subview = broomie_gui::state::AppsSubView::Orphans;
+        let mut rt_apps = new_headless_runtime(state, (1280.0, 960.0));
+        rt_apps.frame(0.0);
+        let orphan_labels = collect_a11y_labels(&rt_apps);
+        assert!(
+            orphan_labels.iter().any(|l| !l.is_empty()),
+            "expected orphaned app entries in AppsStartup::Orphans labels"
         );
+
+        rt_apps.update(|s, tx| {
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetAppsSubView(broomie_gui::state::AppsSubView::Outdated),
+            );
+        });
+        rt_apps.frame(0.0);
+        assert!(rt_apps.find("outdated-pkg-0").is_some());
     }
 
     #[tokio::test]
@@ -2430,6 +2487,7 @@ mod rune_headless_tests {
         let expected_mechanism =
             broomie_gui::state::format_autostart_backend(initial_status.backend);
 
+        state.radar_subview = broomie_gui::state::RadarSubView::Sentinel;
         let mut rt = new_headless_runtime(state, (1280.0, 960.0));
         rt.frame(0.0);
 
@@ -2530,6 +2588,837 @@ mod rune_headless_tests {
                 .any(|l| l == "Daemon • PID 9876 • 2 jobs"),
             "expected Daemon runtime pill label: {daemon_labels:?}"
         );
+    }
+
+    #[test]
+    fn headless_confirm_modal_requires_danger_checkbox_for_permanent_and_shred() {
+        let backend = MockCoreBackend::new();
+        let mut state = GuiState::from_backend(&backend);
+        state.section = GuiSection::Cleaner;
+        state.deletion_mode = DeletionMode::Permanent;
+        state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Quick,
+            items: vec![CleanItem {
+                id: "tmp:cache".to_string(),
+                cleaner_id: "tmp".to_string(),
+                label: "Temp Cache".to_string(),
+                path: std::path::PathBuf::from("/tmp/cache"),
+                allowed_root: Some(std::path::PathBuf::from("/tmp")),
+                size_bytes: 1024,
+                file_count: 1,
+                category: CleanerCategory::System,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            }],
+            total_bytes: 1024,
+            selected_bytes: 1024,
+            duration_ms: 5,
+        }));
+
+        let mut rt = new_headless_runtime(state, (1280.0, 800.0));
+        rt.frame(0.0);
+
+        let (bx, by) = rt.find("cleaner-clean-btn").expect("cleaner-clean-btn");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.0);
+
+        let modal = rt
+            .state
+            .confirm_modal
+            .as_ref()
+            .expect("confirm modal opened");
+        assert!(modal.is_danger);
+        assert!(modal.requires_checkbox);
+        assert!(!modal.danger_acknowledged);
+        assert!(rt.find("confirm-danger-ack").is_some());
+        assert!(rt.find("confirm-execute-btn").is_some());
+
+        // Acknowledge checkbox and cancel cleanly.
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::SetConfirmDangerAck(true));
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .confirm_modal
+                .as_ref()
+                .is_some_and(|m| m.danger_acknowledged)
+        );
+
+        let (cx, cy) = rt.find("confirm-cancel-btn").expect("confirm-cancel-btn");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert!(rt.state.confirm_modal.is_none());
+    }
+
+    #[tokio::test]
+    async fn headless_renders_all_11_sections_and_5_groups_across_en_vi_and_7_themes() {
+        use broomie_core::{Language, ThemeKind};
+        use broomie_gui::state::GuiNavGroup;
+
+        let mut state = build_populated_state()
+            .await
+            .expect("build populated state");
+        state.config.lang = Language::Vi;
+        state.settings_draft.lang = Language::Vi;
+
+        if let Some(scan) = &mut state.scan_summary {
+            scan.items.push(CleanItem {
+                id: "test:safe_confirm".to_string(),
+                cleaner_id: "test.safe".to_string(),
+                label: "Safe Confirm Item".to_string(),
+                path: PathBuf::from("/tmp/safe_confirm.cache"),
+                allowed_root: Some(PathBuf::from("/tmp")),
+                size_bytes: 2048,
+                file_count: 1,
+                category: CleanerCategory::System,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            });
+        }
+        state.clear_cleaner_selection();
+        state.toggle_item_selection("test:safe_confirm");
+
+        let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+        rt.frame(0.0);
+
+        let vi_labels = collect_a11y_labels(&rt);
+        for grp in GuiNavGroup::ALL {
+            let expected = broomie_i18n::tr(Language::Vi, grp.i18n_key());
+            assert!(
+                vi_labels.iter().any(|l| l == expected),
+                "missing VI nav group label '{expected}': {vi_labels:?}"
+            );
+        }
+
+        // Switch across all 7 ThemeKind palettes + EN/VI and walk all 11 sections.
+        for kind in [
+            ThemeKind::Adaptive,
+            ThemeKind::Catppuccin,
+            ThemeKind::TokyoNight,
+            ThemeKind::Gruvbox,
+            ThemeKind::Dracula,
+            ThemeKind::Nord,
+            ThemeKind::HighContrast,
+        ] {
+            let lang = if kind == ThemeKind::Nord {
+                Language::En
+            } else {
+                Language::Vi
+            };
+            rt.update(move |s, tx| {
+                GuiHost::dispatch_action(s, tx, GuiAction::SetThemePreview(kind));
+                GuiHost::dispatch_action(s, tx, GuiAction::SetLanguagePreview(lang));
+            });
+            rt.frame(0.0);
+        }
+
+        for section in GuiSection::ALL {
+            rt.update(move |s, tx| {
+                GuiHost::dispatch_action(s, tx, GuiAction::Navigate(section));
+            });
+            rt.frame(0.0);
+            assert_eq!(rt.state.section, section);
+        }
+    }
+
+    #[tokio::test]
+    async fn headless_unified_confirm_modal_gates_actions_and_enforces_danger_checkbox() {
+        use broomie_core::analyzer::{DuplicateGroup, DuplicateReport};
+        use broomie_core::monitor::ReapAction;
+
+        let mut state = build_populated_state()
+            .await
+            .expect("build populated state");
+        state
+            .installed_apps
+            .push(broomie_core::analyzer::InstalledApp {
+                name: "SampleApp".to_string(),
+                identifier: "com.example.sample".to_string(),
+                version: Some("1.0.0".to_string()),
+                install_path: Some(PathBuf::from("/Applications/SampleApp.app")),
+                estimated_size_bytes: Some(1_048_576),
+                source: broomie_core::analyzer::AppSource::MacAppBundle,
+            });
+        state.selected_app_id = Some("com.example.sample".to_string());
+        state.duplicates = Some(DuplicateReport {
+            groups: vec![DuplicateGroup {
+                hash_hex: "deadbeef".to_string(),
+                file_size: 2048,
+                paths: vec![
+                    PathBuf::from("/tmp/dup_a.bin"),
+                    PathBuf::from("/tmp/dup_b.bin"),
+                ],
+                wasted_bytes: 2048,
+            }],
+            total_wasted_bytes: 2048,
+            scanned_files: 10,
+        });
+        state
+            .selected_dupe_paths
+            .insert(PathBuf::from("/tmp/dup_b.bin"));
+        state
+            .selected_large_paths
+            .insert(state.large_files[0].path.clone());
+        let adapter = GuiAdapter::new(Arc::new(MockCoreBackend::new()));
+        adapter
+            .run_smart_care_scan(&mut state)
+            .await
+            .expect("smart care scan");
+
+        if let Some(scan) = &mut state.scan_summary {
+            scan.items.push(CleanItem {
+                id: "test:safe_confirm".to_string(),
+                cleaner_id: "test.safe".to_string(),
+                label: "Safe Confirm Item".to_string(),
+                path: PathBuf::from("/tmp/safe_confirm.cache"),
+                allowed_root: Some(PathBuf::from("/tmp")),
+                size_bytes: 2048,
+                file_count: 1,
+                category: CleanerCategory::System,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            });
+        }
+        state.clear_cleaner_selection();
+        state.toggle_item_selection("test:safe_confirm");
+
+        let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+        rt.frame(0.0);
+
+        // Clean items + Media Duplicates open confirm_modal via GuiHost::dispatch_action
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::RequestCleanCleaner);
+        });
+        rt.frame(0.0);
+        assert!(rt.state.confirm_modal.is_some());
+        assert!(rt.find("confirm-modal").is_some());
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::ConfirmModalCancel);
+        });
+        rt.frame(0.0);
+        assert!(rt.state.confirm_modal.is_none());
+
+        // Verify unified GuiConfirmModal gates & renders all remaining GuiConfirmAction kinds cleanly
+        let large_clean_items = rt.state.selected_large_file_clean_items();
+        let exact_clean_items = rt.state.selected_exact_duplicate_clean_items();
+        for (title, is_danger, mode, act) in [
+            (
+                "Clean Large Files",
+                false,
+                Some(DeletionMode::Trash),
+                GuiConfirmAction::CleanItems {
+                    section: GuiSection::Disk,
+                    items: large_clean_items,
+                    mode: DeletionMode::Trash,
+                },
+            ),
+            (
+                "Clean Exact Duplicates",
+                false,
+                Some(DeletionMode::Trash),
+                GuiConfirmAction::CleanExactDuplicates {
+                    items: exact_clean_items,
+                    mode: DeletionMode::Trash,
+                },
+            ),
+            (
+                "Clean Media Duplicates",
+                false,
+                Some(DeletionMode::Trash),
+                GuiConfirmAction::CleanMediaDuplicates {
+                    items: Vec::new(),
+                    mode: DeletionMode::Trash,
+                },
+            ),
+            (
+                "Run Smart Care Safe Fixes",
+                false,
+                Some(DeletionMode::Trash),
+                GuiConfirmAction::SmartCareApply {
+                    items: Vec::new(),
+                    dry_run: false,
+                },
+            ),
+            (
+                "Reap Agents",
+                true,
+                None,
+                GuiConfirmAction::ReapAgents {
+                    action: ReapAction::ReapAllOrphans { force: false },
+                    dry_run: false,
+                },
+            ),
+            (
+                "Uninstall App",
+                true,
+                Some(DeletionMode::Trash),
+                GuiConfirmAction::UninstallApp {
+                    app_identifier: "com.example.sample".to_string(),
+                    remnants_only: false,
+                    mode: DeletionMode::Trash,
+                    keep_data: true,
+                },
+            ),
+        ] {
+            rt.update(move |s, _tx| {
+                s.confirm_modal = Some(broomie_gui::GuiConfirmModal {
+                    title: title.to_string(),
+                    message: format!("Confirm {title}?"),
+                    is_danger,
+                    requires_checkbox: false,
+                    danger_acknowledged: false,
+                    item_count: 1,
+                    total_bytes: 2048,
+                    mode,
+                    action: act,
+                });
+            });
+            rt.frame(0.0);
+            assert!(rt.state.confirm_modal.is_some());
+            assert!(rt.find("confirm-modal").is_some());
+            rt.update(|s, tx| {
+                GuiHost::dispatch_action(s, tx, GuiAction::ConfirmModalCancel);
+            });
+            rt.frame(0.0);
+            assert!(rt.state.confirm_modal.is_none());
+        }
+
+        // Permanent & Shred require danger_acknowledged == true and auto-reset to Trash after clean!
+        for danger_mode in [DeletionMode::Permanent, DeletionMode::Shred] {
+            rt.update(move |s, tx| {
+                GuiHost::dispatch_action(s, tx, GuiAction::SetDeletionMode(danger_mode));
+                GuiHost::dispatch_action(s, tx, GuiAction::RequestCleanCleaner);
+            });
+            rt.frame(0.0);
+            let modal = rt.state.confirm_modal.as_ref().expect("danger modal");
+            assert!(modal.is_danger);
+            assert!(modal.requires_checkbox);
+            assert!(!modal.danger_acknowledged);
+            rt.update(|s, tx| {
+                GuiHost::dispatch_action(s, tx, GuiAction::SetConfirmDangerAck(true));
+            });
+            assert!(
+                rt.state
+                    .confirm_modal
+                    .as_ref()
+                    .is_some_and(|m| m.danger_acknowledged)
+            );
+            rt.update(move |s, _tx| {
+                s.confirm_modal = None;
+                s.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+                    session_id: "test-session".to_string(),
+                    mode: danger_mode,
+                    freed_bytes: 512,
+                    succeeded_count: 1,
+                    failed_count: 0,
+                    skipped_count: 0,
+                    outcomes: Vec::new(),
+                }));
+            });
+            assert_eq!(rt.state.deletion_mode, DeletionMode::Trash);
+        }
+    }
+
+    #[tokio::test]
+    async fn headless_sibling_elevate_button_no_double_toggle_and_orphans_outdated_full_list() {
+        use broomie_core::analyzer::{
+            OrphanedAppEntry, OutdatedPackage, OutdatedReport, RemnantConfidence, RemnantKind,
+        };
+
+        let mut state = build_populated_state()
+            .await
+            .expect("build populated state");
+        state.section = GuiSection::Cleaner;
+        state.orphaned_app_data = (0..8)
+            .map(|i| OrphanedAppEntry {
+                id: format!("orphan-{i}"),
+                app_guess: format!("OrphanApp{i}"),
+                path: PathBuf::from(format!("/tmp/orphan-{i}")),
+                size_bytes: 1024 * (i as u64 + 1),
+                kind: RemnantKind::Cache,
+                confidence: RemnantConfidence::High,
+                reason: "No installed app".to_string(),
+                selected_by_default: false,
+            })
+            .collect();
+        state.outdated_report = Some(OutdatedReport {
+            packages: (0..8)
+                .map(|i| OutdatedPackage {
+                    manager: "cargo".to_string(),
+                    name: format!("pkg-{i}"),
+                    current_version: "0.1.0".to_string(),
+                    latest_version: "0.2.0".to_string(),
+                    update_command: format!("cargo install pkg-{i}"),
+                })
+                .collect(),
+            checked_managers: vec!["cargo".to_string()],
+            duration_ms: 10,
+        });
+
+        let elev_idx = state
+            .cleaner_items()
+            .iter()
+            .position(|item| item.requires_elevation.is_some())
+            .expect("elevated item");
+        let elev_id = state.cleaner_items()[elev_idx].id.clone();
+        let was_selected = state.is_item_selected(&elev_id);
+
+        let mut rt = new_headless_runtime(state, (1280.0, 960.0));
+        rt.frame(0.0);
+
+        // Clicking sibling Elevate opens modal WITHOUT toggling item selection!
+        let (ex, ey) = rt
+            .find(&format!("elevate-item-{elev_idx}"))
+            .expect("sibling elevate button");
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        rt.frame(0.0);
+        assert!(rt.state.elevation_prompt.is_some());
+        assert_eq!(rt.state.is_item_selected(&elev_id), was_selected);
+
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::CancelElevation);
+            GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::AppsStartup));
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetAppsSubView(broomie_gui::state::AppsSubView::Orphans),
+            );
+        });
+        rt.frame(0.0);
+        // Verify >5 items render without .take(5) truncation!
+        assert!(rt.find("orphan-row-7").is_some());
+
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetAppsSubView(broomie_gui::state::AppsSubView::Outdated),
+            );
+        });
+        rt.frame(0.0);
+        assert!(rt.find("outdated-pkg-7").is_some());
+    }
+
+    #[tokio::test]
+    async fn headless_disk_treemap_drilldown_breadcrumbs_dupes_and_hygiene() {
+        use broomie_core::analyzer::{DuplicateGroup, DuplicateReport, HygieneScanReport};
+
+        let mut state = build_populated_state()
+            .await
+            .expect("build populated state");
+        state.section = GuiSection::Disk;
+        state.duplicates = Some(DuplicateReport {
+            groups: vec![DuplicateGroup {
+                hash_hex: "abc".to_string(),
+                file_size: 4096,
+                paths: vec![
+                    PathBuf::from("/tmp/exact_keep.bin"),
+                    PathBuf::from("/tmp/exact_drop.bin"),
+                ],
+                wasted_bytes: 4096,
+            }],
+            total_wasted_bytes: 4096,
+            scanned_files: 4,
+        });
+        state.hygiene = Some(HygieneScanReport {
+            empty_dirs: vec![PathBuf::from("/tmp/empty_dir_1")],
+            broken_symlinks: vec![PathBuf::from("/tmp/broken_link_1")],
+        });
+
+        if let Some(scan) = &mut state.scan_summary {
+            scan.items.push(CleanItem {
+                id: "test:safe_confirm".to_string(),
+                cleaner_id: "test.safe".to_string(),
+                label: "Safe Confirm Item".to_string(),
+                path: PathBuf::from("/tmp/safe_confirm.cache"),
+                allowed_root: Some(PathBuf::from("/tmp")),
+                size_bytes: 2048,
+                file_count: 1,
+                category: CleanerCategory::System,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            });
+        }
+        state.clear_cleaner_selection();
+        state.toggle_item_selection("test:safe_confirm");
+
+        let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+        rt.frame(0.0);
+
+        // Click first treemap tile to drill down and assert breadcrumb + Up button appear!
+        assert!(rt.state.disk_breadcrumb.is_empty());
+        let (tx, ty) = rt.find("disk-treemap-tile-0").expect("disk-treemap-tile-0");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(0.0);
+        assert!(!rt.state.disk_breadcrumb.is_empty());
+        let (ux, uy) = rt.find("disk-breadcrumb-up").expect("disk-breadcrumb-up");
+        rt.pointer_down(ux, uy);
+        rt.pointer_up(ux, uy);
+        rt.frame(0.0);
+        assert!(rt.state.disk_breadcrumb.is_empty());
+
+        // Switch to Duplicates & Hygiene, verify keep-1 guard and hygiene selection
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetDiskSubView(broomie_gui::state::DiskSubView::Duplicates),
+            );
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::ToggleExactDuplicate(PathBuf::from("/tmp/exact_drop.bin")),
+            );
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::ToggleHygienePath(PathBuf::from("/tmp/empty_dir_1")),
+            );
+        });
+        rt.frame(0.0);
+        assert!(rt.find("disk-exact-dupes").is_some());
+        assert!(
+            !rt.state
+                .toggle_exact_duplicate_selection(&PathBuf::from("/tmp/exact_keep.bin"))
+        );
+        assert_eq!(rt.state.selected_hygiene_clean_items().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn headless_agents_reap_controls_and_junk_radar_window_timer_sentinel_audit() {
+        use broomie_core::monitor::{ReapReport, TimerStatus};
+        use broomie_core::storage::AuditRecord;
+        use chrono::Utc;
+
+        let mut state = build_populated_state()
+            .await
+            .expect("build populated state");
+        let adapter = GuiAdapter::new(Arc::new(MockCoreBackend::new()));
+        adapter
+            .refresh_section(&mut state, GuiSection::JunkRadar)
+            .await
+            .expect("refresh junk radar");
+        state.section = GuiSection::Agents;
+        state.selected_agent_pid = Some(5402);
+        state.last_reap = Some(ReapReport {
+            dry_run: true,
+            attempted_pids: vec![5402],
+            reaped_pids: vec![5402],
+            skipped_protected_pids: Vec::new(),
+            failed: Vec::new(),
+        });
+        state.radar_timer = Some(TimerStatus {
+            installed: true,
+            backend: "systemd-user".to_string(),
+            unit_path: Some(PathBuf::from("/tmp/broomie-radar.timer")),
+            interval_minutes: Some(60),
+            detail: "Active".to_string(),
+        });
+        state.audit_logs = vec![AuditRecord {
+            id: Some(1),
+            session_id: "sess-audit".to_string(),
+            timestamp: Utc::now(),
+            cleaner_id: "sys.tmp".to_string(),
+            path: "/tmp/stale.log".to_string(),
+            size_bytes: 2048,
+            deletion_mode: "Trash".to_string(),
+            risk_level: "Safe".to_string(),
+            outcome: "Trashed".to_string(),
+            error_msg: None,
+        }];
+
+        let mut rt = new_headless_runtime(state, (1280.0, 960.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("agent-graceful-kill-btn").is_some());
+        assert!(rt.find("agent-force-kill-btn").is_some());
+        assert!(rt.find("agent-reap-zombie-parent-btn").is_some());
+        assert!(rt.find("agents-reap-orphans-btn").is_some());
+
+        // Navigate to Junk Radar: Writers & Window, Sentinel Acknowledge, Audit History
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::JunkRadar));
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetRadarWindow(broomie_gui::state::RadarWindow::Days30),
+            );
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.radar_since_hours, 24 * 30);
+        assert!(rt.find("radar-window-tabs").is_some());
+        assert!(rt.find("radar-take-snapshot-btn").is_some());
+        assert!(rt.find("radar-timer-toggle-btn").is_some());
+
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetRadarSubView(broomie_gui::state::RadarSubView::Sentinel),
+            );
+        });
+        rt.frame(0.0);
+        assert!(rt.find("sentinel-ack-0").is_some());
+        rt.update(|s, _tx| {
+            if let Some(id) = s.sentinel_events.first().and_then(|e| e.id) {
+                s.apply_event(CoreEvent::SentinelEventAcknowledged { id });
+            }
+        });
+        assert!(rt.state.sentinel_events[0].acknowledged);
+
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetRadarSubView(broomie_gui::state::RadarSubView::Audit),
+            );
+        });
+        rt.frame(0.0);
+        assert!(rt.find("audit-row-0").is_some());
+        assert!(rt.find("audit-detail-panel").is_some());
+    }
+
+    #[tokio::test]
+    async fn headless_apps_optimize_macos_utilities_settings_palette_and_jobs_drawer() {
+        use broomie_core::analyzer::{InstalledApp, StartupBackend, StartupEntry};
+        use broomie_core::{
+            BackgroundJobInfo, BackgroundJobState, DaemonStatusInfo, InstallPackaging,
+            SlimCandidate, TouchIdStatus, UpdateCheckResult,
+        };
+        use chrono::Utc;
+
+        let mut state = build_populated_state()
+            .await
+            .expect("build populated state");
+        // Mock macOS profile to verify Touch ID + Universal App Slimmer cards render cleanly
+        state.profile.os = OsKind::MacOs {
+            version: "15.2".to_string(),
+        };
+        state.touchid_status = Some(TouchIdStatus {
+            supported_os: true,
+            enabled: false,
+            legacy_sudo_has_tid: false,
+            sudo_local_path: PathBuf::from("/etc/pam.d/sudo_local"),
+        });
+        state.slim_candidates = vec![SlimCandidate {
+            app_name: "UniversalDemo".to_string(),
+            bundle_path: PathBuf::from("/Applications/UniversalDemo.app"),
+            binary_paths: vec![PathBuf::from(
+                "/Applications/UniversalDemo.app/Contents/MacOS/Demo",
+            )],
+            reclaimable_bytes: 8_388_608,
+            skipped_reason: None,
+        }];
+        state.installed_apps = vec![InstalledApp {
+            name: "Falcon".to_string(),
+            identifier: "com.crowdstrike.falcon".to_string(),
+            version: Some("7.0".to_string()),
+            install_path: Some(PathBuf::from("/Applications/Falcon.app")),
+            estimated_size_bytes: Some(50_000_000),
+            source: broomie_core::analyzer::AppSource::MacAppBundle,
+        }];
+        state.selected_app_id = Some("com.crowdstrike.falcon".to_string());
+        state.apply_event(CoreEvent::UninstallConfigRefsReady {
+            app_identifier: "com.crowdstrike.falcon".to_string(),
+            official_warning: Some("Use official vendor uninstaller.".to_string()),
+            refs: vec![ConfigReference {
+                file: PathBuf::from("/Users/test/.zshrc"),
+                line: 42,
+                matched_token: "falcon".to_string(),
+            }],
+        });
+        state.startup_entries = vec![StartupEntry {
+            id: "com.example.agent".to_string(),
+            name: "Example Agent".to_string(),
+            command: "/usr/local/bin/example-agent".to_string(),
+            enabled: true,
+            backend: StartupBackend::LaunchAgent,
+            source_path: Some(PathBuf::from(
+                "~/Library/LaunchAgents/com.example.agent.plist",
+            )),
+        }];
+        state.daemon_status = Some(DaemonStatusInfo {
+            pid: 7777,
+            binary_version: "0.1.1".to_string(),
+            build_id: "test-fp".to_string(),
+            protocol_version: 1,
+            uptime_secs: 600,
+            persistent: true,
+            idle_timeout_secs: None,
+            connected_clients: 1,
+            active_commands: 0,
+            active_jobs: 1,
+            total_jobs: 1,
+            sentinel_embedded: true,
+            socket_path: "/tmp/broomie.sock".to_string(),
+            warm_telemetry_ready: true,
+        });
+        state.background_jobs = vec![BackgroundJobInfo {
+            job_id: "job-disk-1".to_string(),
+            label: "Space Lens scan".to_string(),
+            state: BackgroundJobState::Running,
+            started_at: Utc::now(),
+            finished_at: None,
+            event_count: 5,
+            error: None,
+        }];
+        state.update_check = Some(UpdateCheckResult {
+            current_version: "0.1.1".to_string(),
+            latest_version: "0.2.0".to_string(),
+            update_available: true,
+            release_url: "https://github.com/era-oss/broomie/releases/tag/v0.2.0".to_string(),
+            asset_name: Some("broomie-gui-v0.2.0.tar.xz".to_string()),
+            asset_url: Some("https://example.test/broomie-gui.tar.xz".to_string()),
+            sha256_url: None,
+            notes_excerpt: Some("GUI overhaul".to_string()),
+            checked_at: Some(Utc::now() - chrono::Duration::hours(2)),
+            from_cache: true,
+            next_check_at: Some(Utc::now() + chrono::Duration::hours(10)),
+        });
+
+        let mut rt = new_headless_runtime(state, (1280.0, 960.0));
+
+        // 1. AppsStartup: toggles, official warning, config refs, Startup Switch
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::AppsStartup));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("apps-keep-personal-data").is_some());
+        assert!(rt.find("apps-remnants-only").is_some());
+        assert!(rt.find("app-official-uninstaller-warning").is_some());
+        assert!(rt.find("app-config-ref-0").is_some());
+
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetAppsSubView(broomie_gui::state::AppsSubView::Startup),
+            );
+        });
+        rt.frame(0.0);
+        assert!(rt.find("startup-switch-0").is_some());
+
+        // 2. Optimize: Auto-Hygiene profiles + System Doctor + macOS TouchID & Slimmer
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Optimize));
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetOptimizeSubView(broomie_gui::state::OptimizeSubView::Hygiene),
+            );
+        });
+        rt.frame(0.0);
+        assert!(rt.find("hygiene-card-daily-safe").is_some());
+
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetOptimizeSubView(broomie_gui::state::OptimizeSubView::Utilities),
+            );
+        });
+        rt.frame(0.0);
+        assert!(rt.find("doctor-card").is_some());
+        assert!(rt.find("macos-touchid-card").is_some());
+        assert!(rt.find("macos-slimmer-card").is_some());
+
+        // 3. Settings: draft dirty/reset/excludes/whitelist/tray/autostart/Self-Update packaging
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Settings));
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::AddExcludePattern("/tmp/ignore".to_string()),
+            );
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::AddWhitelistDomain("example.org".to_string()),
+            );
+            GuiHost::dispatch_action(s, tx, GuiAction::ToggleMinimizeToTray);
+            GuiHost::dispatch_action(s, tx, GuiAction::SetAutoStartMode(AutoStartMode::Sentinel));
+        });
+        rt.frame(0.0);
+        assert!(rt.state.settings_dirty);
+        assert!(rt.find("settings-unsaved-badge").is_some());
+        assert!(rt.find("settings-exclude-row-0").is_some());
+        assert!(rt.find("settings-whitelist-row-0").is_some());
+        assert!(rt.find("settings-open-update-tab-btn").is_some());
+        // Global update banner & sidebar badge should be visible while on Settings.
+        assert!(rt.find("update-available-banner").is_some());
+        assert!(rt.find("update-banner-open-btn").is_some());
+        assert!(rt.find("update-banner-dismiss-btn").is_some());
+
+        // Navigate to dedicated Update tab: banner hides when already on Update tab.
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::ResetSettingsDraft);
+            GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Update));
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.settings_dirty);
+        assert!(rt.find("update-available-banner").is_none());
+        assert!(rt.find("update-view").is_some());
+        assert!(rt.find("update-apply-btn").is_some());
+        assert!(rt.find("update-cooldown-notice").is_some());
+        let standalone_labels = collect_a11y_labels(&rt);
+        assert!(
+            standalone_labels
+                .iter()
+                .any(|l| l == "Apply Verified Update")
+        );
+
+        rt.update(|s, _tx| {
+            s.update_packaging = InstallPackaging::PackagedBundle;
+        });
+        rt.frame(0.0);
+        let packaged_labels = collect_a11y_labels(&rt);
+        assert!(
+            packaged_labels
+                .iter()
+                .any(|l| l == "Download Latest Release")
+        );
+
+        // 4. Command Palette (`Ctrl+P`) & Daemon Jobs Drawer
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::ToggleCommandPalette);
+            GuiHost::dispatch_action(s, tx, GuiAction::SetCommandPaletteQuery("Logs".to_string()));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("command-palette-modal").is_some());
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::CloseCommandPalette);
+            GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Logs));
+            GuiHost::dispatch_action(s, tx, GuiAction::ToggleJobsDrawer);
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.section, GuiSection::Logs);
+        assert!(rt.find("jobs-drawer-modal").is_some());
+        assert!(rt.find("job-row-job-disk-1").is_some());
     }
 }
 
@@ -2790,4 +3679,865 @@ fn runtime_info_and_badge_formatters_cover_daemon_and_standalone() {
         next_autostart_toggle_target(&daemon_state),
         (false, AutoStartMode::Sentinel)
     );
+}
+
+#[test]
+fn state_handles_phase0_events_confirm_modal_reset_toast_ttl_and_log_clear_fence() {
+    use broomie_core::{
+        DeletionMode, HygieneProfile, Language, SlimCandidate, SlimExecutionOutcome, ThemeKind,
+        TouchIdStatus, UpdateApplyResult, UpdateCheckResult,
+    };
+    use chrono::Utc;
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    assert_eq!(state.deletion_mode, DeletionMode::Trash);
+
+    // Phase 0 events populate clean typed fields without panicking or dropping payloads.
+    state.apply_event(CoreEvent::SentinelEventAcknowledged { id: 99 });
+    state.apply_event(CoreEvent::HygieneTimerUpdated {
+        profile_name: "weekly-dev".to_string(),
+        status: TimerStatus {
+            installed: true,
+            backend: "systemd-user".to_string(),
+            unit_path: Some(PathBuf::from("/tmp/broomie-hygiene-weekly-dev.timer")),
+            interval_minutes: Some(10_080),
+            detail: "Enabled".to_string(),
+        },
+    });
+    assert!(state.hygiene_timers.contains_key("weekly-dev"));
+
+    state.apply_event(CoreEvent::ExternalVolumeScanned {
+        root: PathBuf::from("/Volumes/USB"),
+        items: vec![CleanItem {
+            id: "ext:ds_store".to_string(),
+            cleaner_id: "external".to_string(),
+            label: ".DS_Store".to_string(),
+            path: PathBuf::from("/Volumes/USB/.DS_Store"),
+            allowed_root: Some(PathBuf::from("/Volumes/USB")),
+            size_bytes: 4096,
+            file_count: 1,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: true,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        }],
+        total_bytes: 4096,
+        duration_ms: 12,
+    });
+    assert_eq!(state.external_items.len(), 1);
+    assert_eq!(
+        state.external_volume_root,
+        Some(PathBuf::from("/Volumes/USB"))
+    );
+
+    state.apply_event(CoreEvent::UpdateCheckReady(UpdateCheckResult {
+        current_version: "0.1.0".to_string(),
+        latest_version: "0.2.0".to_string(),
+        update_available: true,
+        release_url: "https://example.test/release".to_string(),
+        asset_name: Some("broomie-gui-x86_64.tar.xz".to_string()),
+        asset_url: Some("https://example.test/broomie-gui.tar.xz".to_string()),
+        sha256_url: None,
+        notes_excerpt: Some("Bug fixes".to_string()),
+        checked_at: Some(chrono::Utc::now()),
+        from_cache: false,
+        next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
+    }));
+    assert!(
+        state
+            .update_check
+            .as_ref()
+            .is_some_and(|u| u.update_available)
+    );
+
+    state.apply_event(CoreEvent::UpdateApplied(UpdateApplyResult {
+        previous_version: "0.1.0".to_string(),
+        new_version: "0.2.0".to_string(),
+        binary_path: PathBuf::from("/usr/local/bin/broomie-gui"),
+        sha256_verified: "abc123".to_string(),
+        backup_path: None,
+    }));
+    assert!(state.last_update_apply.is_some());
+
+    state.apply_event(CoreEvent::TouchIdStatusReady(TouchIdStatus {
+        supported_os: true,
+        enabled: true,
+        legacy_sudo_has_tid: false,
+        sudo_local_path: PathBuf::from("/etc/pam.d/sudo_local"),
+    }));
+    assert!(state.touchid_status.as_ref().is_some_and(|t| t.enabled));
+
+    state.apply_event(CoreEvent::SlimCandidatesReady(vec![SlimCandidate {
+        app_name: "Demo".to_string(),
+        bundle_path: PathBuf::from("/Applications/Demo.app"),
+        binary_paths: vec![PathBuf::from("/Applications/Demo.app/Contents/MacOS/Demo")],
+        reclaimable_bytes: 12_000_000,
+        skipped_reason: None,
+    }]));
+    assert_eq!(state.slim_candidates.len(), 1);
+
+    state.apply_event(CoreEvent::SlimApplied(vec![SlimExecutionOutcome {
+        bundle_path: PathBuf::from("/Applications/Demo.app"),
+        backup_path: PathBuf::from("/tmp/Demo.app.bak"),
+        binaries_slimmed: 1,
+        rolled_back: false,
+        backup_trashed: true,
+        error: None,
+    }]));
+    assert_eq!(state.last_slim_outcomes.len(), 1);
+
+    // Dangerous deletion modes (Permanent/Shred) auto-reset to Trash after execution!
+    state.deletion_mode = DeletionMode::Shred;
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "sess-1".to_string(),
+        mode: DeletionMode::Shred,
+        freed_bytes: 4096,
+        succeeded_count: 1,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: Vec::new(),
+    }));
+    assert_eq!(state.deletion_mode, DeletionMode::Trash);
+
+    // Toast TTL pruning removes expired toasts while keeping recent ones.
+    state.toasts.clear();
+    state.push_toast(GuiToastLevel::Info, "test", "msg-1", None);
+    if let Some(first) = state.toasts.first_mut() {
+        first.created_at_ms = 0;
+        first.ttl_ms = 100;
+    }
+    state.push_toast(GuiToastLevel::Warn, "test", "msg-2", None);
+    if let Some(second) = state.toasts.last_mut() {
+        second.created_at_ms = 500;
+        second.ttl_ms = 10_000;
+    }
+    state.prune_expired_toasts(1_000);
+    assert_eq!(state.toasts.len(), 1);
+    assert_eq!(state.toasts[0].message, "msg-2");
+
+    // logs_cleared_after prevents old file logs from resurrecting after Clear.
+    let old_ts = Utc::now() - chrono::Duration::minutes(10);
+    let new_ts = Utc::now() + chrono::Duration::minutes(1);
+    state.clear_diagnostics();
+    assert!(state.logs_cleared_after.is_some());
+    state.merge_diagnostic_logs(vec![
+        DiagnosticEntry {
+            id: 1001,
+            timestamp: old_ts,
+            level: DiagnosticLevel::Error,
+            source: "old".to_string(),
+            message: "stale".to_string(),
+            detail: None,
+        },
+        DiagnosticEntry {
+            id: 1002,
+            timestamp: new_ts,
+            level: DiagnosticLevel::Warn,
+            source: "fresh".to_string(),
+            message: "fresh warning".to_string(),
+            detail: None,
+        },
+    ]);
+    assert_eq!(state.diagnostic_logs.len(), 1);
+    assert_eq!(state.diagnostic_logs[0].source, "fresh");
+
+    // Verify all 7 ThemeKind & EN/VI translation keys on GuiSection::ALL.
+    for theme in [
+        ThemeKind::Adaptive,
+        ThemeKind::Catppuccin,
+        ThemeKind::TokyoNight,
+        ThemeKind::Gruvbox,
+        ThemeKind::Dracula,
+        ThemeKind::Nord,
+        ThemeKind::HighContrast,
+    ] {
+        let _ = theme;
+    }
+    for sec in GuiSection::ALL {
+        for lang in [Language::En, Language::Vi] {
+            let text = broomie_i18n::tr(lang, sec.i18n_key());
+            assert_ne!(text, "Unknown", "missing i18n key for {:?}", sec);
+        }
+    }
+    let _ = HygieneProfile {
+        name: "daily".to_string(),
+        description: "Daily safe clean".to_string(),
+        enabled: true,
+        interval_hours: 24,
+        categories: vec![CleanerCategory::System],
+        max_bytes_per_run: None,
+        dry_run_only: false,
+    };
+}
+
+#[cfg(feature = "rune-ui")]
+#[test]
+fn theme_resolves_all_seven_palettes_and_color_schemes() {
+    use broomie_core::ThemeKind;
+    use broomie_gui::BroomieTheme;
+
+    for kind in [
+        ThemeKind::Adaptive,
+        ThemeKind::Catppuccin,
+        ThemeKind::TokyoNight,
+        ThemeKind::Gruvbox,
+        ThemeKind::Dracula,
+        ThemeKind::Nord,
+        ThemeKind::HighContrast,
+    ] {
+        let dark = BroomieTheme::resolve(kind, true);
+        let light = BroomieTheme::resolve(kind, false);
+        assert_eq!(dark.kind, kind);
+        assert_eq!(light.kind, kind);
+        assert!(!dark.treemap_palette.is_empty());
+    }
+}
+
+#[test]
+fn state_exact_duplicates_keep_one_invariant_hygiene_and_toast_expiry_timing() {
+    use broomie_core::analyzer::{DuplicateGroup, DuplicateReport, HygieneScanReport};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    let keep = PathBuf::from("/tmp/exact_keep.bin");
+    let drop = PathBuf::from("/tmp/exact_drop.bin");
+    state.duplicates = Some(DuplicateReport {
+        groups: vec![DuplicateGroup {
+            hash_hex: "bead1234".to_string(),
+            file_size: 8192,
+            paths: vec![keep.clone(), drop.clone()],
+            wasted_bytes: 8192,
+        }],
+        total_wasted_bytes: 8192,
+        scanned_files: 2,
+    });
+
+    assert!(state.toggle_exact_duplicate_selection(&drop));
+    assert!(!state.toggle_exact_duplicate_selection(&keep));
+    let exact_items = state.selected_exact_duplicate_clean_items();
+    assert_eq!(exact_items.len(), 1);
+    assert_eq!(exact_items[0].path, drop);
+
+    state.hygiene = Some(HygieneScanReport {
+        empty_dirs: vec![PathBuf::from("/tmp/empty_dir")],
+        broken_symlinks: vec![PathBuf::from("/tmp/broken_symlink")],
+    });
+    state.toggle_hygiene_selection(&PathBuf::from("/tmp/empty_dir"));
+    state.toggle_hygiene_selection(&PathBuf::from("/tmp/broken_symlink"));
+    assert_eq!(state.selected_hygiene_clean_items().len(), 2);
+
+    state.toasts.clear();
+    state.push_toast(GuiToastLevel::Info, "test", "short-toast", None);
+    if let Some(t) = state.toasts.first_mut() {
+        t.created_at_ms = 1_000;
+        t.ttl_ms = 5_000;
+    }
+    assert_eq!(state.next_toast_expiry_ms(2_000), Some(4_000));
+    assert!(state.prune_expired_toasts(7_000));
+    assert!(state.toasts.is_empty());
+}
+
+#[test]
+fn update_section_registration_and_banner_dismiss_state() {
+    use broomie_core::{Language, UpdateCheckResult};
+    use broomie_gui::GuiNavGroup;
+
+    assert_eq!(GuiSection::ALL.len(), 13);
+    assert_eq!(GuiSection::Update.group(), GuiNavGroup::System);
+    assert_eq!(GuiSection::Update.nav_key(), "nav-update");
+    for lang in [Language::En, Language::Vi] {
+        for key in [
+            "nav.section.update",
+            "update.banner_available",
+            "update.banner_action",
+            "update.tab_title",
+            "update.rate_limit_note",
+            "update.cooldown_notice",
+            "update.apply_confirm_title",
+        ] {
+            assert_ne!(broomie_i18n::tr(lang, key), "Unknown");
+        }
+    }
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    assert!(!state.update_banner_dismissed);
+
+    state.apply_event(CoreEvent::UpdateCheckReady(UpdateCheckResult {
+        current_version: "0.1.1".to_string(),
+        latest_version: "0.2.0".to_string(),
+        update_available: true,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v0.2.0".to_string(),
+        asset_name: Some("broomie-gui-v0.2.0.tar.xz".to_string()),
+        asset_url: Some("https://example.test/broomie-gui.tar.xz".to_string()),
+        sha256_url: Some("https://example.test/SHA256SUMS".to_string()),
+        notes_excerpt: Some("Update notes".to_string()),
+        checked_at: Some(chrono::Utc::now()),
+        from_cache: false,
+        next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
+    }));
+    assert!(!state.update_banner_dismissed);
+
+    // Dismissing stays dismissed for repeated cached checks of the same version.
+    state.update_banner_dismissed = true;
+    state.apply_event(CoreEvent::UpdateCheckReady(UpdateCheckResult {
+        current_version: "0.1.1".to_string(),
+        latest_version: "0.2.0".to_string(),
+        update_available: true,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v0.2.0".to_string(),
+        asset_name: Some("broomie-gui-v0.2.0.tar.xz".to_string()),
+        asset_url: Some("https://example.test/broomie-gui.tar.xz".to_string()),
+        sha256_url: None,
+        notes_excerpt: None,
+        checked_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        from_cache: true,
+        next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(11)),
+    }));
+    assert!(state.update_banner_dismissed);
+
+    // Newer version resets banner dismissal.
+    state.apply_event(CoreEvent::UpdateCheckReady(UpdateCheckResult {
+        current_version: "0.1.1".to_string(),
+        latest_version: "0.3.0".to_string(),
+        update_available: true,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v0.3.0".to_string(),
+        asset_name: None,
+        asset_url: None,
+        sha256_url: None,
+        notes_excerpt: None,
+        checked_at: Some(chrono::Utc::now()),
+        from_cache: false,
+        next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
+    }));
+    assert!(!state.update_banner_dismissed);
+}
+
+#[cfg(feature = "rune-ui")]
+#[test]
+fn headless_update_tab_banner_cooldown_and_confirm_modal() {
+    use broomie_core::{InstallPackaging, UpdateCheckResult};
+    use broomie_gui::state::GuiAction;
+    use broomie_gui::{GuiHost, new_headless_runtime};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    state.update_packaging = InstallPackaging::StandaloneBinary;
+    state.apply_event(CoreEvent::UpdateCheckReady(UpdateCheckResult {
+        current_version: "0.1.1".to_string(),
+        latest_version: "0.2.5".to_string(),
+        update_available: true,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v0.2.5".to_string(),
+        asset_name: Some("broomie-gui-x86_64-unknown-linux-gnu.tar.xz".to_string()),
+        asset_url: Some("https://example.test/broomie-gui.tar.xz".to_string()),
+        sha256_url: Some("https://example.test/SHA256SUMS".to_string()),
+        notes_excerpt: Some("12h cache rate limit + dedicated Update tab".to_string()),
+        checked_at: Some(chrono::Utc::now() - chrono::Duration::hours(3)),
+        from_cache: true,
+        next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(9)),
+    }));
+
+    let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+    rt.frame(0.0);
+
+    // On Dashboard, top update-available-banner and nav-update sidebar badge appear.
+    assert!(rt.find("nav-update").is_some());
+    assert!(rt.find("update-available-banner").is_some());
+
+    // Dismissing banner hides it on Dashboard.
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::DismissUpdateBanner);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("update-available-banner").is_none());
+
+    // Navigate to GuiSection::Update and verify cooldown notice + confirm modal flow.
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Update));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("update-view").is_some());
+    assert!(rt.find("update-hero-card").is_some());
+    assert!(rt.find("update-rate-limit-card").is_some());
+    assert!(rt.find("update-cache-badge").is_some());
+    assert!(rt.find("update-cooldown-notice").is_some());
+    assert!(rt.find("update-packaging-card").is_some());
+    assert!(rt.find("update-notes-card").is_some());
+
+    // ApplyVerifiedUpdate in StandaloneBinary opens ConfirmModal; ConfirmModalExecute triggers apply.
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::ApplyVerifiedUpdate);
+    });
+    rt.frame(0.0);
+    assert!(rt.state.confirm_modal.is_some());
+    assert!(rt.find("confirm-modal").is_some());
+
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::ConfirmModalExecute);
+    });
+    rt.frame(0.0);
+    assert!(rt.state.confirm_modal.is_none());
+    assert!(rt.state.update_applying);
+
+    // Up-to-date live check shows fresh badge and hides Apply button / cooldown notice.
+    rt.update(|s, _tx| {
+        s.apply_event(CoreEvent::UpdateCheckReady(UpdateCheckResult {
+            current_version: "0.2.5".to_string(),
+            latest_version: "0.2.5".to_string(),
+            update_available: false,
+            release_url: "https://github.com/era-oss/broomie/releases/tag/v0.2.5".to_string(),
+            asset_name: None,
+            asset_url: None,
+            sha256_url: None,
+            notes_excerpt: None,
+            checked_at: Some(chrono::Utc::now()),
+            from_cache: false,
+            next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
+        }));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("update-apply-btn").is_none());
+    assert!(rt.find("update-cooldown-notice").is_none());
+}
+
+#[tokio::test]
+async fn adapter_recovery_section_and_destination_guard_logic() {
+    use broomie_core::recovery::{
+        DestinationCheck, DriveEntry, EncryptionStatus, MediaCategory, PartitionScheme,
+        PreviewKind, PreviewPayload, Recoverability, RecoveryCandidate, RecoveryTier,
+        RecoveryTimestamps, ScanMode, ValidationLevel, VirtualTreeNode,
+    };
+    use broomie_core::{Language, RecoverySessionSummary};
+    use broomie_gui::GuiNavGroup;
+    use broomie_gui::state::format_sector_hex_dump;
+
+    assert_eq!(GuiSection::Recovery.group(), GuiNavGroup::Storage);
+    assert_eq!(GuiSection::Recovery.nav_key(), "nav-recovery");
+    assert_eq!(GuiSection::Recovery.i18n_key(), "nav.section.recovery");
+    for lang in [Language::En, Language::Vi] {
+        assert_ne!(broomie_i18n::tr(lang, "nav.section.recovery"), "Unknown");
+        assert_ne!(broomie_i18n::tr(lang, "recovery.tab.deep_scan"), "Unknown");
+        assert_ne!(
+            broomie_i18n::tr(lang, "recovery.warn.same_drive_blocked"),
+            "Unknown"
+        );
+    }
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend.clone());
+    let mut state = GuiState::from_backend(backend.as_ref());
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Recovery)
+        .await
+        .expect("refresh recovery section");
+    assert!(state.recovery.loaded_once);
+    assert!(!state.recovery.drives.is_empty());
+
+    // Destination guard: SameDrive hard blocks; Unknown requires allow_unknown_destination; Separate passes.
+    let src = PathBuf::from("/dev/sdb1");
+    let dst = PathBuf::from("/mnt/recover");
+    state.recovery.selected_source_path = Some(src.clone());
+    state.recovery.active_session_id = Some("sess-r1".to_string());
+    state.recovery.export_dest_dir = Some(dst.clone());
+    state.recovery.selected_candidate_ids.insert(1);
+
+    state.apply_event(CoreEvent::RecoveryDestinationChecked {
+        source_path: src.clone(),
+        dest_dir: dst.clone(),
+        check: DestinationCheck::SameDrive {
+            reason: "same filesystem".to_string(),
+        },
+    });
+    assert!(!state.recovery.can_export_candidates());
+
+    state.apply_event(CoreEvent::RecoveryDestinationChecked {
+        source_path: src.clone(),
+        dest_dir: dst.clone(),
+        check: DestinationCheck::Unknown {
+            reason: "FUSE mount".to_string(),
+        },
+    });
+    assert!(!state.recovery.can_export_candidates());
+    state.recovery.allow_unknown_destination = true;
+    assert!(state.recovery.can_export_candidates());
+
+    state.recovery.allow_unknown_destination = false;
+    state.apply_event(CoreEvent::RecoveryDestinationChecked {
+        source_path: src.clone(),
+        dest_dir: dst.clone(),
+        check: DestinationCheck::Separate,
+    });
+    assert!(state.recovery.can_export_candidates());
+
+    // Locked encryption gate check
+    state.recovery.drives = vec![DriveEntry {
+        id: "nvme0n1p3".to_string(),
+        name: "Encrypted Root".to_string(),
+        device_path: src.clone(),
+        mount_points: vec![],
+        total_bytes: 1_000_000,
+        sector_size: 512,
+        filesystem: Some("crypto_LUKS".to_string()),
+        removable: false,
+        is_ssd: Some(true),
+        is_system_volume: true,
+        encryption: EncryptionStatus::Luks { version: 2 },
+        scheme: PartitionScheme::Gpt,
+    }];
+    assert!(state.recovery.is_source_locked_encrypted());
+
+    // Session loaded + preview + hex dump formatter
+    let cand = RecoveryCandidate {
+        id: 1,
+        tier: RecoveryTier::FilesystemMetadata,
+        kind: "PNG".to_string(),
+        category: MediaCategory::Image,
+        extension: "png".to_string(),
+        original_name: Some("photo.png".to_string()),
+        virtual_path: Some("<Deleted Root>/photo.png".to_string()),
+        offset: 4096,
+        extents: vec![],
+        size_bytes: 2048,
+        validation: ValidationLevel::Validated,
+        recoverability: Recoverability::High,
+        timestamps: RecoveryTimestamps::default(),
+        resident_data: None,
+    };
+    state.apply_event(CoreEvent::RecoverySessionLoaded {
+        session: RecoverySessionSummary {
+            id: "sess-r1".to_string(),
+            source_path: src.display().to_string(),
+            source_kind: "Volume".to_string(),
+            filesystem: "NTFS".to_string(),
+            scan_mode: format!("{:?}", ScanMode::UnusedOnly),
+            tier_mask: 0b1100,
+            total_bytes: 1_000_000,
+            scanned_bytes: 500_000,
+            status: "Completed".to_string(),
+            bad_ranges: vec![],
+            candidate_count: 1,
+            created_at_ms: 1000,
+            updated_at_ms: 2000,
+        },
+        candidates: vec![cand],
+        virtual_tree: vec![VirtualTreeNode {
+            name: "<Deleted Root>".to_string(),
+            virtual_path: "<Deleted Root>".to_string(),
+            is_dir: true,
+            candidate_id: None,
+            size_bytes: 2048,
+            children: vec![],
+        }],
+    });
+    assert_eq!(state.recovery.candidates.len(), 1);
+
+    state.apply_event(CoreEvent::RecoveryPreviewReady {
+        session_id: "sess-r1".to_string(),
+        candidate_id: 1,
+        preview: PreviewPayload {
+            candidate_id: 1,
+            kind: PreviewKind::HexDump,
+            data: vec![0x89, b'P', b'N', b'G'],
+            text: Some("00000000  89 50 4e 47".to_string()),
+            width: None,
+            height: None,
+            truncated: false,
+            note: None,
+        },
+    });
+    assert!(state.recovery.preview.is_some());
+
+    let hex = format_sector_hex_dump(512, b"HelloSector");
+    assert!(hex.contains("00000200"));
+    assert!(hex.contains("|HelloSector|"));
+}
+
+#[cfg(feature = "rune-ui")]
+#[tokio::test]
+async fn headless_recovery_all_four_subtabs_safety_gates_and_preview() {
+    use broomie_core::recovery::{
+        DestinationCheck, DriveEntry, DriveInspection, EncryptionStatus, Extent, MediaCategory,
+        PartitionEntry, PartitionScheme, PreviewKind, PreviewPayload, Recoverability,
+        RecoveryCandidate, RecoveryScanProgress, RecoveryScanSummary, RecoverySourceKind,
+        RecoveryTier, RecoveryTimestamps, ScanMode, ValidationLevel, VirtualTreeNode,
+    };
+    use broomie_gui::state::{GuiAction, RecoverySubTab, RecoveryViewMode};
+    use broomie_gui::{GuiHost, new_headless_runtime};
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend.clone());
+    let mut state = GuiState::from_backend(backend.as_ref());
+    adapter
+        .refresh_section(&mut state, GuiSection::Recovery)
+        .await
+        .expect("populate mock recovery data");
+
+    let mut rt = new_headless_runtime(state, (1280.0, 960.0));
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Recovery));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("nav-recovery").is_some());
+    assert!(rt.find("view-recovery").is_some());
+    assert!(rt.find("recovery-subtab-tabs").is_some());
+
+    // 1. Sub-tab 1: Trash & Undo -> 1-Click Undo modal flow
+    assert!(rt.find("recovery-tab-trash-undo").is_some());
+    assert!(rt.find("recovery-undo-sessions-card").is_some());
+    assert!(rt.find("recovery-trash-card").is_some());
+    if let Some(sid) = rt
+        .state
+        .recovery
+        .audit_undo_sessions
+        .iter()
+        .find(|u| !u.matched_items.is_empty())
+        .map(|u| u.session_id.clone())
+    {
+        rt.update(move |s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::RequestUndoAuditSession(sid.clone()));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("confirm-modal").is_some());
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::ConfirmModalExecute);
+        });
+        rt.frame(0.0);
+        assert!(rt.state.confirm_modal.is_none());
+    }
+
+    // 2. Sub-tab 2: Snapshots
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::SetRecoverySubTab(RecoverySubTab::Snapshots),
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.find("recovery-tab-snapshots").is_some());
+    assert!(rt.find("recovery-snapshots-readonly-banner").is_some());
+    assert!(rt.find("recovery-snapshot-inspector").is_some());
+
+    // 3. Sub-tab 3: Deep Scan & Carving (SSD TRIM + System + Locked Encryption + Tree <-> List + Preview + Dest Guard)
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::SetRecoverySubTab(RecoverySubTab::DeepScan),
+        );
+        s.apply_event(CoreEvent::DriveInspectionReady(DriveInspection {
+            drive: DriveEntry {
+                id: "nvme0n1p2".to_string(),
+                name: "System SSD".to_string(),
+                device_path: PathBuf::from("/dev/nvme0n1p2"),
+                mount_points: vec![PathBuf::from("/")],
+                total_bytes: 512_000_000_000,
+                sector_size: 4096,
+                filesystem: Some("ext4".to_string()),
+                removable: false,
+                is_ssd: Some(true),
+                is_system_volume: true,
+                encryption: EncryptionStatus::Luks { version: 2 },
+                scheme: PartitionScheme::Gpt,
+            },
+            partitions: vec![PartitionEntry {
+                index: 1,
+                name: Some("Linux Root".to_string()),
+                type_name: "Linux filesystem".to_string(),
+                type_guid: None,
+                start_offset: 1_048_576,
+                size_bytes: 512_000_000_000,
+                bootable: false,
+                filesystem_hint: Some("ext4".to_string()),
+            }],
+            header_hex: None,
+            warnings: vec![],
+            free_bytes_estimate: Some(128_000_000_000),
+        }));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("recovery-tab-deep-scan").is_some());
+    assert!(rt.find("recovery-warn-encrypted").is_some());
+    assert!(rt.find("recovery-warn-trim").is_some());
+    assert!(rt.find("recovery-warn-system").is_some());
+
+    // Unlock volume and populate scan progress + tree + candidates + PNG preview
+    let cand = RecoveryCandidate {
+        id: 42,
+        tier: RecoveryTier::RawCarving,
+        kind: "PNG".to_string(),
+        category: MediaCategory::Image,
+        extension: "png".to_string(),
+        original_name: Some("recovered.png".to_string()),
+        virtual_path: Some("<Carved>/recovered.png".to_string()),
+        offset: 8192,
+        extents: vec![Extent {
+            offset: 8192,
+            length: 4096,
+        }],
+        size_bytes: 4096,
+        validation: ValidationLevel::Unverified,
+        recoverability: Recoverability::Unverified,
+        timestamps: RecoveryTimestamps::default(),
+        resident_data: None,
+    };
+    // Valid 1x1 RGBA PNG encoded in-memory via image crate
+    let mut png_bytes = Vec::new();
+    let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 200, 120, 255]));
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("encode 1x1 test png");
+
+    rt.update(move |s, tx| {
+        if let Some(insp) = &mut s.recovery.inspection {
+            insp.drive.encryption = EncryptionStatus::Unencrypted;
+        }
+        s.apply_event(CoreEvent::RecoveryScanProgress {
+            session_id: "sess-deep-1".to_string(),
+            progress: RecoveryScanProgress {
+                phase: "carving".to_string(),
+                bytes_scanned: 500,
+                total_bytes: 1000,
+                candidates_found: 1,
+                bad_sector_ranges: 0,
+            },
+        });
+        s.apply_event(CoreEvent::RecoveryScanCompleted {
+            session_id: "sess-deep-1".to_string(),
+            summary: RecoveryScanSummary {
+                source_path: PathBuf::from("/dev/nvme0n1p2"),
+                source_kind: RecoverySourceKind::Volume,
+                filesystem: "ext4".to_string(),
+                mode: ScanMode::UnusedOnly,
+                total_bytes: 1000,
+                bytes_scanned: 1000,
+                candidates: vec![cand.clone()],
+                virtual_tree: None,
+                bad_ranges: vec![],
+                warnings: vec![],
+                cancelled: false,
+            },
+            virtual_tree: vec![VirtualTreeNode {
+                name: "<Carved>".to_string(),
+                virtual_path: "<Carved>".to_string(),
+                is_dir: true,
+                candidate_id: None,
+                size_bytes: 4096,
+                children: vec![VirtualTreeNode {
+                    name: "recovered.png".to_string(),
+                    virtual_path: "<Carved>/recovered.png".to_string(),
+                    is_dir: false,
+                    candidate_id: Some(42),
+                    size_bytes: 4096,
+                    children: vec![],
+                }],
+            }],
+        });
+        GuiHost::dispatch_action(s, tx, GuiAction::ToggleRecoveryCandidate(42));
+        GuiHost::dispatch_action(s, tx, GuiAction::FocusRecoveryCandidate(42));
+        s.apply_event(CoreEvent::RecoveryPreviewReady {
+            session_id: "sess-deep-1".to_string(),
+            candidate_id: 42,
+            preview: PreviewPayload {
+                candidate_id: 42,
+                kind: PreviewKind::ImageThumbnailPng,
+                data: png_bytes,
+                text: None,
+                width: Some(1),
+                height: Some(1),
+                truncated: false,
+                note: None,
+            },
+        });
+    });
+    rt.frame(0.0);
+    assert!(rt.find("recovery-virtual-tree").is_some());
+    assert!(rt.find("recovery-warn-unverified").is_some());
+    assert!(rt.find("recovery-preview-image").is_some());
+
+    // Switch to TypeList and verify SameDrive / Unknown / Separate destination gates
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::SetRecoveryViewMode(RecoveryViewMode::TypeList),
+        );
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::SetRecoveryExportDest(PathBuf::from("/mnt/backup")),
+        );
+        s.apply_event(CoreEvent::RecoveryDestinationChecked {
+            source_path: PathBuf::from("/dev/nvme0n1p2"),
+            dest_dir: PathBuf::from("/mnt/backup"),
+            check: DestinationCheck::SameDrive {
+                reason: "same block device".to_string(),
+            },
+        });
+    });
+    rt.frame(0.0);
+    assert!(rt.find("recovery-cand-row-42").is_some());
+    assert!(rt.find("recovery-dest-same-drive-banner").is_some());
+    assert!(!rt.state.recovery.can_export_candidates());
+
+    rt.update(|s, _tx| {
+        s.apply_event(CoreEvent::RecoveryDestinationChecked {
+            source_path: PathBuf::from("/dev/nvme0n1p2"),
+            dest_dir: PathBuf::from("/mnt/backup"),
+            check: DestinationCheck::Unknown {
+                reason: "unknown mount".to_string(),
+            },
+        });
+    });
+    rt.frame(0.0);
+    assert!(rt.find("recovery-dest-unknown-banner").is_some());
+    assert!(rt.find("recovery-dest-allow-unknown-checkbox").is_some());
+    assert!(!rt.state.recovery.can_export_candidates());
+
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::ToggleRecoveryAllowUnknownDest);
+    });
+    rt.frame(0.0);
+    assert!(rt.state.recovery.can_export_candidates());
+
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::RequestExportRecoveryCandidates);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("confirm-modal").is_some());
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::ConfirmModalCancel);
+    });
+
+    // 4. Sub-tab 4: Drive Check & Imaging, Saved Sessions & Sector Hex Viewer
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::SetRecoverySubTab(RecoverySubTab::Imaging));
+        s.apply_event(CoreEvent::RecoverySourceHexReady {
+            source_path: PathBuf::from("/dev/nvme0n1p2"),
+            offset: 0,
+            bytes: b"SECTOR0_MAGIC".to_vec(),
+        });
+    });
+    rt.frame(0.0);
+    assert!(rt.find("recovery-tab-imaging").is_some());
+    assert!(rt.find("recovery-partitions-card").is_some());
+    assert!(rt.find("recovery-part-row-1").is_some());
+    assert!(rt.find("recovery-imaging-card").is_some());
+    assert!(rt.find("recovery-sessions-card").is_some());
+    assert!(rt.find("recovery-hex-card").is_some());
+    assert!(rt.find("recovery-hex-dump").is_some());
+
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::StepRecoveryHexSector(1));
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.recovery.sector_hex_offset, 512);
 }

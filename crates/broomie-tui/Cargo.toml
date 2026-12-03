@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 arboard = { workspace = true }
 broomie-core = { workspace = true }
+broomie-i18n = { workspace = true }
 chrono = { workspace = true }
 crossterm = { workspace = true }
 ratatui = { workspace = true }

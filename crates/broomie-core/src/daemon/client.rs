@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -25,7 +26,9 @@ use crate::daemon::{
 };
 use crate::engine::RealCoreBackend;
 use crate::error::BroomieError;
-use crate::events::{BackendMode, BackendRuntimeInfo, CoreBackend, CoreCommand, CoreEvent};
+use crate::events::{
+    BackendMode, BackendRuntimeInfo, CoreBackend, CoreCommand, CoreEvent, DaemonControl,
+};
 use crate::optimizer::OptimizationAction;
 
 /// Configuration for connecting to or auto-spawning a Broomie daemon.
@@ -78,6 +81,183 @@ struct WelcomeSnapshot {
     passwordless_elevation: bool,
 }
 
+struct DaemonRpcControl {
+    known_active_jobs: Arc<AtomicUsize>,
+    next_req_id: AtomicU64,
+    write_tx: mpsc::Sender<ClientFrame>,
+    pending: Arc<Mutex<HashMap<u64, PendingRequest>>>,
+}
+
+impl DaemonRpcControl {
+    async fn single_rpc(
+        &self,
+        frame: ClientFrame,
+        req_id: u64,
+    ) -> Result<ServerFrame, BroomieError> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = self.pending.lock().await;
+            guard.insert(req_id, PendingRequest::Single(tx));
+        }
+
+        if let Err(err) = self.write_tx.send(frame).await {
+            self.pending.lock().await.remove(&req_id);
+            return Err(BroomieError::Other(format!(
+                "failed to send frame to daemon: {err}"
+            )));
+        }
+
+        rx.await
+            .map_err(|_| BroomieError::Other("daemon RPC response channel closed".to_string()))?
+    }
+}
+
+#[async_trait]
+impl DaemonControl for DaemonRpcControl {
+    async fn daemon_status(&self) -> Result<DaemonStatusInfo, BroomieError> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
+        match self
+            .single_rpc(ClientFrame::DaemonStatus { req_id }, req_id)
+            .await?
+        {
+            ServerFrame::Status { status, .. } => {
+                self.known_active_jobs
+                    .store(status.active_jobs, Ordering::SeqCst);
+                Ok(status)
+            }
+            other => Err(BroomieError::Other(format!(
+                "unexpected response to DaemonStatus: {other:?}"
+            ))),
+        }
+    }
+
+    async fn list_background_jobs(&self) -> Result<Vec<BackgroundJobInfo>, BroomieError> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
+        match self
+            .single_rpc(ClientFrame::ListJobs { req_id }, req_id)
+            .await?
+        {
+            ServerFrame::JobsList { jobs, .. } => Ok(jobs),
+            other => Err(BroomieError::Other(format!(
+                "unexpected response to ListJobs: {other:?}"
+            ))),
+        }
+    }
+
+    async fn submit_background_job(
+        &self,
+        label: String,
+        cmd: CoreCommand,
+    ) -> Result<BackgroundJobInfo, BroomieError> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
+        match self
+            .single_rpc(ClientFrame::SubmitJob { req_id, label, cmd }, req_id)
+            .await?
+        {
+            ServerFrame::JobSubmitted { job, .. } => {
+                self.known_active_jobs.fetch_add(1, Ordering::SeqCst);
+                Ok(job)
+            }
+            other => Err(BroomieError::Other(format!(
+                "unexpected response to SubmitJob: {other:?}"
+            ))),
+        }
+    }
+
+    async fn attach_background_job(
+        &self,
+        job_id: String,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<BackgroundJobInfo, BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
+        let (done_tx, done_rx) = oneshot::channel();
+        {
+            let mut guard = self.pending.lock().await;
+            guard.insert(
+                req_id,
+                PendingRequest::AttachJob {
+                    events,
+                    done: done_tx,
+                },
+            );
+        }
+
+        if let Err(err) = self
+            .write_tx
+            .send(ClientFrame::AttachJob { req_id, job_id })
+            .await
+        {
+            self.pending.lock().await.remove(&req_id);
+            return Err(BroomieError::Other(format!(
+                "failed to send AttachJob frame to daemon: {err}"
+            )));
+        }
+
+        let cancel_tx = self.write_tx.clone();
+        let cancel_listener = cancel.clone();
+        let cancel_guard = CancellationToken::new();
+        let cancel_guard_clone = cancel_guard.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel_guard_clone.cancelled() => {}
+                _ = cancel_listener.cancelled() => {
+                    drop(cancel_tx.send(ClientFrame::Cancel { req_id }).await);
+                }
+            }
+        });
+
+        let res = done_rx.await.map_err(|_| {
+            BroomieError::Other("daemon attach response channel closed".to_string())
+        })?;
+        cancel_guard.cancel();
+        res
+    }
+
+    async fn cancel_background_job(&self, job_id: String) -> Result<bool, BroomieError> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
+        match self
+            .single_rpc(ClientFrame::CancelJob { req_id, job_id }, req_id)
+            .await?
+        {
+            ServerFrame::JobCancelled { cancelled, .. } => Ok(cancelled),
+            other => Err(BroomieError::Other(format!(
+                "unexpected response to CancelJob: {other:?}"
+            ))),
+        }
+    }
+
+    async fn request_shutdown(
+        &self,
+        graceful: bool,
+        force: bool,
+    ) -> Result<(bool, String), BroomieError> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
+        match self
+            .single_rpc(
+                ClientFrame::DaemonShutdown {
+                    req_id,
+                    graceful,
+                    force,
+                },
+                req_id,
+            )
+            .await?
+        {
+            ServerFrame::ShutdownAck {
+                accepted, reason, ..
+            } => Ok((accepted, reason)),
+            other => Err(BroomieError::Other(format!(
+                "unexpected response to DaemonShutdown: {other:?}"
+            ))),
+        }
+    }
+}
+
 /// [`CoreBackend`] implementation backed by a persistent multiplexed IPC connection to `broomie daemon`.
 pub struct DaemonCoreBackend {
     profile: PlatformProfile,
@@ -90,10 +270,7 @@ pub struct DaemonCoreBackend {
     connected_at: Instant,
     persistent: bool,
     socket_path: String,
-    known_active_jobs: Arc<AtomicUsize>,
-    next_req_id: AtomicU64,
-    write_tx: mpsc::Sender<ClientFrame>,
-    pending: Arc<Mutex<HashMap<u64, PendingRequest>>>,
+    control: Arc<DaemonRpcControl>,
     local_elevation_backend: OnceCell<Arc<RealCoreBackend>>,
     shutdown: CancellationToken,
 }
@@ -246,6 +423,13 @@ impl DaemonCoreBackend {
             fail_all_pending(&reader_pending, "daemon IPC connection closed").await;
         });
 
+        let control = Arc::new(DaemonRpcControl {
+            known_active_jobs,
+            next_req_id: AtomicU64::new(1),
+            write_tx,
+            pending,
+        });
+
         let backend = Self {
             profile: snapshot.profile.clone(),
             paths: snapshot.paths.clone(),
@@ -257,10 +441,7 @@ impl DaemonCoreBackend {
             connected_at: Instant::now(),
             persistent: snapshot.persistent,
             socket_path: snapshot.socket_path.clone(),
-            known_active_jobs,
-            next_req_id: AtomicU64::new(1),
-            write_tx,
-            pending,
+            control,
             local_elevation_backend: OnceCell::new(),
             shutdown,
         };
@@ -360,10 +541,10 @@ impl DaemonCoreBackend {
             return Err(BroomieError::Cancelled);
         }
 
-        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
+        let req_id = self.control.next_req_id.fetch_add(1, Ordering::SeqCst);
         let (done_tx, done_rx) = oneshot::channel();
         {
-            let mut guard = self.pending.lock().await;
+            let mut guard = self.control.pending.lock().await;
             guard.insert(
                 req_id,
                 PendingRequest::Execute {
@@ -374,17 +555,18 @@ impl DaemonCoreBackend {
         }
 
         if let Err(err) = self
+            .control
             .write_tx
             .send(ClientFrame::Execute { req_id, cmd })
             .await
         {
-            self.pending.lock().await.remove(&req_id);
+            self.control.pending.lock().await.remove(&req_id);
             return Err(BroomieError::Other(format!(
                 "failed to send Execute frame to daemon: {err}"
             )));
         }
 
-        let cancel_tx = self.write_tx.clone();
+        let cancel_tx = self.control.write_tx.clone();
         let cancel_listener = cancel.clone();
         let cancel_guard = CancellationToken::new();
         let cancel_guard_clone = cancel_guard.clone();
@@ -404,44 +586,9 @@ impl DaemonCoreBackend {
         res
     }
 
-    async fn single_rpc(
-        &self,
-        frame: ClientFrame,
-        req_id: u64,
-    ) -> Result<ServerFrame, BroomieError> {
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut guard = self.pending.lock().await;
-            guard.insert(req_id, PendingRequest::Single(tx));
-        }
-
-        if let Err(err) = self.write_tx.send(frame).await {
-            self.pending.lock().await.remove(&req_id);
-            return Err(BroomieError::Other(format!(
-                "failed to send frame to daemon: {err}"
-            )));
-        }
-
-        rx.await
-            .map_err(|_| BroomieError::Other("daemon RPC response channel closed".to_string()))?
-    }
-
     /// Queries live runtime status from the connected daemon.
     pub async fn daemon_status(&self) -> Result<DaemonStatusInfo, BroomieError> {
-        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
-        match self
-            .single_rpc(ClientFrame::DaemonStatus { req_id }, req_id)
-            .await?
-        {
-            ServerFrame::Status { status, .. } => {
-                self.known_active_jobs
-                    .store(status.active_jobs, Ordering::SeqCst);
-                Ok(status)
-            }
-            other => Err(BroomieError::Other(format!(
-                "unexpected response to DaemonStatus: {other:?}"
-            ))),
-        }
+        self.control.daemon_status().await
     }
 
     /// Requests daemon shutdown, returning `(accepted, reason)`.
@@ -450,25 +597,7 @@ impl DaemonCoreBackend {
         graceful: bool,
         force: bool,
     ) -> Result<(bool, String), BroomieError> {
-        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
-        match self
-            .single_rpc(
-                ClientFrame::DaemonShutdown {
-                    req_id,
-                    graceful,
-                    force,
-                },
-                req_id,
-            )
-            .await?
-        {
-            ServerFrame::ShutdownAck {
-                accepted, reason, ..
-            } => Ok((accepted, reason)),
-            other => Err(BroomieError::Other(format!(
-                "unexpected response to DaemonShutdown: {other:?}"
-            ))),
-        }
+        self.control.request_shutdown(graceful, force).await
     }
 
     /// Submits a detached read-only/scan background job to the daemon.
@@ -477,40 +606,12 @@ impl DaemonCoreBackend {
         label: impl Into<String>,
         cmd: CoreCommand,
     ) -> Result<BackgroundJobInfo, BroomieError> {
-        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
-        match self
-            .single_rpc(
-                ClientFrame::SubmitJob {
-                    req_id,
-                    label: label.into(),
-                    cmd,
-                },
-                req_id,
-            )
-            .await?
-        {
-            ServerFrame::JobSubmitted { job, .. } => {
-                self.known_active_jobs.fetch_add(1, Ordering::SeqCst);
-                Ok(job)
-            }
-            other => Err(BroomieError::Other(format!(
-                "unexpected response to SubmitJob: {other:?}"
-            ))),
-        }
+        self.control.submit_background_job(label.into(), cmd).await
     }
 
     /// Lists all active and recently retained background jobs on the daemon.
     pub async fn list_background_jobs(&self) -> Result<Vec<BackgroundJobInfo>, BroomieError> {
-        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
-        match self
-            .single_rpc(ClientFrame::ListJobs { req_id }, req_id)
-            .await?
-        {
-            ServerFrame::JobsList { jobs, .. } => Ok(jobs),
-            other => Err(BroomieError::Other(format!(
-                "unexpected response to ListJobs: {other:?}"
-            ))),
-        }
+        self.control.list_background_jobs().await
     }
 
     /// Attaches to a background job, replaying buffered events and streaming live events until completion.
@@ -522,55 +623,9 @@ impl DaemonCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<BackgroundJobInfo, BroomieError> {
-        if cancel.is_cancelled() {
-            return Err(BroomieError::Cancelled);
-        }
-
-        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
-        let (done_tx, done_rx) = oneshot::channel();
-        {
-            let mut guard = self.pending.lock().await;
-            guard.insert(
-                req_id,
-                PendingRequest::AttachJob {
-                    events,
-                    done: done_tx,
-                },
-            );
-        }
-
-        if let Err(err) = self
-            .write_tx
-            .send(ClientFrame::AttachJob {
-                req_id,
-                job_id: job_id.into(),
-            })
+        self.control
+            .attach_background_job(job_id.into(), events, cancel)
             .await
-        {
-            self.pending.lock().await.remove(&req_id);
-            return Err(BroomieError::Other(format!(
-                "failed to send AttachJob frame to daemon: {err}"
-            )));
-        }
-
-        let cancel_tx = self.write_tx.clone();
-        let cancel_listener = cancel.clone();
-        let cancel_guard = CancellationToken::new();
-        let cancel_guard_clone = cancel_guard.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = cancel_guard_clone.cancelled() => {}
-                _ = cancel_listener.cancelled() => {
-                    drop(cancel_tx.send(ClientFrame::Cancel { req_id }).await);
-                }
-            }
-        });
-
-        let res = done_rx.await.map_err(|_| {
-            BroomieError::Other("daemon attach response channel closed".to_string())
-        })?;
-        cancel_guard.cancel();
-        res
     }
 
     /// Cancels a running background job by ID, returning `true` if a running job was signalled.
@@ -578,22 +633,49 @@ impl DaemonCoreBackend {
         &self,
         job_id: impl Into<String>,
     ) -> Result<bool, BroomieError> {
-        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
-        match self
-            .single_rpc(
-                ClientFrame::CancelJob {
-                    req_id,
-                    job_id: job_id.into(),
-                },
-                req_id,
-            )
-            .await?
-        {
-            ServerFrame::JobCancelled { cancelled, .. } => Ok(cancelled),
-            other => Err(BroomieError::Other(format!(
-                "unexpected response to CancelJob: {other:?}"
-            ))),
-        }
+        self.control.cancel_background_job(job_id.into()).await
+    }
+}
+
+#[async_trait]
+impl DaemonControl for DaemonCoreBackend {
+    async fn daemon_status(&self) -> Result<DaemonStatusInfo, BroomieError> {
+        self.control.daemon_status().await
+    }
+
+    async fn list_background_jobs(&self) -> Result<Vec<BackgroundJobInfo>, BroomieError> {
+        self.control.list_background_jobs().await
+    }
+
+    async fn submit_background_job(
+        &self,
+        label: String,
+        cmd: CoreCommand,
+    ) -> Result<BackgroundJobInfo, BroomieError> {
+        self.control.submit_background_job(label, cmd).await
+    }
+
+    async fn attach_background_job(
+        &self,
+        job_id: String,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<BackgroundJobInfo, BroomieError> {
+        self.control
+            .attach_background_job(job_id, events, cancel)
+            .await
+    }
+
+    async fn cancel_background_job(&self, job_id: String) -> Result<bool, BroomieError> {
+        self.control.cancel_background_job(job_id).await
+    }
+
+    async fn request_shutdown(
+        &self,
+        graceful: bool,
+        force: bool,
+    ) -> Result<(bool, String), BroomieError> {
+        self.control.request_shutdown(graceful, force).await
     }
 }
 
@@ -606,7 +688,9 @@ impl CoreBackend for DaemonCoreBackend {
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
         let needs_local_elevation = match &cmd {
-            CoreCommand::CleanItemsElevated { .. } => true,
+            CoreCommand::CleanItemsElevated { .. }
+            | CoreCommand::SetTouchId { .. }
+            | CoreCommand::SlimUniversalApps { .. } => true,
             CoreCommand::ApplyOptimization { recommendation, .. } => matches!(
                 recommendation.action,
                 OptimizationAction::Command {
@@ -647,12 +731,16 @@ impl CoreBackend for DaemonCoreBackend {
                 uptime_secs: self
                     .base_uptime_secs
                     .saturating_add(self.connected_at.elapsed().as_secs()),
-                active_jobs: self.known_active_jobs.load(Ordering::SeqCst),
+                active_jobs: self.control.known_active_jobs.load(Ordering::SeqCst),
                 persistent: self.persistent,
                 socket_path: self.socket_path.clone(),
             },
             build_id: self.daemon_build_id.clone(),
         }
+    }
+
+    fn daemon_control(&self) -> Option<Arc<dyn DaemonControl>> {
+        Some(Arc::clone(&self.control) as Arc<dyn DaemonControl>)
     }
 }
 
@@ -859,13 +947,109 @@ pub async fn connect_existing(
     }
 }
 
+fn daemon_cli_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "broomie.exe"
+    } else {
+        "broomie"
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolves the executable path used to auto-spawn a Broomie daemon for `client_kind`.
+///
+/// When `client_kind == ClientKind::Gui` and `spawn_exe_override` is `None`:
+/// 1. Looks for a sibling `broomie` / `broomie.exe` next to `current_exe`.
+/// 2. Falls back to searching `path_env` (`PATH`) for `broomie` / `broomie.exe`.
+/// 3. Never returns `broomie-gui` itself, returning [`BroomieError::NotFound`] so callers
+///    such as [`connect_or_fallback`] fall back cleanly to `Standalone`.
+pub fn resolve_daemon_spawn_exe_with(
+    client_kind: ClientKind,
+    spawn_exe_override: Option<&Path>,
+    current_exe: &Path,
+    path_env: Option<&OsStr>,
+) -> Result<PathBuf, BroomieError> {
+    if let Some(explicit) = spawn_exe_override {
+        return Ok(explicit.to_path_buf());
+    }
+
+    if client_kind != ClientKind::Gui {
+        return Ok(current_exe.to_path_buf());
+    }
+
+    let bin_name = daemon_cli_binary_name();
+    if let Some(parent) = current_exe.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let sibling = parent.join(bin_name);
+        if is_executable_file(&sibling) {
+            return Ok(sibling);
+        }
+    }
+
+    if let Some(path_var) = path_env {
+        for dir in std::env::split_paths(path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(bin_name);
+            if is_executable_file(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    Err(BroomieError::NotFound(format!(
+        "no sibling `{bin_name}` next to {} or in PATH; refusing recursive GUI daemon spawn",
+        current_exe.display()
+    )))
+}
+
+/// Resolves the daemon executable path using [`startup_exe`] and `PATH`.
+pub fn resolve_daemon_spawn_exe(config: &DaemonClientConfig) -> Result<PathBuf, BroomieError> {
+    let current = startup_exe();
+    let path_env = std::env::var_os("PATH");
+    resolve_daemon_spawn_exe_with(
+        config.client_kind,
+        config.spawn_exe.as_deref(),
+        &current,
+        path_env.as_deref(),
+    )
+}
+
 /// Connects to an existing daemon or auto-spawns one under `daemon.lock` with TOCTOU double-check.
 pub async fn connect_or_spawn(
     config: DaemonClientConfig,
 ) -> Result<DaemonCoreBackend, BroomieError> {
-    let exe = config.spawn_exe.clone().unwrap_or_else(startup_exe);
     let idle_timeout_secs = config.idle_timeout_secs;
+    let client_kind = config.client_kind;
+    let spawn_exe_override = config.spawn_exe.clone();
     connect_or_spawn_inner(&config, build_id(), move |endpoint| {
+        let current = startup_exe();
+        let path_env = std::env::var_os("PATH");
+        let exe = resolve_daemon_spawn_exe_with(
+            client_kind,
+            spawn_exe_override.as_deref(),
+            &current,
+            path_env.as_deref(),
+        )?;
         spawn_detached_daemon(&exe, endpoint, idle_timeout_secs, false)
     })
     .await

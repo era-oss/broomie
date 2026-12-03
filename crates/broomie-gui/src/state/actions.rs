@@ -1,0 +1,317 @@
+use std::path::PathBuf;
+
+use broomie_core::cleaners::RiskLevel;
+use broomie_core::monitor::ReapAction;
+use broomie_core::recovery::{ConflictPolicy, MediaCategory, ScanMode};
+use broomie_core::{
+    AutoStartMode, DeletionMode, Language, OptimizationCategory, OptimizationSeverity, ScanProfile,
+    ThemeKind,
+};
+
+use super::cleaner::{CargoSweepOption, CleanerCategoryFilter, RiskFilter};
+use super::disk::{AgeThresholdFilter, DiskSubView, DupesMode};
+use super::logs::GuiLogFilter;
+use super::modals::{CommandPaletteAction, GuiConfirmAction};
+use super::monitor::ProcessSort;
+use super::radar::{RadarSubView, RadarWindow};
+use super::recovery::{RecoverySubTab, RecoveryViewMode};
+use super::tools::{AppsSubView, OptimizeSubView, RemnantConfidenceFilter};
+use super::{GuiNavGroup, GuiSection};
+
+/// Unified action enum dispatched by all 13 views, global overlays, keyboard shortcuts, and tray.
+#[derive(Debug, Clone)]
+pub enum GuiAction {
+    // Navigation & Shell
+    Navigate(GuiSection),
+    ToggleNavGroup(GuiNavGroup),
+    RefreshActiveSection,
+    CancelActiveSlot,
+    SetSearchQuery(String),
+    ToggleCommandPalette,
+    CloseCommandPalette,
+    SetCommandPaletteQuery(String),
+    ExecutePaletteAction(CommandPaletteAction),
+    ToggleJobsDrawer,
+    CloseJobsDrawer,
+
+    // Deletion mode & Modals
+    SetDeletionMode(DeletionMode),
+    RequestConfirm {
+        title: String,
+        message: String,
+        is_danger: bool,
+        requires_checkbox: bool,
+        item_count: usize,
+        total_bytes: u64,
+        mode: Option<DeletionMode>,
+        action: Box<GuiConfirmAction>,
+    },
+    SetConfirmDangerAck(bool),
+    ConfirmModalExecute,
+    ConfirmModalCancel,
+
+    // Elevation
+    RequestElevateItem(String),
+    SubmitPasswordElevation,
+    SubmitNativeElevation,
+    CancelElevation,
+    CopyElevationCommand,
+
+    // Toasts
+    DismissToast(u64),
+    OpenLogsFromToast(u64),
+
+    // Clipboard & Native File Pickers
+    CopyText {
+        text: String,
+        toast_message: String,
+    },
+    PickFolder(FolderPickTarget),
+    PickFile(FilePickTarget),
+    PickSaveDiskImage,
+    PickExportReportPath,
+
+    // Dashboard & Smart Care & AutoStart
+    SmartCareScan,
+    SmartCarePreviewDryRun,
+    SmartCareRunSafeFixes,
+    ToggleAutoStart,
+    SetAutoStartMode(AutoStartMode),
+
+    // Cleaner & External Volume
+    SetCleanerCategoryFilter(CleanerCategoryFilter),
+    SetCleanerRiskFilter(RiskFilter),
+    ToggleCleanerAdminOnly,
+    ToggleCleanItem(String),
+    SelectSafeCleanerItems,
+    SelectAllCleanerItems,
+    ClearCleanerSelection,
+    RequestCleanCleaner,
+    SetExternalVolumeRoot(PathBuf),
+    ScanExternalVolume,
+    ToggleExternalItem(String),
+    RequestCleanExternalVolume,
+
+    // Dev Caches
+    SetDevIdleDays(u64),
+    ToggleDevIncludeRecent,
+    SetDevSweepOption(CargoSweepOption),
+    ScanDevCaches,
+    SelectSafeStaleDevItems,
+    RequestCleanDevCaches,
+
+    // Disk & Space Lens
+    SetDiskSubView(DiskSubView),
+    SetDiskRoot(PathBuf),
+    ScanDiskRoot,
+    SubmitDiskBackgroundJob,
+    DrillIntoDiskPath(PathBuf),
+    NavigateDiskBreadcrumb(usize),
+    SetDiskTreemapHover(Option<PathBuf>),
+    SetLargeMinSizeMb(u64),
+    SetLargeAgeFilter(AgeThresholdFilter),
+    ToggleLargeFile(PathBuf),
+    RequestCleanLargeFiles,
+    SetDupesMode(DupesMode),
+    ScanExactDuplicates,
+    SubmitDupesBackgroundJob,
+    ToggleExactDuplicate(PathBuf),
+    RequestCleanExactDuplicates,
+    ToggleHygienePath(PathBuf),
+    RequestCleanHygiene,
+    SetMediaMaxDistance(u32),
+    ToggleMediaIncludeVideo,
+    ScanMediaDuplicates,
+    ToggleMediaDuplicate(PathBuf),
+    RequestCleanMediaDuplicates,
+    ScanBrokenFiles,
+    ToggleBrokenFile(PathBuf),
+    RequestCleanBrokenFiles,
+
+    // Monitor
+    ToggleMonitorLive,
+    RefreshMonitorNow,
+    SetProcessSort(ProcessSort),
+
+    // Coding Agents
+    ToggleAgentsAnomaliesOnly,
+    SelectAgentPid(Option<u32>),
+    RequestReapAgents {
+        action: ReapAction,
+        dry_run: bool,
+    },
+
+    // Junk Radar & Sentinel & Audit
+    SetRadarSubView(RadarSubView),
+    SetRadarWindow(RadarWindow),
+    TakeJunkSnapshot,
+    InstallRadarTimer,
+    UninstallRadarTimer,
+    ToggleSentinelService,
+    AcknowledgeSentinelEvent(i64),
+    InspectSentinelAppInUninstaller(String),
+    RefreshAuditLogs,
+    SetAuditModeFilter(Option<String>),
+    SetAuditOutcomeFilter(Option<String>),
+    SelectAuditRecord(Option<i64>),
+
+    // Apps & Startup
+    SetAppsSubView(AppsSubView),
+    SelectInstalledApp(Option<String>),
+    SetAppsSourceFilter(Option<String>),
+    ToggleUninstallKeepData,
+    ToggleUninstallRemnantsOnly,
+    RequestUninstallApp,
+    ScanOrphansAndOutdated,
+    SetOrphanConfidenceFilter(Option<RemnantConfidenceFilter>),
+    ToggleOrphanEntry(String),
+    RequestCleanOrphans,
+    SetOutdatedManagerFilter(Option<String>),
+    SetStartupEnabled {
+        id: String,
+        enabled: bool,
+    },
+
+    // Optimize, Auto-Hygiene & Utilities
+    SetOptimizeSubView(OptimizeSubView),
+    SetOptCategoryFilter(Option<OptimizationCategory>),
+    SetOptSeverityFilter(Option<OptimizationSeverity>),
+    ToggleOptActionableOnly,
+    SelectOptimization(String),
+    DryRunOptimization(String),
+    RequestApplyOptimization(String),
+    ConfirmPendingOptimization,
+    CancelPendingOptimization,
+    ToggleHygieneProfileEnabled(String),
+    SetHygieneProfileInterval {
+        profile_name: String,
+        interval_hours: u64,
+    },
+    RunHygieneProfile {
+        profile_name: String,
+        dry_run: bool,
+    },
+    InstallHygieneTimer {
+        profile_name: String,
+        interval_hours: Option<u64>,
+    },
+    UninstallHygieneTimer(String),
+    RefreshDoctor,
+    RefreshTouchIdStatus,
+    RunTouchId {
+        enabled: bool,
+        dry_run: bool,
+    },
+    SetSlimRoot(PathBuf),
+    ScanUniversalApps,
+    ToggleSlimCandidate(PathBuf),
+    DryRunSlimSelected,
+    RequestApplySlimSelected,
+
+    // Settings & Updates
+    SetThemePreview(ThemeKind),
+    SetLanguagePreview(Language),
+    SetDefaultScanProfile(ScanProfile),
+    SetSettingsIdleDays(u64),
+    AddExcludePattern(String),
+    RemoveExcludePattern(usize),
+    AddWhitelistDomain(String),
+    RemoveWhitelistDomain(usize),
+    SetRunawayCpuPercent(f32),
+    SetRunawayRssMb(u64),
+    SetRadarIntervalMinutes(u64),
+    ToggleDaemonAutoStart,
+    SetDaemonIdleTimeoutSecs(u64),
+    ToggleDaemonEmbedSentinel,
+    ToggleMinimizeToTray,
+    SaveSettings,
+    ResetSettingsDraft,
+    CheckForUpdates,
+    ApplyVerifiedUpdate,
+    DismissUpdateBanner,
+
+    // Daemon Background Jobs
+    RefreshDaemonJobs,
+    AttachBackgroundJob(String),
+    CancelBackgroundJob(String),
+    RequestStopDaemon,
+
+    // Error Logs
+    SetLogFilter(GuiLogFilter),
+    SelectLog(u64),
+    ClearLogs,
+    ReloadFileLogs,
+    CopyBugReport,
+
+    // Data Recovery & Disk Imaging
+    SetRecoverySubTab(RecoverySubTab),
+    SetRecoveryViewMode(RecoveryViewMode),
+    ToggleRecoveryDryRun,
+    SetRecoveryConflictPolicy(ConflictPolicy),
+    RefreshRecoveryTrash,
+    SetRecoveryTrashSearch(String),
+    ToggleTrashItem(String),
+    SelectAllTrashItems,
+    ClearTrashSelection,
+    SetRecoveryTrashRestoreDest(Option<PathBuf>),
+    RequestUndoAuditSession(String),
+    RequestRestoreSelectedTrash,
+    RefreshRecoverySnapshots,
+    SelectRecoverySnapshot(String),
+    BrowseSnapshotPath(PathBuf),
+    NavigateSnapshotParent,
+    ToggleSnapshotEntry(PathBuf),
+    SetRecoverySnapshotRestoreDest(Option<PathBuf>),
+    RequestRestoreSelectedSnapshot,
+    RefreshRecoveryDrives,
+    SelectRecoverySource(PathBuf),
+    SetRecoveryScanMode(ScanMode),
+    ToggleRecoveryCategory(MediaCategory),
+    ClearRecoveryCategories,
+    StartRecoveryScan,
+    SubmitRecoveryScanBackgroundJob,
+    CancelRecoveryScan,
+    SetRecoveryCandidateSearch(String),
+    SetRecoveryRecoverabilityFilter(Option<String>),
+    ToggleRecoveryCandidate(u64),
+    SelectAllRecoveryCandidates,
+    ClearRecoveryCandidates,
+    FocusRecoveryCandidate(u64),
+    SetRecoveryExportDest(PathBuf),
+    ToggleRecoveryAllowUnknownDest,
+    RequestExportRecoveryCandidates,
+    SetRecoveryImageDest(PathBuf),
+    SetRecoveryImageMapPath(Option<PathBuf>),
+    ToggleRecoveryImageAllowUnknownDest,
+    StartRecoveryDiskImage,
+    SubmitRecoveryImageBackgroundJob,
+    CancelRecoveryDiskImage,
+    RefreshRecoverySessions,
+    LoadRecoverySession(String),
+    ResumeRecoverySession(String),
+    RequestDeleteRecoverySession(String),
+    StepRecoveryHexSector(i64),
+    SetRecoveryHexOffset(u64),
+}
+
+/// Target slot for a native folder-picker dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderPickTarget {
+    DiskRoot,
+    ExternalVolume,
+    SettingsExclude,
+    SlimRoot,
+    RecoveryTrashDest,
+    RecoverySnapshotDest,
+    RecoveryExportDest,
+}
+
+/// Target slot for a native file-picker dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilePickTarget {
+    RecoveryDiskImageSource,
+    RecoveryDiskImageResumeMap,
+}
+
+/// Risk level filter alias for clean type exports.
+pub type CleanerRiskFilterValue = RiskLevel;

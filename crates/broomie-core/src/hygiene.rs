@@ -459,6 +459,136 @@ fn is_schtasks_missing_error(msg: &str) -> bool {
         || lower.contains("no such")
 }
 
+fn parse_systemd_hygiene_interval_minutes(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("OnUnitActiveSec=") {
+            let v = val.trim();
+            if let Some(hours) = v.strip_suffix('h')
+                && let Ok(h) = hours.trim().parse::<u64>()
+            {
+                return Some(h.saturating_mul(60));
+            }
+            if let Some(mins) = v.strip_suffix('m')
+                && let Ok(m) = mins.trim().parse::<u64>()
+            {
+                return Some(m);
+            }
+        }
+    }
+    None
+}
+
+fn parse_launchd_hygiene_interval_minutes(content: &str) -> Option<u64> {
+    let idx = content.find("<key>StartInterval</key>")?;
+    let rest = &content[idx + "<key>StartInterval</key>".len()..];
+    let open = rest.find("<integer>")?;
+    let after_open = &rest[open + "<integer>".len()..];
+    let close = after_open.find("</integer>")?;
+    let secs = after_open[..close].trim().parse::<u64>().ok()?;
+    Some((secs / 60).max(1))
+}
+
+/// Inspects OS timer installation status for the named auto-hygiene profile without mutating state.
+pub fn hygiene_timer_status(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    profile_name: &str,
+) -> Result<TimerStatus, BroomieError> {
+    hygiene_timer_status_with_runner(profile, paths, profile_name, &OsTimerCommandRunner)
+}
+
+/// Dependency-injected variant of [`hygiene_timer_status`] for unit testing.
+pub fn hygiene_timer_status_with_runner(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    profile_name: &str,
+    runner: &dyn TimerCommandRunner,
+) -> Result<TimerStatus, BroomieError> {
+    validate_hygiene_profile_name(profile_name)?;
+
+    match &profile.os {
+        OsKind::Linux(_) => {
+            let timer_path = systemd_user_dir(paths).join(systemd_timer_name(profile_name));
+            if timer_path.is_file() {
+                let interval = std::fs::read_to_string(&timer_path)
+                    .ok()
+                    .and_then(|c| parse_systemd_hygiene_interval_minutes(&c));
+                Ok(TimerStatus {
+                    installed: true,
+                    backend: "systemd-user".to_string(),
+                    unit_path: Some(timer_path),
+                    interval_minutes: interval,
+                    detail: format!("systemd --user hygiene timer `{profile_name}` installed"),
+                })
+            } else {
+                Ok(TimerStatus {
+                    installed: false,
+                    backend: "systemd-user".to_string(),
+                    unit_path: Some(timer_path),
+                    interval_minutes: None,
+                    detail: format!("systemd --user hygiene timer `{profile_name}` not installed"),
+                })
+            }
+        }
+        OsKind::MacOs { .. } => {
+            let plist_path = launchd_plist_path(paths, profile_name);
+            if plist_path.is_file() {
+                let interval = std::fs::read_to_string(&plist_path)
+                    .ok()
+                    .and_then(|c| parse_launchd_hygiene_interval_minutes(&c));
+                Ok(TimerStatus {
+                    installed: true,
+                    backend: "launchd".to_string(),
+                    unit_path: Some(plist_path),
+                    interval_minutes: interval,
+                    detail: format!("LaunchAgent {} installed", launchd_label(profile_name)),
+                })
+            } else {
+                Ok(TimerStatus {
+                    installed: false,
+                    backend: "launchd".to_string(),
+                    unit_path: Some(plist_path),
+                    interval_minutes: None,
+                    detail: format!("LaunchAgent {} not installed", launchd_label(profile_name)),
+                })
+            }
+        }
+        OsKind::Windows { .. } => {
+            let task_name = windows_task_name(profile_name);
+            #[cfg(target_os = "windows")]
+            {
+                if let Ok(out) = runner.run("schtasks", &["/Query", "/TN", &task_name]) {
+                    return Ok(TimerStatus {
+                        installed: true,
+                        backend: "windows-task-scheduler".to_string(),
+                        unit_path: None,
+                        interval_minutes: None,
+                        detail: if out.is_empty() {
+                            format!("Scheduled task {task_name} present")
+                        } else {
+                            out.lines()
+                                .next()
+                                .unwrap_or("Scheduled task present")
+                                .to_string()
+                        },
+                    });
+                }
+            }
+            let _ = runner;
+            Ok(TimerStatus {
+                installed: false,
+                backend: "windows-task-scheduler".to_string(),
+                unit_path: None,
+                interval_minutes: None,
+                detail: format!(
+                    "Scheduled task {task_name} not installed (verify with `schtasks /Query /TN {task_name}`)"
+                ),
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {

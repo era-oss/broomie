@@ -1,18 +1,31 @@
-//! Native GPU desktop UI for broomie built with `anomalyco/rune`.
+//! Native GPU desktop UI for broomie built with `anomalyco/rune` and `rune-kit`.
 
 pub mod adapter;
+#[cfg(feature = "rune-ui")]
+pub mod app;
+#[cfg(feature = "rune-ui")]
+pub mod components;
 pub mod error;
 pub mod state;
 #[cfg(feature = "rune-ui")]
-pub mod ui;
+pub mod theme;
+#[cfg(feature = "rune-ui")]
+pub mod views;
+#[cfg(feature = "rune-ui")]
+pub mod widgets;
 
 pub use adapter::GuiAdapter;
+#[cfg(feature = "rune-ui")]
+pub use app::{new_headless_runtime, run_gui, run_gui_with_handle, view_gui};
 pub use error::GuiError;
 pub use state::{
-    FlatAgentRow, GUI_LARGE_FILE_THRESHOLDS_MB, GuiCleanAction, GuiElevationPrompt, GuiLogFilter,
-    GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToast, GuiToastLevel,
+    FlatAgentRow, GUI_LARGE_FILE_THRESHOLDS_MB, GuiAction, GuiCleanAction, GuiConfirmAction,
+    GuiConfirmModal, GuiElevationPrompt, GuiLogFilter, GuiNavGroup, GuiOptimizeAction,
+    GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToast, GuiToastLevel,
     format_autostart_backend, format_autostart_mode, format_runtime_mode_badge,
     next_autostart_toggle_target,
 };
 #[cfg(feature = "rune-ui")]
-pub use ui::{new_headless_runtime, run_gui, view_gui};
+pub use theme::BroomieTheme;
+#[cfg(feature = "rune-ui")]
+pub use widgets::GuiHost;

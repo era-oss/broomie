@@ -2,27 +2,141 @@
 //! SemVer comparison, and pure-Rust FIPS 180-4 SHA-256 verification).
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use broomie_platform::{OsKind, PlatformProfile};
+use broomie_platform::{OsKind, PlatformProfile, StandardPaths};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::BroomieError;
 use crate::safety::run_bounded_cli_command;
 
+/// Default GitHub repository slug used for Broomie release update checks.
+pub const DEFAULT_UPDATE_REPO: &str = "era-oss/broomie";
+
+/// Minimum interval between automatic GitHub Releases update checks (12 hours = max 2 checks/day).
+pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 12 * 60 * 60;
+
+/// Environment variable that disables non-forced update checks when set to a truthy value (`1`, `true`, `yes`).
+pub const BROOMIE_NO_UPDATE_CHECK_ENV: &str = "BROOMIE_NO_UPDATE_CHECK";
+
+const UPDATE_CHECK_CACHE_FILENAME: &str = "update_check_cache.json";
 const MAX_NOTES_EXCERPT_CHARS: usize = 512;
 const GITHUB_API_TIMEOUT: Duration = Duration::from_secs(12);
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const ARCHIVE_EXTRACT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_UPDATE_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 
+/// Release artifact package target for dual CLI + GUI self-update matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UpdatePackage {
+    #[default]
+    Cli,
+    Gui,
+}
+
+impl UpdatePackage {
+    /// Returns the archive filename prefix used in dual-package GitHub releases.
+    pub fn archive_prefix(self) -> &'static str {
+        match self {
+            Self::Cli => "broomie-cli-",
+            Self::Gui => "broomie-gui-",
+        }
+    }
+
+    /// Returns the executable binary stem expected inside the release archive.
+    pub fn binary_name(self) -> &'static str {
+        match self {
+            Self::Cli => "broomie",
+            Self::Gui => "broomie-gui",
+        }
+    }
+}
+
+/// Packaging format of the currently running executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InstallPackaging {
+    StandaloneBinary,
+    PackagedBundle,
+}
+
+/// Detects whether `exe_path` is running inside a packaged desktop bundle (`.app`,
+/// Linux AppImage, or Windows MSI / Program Files install) or as a standalone binary.
+pub fn detect_install_packaging(exe_path: &Path, profile: &PlatformProfile) -> InstallPackaging {
+    let appimage_env = std::env::var_os("APPIMAGE").map(|v| v.to_string_lossy().into_owned());
+    detect_install_packaging_with(exe_path, profile, appimage_env.as_deref())
+}
+
+/// Testable variant of [`detect_install_packaging`] accepting an explicit `APPIMAGE` value.
+pub fn detect_install_packaging_with(
+    exe_path: &Path,
+    profile: &PlatformProfile,
+    appimage_env: Option<&str>,
+) -> InstallPackaging {
+    match &profile.os {
+        OsKind::MacOs { .. } => {
+            let in_app_bundle = exe_path.components().any(|c| {
+                c.as_os_str()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with(".app")
+            });
+            if in_app_bundle {
+                InstallPackaging::PackagedBundle
+            } else {
+                InstallPackaging::StandaloneBinary
+            }
+        }
+        OsKind::Linux(_) => {
+            if appimage_env.is_some_and(|v| !v.trim().is_empty()) {
+                InstallPackaging::PackagedBundle
+            } else {
+                InstallPackaging::StandaloneBinary
+            }
+        }
+        OsKind::Windows { .. } => {
+            let norm = exe_path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            let trimmed = norm.strip_prefix("//?/").unwrap_or(&norm);
+            let is_program_files_path = |s: &str| -> bool {
+                let after_drive = if s.as_bytes().get(1).is_some_and(|&b| b == b':') {
+                    &s[2..]
+                } else {
+                    s
+                };
+                after_drive.starts_with("/program files/")
+                    || after_drive.starts_with("/program files (x86)/")
+            };
+            let matches_env_pf = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+                .iter()
+                .filter_map(std::env::var_os)
+                .map(|v| {
+                    v.to_string_lossy()
+                        .replace('\\', "/")
+                        .trim_end_matches('/')
+                        .to_ascii_lowercase()
+                })
+                .filter(|p| !p.is_empty())
+                .any(|pf| trimmed == pf || trimmed.starts_with(&format!("{pf}/")));
+            if is_program_files_path(trimmed) || matches_env_pf {
+                InstallPackaging::PackagedBundle
+            } else {
+                InstallPackaging::StandaloneBinary
+            }
+        }
+    }
+}
+
 /// Result of checking a GitHub repository's latest release against the running version.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct UpdateCheckResult {
     pub current_version: String,
     pub latest_version: String,
@@ -32,6 +146,12 @@ pub struct UpdateCheckResult {
     pub asset_url: Option<String>,
     pub sha256_url: Option<String>,
     pub notes_excerpt: Option<String>,
+    #[serde(default)]
+    pub checked_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub from_cache: bool,
+    #[serde(default)]
+    pub next_check_at: Option<DateTime<Utc>>,
 }
 
 /// Alias for [`UpdateCheckResult`].
@@ -208,18 +328,58 @@ fn is_installer_script(name_lower: &str) -> bool {
     name_lower.ends_with(".sh") || name_lower.ends_with(".ps1")
 }
 
-fn is_target_broomie_sha256_asset(name: &str, target_triple: &str) -> bool {
+fn is_desktop_bundle_asset(name_lower: &str) -> bool {
+    name_lower.ends_with(".dmg")
+        || name_lower.ends_with(".appimage")
+        || name_lower.ends_with(".msi")
+        || name_lower.ends_with(".pkg")
+        || name_lower.ends_with(".deb")
+        || name_lower.ends_with(".rpm")
+}
+
+fn matches_package_prefix(
+    name_lower: &str,
+    package: UpdatePackage,
+    allow_legacy_cli: bool,
+) -> bool {
+    match package {
+        UpdatePackage::Cli => {
+            if name_lower.starts_with("broomie-cli-") {
+                true
+            } else if allow_legacy_cli {
+                name_lower.starts_with("broomie-")
+                    && !name_lower.starts_with("broomie-gui-")
+                    && !name_lower.starts_with("broomie-cli-")
+            } else {
+                false
+            }
+        }
+        UpdatePackage::Gui => name_lower.starts_with("broomie-gui-"),
+    }
+}
+
+fn is_target_package_sha256_asset(
+    name: &str,
+    target_triple: &str,
+    package: UpdatePackage,
+    allow_legacy_cli: bool,
+) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".sh.sha256")
-        || lower.ends_with(".sh.sha256sum")
-        || lower.ends_with(".ps1.sha256")
-        || lower.ends_with(".ps1.sha256sum")
-    {
+    let base_lower = if let Some(stripped) = lower.strip_suffix(".sha256") {
+        stripped
+    } else if let Some(stripped) = lower.strip_suffix(".sha256sum") {
+        stripped
+    } else {
+        return false;
+    };
+
+    if is_installer_script(base_lower) || is_desktop_bundle_asset(base_lower) {
         return false;
     }
-    lower.starts_with("broomie-")
+
+    matches_package_prefix(&lower, package, allow_legacy_cli)
         && name.contains(target_triple)
-        && (lower.ends_with(".sha256") || lower.ends_with(".sha256sum"))
+        && is_archive_asset(base_lower)
 }
 fn is_manifest_checksum_name(name_lower: &str) -> bool {
     matches!(
@@ -243,11 +403,23 @@ fn excerpt_release_notes(body: Option<&str>) -> Option<String> {
 }
 
 /// Parses a GitHub Releases API JSON payload (`/repos/{owner}/{repo}/releases/latest`)
-/// into an [`UpdateCheckResult`] matched against `target_triple`.
+/// into an [`UpdateCheckResult`] matched against `target_triple` for the CLI package.
 pub fn parse_github_release_json(
     raw: &str,
     current_version: &str,
     target_triple: &str,
+) -> Result<UpdateCheckResult, BroomieError> {
+    parse_github_release_json_for_package(raw, current_version, target_triple, UpdatePackage::Cli)
+}
+
+/// Parses a GitHub Releases API JSON payload into an [`UpdateCheckResult`] matched against
+/// `target_triple` and `package` (`broomie-cli-` for [`UpdatePackage::Cli`] with legacy
+/// single-package fallback, or strictly `broomie-gui-` for [`UpdatePackage::Gui`]).
+pub fn parse_github_release_json_for_package(
+    raw: &str,
+    current_version: &str,
+    target_triple: &str,
+    package: UpdatePackage,
 ) -> Result<UpdateCheckResult, BroomieError> {
     let val: serde_json::Value = serde_json::from_str(raw.trim())
         .map_err(|e| BroomieError::Other(format!("failed to parse GitHub release JSON: {e}")))?;
@@ -296,20 +468,29 @@ pub fn parse_github_release_json(
         }
     }
 
-    // Prefer archive assets (.tar.xz, .tar.gz, .zip, ...) matching the target triple,
-    // then non-script/non-checksum assets matching the target triple.
+    let has_cli_prefixed_assets = assets
+        .iter()
+        .any(|(name, _)| name.to_ascii_lowercase().starts_with("broomie-cli-"));
+    let allow_legacy_cli = package == UpdatePackage::Cli && !has_cli_prefixed_assets;
+
+    // Prefer archive assets (.tar.xz, .tar.gz, .zip, ...) matching package + target triple,
+    // then non-script/non-bundle/non-checksum assets matching package + target triple.
     let selected_asset = assets
         .iter()
         .find(|(name, _)| {
             let lower = name.to_ascii_lowercase();
-            name.contains(target_triple) && is_archive_asset(&lower)
+            matches_package_prefix(&lower, package, allow_legacy_cli)
+                && name.contains(target_triple)
+                && is_archive_asset(&lower)
         })
         .or_else(|| {
             assets.iter().find(|(name, _)| {
                 let lower = name.to_ascii_lowercase();
-                name.contains(target_triple)
+                matches_package_prefix(&lower, package, allow_legacy_cli)
+                    && name.contains(target_triple)
                     && !is_checksum_or_signature_asset(&lower)
                     && !is_installer_script(&lower)
+                    && !is_desktop_bundle_asset(&lower)
             })
         })
         .copied();
@@ -330,7 +511,14 @@ pub fn parse_github_release_json(
             selected_asset.and_then(|_| {
                 assets
                     .iter()
-                    .find(|(name, _)| is_target_broomie_sha256_asset(name, target_triple))
+                    .find(|(name, _)| {
+                        is_target_package_sha256_asset(
+                            name,
+                            target_triple,
+                            package,
+                            allow_legacy_cli,
+                        )
+                    })
                     .map(|(_, url)| (*url).to_string())
             })
         })
@@ -350,6 +538,9 @@ pub fn parse_github_release_json(
         asset_url,
         sha256_url,
         notes_excerpt,
+        checked_at: None,
+        from_cache: false,
+        next_check_at: None,
     })
 }
 
@@ -566,11 +757,22 @@ fn validate_github_repo_slug(repo: &str) -> Result<&str, BroomieError> {
     Ok(trimmed)
 }
 
-/// Strictly read-only GitHub Releases latest-version check using bounded `curl -fsSL --max-time 10`.
+/// Strictly read-only GitHub Releases latest-version check using bounded `curl -fsSL --max-time 10`
+/// targeting [`UpdatePackage::Cli`].
 pub fn check_github_release(
     repo: &str,
     current_version: &str,
     profile: &PlatformProfile,
+) -> Result<UpdateCheckResult, BroomieError> {
+    check_github_release_for_package(repo, current_version, profile, UpdatePackage::Cli)
+}
+
+/// Strictly read-only GitHub Releases latest-version check for `package` (`Cli` or `Gui`).
+pub fn check_github_release_for_package(
+    repo: &str,
+    current_version: &str,
+    profile: &PlatformProfile,
+    package: UpdatePackage,
 ) -> Result<UpdateCheckResult, BroomieError> {
     let slug = validate_github_repo_slug(repo)?;
     let url = format!("https://api.github.com/repos/{slug}/releases/latest");
@@ -592,7 +794,171 @@ pub fn check_github_release(
             profile.arch
         ))
     })?;
-    parse_github_release_json(&body, current_version, triple)
+    parse_github_release_json_for_package(&body, current_version, triple, package)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct UpdateCheckCacheStore {
+    #[serde(default)]
+    entries: BTreeMap<String, UpdateCheckResult>,
+}
+
+fn cache_entry_key(package: UpdatePackage, repo: &str) -> String {
+    let pkg = match package {
+        UpdatePackage::Cli => "cli",
+        UpdatePackage::Gui => "gui",
+    };
+    format!("{pkg}:{}", repo.trim())
+}
+
+fn is_env_truthy(var_name: &str) -> bool {
+    std::env::var(var_name).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+/// Returns the persistent JSON cache path for rate-limited GitHub release update checks.
+pub fn update_check_cache_path(paths: &StandardPaths) -> PathBuf {
+    paths.state_dir.join(UPDATE_CHECK_CACHE_FILENAME)
+}
+
+/// Loads a cached [`UpdateCheckResult`] for `(package, repo)` if it is fresher than
+/// [`UPDATE_CHECK_INTERVAL_SECS`] (12 hours) relative to `now` and matches `current_version`.
+pub fn load_cached_update_check(
+    paths: &StandardPaths,
+    repo: &str,
+    current_version: &str,
+    package: UpdatePackage,
+    now: DateTime<Utc>,
+) -> Option<UpdateCheckResult> {
+    let cache_path = update_check_cache_path(paths);
+    let raw = std::fs::read_to_string(&cache_path).ok()?;
+    let store: UpdateCheckCacheStore = serde_json::from_str(&raw).ok()?;
+    let key = cache_entry_key(package, repo);
+    let mut entry = store.entries.get(&key)?.clone();
+
+    if strip_v_prefix(&entry.current_version) != strip_v_prefix(current_version) {
+        return None;
+    }
+
+    let checked_at = entry.checked_at?;
+    let interval = ChronoDuration::seconds(UPDATE_CHECK_INTERVAL_SECS as i64);
+    let age = now.signed_duration_since(checked_at);
+    if age < ChronoDuration::zero() || age >= interval {
+        return None;
+    }
+
+    entry.from_cache = true;
+    entry.next_check_at = Some(checked_at + interval);
+    Some(entry)
+}
+
+/// Atomically persists an [`UpdateCheckResult`] for `(package, repo)` into
+/// `paths.state_dir/update_check_cache.json`, preserving entries for other packages/repos.
+pub fn save_cached_update_check(
+    paths: &StandardPaths,
+    repo: &str,
+    package: UpdatePackage,
+    result: &UpdateCheckResult,
+) -> Result<(), BroomieError> {
+    let cache_path = update_check_cache_path(paths);
+    let parent = cache_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let mut store = match std::fs::read_to_string(&cache_path) {
+        Ok(raw) => serde_json::from_str::<UpdateCheckCacheStore>(&raw).unwrap_or_default(),
+        Err(_) => UpdateCheckCacheStore::default(),
+    };
+
+    let key = cache_entry_key(package, repo);
+    store.entries.insert(key, result.clone());
+
+    let serialized = serde_json::to_vec_pretty(&store)
+        .map_err(|e| BroomieError::Other(format!("failed to serialize update check cache: {e}")))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&serialized)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&cache_path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Checks GitHub Releases for `package` with 12-hour persistent rate-limit caching and
+/// `BROOMIE_NO_UPDATE_CHECK` opt-out support. Pass `force = true` to bypass both.
+pub fn check_github_release_cached(
+    paths: &StandardPaths,
+    repo: &str,
+    current_version: &str,
+    profile: &PlatformProfile,
+    package: UpdatePackage,
+    force: bool,
+) -> Result<UpdateCheckResult, BroomieError> {
+    let no_update_check = is_env_truthy(BROOMIE_NO_UPDATE_CHECK_ENV);
+    check_github_release_cached_with(
+        paths,
+        repo,
+        current_version,
+        package,
+        force,
+        no_update_check,
+        Utc::now(),
+        || check_github_release_for_package(repo, current_version, profile, package),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_github_release_cached_with<F>(
+    paths: &StandardPaths,
+    repo: &str,
+    current_version: &str,
+    package: UpdatePackage,
+    force: bool,
+    no_update_check: bool,
+    now: DateTime<Utc>,
+    fetch_fn: F,
+) -> Result<UpdateCheckResult, BroomieError>
+where
+    F: FnOnce() -> Result<UpdateCheckResult, BroomieError>,
+{
+    if !force {
+        if let Some(cached) = load_cached_update_check(paths, repo, current_version, package, now) {
+            return Ok(cached);
+        }
+
+        if no_update_check {
+            let ver = strip_v_prefix(current_version).to_string();
+            return Ok(UpdateCheckResult {
+                current_version: ver.clone(),
+                latest_version: ver,
+                update_available: false,
+                release_url: format!("https://github.com/{}/releases", repo.trim()),
+                asset_name: None,
+                asset_url: None,
+                sha256_url: None,
+                notes_excerpt: None,
+                checked_at: None,
+                from_cache: false,
+                next_check_at: None,
+            });
+        }
+    }
+
+    let mut result = fetch_fn()?;
+    let interval = ChronoDuration::seconds(UPDATE_CHECK_INTERVAL_SECS as i64);
+    result.checked_at = Some(now);
+    result.from_cache = false;
+    result.next_check_at = Some(now + interval);
+
+    if let Err(err) = save_cached_update_check(paths, repo, package, &result) {
+        tracing::warn!(%err, repo, ?package, "failed to persist update check cache");
+    }
+
+    Ok(result)
 }
 
 fn validate_https_url(url: &str, label: &str) -> Result<(), BroomieError> {
@@ -1010,7 +1376,7 @@ where
 }
 
 /// Downloads, SHA-256-verifies, extracts, and atomically installs an update described by `info`
-/// onto `current_exe`.
+/// onto `current_exe` for [`UpdatePackage::Cli`].
 ///
 /// **Fail-closed:** Refuses if `update_available` is `false`, `asset_url` or `sha256_url` is
 /// missing, HTTPS download fails, checksum manifest lacks a digest for the asset, SHA-256
@@ -1019,10 +1385,30 @@ pub fn apply_github_release_update(
     info: &UpdateCheckResult,
     current_exe: &Path,
 ) -> Result<UpdateApplyResult, BroomieError> {
+    apply_github_release_update_for_package(info, current_exe, UpdatePackage::Cli)
+}
+
+/// Package-aware variant of [`apply_github_release_update`].
+///
+/// Refuses self-swapping packaged desktop bundles (`.app`, AppImage, or Windows MSI/Program Files
+/// installations), directing users to download the updated bundle from `info.release_url`.
+pub fn apply_github_release_update_for_package(
+    info: &UpdateCheckResult,
+    current_exe: &Path,
+    package: UpdatePackage,
+) -> Result<UpdateApplyResult, BroomieError> {
     if !info.update_available {
         return Err(BroomieError::Other(format!(
             "no update available (current={}, latest={})",
             info.current_version, info.latest_version
+        )));
+    }
+
+    let host_profile = PlatformProfile::detect();
+    if detect_install_packaging(current_exe, &host_profile) == InstallPackaging::PackagedBundle {
+        return Err(BroomieError::Other(format!(
+            "self-update binary swap is disabled for packaged bundles; download the latest release bundle from {}",
+            info.release_url
         )));
     }
 
@@ -1099,11 +1485,7 @@ pub fn apply_github_release_update(
         )));
     }
 
-    let expected_bin = current_exe
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("broomie");
+    let expected_bin = package.binary_name();
     let binary_bytes = extract_binary_from_archive_bytes(&archive_bytes, asset_name, expected_bin)?;
     let backup_path = atomic_swap_binary_with_rollback(&binary_bytes, current_exe)?;
 
@@ -1375,6 +1757,7 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *dist/broomie-x
             asset_url: Some("https://example.invalid/broomie.tar.gz".to_string()),
             sha256_url: Some("https://example.invalid/broomie.tar.gz.sha256".to_string()),
             notes_excerpt: None,
+            ..UpdateCheckResult::default()
         };
         assert!(apply_github_release_update(&no_update, &exe).is_err());
 
@@ -1462,6 +1845,621 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *dist/broomie-x
         assert_eq!(
             std::fs::read(&backup).expect("read backup"),
             b"OLD_BINARY_V1"
+        );
+    }
+
+    #[test]
+    fn dual_package_release_json_separates_cli_gui_and_desktop_bundles() {
+        let json = r###"{
+            "tag_name": "v0.6.0",
+            "html_url": "https://github.com/era-oss/broomie/releases/tag/v0.6.0",
+            "body": "Dual CLI + GUI release",
+            "assets": [
+                {
+                    "name": "broomie-cli-installer.sh",
+                    "browser_download_url": "https://example.invalid/broomie-cli-installer.sh"
+                },
+                {
+                    "name": "broomie-gui-installer.sh",
+                    "browser_download_url": "https://example.invalid/broomie-gui-installer.sh"
+                },
+                {
+                    "name": "broomie-cli-x86_64-unknown-linux-gnu.tar.xz",
+                    "browser_download_url": "https://example.invalid/broomie-cli-x86_64-unknown-linux-gnu.tar.xz"
+                },
+                {
+                    "name": "broomie-cli-x86_64-unknown-linux-gnu.tar.xz.sha256",
+                    "browser_download_url": "https://example.invalid/broomie-cli-x86_64-unknown-linux-gnu.tar.xz.sha256"
+                },
+                {
+                    "name": "broomie-gui-x86_64-unknown-linux-gnu.tar.xz",
+                    "browser_download_url": "https://example.invalid/broomie-gui-x86_64-unknown-linux-gnu.tar.xz"
+                },
+                {
+                    "name": "broomie-gui-x86_64-unknown-linux-gnu.tar.xz.sha256",
+                    "browser_download_url": "https://example.invalid/broomie-gui-x86_64-unknown-linux-gnu.tar.xz.sha256"
+                },
+                {
+                    "name": "broomie-gui-v0.6.0-x86_64-unknown-linux-gnu.AppImage",
+                    "browser_download_url": "https://example.invalid/broomie-gui-v0.6.0-x86_64-unknown-linux-gnu.AppImage"
+                },
+                {
+                    "name": "broomie-gui-v0.6.0-x86_64-unknown-linux-gnu.AppImage.sha256",
+                    "browser_download_url": "https://example.invalid/broomie-gui-v0.6.0-x86_64-unknown-linux-gnu.AppImage.sha256"
+                },
+                {
+                    "name": "broomie-gui-v0.6.0-aarch64-apple-darwin.dmg",
+                    "browser_download_url": "https://example.invalid/broomie-gui-v0.6.0-aarch64-apple-darwin.dmg"
+                },
+                {
+                    "name": "broomie-gui-v0.6.0-aarch64-apple-darwin.dmg.sha256",
+                    "browser_download_url": "https://example.invalid/broomie-gui-v0.6.0-aarch64-apple-darwin.dmg.sha256"
+                },
+                {
+                    "name": "broomie-gui-x86_64-pc-windows-msvc.msi",
+                    "browser_download_url": "https://example.invalid/broomie-gui-x86_64-pc-windows-msvc.msi"
+                },
+                {
+                    "name": "broomie-gui-x86_64-pc-windows-msvc.msi.sha256",
+                    "browser_download_url": "https://example.invalid/broomie-gui-x86_64-pc-windows-msvc.msi.sha256"
+                },
+                {
+                    "name": "broomie-cli-x86_64-pc-windows-msvc.zip",
+                    "browser_download_url": "https://example.invalid/broomie-cli-x86_64-pc-windows-msvc.zip"
+                },
+                {
+                    "name": "broomie-cli-x86_64-pc-windows-msvc.zip.sha256",
+                    "browser_download_url": "https://example.invalid/broomie-cli-x86_64-pc-windows-msvc.zip.sha256"
+                },
+                {
+                    "name": "broomie-gui-x86_64-pc-windows-msvc.zip",
+                    "browser_download_url": "https://example.invalid/broomie-gui-x86_64-pc-windows-msvc.zip"
+                },
+                {
+                    "name": "broomie-gui-x86_64-pc-windows-msvc.zip.sha256",
+                    "browser_download_url": "https://example.invalid/broomie-gui-x86_64-pc-windows-msvc.zip.sha256"
+                }
+            ]
+        }"###;
+
+        let cli_linux = parse_github_release_json_for_package(
+            json,
+            "0.5.0",
+            "x86_64-unknown-linux-gnu",
+            UpdatePackage::Cli,
+        )
+        .expect("parse cli linux");
+        assert_eq!(
+            cli_linux.asset_name.as_deref(),
+            Some("broomie-cli-x86_64-unknown-linux-gnu.tar.xz")
+        );
+        assert_eq!(
+            cli_linux.sha256_url.as_deref(),
+            Some("https://example.invalid/broomie-cli-x86_64-unknown-linux-gnu.tar.xz.sha256")
+        );
+
+        let gui_linux = parse_github_release_json_for_package(
+            json,
+            "0.5.0",
+            "x86_64-unknown-linux-gnu",
+            UpdatePackage::Gui,
+        )
+        .expect("parse gui linux");
+        assert_eq!(
+            gui_linux.asset_name.as_deref(),
+            Some("broomie-gui-x86_64-unknown-linux-gnu.tar.xz")
+        );
+        assert_eq!(
+            gui_linux.sha256_url.as_deref(),
+            Some("https://example.invalid/broomie-gui-x86_64-unknown-linux-gnu.tar.xz.sha256")
+        );
+
+        // macOS DMG must NOT be chosen when no GUI tar.xz exists for aarch64-apple-darwin.
+        let gui_mac_dmg_only = parse_github_release_json_for_package(
+            json,
+            "0.5.0",
+            "aarch64-apple-darwin",
+            UpdatePackage::Gui,
+        )
+        .expect("parse gui mac dmg-only");
+        assert!(gui_mac_dmg_only.asset_name.is_none());
+        assert!(gui_mac_dmg_only.sha256_url.is_none());
+
+        // Windows must pick .zip over .msi and match exact package prefix.
+        let gui_win = parse_github_release_json_for_package(
+            json,
+            "0.5.0",
+            "x86_64-pc-windows-msvc",
+            UpdatePackage::Gui,
+        )
+        .expect("parse gui windows");
+        assert_eq!(
+            gui_win.asset_name.as_deref(),
+            Some("broomie-gui-x86_64-pc-windows-msvc.zip")
+        );
+        assert_eq!(
+            gui_win.sha256_url.as_deref(),
+            Some("https://example.invalid/broomie-gui-x86_64-pc-windows-msvc.zip.sha256")
+        );
+
+        let cli_win = parse_github_release_json(json, "0.5.0", "x86_64-pc-windows-msvc")
+            .expect("parse cli windows via default helper");
+        assert_eq!(
+            cli_win.asset_name.as_deref(),
+            Some("broomie-cli-x86_64-pc-windows-msvc.zip")
+        );
+        assert_eq!(
+            cli_win.sha256_url.as_deref(),
+            Some("https://example.invalid/broomie-cli-x86_64-pc-windows-msvc.zip.sha256")
+        );
+    }
+
+    #[test]
+    fn dual_package_checksum_never_crosses_cli_and_gui_or_bundles() {
+        let json = r###"{
+            "tag_name": "v0.6.0",
+            "html_url": "https://github.com/era-oss/broomie/releases/tag/v0.6.0",
+            "assets": [
+                {
+                    "name": "broomie-cli-x86_64-unknown-linux-gnu.tar.xz",
+                    "browser_download_url": "https://example.invalid/broomie-cli-x86_64-unknown-linux-gnu.tar.xz"
+                },
+                {
+                    "name": "broomie-gui-x86_64-unknown-linux-gnu.tar.xz.sha256",
+                    "browser_download_url": "https://example.invalid/broomie-gui-x86_64-unknown-linux-gnu.tar.xz.sha256"
+                },
+                {
+                    "name": "broomie-gui-v0.6.0-x86_64-unknown-linux-gnu.AppImage.sha256",
+                    "browser_download_url": "https://example.invalid/broomie-gui-v0.6.0-x86_64-unknown-linux-gnu.AppImage.sha256"
+                }
+            ]
+        }"###;
+
+        let cli = parse_github_release_json_for_package(
+            json,
+            "0.5.0",
+            "x86_64-unknown-linux-gnu",
+            UpdatePackage::Cli,
+        )
+        .expect("parse cli");
+        assert_eq!(
+            cli.asset_name.as_deref(),
+            Some("broomie-cli-x86_64-unknown-linux-gnu.tar.xz")
+        );
+        assert!(
+            cli.sha256_url.is_none(),
+            "CLI must NOT pick GUI or AppImage sha256: {:?}",
+            cli.sha256_url
+        );
+    }
+
+    #[test]
+    fn detect_install_packaging_identifies_macos_app_linux_appimage_and_windows_msi() {
+        let mac = profile_for(
+            OsKind::MacOs {
+                version: "15.2".to_string(),
+            },
+            "aarch64",
+        );
+        assert_eq!(
+            detect_install_packaging_with(
+                Path::new("/Applications/Broomie.app/Contents/MacOS/broomie-gui"),
+                &mac,
+                None
+            ),
+            InstallPackaging::PackagedBundle
+        );
+        assert_eq!(
+            detect_install_packaging_with(Path::new("/usr/local/bin/broomie-gui"), &mac, None),
+            InstallPackaging::StandaloneBinary
+        );
+
+        let linux = profile_for(OsKind::Linux(LinuxDistro::Arch), "x86_64");
+        assert_eq!(
+            detect_install_packaging_with(
+                Path::new("/tmp/.mount_Broomie/usr/bin/broomie-gui"),
+                &linux,
+                Some("/home/user/Applications/Broomie.AppImage")
+            ),
+            InstallPackaging::PackagedBundle
+        );
+        assert_eq!(
+            detect_install_packaging_with(Path::new("/usr/bin/broomie-gui"), &linux, None),
+            InstallPackaging::StandaloneBinary
+        );
+
+        let win = profile_for(
+            OsKind::Windows {
+                build: "26100".to_string(),
+            },
+            "x86_64",
+        );
+        assert_eq!(
+            detect_install_packaging_with(
+                Path::new(r"C:\Program Files\Broomie\broomie-gui.exe"),
+                &win,
+                None
+            ),
+            InstallPackaging::PackagedBundle
+        );
+        assert_eq!(
+            detect_install_packaging_with(
+                Path::new(r"C:\Users\alice\.cargo\bin\broomie-gui.exe"),
+                &win,
+                None
+            ),
+            InstallPackaging::StandaloneBinary
+        );
+    }
+
+    fn test_paths(root: &Path) -> StandardPaths {
+        StandardPaths {
+            home: root.to_path_buf(),
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+            state_dir: root.join("state"),
+            temp_dir: root.join("tmp"),
+            trash_dirs: Vec::new(),
+        }
+    }
+
+    fn sample_live_result(current: &str, latest: &str, pkg_label: &str) -> UpdateCheckResult {
+        UpdateCheckResult {
+            current_version: current.to_string(),
+            latest_version: latest.to_string(),
+            update_available: is_newer_version(current, latest),
+            release_url: format!("https://github.com/era-oss/broomie/releases/tag/v{latest}"),
+            asset_name: Some(format!(
+                "broomie-{pkg_label}-x86_64-unknown-linux-gnu.tar.xz"
+            )),
+            asset_url: Some(format!(
+                "https://example.invalid/broomie-{pkg_label}-v{latest}.tar.xz"
+            )),
+            sha256_url: Some(format!(
+                "https://example.invalid/broomie-{pkg_label}-v{latest}.tar.xz.sha256"
+            )),
+            notes_excerpt: Some(format!("Release {latest} for {pkg_label}")),
+            ..UpdateCheckResult::default()
+        }
+    }
+
+    #[test]
+    fn update_check_cache_hit_within_12h_skips_network() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = test_paths(tmp.path());
+        let t0 = DateTime::parse_from_rfc3339("2026-12-03T00:00:00Z")
+            .expect("t0")
+            .with_timezone(&Utc);
+
+        let mut fetch_calls = 0usize;
+        let first = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.1",
+            UpdatePackage::Cli,
+            false,
+            false,
+            t0,
+            || {
+                fetch_calls += 1;
+                Ok(sample_live_result("0.1.1", "0.2.0", "cli"))
+            },
+        )
+        .expect("first check");
+        assert_eq!(fetch_calls, 1);
+        assert!(!first.from_cache);
+        assert_eq!(first.checked_at, Some(t0));
+        assert_eq!(
+            first.next_check_at,
+            Some(t0 + ChronoDuration::seconds(UPDATE_CHECK_INTERVAL_SECS as i64))
+        );
+        assert!(update_check_cache_path(&paths).exists());
+
+        // 11h 59m later -> still fresh, must NOT call fetch_fn.
+        let t_within = t0 + ChronoDuration::hours(11) + ChronoDuration::minutes(59);
+        let second = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.1",
+            UpdatePackage::Cli,
+            false,
+            false,
+            t_within,
+            || panic!("network fetch must NOT run on fresh <12h cache hit"),
+        )
+        .expect("cached check");
+        assert!(second.from_cache);
+        assert_eq!(second.latest_version, "0.2.0");
+        assert!(second.update_available);
+        assert_eq!(second.checked_at, Some(t0));
+        assert_eq!(
+            second.next_check_at,
+            Some(t0 + ChronoDuration::seconds(UPDATE_CHECK_INTERVAL_SECS as i64))
+        );
+    }
+
+    #[test]
+    fn update_check_cache_miss_after_12h_refreshes_cache() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = test_paths(tmp.path());
+        let t0 = DateTime::parse_from_rfc3339("2026-12-03T00:00:00Z")
+            .expect("t0")
+            .with_timezone(&Utc);
+
+        let first = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.1",
+            UpdatePackage::Gui,
+            false,
+            false,
+            t0,
+            || Ok(sample_live_result("0.1.1", "0.2.0", "gui")),
+        )
+        .expect("first check");
+        assert!(!first.from_cache);
+
+        // Exactly 12h + 1s later -> expired!
+        let t_expired = t0 + ChronoDuration::seconds(UPDATE_CHECK_INTERVAL_SECS as i64 + 1);
+        assert!(
+            load_cached_update_check(
+                &paths,
+                DEFAULT_UPDATE_REPO,
+                "0.1.1",
+                UpdatePackage::Gui,
+                t_expired
+            )
+            .is_none()
+        );
+
+        let mut fetch_calls = 0usize;
+        let refreshed = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.1",
+            UpdatePackage::Gui,
+            false,
+            false,
+            t_expired,
+            || {
+                fetch_calls += 1;
+                Ok(sample_live_result("0.1.1", "0.3.0", "gui"))
+            },
+        )
+        .expect("refreshed check");
+        assert_eq!(fetch_calls, 1);
+        assert!(!refreshed.from_cache);
+        assert_eq!(refreshed.latest_version, "0.3.0");
+        assert_eq!(refreshed.checked_at, Some(t_expired));
+    }
+
+    #[test]
+    fn update_check_cache_invalidated_on_version_change() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = test_paths(tmp.path());
+        let t0 = DateTime::parse_from_rfc3339("2026-12-03T00:00:00Z")
+            .expect("t0")
+            .with_timezone(&Utc);
+
+        let _ = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.1",
+            UpdatePackage::Cli,
+            false,
+            false,
+            t0,
+            || Ok(sample_live_result("0.1.1", "0.2.0", "cli")),
+        )
+        .expect("initial check");
+
+        // Running binary upgraded to 0.2.0 5 minutes later -> stale 0.1.1 cache must miss!
+        let t1 = t0 + ChronoDuration::minutes(5);
+        assert!(
+            load_cached_update_check(&paths, DEFAULT_UPDATE_REPO, "0.2.0", UpdatePackage::Cli, t1)
+                .is_none()
+        );
+
+        let mut fetch_calls = 0usize;
+        let after_upgrade = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.2.0",
+            UpdatePackage::Cli,
+            false,
+            false,
+            t1,
+            || {
+                fetch_calls += 1;
+                Ok(sample_live_result("0.2.0", "0.2.0", "cli"))
+            },
+        )
+        .expect("post-upgrade check");
+        assert_eq!(fetch_calls, 1);
+        assert!(!after_upgrade.from_cache);
+        assert!(!after_upgrade.update_available);
+        assert_eq!(after_upgrade.current_version, "0.2.0");
+    }
+
+    #[test]
+    fn update_check_cache_separates_cli_and_gui_entries() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = test_paths(tmp.path());
+        let t0 = DateTime::parse_from_rfc3339("2026-12-03T00:00:00Z")
+            .expect("t0")
+            .with_timezone(&Utc);
+
+        let _ = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.1",
+            UpdatePackage::Cli,
+            false,
+            false,
+            t0,
+            || Ok(sample_live_result("0.1.1", "0.2.0", "cli")),
+        )
+        .expect("cli check");
+
+        let t1 = t0 + ChronoDuration::minutes(1);
+        // Gui entry is still absent -> must not return Cli entry!
+        assert!(
+            load_cached_update_check(&paths, DEFAULT_UPDATE_REPO, "0.1.1", UpdatePackage::Gui, t1)
+                .is_none()
+        );
+
+        let gui = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.1",
+            UpdatePackage::Gui,
+            false,
+            false,
+            t1,
+            || Ok(sample_live_result("0.1.1", "0.2.1", "gui")),
+        )
+        .expect("gui check");
+        assert_eq!(gui.latest_version, "0.2.1");
+        assert_eq!(
+            gui.asset_name.as_deref(),
+            Some("broomie-gui-x86_64-unknown-linux-gnu.tar.xz")
+        );
+
+        // Both Cli and Gui cached entries coexist cleanly on disk.
+        let t2 = t0 + ChronoDuration::minutes(2);
+        let cli_cached =
+            load_cached_update_check(&paths, DEFAULT_UPDATE_REPO, "0.1.1", UpdatePackage::Cli, t2)
+                .expect("cli cached");
+        let gui_cached =
+            load_cached_update_check(&paths, DEFAULT_UPDATE_REPO, "0.1.1", UpdatePackage::Gui, t2)
+                .expect("gui cached");
+        assert_eq!(cli_cached.latest_version, "0.2.0");
+        assert_eq!(gui_cached.latest_version, "0.2.1");
+        assert!(cli_cached.from_cache);
+        assert!(gui_cached.from_cache);
+    }
+
+    #[test]
+    fn update_check_force_true_bypasses_fresh_cache_and_no_update_env() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = test_paths(tmp.path());
+        let t0 = DateTime::parse_from_rfc3339("2026-12-03T00:00:00Z")
+            .expect("t0")
+            .with_timezone(&Utc);
+
+        let _ = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.1",
+            UpdatePackage::Gui,
+            false,
+            false,
+            t0,
+            || Ok(sample_live_result("0.1.1", "0.2.0", "gui")),
+        )
+        .expect("seed cache");
+
+        // When not forced and no_update_check=true, fresh cache still hits; without cache, skipped cleanly.
+        let t1 = t0 + ChronoDuration::minutes(10);
+        let mut fetch_calls = 0usize;
+        let forced = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.1",
+            UpdatePackage::Gui,
+            true,
+            true,
+            t1,
+            || {
+                fetch_calls += 1;
+                Ok(sample_live_result("0.1.1", "0.2.5", "gui"))
+            },
+        )
+        .expect("forced check");
+        assert_eq!(fetch_calls, 1);
+        assert!(!forced.from_cache);
+        assert_eq!(forced.latest_version, "0.2.5");
+        assert_eq!(forced.checked_at, Some(t1));
+
+        // Subsequent non-forced check sees the newly forced value from cache.
+        let cached_after = load_cached_update_check(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.1",
+            UpdatePackage::Gui,
+            t1 + ChronoDuration::minutes(1),
+        )
+        .expect("cached after force");
+        assert_eq!(cached_after.latest_version, "0.2.5");
+        assert!(cached_after.from_cache);
+
+        // Non-forced with no_update_check=true and empty cache skips network cleanly.
+        let skipped = check_github_release_cached_with(
+            &paths,
+            "other-org/other-repo",
+            "0.1.1",
+            UpdatePackage::Cli,
+            false,
+            true,
+            t1,
+            || panic!("must not hit network when BROOMIE_NO_UPDATE_CHECK is active"),
+        )
+        .expect("skipped check");
+        assert!(!skipped.update_available);
+        assert!(!skipped.from_cache);
+        assert!(skipped.checked_at.is_none());
+    }
+
+    #[test]
+    fn update_check_result_deserializes_legacy_json_and_handles_corrupt_cache() {
+        let legacy_json = r#"{
+            "current_version": "0.1.1",
+            "latest_version": "0.2.0",
+            "update_available": true,
+            "release_url": "https://github.com/era-oss/broomie/releases/tag/v0.2.0",
+            "asset_name": null,
+            "asset_url": null,
+            "sha256_url": null,
+            "notes_excerpt": null
+        }"#;
+        let parsed: UpdateCheckResult =
+            serde_json::from_str(legacy_json).expect("legacy UpdateCheckResult JSON must parse");
+        assert_eq!(parsed.checked_at, None);
+        assert!(!parsed.from_cache);
+        assert_eq!(parsed.next_check_at, None);
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = test_paths(tmp.path());
+        std::fs::create_dir_all(&paths.state_dir).expect("mkdir state");
+        std::fs::write(update_check_cache_path(&paths), "{not valid json").expect("write corrupt");
+
+        let t0 = Utc::now();
+        assert!(
+            load_cached_update_check(&paths, DEFAULT_UPDATE_REPO, "0.1.1", UpdatePackage::Cli, t0)
+                .is_none()
+        );
+        let recovered = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.1",
+            UpdatePackage::Cli,
+            false,
+            false,
+            t0,
+            || Ok(sample_live_result("0.1.1", "0.2.0", "cli")),
+        )
+        .expect("recovers from corrupt cache");
+        assert_eq!(recovered.latest_version, "0.2.0");
+        assert!(
+            load_cached_update_check(
+                &paths,
+                DEFAULT_UPDATE_REPO,
+                "0.1.1",
+                UpdatePackage::Cli,
+                t0 + ChronoDuration::seconds(10)
+            )
+            .is_some()
         );
     }
 }

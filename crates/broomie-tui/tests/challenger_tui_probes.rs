@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use broomie_core::{CoreBackend, CoreCommand, Language, MockCoreBackend, ScanProfile};
 use broomie_tui::{
     Action, AppState, ConfirmAction, ConfirmModal, DiskSubView, ElevationModal, RadarSubView,
-    StatusLevel, TabId, TerminalGuard, TerminalOps, ToolsSubView, TuiError, map_key_event,
-    map_mouse_event, render_app, suspend_for_elevation_with_runner,
+    RecoverySubView, StatusLevel, TabId, TerminalGuard, TerminalOps, ToolsSubView, TuiError,
+    map_key_event, map_mouse_event, render_app, suspend_for_elevation_with_runner,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
@@ -45,6 +45,7 @@ async fn populated_state() -> (Arc<dyn CoreBackend>, AppState) {
             filter: None,
             idle_days_override: None,
             include_recent_projects: true,
+            sweep_days: None,
         },
         CoreCommand::ScanAgents,
         CoreCommand::ScanDisk {
@@ -117,6 +118,17 @@ fn render_every_tab_subview_and_modal(state: &mut AppState, sizes: &[(u16, u16)]
                         ToolsSubView::Settings,
                     ] {
                         state.tools_subview = sub;
+                        draw_at_size(state, w, h);
+                    }
+                }
+                TabId::Recovery => {
+                    for sub in [
+                        RecoverySubView::TrashUndo,
+                        RecoverySubView::Snapshots,
+                        RecoverySubView::DeepScan,
+                        RecoverySubView::SessionsImaging,
+                    ] {
+                        state.recovery_subview = sub;
                         draw_at_size(state, w, h);
                     }
                 }

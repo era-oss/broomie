@@ -1,4 +1,4 @@
-use broomie_core::BackendMode;
+use broomie_core::{BackendMode, IconSet, Language};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -6,7 +6,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use throbber_widgets_tui::{BRAILLE_SIX, Throbber, WhichUse};
 
-use crate::app::{AppState, DiskSubView, FocusPane, StatusLevel, TabId, ToolsSubView};
+use crate::app::{
+    AppState, DiskSubView, FocusPane, RecoverySubView, StatusLevel, TabId, ToolsSubView,
+};
 use crate::components::widgets::{
     Glyphs, LayoutTier, format_bytes, format_compact_bytes, format_os_label, glyphs,
     health_grade_style, icon_set_name,
@@ -25,21 +27,55 @@ fn tab_icon(g: &Glyphs, tab: TabId) -> &'static str {
         TabId::JunkRadar => g.radar,
         TabId::Tools => g.tools,
         TabId::Logs => g.logs,
+        TabId::Update => g.update,
+        TabId::Recovery => g.recovery,
     }
 }
 
-fn tab_short_key(tab: TabId) -> &'static str {
+fn tab_short_label(lang: Language, tab: TabId) -> &'static str {
     match tab {
-        TabId::Dashboard => "tab.short.dashboard",
-        TabId::Cleaner => "tab.short.cleaner",
-        TabId::DevCaches => "tab.short.dev_caches",
-        TabId::Disk => "tab.short.disk",
-        TabId::Monitor => "tab.short.monitor",
-        TabId::Agents => "tab.short.agents",
-        TabId::JunkRadar => "tab.short.junk_radar",
-        TabId::Tools => "tab.short.tools",
-        TabId::Logs => "tab.short.logs",
+        TabId::Dashboard => tr(lang, "tab.short.dashboard"),
+        TabId::Cleaner => tr(lang, "tab.short.cleaner"),
+        TabId::DevCaches => tr(lang, "tab.short.dev_caches"),
+        TabId::Disk => tr(lang, "tab.short.disk"),
+        TabId::Monitor => tr(lang, "tab.short.monitor"),
+        TabId::Agents => tr(lang, "tab.short.agents"),
+        TabId::JunkRadar => tr(lang, "tab.short.junk_radar"),
+        TabId::Tools => tr(lang, "tab.short.tools"),
+        TabId::Logs => tr(lang, "tab.short.logs"),
+        TabId::Update => tr(lang, "tab.short.update"),
+        TabId::Recovery => match lang {
+            Language::En => "Rec",
+            Language::Vi => "K.P",
+        },
     }
+}
+
+fn tab_key_label(tab: TabId) -> &'static str {
+    match tab {
+        TabId::Dashboard => "1",
+        TabId::Cleaner => "2",
+        TabId::DevCaches => "3",
+        TabId::Disk => "4",
+        TabId::Monitor => "5",
+        TabId::Agents => "6",
+        TabId::JunkRadar => "7",
+        TabId::Tools => "8",
+        TabId::Logs => "9",
+        TabId::Update => "0",
+        TabId::Recovery => "R",
+    }
+}
+
+fn update_available_pill(state: &AppState) -> Option<String> {
+    let check = state.update_check.as_ref().filter(|u| u.update_available)?;
+    let ver = check.latest_version.trim_start_matches(['v', 'V']);
+    let arrow = if matches!(state.icon_set, IconSet::Ascii) {
+        "^"
+    } else {
+        "⬆"
+    };
+    Some(format!(" {arrow} v{ver} [0] "))
 }
 
 fn runtime_badge_text_and_style(
@@ -253,6 +289,28 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                         .add_modifier(Modifier::BOLD)
                 },
             )),
+            TabId::Update
+                if state
+                    .update_check
+                    .as_ref()
+                    .is_some_and(|u| u.update_available) =>
+            {
+                let mark = if matches!(state.icon_set, IconSet::Ascii) {
+                    "^"
+                } else {
+                    "⬆"
+                };
+                Some((
+                    mark.to_string(),
+                    if is_active {
+                        palette.pill_warning_style()
+                    } else {
+                        Style::default()
+                            .fg(palette.warning)
+                            .add_modifier(Modifier::BOLD)
+                    },
+                ))
+            }
             _ => None,
         };
 
@@ -332,6 +390,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                 ])),
                 Rect::new(inner.x, badge_y, inner.width, 1),
             );
+            badge_y = badge_y.saturating_add(1);
         } else {
             let (compact_badge, badge_style) = runtime_badge_text_and_style(state, &palette, false);
             let compact_trimmed = truncate_to_width(&compact_badge, avail_w);
@@ -342,9 +401,10 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                 ])),
                 Rect::new(inner.x, badge_y, inner.width, 1),
             );
+            badge_y = badge_y.saturating_add(1);
             if let BackendMode::Daemon { active_jobs, .. } = &state.runtime_info.mode
                 && *active_jobs > 0
-                && badge_y + 1 < max_tab_y
+                && badge_y < max_tab_y
             {
                 let jobs_line = truncate_to_width(
                     &format!("  • {active_jobs} {}", tr(state.language, "hud.jobs")),
@@ -357,9 +417,22 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                             .fg(palette.info)
                             .add_modifier(Modifier::BOLD),
                     ))),
-                    Rect::new(inner.x, badge_y + 1, inner.width, 1),
+                    Rect::new(inner.x, badge_y, inner.width, 1),
                 );
+                badge_y = badge_y.saturating_add(1);
             }
+        }
+        if let Some(upd_pill) = update_available_pill(state)
+            && badge_y < max_tab_y
+        {
+            let pill_trimmed = truncate_to_width(&upd_pill, avail_w);
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(pill_trimmed, palette.pill_warning_style()),
+                ])),
+                Rect::new(inner.x, badge_y, inner.width, 1),
+            );
         }
     }
 
@@ -440,16 +513,35 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         };
         let badge_w = (Span::raw(badge_text.as_str()).width() as u16)
             .min(avail_after_status.saturating_sub(10));
+        let upd_pill = update_available_pill(state);
+        let upd_w = upd_pill
+            .as_ref()
+            .map_or(0u16, |p| Span::raw(p.as_str()).width() as u16);
+        let show_upd_in_top = upd_w > 0 && avail_after_status >= badge_w + upd_w + 14;
 
-        let top_cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Min(9),
-                Constraint::Length(badge_w),
-                Constraint::Length(1),
-                Constraint::Length(status_w),
-            ])
-            .split(top_row);
+        let top_cols = if show_upd_in_top {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Min(9),
+                    Constraint::Length(upd_w),
+                    Constraint::Length(1),
+                    Constraint::Length(badge_w),
+                    Constraint::Length(1),
+                    Constraint::Length(status_w),
+                ])
+                .split(top_row)
+        } else {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Min(9),
+                    Constraint::Length(badge_w),
+                    Constraint::Length(1),
+                    Constraint::Length(status_w),
+                ])
+                .split(top_row)
+        };
 
         let info_avail = top_cols[0].width.saturating_sub(11) as usize;
         let info_text = truncate_to_width(
@@ -468,15 +560,25 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         }
         frame.render_widget(Paragraph::new(Line::from(brand_spans)), top_cols[0]);
 
-        if top_cols[1].width > 0 {
-            let badge_trimmed = truncate_to_width(&badge_text, top_cols[1].width as usize);
+        let (badge_col, status_area) = if show_upd_in_top {
+            if let Some(pill) = upd_pill {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(pill, palette.pill_warning_style()))),
+                    top_cols[1],
+                );
+            }
+            (top_cols[3], top_cols[5])
+        } else {
+            (top_cols[1], top_cols[3])
+        };
+
+        if badge_col.width > 0 {
+            let badge_trimmed = truncate_to_width(&badge_text, badge_col.width as usize);
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(badge_trimmed, badge_style))),
-                top_cols[1],
+                badge_col,
             );
         }
-
-        let status_area = top_cols[3];
         if state.search_active {
             let filter_text = format!("{} /{}_", g.search, state.search_input.value());
             frame.render_widget(
@@ -543,12 +645,26 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
     } else {
         String::new()
     };
+    let update_available = state
+        .update_check
+        .as_ref()
+        .is_some_and(|u| u.update_available);
+    let update_badge = if update_available {
+        if matches!(state.icon_set, IconSet::Ascii) {
+            "^".to_string()
+        } else {
+            "⬆".to_string()
+        }
+    } else {
+        String::new()
+    };
 
     let tab_badge = |t: TabId| -> &str {
         match t {
             TabId::Agents => agents_badge.as_str(),
             TabId::Tools => tools_badge.as_str(),
             TabId::Logs => logs_badge.as_str(),
+            TabId::Update => update_badge.as_str(),
             _ => "",
         }
     };
@@ -559,7 +675,7 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
             let suffix = tab_badge(*t);
             format!(
                 " [{}] {}{} ",
-                t.index() + 1,
+                tab_key_label(*t),
                 tr(state.language, t.i18n_key()),
                 suffix
             )
@@ -577,8 +693,8 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
             let suffix = tab_badge(*t);
             format!(
                 "{}:{}{}",
-                t.index() + 1,
-                tr(state.language, tab_short_key(*t)),
+                tab_key_label(*t),
+                tab_short_label(state.language, *t),
                 suffix
             )
         })
@@ -617,11 +733,16 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
 
         let has_alert = (tab == TabId::Logs && state.unread_error_count > 0)
             || (tab == TabId::Agents && anomalies > 0);
+        let has_update_alert = tab == TabId::Update && update_available;
         let style = if tab == state.active_tab {
             palette.pill_accent_style()
         } else if has_alert {
             Style::default()
                 .fg(palette.danger)
+                .add_modifier(Modifier::BOLD)
+        } else if has_update_alert {
+            Style::default()
+                .fg(palette.warning)
                 .add_modifier(Modifier::BOLD)
         } else {
             palette.muted_style()
@@ -877,6 +998,10 @@ fn build_footer_right_span(state: &AppState, palette: &ThemePalette) -> Option<S
         ));
     }
 
+    if let Some(upd_pill) = update_available_pill(state) {
+        return Some(Span::styled(upd_pill, palette.pill_warning_style()));
+    }
+
     None
 }
 
@@ -1090,6 +1215,65 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                 ("r", "key.reload"),
                 ("/", "key.filter"),
             ],
+            TabId::Update => {
+                let has_update = state
+                    .update_check
+                    .as_ref()
+                    .is_some_and(|u| u.update_available);
+                if has_update {
+                    vec![
+                        ("Enter/u", "key.apply"),
+                        ("r", "key.refresh"),
+                        ("y", "key.copy"),
+                        ("w", "key.inspector"),
+                        ("Ctrl+P", "key.palette"),
+                    ]
+                } else {
+                    vec![
+                        ("r", "key.refresh"),
+                        ("y", "key.copy"),
+                        ("w", "key.inspector"),
+                        ("Ctrl+P", "key.palette"),
+                    ]
+                }
+            }
+            TabId::Recovery => match state.recovery_subview {
+                RecoverySubView::TrashUndo => vec![
+                    ("u", "key.apply"),
+                    ("Space", "key.select"),
+                    ("c", "key.open"),
+                    ("[/]", "key.subview"),
+                    ("r", "key.refresh"),
+                    ("w", "key.inspector"),
+                    ("/", "key.filter"),
+                ],
+                RecoverySubView::Snapshots => vec![
+                    ("Enter", "key.open"),
+                    ("Bksp", "key.up"),
+                    ("Space", "key.select"),
+                    ("c", "key.apply"),
+                    ("[/]", "key.subview"),
+                    ("r", "key.refresh"),
+                    ("w", "key.inspector"),
+                ],
+                RecoverySubView::DeepScan => vec![
+                    ("s", "key.scan"),
+                    ("m", "key.change"),
+                    ("Space", "key.select"),
+                    ("p", "key.open"),
+                    ("c", "key.apply"),
+                    ("[/]", "key.subview"),
+                    ("w", "key.inspector"),
+                ],
+                RecoverySubView::SessionsImaging => vec![
+                    ("Enter", "key.open"),
+                    ("i", "key.snapshot"),
+                    ("x", "key.clear"),
+                    ("[/]", "key.subview"),
+                    ("r", "key.refresh"),
+                    ("w", "key.inspector"),
+                ],
+            },
         }
     };
 

@@ -35,3 +35,4 @@ tempfile = { workspace = true }
 
 [package.metadata.dist]
 dist = true
+installers = ["shell", "powershell"]

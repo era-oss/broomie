@@ -278,6 +278,12 @@ pub fn is_background_job_allowed(cmd: &CoreCommand) -> bool {
             | CoreCommand::ListSentinelEvents { .. }
             | CoreCommand::SentinelStatus
             | CoreCommand::GenerateJunkReport { .. }
+            | CoreCommand::RadarTimerStatus
+            | CoreCommand::HygieneTimerStatus { .. }
+            | CoreCommand::ScanExternalVolume { .. }
+            | CoreCommand::CheckUpdate { .. }
+            | CoreCommand::GetTouchIdStatus
+            | CoreCommand::ScanUniversalApps { .. }
             | CoreCommand::ListAuditLogs { .. }
             | CoreCommand::ListDiagnosticLogs { .. }
             | CoreCommand::ListStartup
@@ -290,6 +296,18 @@ pub fn is_background_job_allowed(cmd: &CoreCommand) -> bool {
             | CoreCommand::SampleProcessNetwork { .. }
             | CoreCommand::ScanOptimizations
             | CoreCommand::RunSmartCareScan
+            | CoreCommand::ScanTrashAndAuditUndo
+            | CoreCommand::ListSnapshots
+            | CoreCommand::BrowseSnapshotDir { .. }
+            | CoreCommand::ListRecoveryDrives
+            | CoreCommand::InspectRecoverySource { .. }
+            | CoreCommand::ReadRecoverySourceHex { .. }
+            | CoreCommand::CheckRecoveryDestination { .. }
+            | CoreCommand::ListRecoverySessions { .. }
+            | CoreCommand::LoadRecoverySession { .. }
+            | CoreCommand::StartRecoveryScan { .. }
+            | CoreCommand::CreateDiskImage { .. }
+            | CoreCommand::PreviewRecoveryCandidate { .. }
     )
 }
 
@@ -299,6 +317,7 @@ fn is_cancelled_error(err: &BroomieError) -> bool {
         BroomieError::Cancelled
             | BroomieError::Analyzer(broomie_analyzer::AnalyzerError::Cancelled)
             | BroomieError::Cleaner(broomie_cleaners::CleanerError::Cancelled)
+            | BroomieError::Recovery(broomie_recovery::RecoveryError::Cancelled)
     )
 }
 
@@ -308,7 +327,9 @@ fn is_mutating_command(cmd: &CoreCommand) -> bool {
 
 fn is_elevated_ipc_rejected(cmd: &CoreCommand) -> bool {
     match cmd {
-        CoreCommand::CleanItemsElevated { .. } => true,
+        CoreCommand::CleanItemsElevated { .. }
+        | CoreCommand::SetTouchId { .. }
+        | CoreCommand::SlimUniversalApps { .. } => true,
         CoreCommand::ApplyOptimization { recommendation, .. } => matches!(
             recommendation.action,
             OptimizationAction::Command {

@@ -7,14 +7,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use broomie_core::daemon::{ClientKind, connect_or_fallback, init_startup_exe};
-use broomie_core::platform::StandardPaths;
+use broomie_core::platform::{PlatformProfile, StandardPaths};
 use broomie_core::{RealCoreBackend, TracingDiagnosticLayer};
 use clap::{CommandFactory, Parser};
 use miette::IntoDiagnostic;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
-use crate::cli::{Cli, Commands};
+use crate::cli::{Cli, Commands, RecoverSubcommand};
 use crate::commands::{execute_cli, execute_detached_scan};
 
 fn init_tracing(paths: Option<&StandardPaths>, stderr_only: bool) {
@@ -91,6 +91,8 @@ async fn main() -> miette::Result<()> {
 
     let mut stdout = std::io::stdout();
 
+    let notify_eligible = commands::command_supports_update_notice(&cli.command);
+
     if is_mcp {
         let backend: Arc<dyn broomie_core::CoreBackend> =
             Arc::new(RealCoreBackend::new_read_only().into_diagnostic()?);
@@ -98,14 +100,30 @@ async fn main() -> miette::Result<()> {
     }
 
     if let Some(Commands::Daemon(daemon_args)) = cli.command {
-        return commands::daemon::run_daemon_command(daemon_args, &mut stdout).await;
+        commands::daemon::run_daemon_command(daemon_args, &mut stdout).await?;
+        if notify_eligible && let Some(ref p) = paths {
+            commands::status::maybe_emit_cli_update_notice(true, p, &PlatformProfile::detect())
+                .await;
+        }
+        return Ok(());
     }
 
     let is_detached_scan = matches!(&cli.command, Some(Commands::Analyze(a)) if a.detach)
         || matches!(&cli.command, Some(Commands::Dupes(a)) if a.detach)
-        || matches!(&cli.command, Some(Commands::Scan(a)) if a.detach);
+        || matches!(&cli.command, Some(Commands::Scan(a)) if a.detach)
+        || matches!(
+            &cli.command,
+            Some(Commands::Recover(r))
+                if matches!(&r.command, RecoverSubcommand::Scan(s) if s.detach)
+                    || matches!(&r.command, RecoverSubcommand::Image(i) if i.detach)
+        );
     if is_detached_scan {
-        return execute_detached_scan(cli, &mut stdout).await;
+        execute_detached_scan(cli, &mut stdout).await?;
+        if notify_eligible && let Some(ref p) = paths {
+            commands::status::maybe_emit_cli_update_notice(true, p, &PlatformProfile::detect())
+                .await;
+        }
+        return Ok(());
     }
 
     let client_kind = if matches!(cli.command, None | Some(Commands::Monitor)) {
@@ -116,7 +134,14 @@ async fn main() -> miette::Result<()> {
     let backend = connect_or_fallback(cli.standalone, client_kind)
         .await
         .into_diagnostic()?;
-    execute_cli(cli, backend, &mut stdout).await
+    execute_cli(cli, backend.clone(), &mut stdout).await?;
+    if notify_eligible {
+        let backend_paths = backend.paths();
+        let backend_profile = backend.profile();
+        commands::status::maybe_emit_cli_update_notice(true, &backend_paths, &backend_profile)
+            .await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2662,6 +2687,7 @@ mod tests {
                     .to_string(),
             ),
             notes_excerpt: Some("Hardware health & self-update check".to_string()),
+            ..Default::default()
         };
 
         let mut out_human = Vec::new();
@@ -3110,6 +3136,7 @@ mod tests {
                     .to_string(),
             ),
             notes_excerpt: None,
+            ..Default::default()
         };
 
         // 2. Confirmation cancellation (AlwaysNo) aborts before apply_fn runs
@@ -3924,5 +3951,670 @@ mod tests {
                 .command,
             Some(Commands::Daemon(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn cli_update_force_flag_and_stderr_notice_guards() {
+        use broomie_core::{
+            DEFAULT_UPDATE_REPO, UpdateCheckResult, UpdatePackage, check_github_release_cached,
+            save_cached_update_check,
+        };
+        use std::time::Duration;
+
+        // 1. --force CLI arg parsing on `broomie update`
+        let parsed_force = Cli::try_parse_from(["broomie", "update", "--check", "--force"])
+            .expect("parse update --check --force");
+        let Some(Commands::Update(u_force)) = parsed_force.command else {
+            panic!("expected Update");
+        };
+        assert!(u_force.check);
+        assert!(u_force.force);
+
+        let parsed_default =
+            Cli::try_parse_from(["broomie", "update", "--check"]).expect("parse update --check");
+        let Some(Commands::Update(u_default)) = parsed_default.command else {
+            panic!("expected Update");
+        };
+        assert!(!u_default.force);
+
+        // Obtain valid DateTime<Utc> timestamps via MockCoreBackend without direct chrono dependency
+        let backend = mock_backend();
+        let mock_events = crate::commands::run_command(
+            &backend,
+            CoreCommand::CheckUpdate {
+                repo: DEFAULT_UPDATE_REPO.to_string(),
+                target_package: UpdatePackage::Cli,
+                force: false,
+            },
+        )
+        .await
+        .expect("mock check update");
+        let mock_res = mock_events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::UpdateCheckReady(r) => Some(r),
+                _ => None,
+            })
+            .expect("UpdateCheckReady");
+
+        // 2. write_update_result renders Last checked, Cached (12h limit), and Next auto-check
+        let cached_sample = UpdateCheckResult {
+            current_version: "0.1.1".to_string(),
+            latest_version: "0.9.0".to_string(),
+            update_available: true,
+            release_url: "https://github.com/era-oss/broomie/releases/tag/v0.9.0".to_string(),
+            asset_name: Some("broomie-cli-x86_64-unknown-linux-gnu.tar.xz".to_string()),
+            asset_url: None,
+            sha256_url: None,
+            notes_excerpt: None,
+            checked_at: mock_res.checked_at,
+            from_cache: true,
+            next_check_at: mock_res.next_check_at,
+        };
+        let mut human_out = Vec::new();
+        crate::commands::status::write_update_result(&mut human_out, &cached_sample, false)
+            .expect("write_update_result");
+        let human_str = String::from_utf8(human_out).expect("utf8");
+        assert!(human_str.contains("Last checked:"));
+        assert!(human_str.contains("Cached (12h limit)"));
+        assert!(human_str.contains("Next auto-check:"));
+
+        // 3. command_supports_update_notice excludes TUI, MCP, Completions, Update, Monitor, Daemon(Run|Schema), and --json
+        for argv in [
+            vec!["broomie"],
+            vec!["broomie", "monitor"],
+            vec!["broomie", "mcp"],
+            vec!["broomie", "completions", "bash"],
+            vec!["broomie", "update", "--check"],
+            vec!["broomie", "daemon", "run"],
+            vec!["broomie", "daemon", "schema"],
+            vec!["broomie", "doctor", "--json"],
+            vec!["broomie", "scan", "--json"],
+            vec!["broomie", "status", "--json"],
+            vec!["broomie", "report", "--format", "json"],
+        ] {
+            let parsed = Cli::try_parse_from(&argv).expect("parse excluded argv");
+            assert!(
+                !crate::commands::command_supports_update_notice(&parsed.command),
+                "must NOT emit update notice for {argv:?}"
+            );
+        }
+        for argv in [
+            vec!["broomie", "doctor"],
+            vec!["broomie", "scan"],
+            vec!["broomie", "status"],
+            vec!["broomie", "daemon", "status"],
+        ] {
+            let parsed = Cli::try_parse_from(&argv).expect("parse eligible argv");
+            assert!(
+                crate::commands::command_supports_update_notice(&parsed.command),
+                "expected eligible CLI notice for {argv:?}"
+            );
+        }
+
+        // 4. Cached update available + eligible + TTY + enabled -> prints exact single stderr line from disk cache
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths {
+            home: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            cache_dir: tmp.path().join("cache"),
+            state_dir: tmp.path().join("state"),
+            temp_dir: tmp.path().join("tmp"),
+            trash_dirs: vec![tmp.path().join("trash")],
+        };
+        save_cached_update_check(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            UpdatePackage::Cli,
+            &cached_sample,
+        )
+        .expect("save cached update");
+
+        let profile = backend.profile();
+        let mut stderr_buf = Vec::new();
+        crate::commands::status::maybe_emit_cli_update_notice_with(
+            true,
+            true,
+            false,
+            Duration::from_secs(2),
+            || async {
+                // Uses real check_github_release_cached which hits the 12h disk cache without network
+                check_github_release_cached(
+                    &paths,
+                    DEFAULT_UPDATE_REPO,
+                    "0.1.1",
+                    &profile,
+                    UpdatePackage::Cli,
+                    false,
+                )
+            },
+            &mut stderr_buf,
+        )
+        .await;
+        let emitted = String::from_utf8(stderr_buf).expect("utf8");
+        assert_eq!(
+            emitted.trim_end(),
+            "Update available: broomie v0.9.0 (current v0.1.1) — run `broomie update --apply` or open the Update tab."
+        );
+
+        // 5. Complete silence when --json (eligible=false), non-TTY, env disabled, timeout, or up-to-date
+        for (eligible, tty, disabled) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let mut silent_buf = Vec::new();
+            crate::commands::status::maybe_emit_cli_update_notice_with(
+                eligible,
+                tty,
+                disabled,
+                Duration::from_secs(2),
+                || async { unreachable!("must short-circuit before fetch") },
+                &mut silent_buf,
+            )
+            .await;
+            assert!(
+                silent_buf.is_empty(),
+                "expected silence for eligible={eligible}, tty={tty}, disabled={disabled}"
+            );
+        }
+
+        // Timeout never stalls or emits
+        let mut timeout_buf = Vec::new();
+        crate::commands::status::maybe_emit_cli_update_notice_with(
+            true,
+            true,
+            false,
+            Duration::from_millis(15),
+            || async { std::future::pending::<Result<UpdateCheckResult, BroomieError>>().await },
+            &mut timeout_buf,
+        )
+        .await;
+        assert!(timeout_buf.is_empty());
+
+        let up_to_date_sample = UpdateCheckResult {
+            current_version: "0.1.1".to_string(),
+            latest_version: "0.1.1".to_string(),
+            update_available: false,
+            checked_at: mock_res.checked_at,
+            from_cache: true,
+            next_check_at: mock_res.next_check_at,
+            ..Default::default()
+        };
+        save_cached_update_check(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            UpdatePackage::Cli,
+            &up_to_date_sample,
+        )
+        .expect("save up-to-date cache");
+        let mut up_to_date_buf = Vec::new();
+        crate::commands::status::maybe_emit_cli_update_notice_with(
+            true,
+            true,
+            false,
+            Duration::from_secs(2),
+            || async {
+                check_github_release_cached(
+                    &paths,
+                    DEFAULT_UPDATE_REPO,
+                    "0.1.1",
+                    &profile,
+                    UpdatePackage::Cli,
+                    false,
+                )
+            },
+            &mut up_to_date_buf,
+        )
+        .await;
+        assert!(up_to_date_buf.is_empty());
+    }
+
+    #[test]
+    fn recover_clap_parsing_and_update_notice_eligibility() {
+        let cases: Vec<(&[&str], bool)> = vec![
+            (&["broomie", "recover", "undo"], true),
+            (
+                &[
+                    "broomie",
+                    "recover",
+                    "undo",
+                    "--session",
+                    "s1",
+                    "--dry-run",
+                    "--yes",
+                    "--json",
+                ],
+                false,
+            ),
+            (&["broomie", "recover", "trash", "--search", "report"], true),
+            (
+                &[
+                    "broomie",
+                    "recover",
+                    "trash",
+                    "--restore",
+                    "id1",
+                    "id2",
+                    "--dest",
+                    "/tmp/out",
+                    "--conflict",
+                    "skip",
+                    "--dry-run",
+                    "--json",
+                ],
+                false,
+            ),
+            (&["broomie", "recover", "snapshots", "list"], true),
+            (
+                &["broomie", "recover", "snapshots", "list", "--json"],
+                false,
+            ),
+            (
+                &[
+                    "broomie",
+                    "recover",
+                    "snapshots",
+                    "browse",
+                    "snapper:42",
+                    "Documents",
+                ],
+                true,
+            ),
+            (
+                &[
+                    "broomie",
+                    "recover",
+                    "snapshots",
+                    "restore",
+                    "snapper:42",
+                    "notes.txt",
+                    "--dest",
+                    "/tmp/out",
+                    "--conflict",
+                    "rename",
+                    "--dry-run",
+                    "--json",
+                ],
+                false,
+            ),
+            (
+                &["broomie", "recover", "drives", "--inspect", "/tmp/disk.img"],
+                true,
+            ),
+            (&["broomie", "recover", "drives", "--json"], false),
+            (
+                &[
+                    "broomie",
+                    "recover",
+                    "scan",
+                    "/tmp/disk.img",
+                    "--mode",
+                    "full",
+                    "--types",
+                    "image,doc,archive,audio,video,db,other",
+                    "--resume",
+                    "s1",
+                    "--detach",
+                ],
+                true,
+            ),
+            (
+                &["broomie", "recover", "scan", "/tmp/disk.img", "--json"],
+                false,
+            ),
+            (
+                &[
+                    "broomie",
+                    "recover",
+                    "export",
+                    "s1",
+                    "--dest",
+                    "/tmp/out",
+                    "--ids",
+                    "1",
+                    "2",
+                    "--conflict",
+                    "skip",
+                    "--allow-unknown-dest",
+                    "--dry-run",
+                    "--json",
+                ],
+                false,
+            ),
+            (
+                &[
+                    "broomie",
+                    "recover",
+                    "image",
+                    "/dev/sdb",
+                    "--out",
+                    "/tmp/sdb.img",
+                    "--map",
+                    "/tmp/sdb.map",
+                    "--allow-unknown-dest",
+                    "--detach",
+                ],
+                true,
+            ),
+            (
+                &[
+                    "broomie",
+                    "recover",
+                    "image",
+                    "/dev/sdb",
+                    "--out",
+                    "/tmp/sdb.img",
+                    "--json",
+                ],
+                false,
+            ),
+            (
+                &["broomie", "recover", "sessions", "list", "--limit", "10"],
+                true,
+            ),
+            (
+                &[
+                    "broomie",
+                    "recover",
+                    "sessions",
+                    "show",
+                    "s1",
+                    "--category",
+                    "image",
+                    "--limit",
+                    "20",
+                    "--json",
+                ],
+                false,
+            ),
+            (
+                &["broomie", "recover", "sessions", "delete", "s1", "--json"],
+                false,
+            ),
+        ];
+
+        for (argv, expected_notice) in cases {
+            let parsed = match Cli::try_parse_from(argv) {
+                Ok(cli) => cli,
+                Err(err) => panic!("failed to parse `{}`: {err}", argv.join(" ")),
+            };
+            assert!(matches!(parsed.command, Some(Commands::Recover(_))));
+            assert_eq!(
+                crate::commands::command_supports_update_notice(&parsed.command),
+                expected_notice,
+                "unexpected update notice eligibility for `{}`",
+                argv.join(" ")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn recover_mock_execution_all_subcommands_json_and_human() {
+        let backend = mock_backend();
+
+        // 1. undo (--dry-run and --yes)
+        let cli_undo_dry =
+            Cli::try_parse_from(["broomie", "recover", "undo", "--dry-run", "--json"])
+                .unwrap_or_else(|e| panic!("parse undo dry: {e}"));
+        let mut out = Vec::new();
+        execute_cli_with_confirm(
+            cli_undo_dry,
+            backend.clone(),
+            &ConfirmPolicy::RefuseNonInteractive,
+            &mut out,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("undo dry: {e}"));
+        let val: serde_json::Value =
+            serde_json::from_slice(&out).unwrap_or_else(|e| panic!("undo dry json: {e}"));
+        assert_eq!(val["dry_run"], true);
+        assert_eq!(val["succeeded"], 1);
+
+        let cli_undo_yes = Cli::try_parse_from(["broomie", "recover", "undo", "--yes"])
+            .unwrap_or_else(|e| panic!("parse undo yes: {e}"));
+        let mut out_undo_human = Vec::new();
+        execute_cli_with_confirm(
+            cli_undo_yes,
+            backend.clone(),
+            &ConfirmPolicy::RefuseNonInteractive,
+            &mut out_undo_human,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("undo yes: {e}"));
+        let undo_txt = String::from_utf8(out_undo_human).unwrap_or_else(|e| panic!("utf8: {e}"));
+        assert!(undo_txt.contains("1-Click Undo"));
+
+        // 2. trash list & restore
+        let cli_trash = Cli::try_parse_from([
+            "broomie", "recover", "trash", "--search", "report", "--json",
+        ])
+        .unwrap_or_else(|e| panic!("parse trash: {e}"));
+        let mut out_trash = Vec::new();
+        execute_cli(cli_trash, backend.clone(), &mut out_trash)
+            .await
+            .unwrap_or_else(|e| panic!("trash: {e}"));
+        let trash_val: serde_json::Value =
+            serde_json::from_slice(&out_trash).unwrap_or_else(|e| panic!("trash json: {e}"));
+        assert_eq!(trash_val["items"].as_array().map(Vec::len), Some(1));
+
+        let cli_trash_restore = Cli::try_parse_from([
+            "broomie",
+            "recover",
+            "trash",
+            "--restore",
+            "mock-trash-1",
+            "--dest",
+            "/tmp/broomie-cli-test-dest",
+            "--conflict",
+            "skip",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap_or_else(|e| panic!("parse trash restore: {e}"));
+        let mut out_tr = Vec::new();
+        execute_cli(cli_trash_restore, backend.clone(), &mut out_tr)
+            .await
+            .unwrap_or_else(|e| panic!("trash restore: {e}"));
+        let tr_val: serde_json::Value =
+            serde_json::from_slice(&out_tr).unwrap_or_else(|e| panic!("tr json: {e}"));
+        assert_eq!(tr_val["succeeded"], 1);
+
+        // 3. snapshots list / browse / restore
+        let cli_snaps = Cli::try_parse_from(["broomie", "recover", "snapshots", "list", "--json"])
+            .unwrap_or_else(|e| panic!("parse snaps: {e}"));
+        let mut out_snaps = Vec::new();
+        execute_cli(cli_snaps, backend.clone(), &mut out_snaps)
+            .await
+            .unwrap_or_else(|e| panic!("snaps: {e}"));
+        let snaps_val: serde_json::Value =
+            serde_json::from_slice(&out_snaps).unwrap_or_else(|e| panic!("snaps json: {e}"));
+        assert_eq!(snaps_val[0]["id"], "snapper:42");
+
+        let cli_browse = Cli::try_parse_from([
+            "broomie",
+            "recover",
+            "snapshots",
+            "browse",
+            "snapper:42",
+            "Documents",
+            "--json",
+        ])
+        .unwrap_or_else(|e| panic!("parse browse: {e}"));
+        let mut out_browse = Vec::new();
+        execute_cli(cli_browse, backend.clone(), &mut out_browse)
+            .await
+            .unwrap_or_else(|e| panic!("browse: {e}"));
+        let browse_val: serde_json::Value =
+            serde_json::from_slice(&out_browse).unwrap_or_else(|e| panic!("browse json: {e}"));
+        assert_eq!(browse_val["snapshot_id"], "snapper:42");
+
+        let cli_snap_restore = Cli::try_parse_from([
+            "broomie",
+            "recover",
+            "snapshots",
+            "restore",
+            "snapper:42",
+            "notes.txt",
+            "--dest",
+            "/tmp/broomie-cli-test-dest",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap_or_else(|e| panic!("parse snap restore: {e}"));
+        let mut out_sr = Vec::new();
+        execute_cli(cli_snap_restore, backend.clone(), &mut out_sr)
+            .await
+            .unwrap_or_else(|e| panic!("snap restore: {e}"));
+        let sr_val: serde_json::Value =
+            serde_json::from_slice(&out_sr).unwrap_or_else(|e| panic!("sr json: {e}"));
+        assert_eq!(sr_val["succeeded"], 1);
+
+        // 4. drives list & inspect
+        let cli_drives = Cli::try_parse_from(["broomie", "recover", "drives", "--json"])
+            .unwrap_or_else(|e| panic!("parse drives: {e}"));
+        let mut out_drives = Vec::new();
+        execute_cli(cli_drives, backend.clone(), &mut out_drives)
+            .await
+            .unwrap_or_else(|e| panic!("drives: {e}"));
+        let drives_val: serde_json::Value =
+            serde_json::from_slice(&out_drives).unwrap_or_else(|e| panic!("drives json: {e}"));
+        assert!(drives_val.as_array().is_some_and(|a| !a.is_empty()));
+
+        let cli_inspect =
+            Cli::try_parse_from(["broomie", "recover", "drives", "--inspect", "/tmp/disk.img"])
+                .unwrap_or_else(|e| panic!("parse inspect: {e}"));
+        let mut out_inspect = Vec::new();
+        execute_cli(cli_inspect, backend.clone(), &mut out_inspect)
+            .await
+            .unwrap_or_else(|e| panic!("inspect: {e}"));
+        let inspect_txt = String::from_utf8(out_inspect).unwrap_or_else(|e| panic!("utf8: {e}"));
+        assert!(inspect_txt.contains("Partitions:"));
+
+        // 5. scan, export, image
+        let cli_scan = Cli::try_parse_from([
+            "broomie",
+            "recover",
+            "scan",
+            "/tmp/disk.img",
+            "--mode",
+            "unused",
+            "--types",
+            "image,doc",
+            "--json",
+        ])
+        .unwrap_or_else(|e| panic!("parse scan: {e}"));
+        let mut out_scan = Vec::new();
+        execute_cli(cli_scan, backend.clone(), &mut out_scan)
+            .await
+            .unwrap_or_else(|e| panic!("scan: {e}"));
+        let scan_val: serde_json::Value =
+            serde_json::from_slice(&out_scan).unwrap_or_else(|e| panic!("scan json: {e}"));
+        assert_eq!(scan_val["session_id"], "mock-recovery-session-1");
+
+        let cli_export = Cli::try_parse_from([
+            "broomie",
+            "recover",
+            "export",
+            "mock-recovery-session-1",
+            "--dest",
+            "/tmp/broomie-cli-test-dest",
+            "--ids",
+            "1",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap_or_else(|e| panic!("parse export: {e}"));
+        let mut out_export = Vec::new();
+        execute_cli(cli_export, backend.clone(), &mut out_export)
+            .await
+            .unwrap_or_else(|e| panic!("export: {e}"));
+        let export_val: serde_json::Value =
+            serde_json::from_slice(&out_export).unwrap_or_else(|e| panic!("export json: {e}"));
+        assert_eq!(export_val["succeeded"], 1);
+
+        let cli_image = Cli::try_parse_from([
+            "broomie",
+            "recover",
+            "image",
+            "/dev/sdb",
+            "--out",
+            "/tmp/sdb.img",
+            "--json",
+        ])
+        .unwrap_or_else(|e| panic!("parse image: {e}"));
+        let mut out_image = Vec::new();
+        execute_cli(cli_image, backend.clone(), &mut out_image)
+            .await
+            .unwrap_or_else(|e| panic!("image: {e}"));
+        let img_val: serde_json::Value =
+            serde_json::from_slice(&out_image).unwrap_or_else(|e| panic!("image json: {e}"));
+        assert_eq!(img_val["completed"], true);
+
+        // 6. sessions list / show / delete
+        let cli_slist = Cli::try_parse_from(["broomie", "recover", "sessions", "list", "--json"])
+            .unwrap_or_else(|e| panic!("parse slist: {e}"));
+        let mut out_slist = Vec::new();
+        execute_cli(cli_slist, backend.clone(), &mut out_slist)
+            .await
+            .unwrap_or_else(|e| panic!("slist: {e}"));
+        let slist_val: serde_json::Value =
+            serde_json::from_slice(&out_slist).unwrap_or_else(|e| panic!("slist json: {e}"));
+        assert!(slist_val.as_array().is_some_and(|a| !a.is_empty()));
+
+        let cli_sshow = Cli::try_parse_from([
+            "broomie",
+            "recover",
+            "sessions",
+            "show",
+            "mock-recovery-session-1",
+            "--json",
+        ])
+        .unwrap_or_else(|e| panic!("parse sshow: {e}"));
+        let mut out_sshow = Vec::new();
+        execute_cli(cli_sshow, backend.clone(), &mut out_sshow)
+            .await
+            .unwrap_or_else(|e| panic!("sshow: {e}"));
+        let sshow_val: serde_json::Value =
+            serde_json::from_slice(&out_sshow).unwrap_or_else(|e| panic!("sshow json: {e}"));
+        assert_eq!(sshow_val["session"]["id"], "mock-recovery-session-1");
+
+        let cli_sdel = Cli::try_parse_from([
+            "broomie",
+            "recover",
+            "sessions",
+            "delete",
+            "mock-recovery-session-1",
+            "--json",
+        ])
+        .unwrap_or_else(|e| panic!("parse sdel: {e}"));
+        let mut out_sdel = Vec::new();
+        execute_cli(cli_sdel, backend.clone(), &mut out_sdel)
+            .await
+            .unwrap_or_else(|e| panic!("sdel: {e}"));
+        let sdel_val: serde_json::Value =
+            serde_json::from_slice(&out_sdel).unwrap_or_else(|e| panic!("sdel json: {e}"));
+        assert_eq!(sdel_val["deleted"], true);
+
+        // 7. --detach with --standalone fails cleanly
+        let cli_detach = Cli::try_parse_from([
+            "broomie",
+            "--standalone",
+            "recover",
+            "scan",
+            "/tmp/disk.img",
+            "--detach",
+        ])
+        .unwrap_or_else(|e| panic!("parse detach: {e}"));
+        let mut out_detach = Vec::new();
+        let err = crate::execute_detached_scan(cli_detach, &mut out_detach)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected --detach --standalone error"));
+        assert!(
+            err.to_string()
+                .contains("--detach requires the background daemon")
+        );
     }
 }

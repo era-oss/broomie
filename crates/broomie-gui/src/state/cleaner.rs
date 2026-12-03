@@ -1,0 +1,734 @@
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use broomie_core::cleaners::dev::docker::{
+    conflicting_prune_item_ids, deduplicate_overlapping_prune_items,
+};
+use broomie_core::cleaners::{CleanItem, CleanerCategory, ProjectActivityStatus, RiskLevel};
+use broomie_core::platform::ElevationPlan;
+use broomie_core::{CleanSummary, DeletionMode, DiagnosticLevel, ScanProfile, ScanSummary};
+
+use super::modals::{ElevationTarget, GuiCleanAction, GuiElevationPrompt, GuiToastLevel};
+use super::{GuiSection, GuiState, format_deletion_mode};
+
+/// Category filter pill in the Cleaner view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CleanerCategoryFilter {
+    #[default]
+    All,
+    System,
+    Browser,
+    App,
+    Privacy,
+    Installers,
+    ExternalVolume,
+}
+
+impl CleanerCategoryFilter {
+    pub const ALL: [Self; 7] = [
+        Self::All,
+        Self::System,
+        Self::Browser,
+        Self::App,
+        Self::Privacy,
+        Self::Installers,
+        Self::ExternalVolume,
+    ];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::All => "gui.cleaner.cat_all",
+            Self::System => "gui.cleaner.cat_system",
+            Self::Browser => "gui.cleaner.cat_browser",
+            Self::App => "gui.cleaner.cat_app",
+            Self::Privacy => "gui.cleaner.cat_privacy",
+            Self::Installers => "gui.cleaner.cat_installers",
+            Self::ExternalVolume => "gui.cleaner.cat_external",
+        }
+    }
+}
+
+/// Risk filter pill in the Cleaner view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RiskFilter {
+    #[default]
+    All,
+    Safe,
+    Moderate,
+    Caution,
+}
+
+impl RiskFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Safe, Self::Moderate, Self::Caution];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::All => "gui.cleaner.risk_all",
+            Self::Safe => "gui.cleaner.risk_safe",
+            Self::Moderate => "gui.cleaner.risk_moderate",
+            Self::Caution => "gui.cleaner.risk_caution",
+        }
+    }
+
+    pub const fn matches(self, risk: RiskLevel) -> bool {
+        match self {
+            Self::All => true,
+            Self::Safe => matches!(risk, RiskLevel::Safe),
+            Self::Moderate => matches!(risk, RiskLevel::Moderate),
+            Self::Caution => matches!(risk, RiskLevel::Caution),
+        }
+    }
+}
+
+/// Preset options for Rust `cargo sweep` incremental cleanup in Dev Caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CargoSweepOption {
+    #[default]
+    Off,
+    Days14,
+    Days30,
+    Days60,
+}
+
+impl CargoSweepOption {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Days14, Self::Days30, Self::Days60];
+
+    pub const fn days(self) -> Option<u64> {
+        match self {
+            Self::Off => None,
+            Self::Days14 => Some(14),
+            Self::Days30 => Some(30),
+            Self::Days60 => Some(60),
+        }
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Off => "dev.cargo_sweep_off",
+            Self::Days14 => "dev.cargo_sweep_14d",
+            Self::Days30 => "dev.cargo_sweep_30d",
+            Self::Days60 => "dev.cargo_sweep_60d",
+        }
+    }
+}
+
+impl GuiState {
+    /// Returns items belonging to general cleaner categories (System, Browser, App, Privacy, etc.).
+    pub fn cleaner_items(&self) -> Vec<&CleanItem> {
+        self.scan_summary
+            .as_ref()
+            .map(|summary| {
+                summary
+                    .items
+                    .iter()
+                    .filter(|item| !is_dev_category(item.category))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns items belonging to general cleaner categories filtered by active Cleaner controls.
+    pub fn filtered_cleaner_items(&self) -> Vec<&CleanItem> {
+        let query = self.search_query.trim().to_ascii_lowercase();
+        self.cleaner_items()
+            .into_iter()
+            .filter(|item| {
+                if self.cleaner_admin_only && item.requires_elevation.is_none() {
+                    return false;
+                }
+                if !self.cleaner_risk_filter.matches(item.risk) {
+                    return false;
+                }
+                let cat_ok = match self.cleaner_category_filter {
+                    CleanerCategoryFilter::All => true,
+                    CleanerCategoryFilter::System => item.category == CleanerCategory::System,
+                    CleanerCategoryFilter::Browser => item.category == CleanerCategory::Browser,
+                    CleanerCategoryFilter::App => {
+                        matches!(
+                            item.category,
+                            CleanerCategory::App | CleanerCategory::Remnant
+                        )
+                    }
+                    CleanerCategoryFilter::Privacy => item.category == CleanerCategory::Privacy,
+                    CleanerCategoryFilter::Installers => {
+                        item.cleaner_id.contains("installer")
+                            || item.label.to_ascii_lowercase().contains("installer")
+                            || item.label.to_ascii_lowercase().contains(".dmg")
+                            || item.label.to_ascii_lowercase().contains(".pkg")
+                    }
+                    CleanerCategoryFilter::ExternalVolume => false,
+                };
+                if !cat_ok {
+                    return false;
+                }
+                if !query.is_empty() {
+                    let hay = format!("{} {} {}", item.label, item.path.display(), item.cleaner_id)
+                        .to_ascii_lowercase();
+                    if !hay.contains(&query) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect()
+    }
+
+    /// Returns items belonging to developer caches and AI agent caches.
+    pub fn dev_cache_items(&self) -> Vec<&CleanItem> {
+        self.scan_summary
+            .as_ref()
+            .map(|summary| {
+                summary
+                    .items
+                    .iter()
+                    .filter(|item| is_dev_category(item.category))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns filtered dev cache items matching the search query.
+    pub fn filtered_dev_cache_items(&self) -> Vec<&CleanItem> {
+        let query = self.search_query.trim().to_ascii_lowercase();
+        self.dev_cache_items()
+            .into_iter()
+            .filter(|item| {
+                if query.is_empty() {
+                    return true;
+                }
+                let hay = format!("{} {} {}", item.label, item.path.display(), item.cleaner_id)
+                    .to_ascii_lowercase();
+                hay.contains(&query)
+            })
+            .collect()
+    }
+
+    /// Replaces `self.scan_summary` with `incoming`, pruning vanished IDs from
+    /// [`Self::selected_clean_ids`] and seeding newly discovered `selected_by_default` items
+    /// while respecting Docker/Podman Full-vs-Granular prune mutual exclusion.
+    pub fn sync_scan_summary(&mut self, mut incoming: ScanSummary) {
+        let prev_ids: BTreeSet<String> = self
+            .scan_summary
+            .as_ref()
+            .map(|scan| scan.items.iter().map(|item| item.id.clone()).collect())
+            .unwrap_or_default();
+        let present_ids: BTreeSet<String> =
+            incoming.items.iter().map(|item| item.id.clone()).collect();
+
+        self.selected_clean_ids
+            .retain(|id| present_ids.contains(id));
+
+        for item in &incoming.items {
+            if !prev_ids.contains(&item.id)
+                && item.selected_by_default
+                && !conflicting_prune_item_ids(&item.id)
+                    .iter()
+                    .any(|conflict| self.selected_clean_ids.contains(*conflict))
+            {
+                self.selected_clean_ids.insert(item.id.clone());
+            }
+        }
+
+        recompute_scan_bytes(&mut incoming, &self.selected_clean_ids);
+        self.scan_summary = Some(incoming);
+    }
+
+    /// Toggles selection of `item_id`, enforcing Docker/Podman Full-vs-Granular mutual exclusion.
+    pub fn toggle_item_selection(&mut self, item_id: &str) {
+        if !self.selected_clean_ids.remove(item_id) {
+            for &conflict in conflicting_prune_item_ids(item_id) {
+                self.selected_clean_ids.remove(conflict);
+            }
+            self.selected_clean_ids.insert(item_id.to_string());
+        }
+        if let Some(scan) = &mut self.scan_summary {
+            recompute_scan_bytes(scan, &self.selected_clean_ids);
+        }
+    }
+
+    /// Selects all safe, non-elevated items currently visible in Cleaner.
+    pub fn select_safe_cleaner_items(&mut self) {
+        let ids: Vec<String> = self
+            .cleaner_items()
+            .into_iter()
+            .filter(|item| item.risk == RiskLevel::Safe && item.requires_elevation.is_none())
+            .map(|item| item.id.clone())
+            .collect();
+        for id in ids {
+            self.selected_clean_ids.insert(id);
+        }
+        if let Some(scan) = &mut self.scan_summary {
+            recompute_scan_bytes(scan, &self.selected_clean_ids);
+        }
+    }
+
+    /// Selects all items in Cleaner (respecting container mutual exclusion).
+    pub fn select_all_cleaner_items(&mut self) {
+        let ids: Vec<String> = self
+            .cleaner_items()
+            .into_iter()
+            .map(|item| item.id.clone())
+            .collect();
+        for id in ids {
+            if !conflicting_prune_item_ids(&id)
+                .iter()
+                .any(|c| self.selected_clean_ids.contains(*c))
+            {
+                self.selected_clean_ids.insert(id);
+            }
+        }
+        if let Some(scan) = &mut self.scan_summary {
+            recompute_scan_bytes(scan, &self.selected_clean_ids);
+        }
+    }
+
+    /// Clears selected items in Cleaner.
+    pub fn clear_cleaner_selection(&mut self) {
+        let cleaner_ids: BTreeSet<String> = self
+            .cleaner_items()
+            .into_iter()
+            .map(|item| item.id.clone())
+            .collect();
+        self.selected_clean_ids
+            .retain(|id| !cleaner_ids.contains(id));
+        if let Some(scan) = &mut self.scan_summary {
+            recompute_scan_bytes(scan, &self.selected_clean_ids);
+        }
+    }
+
+    /// Selects safe and stale non-elevated items in Dev Caches.
+    pub fn select_safe_stale_dev_items(&mut self) {
+        let ids: Vec<String> = self
+            .dev_cache_items()
+            .into_iter()
+            .filter(|item| {
+                item.risk == RiskLevel::Safe
+                    && item.requires_elevation.is_none()
+                    && !matches!(item.activity, Some(ProjectActivityStatus::Active { .. }))
+            })
+            .map(|item| item.id.clone())
+            .collect();
+        for id in ids {
+            if !conflicting_prune_item_ids(&id)
+                .iter()
+                .any(|c| self.selected_clean_ids.contains(*c))
+            {
+                self.selected_clean_ids.insert(id);
+            }
+        }
+        if let Some(scan) = &mut self.scan_summary {
+            recompute_scan_bytes(scan, &self.selected_clean_ids);
+        }
+    }
+
+    /// Toggles selection of an external volume clean item ID.
+    pub fn toggle_external_item_selection(&mut self, item_id: &str) {
+        if !self.selected_external_ids.remove(item_id) {
+            self.selected_external_ids.insert(item_id.to_string());
+        }
+    }
+
+    /// Returns selected external volume [`CleanItem`]s.
+    pub fn selected_external_clean_items(&self) -> Vec<CleanItem> {
+        self.external_items
+            .iter()
+            .filter(|item| self.selected_external_ids.contains(&item.id))
+            .cloned()
+            .collect()
+    }
+
+    /// Returns `true` if `item_id` is currently selected for cleaning.
+    pub fn is_item_selected(&self, item_id: &str) -> bool {
+        self.selected_clean_ids.contains(item_id)
+    }
+
+    /// Returns selected [`CleanItem`]s belonging to `section`, deduplicating overlapping
+    /// container-runtime prune items.
+    pub fn selected_items_for_section(&self, section: GuiSection) -> Vec<CleanItem> {
+        let mut items: Vec<CleanItem> = match section {
+            GuiSection::Cleaner => self
+                .cleaner_items()
+                .into_iter()
+                .filter(|item| self.is_item_selected(&item.id))
+                .cloned()
+                .collect(),
+            GuiSection::DevCaches => self
+                .dev_cache_items()
+                .into_iter()
+                .filter(|item| self.is_item_selected(&item.id))
+                .cloned()
+                .collect(),
+            GuiSection::Disk => self.selected_large_file_clean_items(),
+            GuiSection::Dashboard
+            | GuiSection::Monitor
+            | GuiSection::Agents
+            | GuiSection::JunkRadar
+            | GuiSection::AppsStartup
+            | GuiSection::Optimize
+            | GuiSection::Settings
+            | GuiSection::Update
+            | GuiSection::Logs
+            | GuiSection::Recovery => Vec::new(),
+        };
+        deduplicate_overlapping_prune_items(&mut items);
+        items
+    }
+
+    /// Initiates cleaning for `section`, opening [`Self::elevation_prompt`] when non-dry-run
+    /// unprivileged execution encounters items requiring elevation.
+    pub fn begin_clean_section(
+        &mut self,
+        section: GuiSection,
+        mode: DeletionMode,
+    ) -> GuiCleanAction {
+        let items = self.selected_items_for_section(section);
+        self.resolve_clean_action(items, mode)
+    }
+
+    pub(crate) fn resolve_clean_action(
+        &mut self,
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+    ) -> GuiCleanAction {
+        if items.is_empty() {
+            return GuiCleanAction::NothingSelected;
+        }
+        let elevated_items: Vec<(CleanItem, ElevationPlan)> = items
+            .iter()
+            .filter_map(|item| {
+                item.requires_elevation
+                    .as_ref()
+                    .map(|plan| (item.clone(), plan.clone()))
+            })
+            .collect();
+        if mode != DeletionMode::DryRun
+            && self.profile.privilege == broomie_core::platform::PrivilegeLevel::User
+            && !elevated_items.is_empty()
+        {
+            self.elevation_prompt = Some(GuiElevationPrompt {
+                target: ElevationTarget::CleanBatch {
+                    items: items.clone(),
+                    elevated_items: elevated_items.clone(),
+                    mode,
+                },
+                items,
+                elevated_items,
+                optimization: None,
+                mode: Some(mode),
+                password_supported: self.profile.supports_password_elevation(),
+                error: None,
+                attempts: 0,
+                submitting: false,
+            });
+            GuiCleanAction::NeedsElevation
+        } else {
+            GuiCleanAction::Ready(items)
+        }
+    }
+
+    /// Opens [`Self::elevation_prompt`] for a single `item_id` if present and requiring elevation.
+    pub fn request_elevate_item(&mut self, item_id: &str, mode: DeletionMode) -> bool {
+        let Some(item) = self
+            .scan_summary
+            .as_ref()
+            .and_then(|summary| summary.items.iter().find(|i| i.id == item_id))
+            .cloned()
+        else {
+            return false;
+        };
+        let Some(plan) = item.requires_elevation.clone() else {
+            return false;
+        };
+        let items = vec![item.clone()];
+        let elevated_items = vec![(item, plan)];
+        self.elevation_prompt = Some(GuiElevationPrompt {
+            target: ElevationTarget::CleanBatch {
+                items: items.clone(),
+                elevated_items: elevated_items.clone(),
+                mode,
+            },
+            items,
+            elevated_items,
+            optimization: None,
+            mode: Some(mode),
+            password_supported: self.profile.supports_password_elevation(),
+            error: None,
+            attempts: 0,
+            submitting: false,
+        });
+        true
+    }
+
+    pub(crate) fn apply_clean_completed_event(&mut self, summary: CleanSummary) {
+        self.elevation_prompt = None;
+        if summary.mode != DeletionMode::DryRun {
+            self.prune_cleaned_outcomes(&summary);
+        }
+        if matches!(summary.mode, DeletionMode::Permanent | DeletionMode::Shred) {
+            self.deletion_mode = DeletionMode::Trash;
+        }
+        if summary.failed_count > 0 {
+            self.record_clean_failures(
+                "broomie_gui::clean",
+                &format!("Clean completed with {} failure(s)", summary.failed_count),
+                &summary,
+            );
+            self.push_toast(
+                GuiToastLevel::Error,
+                "Cleaner",
+                format!(
+                    "Clean completed with {} failure(s) ({} succeeded)",
+                    summary.failed_count, summary.succeeded_count
+                ),
+                None,
+            );
+        } else {
+            self.push_toast(
+                GuiToastLevel::Success,
+                "Cleaner",
+                format!(
+                    "Cleaned {} item(s) ({} freed)",
+                    summary.succeeded_count,
+                    super::format_bytes(summary.freed_bytes)
+                ),
+                None,
+            );
+        }
+        self.status_message = format!(
+            "Clean complete ({}): {} freed, {} succeeded, {} skipped, {} failed",
+            format_deletion_mode(summary.mode),
+            super::format_bytes(summary.freed_bytes),
+            summary.succeeded_count,
+            summary.skipped_count,
+            summary.failed_count
+        );
+        self.clean_summary = Some(summary);
+        self.busy = false;
+    }
+
+    pub(crate) fn prune_cleaned_outcomes(&mut self, summary: &CleanSummary) {
+        let pruned_ids: BTreeSet<String> = summary
+            .outcomes
+            .iter()
+            .filter(|outcome| {
+                outcome.error.is_none() && matches!(outcome.outcome.as_str(), "Deleted" | "Trashed")
+            })
+            .map(|outcome| outcome.item_id.clone())
+            .collect();
+        if !pruned_ids.is_empty() {
+            self.selected_clean_ids
+                .retain(|id| !pruned_ids.contains(id));
+            self.selected_external_ids
+                .retain(|id| !pruned_ids.contains(id));
+            self.external_items
+                .retain(|item| !pruned_ids.contains(&item.id));
+            if let Some(scan) = &mut self.scan_summary {
+                scan.items.retain(|item| !pruned_ids.contains(&item.id));
+                recompute_scan_bytes(scan, &self.selected_clean_ids);
+            }
+            if let Some(report) = &mut self.smart_care_report {
+                report
+                    .safe_clean_items
+                    .retain(|item| !pruned_ids.contains(&item.id));
+                let mut dedup_safe = report.safe_clean_items.clone();
+                deduplicate_overlapping_prune_items(&mut dedup_safe);
+                report.safe_reclaimable_bytes = dedup_safe
+                    .iter()
+                    .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+            }
+        }
+
+        let pruned_paths: BTreeSet<PathBuf> = summary
+            .outcomes
+            .iter()
+            .filter(|outcome| {
+                outcome.error.is_none() && matches!(outcome.outcome.as_str(), "Deleted" | "Trashed")
+            })
+            .map(|outcome| outcome.path.clone())
+            .collect();
+        if !pruned_paths.is_empty() {
+            self.large_files
+                .retain(|entry| !pruned_paths.contains(&entry.path));
+            self.selected_large_paths
+                .retain(|path| !pruned_paths.contains(path));
+            self.selected_media_paths
+                .retain(|path| !pruned_paths.contains(path));
+            self.selected_dupe_paths
+                .retain(|path| !pruned_paths.contains(path));
+            self.selected_hygiene_paths
+                .retain(|path| !pruned_paths.contains(path));
+            self.selected_broken_paths
+                .retain(|path| !pruned_paths.contains(path));
+            if let Some(report) = &mut self.media_duplicates {
+                for group in &mut report.groups {
+                    group
+                        .items
+                        .retain(|item| !pruned_paths.contains(&item.path));
+                    if !group.items.is_empty()
+                        && !group.items.iter().any(|item| item.is_recommended_keep)
+                    {
+                        group.items[0].is_recommended_keep = true;
+                    }
+                    group.wasted_bytes = group
+                        .items
+                        .iter()
+                        .filter(|item| !item.is_recommended_keep)
+                        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+                }
+                report.groups.retain(|group| group.items.len() >= 2);
+                report.total_wasted_bytes = report
+                    .groups
+                    .iter()
+                    .fold(0u64, |acc, group| acc.saturating_add(group.wasted_bytes));
+            }
+            if let Some(dupes) = &mut self.duplicates {
+                for group in &mut dupes.groups {
+                    group.paths.retain(|p| !pruned_paths.contains(p));
+                    group.wasted_bytes = group
+                        .file_size
+                        .saturating_mul(group.paths.len().saturating_sub(1) as u64);
+                }
+                dupes.groups.retain(|g| g.paths.len() >= 2);
+                dupes.total_wasted_bytes = dupes
+                    .groups
+                    .iter()
+                    .fold(0u64, |acc, g| acc.saturating_add(g.wasted_bytes));
+            }
+            if let Some(hygiene) = &mut self.hygiene {
+                hygiene.empty_dirs.retain(|p| !pruned_paths.contains(p));
+                hygiene
+                    .broken_symlinks
+                    .retain(|p| !pruned_paths.contains(p));
+            }
+            if let Some(broken) = &mut self.broken_files {
+                broken
+                    .broken_files
+                    .retain(|e| !pruned_paths.contains(&e.path));
+                broken
+                    .bad_extensions
+                    .retain(|e| !pruned_paths.contains(&e.path));
+            }
+            self.orphaned_app_data
+                .retain(|o| !pruned_paths.contains(&o.path));
+            self.prune_media_selection();
+            self.prune_dupe_selection();
+        }
+    }
+
+    pub(crate) fn record_clean_failures(
+        &mut self,
+        source: &str,
+        fallback_message: &str,
+        summary: &CleanSummary,
+    ) {
+        let mut recorded_any = false;
+        for outcome in &summary.outcomes {
+            if outcome.error.is_some() || outcome.outcome.eq_ignore_ascii_case("failed") {
+                recorded_any = true;
+                let err_text = outcome.error.as_deref().unwrap_or("Unknown clean failure");
+                let entry = self.make_diagnostic(
+                    DiagnosticLevel::Error,
+                    source,
+                    format!("Failed to clean {}: {err_text}", outcome.path.display()),
+                    Some(format!(
+                        "item_id={}\noutcome={}\nerror={err_text}",
+                        outcome.item_id, outcome.outcome
+                    )),
+                );
+                self.push_diagnostic(entry, false);
+            }
+        }
+        if !recorded_any {
+            let entry = self.make_diagnostic(
+                DiagnosticLevel::Error,
+                source,
+                fallback_message.to_string(),
+                None,
+            );
+            self.push_diagnostic(entry, false);
+        }
+    }
+}
+
+pub(crate) fn recompute_scan_bytes(scan: &mut ScanSummary, selected_ids: &BTreeSet<String>) {
+    let mut dedup_all = scan.items.clone();
+    deduplicate_overlapping_prune_items(&mut dedup_all);
+    scan.total_bytes = dedup_all
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+
+    let mut dedup_selected: Vec<CleanItem> = scan
+        .items
+        .iter()
+        .filter(|item| selected_ids.contains(&item.id))
+        .cloned()
+        .collect();
+    deduplicate_overlapping_prune_items(&mut dedup_selected);
+    scan.selected_bytes = dedup_selected
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+}
+
+pub(crate) fn merge_scan_summary(
+    existing: Option<ScanSummary>,
+    incoming: ScanSummary,
+) -> ScanSummary {
+    let Some(prev) = existing else {
+        return incoming;
+    };
+
+    let mut merged_items = match incoming.profile {
+        ScanProfile::Deep => return incoming,
+        ScanProfile::Quick => {
+            let mut kept: Vec<CleanItem> = prev
+                .items
+                .into_iter()
+                .filter(|item| is_dev_category(item.category))
+                .collect();
+            kept.extend(incoming.items);
+            kept
+        }
+        ScanProfile::Dev => {
+            let mut kept: Vec<CleanItem> = prev
+                .items
+                .into_iter()
+                .filter(|item| !is_dev_category(item.category))
+                .collect();
+            kept.extend(incoming.items);
+            kept
+        }
+    };
+
+    let mut dedup_all = merged_items.clone();
+    deduplicate_overlapping_prune_items(&mut dedup_all);
+    let total_bytes = dedup_all
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+
+    let mut dedup_selected: Vec<CleanItem> = merged_items
+        .iter()
+        .filter(|item| item.selected_by_default)
+        .cloned()
+        .collect();
+    deduplicate_overlapping_prune_items(&mut dedup_selected);
+    let selected_bytes = dedup_selected
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+
+    merged_items.sort_by(|a, b| a.id.cmp(&b.id));
+
+    ScanSummary {
+        profile: incoming.profile,
+        items: merged_items,
+        total_bytes,
+        selected_bytes,
+        duration_ms: incoming.duration_ms,
+    }
+}
+
+pub(crate) fn is_dev_category(category: CleanerCategory) -> bool {
+    matches!(
+        category,
+        CleanerCategory::DevGlobal | CleanerCategory::DevProject | CleanerCategory::AiAgent
+    )
+}

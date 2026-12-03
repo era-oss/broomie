@@ -1,10 +1,10 @@
 [workspace]
-members = ["cargo:crates/broomie-cli"]
+members = ["cargo:crates/broomie-cli", "cargo:crates/broomie-gui"]
 
 [dist]
 cargo-dist-version = "0.34.0"
 ci = "github"
-installers = ["shell", "powershell"]
+installers = ["shell", "powershell", "msi"]
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
@@ -15,4 +15,5 @@ targets = [
 install-path = "CARGO_HOME"
 pr-run-mode = "plan"
 allow-dirty = ["ci"]
-packages = ["broomie-cli"]
+packages = ["broomie-cli", "broomie-gui"]
+include = ["assets/linux/broomie.desktop", "assets/icons/broomie.svg"]

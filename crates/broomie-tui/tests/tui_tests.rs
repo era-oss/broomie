@@ -6,15 +6,19 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use broomie_core::analyzer::{AppSource, ConfigReference, InstalledApp};
 use broomie_core::monitor::{AgentNode, AgentRole, AgentState, AgentTreeSnapshot, ReapAction};
+use broomie_core::recovery::{
+    DestinationCheck, EncryptionStatus, PartitionScheme, Recoverability, RecoveryCandidate,
+    RecoveryScanProgress, RecoveryTier, ScanMode, ValidationLevel,
+};
 use broomie_core::{
     CoreBackend, CoreCommand, CoreEvent, DiagnosticLevel, Language, MockCoreBackend, ScanProfile,
     ThemeKind,
 };
 use broomie_tui::{
     Action, AppState, ConfirmAction, ConfirmModal, DiskSubView, ElevationModal,
-    LARGE_FILE_THRESHOLDS_MB, LogFilter, RadarSubView, StatusLevel, TabId, TerminalGuard,
-    TerminalOps, ToolsSubView, TuiEffect, TuiError, map_key_event, map_mouse_event, render_app,
-    suspend_for_elevation_with_runner,
+    LARGE_FILE_THRESHOLDS_MB, LogFilter, RadarSubView, RecoverySubView, StatusLevel, TabId,
+    TerminalGuard, TerminalOps, ToolsSubView, TuiEffect, TuiError, map_key_event, map_mouse_event,
+    render_app, suspend_for_elevation_with_runner,
 };
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -64,6 +68,7 @@ async fn populated_mock_state() -> (Arc<dyn CoreBackend>, AppState) {
             filter: None,
             idle_days_override: None,
             include_recent_projects: true,
+            sweep_days: None,
         },
         CoreCommand::ScanAgents,
         CoreCommand::ScanDisk {
@@ -528,6 +533,7 @@ async fn terminal_guard_drop_and_suspend_for_elevation_restore_cleanly() {
             filter: None,
             idle_days_override: None,
             include_recent_projects: true,
+            sweep_days: None,
         },
     )
     .await;
@@ -774,6 +780,7 @@ async fn dev_scan_preserves_cleaner_items_and_clean_completed_prunes_items() {
             filter: None,
             idle_days_override: None,
             include_recent_projects: true,
+            sweep_days: None,
         },
     )
     .await;
@@ -791,6 +798,7 @@ async fn dev_scan_preserves_cleaner_items_and_clean_completed_prunes_items() {
             filter: None,
             idle_days_override: None,
             include_recent_projects: true,
+            sweep_days: None,
         },
     )
     .await;
@@ -969,12 +977,12 @@ async fn concurrent_busy_ops_clamped_shrink_mouse_scroll_and_80_col_tabs() {
     ));
     state.confirm_modal = None;
 
-    // 3. 80-col terminal renders all 9 clickable tabs within bounds
+    // 3. 80-col terminal renders all 11 clickable tabs within bounds
     let (_buf, _txt) = draw_to_string(&mut state, 80, 24);
-    assert_eq!(state.tab_bar_areas.len(), 9);
+    assert_eq!(state.tab_bar_areas.len(), 11);
     assert!(
         state.tab_bar_areas.iter().all(|(_, r)| r.x + r.width <= 80),
-        "all 9 tabs must fit within 80 columns"
+        "all 11 tabs must fit within 80 columns"
     );
 
     // 4. Scrolled list hit-testing & modal click isolation
@@ -1139,6 +1147,7 @@ async fn elevation_wrong_and_right_password_mixed_batch_flow() {
             filter: None,
             idle_days_override: None,
             include_recent_projects: true,
+            sweep_days: None,
         },
     )
     .await;
@@ -2076,7 +2085,7 @@ async fn phase_a_hybrid_rail_keycap_bar_icon_set_focus_and_keybinding_fixes() {
     state.apply_action(Action::SelectTab(TabId::Dashboard));
     let (_buf130, txt130) = draw_to_string(&mut state, 130, 38);
     assert_eq!(state.last_layout_tier, LayoutTier::Wide);
-    assert_eq!(state.tab_bar_areas.len(), 9);
+    assert_eq!(state.tab_bar_areas.len(), 11);
     assert!(txt130.contains("▌"));
     assert!(txt130.contains("!2"));
     assert!(txt130.contains("●1"));
@@ -2093,24 +2102,28 @@ async fn phase_a_hybrid_rail_keycap_bar_icon_set_focus_and_keybinding_fixes() {
     state.apply_action(Action::MouseClick(tools_rail_rect.x + 1, tools_rail_rect.y));
     assert_eq!(state.active_tab, TabId::Tools);
 
-    // Compact 80x24 in EN and VI: all 9 tabs fit, Agents !2 + Logs ●1 + [?] Help visible
+    // Compact 80x24 in EN and VI: all 11 tabs fit, Agents !2 + Logs ●1 + [?] Help visible
     state.language = Language::En;
     state.active_tab = TabId::Cleaner;
     let (_buf80_en, txt80_en) = draw_to_string(&mut state, 80, 24);
     assert_eq!(state.last_layout_tier, LayoutTier::Compact);
-    assert_eq!(state.tab_bar_areas.len(), 9);
+    assert_eq!(state.tab_bar_areas.len(), 11);
     assert!(state.tab_bar_areas.iter().all(|(_, r)| r.x + r.width <= 80));
     assert!(txt80_en.contains("6:Agent!2"));
     assert!(txt80_en.contains("9:Logs●1"));
+    assert!(txt80_en.contains("0:Upd"));
+    assert!(txt80_en.contains("R:Rec"));
     assert!(txt80_en.contains("[?] Help"));
 
     state.language = Language::Vi;
     let (_buf80_vi, txt80_vi) = draw_to_string(&mut state, 80, 24);
-    assert_eq!(state.tab_bar_areas.len(), 9);
+    assert_eq!(state.tab_bar_areas.len(), 11);
     assert!(state.tab_bar_areas.iter().all(|(_, r)| r.x + r.width <= 80));
     assert!(txt80_vi.contains("1:Tổng"));
     assert!(txt80_vi.contains("6:Agent!2"));
     assert!(txt80_vi.contains("9:Nhật●1"));
+    assert!(txt80_vi.contains("0:C.Nhật"));
+    assert!(txt80_vi.contains("R:K.P"));
     assert!(txt80_vi.contains("[?] Trợ giúp"));
 
     // ConfigUpdated clears config_dirty
@@ -4600,4 +4613,392 @@ async fn tools_settings_daemon_auto_start_and_idle_timeout_cycle_and_save() {
         }
     }
     assert!(!state.config_dirty);
+}
+
+#[tokio::test]
+async fn update_tab_navigation_cache_toast_minihud_badge_and_apply_confirm() {
+    use broomie_core::{DEFAULT_UPDATE_REPO, UpdateApplyResult, UpdateCheckResult, UpdatePackage};
+    use chrono::{Duration as ChronoDuration, Utc};
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.active_tab = TabId::Dashboard;
+
+    // 1. Key '0' selects TabId::Update, and Tab/Shift+Tab cycle cleanly across all 11 tabs
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::SelectTab(TabId::Update)
+    );
+    assert_eq!(TabId::Logs.next(), TabId::Update);
+    assert_eq!(TabId::Update.next(), TabId::Recovery);
+    assert_eq!(TabId::Recovery.next(), TabId::Dashboard);
+    assert_eq!(TabId::Dashboard.prev(), TabId::Recovery);
+
+    // Command Palette contains Update tab jump entry
+    state.apply_action(Action::OpenCommandPalette);
+    let palette_labels: Vec<&str> = state
+        .filtered_palette_commands()
+        .iter()
+        .map(|c| c.label)
+        .collect();
+    assert!(palette_labels.contains(&"Go to Update"));
+    state.command_palette = None;
+
+    // 2. Receiving UpdateCheckReady with update_available emits non-spammy Info toast once
+    let now = Utc::now();
+    let sample_check = UpdateCheckResult {
+        current_version: "0.1.1".to_string(),
+        latest_version: "0.9.0".to_string(),
+        update_available: true,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v0.9.0".to_string(),
+        asset_name: Some("broomie-cli-x86_64-unknown-linux-gnu.tar.xz".to_string()),
+        asset_url: Some(
+            "https://github.com/era-oss/broomie/releases/download/v0.9.0/broomie-cli-x86_64-unknown-linux-gnu.tar.xz".to_string(),
+        ),
+        sha256_url: Some(
+            "https://github.com/era-oss/broomie/releases/download/v0.9.0/broomie-cli-x86_64-unknown-linux-gnu.tar.xz.sha256".to_string(),
+        ),
+        notes_excerpt: Some("Line 1: 12h update cache\nLine 2: SHA-256 verification".to_string()),
+        checked_at: Some(now),
+        from_cache: false,
+        next_check_at: Some(now + ChronoDuration::hours(12)),
+    };
+    state.dismiss_toasts();
+    assert!(!state.update_notified);
+    state.apply_event(CoreEvent::UpdateCheckReady(sample_check.clone()));
+    assert!(state.update_notified);
+    assert_eq!(state.toasts.len(), 1);
+    assert_eq!(state.toasts[0].level, StatusLevel::Info);
+    assert!(state.toasts[0].message.contains("0.9.0"));
+
+    // Second identical check must NOT emit a duplicate toast
+    state.dismiss_toasts();
+    state.apply_event(CoreEvent::UpdateCheckReady(sample_check.clone()));
+    assert!(state.toasts.is_empty());
+
+    // Mini-HUD / Top Chrome shows `⬆ v0.9.0 [0]` at both 80x24 and 130x38
+    let (_b80, txt80) = draw_to_string(&mut state, 80, 24);
+    assert!(
+        txt80.contains("⬆ v0.9.0 [0]"),
+        "80x24 must show update pill:\n{txt80}"
+    );
+    let (_b130, txt130) = draw_to_string(&mut state, 130, 38);
+    assert!(
+        txt130.contains("⬆ v0.9.0 [0]"),
+        "130x38 must show update pill:\n{txt130}"
+    );
+
+    // 3. Entering TabId::Update dispatches CoreCommand::CheckUpdate { force: false }
+    let enter_effects = state.apply_action(Action::SelectTab(TabId::Update));
+    assert_eq!(state.active_tab, TabId::Update);
+    assert!(enter_effects.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
+            repo,
+            target_package: UpdatePackage::Cli,
+            force: false,
+        }) if repo == DEFAULT_UPDATE_REPO
+    )));
+
+    // Re-checking with [r] sets cooldown notice if cached result comes back
+    let recheck_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(recheck_act, Action::TriggerScan);
+    let recheck_eff = state.apply_action(recheck_act);
+    assert!(recheck_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::CheckUpdate { force: false, .. })
+    )));
+    let mut cached_res = sample_check.clone();
+    cached_res.from_cache = true;
+    state.apply_event(CoreEvent::UpdateCheckReady(cached_res));
+    assert!(state.update_cooldown_notice);
+    assert!(
+        state
+            .status_banner
+            .as_ref()
+            .is_some_and(|b| b.message.contains("12 hours"))
+    );
+
+    // 4. [y] copies release URL
+    let copy_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(copy_act, Action::CopyReleaseUrl);
+    let copy_eff = state.apply_action(copy_act);
+    assert!(copy_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::CopyClipboard(url) if url == "https://github.com/era-oss/broomie/releases/tag/v0.9.0"
+    )));
+
+    // 5. [u] / [Enter] opens ConfirmModal -> Confirm dispatches ApplyUpdate -> UpdateApplied clears badge
+    let apply_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(apply_act, Action::ApplyUpdate);
+    state.apply_action(apply_act);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::ApplyUpdate)
+    ));
+    let confirm_eff = state.apply_action(Action::Confirm);
+    assert!(state.confirm_modal.is_none());
+    assert!(confirm_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ApplyUpdate {
+            repo,
+            target_package: UpdatePackage::Cli,
+        }) if repo == DEFAULT_UPDATE_REPO
+    )));
+
+    state.apply_event(CoreEvent::UpdateApplied(UpdateApplyResult {
+        previous_version: "0.1.1".to_string(),
+        new_version: "0.9.0".to_string(),
+        binary_path: backend.paths().home.join(".local/bin/broomie"),
+        sha256_verified: "ab".repeat(32),
+        backup_path: None,
+    }));
+    assert!(state.last_update_apply.is_some());
+    assert!(
+        !state
+            .update_check
+            .as_ref()
+            .is_some_and(|c| c.update_available)
+    );
+    let (_b_after, txt_after) = draw_to_string(&mut state, 80, 24);
+    assert!(!txt_after.contains("⬆ v0.9.0 [0]"));
+    assert!(txt_after.contains("Software Updates"));
+}
+
+#[tokio::test]
+async fn recovery_tab_subviews_events_rendering_and_safety_modals() {
+    let (backend, mut state) = populated_mock_state().await;
+
+    // 1. 'R' opens Recovery from non-Agents tabs, while 'R' on Agents keeps ReapAllOrphans
+    state.active_tab = TabId::Dashboard;
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::SelectTab(TabId::Recovery)
+    );
+    state.active_tab = TabId::Agents;
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::ReapAllOrphans
+    );
+
+    // 2. Entering Recovery tab dispatches ScanTrashAndAuditUndo
+    state.active_tab = TabId::Dashboard;
+    let entry_effects = state.apply_action(Action::SelectTab(TabId::Recovery));
+    assert_eq!(state.active_tab, TabId::Recovery);
+    assert_eq!(state.recovery_subview, RecoverySubView::TrashUndo);
+    assert!(entry_effects.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ScanTrashAndAuditUndo)
+    )));
+    for eff in entry_effects {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(!state.recovery_undo_sessions.is_empty());
+    assert!(!state.recovery_trash_items.is_empty());
+
+    // Render Trash & Undo subview
+    let (_buf, txt_trash) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_trash.contains("Trash & Undo"));
+    assert!(txt_trash.contains("report-draft.pdf"));
+    assert!(txt_trash.contains("mock-clean-session-1"));
+
+    // Multi-select Trash item with Space and trigger restore modal with 'c'
+    state.apply_action(Action::ToggleSelect);
+    assert_eq!(state.recovery_selected_trash_ids.len(), 1);
+    state.apply_action(Action::TriggerClean);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::RecoveryRestoreTrash { item_ids, .. }) if item_ids.len() == 1
+    ));
+    state.confirm_modal = None;
+
+    // 1-Click Undo action opens RecoveryUndoSession confirm modal
+    state.apply_action(Action::RecoveryUndo);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::RecoveryUndoSession { session_id, .. }) if session_id == "mock-clean-session-1"
+    ));
+    state.confirm_modal = None;
+
+    // 3. Switch sub-views via '[' and ']'
+    let next_sub = map_key_event(
+        KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(next_sub, Action::MoveRight);
+    let snap_eff = state.apply_action(next_sub);
+    assert_eq!(state.recovery_subview, RecoverySubView::Snapshots);
+    for eff in snap_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(!state.recovery_snapshots.is_empty());
+
+    // Browse snapshot root on Enter
+    let browse_eff = state.apply_action(Action::EnterItem);
+    for eff in browse_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.recovery_snapshot_browsing.is_some());
+    assert!(!state.recovery_snapshot_entries.is_empty());
+    let (_buf, txt_snap) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_snap.contains("notes.txt"));
+
+    // Switch to Deep Scan via ']'
+    let ds_eff = state.apply_action(Action::MoveRight);
+    assert_eq!(state.recovery_subview, RecoverySubView::DeepScan);
+    for eff in ds_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(!state.recovery_drives.is_empty());
+
+    // Toggle ScanMode UnusedOnly <-> FullRaw
+    assert_eq!(state.recovery_scan_mode, ScanMode::UnusedOnly);
+    state.apply_action(Action::RecoveryToggleScanMode);
+    assert_eq!(state.recovery_scan_mode, ScanMode::FullRaw);
+    state.apply_action(Action::RecoveryToggleScanMode);
+    assert_eq!(state.recovery_scan_mode, ScanMode::UnusedOnly);
+
+    // Run Deep Scan on mock drive and render candidate table + preview
+    let scan_eff = state.apply_action(Action::TriggerScan);
+    for eff in scan_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(!state.recovery_candidates.is_empty());
+    let preview_eff = state.apply_action(Action::RecoveryPreview);
+    for eff in preview_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.recovery_preview.is_some());
+
+    // Inject all 5 Recoverability states + SSD/Locked/System drive warnings and verify rendering
+    state
+        .recovery_drives
+        .push(broomie_core::recovery::DriveEntry {
+            id: "nvme0n1p2".to_string(),
+            name: "Locked System SSD".to_string(),
+            device_path: PathBuf::from("/dev/nvme0n1p2"),
+            mount_points: vec![PathBuf::from("/")],
+            total_bytes: 512 * 1024 * 1024,
+            sector_size: 512,
+            filesystem: Some("ext4".to_string()),
+            removable: false,
+            is_ssd: Some(true),
+            is_system_volume: true,
+            encryption: EncryptionStatus::Luks { version: 2 },
+            scheme: PartitionScheme::Gpt,
+        });
+    state.recovery_drive_selected = state.recovery_drives.len() - 1;
+    state.recovery_candidates.push(RecoveryCandidate {
+        id: 999,
+        tier: RecoveryTier::RawCarving,
+        kind: "PNG".to_string(),
+        category: broomie_core::recovery::MediaCategory::Image,
+        extension: "png".to_string(),
+        original_name: Some("trim_check.png".to_string()),
+        virtual_path: None,
+        offset: 4096,
+        extents: Vec::new(),
+        size_bytes: 2048,
+        validation: ValidationLevel::Unverified,
+        recoverability: Recoverability::TrimSuspected,
+        timestamps: Default::default(),
+        resident_data: None,
+    });
+    state.apply_event(CoreEvent::RecoveryScanProgress {
+        session_id: "mock-recovery-session-1".to_string(),
+        progress: RecoveryScanProgress {
+            phase: "carving".to_string(),
+            bytes_scanned: 1024,
+            total_bytes: 2048,
+            candidates_found: 2,
+            bad_sector_ranges: 0,
+        },
+    });
+    let (_buf, txt_deep) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_deep.contains("TRIM Suspected"));
+    assert!(txt_deep.contains("SSD with TRIM detected"));
+
+    // 4. Safety confirmation modal for DestinationCheck
+    // SameDrive must be hard-blocked (no ConfirmModal, Error banner)
+    state.open_recovery_export_confirm(DestinationCheck::SameDrive {
+        reason: "same physical disk".to_string(),
+    });
+    assert!(state.confirm_modal.is_none());
+    assert_eq!(
+        state.status_banner.as_ref().map(|b| b.level),
+        Some(StatusLevel::Error)
+    );
+
+    // Unknown must open explicit confirmation modal with allow_unknown_destination=true
+    state.open_recovery_export_confirm(DestinationCheck::Unknown {
+        reason: "virtual loop device".to_string(),
+    });
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::RecoveryExport {
+            allow_unknown_destination: true,
+            ..
+        })
+    ));
+    state.confirm_modal = None;
+
+    // Separate opens normal export confirmation modal with allow_unknown_destination=false
+    state.open_recovery_export_confirm(DestinationCheck::Separate);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::RecoveryExport {
+            allow_unknown_destination: false,
+            ..
+        })
+    ));
+    state.confirm_modal = None;
+
+    // 5. Switch to Sessions & Imaging via ']' and back via '['
+    let sess_eff = state.apply_action(Action::MoveRight);
+    assert_eq!(state.recovery_subview, RecoverySubView::SessionsImaging);
+    for eff in sess_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(!state.recovery_sessions.is_empty());
+    let (_buf, txt_sess) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_sess.contains("Saved Recovery Sessions"));
+
+    let prev_sub = map_key_event(
+        KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(prev_sub, Action::MoveLeft);
+    state.apply_action(prev_sub);
+    assert_eq!(state.recovery_subview, RecoverySubView::DeepScan);
 }

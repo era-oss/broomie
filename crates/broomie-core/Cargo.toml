@@ -16,6 +16,7 @@ broomie-analyzer = { workspace = true }
 broomie-cleaners = { workspace = true }
 broomie-monitor = { workspace = true }
 broomie-platform = { workspace = true }
+broomie-recovery = { workspace = true }
 broomie-storage = { workspace = true }
 chrono = { workspace = true }
 miette = { workspace = true }

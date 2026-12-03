@@ -3,10 +3,12 @@ use std::sync::Arc;
 
 use broomie_core::analyzer::LargeOldFilter;
 use broomie_core::cleaners::CleanItem;
+use broomie_core::monitor::ReapAction;
 use broomie_core::platform::ElevationCredential;
 use broomie_core::{
-    AutoStartMode, BackendRuntimeInfo, BroomieError, CoreBackend, CoreCommand, CoreEvent,
-    DeletionMode, OptimizationRecommendation, ScanProfile,
+    AutoStartMode, BackendRuntimeInfo, BackgroundJobInfo, BroomieConfig, BroomieError, CoreBackend,
+    CoreCommand, CoreEvent, DaemonControl, DeletionMode, OptimizationRecommendation, ScanProfile,
+    UpdatePackage,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -33,6 +35,11 @@ impl GuiAdapter {
     /// Returns the runtime metadata reported by the underlying [`CoreBackend`].
     pub fn runtime_info(&self) -> BackendRuntimeInfo {
         self.backend.runtime_info()
+    }
+
+    /// Returns the optional [`DaemonControl`] interface when connected to a shared daemon.
+    pub fn daemon_control(&self) -> Option<Arc<dyn DaemonControl>> {
+        self.backend.daemon_control()
     }
 
     /// Builds an initial [`GuiState`] seeded with the backend's platform profile and config.
@@ -69,6 +76,7 @@ impl GuiAdapter {
                         filter: None,
                         idle_days_override: None,
                         include_recent_projects: false,
+                        sweep_days: None,
                     },
                     CoreCommand::SampleResources,
                     CoreCommand::SampleHardwareHealth,
@@ -86,6 +94,7 @@ impl GuiAdapter {
                         filter: None,
                         idle_days_override: None,
                         include_recent_projects: false,
+                        sweep_days: None,
                     },
                     cancel,
                 )
@@ -97,31 +106,46 @@ impl GuiAdapter {
                     CoreCommand::ScanCleaners {
                         profile: ScanProfile::Dev,
                         filter: None,
-                        idle_days_override: Some(state.config.idle_days),
-                        include_recent_projects: true,
+                        idle_days_override: Some(state.dev_idle_days),
+                        include_recent_projects: state.dev_include_recent,
+                        sweep_days: state.dev_sweep_days.days(),
                     },
                     cancel,
                 )
                 .await?;
             }
             GuiSection::Disk => {
-                let home = self.backend.paths().home;
+                let root = if state.disk_root.as_os_str().is_empty() {
+                    self.backend.paths().home
+                } else {
+                    state.disk_root.clone()
+                };
                 let cmds = [
                     CoreCommand::ScanDisk {
-                        root: home.clone(),
+                        root: root.clone(),
                         max_depth: Some(3),
                     },
                     CoreCommand::FindLargeOld {
-                        root: home,
+                        root,
                         filter: LargeOldFilter {
                             min_size_bytes: state.large_min_size_mb.saturating_mul(1024 * 1024),
-                            min_age_days: None,
+                            min_age_days: state.large_age_filter.min_age_days(),
                             top: 50,
                         },
                     },
                     CoreCommand::ListHiddenSpaceInsights,
                 ];
                 self.dispatch_section_commands(state, "Disk scan", cmds, cancel)
+                    .await?;
+            }
+            GuiSection::Recovery => {
+                let cmds = [
+                    CoreCommand::ScanTrashAndAuditUndo,
+                    CoreCommand::ListSnapshots,
+                    CoreCommand::ListRecoveryDrives,
+                    CoreCommand::ListRecoverySessions { limit: 30 },
+                ];
+                self.dispatch_section_commands(state, "Recovery", cmds, cancel)
                     .await?;
             }
             GuiSection::Monitor => {
@@ -140,17 +164,61 @@ impl GuiAdapter {
             GuiSection::JunkRadar => {
                 let cmds = [
                     CoreCommand::GenerateJunkReport {
-                        since_hours: 24 * 7,
+                        since_hours: state.radar_since_hours,
                     },
+                    CoreCommand::RadarTimerStatus,
                     CoreCommand::SentinelStatus,
-                    CoreCommand::ListSentinelEvents { limit: 20 },
+                    CoreCommand::ListSentinelEvents { limit: 50 },
+                    CoreCommand::ListAuditLogs { limit: 100 },
                 ];
                 self.dispatch_section_commands(state, "Junk Radar", cmds, cancel)
                     .await?;
             }
-            GuiSection::Optimize => {
-                self.dispatch_command_cancellable(state, CoreCommand::ScanOptimizations, cancel)
+            GuiSection::AppsStartup => {
+                let cmds = [
+                    CoreCommand::ListInstalledApps,
+                    CoreCommand::FindAppRemnants { app_filter: None },
+                    CoreCommand::ScanOrphanedAppData,
+                    CoreCommand::ScanOutdatedPackages,
+                    CoreCommand::ListStartup,
+                ];
+                self.dispatch_section_commands(state, "Apps & Startup", cmds, cancel)
                     .await?;
+            }
+            GuiSection::Optimize => {
+                let mut cmds = vec![
+                    CoreCommand::ScanOptimizations,
+                    CoreCommand::GetTouchIdStatus,
+                ];
+                for profile in &state.config.hygiene_profiles {
+                    cmds.push(CoreCommand::HygieneTimerStatus {
+                        profile_name: profile.name.clone(),
+                    });
+                }
+                self.dispatch_section_commands(state, "Optimize", cmds, cancel)
+                    .await?;
+            }
+            GuiSection::Settings => {
+                self.dispatch_command_cancellable(state, CoreCommand::GetAutoStartStatus, cancel)
+                    .await?;
+                if let Some(ctrl) = self.daemon_control()
+                    && let Ok(status) = ctrl.daemon_status().await
+                {
+                    state.daemon_status = Some(status);
+                }
+            }
+            GuiSection::Update => {
+                state.update_checking = true;
+                self.dispatch_command_cancellable(
+                    state,
+                    CoreCommand::CheckUpdate {
+                        repo: broomie_core::DEFAULT_UPDATE_REPO.to_string(),
+                        target_package: broomie_core::UpdatePackage::Gui,
+                        force: false,
+                    },
+                    cancel,
+                )
+                .await?;
             }
             GuiSection::Logs => {
                 state.mark_logs_read();
@@ -399,7 +467,42 @@ impl GuiAdapter {
         .await
     }
 
-    /// Refreshes Sentinel service status and the 20 most recent read-only Sentinel events.
+    /// Scans `root` for exact BLAKE3 duplicates and directory hygiene issues.
+    pub async fn scan_exact_duplicates_cancellable(
+        &self,
+        state: &mut GuiState,
+        root: PathBuf,
+        min_size_bytes: u64,
+        include_empty_broken: bool,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(
+            state,
+            CoreCommand::FindDuplicates {
+                root,
+                min_size_bytes,
+                include_empty_broken,
+            },
+            cancel,
+        )
+        .await
+    }
+
+    /// Scans a mounted external volume or directory for cross-OS metadata junk.
+    pub async fn scan_external_volume(
+        &self,
+        state: &mut GuiState,
+        root: PathBuf,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(
+            state,
+            CoreCommand::ScanExternalVolume { root },
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Refreshes Sentinel service status and recent read-only Sentinel events.
     pub async fn refresh_sentinel(&self, state: &mut GuiState) -> Result<(), GuiError> {
         self.refresh_sentinel_cancellable(state, CancellationToken::new())
             .await
@@ -413,10 +516,24 @@ impl GuiAdapter {
     ) -> Result<(), GuiError> {
         let cmds = [
             CoreCommand::SentinelStatus,
-            CoreCommand::ListSentinelEvents { limit: 20 },
+            CoreCommand::ListSentinelEvents { limit: 50 },
         ];
         self.dispatch_section_commands(state, "Sentinel", cmds, cancel)
             .await
+    }
+
+    /// Acknowledges a Sentinel event by database row `id`.
+    pub async fn acknowledge_sentinel_event(
+        &self,
+        state: &mut GuiState,
+        id: i64,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(
+            state,
+            CoreCommand::AcknowledgeSentinelEvent { id },
+            CancellationToken::new(),
+        )
+        .await
     }
 
     /// Scans orphaned application data remnants and outdated packages without slowing initial boot.
@@ -471,6 +588,21 @@ impl GuiAdapter {
             .await
     }
 
+    /// Reaps coding agents according to `action`.
+    pub async fn reap_agents(
+        &self,
+        state: &mut GuiState,
+        action: ReapAction,
+        dry_run: bool,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(
+            state,
+            CoreCommand::ReapAgents { action, dry_run },
+            CancellationToken::new(),
+        )
+        .await
+    }
+
     /// Refreshes the OS login auto-start status.
     pub async fn refresh_auto_start(&self, state: &mut GuiState) -> Result<(), GuiError> {
         self.refresh_auto_start_cancellable(state, CancellationToken::new())
@@ -514,8 +646,108 @@ impl GuiAdapter {
         .await
     }
 
-    /// Refreshes all read-only sections (including Sentinel status and recent events) while
-    /// preserving the caller's active `state.section`.
+    /// Persists `config` atomically via the backend.
+    pub async fn save_config(
+        &self,
+        state: &mut GuiState,
+        config: BroomieConfig,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(
+            state,
+            CoreCommand::SaveConfig(config),
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Checks GitHub Releases for `UpdatePackage::Gui` updates.
+    pub async fn check_gui_update(
+        &self,
+        state: &mut GuiState,
+        repo: String,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(
+            state,
+            CoreCommand::CheckUpdate {
+                repo,
+                target_package: UpdatePackage::Gui,
+                force: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Applies a verified `UpdatePackage::Gui` update.
+    pub async fn apply_gui_update(
+        &self,
+        state: &mut GuiState,
+        repo: String,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(
+            state,
+            CoreCommand::ApplyUpdate {
+                repo,
+                target_package: UpdatePackage::Gui,
+            },
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Queries live daemon status and background jobs when connected to a shared daemon.
+    pub async fn refresh_daemon_jobs(
+        &self,
+    ) -> Result<(broomie_core::DaemonStatusInfo, Vec<BackgroundJobInfo>), GuiError> {
+        let Some(ctrl) = self.daemon_control() else {
+            return Err(GuiError::Other(
+                "Not connected to background daemon".to_string(),
+            ));
+        };
+        let status = ctrl.daemon_status().await?;
+        let jobs = ctrl.list_background_jobs().await?;
+        Ok((status, jobs))
+    }
+
+    /// Submits a detached background job to the daemon.
+    pub async fn submit_background_job(
+        &self,
+        label: String,
+        cmd: CoreCommand,
+    ) -> Result<BackgroundJobInfo, GuiError> {
+        let Some(ctrl) = self.daemon_control() else {
+            return Err(GuiError::Other(
+                "Not connected to background daemon".to_string(),
+            ));
+        };
+        Ok(ctrl.submit_background_job(label, cmd).await?)
+    }
+
+    /// Cancels a running daemon background job by `job_id`.
+    pub async fn cancel_background_job(&self, job_id: String) -> Result<bool, GuiError> {
+        let Some(ctrl) = self.daemon_control() else {
+            return Err(GuiError::Other(
+                "Not connected to background daemon".to_string(),
+            ));
+        };
+        Ok(ctrl.cancel_background_job(job_id).await?)
+    }
+
+    /// Requests graceful or forced shutdown of the background daemon.
+    pub async fn request_daemon_shutdown(
+        &self,
+        graceful: bool,
+        force: bool,
+    ) -> Result<(bool, String), GuiError> {
+        let Some(ctrl) = self.daemon_control() else {
+            return Err(GuiError::Other(
+                "Not connected to background daemon".to_string(),
+            ));
+        };
+        Ok(ctrl.request_shutdown(graceful, force).await?)
+    }
+
+    /// Refreshes all read-only sections while preserving the caller's active `state.section`.
     pub async fn refresh_all(&self, state: &mut GuiState) -> Result<(), GuiError> {
         self.refresh_all_cancellable(state, CancellationToken::new())
             .await

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use broomie_core::platform::{
 };
 use broomie_core::{
     BroomieError, CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, ScanProfile,
-    ScanSummary,
+    ScanSummary, write_clean_report_ledger,
 };
 use miette::{IntoDiagnostic, miette};
 use tokio_util::sync::CancellationToken;
@@ -53,6 +53,7 @@ pub async fn run_scan_detached(
         filter: None,
         idle_days_override: None,
         include_recent_projects: false,
+        sweep_days: None,
     };
     let label = format!("scan ({profile:?})");
     submit_detached_job(standalone, label, cmd, args.json, out).await
@@ -74,6 +75,7 @@ pub async fn run_scan(
         filter: None,
         idle_days_override: None,
         include_recent_projects: false,
+        sweep_days: None,
     };
     let events = run_command(backend, cmd).await?;
 
@@ -181,6 +183,7 @@ pub async fn run_clean(
                 filter,
                 idle_days_override: None,
                 include_recent_projects: has_only,
+                sweep_days: None,
             },
         )
         .await?;
@@ -283,7 +286,8 @@ pub async fn run_clean(
     let clean_summary = extract_clean_summary(clean_events)?;
     if let Some(ref report_path) = args.report_file {
         let items_snapshot = items_for_report.as_deref().unwrap_or(&[]);
-        write_clean_report_ledger(report_path, &clean_summary, items_snapshot)?;
+        write_clean_report_ledger(report_path, &clean_summary, items_snapshot)
+            .map_err(miette::Report::new)?;
     }
 
     if args.json {
@@ -440,6 +444,7 @@ pub async fn run_dev(
             filter: None,
             idle_days_override: args.idle_days,
             include_recent_projects: args.all || sweep_days.is_some(),
+            sweep_days: None,
         },
     )
     .await?;
@@ -600,6 +605,7 @@ pub async fn run_installers(
             }),
             idle_days_override: None,
             include_recent_projects: false,
+            sweep_days: None,
         },
     )
     .await?;
@@ -650,84 +656,6 @@ pub async fn run_installers(
     }
 
     write_clean_human(out, &clean_summary)
-}
-
-fn write_clean_report_ledger(
-    report_path: &Path,
-    summary: &CleanSummary,
-    selected_items: &[CleanItem],
-) -> miette::Result<()> {
-    use std::fmt::Write as _;
-
-    if let Some(parent) = report_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).into_diagnostic()?;
-    }
-
-    let mut risk_by_pair: HashMap<(&str, &Path), RiskLevel> = HashMap::new();
-    let mut risk_by_id: HashMap<&str, RiskLevel> = HashMap::new();
-    for item in selected_items {
-        risk_by_pair.insert((item.id.as_str(), item.path.as_path()), item.risk);
-        risk_by_id.insert(item.id.as_str(), item.risk);
-    }
-
-    let mut seen: HashSet<(String, PathBuf)> = HashSet::new();
-    let mut rows = Vec::new();
-    for outcome in &summary.outcomes {
-        let key = (outcome.item_id.clone(), outcome.path.clone());
-        if !seen.insert(key) {
-            continue;
-        }
-        let risk = risk_by_pair
-            .get(&(outcome.item_id.as_str(), outcome.path.as_path()))
-            .or_else(|| risk_by_id.get(outcome.item_id.as_str()))
-            .map(|r| format!("{r:?}"))
-            .unwrap_or_else(|| "Unknown".to_string());
-        rows.push((outcome, risk));
-    }
-
-    let mut buf = String::new();
-    writeln!(buf, "Broomie Clean Ledger").into_diagnostic()?;
-    writeln!(buf, "Session: {}", summary.session_id).into_diagnostic()?;
-    writeln!(buf, "Mode: {:?}", summary.mode).into_diagnostic()?;
-    writeln!(
-        buf,
-        "Items: {} | Total Size: {} | Succeeded: {} | Skipped: {} | Failed: {}",
-        rows.len(),
-        format_bytes(summary.freed_bytes),
-        summary.succeeded_count,
-        summary.skipped_count,
-        summary.failed_count
-    )
-    .into_diagnostic()?;
-    writeln!(buf).into_diagnostic()?;
-
-    if rows.is_empty() {
-        writeln!(buf, "(no items selected)").into_diagnostic()?;
-    } else {
-        writeln!(
-            buf,
-            "{:<36} {:>10} {:<8} {:<10} PATH",
-            "ID", "SIZE", "RISK", "OUTCOME"
-        )
-        .into_diagnostic()?;
-        for (o, risk) in rows {
-            writeln!(
-                buf,
-                "{:<36} {:>10} {:<8} {:<10} {}",
-                o.item_id,
-                format_bytes(o.size_bytes),
-                risk,
-                o.outcome,
-                o.path.display()
-            )
-            .into_diagnostic()?;
-        }
-    }
-
-    std::fs::write(report_path, buf).into_diagnostic()?;
-    Ok(())
 }
 
 fn extract_scan_summary(events: Vec<CoreEvent>) -> miette::Result<ScanSummary> {

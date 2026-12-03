@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_core::daemon::client::{connect_or_fallback_with_paths, connect_or_spawn_with_spawner};
 use broomie_core::daemon::protocol::{read_frame, write_frame};
+use broomie_core::daemon::server::is_background_job_allowed;
 use broomie_core::daemon::transport::{DaemonListener, connect_stream};
 use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, LinuxDistro, OsKind,
@@ -15,13 +16,15 @@ use broomie_core::platform::{
 };
 use broomie_core::storage::StorageDb;
 use broomie_core::{
-    BackendMode, BackgroundJobInfo, BackgroundJobState, BroomieConfig, BroomieError, ClientFrame,
-    ClientKind, CoreBackend, CoreCommand, CoreEvent, DAEMON_PROTOCOL_VERSION,
-    DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DaemonClientConfig, DaemonCoreBackend, DaemonEndpoint,
-    DaemonServer, DaemonServerConfig, DaemonStatusInfo, DeletionMode, MAX_DAEMON_FRAME_BYTES,
-    OptimizationAction, OptimizationCategory, OptimizationRecommendation, OptimizationRisk,
-    OptimizationSeverity, OptimizationSummary, RealCoreBackend, ServerFrame, build_id,
-    connect_existing, daemon_protocol_schema, ensure_secure_socket_dir, init_startup_exe,
+    BackendMode, BackgroundJobInfo, BackgroundJobState, BroomieConfig, BroomieError,
+    CORE_BUILD_FINGERPRINT, ClientFrame, ClientKind, CoreBackend, CoreCommand, CoreEvent,
+    DAEMON_PROTOCOL_VERSION, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DaemonClientConfig, DaemonControl,
+    DaemonCoreBackend, DaemonEndpoint, DaemonServer, DaemonServerConfig, DaemonStatusInfo,
+    DeletionMode, MAX_DAEMON_FRAME_BYTES, MockCoreBackend, OptimizationAction,
+    OptimizationCategory, OptimizationRecommendation, OptimizationRisk, OptimizationSeverity,
+    OptimizationSummary, RealCoreBackend, ServerFrame, UpdatePackage, build_id, connect_existing,
+    daemon_protocol_schema, ensure_secure_socket_dir, init_startup_exe,
+    resolve_daemon_spawn_exe_with,
 };
 use chrono::Utc;
 use tempfile::TempDir;
@@ -1101,4 +1104,286 @@ async fn security_isolation_elevated_ipc_rejected_and_local_routing_plus_standal
 
     shutdown.cancel();
     handle.await.expect("join").expect("server exit");
+}
+
+#[test]
+fn shared_core_build_fingerprint_and_gui_sibling_spawn_resolution() {
+    assert_eq!(build_id(), CORE_BUILD_FINGERPRINT);
+    assert!(build_id().starts_with("core:"));
+    assert!(build_id().contains(&format!("-p{DAEMON_PROTOCOL_VERSION}-")));
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bin_dir = tmp.path().join("bin");
+    let path_dir = tmp.path().join("path_bin");
+    std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    std::fs::create_dir_all(&path_dir).expect("mkdir path_bin");
+
+    let gui_name = if cfg!(windows) {
+        "broomie-gui.exe"
+    } else {
+        "broomie-gui"
+    };
+    let cli_name = if cfg!(windows) {
+        "broomie.exe"
+    } else {
+        "broomie"
+    };
+    let gui_exe = bin_dir.join(gui_name);
+    let sibling_cli = bin_dir.join(cli_name);
+    let path_cli = path_dir.join(cli_name);
+
+    std::fs::write(&gui_exe, b"gui").expect("write gui");
+    std::fs::write(&path_cli, b"path-cli").expect("write path cli");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gui_exe, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::set_permissions(&path_cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    // 1. Without sibling `broomie`, Gui falls back to `PATH` `broomie`.
+    let path_env = std::env::join_paths([&path_dir]).expect("join paths");
+    let resolved_path =
+        resolve_daemon_spawn_exe_with(ClientKind::Gui, None, &gui_exe, Some(&path_env))
+            .expect("resolve via PATH");
+    assert_eq!(resolved_path, path_cli);
+
+    // 2. With sibling `broomie`, sibling takes precedence over `PATH`.
+    std::fs::write(&sibling_cli, b"sibling-cli").expect("write sibling cli");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sibling_cli, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+    }
+    let resolved_sibling =
+        resolve_daemon_spawn_exe_with(ClientKind::Gui, None, &gui_exe, Some(&path_env))
+            .expect("resolve sibling");
+    assert_eq!(resolved_sibling, sibling_cli);
+
+    // 3. Explicit spawn_exe override always wins.
+    let explicit = tmp.path().join("custom-broomie");
+    let resolved_explicit =
+        resolve_daemon_spawn_exe_with(ClientKind::Gui, Some(&explicit), &gui_exe, Some(&path_env))
+            .expect("explicit override");
+    assert_eq!(resolved_explicit, explicit);
+
+    // 4. Missing sibling & PATH fails cleanly and NEVER returns `broomie-gui`.
+    std::fs::remove_file(&sibling_cli).expect("rm sibling");
+    let empty_dir = tmp.path().join("empty");
+    std::fs::create_dir_all(&empty_dir).expect("mkdir empty");
+    let empty_path_env = std::env::join_paths([&empty_dir]).expect("join empty");
+    let missing_err =
+        resolve_daemon_spawn_exe_with(ClientKind::Gui, None, &gui_exe, Some(&empty_path_env))
+            .expect_err("must fail when no broomie exists");
+    assert!(matches!(missing_err, BroomieError::NotFound(_)));
+
+    // 5. CLI client uses `current_exe`.
+    let cli_self = resolve_daemon_spawn_exe_with(ClientKind::Cli, None, &gui_exe, None)
+        .expect("cli uses current_exe");
+    assert_eq!(cli_self, gui_exe);
+}
+
+#[tokio::test]
+async fn gui_client_shares_daemon_control_and_falls_back_cleanly() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (paths, real_backend) = isolated_backend(&tmp);
+    assert!(real_backend.daemon_control().is_none());
+    assert!(MockCoreBackend::new().daemon_control().is_none());
+
+    let endpoint = isolated_endpoint(&tmp, "gui_shared");
+    let shutdown = CancellationToken::new();
+    let handle = start_bound_server(
+        endpoint.clone(),
+        Arc::clone(&real_backend),
+        None,
+        shutdown.clone(),
+    )
+    .await;
+
+    // Gui client connects to the running daemon with shared build_id (no DaemonBuildMismatch).
+    let gui_backend = connect_or_fallback_with_paths(
+        false,
+        false,
+        paths.clone(),
+        endpoint.clone(),
+        ClientKind::Gui,
+    )
+    .await
+    .expect("gui connect_or_fallback");
+    assert!(matches!(
+        gui_backend.runtime_info().mode,
+        BackendMode::Daemon { .. }
+    ));
+    assert_eq!(gui_backend.runtime_info().build_id, build_id());
+
+    let ctrl: Arc<dyn DaemonControl> = gui_backend
+        .daemon_control()
+        .expect("DaemonCoreBackend must expose DaemonControl");
+    let status = ctrl.daemon_status().await.expect("daemon_status via trait");
+    assert_eq!(status.build_id, build_id());
+
+    let job = ctrl
+        .submit_background_job(
+            "gui-ext-scan".to_string(),
+            CoreCommand::ScanDisk {
+                root: paths.home.clone(),
+                max_depth: Some(1),
+            },
+        )
+        .await
+        .expect("submit job via DaemonControl");
+    let jobs = ctrl
+        .list_background_jobs()
+        .await
+        .expect("list jobs via DaemonControl");
+    assert!(jobs.iter().any(|j| j.job_id == job.job_id));
+
+    let (ev_tx, _ev_rx) = mpsc::channel(16);
+    let attached = ctrl
+        .attach_background_job(job.job_id.clone(), ev_tx, CancellationToken::new())
+        .await
+        .expect("attach job via DaemonControl");
+    assert_eq!(attached.state, BackgroundJobState::Completed);
+
+    let cancel_done = ctrl
+        .cancel_background_job(job.job_id)
+        .await
+        .expect("cancel finished job");
+    assert!(!cancel_done);
+
+    // Local elevated bypass for SetTouchId & SlimUniversalApps (and raw IPC rejection).
+    let (touch_tx, mut touch_rx) = mpsc::channel(8);
+    gui_backend
+        .execute(
+            CoreCommand::SetTouchId {
+                enabled: true,
+                dry_run: true,
+                credential: ElevationCredential::Password(ElevationPassword::new(
+                    "secret".to_string(),
+                )),
+            },
+            touch_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("SetTouchId routed locally");
+    assert!(matches!(
+        touch_rx.recv().await,
+        Some(CoreEvent::TouchIdUpdated { .. })
+    ));
+
+    // Verify raw IPC rejects SetTouchId and SlimUniversalApps.
+    let raw_stream = connect_stream(&endpoint).await.expect("raw connect");
+    let (read_half, mut write_half) = tokio::io::split(raw_stream);
+    let mut reader = BufReader::new(read_half);
+    write_frame(
+        &mut write_half,
+        &ClientFrame::Hello {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            binary_version: env!("CARGO_PKG_VERSION").to_string(),
+            build_id: build_id().to_string(),
+            client_kind: ClientKind::Gui,
+        },
+    )
+    .await
+    .expect("hello");
+    let _ = read_frame::<_, ServerFrame>(&mut reader)
+        .await
+        .expect("welcome");
+
+    for (req_id, cmd) in [
+        (
+            201u64,
+            CoreCommand::SetTouchId {
+                enabled: true,
+                dry_run: true,
+                credential: ElevationCredential::NativePrompt,
+            },
+        ),
+        (
+            202u64,
+            CoreCommand::SlimUniversalApps {
+                paths: vec![PathBuf::from("/Applications/Demo.app")],
+                dry_run: true,
+                credential: ElevationCredential::NativePrompt,
+            },
+        ),
+    ] {
+        write_frame(&mut write_half, &ClientFrame::Execute { req_id, cmd })
+            .await
+            .expect("send elevated cmd");
+        let reply = read_frame::<_, ServerFrame>(&mut reader)
+            .await
+            .expect("read reply")
+            .expect("CommandDone");
+        assert!(matches!(
+            reply,
+            ServerFrame::CommandDone {
+                ok: false,
+                error: Some(ref msg),
+                ..
+            } if msg.contains("rejected over daemon IPC")
+        ));
+    }
+
+    // Verify is_background_job_allowed for new read-only vs mutating commands.
+    assert!(is_background_job_allowed(&CoreCommand::RadarTimerStatus));
+    assert!(is_background_job_allowed(
+        &CoreCommand::HygieneTimerStatus {
+            profile_name: "daily-safe".to_string()
+        }
+    ));
+    assert!(is_background_job_allowed(
+        &CoreCommand::ScanExternalVolume {
+            root: tmp.path().to_path_buf()
+        }
+    ));
+    assert!(is_background_job_allowed(&CoreCommand::CheckUpdate {
+        repo: "era-oss/broomie".to_string(),
+        target_package: UpdatePackage::Gui,
+        force: false,
+    }));
+    assert!(is_background_job_allowed(&CoreCommand::GetTouchIdStatus));
+    assert!(is_background_job_allowed(&CoreCommand::ScanUniversalApps {
+        root: None
+    }));
+    assert!(!is_background_job_allowed(
+        &CoreCommand::AcknowledgeSentinelEvent { id: 1 }
+    ));
+    assert!(!is_background_job_allowed(
+        &CoreCommand::InstallHygieneTimer {
+            profile_name: "daily-safe".to_string(),
+            interval_hours: Some(24),
+        }
+    ));
+    assert!(!is_background_job_allowed(
+        &CoreCommand::UninstallHygieneTimer {
+            profile_name: "daily-safe".to_string(),
+        }
+    ));
+    assert!(!is_background_job_allowed(&CoreCommand::ApplyUpdate {
+        repo: "era-oss/broomie".to_string(),
+        target_package: UpdatePackage::Gui,
+    }));
+
+    // Request daemon shutdown via DaemonControl.
+    let (accepted, _) = ctrl.request_shutdown(true, false).await.expect("shutdown");
+    assert!(accepted);
+    handle.await.expect("join").expect("server exit");
+
+    // With no running daemon and no sibling/PATH `broomie` (standalone=false, no_daemon=false,
+    // spawn_exe would fail), connect_or_fallback_with_paths falls back cleanly to Standalone
+    // when spawn cannot run (tested with nonexistent socket & auto_spawn disabled or no broomie).
+    let no_daemon_ep = isolated_endpoint(&tmp, "missing_daemon");
+    let cfg_no_spawn = BroomieConfig {
+        daemon_auto_start: false,
+        ..BroomieConfig::default()
+    };
+    cfg_no_spawn.save(&paths).expect("save config");
+    let fallback =
+        connect_or_fallback_with_paths(false, false, paths, no_daemon_ep, ClientKind::Gui)
+            .await
+            .expect("gui fallback to standalone");
+    assert_eq!(fallback.runtime_info().mode, BackendMode::Standalone);
 }

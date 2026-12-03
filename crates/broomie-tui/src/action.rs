@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 
-use crate::app::{AppState, DiskSubView, TabId, ToolsSubView};
+use crate::app::{AppState, DiskSubView, RecoverySubView, TabId, ToolsSubView};
 
 /// Semantic actions driving the Elm/TEA update loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,11 +47,19 @@ pub enum Action {
     CycleLogFilter,
     CopyBugReport,
     CopyOptimizationCmd,
+    CopyReleaseUrl,
+    ApplyUpdate,
     ClearDiagnosticLogs,
     DismissToasts,
     CycleLargeThreshold,
     ToggleDiskBarMode,
     ToggleMediaDupeMode,
+    RecoveryUndo,
+    RecoveryToggleScanMode,
+    RecoveryToggleTreeView,
+    RecoveryCreateImage,
+    RecoveryDeleteSession,
+    RecoveryPreview,
     MouseClick(u16, u16),
     MouseScroll(i16),
     InputEvent(KeyEvent),
@@ -173,11 +181,15 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('7') => Action::SelectTab(TabId::JunkRadar),
         KeyCode::Char('8') => Action::SelectTab(TabId::Tools),
         KeyCode::Char('9') => Action::SelectTab(TabId::Logs),
+        KeyCode::Char('0') => Action::SelectTab(TabId::Update),
+        KeyCode::Char('R') if state.active_tab != TabId::Agents => {
+            Action::SelectTab(TabId::Recovery)
+        }
 
         KeyCode::Up | KeyCode::Char('k') => Action::MoveUp,
         KeyCode::Down | KeyCode::Char('j') => Action::MoveDown,
-        KeyCode::Left | KeyCode::Char('h') => Action::MoveLeft,
-        KeyCode::Right | KeyCode::Char('l') => Action::MoveRight,
+        KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('[') => Action::MoveLeft,
+        KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(']') => Action::MoveRight,
         KeyCode::Enter => Action::EnterItem,
         KeyCode::Backspace => Action::GoBack,
         KeyCode::Esc => Action::Cancel,
@@ -200,6 +212,8 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
                 && state.tools_subview == ToolsSubView::Optimize
             {
                 Action::CopyOptimizationCmd
+            } else if state.active_tab == TabId::Update {
+                Action::CopyReleaseUrl
             } else {
                 Action::CopyElevationCmd
             }
@@ -240,6 +254,45 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('n') if state.active_tab == TabId::JunkRadar => Action::TakeSnapshot,
         KeyCode::Char('i') if state.active_tab == TabId::JunkRadar => Action::InstallRadarTimer,
         KeyCode::Char('u') if state.active_tab == TabId::JunkRadar => Action::UninstallRadarTimer,
+        KeyCode::Char('u') if state.active_tab == TabId::Update => Action::ApplyUpdate,
+
+        // Recovery-specific keys
+        KeyCode::Char('u')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::TrashUndo =>
+        {
+            Action::RecoveryUndo
+        }
+        KeyCode::Char('m')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::DeepScan =>
+        {
+            Action::RecoveryToggleScanMode
+        }
+        KeyCode::Char('v')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::DeepScan =>
+        {
+            Action::RecoveryToggleTreeView
+        }
+        KeyCode::Char('p')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::DeepScan =>
+        {
+            Action::RecoveryPreview
+        }
+        KeyCode::Char('i')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::SessionsImaging =>
+        {
+            Action::RecoveryCreateImage
+        }
+        KeyCode::Char('x')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::SessionsImaging =>
+        {
+            Action::RecoveryDeleteSession
+        }
 
         _ => Action::Noop,
     }

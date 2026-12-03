@@ -1,12 +1,24 @@
 //! Desktop GUI binary entrypoint for `broomie-gui`.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 #[cfg(feature = "rune-ui")]
-use std::sync::Arc;
+use std::fs::OpenOptions;
+#[cfg(feature = "rune-ui")]
+use std::path::Path;
+#[cfg(feature = "rune-ui")]
+use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "rune-ui")]
 use broomie_core::daemon::{ClientKind, connect_or_fallback, init_startup_exe};
 #[cfg(feature = "rune-ui")]
-use broomie_core::{CoreBackend, RealCoreBackend};
+use broomie_core::platform::StandardPaths;
+#[cfg(feature = "rune-ui")]
+use broomie_core::{CoreBackend, RealCoreBackend, TracingDiagnosticLayer};
+#[cfg(feature = "rune-ui")]
+use tracing_subscriber::EnvFilter;
+#[cfg(feature = "rune-ui")]
+use tracing_subscriber::prelude::*;
 
 #[cfg(any(feature = "rune-ui", test))]
 fn is_standalone_requested<I, S>(args: I) -> bool
@@ -15,6 +27,58 @@ where
     S: AsRef<str>,
 {
     args.into_iter().any(|arg| arg.as_ref() == "--standalone")
+}
+
+#[cfg(feature = "rune-ui")]
+fn try_open_log_file(log_path: &Path) -> Option<std::fs::File> {
+    if let Some(parent) = log_path.parent()
+        && !parent.as_os_str().is_empty()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return None;
+    }
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .ok()
+}
+
+#[cfg(feature = "rune-ui")]
+fn init_tracing(paths: Option<&StandardPaths>) {
+    let diag_layer = TracingDiagnosticLayer::global();
+
+    if let Some(p) = paths
+        && let Some(file) = try_open_log_file(&p.broomie_log_file())
+    {
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        let fmt_layer = tracing_subscriber::fmt::layer()
+            .with_writer(Mutex::new(file))
+            .with_ansi(false)
+            .with_filter(filter);
+        if tracing_subscriber::registry()
+            .with(fmt_layer)
+            .with(diag_layer)
+            .try_init()
+            .is_err()
+        {
+            // Subscriber already initialized; ignore.
+        }
+        return;
+    }
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    let fmt_layer = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_filter(filter);
+    if tracing_subscriber::registry()
+        .with(fmt_layer)
+        .with(diag_layer)
+        .try_init()
+        .is_err()
+    {
+        // Subscriber already initialized; ignore.
+    }
 }
 
 #[cfg(feature = "rune-ui")]
@@ -37,6 +101,16 @@ async fn connect_gui_backend(standalone: bool) -> Arc<dyn CoreBackend> {
 #[cfg(feature = "rune-ui")]
 fn main() {
     init_startup_exe();
+    let paths = StandardPaths::resolve().ok();
+    init_tracing(paths.as_ref());
+
+    if !rune::single_instance("dev.broomie.app") {
+        tracing::info!(
+            "another broomie-gui instance is already running; focusing primary instance"
+        );
+        return;
+    }
+
     let standalone = is_standalone_requested(std::env::args());
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -51,10 +125,11 @@ fn main() {
     };
 
     let backend = rt.block_on(connect_gui_backend(standalone));
-    // Keep `_rt` alive across `run_gui` so any `DaemonCoreBackend` reader/writer tasks spawned
-    // during `connect_or_fallback` continue driving the IPC connection.
+    let handle = rt.handle().clone();
+    // Keep `_rt` alive across `run_gui_with_handle` so all async tasks and daemon IPC tasks
+    // share this single multi-threaded Tokio runtime.
     let _rt = rt;
-    broomie_gui::run_gui(backend);
+    broomie_gui::run_gui_with_handle(backend, handle);
 }
 
 #[cfg(not(feature = "rune-ui"))]

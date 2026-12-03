@@ -1,0 +1,397 @@
+use std::path::PathBuf;
+
+use broomie_core::{DEFAULT_UPDATE_REPO, InstallPackaging, Language, detect_install_packaging};
+use chrono::{DateTime, Utc};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
+
+use crate::app::{AppState, FocusPane};
+use crate::components::widgets::{
+    format_install_packaging_label, glyphs, render_scrollable_paragraph,
+};
+use crate::i18n::tr;
+
+/// Renders `[0] Update`: version banner with 12h cache status, packaging & SHA-256 card,
+/// and scrollable Release Notes box.
+pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    if area.width < 4 || area.height < 4 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+    state.list_body_area = Rect::default();
+
+    let banner_h = if area.height >= 22 { 7 } else { 6 };
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(banner_h), Constraint::Min(4)])
+        .split(area);
+
+    render_version_banner(frame, rows[0], state);
+
+    if state.last_layout_tier.shows_inspector() && rows[1].width >= 80 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+            .split(rows[1]);
+        render_packaging_card(frame, cols[0], state);
+        render_release_notes_box(frame, cols[1], state);
+    } else {
+        let pkg_h = if rows[1].height >= 13 { 6 } else { 5 };
+        let sub_rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(pkg_h), Constraint::Min(4)])
+            .split(rows[1]);
+        render_packaging_card(frame, sub_rows[0], state);
+        render_release_notes_box(frame, sub_rows[1], state);
+    }
+}
+
+fn format_next_check_duration(
+    next_check_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    lang: Language,
+) -> String {
+    let secs = next_check_at.signed_duration_since(now).num_seconds();
+    if secs <= 0 {
+        return match lang {
+            Language::En => "now".to_string(),
+            Language::Vi => "ngay bây giờ".to_string(),
+        };
+    }
+    let total_mins = secs / 60;
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn render_version_banner(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let palette = state.palette();
+    let g = glyphs(state.icon_set);
+    let lang = state.language;
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.border_style())
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "update.tab_title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let pkg_version = env!("CARGO_PKG_VERSION");
+    let (current_ver, latest_ver, update_available, checked_at, from_cache, next_check_at) =
+        match &state.update_check {
+            Some(c) => (
+                c.current_version.trim_start_matches(['v', 'V']),
+                c.latest_version.trim_start_matches(['v', 'V']),
+                c.update_available,
+                c.checked_at,
+                c.from_cache,
+                c.next_check_at,
+            ),
+            None => (pkg_version, "—", false, None, false, None),
+        };
+
+    let status_pill = if state.is_busy && state.update_check.is_none() {
+        Span::styled(
+            format!(" {} ", tr(lang, "update.checking")),
+            palette.pill_secondary_style(),
+        )
+    } else if state.update_check.is_none() {
+        Span::styled(
+            format!(" {} ", tr(lang, "status.ready")),
+            palette.elevated_surface_style(),
+        )
+    } else if update_available {
+        Span::styled(
+            format!(" {} {} ", g.update, tr(lang, "update.banner_available")),
+            palette.pill_warning_style(),
+        )
+    } else {
+        Span::styled(
+            format!(" {} {} ", g.ok, tr(lang, "update.up_to_date")),
+            palette.pill_success_style(),
+        )
+    };
+
+    let mut line1_spans = vec![
+        Span::styled(
+            format!("{}: ", tr(lang, "update.current_version")),
+            palette.muted_style(),
+        ),
+        Span::styled(
+            format!("v{current_ver}"),
+            Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  →  ", palette.muted_style()),
+        Span::styled(
+            format!("v{latest_ver}"),
+            Style::default()
+                .fg(if update_available {
+                    palette.warning
+                } else {
+                    palette.accent
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        status_pill,
+    ];
+
+    if state.update_check.is_some() {
+        let cache_pill = if from_cache {
+            Span::styled(
+                format!(" {} ", tr(lang, "update.cached_badge")),
+                palette.elevated_surface_style(),
+            )
+        } else {
+            Span::styled(
+                format!(" {} ", tr(lang, "update.fresh_badge")),
+                palette.pill_secondary_style(),
+            )
+        };
+        line1_spans.push(Span::raw(" "));
+        line1_spans.push(cache_pill);
+    }
+
+    let last_checked_str = checked_at
+        .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|| "—".to_string());
+    let next_check_str = next_check_at
+        .map(|dt| format_next_check_duration(dt, Utc::now(), lang))
+        .unwrap_or_else(|| "—".to_string());
+
+    let line2 = Line::from(vec![
+        Span::styled(
+            format!("{}: ", tr(lang, "update.last_checked")),
+            palette.muted_style(),
+        ),
+        Span::styled(last_checked_str, Style::default().fg(palette.fg)),
+        Span::styled("   │   ", palette.subtle_border_style()),
+        Span::styled(
+            format!("{}: ", tr(lang, "update.next_check_in")),
+            palette.muted_style(),
+        ),
+        Span::styled(next_check_str, Style::default().fg(palette.info)),
+    ]);
+
+    let line3 = if let Some(applied) = &state.last_update_apply {
+        Line::from(Span::styled(
+            format!(
+                "{} {} (v{} → v{})",
+                g.ok,
+                tr(lang, "update.applied_restart"),
+                applied.previous_version.trim_start_matches(['v', 'V']),
+                applied.new_version.trim_start_matches(['v', 'V']),
+            ),
+            Style::default()
+                .fg(palette.success)
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else if state.update_cooldown_notice {
+        Line::from(Span::styled(
+            format!("{} {}", g.info, tr(lang, "update.cooldown_notice")),
+            Style::default().fg(palette.info),
+        ))
+    } else {
+        Line::from(Span::styled(
+            tr(lang, "update.rate_limit_note"),
+            palette.muted_style(),
+        ))
+    };
+
+    let mut action_spans = Vec::new();
+    if update_available {
+        action_spans.push(Span::styled(
+            format!(" [Enter/u] {} ", tr(lang, "update.apply_btn")),
+            palette.pill_accent_style(),
+        ));
+        action_spans.push(Span::raw("  "));
+    }
+    action_spans.push(Span::styled(
+        format!(" [r] {} ", tr(lang, "update.check_btn")),
+        palette.elevated_surface_style(),
+    ));
+    action_spans.push(Span::raw("  "));
+    action_spans.push(Span::styled(
+        match lang {
+            Language::En => " [y] Copy Release URL ",
+            Language::Vi => " [y] Chép URL phát hành ",
+        },
+        palette.elevated_surface_style(),
+    ));
+
+    let lines = vec![
+        Line::from(line1_spans),
+        line2,
+        line3,
+        Line::from(action_spans),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn render_packaging_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let palette = state.palette();
+    let g = glyphs(state.icon_set);
+    let lang = state.language;
+
+    let card_title = match lang {
+        Language::En => " Packaging & SHA-256 Verification ",
+        Language::Vi => " Đóng gói & Xác minh SHA-256 ",
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.border_style())
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(card_title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("broomie"));
+    let packaging: InstallPackaging = detect_install_packaging(&current_exe, &state.profile);
+    let packaging_label = format_install_packaging_label(packaging, lang);
+
+    let asset_name = state
+        .update_check
+        .as_ref()
+        .and_then(|c| c.asset_name.as_deref())
+        .unwrap_or("—");
+    let release_url = state
+        .update_check
+        .as_ref()
+        .map(|c| c.release_url.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://github.com/era-oss/broomie/releases");
+
+    let (pkg_lbl, asset_lbl, url_lbl, repo_lbl) = match lang {
+        Language::En => ("Packaging", "Target Asset", "Release URL", "Repository"),
+        Language::Vi => ("Đóng gói", "Gói mục tiêu", "URL phát hành", "Kho lưu trữ"),
+    };
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(format!("{pkg_lbl}: "), palette.muted_style()),
+            Span::styled(packaging_label, Style::default().fg(palette.fg)),
+        ]),
+        Line::from(vec![
+            Span::styled(format!("{asset_lbl}: "), palette.muted_style()),
+            Span::styled(asset_name.to_string(), Style::default().fg(palette.info)),
+        ]),
+        Line::from(vec![
+            Span::styled(format!("{} ", g.lock), Style::default().fg(palette.success)),
+            Span::styled(
+                tr(lang, "update.sha256_verified_note"),
+                Style::default().fg(palette.fg),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(format!("{url_lbl}: "), palette.muted_style()),
+            Span::styled(
+                release_url.to_string(),
+                Style::default().fg(palette.accent_secondary),
+            ),
+        ]),
+    ];
+
+    if inner.height >= 6 {
+        lines.push(Line::from(vec![
+            Span::styled(format!("{repo_lbl}: "), palette.muted_style()),
+            Span::styled(DEFAULT_UPDATE_REPO, palette.muted_style()),
+        ]));
+    }
+
+    if let Some(applied) = &state.last_update_apply {
+        let sha_lbl = match lang {
+            Language::En => "Verified SHA-256",
+            Language::Vi => "SHA-256 đã xác thực",
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{sha_lbl}: "), palette.muted_style()),
+            Span::styled(
+                applied.sha256_verified.clone(),
+                Style::default().fg(palette.success),
+            ),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn render_release_notes_box(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "update.release_notes")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.inspector_max_scroll = Some(0);
+        return;
+    }
+
+    let notes_text = state
+        .update_check
+        .as_ref()
+        .and_then(|c| c.notes_excerpt.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let lines: Vec<Line<'static>> = match notes_text {
+        Some(raw) => raw
+            .lines()
+            .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(palette.fg))))
+            .collect(),
+        None => {
+            let empty_msg = match lang {
+                Language::En => {
+                    "No release notes excerpt available yet. Press [r] to check GitHub Releases."
+                }
+                Language::Vi => "Chưa có ghi chú phát hành. Nhấn [r] để kiểm tra GitHub Releases.",
+            };
+            vec![Line::from(Span::styled(empty_msg, palette.muted_style()))]
+        }
+    };
+
+    let max_scroll = render_scrollable_paragraph(
+        frame,
+        inner,
+        lines,
+        &mut state.inspector_scroll,
+        Some(palette.base_style()),
+    );
+    state.inspector_max_scroll = Some(max_scroll);
+}

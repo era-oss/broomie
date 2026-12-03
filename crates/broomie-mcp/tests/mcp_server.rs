@@ -12,8 +12,9 @@ use broomie_core::{
 };
 use broomie_mcp::{
     MCP_PROTOCOL_VERSION, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS,
-    TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS,
-    TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH, error_codes, handle_json_rpc_line, run_reader_writer,
+    TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK,
+    TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH,
+    error_codes, handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -98,7 +99,7 @@ async fn initialize_ping_and_notifications() {
 }
 
 #[tokio::test]
-async fn tools_list_exposes_only_nine_read_only_tools() {
+async fn tools_list_exposes_only_eleven_read_only_tools() {
     let backend = mock_backend();
 
     let resp = rpc(
@@ -114,7 +115,7 @@ async fn tools_list_exposes_only_nine_read_only_tools() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools should be an array");
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 11);
 
     let names: HashSet<&str> = tools
         .iter()
@@ -132,6 +133,8 @@ async fn tools_list_exposes_only_nine_read_only_tools() {
             TOOL_SMART_CARE,
             TOOL_SCAN_MEDIA_DUPLICATES,
             TOOL_SCAN_BROKEN_FILES,
+            TOOL_LIST_TRASH,
+            TOOL_LIST_SNAPSHOTS,
         ])
     );
 
@@ -143,8 +146,15 @@ async fn tools_list_exposes_only_nine_read_only_tools() {
                 && !lower.contains("reap")
                 && !lower.contains("delete")
                 && !lower.contains("shred")
-                && !lower.contains("uninstall"),
-            "read-only tools/list must never expose destructive/apply tool `{name}`"
+                && !lower.contains("uninstall")
+                && !lower.contains("restore")
+                && !lower.contains("export")
+                && !lower.contains("image")
+                && !lower.contains("carve")
+                && !lower.contains("undo")
+                && !lower.contains("raw")
+                && !lower.contains("block"),
+            "read-only tools/list must never expose destructive/restore/raw-device tool `{name}`"
         );
     }
 
@@ -667,7 +677,7 @@ async fn run_reader_writer_streams_newline_delimited_json_rpc() {
     assert_eq!(r2["id"], 2);
     assert_eq!(r2["result"], json!({}));
     assert_eq!(r3["id"], 3);
-    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(9));
+    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(11));
 }
 
 fn collect_tree_snapshot(
@@ -1770,6 +1780,69 @@ async fn m3_read_only_tools_and_system_health_isolated_disk_zero_touch() {
     assert_eq!(health_payload["recent_sentinel_events"], json!([]));
     assert!(health_payload["auto_start"].is_object());
     assert_eq!(health_payload["auto_start"]["enabled"], false);
+
+    // 4. broomie_list_trash & broomie_list_snapshots (strictly read-only inspection)
+    let mock = mock_backend();
+    let trash_resp = rpc(
+        &mock,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 133,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_LIST_TRASH,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(trash_resp["result"]["isError"], false);
+    let trash_payload: Value = serde_json::from_str(
+        trash_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("text content")),
+    )
+    .unwrap_or_else(|e| panic!("valid trash JSON: {e}"));
+    assert!(trash_payload["sessions"].is_array());
+    assert!(trash_payload["items"].is_array());
+
+    let snaps_resp = rpc(
+        &mock,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 134,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_LIST_SNAPSHOTS,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(snaps_resp["result"]["isError"], false);
+    let snaps_payload: Value = serde_json::from_str(
+        snaps_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("text content")),
+    )
+    .unwrap_or_else(|e| panic!("valid snapshots JSON: {e}"));
+    assert!(snaps_payload["snapshots"].is_array());
+
+    // Isolated read-only RealCoreBackend must also run broomie_list_snapshots without touching disk
+    let iso_snaps = rpc(
+        &isolated_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 135,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_LIST_SNAPSHOTS,
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(iso_snaps["result"]["isError"], false);
 
     // Verify ZERO files/dirs created in config_dir / data_dir / cache_dir / state_dir or anywhere in tmp
     assert!(!paths.config_dir.exists());

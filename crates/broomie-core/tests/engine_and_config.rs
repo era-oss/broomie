@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use broomie_core::analyzer::{LargeOldFilter, StartupBackend, StartupEntry};
-use broomie_core::cleaners::{CleanMethod, CleanerCategory};
+use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_core::monitor::{AgentState, ReapAction};
 use broomie_core::platform::{
     DevToolchain, ElevationCredential, ElevationPassword, ElevationTool, LinuxDistro,
@@ -10,9 +10,10 @@ use broomie_core::platform::{
 };
 use broomie_core::storage::StorageDb;
 use broomie_core::{
-    AutoStartBackend, AutoStartMode, BroomieConfig, BroomieError, CoreBackend, CoreCommand,
-    CoreEvent, DeletionMode, DiagnosticLevel, IconSet, Language, MockCoreBackend, RealCoreBackend,
-    ScanProfile, ThemeKind, record_diagnostic,
+    AutoStartBackend, AutoStartMode, BroomieConfig, BroomieError, CleanItemOutcome, CleanSummary,
+    CoreBackend, CoreCommand, CoreEvent, DeletionMode, DiagnosticLevel, IconSet, Language,
+    MockCoreBackend, RealCoreBackend, ScanProfile, ThemeKind, UpdatePackage, hygiene_timer_status,
+    record_diagnostic, write_clean_report_ledger,
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -127,6 +128,7 @@ async fn mock_core_backend_executes_all_commands() {
             filter: None,
             idle_days_override: None,
             include_recent_projects: true,
+            sweep_days: None,
         },
     )
     .await;
@@ -433,6 +435,7 @@ async fn real_core_backend_isolated_end_to_end_flows() {
             filter: None,
             idle_days_override: Some(0),
             include_recent_projects: true,
+            sweep_days: None,
         },
     )
     .await;
@@ -990,6 +993,7 @@ async fn core_command_clean_items_elevated_skips_credential_in_json_and_mock_bac
             filter: None,
             idle_days_override: None,
             include_recent_projects: false,
+            sweep_days: None,
         },
     )
     .await;
@@ -1643,4 +1647,316 @@ async fn autostart_read_only_real_and_mock_backend_roundtrips() {
         [CoreEvent::AutoStartStatusReady(s)] if !s.enabled && s.command.is_none()
     ));
     assert!(!mock.config().start_with_system);
+}
+
+#[test]
+fn minimize_to_tray_defaults_false_and_write_clean_report_ledger_writes_summary() {
+    let default_cfg = BroomieConfig::default();
+    assert!(!default_cfg.minimize_to_tray);
+
+    let parsed: BroomieConfig = toml::from_str("minimize_to_tray = true\n").expect("parse toml");
+    assert!(parsed.minimize_to_tray);
+
+    let legacy_parsed: BroomieConfig = toml::from_str("idle_days = 7\n").expect("parse legacy");
+    assert!(!legacy_parsed.minimize_to_tray);
+    assert_eq!(legacy_parsed.idle_days, 7);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ledger_path = tmp.path().join("reports/ledger.txt");
+    let item = CleanItem {
+        id: "system.common:thumbs".to_string(),
+        cleaner_id: "system.common".to_string(),
+        label: "Thumbnails".to_string(),
+        path: tmp.path().join("thumbs"),
+        allowed_root: Some(tmp.path().to_path_buf()),
+        size_bytes: 2048,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: true,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+    let summary = CleanSummary {
+        session_id: "sess-ledger-1".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 2048,
+        succeeded_count: 1,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: vec![CleanItemOutcome {
+            item_id: item.id.clone(),
+            path: item.path.clone(),
+            size_bytes: 2048,
+            outcome: "Trashed".to_string(),
+            error: None,
+        }],
+    };
+    write_clean_report_ledger(&ledger_path, &summary, &[item]).expect("write ledger");
+    let content = std::fs::read_to_string(&ledger_path).expect("read ledger");
+    assert!(content.contains("Broomie Clean Ledger"));
+    assert!(content.contains("sess-ledger-1"));
+    assert!(content.contains("2.0 KiB"));
+    assert!(content.contains("Safe"));
+    assert!(content.contains("Trashed"));
+}
+
+#[tokio::test]
+async fn phase0_new_core_commands_and_cargo_sweep_parity() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    let paths = StandardPaths::for_home(home.clone());
+    let profile = PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "phase0-test".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: Vec::new(),
+    };
+
+    // RealCoreBackend tests: hygiene_timer_status, RadarTimerStatus, HygieneTimerStatus,
+    // AcknowledgeSentinelEvent, ScanExternalVolume, GetTouchIdStatus, ScanUniversalApps,
+    // and ScanCleaners with sweep_days.
+    let db = StorageDb::open_in_memory().expect("in-memory db");
+    let ev_id = db
+        .record_sentinel_event(&broomie_storage::SentinelEventRecord {
+            id: None,
+            captured_at: chrono::Utc::now(),
+            app_name: "DemoApp".to_string(),
+            trigger_path: "/tmp/DemoApp.desktop".to_string(),
+            event_kind: "app_trashed".to_string(),
+            remnant_count: 1,
+            remnant_bytes: 1024,
+            detail_json: "{}".to_string(),
+            acknowledged: false,
+        })
+        .expect("insert sentinel event");
+
+    let backend = RealCoreBackend::with_context(
+        profile.clone(),
+        paths.clone(),
+        BroomieConfig::default(),
+        Some(db),
+    )
+    .expect("real backend");
+
+    let radar_evs = dispatch(&backend, CoreCommand::RadarTimerStatus).await;
+    assert!(matches!(
+        radar_evs.as_slice(),
+        [CoreEvent::RadarTimerUpdated(s)] if !s.installed
+    ));
+
+    let hyg_status = hygiene_timer_status(&profile, &paths, "daily-safe").expect("hygiene status");
+    assert!(!hyg_status.installed);
+
+    let hyg_evs = dispatch(
+        &backend,
+        CoreCommand::HygieneTimerStatus {
+            profile_name: "daily-safe".to_string(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        hyg_evs.as_slice(),
+        [CoreEvent::HygieneTimerUpdated { profile_name, status }]
+            if profile_name == "daily-safe" && !status.installed
+    ));
+
+    let ack_evs = dispatch(
+        &backend,
+        CoreCommand::AcknowledgeSentinelEvent { id: ev_id },
+    )
+    .await;
+    assert!(matches!(
+        ack_evs.as_slice(),
+        [CoreEvent::SentinelEventAcknowledged { id }] if *id == ev_id
+    ));
+    let listed = dispatch(&backend, CoreCommand::ListSentinelEvents { limit: 10 }).await;
+    assert!(matches!(
+        listed.as_slice(),
+        [CoreEvent::SentinelEventsReady(rows)] if rows.len() == 1 && rows[0].acknowledged
+    ));
+
+    let ext_root = tmp.path().join("usb_drive");
+    std::fs::create_dir_all(&ext_root).expect("mkdir ext");
+    std::fs::write(ext_root.join(".DS_Store"), b"ds").expect("write ds");
+    let ext_evs = dispatch(
+        &backend,
+        CoreCommand::ScanExternalVolume {
+            root: ext_root.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        ext_evs.as_slice(),
+        [CoreEvent::ExternalVolumeScanned { root, items, total_bytes, .. }]
+            if root == &ext_root && items.len() == 1 && *total_bytes == 2
+    ));
+
+    let tid_evs = dispatch(&backend, CoreCommand::GetTouchIdStatus).await;
+    assert!(matches!(
+        tid_evs.as_slice(),
+        [CoreEvent::TouchIdStatusReady(s)] if !s.supported_os
+    ));
+
+    let slim_evs = dispatch(&backend, CoreCommand::ScanUniversalApps { root: None }).await;
+    assert!(matches!(
+        slim_evs.as_slice(),
+        [CoreEvent::SlimCandidatesReady(c)] if c.is_empty()
+    ));
+
+    // ScanCleaners with sweep_days on a Rust project
+    let rust_proj = home.join("code/sample_rust");
+    let inc_dir = rust_proj.join("target/debug/incremental");
+    std::fs::create_dir_all(&inc_dir).expect("mkdir inc");
+    std::fs::write(rust_proj.join("Cargo.toml"), "[package]\nname=\"sample\"\n").expect("cargo");
+    std::fs::write(inc_dir.join("old.bin"), vec![1u8; 64]).expect("write bin");
+    let sweep_evs = dispatch(
+        &backend,
+        CoreCommand::ScanCleaners {
+            profile: ScanProfile::Dev,
+            filter: None,
+            idle_days_override: None,
+            include_recent_projects: true,
+            sweep_days: Some(3650),
+        },
+    )
+    .await;
+    let sweep_summary = sweep_evs
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::ScanCompleted(s) => Some(s),
+            _ => None,
+        })
+        .expect("ScanCompleted");
+    assert!(
+        !sweep_summary
+            .items
+            .iter()
+            .any(|i| i.cleaner_id == "dev.rust.sweep"),
+        "newly written incremental file must not be swept with 3650d threshold"
+    );
+
+    // MockCoreBackend parity for all new commands
+    let mock = MockCoreBackend::new();
+    assert!(matches!(
+        dispatch(&mock, CoreCommand::RadarTimerStatus)
+            .await
+            .as_slice(),
+        [CoreEvent::RadarTimerUpdated(_)]
+    ));
+    assert!(matches!(
+        dispatch(&mock, CoreCommand::AcknowledgeSentinelEvent { id: 1 })
+            .await
+            .as_slice(),
+        [CoreEvent::SentinelEventAcknowledged { id: 1 }]
+    ));
+    assert!(matches!(
+        dispatch(
+            &mock,
+            CoreCommand::InstallHygieneTimer {
+                profile_name: "daily-safe".to_string(),
+                interval_hours: None,
+            }
+        )
+        .await
+        .as_slice(),
+        [CoreEvent::HygieneTimerUpdated { profile_name, status }]
+            if profile_name == "daily-safe" && status.installed
+    ));
+    assert!(matches!(
+        dispatch(
+            &mock,
+            CoreCommand::UninstallHygieneTimer {
+                profile_name: "daily-safe".to_string(),
+            }
+        )
+        .await
+        .as_slice(),
+        [CoreEvent::HygieneTimerUpdated { profile_name, status }]
+            if profile_name == "daily-safe" && !status.installed
+    ));
+    assert!(matches!(
+        dispatch(
+            &mock,
+            CoreCommand::ScanExternalVolume {
+                root: std::path::PathBuf::from("/media/usb")
+            }
+        )
+        .await
+        .as_slice(),
+        [CoreEvent::ExternalVolumeScanned { .. }]
+    ));
+    assert!(matches!(
+        dispatch(
+            &mock,
+            CoreCommand::CheckUpdate {
+                repo: "era-oss/broomie".to_string(),
+                target_package: UpdatePackage::Gui,
+                force: false,
+            }
+        )
+        .await
+        .as_slice(),
+        [CoreEvent::UpdateCheckReady(_)]
+    ));
+    assert!(matches!(
+        dispatch(
+            &mock,
+            CoreCommand::ApplyUpdate {
+                repo: "era-oss/broomie".to_string(),
+                target_package: UpdatePackage::Gui,
+            }
+        )
+        .await
+        .as_slice(),
+        [CoreEvent::UpdateApplied(res)] if res.binary_path.ends_with("broomie-gui")
+    ));
+    assert!(matches!(
+        dispatch(&mock, CoreCommand::GetTouchIdStatus)
+            .await
+            .as_slice(),
+        [CoreEvent::TouchIdStatusReady(_)]
+    ));
+    assert!(matches!(
+        dispatch(
+            &mock,
+            CoreCommand::SetTouchId {
+                enabled: true,
+                dry_run: true,
+                credential: ElevationCredential::NativePrompt,
+            }
+        )
+        .await
+        .as_slice(),
+        [CoreEvent::TouchIdUpdated { dry_run: true, .. }]
+    ));
+    assert!(matches!(
+        dispatch(&mock, CoreCommand::ScanUniversalApps { root: None })
+            .await
+            .as_slice(),
+        [CoreEvent::SlimCandidatesReady(_)]
+    ));
+    assert!(matches!(
+        dispatch(
+            &mock,
+            CoreCommand::SlimUniversalApps {
+                paths: vec![std::path::PathBuf::from("/Applications/Demo.app")],
+                dry_run: true,
+                credential: ElevationCredential::NativePrompt,
+            }
+        )
+        .await
+        .as_slice(),
+        [CoreEvent::SlimApplied(outcomes)] if outcomes.len() == 1 && outcomes[0].error.is_none()
+    ));
 }

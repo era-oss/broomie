@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use broomie_analyzer::{
@@ -20,7 +20,8 @@ use broomie_cleaners::dev::docker::{
 };
 use broomie_cleaners::{
     CleanItem, CleanMethod, CleanerCategory, CleanerProgress, CleanerRegistry,
-    ProjectActivityStatus, RiskLevel, ScanContext, ScanFilter,
+    ProjectActivityStatus, RiskLevel, ScanContext, ScanFilter, cargo_sweep_items_for_target,
+    scan_external_volume,
 };
 use broomie_monitor::{
     AgentNode, AgentReaper, AgentRole, AgentSignatures, AgentState, AgentTreeSnapshot,
@@ -29,8 +30,8 @@ use broomie_monitor::{
     ResourceMonitor, ResourceSnapshot, SentinelStatus, SystemHealthScore, TimerStatus,
     TopProcessEntry, build_junk_report, capture_hot_dir_snapshots,
     compute_health_score_with_hardware, install_radar_timer, install_sentinel_service,
-    sample_hardware_health, sample_process_network_connections, scan_agent_tree,
-    sentinel_service_status, uninstall_radar_timer, uninstall_sentinel_service,
+    radar_timer_status, sample_hardware_health, sample_process_network_connections,
+    scan_agent_tree, sentinel_service_status, uninstall_radar_timer, uninstall_sentinel_service,
 };
 use broomie_platform::{
     DevToolchain, ElevationCredential, ElevationExecOutcome, ElevationPlan, ElevationRunner,
@@ -56,18 +57,34 @@ use crate::error::BroomieError;
 use crate::events::{
     CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent, ScanSummary,
 };
-use crate::hygiene::{select_hygiene_items, validate_hygiene_profile_name};
+use crate::hygiene::{
+    hygiene_timer_status, install_hygiene_timer_with_runner, select_hygiene_items,
+    uninstall_hygiene_timer, validate_hygiene_profile_name,
+};
 use crate::media_cache::StorageMediaHashCache;
 use crate::optimizer::{
     OptimizationAction, OptimizationApplyResult, OptimizationCategory, OptimizationOutcome,
     OptimizationRecommendation, OptimizationRegistry, OptimizationReport, OptimizationRisk,
     OptimizationSeverity, OptimizationSummary, OptimizeContext, verify_sqlite_vacuum_safe_at_apply,
 };
+use crate::recovery_bridge::{execute_mock_recovery_command, execute_real_recovery_command};
 use crate::safety::{
     DEFAULT_CLI_TIMEOUT, ELEVATION_TIMEOUT, ELEVATION_VALIDATE_TIMEOUT, SafetyGuard,
     clean_item_from_remnant, run_bounded_cli_command,
 };
+use crate::slim::{
+    SlimExecutionOutcome, build_slim_execution_plan, execute_bundle_slim_with_runner,
+    scan_universal_apps,
+};
 use crate::smart_care::{SmartCareApplyResult, SmartCareReport, filter_smart_care_safe_items};
+use crate::touchid::{
+    TouchIdStatus, build_touchid_elevation_plan, inspect_touchid_status, render_sudo_local_with_tid,
+};
+use crate::update::{
+    UPDATE_CHECK_INTERVAL_SECS, UpdateApplyResult, UpdateCheckResult, UpdatePackage,
+    apply_github_release_update_for_package, check_github_release_cached,
+    check_github_release_for_package,
+};
 
 type MonitorReq = tokio::sync::oneshot::Sender<Result<ResourceSnapshot, BroomieError>>;
 
@@ -438,6 +455,7 @@ impl CoreBackend for RealCoreBackend {
                 filter,
                 idle_days_override,
                 include_recent_projects,
+                sweep_days,
             } => {
                 let started = Instant::now();
                 let cfg = self.read_config();
@@ -462,7 +480,7 @@ impl CoreBackend for RealCoreBackend {
                     }
                 });
 
-                let items = {
+                let mut items = {
                     let ctx = ScanContext {
                         profile: &self.profile,
                         paths: &self.paths,
@@ -481,6 +499,60 @@ impl CoreBackend for RealCoreBackend {
 
                 if let Err(err) = forwarder.await {
                     tracing::debug!(%err, "scan progress forwarder ended unexpectedly");
+                }
+
+                if let Some(max_age_days) = sweep_days {
+                    let rust_roots = collect_rust_roots_with_active_pids(&items);
+                    items.retain(|i| i.cleaner_id != "dev.rust.sweep");
+                    if !rust_roots.is_empty() {
+                        let guard = self.guard.clone();
+                        let excludes = cfg.excludes.clone();
+                        let sweep_items = tokio::task::spawn_blocking(move || {
+                            let mut collected = Vec::new();
+                            for (root, active_pids) in rust_roots {
+                                for mut sweep_item in
+                                    cargo_sweep_items_for_target(&root, max_age_days)
+                                {
+                                    if guard.is_protected_path(&sweep_item.path)
+                                        || is_path_excluded(&sweep_item.path, &excludes)
+                                    {
+                                        continue;
+                                    }
+                                    if !active_pids.is_empty() {
+                                        sweep_item.active_pids = active_pids.clone();
+                                        sweep_item.selected_by_default = false;
+                                        sweep_item.activity = Some(ProjectActivityStatus::Active {
+                                            pids: active_pids.clone(),
+                                        });
+                                        let note = format!(
+                                            "Active build process detected (PIDs: {:?})",
+                                            active_pids
+                                        );
+                                        sweep_item.notes = Some(match sweep_item.notes {
+                                            Some(existing) => format!("{existing}; {note}"),
+                                            None => note,
+                                        });
+                                    }
+                                    collected.push(sweep_item);
+                                }
+                            }
+                            collected
+                        })
+                        .await
+                        .map_err(|e| {
+                            BroomieError::Other(format!("cargo sweep task join error: {e}"))
+                        })?;
+
+                        let mut seen: HashSet<(String, PathBuf)> = items
+                            .iter()
+                            .map(|i| (i.id.clone(), i.path.clone()))
+                            .collect();
+                        for sweep_item in sweep_items {
+                            if seen.insert((sweep_item.id.clone(), sweep_item.path.clone())) {
+                                items.push(sweep_item);
+                            }
+                        }
+                    }
                 }
 
                 let (total_bytes, selected_bytes) = compute_scan_totals(&items);
@@ -1621,6 +1693,572 @@ impl CoreBackend for RealCoreBackend {
                 Ok(())
             }
 
+            CoreCommand::RadarTimerStatus => {
+                let profile = self.profile.clone();
+                let paths = self.paths.clone();
+                let status =
+                    tokio::task::spawn_blocking(move || radar_timer_status(&profile, &paths))
+                        .await
+                        .map_err(|e| {
+                            BroomieError::Other(format!("radar timer status join error: {e}"))
+                        })?;
+                Self::emit(&events, CoreEvent::RadarTimerUpdated(status)).await;
+                Ok(())
+            }
+
+            CoreCommand::AcknowledgeSentinelEvent { id } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                let db = if let Some(existing) = self.storage.clone() {
+                    existing
+                } else {
+                    Arc::new(StorageDb::open(&self.paths.broomie_telemetry_db())?)
+                };
+                let updated =
+                    tokio::task::spawn_blocking(move || db.acknowledge_sentinel_event(id))
+                        .await
+                        .map_err(|e| {
+                            BroomieError::Other(format!(
+                                "acknowledge sentinel event join error: {e}"
+                            ))
+                        })??;
+                if !updated {
+                    return Err(BroomieError::NotFound(format!("sentinel event {id}")));
+                }
+                Self::emit(&events, CoreEvent::SentinelEventAcknowledged { id }).await;
+                Ok(())
+            }
+
+            CoreCommand::HygieneTimerStatus { profile_name } => {
+                let profile = self.profile.clone();
+                let paths = self.paths.clone();
+                let name_for_task = profile_name.clone();
+                let status = tokio::task::spawn_blocking(move || {
+                    hygiene_timer_status(&profile, &paths, &name_for_task)
+                })
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("hygiene timer status join error: {e}"))
+                })??;
+                Self::emit(
+                    &events,
+                    CoreEvent::HygieneTimerUpdated {
+                        profile_name,
+                        status,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+
+            CoreCommand::InstallHygieneTimer {
+                profile_name,
+                interval_hours,
+            } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                validate_hygiene_profile_name(&profile_name)?;
+                let cfg = self.read_config();
+                let hours = match interval_hours {
+                    Some(h) => h,
+                    None => cfg
+                        .hygiene_profiles
+                        .iter()
+                        .find(|p| p.name == profile_name)
+                        .map(|p| p.interval_hours)
+                        .ok_or_else(|| {
+                            BroomieError::NotFound(format!(
+                                "hygiene profile `{profile_name}` not found"
+                            ))
+                        })?,
+                };
+                let profile = self.profile.clone();
+                let paths = self.paths.clone();
+                let name_for_task = profile_name.clone();
+                let exe = resolve_cli_exe_or_current();
+                let status = tokio::task::spawn_blocking(move || {
+                    install_hygiene_timer_with_runner(
+                        &profile,
+                        &paths,
+                        &name_for_task,
+                        hours,
+                        &exe,
+                        &OsTimerCommandRunner,
+                    )
+                })
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("install hygiene timer join error: {e}"))
+                })??;
+                Self::emit(
+                    &events,
+                    CoreEvent::HygieneTimerUpdated {
+                        profile_name,
+                        status,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+
+            CoreCommand::UninstallHygieneTimer { profile_name } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                let profile = self.profile.clone();
+                let paths = self.paths.clone();
+                let name_for_task = profile_name.clone();
+                let status = tokio::task::spawn_blocking(move || {
+                    uninstall_hygiene_timer(&profile, &paths, &name_for_task)
+                })
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("uninstall hygiene timer join error: {e}"))
+                })??;
+                Self::emit(
+                    &events,
+                    CoreEvent::HygieneTimerUpdated {
+                        profile_name,
+                        status,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+
+            CoreCommand::ScanExternalVolume { root } => {
+                let started = Instant::now();
+                let root_for_task = root.clone();
+                let cancel_bg = cancel.clone();
+                let items = tokio::task::spawn_blocking(move || {
+                    scan_external_volume(&root_for_task, &cancel_bg)
+                })
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("external volume scan join error: {e}"))
+                })??;
+                let total_bytes = items
+                    .iter()
+                    .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+                let duration_ms = started.elapsed().as_millis() as u64;
+                Self::emit(
+                    &events,
+                    CoreEvent::ExternalVolumeScanned {
+                        root,
+                        items,
+                        total_bytes,
+                        duration_ms,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+
+            CoreCommand::CheckUpdate {
+                repo,
+                target_package,
+                force,
+            } => {
+                let paths = self.paths.clone();
+                let profile = self.profile.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    check_github_release_cached(
+                        &paths,
+                        &repo,
+                        env!("CARGO_PKG_VERSION"),
+                        &profile,
+                        target_package,
+                        force,
+                    )
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("update check join error: {e}")))??;
+                Self::emit(&events, CoreEvent::UpdateCheckReady(result)).await;
+                Ok(())
+            }
+
+            CoreCommand::ApplyUpdate {
+                repo,
+                target_package,
+            } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                let profile = self.profile.clone();
+                let result = tokio::task::spawn_blocking(
+                    move || -> Result<UpdateApplyResult, BroomieError> {
+                        let check = check_github_release_for_package(
+                            &repo,
+                            env!("CARGO_PKG_VERSION"),
+                            &profile,
+                            target_package,
+                        )?;
+                        let target_exe = resolve_target_binary_for_package(target_package)?;
+                        apply_github_release_update_for_package(&check, &target_exe, target_package)
+                    },
+                )
+                .await
+                .map_err(|e| BroomieError::Other(format!("update apply join error: {e}")))??;
+                Self::emit(&events, CoreEvent::UpdateApplied(result)).await;
+                Ok(())
+            }
+
+            CoreCommand::GetTouchIdStatus => {
+                let profile = self.profile.clone();
+                let status = tokio::task::spawn_blocking(move || inspect_touchid_status(&profile))
+                    .await
+                    .map_err(|e| BroomieError::Other(format!("touchid status join error: {e}")))?;
+                Self::emit(&events, CoreEvent::TouchIdStatusReady(status)).await;
+                Ok(())
+            }
+
+            CoreCommand::SetTouchId {
+                enabled,
+                dry_run,
+                credential,
+            } => {
+                if self.read_only && !dry_run {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                let profile = self.profile.clone();
+                let elevation_runner = self.elevation_runner.clone();
+                let storage = self.storage.clone();
+                let cancel_bg = cancel.clone();
+
+                let res = tokio::task::spawn_blocking(
+                    move || -> Result<(TouchIdStatus, String), BroomieError> {
+                        if !matches!(profile.os, OsKind::MacOs { .. }) {
+                            let status = inspect_touchid_status(&profile);
+                            return Ok((
+                                status,
+                                "Touch ID for sudo is only supported on macOS.".to_string(),
+                            ));
+                        }
+
+                        let sudo_local = Path::new("/etc/pam.d/sudo_local");
+                        let existing = std::fs::read_to_string(sudo_local).ok();
+                        let rendered = render_sudo_local_with_tid(existing.as_deref(), enabled);
+                        let plan = build_touchid_elevation_plan(&profile, enabled, &rendered)
+                            .ok_or_else(|| {
+                                BroomieError::Other(
+                                    "unable to build Touch ID elevation plan".to_string(),
+                                )
+                            })?;
+
+                        if dry_run {
+                            let status = inspect_touchid_status(&profile);
+                            let action = if enabled { "enable" } else { "disable" };
+                            return Ok((
+                                status,
+                                format!(
+                                    "Dry-run: would {action} Touch ID in /etc/pam.d/sudo_local via `{}`",
+                                    plan.display_command()
+                                ),
+                            ));
+                        }
+
+                        let outcome = if profile.privilege == PrivilegeLevel::User {
+                            elevation_runner.execute(
+                                &plan,
+                                &credential,
+                                ELEVATION_TIMEOUT,
+                                &|| cancel_bg.is_cancelled(),
+                            )
+                        } else {
+                            elevation_runner.execute(
+                                &plan,
+                                &ElevationCredential::NativePrompt,
+                                ELEVATION_TIMEOUT,
+                                &|| cancel_bg.is_cancelled(),
+                            )
+                        };
+
+                        match outcome {
+                            ElevationExecOutcome::Succeeded => {
+                                let status = inspect_touchid_status(&profile);
+                                let action = if enabled { "Enabled" } else { "Disabled" };
+                                if let Some(db) = storage.as_deref() {
+                                    let record = AuditRecord {
+                                        id: None,
+                                        session_id: format!(
+                                            "touchid-{}",
+                                            Utc::now().timestamp_millis()
+                                        ),
+                                        timestamp: Utc::now(),
+                                        cleaner_id: "system.touchid".to_string(),
+                                        path: "/etc/pam.d/sudo_local".to_string(),
+                                        size_bytes: 0,
+                                        deletion_mode: "Elevated".to_string(),
+                                        risk_level: "Moderate".to_string(),
+                                        outcome: "Applied".to_string(),
+                                        error_msg: None,
+                                    };
+                                    if let Err(err) = db.record_audit(&record) {
+                                        tracing::debug!(%err, "failed to record touchid audit");
+                                    }
+                                }
+                                Ok((
+                                    status,
+                                    format!("{action} Touch ID for sudo in /etc/pam.d/sudo_local"),
+                                ))
+                            }
+                            ElevationExecOutcome::AuthFailed(msg) => {
+                                Err(BroomieError::ElevationAuthFailed(msg))
+                            }
+                            ElevationExecOutcome::Failed(msg) => Err(BroomieError::Other(format!(
+                                "failed to update Touch ID for sudo: {msg}"
+                            ))),
+                        }
+                    },
+                )
+                .await
+                .map_err(|e| BroomieError::Other(format!("set touchid join error: {e}")))?;
+
+                match res {
+                    Ok((status, detail)) => {
+                        Self::emit(
+                            &events,
+                            CoreEvent::TouchIdUpdated {
+                                status,
+                                dry_run,
+                                detail,
+                            },
+                        )
+                        .await;
+                        Ok(())
+                    }
+                    Err(BroomieError::ElevationAuthFailed(msg)) => {
+                        Self::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone())).await;
+                        Err(BroomieError::ElevationAuthFailed(msg))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+
+            CoreCommand::ScanUniversalApps { root } => {
+                let profile = self.profile.clone();
+                let paths = self.paths.clone();
+                let candidates = tokio::task::spawn_blocking(move || {
+                    let (search_roots, single_bundle) = match root {
+                        Some(p) if p.extension().and_then(|e| e.to_str()) == Some("app") => {
+                            let parent = p
+                                .parent()
+                                .filter(|par| !par.as_os_str().is_empty())
+                                .unwrap_or_else(|| Path::new("."))
+                                .to_path_buf();
+                            (vec![parent], Some(p))
+                        }
+                        Some(p) => (vec![p], None),
+                        None => (
+                            vec![
+                                PathBuf::from("/Applications"),
+                                paths.home.join("Applications"),
+                            ],
+                            None,
+                        ),
+                    };
+                    let mut found = scan_universal_apps(&search_roots, &profile);
+                    if let Some(target_bundle) = single_bundle {
+                        let canon_target = std::fs::canonicalize(&target_bundle).ok();
+                        found.retain(|c| {
+                            c.bundle_path == target_bundle
+                                || canon_target.as_ref().is_some_and(|ct| {
+                                    std::fs::canonicalize(&c.bundle_path).ok().as_ref() == Some(ct)
+                                })
+                        });
+                    }
+                    found
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("scan universal apps join error: {e}")))?;
+                Self::emit(&events, CoreEvent::SlimCandidatesReady(candidates)).await;
+                Ok(())
+            }
+
+            CoreCommand::SlimUniversalApps {
+                paths: bundle_paths,
+                dry_run,
+                credential,
+            } => {
+                if self.read_only && !dry_run {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                let profile = self.profile.clone();
+                let std_paths = self.paths.clone();
+                let elevation_runner = self.elevation_runner.clone();
+                let cancel_bg = cancel.clone();
+
+                let res = tokio::task::spawn_blocking(
+                    move || -> Result<Vec<SlimExecutionOutcome>, BroomieError> {
+                        let is_macos_arm64 = matches!(profile.os, OsKind::MacOs { .. })
+                            && matches!(
+                                profile.arch.to_ascii_lowercase().as_str(),
+                                "aarch64" | "arm64"
+                            );
+                        if !is_macos_arm64 {
+                            return Err(BroomieError::Other(
+                                "Universal binary slimming is only supported on Apple Silicon (macOS arm64)"
+                                    .to_string(),
+                            ));
+                        }
+
+                        let mut outcomes = Vec::with_capacity(bundle_paths.len());
+                        for bundle_path in bundle_paths {
+                            let parent = bundle_path
+                                .parent()
+                                .filter(|par| !par.as_os_str().is_empty())
+                                .unwrap_or_else(|| Path::new("."))
+                                .to_path_buf();
+                            let canon_target = std::fs::canonicalize(&bundle_path).ok();
+                            let found = scan_universal_apps(&[parent], &profile);
+                            let Some(candidate) = found.into_iter().find(|c| {
+                                c.bundle_path == bundle_path
+                                    || canon_target.as_ref().is_some_and(|ct| {
+                                        std::fs::canonicalize(&c.bundle_path).ok().as_ref()
+                                            == Some(ct)
+                                    })
+                            }) else {
+                                outcomes.push(SlimExecutionOutcome {
+                                    backup_path: PathBuf::from(format!(
+                                        "{}.broomie-backup",
+                                        bundle_path.display()
+                                    )),
+                                    bundle_path,
+                                    binaries_slimmed: 0,
+                                    rolled_back: false,
+                                    backup_trashed: false,
+                                    error: Some(
+                                        "universal app bundle candidate not found".to_string(),
+                                    ),
+                                });
+                                continue;
+                            };
+
+                            if let Some(reason) = candidate.skipped_reason {
+                                outcomes.push(SlimExecutionOutcome {
+                                    backup_path: PathBuf::from(format!(
+                                        "{}.broomie-backup",
+                                        candidate.bundle_path.display()
+                                    )),
+                                    bundle_path: candidate.bundle_path,
+                                    binaries_slimmed: 0,
+                                    rolled_back: false,
+                                    backup_trashed: false,
+                                    error: Some(reason),
+                                });
+                                continue;
+                            }
+
+                            let owner_is_current =
+                                is_bundle_owned_by_current_user(&candidate.bundle_path, &std_paths);
+                            let plan =
+                                build_slim_execution_plan(&candidate, &profile, owner_is_current);
+
+                            if dry_run {
+                                outcomes.push(SlimExecutionOutcome {
+                                    bundle_path: plan.bundle_path,
+                                    backup_path: plan.backup_path,
+                                    binaries_slimmed: 0,
+                                    rolled_back: false,
+                                    backup_trashed: false,
+                                    error: None,
+                                });
+                                continue;
+                            }
+
+                            if plan.requires_elevation {
+                                let Some(ref elev_plan) = plan.elevation_plan else {
+                                    outcomes.push(SlimExecutionOutcome {
+                                        bundle_path: plan.bundle_path,
+                                        backup_path: plan.backup_path,
+                                        binaries_slimmed: 0,
+                                        rolled_back: false,
+                                        backup_trashed: false,
+                                        error: Some(
+                                            "root-owned bundle requires elevation, but no ElevationPlan could be built"
+                                                .to_string(),
+                                        ),
+                                    });
+                                    continue;
+                                };
+                                match elevation_runner.execute(
+                                    elev_plan,
+                                    &credential,
+                                    Duration::from_secs(120),
+                                    &|| cancel_bg.is_cancelled(),
+                                ) {
+                                    ElevationExecOutcome::Succeeded => {
+                                        outcomes.push(SlimExecutionOutcome {
+                                            bundle_path: plan.bundle_path,
+                                            backup_path: plan.backup_path,
+                                            binaries_slimmed: plan.lipo_steps.len(),
+                                            rolled_back: false,
+                                            backup_trashed: false,
+                                            error: None,
+                                        });
+                                    }
+                                    ElevationExecOutcome::AuthFailed(msg) => {
+                                        return Err(BroomieError::ElevationAuthFailed(msg));
+                                    }
+                                    ElevationExecOutcome::Failed(msg) => {
+                                        outcomes.push(SlimExecutionOutcome {
+                                            bundle_path: plan.bundle_path,
+                                            backup_path: plan.backup_path,
+                                            binaries_slimmed: 0,
+                                            rolled_back: false,
+                                            backup_trashed: false,
+                                            error: Some(msg),
+                                        });
+                                    }
+                                }
+                            } else {
+                                let outcome =
+                                    execute_bundle_slim_with_runner(&plan, |prog, args| {
+                                        match std::process::Command::new(prog).args(args).output() {
+                                            Ok(out) if out.status.success() => Ok(()),
+                                            Ok(out) => {
+                                                let stderr = String::from_utf8_lossy(&out.stderr)
+                                                    .trim()
+                                                    .to_string();
+                                                if stderr.is_empty() {
+                                                    Err(format!(
+                                                        "{prog} exited with status {}",
+                                                        out.status
+                                                    ))
+                                                } else {
+                                                    Err(stderr)
+                                                }
+                                            }
+                                            Err(err) => {
+                                                Err(format!("failed to execute {prog}: {err}"))
+                                            }
+                                        }
+                                    });
+                                outcomes.push(outcome);
+                            }
+                        }
+
+                        Ok(outcomes)
+                    },
+                )
+                .await
+                .map_err(|e| BroomieError::Other(format!("slim apps join error: {e}")))?;
+
+                match res {
+                    Ok(outcomes) => {
+                        Self::emit(&events, CoreEvent::SlimApplied(outcomes)).await;
+                        Ok(())
+                    }
+                    Err(BroomieError::ElevationAuthFailed(msg)) => {
+                        Self::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone())).await;
+                        Err(BroomieError::ElevationAuthFailed(msg))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+
             CoreCommand::SaveConfig(new_cfg) => {
                 if self.read_only {
                     return Err(BroomieError::Other("backend is read-only".to_string()));
@@ -1634,6 +2272,33 @@ impl CoreBackend for RealCoreBackend {
                 self.write_config(new_cfg.clone());
                 Self::emit(&events, CoreEvent::ConfigUpdated(new_cfg)).await;
                 Ok(())
+            }
+
+            cmd @ (CoreCommand::ScanTrashAndAuditUndo
+            | CoreCommand::RestoreTrashItems { .. }
+            | CoreCommand::ListSnapshots
+            | CoreCommand::BrowseSnapshotDir { .. }
+            | CoreCommand::RestoreSnapshotItems { .. }
+            | CoreCommand::ListRecoveryDrives
+            | CoreCommand::InspectRecoverySource { .. }
+            | CoreCommand::ReadRecoverySourceHex { .. }
+            | CoreCommand::CheckRecoveryDestination { .. }
+            | CoreCommand::StartRecoveryScan { .. }
+            | CoreCommand::CreateDiskImage { .. }
+            | CoreCommand::PreviewRecoveryCandidate { .. }
+            | CoreCommand::ExportRecoveryCandidates { .. }
+            | CoreCommand::ListRecoverySessions { .. }
+            | CoreCommand::LoadRecoverySession { .. }
+            | CoreCommand::DeleteRecoverySession { .. }) => {
+                execute_real_recovery_command(
+                    cmd,
+                    self.storage.clone(),
+                    self.read_only,
+                    &self.guard,
+                    &events,
+                    &cancel,
+                )
+                .await
             }
         }
     }
@@ -1652,6 +2317,131 @@ impl CoreBackend for RealCoreBackend {
 
     fn has_passwordless_elevation(&self) -> bool {
         self.elevation_runner.has_cached_or_nopasswd_sudo()
+    }
+}
+
+fn resolve_cli_exe_or_current() -> PathBuf {
+    let current = crate::daemon::startup_exe();
+    if current
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("broomie-gui"))
+        && let Ok(cli) = crate::daemon::resolve_daemon_spawn_exe_with(
+            crate::daemon::ClientKind::Gui,
+            None,
+            &current,
+            std::env::var_os("PATH").as_deref(),
+        )
+    {
+        return cli;
+    }
+    current
+}
+
+fn resolve_target_binary_for_package(package: UpdatePackage) -> Result<PathBuf, BroomieError> {
+    let bin_name = package.binary_name();
+    let expected_exe_name = if cfg!(windows) {
+        format!("{bin_name}.exe")
+    } else {
+        bin_name.to_string()
+    };
+    let current = crate::daemon::startup_exe();
+    if current
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case(bin_name))
+    {
+        return Ok(current);
+    }
+    if let Some(parent) = current.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let sibling = parent.join(&expected_exe_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(&expected_exe_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(BroomieError::NotFound(format!(
+        "could not locate `{expected_exe_name}` executable for self-update"
+    )))
+}
+
+fn collect_rust_roots_with_active_pids(items: &[CleanItem]) -> Vec<(PathBuf, Vec<u32>)> {
+    let mut active_by_root: HashMap<PathBuf, Vec<u32>> = HashMap::new();
+    let mut roots = HashSet::new();
+
+    for item in items {
+        if item.category != CleanerCategory::DevProject {
+            continue;
+        }
+        let mut candidates: Vec<&Path> = Vec::new();
+        if item.path.file_name().and_then(|n| n.to_str()) == Some("target")
+            && let Some(parent) = item.path.parent()
+        {
+            candidates.push(parent);
+        }
+        if let Some(ref allowed) = item.allowed_root {
+            candidates.push(allowed.as_path());
+        }
+        for root in candidates {
+            if root.join("Cargo.toml").is_file() {
+                let root_buf = root.to_path_buf();
+                roots.insert(root_buf.clone());
+                if !item.active_pids.is_empty() {
+                    let entry = active_by_root.entry(root_buf).or_default();
+                    for &pid in &item.active_pids {
+                        if !entry.contains(&pid) {
+                            entry.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<(PathBuf, Vec<u32>)> = roots
+        .into_iter()
+        .map(|root| {
+            let pids = active_by_root.remove(&root).unwrap_or_default();
+            (root, pids)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn is_path_excluded(path: &Path, excludes: &[String]) -> bool {
+    let path_str = path.to_string_lossy();
+    excludes.iter().any(|pattern| {
+        let trimmed = pattern.trim();
+        !trimmed.is_empty() && (path.starts_with(Path::new(trimmed)) || path_str.contains(trimmed))
+    })
+}
+
+fn is_bundle_owned_by_current_user(bundle_path: &Path, _paths: &StandardPaths) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = std::fs::metadata(bundle_path) else {
+            return !bundle_path.starts_with("/Applications");
+        };
+        meta.uid() == nix::unistd::geteuid().as_raw()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = bundle_path;
+        true
     }
 }
 
@@ -1944,6 +2734,7 @@ pub struct MockCoreBackend {
     audit_logs: RwLock<Vec<AuditRecord>>,
     diagnostics: DiagnosticLogStore,
     timer_status: RwLock<TimerStatus>,
+    hygiene_timers: RwLock<HashMap<String, TimerStatus>>,
     sentinel_status: RwLock<SentinelStatus>,
     sentinel_events: RwLock<Vec<SentinelEventRecord>>,
     auto_start: RwLock<(bool, AutoStartMode)>,
@@ -2129,6 +2920,7 @@ impl MockCoreBackend {
             audit_logs: RwLock::new(audit_logs),
             diagnostics,
             timer_status: RwLock::new(timer_status),
+            hygiene_timers: RwLock::new(HashMap::new()),
             sentinel_status: RwLock::new(sentinel_status),
             sentinel_events: RwLock::new(sentinel_events),
             auto_start: RwLock::new((false, AutoStartMode::Gui)),
@@ -3837,12 +4629,332 @@ impl CoreBackend for MockCoreBackend {
                 .await;
                 Ok(())
             }
+            CoreCommand::RadarTimerStatus => {
+                let status = self
+                    .timer_status
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| TimerStatus {
+                        installed: false,
+                        backend: "systemd-user".to_string(),
+                        unit_path: Some(
+                            self.paths
+                                .home
+                                .join(".config/systemd/user/broomie-radar.timer"),
+                        ),
+                        interval_minutes: None,
+                        detail: "systemd --user timer not installed".to_string(),
+                    });
+                RealCoreBackend::emit(&events, CoreEvent::RadarTimerUpdated(status)).await;
+                Ok(())
+            }
+            CoreCommand::AcknowledgeSentinelEvent { id } => {
+                let mut found = false;
+                if let Ok(mut guard) = self.sentinel_events.write() {
+                    for ev in guard.iter_mut() {
+                        if ev.id == Some(id) {
+                            ev.acknowledged = true;
+                            found = true;
+                        }
+                    }
+                }
+                if !found {
+                    return Err(BroomieError::NotFound(format!("sentinel event {id}")));
+                }
+                RealCoreBackend::emit(&events, CoreEvent::SentinelEventAcknowledged { id }).await;
+                Ok(())
+            }
+            CoreCommand::HygieneTimerStatus { profile_name } => {
+                validate_hygiene_profile_name(&profile_name)?;
+                let status = self
+                    .hygiene_timers
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(&profile_name).cloned())
+                    .unwrap_or_else(|| TimerStatus {
+                        installed: false,
+                        backend: "systemd-user".to_string(),
+                        unit_path: Some(self.paths.home.join(format!(
+                            ".config/systemd/user/broomie-hygiene-{profile_name}.timer"
+                        ))),
+                        interval_minutes: None,
+                        detail: format!("Mock hygiene timer `{profile_name}` not installed"),
+                    });
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::HygieneTimerUpdated {
+                        profile_name,
+                        status,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::InstallHygieneTimer {
+                profile_name,
+                interval_hours,
+            } => {
+                validate_hygiene_profile_name(&profile_name)?;
+                let cfg = self.config();
+                let hours = match interval_hours {
+                    Some(h) => h.max(1),
+                    None => cfg
+                        .hygiene_profiles
+                        .iter()
+                        .find(|p| p.name == profile_name)
+                        .map(|p| p.interval_hours.max(1))
+                        .ok_or_else(|| {
+                            BroomieError::NotFound(format!(
+                                "hygiene profile `{profile_name}` not found"
+                            ))
+                        })?,
+                };
+                let status = TimerStatus {
+                    installed: true,
+                    backend: "systemd-user".to_string(),
+                    unit_path: Some(self.paths.home.join(format!(
+                        ".config/systemd/user/broomie-hygiene-{profile_name}.timer"
+                    ))),
+                    interval_minutes: Some(hours.saturating_mul(60)),
+                    detail: format!("Mock installed hygiene timer `{profile_name}` every {hours}h"),
+                };
+                if let Ok(mut guard) = self.hygiene_timers.write() {
+                    guard.insert(profile_name.clone(), status.clone());
+                }
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::HygieneTimerUpdated {
+                        profile_name,
+                        status,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::UninstallHygieneTimer { profile_name } => {
+                validate_hygiene_profile_name(&profile_name)?;
+                let status = TimerStatus {
+                    installed: false,
+                    backend: "systemd-user".to_string(),
+                    unit_path: Some(self.paths.home.join(format!(
+                        ".config/systemd/user/broomie-hygiene-{profile_name}.timer"
+                    ))),
+                    interval_minutes: None,
+                    detail: format!("Mock uninstalled hygiene timer `{profile_name}`"),
+                };
+                if let Ok(mut guard) = self.hygiene_timers.write() {
+                    guard.insert(profile_name.clone(), status.clone());
+                }
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::HygieneTimerUpdated {
+                        profile_name,
+                        status,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ScanExternalVolume { root } => {
+                let ds_path = root.join(".DS_Store");
+                let items = vec![CleanItem {
+                    id: format!("system.external:{}", ds_path.display()),
+                    cleaner_id: "system.external".to_string(),
+                    label: "macOS Finder Metadata (.DS_Store)".to_string(),
+                    path: ds_path,
+                    allowed_root: Some(root.clone()),
+                    size_bytes: 16 * 1024,
+                    file_count: 1,
+                    category: CleanerCategory::System,
+                    risk: RiskLevel::Safe,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default: true,
+                    requires_elevation: None,
+                    active_pids: Vec::new(),
+                    activity: None,
+                    notes: Some("Mock external volume metadata debris".to_string()),
+                }];
+                let total_bytes = items.iter().map(|i| i.size_bytes).sum();
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::ExternalVolumeScanned {
+                        root,
+                        items,
+                        total_bytes,
+                        duration_ms: 6,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::CheckUpdate {
+                repo,
+                target_package,
+                force: _,
+            } => {
+                let now = Utc::now();
+                let next = now + ChronoDuration::seconds(UPDATE_CHECK_INTERVAL_SECS as i64);
+                let result = UpdateCheckResult {
+                    current_version: env!("CARGO_PKG_VERSION").to_string(),
+                    latest_version: env!("CARGO_PKG_VERSION").to_string(),
+                    update_available: false,
+                    release_url: format!("https://github.com/{repo}/releases"),
+                    asset_name: None,
+                    asset_url: None,
+                    sha256_url: None,
+                    notes_excerpt: Some(format!("Mock update check for {target_package:?}")),
+                    checked_at: Some(now),
+                    from_cache: false,
+                    next_check_at: Some(next),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::UpdateCheckReady(result)).await;
+                Ok(())
+            }
+            CoreCommand::ApplyUpdate {
+                repo: _,
+                target_package,
+            } => {
+                let result = UpdateApplyResult {
+                    previous_version: env!("CARGO_PKG_VERSION").to_string(),
+                    new_version: env!("CARGO_PKG_VERSION").to_string(),
+                    binary_path: self
+                        .paths
+                        .home
+                        .join(".local/bin")
+                        .join(target_package.binary_name()),
+                    sha256_verified: "0".repeat(64),
+                    backup_path: None,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::UpdateApplied(result)).await;
+                Ok(())
+            }
+            CoreCommand::GetTouchIdStatus => {
+                let status = TouchIdStatus {
+                    supported_os: matches!(self.profile.os, OsKind::MacOs { .. }),
+                    enabled: false,
+                    legacy_sudo_has_tid: false,
+                    sudo_local_path: PathBuf::from("/etc/pam.d/sudo_local"),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::TouchIdStatusReady(status)).await;
+                Ok(())
+            }
+            CoreCommand::SetTouchId {
+                enabled,
+                dry_run,
+                credential,
+            } => {
+                if !dry_run
+                    && matches!(self.profile.os, OsKind::MacOs { .. })
+                    && self.profile.privilege == PrivilegeLevel::User
+                    && let ElevationCredential::Password(pwd) = &credential
+                {
+                    let auth_err = if pwd.expose().contains('\0') {
+                        Some("password cannot contain NUL bytes".to_string())
+                    } else if let Some(expected) = &self.expected_elevation_password {
+                        (pwd.expose() != expected).then(|| "Sorry, try again.".to_string())
+                    } else {
+                        (pwd.is_empty() && !self.passwordless_elevation)
+                            .then(|| "no password was provided".to_string())
+                    };
+                    if let Some(msg) = auth_err {
+                        RealCoreBackend::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone()))
+                            .await;
+                        return Err(BroomieError::ElevationAuthFailed(msg));
+                    }
+                }
+                let supported_os = matches!(self.profile.os, OsKind::MacOs { .. });
+                let status = TouchIdStatus {
+                    supported_os,
+                    enabled: supported_os && enabled && !dry_run,
+                    legacy_sudo_has_tid: false,
+                    sudo_local_path: PathBuf::from("/etc/pam.d/sudo_local"),
+                };
+                let detail = if !supported_os {
+                    "Touch ID for sudo is only supported on macOS.".to_string()
+                } else if dry_run {
+                    format!("Mock dry-run Touch ID enabled={enabled}")
+                } else {
+                    format!("Mock set Touch ID enabled={enabled}")
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::TouchIdUpdated {
+                        status,
+                        dry_run,
+                        detail,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ScanUniversalApps { root: _ } => {
+                RealCoreBackend::emit(&events, CoreEvent::SlimCandidatesReady(Vec::new())).await;
+                Ok(())
+            }
+            CoreCommand::SlimUniversalApps {
+                paths: bundle_paths,
+                dry_run,
+                credential,
+            } => {
+                if !dry_run
+                    && self.profile.privilege == PrivilegeLevel::User
+                    && let ElevationCredential::Password(pwd) = &credential
+                {
+                    let auth_err = if pwd.expose().contains('\0') {
+                        Some("password cannot contain NUL bytes".to_string())
+                    } else if let Some(expected) = &self.expected_elevation_password {
+                        (pwd.expose() != expected).then(|| "Sorry, try again.".to_string())
+                    } else {
+                        (pwd.is_empty() && !self.passwordless_elevation)
+                            .then(|| "no password was provided".to_string())
+                    };
+                    if let Some(msg) = auth_err {
+                        RealCoreBackend::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone()))
+                            .await;
+                        return Err(BroomieError::ElevationAuthFailed(msg));
+                    }
+                }
+                let outcomes = bundle_paths
+                    .into_iter()
+                    .map(|bundle_path| SlimExecutionOutcome {
+                        backup_path: PathBuf::from(format!(
+                            "{}.broomie-backup",
+                            bundle_path.display()
+                        )),
+                        bundle_path,
+                        binaries_slimmed: usize::from(!dry_run),
+                        rolled_back: false,
+                        backup_trashed: false,
+                        error: None,
+                    })
+                    .collect();
+                RealCoreBackend::emit(&events, CoreEvent::SlimApplied(outcomes)).await;
+                Ok(())
+            }
             CoreCommand::SaveConfig(new_cfg) => {
                 if let Ok(mut guard) = self.config.write() {
                     *guard = new_cfg.clone();
                 }
                 RealCoreBackend::emit(&events, CoreEvent::ConfigUpdated(new_cfg)).await;
                 Ok(())
+            }
+            cmd @ (CoreCommand::ScanTrashAndAuditUndo
+            | CoreCommand::RestoreTrashItems { .. }
+            | CoreCommand::ListSnapshots
+            | CoreCommand::BrowseSnapshotDir { .. }
+            | CoreCommand::RestoreSnapshotItems { .. }
+            | CoreCommand::ListRecoveryDrives
+            | CoreCommand::InspectRecoverySource { .. }
+            | CoreCommand::ReadRecoverySourceHex { .. }
+            | CoreCommand::CheckRecoveryDestination { .. }
+            | CoreCommand::StartRecoveryScan { .. }
+            | CoreCommand::CreateDiskImage { .. }
+            | CoreCommand::PreviewRecoveryCandidate { .. }
+            | CoreCommand::ExportRecoveryCandidates { .. }
+            | CoreCommand::ListRecoverySessions { .. }
+            | CoreCommand::LoadRecoverySession { .. }
+            | CoreCommand::DeleteRecoverySession { .. }) => {
+                execute_mock_recovery_command(cmd, &self.paths.home, &events, &cancel).await
             }
         }
     }

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Broomie
+Comment=Cross-platform system cleaner, resource monitor, and coding-agent manager
+Exec=broomie-gui
+Icon=broomie
+Terminal=false
+Type=Application
+Categories=System;Utility;Monitor;
+StartupWMClass=dev.broomie.app

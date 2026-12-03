@@ -717,6 +717,7 @@ mod tests {
                     filter: None,
                     idle_days_override: None,
                     include_recent_projects: false,
+                    sweep_days: None,
                 },
             )
             .await

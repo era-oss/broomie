@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,10 +8,11 @@ use broomie_core::monitor::{
     AgentTreeSnapshot, HardwareHealthSnapshot, ProcessSocketSummary, ResourceSnapshot,
     SystemHealthScore, compute_health_score_with_hardware,
 };
-use broomie_core::platform::PlatformProfile;
+use broomie_core::platform::{PlatformProfile, StandardPaths};
 use broomie_core::{
-    BroomieError, CoreBackend, CoreCommand, CoreEvent, UpdateApplyResult, UpdateCheckInfo,
-    UpdateCheckResult, apply_github_release_update, check_github_release,
+    BROOMIE_NO_UPDATE_CHECK_ENV, BroomieError, CoreBackend, CoreCommand, CoreEvent,
+    DEFAULT_UPDATE_REPO, UpdateApplyResult, UpdateCheckInfo, UpdateCheckResult, UpdatePackage,
+    apply_github_release_update, check_github_release_cached,
 };
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
@@ -325,19 +326,30 @@ fn write_status_human(
     Ok(())
 }
 
-/// Runs `broomie update [--check] [--apply] [-y] [--repo OWNER/REPO] [--json]`.
+/// Runs `broomie update [--check] [--force] [--apply] [-y] [--repo OWNER/REPO] [--json]`.
 pub async fn run_update(
     args: UpdateArgs,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    let paths = backend.paths();
+    let force = args.force;
     run_update_with_handlers(
         args,
         backend,
         confirm,
         None,
-        check_github_release,
+        move |repo, current_version, profile| {
+            check_github_release_cached(
+                &paths,
+                repo,
+                current_version,
+                profile,
+                UpdatePackage::Cli,
+                force,
+            )
+        },
         apply_github_release_update,
         out,
     )
@@ -485,6 +497,29 @@ pub fn write_update_result(
     .into_diagnostic()?;
     writeln!(out, "Release URL:     {}", result.release_url).into_diagnostic()?;
 
+    if let Some(checked_at) = result.checked_at {
+        let source_label = if result.from_cache {
+            "Cached (12h limit)"
+        } else {
+            "Checked live"
+        };
+        writeln!(
+            out,
+            "Last checked:    {} ({source_label})",
+            checked_at.format("%Y-%m-%d %H:%M:%S UTC")
+        )
+        .into_diagnostic()?;
+    }
+
+    if let Some(next_check_at) = result.next_check_at {
+        writeln!(
+            out,
+            "Next auto-check: {}",
+            format_duration_until_timestamp(next_check_at.timestamp())
+        )
+        .into_diagnostic()?;
+    }
+
     match (&result.asset_name, &result.asset_url) {
         (Some(name), Some(url)) => {
             writeln!(out, "Matching asset:  {name} ({url})").into_diagnostic()?;
@@ -511,6 +546,121 @@ pub fn write_update_result(
     }
 
     Ok(())
+}
+
+fn format_duration_until_timestamp(target_unix_secs: i64) -> String {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let secs = target_unix_secs.saturating_sub(now_secs);
+    if secs <= 0 {
+        return "now".to_string();
+    }
+    let total_mins = secs / 60;
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    if hours > 0 {
+        format!("in {hours}h {mins}m")
+    } else if mins > 0 {
+        format!("in {mins}m")
+    } else {
+        format!("in {secs}s")
+    }
+}
+
+/// Formats the single-line stderr update notification banner.
+pub fn format_cli_update_notice(result: &UpdateCheckResult) -> String {
+    let latest = result.latest_version.trim_start_matches(['v', 'V']);
+    let current = result.current_version.trim_start_matches(['v', 'V']);
+    format!(
+        "Update available: broomie v{latest} (current v{current}) — run `broomie update --apply` or open the Update tab."
+    )
+}
+
+/// Returns `true` when `BROOMIE_NO_UPDATE_CHECK` is set to a truthy value (`1`, `true`, `yes`).
+pub fn is_no_update_check_disabled() -> bool {
+    std::env::var(BROOMIE_NO_UPDATE_CHECK_ENV)
+        .ok()
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+}
+
+/// Emits a non-intrusive single-line update banner to `stderr` after interactive CLI commands
+/// when all safety guards pass (eligible non-JSON command, TTY stderr, not disabled via env).
+pub async fn maybe_emit_cli_update_notice(
+    eligible: bool,
+    paths: &StandardPaths,
+    profile: &PlatformProfile,
+) {
+    let stderr_is_tty = std::io::stderr().is_terminal();
+    let no_update_check = is_no_update_check_disabled();
+    let mut stderr = std::io::stderr();
+    maybe_emit_cli_update_notice_with(
+        eligible,
+        stderr_is_tty,
+        no_update_check,
+        Duration::from_secs(2),
+        || {
+            let paths_owned = paths.clone();
+            let profile_owned = profile.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    check_github_release_cached(
+                        &paths_owned,
+                        DEFAULT_UPDATE_REPO,
+                        env!("CARGO_PKG_VERSION"),
+                        &profile_owned,
+                        UpdatePackage::Cli,
+                        false,
+                    )
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("update check join error: {e}")))?
+            }
+        },
+        &mut stderr,
+    )
+    .await;
+}
+
+pub(crate) async fn maybe_emit_cli_update_notice_with<F, Fut>(
+    eligible: bool,
+    stderr_is_tty: bool,
+    no_update_check: bool,
+    timeout_dur: Duration,
+    fetch_fn: F,
+    err_out: &mut dyn Write,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<UpdateCheckResult, BroomieError>>,
+{
+    if !eligible || !stderr_is_tty || no_update_check {
+        return;
+    }
+
+    let result = match tokio::time::timeout(timeout_dur, fetch_fn()).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
+            tracing::debug!(%err, "background CLI update check skipped");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!("background CLI update check timed out");
+            return;
+        }
+    };
+
+    if result.update_available {
+        let line = format_cli_update_notice(&result);
+        if let Err(err) = writeln!(err_out, "{line}").and_then(|()| err_out.flush()) {
+            tracing::debug!(%err, "failed to write CLI update notice to stderr");
+        }
+    }
 }
 
 /// Runs `broomie outdated [--json]`.
