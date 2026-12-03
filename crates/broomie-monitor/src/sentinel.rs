@@ -142,9 +142,20 @@ pub fn classify_sentinel_fs_event(
         EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => paths
             .iter()
             .find_map(|p| classify_removal_path(p, event_kind)),
-        EventKind::Create(_)
-        | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Any)) => {
+        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
             paths.iter().find_map(|p| classify_trash_path(p))
+        }
+        EventKind::Modify(ModifyKind::Name(RenameMode::Any)) => {
+            if let Some(trashed) = paths.iter().find_map(|p| classify_trash_path(p)) {
+                return Some(trashed);
+            }
+            // macOS FSEvents and Windows ReadDirectoryChangesW frequently emit `RenameMode::Any`
+            // with a single path when an app bundle/entry is moved out or unlinked. Only classify
+            // as a removal if the path is no longer present on disk so new installs are never flagged.
+            paths
+                .iter()
+                .filter(|p| !p.exists())
+                .find_map(|p| classify_removal_path(p, event_kind))
         }
         EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
             if let Some(trashed) = paths.iter().rev().find_map(|p| classify_trash_path(p)) {
@@ -233,13 +244,16 @@ fn is_in_start_menu_programs(ancestors: &[String]) -> bool {
 }
 
 fn is_in_local_programs(ancestors: &[String]) -> bool {
-    ancestors
-        .windows(2)
-        .any(|w| w[0].eq_ignore_ascii_case("Local") && w[1].eq_ignore_ascii_case("Programs"))
+    ancestors.len() >= 2
+        && ancestors[ancestors.len() - 2].eq_ignore_ascii_case("Local")
+        && ancestors[ancestors.len() - 1].eq_ignore_ascii_case("Programs")
 }
 
 fn is_in_macos_applications(ancestors: &[String]) -> bool {
-    ancestors.last().is_some_and(|c| c == "Applications")
+    ancestors.iter().any(|c| c == "Applications")
+        && !ancestors
+            .iter()
+            .any(|c| c.to_ascii_lowercase().ends_with(".app"))
 }
 
 fn is_in_install_dir(path: &Path) -> bool {
@@ -300,11 +314,17 @@ fn classify_removal_path(path: &Path, event_kind: &EventKind) -> Option<Sentinel
     let ext_lower = ext.map(str::to_ascii_lowercase);
 
     match ext_lower.as_deref() {
-        Some("app") => Some(SentinelCandidate {
-            app_name: stem.to_string(),
-            trigger_path: path.to_path_buf(),
-            trigger_kind: SentinelTriggerKind::AppRemoved,
-        }),
+        Some("app")
+            if !ancestors
+                .iter()
+                .any(|c| c.to_ascii_lowercase().ends_with(".app")) =>
+        {
+            Some(SentinelCandidate {
+                app_name: stem.to_string(),
+                trigger_path: path.to_path_buf(),
+                trigger_kind: SentinelTriggerKind::AppRemoved,
+            })
+        }
         Some("desktop") if is_in_applications_dir(ancestors) => Some(SentinelCandidate {
             app_name: normalize_desktop_app_name(stem),
             trigger_path: path.to_path_buf(),
@@ -315,11 +335,29 @@ fn classify_removal_path(path: &Path, event_kind: &EventKind) -> Option<Sentinel
             trigger_path: path.to_path_buf(),
             trigger_kind: SentinelTriggerKind::DesktopEntryRemoved,
         }),
-        None if is_in_local_programs(ancestors)
+        _ if is_in_local_programs(ancestors)
+            && !matches!(event_kind, EventKind::Remove(RemoveKind::File))
             && matches!(
                 event_kind,
-                EventKind::Remove(RemoveKind::Folder | RemoveKind::Any)
-                    | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+                EventKind::Remove(RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other)
+                    | EventKind::Modify(ModifyKind::Name(
+                        RenameMode::From | RenameMode::Both | RenameMode::Any
+                    ))
+            )
+            && !matches!(
+                ext_lower.as_deref(),
+                Some(
+                    "exe"
+                        | "msi"
+                        | "dll"
+                        | "lnk"
+                        | "desktop"
+                        | "ini"
+                        | "log"
+                        | "txt"
+                        | "json"
+                        | "xml"
+                )
             ) =>
         {
             Some(SentinelCandidate {
@@ -332,7 +370,20 @@ fn classify_removal_path(path: &Path, event_kind: &EventKind) -> Option<Sentinel
     }
 }
 
-/// Sends a best-effort native OS desktop notification.
+fn watch_mode_for_dir(dir: &Path) -> RecursiveMode {
+    let parts = split_path_components(dir);
+    let is_trash_root = parts.last().is_some_and(|c| c == ".Trash")
+        || parts
+            .windows(2)
+            .last()
+            .is_some_and(|w| w[0] == "Trash" && w[1] == "files");
+    let is_local_programs = is_in_local_programs(&parts);
+    if is_trash_root || is_local_programs {
+        RecursiveMode::NonRecursive
+    } else {
+        RecursiveMode::Recursive
+    }
+}
 ///
 /// Returns `true` if the OS notification command exited with status 0, or `false`
 /// on failure/headless systems. Never panics or returns an error.
@@ -477,7 +528,8 @@ where
 
     let mut watched_count = 0usize;
     for dir in existing_dirs {
-        if let Err(err) = watcher.watch(dir, RecursiveMode::NonRecursive) {
+        let mode = watch_mode_for_dir(dir);
+        if let Err(err) = watcher.watch(dir, mode) {
             tracing::warn!(path = %dir.display(), %err, "failed to watch sentinel directory");
         } else {
             watched_count += 1;
@@ -528,7 +580,23 @@ where
 
 /// Inspects unit/plist/task state to report current [`SentinelStatus`] without mutating OS state.
 pub fn sentinel_service_status(paths: &StandardPaths) -> SentinelStatus {
-    sentinel_service_status_for_os(current_os(), paths)
+    #[cfg(target_os = "windows")]
+    {
+        use crate::junk_radar::OsTimerCommandRunner;
+        sentinel_service_status_for_os_with_runner(current_os(), paths, Some(&OsTimerCommandRunner))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        sentinel_service_status_for_os_with_runner(current_os(), paths, None)
+    }
+}
+
+/// Inspects unit/plist/task state using a caller-supplied [`TimerCommandRunner`].
+pub fn sentinel_service_status_with_runner(
+    paths: &StandardPaths,
+    runner: &dyn TimerCommandRunner,
+) -> SentinelStatus {
+    sentinel_service_status_for_os_with_runner(current_os(), paths, Some(runner))
 }
 
 /// Installs the opt-in Sentinel background service (`broomie sentinel run`).
@@ -556,7 +624,16 @@ fn launchd_sentinel_plist_path(paths: &StandardPaths) -> PathBuf {
         .join(format!("{LAUNCHD_SENTINEL_LABEL}.plist"))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn sentinel_service_status_for_os(os: SentinelOs, paths: &StandardPaths) -> SentinelStatus {
+    sentinel_service_status_for_os_with_runner(os, paths, None)
+}
+
+fn sentinel_service_status_for_os_with_runner(
+    os: SentinelOs,
+    paths: &StandardPaths,
+    runner: Option<&dyn TimerCommandRunner>,
+) -> SentinelStatus {
     let watch_paths = existing_sentinel_watch_paths(paths);
     match os {
         SentinelOs::Linux => {
@@ -592,27 +669,23 @@ fn sentinel_service_status_for_os(os: SentinelOs, paths: &StandardPaths) -> Sent
             }
         }
         SentinelOs::Windows => {
-            #[cfg(target_os = "windows")]
+            if let Some(cmd_runner) = runner
+                && let Ok(out) =
+                    cmd_runner.run("schtasks", &["/Query", "/TN", WINDOWS_SENTINEL_TASK])
             {
-                use crate::junk_radar::OsTimerCommandRunner;
-                if let Ok(out) =
-                    OsTimerCommandRunner.run("schtasks", &["/Query", "/TN", WINDOWS_SENTINEL_TASK])
-                {
-                    return SentinelStatus {
-                        watch_paths,
-                        service_installed: true,
-                        backend: "windows-task-scheduler".to_string(),
-                        unit_path: None,
-                        detail: if out.is_empty() {
-                            format!("Scheduled task {WINDOWS_SENTINEL_TASK} present")
-                        } else {
-                            out.lines()
-                                .next()
-                                .unwrap_or("Scheduled task present")
-                                .to_string()
-                        },
-                    };
-                }
+                let detail = out
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("Scheduled task {WINDOWS_SENTINEL_TASK} present"));
+                return SentinelStatus {
+                    watch_paths,
+                    service_installed: true,
+                    backend: "windows-task-scheduler".to_string(),
+                    unit_path: None,
+                    detail,
+                };
             }
             SentinelStatus {
                 watch_paths,
@@ -713,6 +786,11 @@ fn install_sentinel_service_for_os(
         SentinelOs::Windows => {
             let exe_raw = exe_path.to_string_lossy();
             validate_no_control_chars(&exe_raw)?;
+            if exe_raw.trim().is_empty() {
+                return Err(MonitorError::InvalidAction(
+                    "executable path cannot be empty".to_string(),
+                ));
+            }
             if exe_raw.contains('"') {
                 return Err(MonitorError::InvalidAction(
                     "executable path cannot contain double quotes".to_string(),
@@ -1318,7 +1396,7 @@ mod tests {
         let host_installed =
             install_sentinel_service(&paths, exe, &host_runner).expect("host install");
         assert!(host_installed.service_installed);
-        assert!(sentinel_service_status(&paths).service_installed);
+        assert!(sentinel_service_status_with_runner(&paths, &host_runner).service_installed);
         let host_uninstalled =
             uninstall_sentinel_service(&paths, &host_runner).expect("host uninstall");
         assert!(!host_uninstalled.service_installed);
@@ -1355,5 +1433,98 @@ mod tests {
         assert_eq!(normalize_desktop_app_name("my.app.1.0"), "my.app.1.0");
         assert_eq!(normalize_desktop_app_name("google-chrome"), "google-chrome");
         assert_eq!(normalize_desktop_app_name("com.slack.Slack"), "Slack");
+    }
+
+    #[test]
+    fn macos_fsevents_and_windows_recursive_edge_cases_classify_accurately() {
+        // macOS FSEvents often reports deletions/moves out of /Applications as RenameMode::Any.
+        let mac_any = classify_sentinel_fs_event(
+            &EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            &[PathBuf::from("/Applications/NonExistentRemovedApp.app")],
+        )
+        .expect("macOS FSEvents RenameMode::Any removal");
+        assert_eq!(mac_any.app_name, "NonExistentRemovedApp");
+        assert_eq!(mac_any.trigger_kind, SentinelTriggerKind::AppRemoved);
+
+        // Existing path under RenameMode::Any must NOT fire AppRemoved (e.g., new app install).
+        let tmp = TempDir::new().expect("tempdir");
+        let existing_app = tmp.path().join("Applications/InstalledApp.app");
+        std::fs::create_dir_all(&existing_app).expect("create existing .app");
+        assert!(
+            classify_sentinel_fs_event(
+                &EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+                &[existing_app],
+            )
+            .is_none()
+        );
+
+        // Inner helper .app inside another .app bundle must NOT trigger top-level AppRemoved.
+        assert!(
+            classify_sentinel_fs_event(
+                &EventKind::Remove(RemoveKind::Folder),
+                &[PathBuf::from(
+                    "/Applications/Slack.app/Contents/Library/LoginItems/Helper.app"
+                )],
+            )
+            .is_none()
+        );
+
+        // Windows nested Start Menu shortcut & Local\Programs folder with dots (e.g. Python3.12).
+        let nested_lnk = classify_sentinel_fs_event(
+            &EventKind::Remove(RemoveKind::File),
+            &[PathBuf::from(
+                r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Git\Git Bash.lnk",
+            )],
+        )
+        .expect("nested Start Menu .lnk remove");
+        assert_eq!(nested_lnk.app_name, "Git Bash");
+        assert_eq!(
+            nested_lnk.trigger_kind,
+            SentinelTriggerKind::DesktopEntryRemoved
+        );
+
+        let dotted_local_prog = classify_sentinel_fs_event(
+            &EventKind::Remove(RemoveKind::Folder),
+            &[PathBuf::from(
+                r"C:\Users\alice\AppData\Local\Programs\Python3.12",
+            )],
+        )
+        .expect("dotted Local\\Programs folder remove");
+        assert_eq!(dotted_local_prog.app_name, "Python3.12");
+        assert_eq!(
+            dotted_local_prog.trigger_kind,
+            SentinelTriggerKind::AppRemoved
+        );
+
+        // Internal subfolder inside Local\Programs\<App> must NOT fire AppRemoved.
+        assert!(
+            classify_sentinel_fs_event(
+                &EventKind::Remove(RemoveKind::Folder),
+                &[PathBuf::from(
+                    r"C:\Users\alice\AppData\Local\Programs\VSCode\resources\app"
+                )],
+            )
+            .is_none()
+        );
+
+        // Watch modes: Trash and Local\Programs are NonRecursive; install/launcher roots are Recursive.
+        assert_eq!(
+            watch_mode_for_dir(Path::new("/Applications")),
+            RecursiveMode::Recursive
+        );
+        assert_eq!(
+            watch_mode_for_dir(Path::new("/Users/alice/.Trash")),
+            RecursiveMode::NonRecursive
+        );
+        assert_eq!(
+            watch_mode_for_dir(Path::new(r"C:\Users\alice\AppData\Local\Programs")),
+            RecursiveMode::NonRecursive
+        );
+        assert_eq!(
+            watch_mode_for_dir(Path::new(
+                r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs"
+            )),
+            RecursiveMode::Recursive
+        );
     }
 }

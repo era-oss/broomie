@@ -1082,3 +1082,19 @@ fn wave2_disk_backed_rules_emit_complete_four_part_summaries() {
         assert!(rec.summary.rollback_note.is_some());
     }
 }
+
+#[test]
+fn unescape_proc_mounts_handles_utf8_and_non_octal_backslashes_without_panicking() {
+    let proc_mounts = "\
+/dev/sda1 /mnt/caf\\303\\251\\040dir btrfs rw,relatime 0 0
+/dev/sdb1 /mnt/\\über_mount btrfs rw,relatime 0 0
+/dev/sdc1 /mnt/tail\\777_octal btrfs rw,relatime 0 0
+/dev/sdd1 /mnt/short\\ btrfs rw,relatime 0 0
+";
+    let missing = parse_btrfs_mounts_missing_discard(proc_mounts);
+    assert_eq!(missing.len(), 4);
+    assert_eq!(missing[0].mount_point, "/mnt/café dir");
+    assert_eq!(missing[1].mount_point, "/mnt/\\über_mount");
+    assert_eq!(missing[2].mount_point, "/mnt/tail\\777_octal");
+    assert_eq!(missing[3].mount_point, "/mnt/short\\");
+}

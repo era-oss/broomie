@@ -29,27 +29,55 @@ pub struct AuditRecord {
     pub error_msg: Option<String>,
 }
 
-pub(crate) fn insert_audit(conn: &Connection, record: &AuditRecord) -> Result<i64, StorageError> {
-    let ts_ms = record.timestamp.timestamp_millis();
-    let size_i64 = i64::try_from(record.size_bytes).unwrap_or(i64::MAX);
-    conn.execute(
-        "INSERT INTO audit_logs (
+const INSERT_AUDIT_SQL: &str = "INSERT INTO audit_logs (
             session_id, timestamp_ms, cleaner_id, path, size_bytes,
             deletion_mode, risk_level, outcome, error_msg
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            record.session_id,
-            ts_ms,
-            record.cleaner_id,
-            record.path,
-            size_i64,
-            record.deletion_mode,
-            record.risk_level,
-            record.outcome,
-            record.error_msg,
-        ],
-    )?;
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+
+pub(crate) fn insert_audit(conn: &Connection, record: &AuditRecord) -> Result<i64, StorageError> {
+    let mut stmt = conn.prepare_cached(INSERT_AUDIT_SQL)?;
+    execute_insert_audit(&mut stmt, record)?;
     Ok(conn.last_insert_rowid())
+}
+
+pub(crate) fn insert_audits_batch(
+    conn: &mut Connection,
+    records: &[AuditRecord],
+) -> Result<Vec<i64>, StorageError> {
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tx = conn.transaction()?;
+    let mut ids = Vec::with_capacity(records.len());
+    {
+        let mut stmt = tx.prepare_cached(INSERT_AUDIT_SQL)?;
+        for record in records {
+            execute_insert_audit(&mut stmt, record)?;
+            ids.push(tx.last_insert_rowid());
+        }
+    }
+    tx.commit()?;
+    Ok(ids)
+}
+
+fn execute_insert_audit(
+    stmt: &mut rusqlite::CachedStatement<'_>,
+    record: &AuditRecord,
+) -> Result<(), StorageError> {
+    let ts_ms = record.timestamp.timestamp_millis();
+    let size_i64 = i64::try_from(record.size_bytes).unwrap_or(i64::MAX);
+    stmt.execute(params![
+        record.session_id,
+        ts_ms,
+        record.cleaner_id,
+        record.path,
+        size_i64,
+        record.deletion_mode,
+        record.risk_level,
+        record.outcome,
+        record.error_msg,
+    ])?;
+    Ok(())
 }
 
 pub(crate) fn query_audit_logs(
@@ -57,7 +85,7 @@ pub(crate) fn query_audit_logs(
     limit: usize,
 ) -> Result<Vec<AuditRecord>, StorageError> {
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, session_id, timestamp_ms, cleaner_id, path, size_bytes,
                 deletion_mode, risk_level, outcome, error_msg
          FROM audit_logs

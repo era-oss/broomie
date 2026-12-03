@@ -193,6 +193,11 @@ impl FreeExtentMap {
             if ext.length == 0 {
                 continue;
             }
+            if ext.is_sparse() {
+                total = total.saturating_add(ext.length);
+                free_total = free_total.saturating_add(ext.length);
+                continue;
+            }
             total = total.saturating_add(ext.length);
             let ext_end = ext.offset.saturating_add(ext.length);
 
@@ -280,19 +285,26 @@ pub fn detect_filesystem(reader: &dyn ReadAt) -> Result<FilesystemKind, Recovery
             // Fallback FAT cluster-count classification per Microsoft FAT32 spec.
             let root_entries = u16::from_le_bytes([head[17], head[18]]);
             let root_dir_sectors =
-                ((u32::from(root_entries) * 32) + u32::from(bps) - 1) / u32::from(bps);
-            let reserved = u32::from(u16::from_le_bytes([head[14], head[15]]));
-            let num_fats = u32::from(head[16]);
+                ((u64::from(root_entries) * 32) + u64::from(bps) - 1) / u64::from(bps);
+            let reserved = u64::from(u16::from_le_bytes([head[14], head[15]]));
+            let num_fats = u64::from(head[16]);
             let fsz = if fat_sz_16 != 0 {
-                u32::from(fat_sz_16)
+                u64::from(fat_sz_16)
             } else {
-                fat_sz_32
+                u64::from(fat_sz_32)
             };
-            let tot_16 = u32::from(u16::from_le_bytes([head[19], head[20]]));
+            let tot_16 = u16::from_le_bytes([head[19], head[20]]);
             let tot_32 = u32::from_le_bytes([head[32], head[33], head[34], head[35]]);
-            let total_sec = if tot_16 != 0 { tot_16 } else { tot_32 };
-            let data_sec = total_sec.saturating_sub(reserved + num_fats * fsz + root_dir_sectors);
-            let clusters = data_sec / u32::from(spc.max(1));
+            let total_sec = if tot_16 != 0 {
+                u64::from(tot_16)
+            } else {
+                u64::from(tot_32)
+            };
+            let overhead = reserved
+                .saturating_add(num_fats.saturating_mul(fsz))
+                .saturating_add(root_dir_sectors);
+            let data_sec = total_sec.saturating_sub(overhead);
+            let clusters = data_sec / u64::from(spc.max(1));
             if clusters < 4085 {
                 return Ok(FilesystemKind::Fat12);
             }
@@ -376,7 +388,7 @@ pub fn compute_recoverability(
     }
 
     // 100% of extents are in free clusters; sample up to 4 KiB to detect zero-filled SSD TRIM.
-    if let Some(first) = extents.first() {
+    if let Some(first) = extents.iter().find(|e| !e.is_sparse()) {
         let sample_len = usize::try_from(first.length.min(4096)).unwrap_or(4096);
         let mut sample = vec![0u8; sample_len];
         if let Ok(n) = reader.read_exact_or_eof(first.offset, &mut sample)

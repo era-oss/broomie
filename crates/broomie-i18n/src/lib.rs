@@ -452,6 +452,8 @@ i18n_entries! {
     "palette.ui_help" => { en: "Toggle Help Overlay", vi: "Bật/Tắt bảng hướng dẫn" },
     "palette.sentinel_toggle" => { en: "Toggle Sentinel Watcher (Opt-In)", vi: "Bật/Tắt Giám sát Sentinel (Tùy chọn)" },
     "palette.autostart_toggle" => { en: "Toggle Start with System", vi: "Bật/Tắt Khởi động cùng hệ thống" },
+    "palette.cycle_theme" => { en: "Cycle Color Theme", vi: "Đổi giao diện màu" },
+    "palette.toggle_lang" => { en: "Toggle Language (EN / VI)", vi: "Đổi ngôn ngữ (EN / VI)" },
     "help.sec_nav" => { en: "Global Navigation & Chrome", vi: "Điều hướng & Giao diện" },
     "help.nav_tabs" => { en: "  1 - 9            Switch directly between all 9 tabs (9: Logs)", vi: "  1 - 9            Chuyển nhanh giữa 9 tab (9: Nhật ký)" },
     "help.nav_cycle" => { en: "  Tab / Shift+Tab  Next / Previous tab", vi: "  Tab / Shift+Tab  Tab tiếp theo / Tab trước" },

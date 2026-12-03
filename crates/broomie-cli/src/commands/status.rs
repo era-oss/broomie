@@ -16,9 +16,10 @@ use broomie_core::{
 };
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use crate::cli::{OutdatedArgs, StatusArgs, UpdateArgs};
-use crate::commands::{ConfirmPolicy, run_command};
+use crate::commands::{ConfirmPolicy, CtrlCGuard, run_command, run_command_core_with_cancel};
 use crate::output::{format_bytes, truncate, write_json};
 
 const MIN_WATCH_INTERVAL_SECS: u64 = 1;
@@ -47,7 +48,9 @@ pub async fn run_status(
         .clamp(MIN_WATCH_INTERVAL_SECS, MAX_WATCH_INTERVAL_SECS);
 
     if !args.watch {
-        let status = sample_status_once(backend).await?;
+        let cancel = CancellationToken::new();
+        let _ctrl_c = CtrlCGuard::spawn(&cancel);
+        let status = sample_status_once_with_cancel(backend, &cancel).await?;
         if args.json {
             return write_json(out, &status);
         }
@@ -58,10 +61,22 @@ pub async fn run_status(
         return Ok(());
     }
 
+    let cancel = CancellationToken::new();
+    let _ctrl_c = CtrlCGuard::spawn(&cancel);
     let mut tick: usize = 0;
     loop {
+        if cancel.is_cancelled() {
+            break;
+        }
         tick += 1;
-        let status = sample_status_once(backend).await?;
+        let status = match sample_status_once_with_cancel(backend, &cancel).await {
+            Ok(status) => status,
+            Err(err) if cancel.is_cancelled() => {
+                tracing::debug!(%err, "status watch interrupted by cancellation");
+                break;
+            }
+            Err(err) => return Err(err),
+        };
 
         if args.json {
             let line = serde_json::to_string(&status).into_diagnostic()?;
@@ -78,26 +93,40 @@ pub async fn run_status(
         if args.count.is_some_and(|max| tick >= max) {
             break;
         }
-        tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
+        }
     }
 
     Ok(())
 }
 
-async fn sample_status_once(backend: &Arc<dyn CoreBackend>) -> miette::Result<StatusOutput> {
+async fn sample_status_once_with_cancel(
+    backend: &Arc<dyn CoreBackend>,
+    cancel: &CancellationToken,
+) -> miette::Result<StatusOutput> {
     let (res_events, hw_events, agent_events, net_events) = tokio::join!(
-        run_command(backend, CoreCommand::SampleResources),
-        run_command(backend, CoreCommand::SampleHardwareHealth),
-        run_command(backend, CoreCommand::ScanAgents),
-        run_command(
+        run_command_core_with_cancel(backend, CoreCommand::SampleResources, cancel.clone(), false),
+        run_command_core_with_cancel(
+            backend,
+            CoreCommand::SampleHardwareHealth,
+            cancel.clone(),
+            false
+        ),
+        run_command_core_with_cancel(backend, CoreCommand::ScanAgents, cancel.clone(), false),
+        run_command_core_with_cancel(
             backend,
             CoreCommand::SampleProcessNetwork {
                 top: STATUS_NETWORK_TOP_N,
-            }
+            },
+            cancel.clone(),
+            false
         ),
     );
 
-    let resources = res_events?
+    let resources = res_events
+        .map_err(miette::Report::new)?
         .into_iter()
         .find_map(|ev| match ev {
             CoreEvent::ResourceTick(snap) => Some(snap),
@@ -130,7 +159,8 @@ async fn sample_status_once(backend: &Arc<dyn CoreBackend>) -> miette::Result<St
         }
     };
 
-    let agents = agent_events?
+    let agents = agent_events
+        .map_err(miette::Report::new)?
         .into_iter()
         .find_map(|ev| match ev {
             CoreEvent::AgentTick(snap) => Some(snap),

@@ -37,7 +37,7 @@ pub fn render<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let lang = state.config.lang;
+    let lang = state.active_lang();
     let draft = &state.settings_draft;
 
     let mut action_row = row()
@@ -543,11 +543,7 @@ pub fn render<S: GuiHost>(
         tr(lang, "gui.dash.autostart_gui"),
         tr(lang, "gui.dash.autostart_sentinel"),
     ];
-    let current_as_mode = state
-        .auto_start_status
-        .as_ref()
-        .map(|s| s.mode)
-        .unwrap_or(state.selected_autostart_mode);
+    let current_as_mode = state.selected_autostart_mode;
     let as_mode_idx = autostart_modes.iter().position(|&m| m == current_as_mode);
 
     let mut autostart_box = col()

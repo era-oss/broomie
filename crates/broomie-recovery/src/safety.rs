@@ -304,11 +304,43 @@ fn check_against_forbidden(path: &Path, forbidden: &[PathBuf]) -> Result<(), Rec
     Ok(())
 }
 
+/// Case-insensitive Windows path prefix check that normalizes `\\?\` and `\\?\UNC\` verbatim
+/// prefixes as well as forward/backslash separators.
+#[must_use]
+pub fn windows_path_starts_with_ci(path: &str, prefix: &str) -> bool {
+    let path_comps = windows_path_components_ci(path);
+    let prefix_comps = windows_path_components_ci(prefix);
+    !prefix_comps.is_empty() && path_comps.starts_with(&prefix_comps)
+}
+
+fn windows_path_components_ci(raw: &str) -> Vec<String> {
+    let unified = raw.replace('/', "\\");
+    let (is_unc, rest) = if unified.len() >= 8 && unified[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        (true, &unified[8..])
+    } else if let Some(after) = unified.strip_prefix(r"\\?\") {
+        (false, after)
+    } else if let Some(after) = unified.strip_prefix(r"\\") {
+        (true, after)
+    } else {
+        (false, unified.as_str())
+    };
+
+    let mut out = Vec::new();
+    if is_unc {
+        out.push("unc:".to_string());
+    }
+    for seg in rest.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        out.push(seg.to_ascii_lowercase());
+    }
+    out
+}
+
 #[cfg(windows)]
 fn path_starts_with(path: &Path, prefix: &Path) -> bool {
-    let p_str = path.to_string_lossy().to_ascii_lowercase();
-    let pref_str = prefix.to_string_lossy().to_ascii_lowercase();
-    Path::new(&p_str).starts_with(Path::new(&pref_str))
+    windows_path_starts_with_ci(&path.to_string_lossy(), &prefix.to_string_lossy())
 }
 
 #[cfg(not(windows))]

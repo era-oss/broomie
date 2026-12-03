@@ -339,14 +339,65 @@ fn is_virtual_disk(disk: &DiskStats) -> bool {
 
     let name_lower = disk.name.to_ascii_lowercase();
     const VIRTUAL_NAMES: &[&str] = &[
-        "tmpfs", "devtmpfs", "udev", "efivarfs", "overlay", "squashfs", "none", "proc", "sysfs",
-        "cgroup", "cgroup2",
+        "tmpfs",
+        "devtmpfs",
+        "udev",
+        "efivarfs",
+        "overlay",
+        "overlayfs",
+        "fuse-overlayfs",
+        "fuseoverlayfs",
+        "squashfs",
+        "squashfuse",
+        "fuse.squashfuse",
+        "fuse",
+        "fusectl",
+        "gvfsd-fuse",
+        "portal",
+        "revokefs-fuse",
+        "appimaged",
+        "erofs",
+        "cramfs",
+        "romfs",
+        "iso9660",
+        "udf",
+        "cdfs",
+        "ramfs",
+        "zram",
+        "autofs",
+        "binfmt_misc",
+        "debugfs",
+        "tracefs",
+        "securityfs",
+        "pstore",
+        "configfs",
+        "hugetlbfs",
+        "mqueue",
+        "nsfs",
+        "rpc_pipefs",
+        "nfsd",
+        "bpf",
+        "none",
+        "proc",
+        "sysfs",
+        "cgroup",
+        "cgroup2",
     ];
-    if VIRTUAL_NAMES.contains(&name_lower.as_str()) || name_lower.starts_with("/dev/loop") {
+    if VIRTUAL_NAMES.contains(&name_lower.as_str())
+        || name_lower.starts_with("/dev/loop")
+        || name_lower.starts_with("fuse.")
+        || name_lower.ends_with(".appimage")
+        || name_lower.ends_with(".iso")
+        || name_lower.ends_with(".squashfs")
+    {
         return true;
     }
 
-    let mount_lower = disk.mount_point.to_string_lossy().to_ascii_lowercase();
+    let mount_lower = disk
+        .mount_point
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     const VIRTUAL_MOUNT_PREFIXES: &[&str] = &[
         "/proc/",
         "/sys/",
@@ -354,10 +405,27 @@ fn is_virtual_disk(disk: &DiskStats) -> bool {
         "/snap/",
         "/run/user/",
         "/run/snapd/",
+        "/run/flatpak/",
+        "/run/docker/",
+        "/run/host/",
+        "/run/credentials/",
+        "/var/lib/snapd/",
+        "/var/lib/docker/overlay",
+        "/var/lib/containers/storage/overlay",
+        "/system/volumes/vm",
+        "/system/volumes/preboot",
+        "/system/volumes/update",
+        "/system/volumes/xarts",
+        "/system/volumes/iscpreboot",
+        "/system/volumes/hardware",
+        "/library/developer/coresimulator/volumes/",
     ];
+    let has_appimage_mount_segment = mount_lower.split('/').any(|seg| seg.starts_with(".mount_"));
     mount_lower == "/proc"
         || mount_lower == "/sys"
         || mount_lower == "/dev"
+        || mount_lower == "/snap"
+        || has_appimage_mount_segment
         || VIRTUAL_MOUNT_PREFIXES
             .iter()
             .any(|prefix| mount_lower.starts_with(prefix))

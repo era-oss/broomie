@@ -3,6 +3,15 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const LAYER_0_1_WORKSPACE_CRATES: &[&str] = &[
+    "broomie-platform",
+    "broomie-storage",
+    "broomie-cleaners",
+    "broomie-analyzer",
+    "broomie-monitor",
+    "broomie-recovery",
+];
+
 fn main() {
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string()));
@@ -22,7 +31,30 @@ fn main() {
     }
 
     let src_dir = manifest_dir.join("src");
-    collect_dir_sorted(&manifest_dir, &src_dir, &mut files);
+    collect_dir_sorted(&manifest_dir, &src_dir, "", "", false, &mut files);
+
+    if let Some(crates_root) = manifest_dir.parent() {
+        for crate_name in LAYER_0_1_WORKSPACE_CRATES {
+            let crate_dir = crates_root.join(crate_name);
+            let cargo_toml = crate_dir.join("Cargo.toml");
+            println!("cargo:rerun-if-changed=../{crate_name}/Cargo.toml");
+            if let Ok(bytes) = fs::read(&cargo_toml) {
+                files.insert(format!("{crate_name}/Cargo.toml"), bytes);
+            }
+            let dep_src = crate_dir.join("src");
+            if dep_src.is_dir() {
+                println!("cargo:rerun-if-changed=../{crate_name}/src");
+                collect_dir_sorted(
+                    &crate_dir,
+                    &dep_src,
+                    &format!("{crate_name}/"),
+                    &format!("../{crate_name}/"),
+                    true,
+                    &mut files,
+                );
+            }
+        }
+    }
 
     let proto_version = files
         .get("src/daemon/protocol.rs")
@@ -50,7 +82,14 @@ fn main() {
     println!("cargo:rustc-env=BROOMIE_CORE_BUILD_FINGERPRINT={fingerprint}");
 }
 
-fn collect_dir_sorted(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+fn collect_dir_sorted(
+    root: &Path,
+    dir: &Path,
+    key_prefix: &str,
+    rerun_prefix: &str,
+    rs_only: bool,
+    out: &mut BTreeMap<String, Vec<u8>>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -60,13 +99,17 @@ fn collect_dir_sorted(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8
     for path in paths {
         if let Ok(rel) = path.strip_prefix(root) {
             let rel_slash = rel.to_string_lossy().replace('\\', "/");
-            println!("cargo:rerun-if-changed={rel_slash}");
             if path.is_dir() {
-                collect_dir_sorted(root, &path, out);
-            } else if path.is_file()
-                && let Ok(bytes) = fs::read(&path)
-            {
-                out.insert(rel_slash, bytes);
+                println!("cargo:rerun-if-changed={rerun_prefix}{rel_slash}");
+                collect_dir_sorted(root, &path, key_prefix, rerun_prefix, rs_only, out);
+            } else if path.is_file() {
+                let include = !rs_only || path.extension().and_then(|e| e.to_str()) == Some("rs");
+                if include {
+                    println!("cargo:rerun-if-changed={rerun_prefix}{rel_slash}");
+                    if let Ok(bytes) = fs::read(&path) {
+                        out.insert(format!("{key_prefix}{rel_slash}"), bytes);
+                    }
+                }
             }
         }
     }

@@ -63,6 +63,7 @@ pub struct SourceFile {
     file: File,
     size_bytes: u64,
     sector_size: u32,
+    is_raw_device: bool,
 }
 
 impl SourceFile {
@@ -73,9 +74,27 @@ impl SourceFile {
         let mut size_bytes = meta.len();
 
         #[cfg(unix)]
-        {
+        let is_raw_device = {
             use std::os::unix::fs::FileTypeExt;
-            if meta.file_type().is_block_device() || size_bytes == 0 {
+            let ft = meta.file_type();
+            ft.is_block_device() || ft.is_char_device()
+        };
+
+        #[cfg(windows)]
+        let is_raw_device = {
+            let p_str = path.to_string_lossy();
+            !meta.is_file()
+                || p_str.starts_with(r"\\.\")
+                || p_str.starts_with(r"\\?\GLOBALROOT\")
+                || p_str.starts_with(r"\\?\Volume")
+        };
+
+        #[cfg(not(any(unix, windows)))]
+        let is_raw_device = false;
+
+        #[cfg(unix)]
+        {
+            if is_raw_device || size_bytes == 0 {
                 let mut cloned = file.try_clone()?;
                 if let Ok(end) = cloned.seek(SeekFrom::End(0))
                     && end > 0
@@ -87,8 +106,8 @@ impl SourceFile {
 
         #[cfg(target_os = "linux")]
         let sector_size = {
-            use std::os::unix::fs::{FileTypeExt, MetadataExt};
-            if meta.file_type().is_block_device() || size_bytes == 0 {
+            use std::os::unix::fs::MetadataExt;
+            if is_raw_device || size_bytes == 0 {
                 let rdev = meta.rdev();
                 let maj = nix::sys::stat::major(rdev);
                 let min = nix::sys::stat::minor(rdev);
@@ -99,18 +118,14 @@ impl SourceFile {
                 {
                     size_bytes = sectors.saturating_mul(512);
                 }
-                std::fs::read_to_string(sys_base.join("queue/logical_block_size"))
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                    .filter(|&bs| bs >= 512)
-                    .map_or(512, |bs| bs.min(MAX_SECTOR_SIZE))
+                detect_linux_sector_size(&sys_base)
             } else {
                 512
             }
         };
 
         #[cfg(windows)]
-        {
+        let sector_size = {
             if size_bytes == 0 {
                 let mut cloned = file.try_clone()?;
                 if let Ok(end) = cloned.seek(SeekFrom::End(0))
@@ -119,15 +134,21 @@ impl SourceFile {
                     size_bytes = end;
                 }
             }
-        }
+            if is_raw_device {
+                detect_windows_sector_size(&file).unwrap_or(512)
+            } else {
+                512
+            }
+        };
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let sector_size = 512u32;
 
         Ok(Self {
             file,
             size_bytes,
             sector_size,
+            is_raw_device,
         })
     }
 
@@ -138,24 +159,144 @@ impl SourceFile {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn detect_linux_sector_size(sys_base: &Path) -> u32 {
+    fn read_lbs(dir: &Path) -> Option<u32> {
+        std::fs::read_to_string(dir.join("queue/logical_block_size"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&bs| bs >= 512 && bs.is_power_of_two())
+            .map(|bs| bs.min(MAX_SECTOR_SIZE))
+    }
+
+    if let Some(bs) = read_lbs(sys_base) {
+        return bs;
+    }
+    if let Ok(canon) = std::fs::canonicalize(sys_base) {
+        if let Some(bs) = read_lbs(&canon) {
+            return bs;
+        }
+        // Partitions (e.g. `/sys/devices/.../nvme0n1/nvme0n1p1`) inherit queue geometry from parent disk.
+        if let Some(parent) = canon.parent()
+            && let Some(bs) = read_lbs(parent)
+        {
+            return bs;
+        }
+        // Device-mapper / RAID targets expose underlying devices under `slaves/`.
+        if let Ok(slaves) = std::fs::read_dir(canon.join("slaves")) {
+            let mut max_lbs = None;
+            for ent in slaves.flatten() {
+                let sp = ent.path();
+                let lbs = read_lbs(&sp).or_else(|| {
+                    std::fs::canonicalize(&sp)
+                        .ok()
+                        .and_then(|c| read_lbs(&c).or_else(|| c.parent().and_then(read_lbs)))
+                });
+                if let Some(bs) = lbs {
+                    max_lbs = Some(max_lbs.map_or(bs, |m: u32| m.max(bs)));
+                }
+            }
+            if let Some(bs) = max_lbs {
+                return bs;
+            }
+        }
+    }
+    512
+}
+
+#[cfg(windows)]
+fn detect_windows_sector_size(file: &File) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{DISK_GEOMETRY, IOCTL_DISK_GET_DRIVE_GEOMETRY};
+
+    let mut geom: DISK_GEOMETRY = unsafe { std::mem::zeroed() };
+    let mut bytes_ret = 0u32;
+    // SAFETY: `file` is a valid open handle and `geom` is a properly sized `DISK_GEOMETRY` out struct.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle() as _,
+            IOCTL_DISK_GET_DRIVE_GEOMETRY,
+            std::ptr::null(),
+            0,
+            std::ptr::addr_of_mut!(geom).cast(),
+            u32::try_from(std::mem::size_of::<DISK_GEOMETRY>()).unwrap_or(0),
+            &mut bytes_ret,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 && geom.BytesPerSector >= 512 && geom.BytesPerSector.is_power_of_two() {
+        Some(geom.BytesPerSector.min(MAX_SECTOR_SIZE))
+    } else {
+        None
+    }
+}
+
+/// Performs a sector-aligned read via a bounce buffer when `offset` or `buf.len()` is not aligned
+/// to `sector_size` (required by raw block/char device nodes on Windows/macOS/Linux).
+pub fn read_at_sector_aligned<F>(
+    sector_size: u32,
+    total_bytes: u64,
+    offset: u64,
+    buf: &mut [u8],
+    mut raw_read: F,
+) -> std::io::Result<usize>
+where
+    F: FnMut(u64, &mut [u8]) -> std::io::Result<usize>,
+{
+    if offset >= total_bytes || buf.is_empty() {
+        return Ok(0);
+    }
+    let max_len =
+        usize::try_from((total_bytes - offset).min(buf.len() as u64)).unwrap_or(buf.len());
+    let sec = u64::from(sector_size.max(512));
+    if offset.is_multiple_of(sec) && (max_len as u64).is_multiple_of(sec) {
+        return raw_read(offset, &mut buf[..max_len]);
+    }
+
+    const MAX_BOUNCE_BYTES: u64 = 1024 * 1024;
+    let aligned_start = (offset / sec) * sec;
+    let head_skip = usize::try_from(offset - aligned_start).unwrap_or(0);
+    let req_end = offset.saturating_add(max_len as u64);
+    let aligned_end = req_end.div_ceil(sec).saturating_mul(sec);
+    let raw_span = aligned_end.saturating_sub(aligned_start);
+    let max_chunk = (MAX_BOUNCE_BYTES / sec).max(1).saturating_mul(sec);
+    let bounce_len = usize::try_from(raw_span.min(max_chunk)).unwrap_or(max_chunk as usize);
+
+    let mut bounce = vec![0u8; bounce_len];
+    let got = raw_read(aligned_start, &mut bounce)?;
+    if got <= head_skip {
+        return Ok(0);
+    }
+    let copy_n = (got - head_skip).min(max_len);
+    buf[..copy_n].copy_from_slice(&bounce[head_skip..head_skip + copy_n]);
+    Ok(copy_n)
+}
+
 impl ReadAt for SourceFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
         if offset >= self.size_bytes || buf.is_empty() {
             return Ok(0);
         }
-        let max_len =
-            usize::try_from((self.size_bytes - offset).min(buf.len() as u64)).unwrap_or(buf.len());
-        let slice = &mut buf[..max_len];
+        let raw_read = |off: u64, slice: &mut [u8]| -> std::io::Result<usize> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileExt;
+                self.file.read_at(slice, off)
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileExt;
+                self.file.seek_read(slice, off)
+            }
+        };
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            self.file.read_at(slice, offset)
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::FileExt;
-            self.file.seek_read(slice, offset)
+        if self.is_raw_device {
+            read_at_sector_aligned(self.sector_size, self.size_bytes, offset, buf, raw_read)
+        } else {
+            let max_len = usize::try_from((self.size_bytes - offset).min(buf.len() as u64))
+                .unwrap_or(buf.len());
+            raw_read(offset, &mut buf[..max_len])
         }
     }
 
@@ -768,6 +909,10 @@ pub fn read_extents_with_cap(
         let to_read = usize::try_from(ext.length.min(remaining as u64)).unwrap_or(remaining);
         let start_len = out.len();
         out.resize(start_len + to_read, 0);
+        if ext.is_sparse() {
+            remaining = remaining.saturating_sub(to_read);
+            continue;
+        }
         let got = source.read_exact_or_eof(ext.offset, &mut out[start_len..start_len + to_read])?;
         out.truncate(start_len + got);
         remaining = remaining.saturating_sub(got);
@@ -789,10 +934,23 @@ pub fn stream_extents_to_writer(
     let mut remaining = total_size;
     let mut written = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
+    static ZEROS: [u8; 64 * 1024] = [0u8; 64 * 1024];
 
     for ext in extents {
         if remaining == 0 {
             break;
+        }
+        if ext.is_sparse() {
+            let mut sparse_rem = ext.length.min(remaining);
+            while sparse_rem > 0 {
+                let step =
+                    usize::try_from(sparse_rem.min(ZEROS.len() as u64)).unwrap_or(ZEROS.len());
+                writer.write_all(&ZEROS[..step])?;
+                sparse_rem = sparse_rem.saturating_sub(step as u64);
+                remaining = remaining.saturating_sub(step as u64);
+                written = written.saturating_add(step as u64);
+            }
+            continue;
         }
         let mut off = ext.offset;
         let mut ext_rem = ext.length.min(remaining);

@@ -99,6 +99,19 @@ jobs:
         run: |
           irm "https://github.com/axodotdev/cargo-dist/releases/download/v${env:CARGO_DIST_VERSION}/cargo-dist-installer.ps1" | iex
           Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.cargo\bin"
+      - name: Pre-build and sign Windows binaries (if configured)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+        run: |
+          cargo build --locked --profile dist --target ${{ matrix.target }} -p broomie-cli -p broomie-gui
+          ./scripts/release/sign-windows.ps1 `
+            -DistribDir "target/distrib" `
+            -BinaryDir "target/${{ matrix.target }}/dist" `
+            -Target "${{ matrix.target }}" `
+            -SignBinariesOnly
       - name: Build artifacts
         run: dist build --artifacts=local --target=${{ matrix.target }} --tag=${{ needs.plan.outputs.tag }}
       - name: Package macOS DMG bundle
@@ -214,7 +227,11 @@ jobs:
           WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
         run: |
-          ./scripts/release/sign-windows.ps1 -DistribDir "target/distrib" -Target "${{ matrix.target }}"
+          ./scripts/release/sign-windows.ps1 `
+            -DistribDir "target/distrib" `
+            -BinaryDir "target/${{ matrix.target }}/dist" `
+            -Target "${{ matrix.target }}" `
+            -Version "${{ needs.plan.outputs.tag }}"
       - uses: actions/upload-artifact@v7
         with:
           name: artifacts-${{ matrix.target }}

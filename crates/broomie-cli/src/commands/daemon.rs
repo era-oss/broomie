@@ -1,4 +1,6 @@
 use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use broomie_core::daemon::client::connect_or_spawn_with_spawner;
@@ -16,6 +18,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{DaemonArgs, DaemonSubcommand};
+use crate::commands::CtrlCGuard;
 use crate::output::{format_age_secs, format_bytes, write_json};
 
 const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -150,13 +153,71 @@ pub(crate) async fn submit_detached_job(
 
 /// Dispatches `broomie daemon <run|start|stop|status|jobs|attach|cancel|schema>`.
 pub async fn run_daemon_command(args: DaemonArgs, out: &mut dyn Write) -> miette::Result<()> {
-    run_daemon_command_with_options(args, true, out).await
+    let mut stderr = std::io::stderr();
+    run_daemon_command_with_io(args, true, out, &mut stderr).await
 }
 
+#[allow(dead_code)]
 pub(crate) async fn run_daemon_command_with_options(
     args: DaemonArgs,
     listen_ctrl_c: bool,
     out: &mut dyn Write,
+) -> miette::Result<()> {
+    let mut stderr = std::io::stderr();
+    run_daemon_command_with_io(args, listen_ctrl_c, out, &mut stderr).await
+}
+
+pub(crate) fn daemon_start_flag_mismatch_warnings(
+    idle_timeout: Option<u64>,
+    no_idle_exit: bool,
+    embed_sentinel: bool,
+    status: &DaemonStatusInfo,
+) -> Vec<String> {
+    let mut mismatches = Vec::new();
+
+    if no_idle_exit && !status.persistent {
+        let running_idle = status
+            .idle_timeout_secs
+            .map(|s| format!("{s}s"))
+            .unwrap_or_else(|| "disabled".to_string());
+        mismatches.push(format!(
+            "--no-idle-exit requested, but running daemon has idle timeout {running_idle}"
+        ));
+    } else if let Some(req_secs) = idle_timeout {
+        let expected = if req_secs == 0 { None } else { Some(req_secs) };
+        if status.idle_timeout_secs != expected {
+            let requested_desc = expected
+                .map(|s| format!("{s}s"))
+                .unwrap_or_else(|| "disabled (persistent)".to_string());
+            let running_desc = if status.persistent {
+                "persistent (no idle exit)".to_string()
+            } else {
+                status
+                    .idle_timeout_secs
+                    .map(|s| format!("{s}s"))
+                    .unwrap_or_else(|| "disabled".to_string())
+            };
+            mismatches.push(format!(
+                "--idle-timeout {req_secs} ({requested_desc}) requested, but running daemon is {running_desc}"
+            ));
+        }
+    }
+
+    if embed_sentinel && !status.sentinel_embedded {
+        mismatches.push(
+            "--embed-sentinel requested, but running daemon does not have sentinel embedded"
+                .to_string(),
+        );
+    }
+
+    mismatches
+}
+
+pub(crate) async fn run_daemon_command_with_io(
+    args: DaemonArgs,
+    listen_ctrl_c: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
         DaemonSubcommand::Schema { json: _ } => {
@@ -197,13 +258,35 @@ pub(crate) async fn run_daemon_command_with_options(
                 spawn_exe: Some(exe.clone()),
                 connect_timeout: DAEMON_CONNECT_TIMEOUT,
             };
+            let spawned = Arc::new(AtomicBool::new(false));
+            let spawned_flag = Arc::clone(&spawned);
             let client = connect_or_spawn_with_spawner(client_cfg, build_id(), move |ep| {
+                spawned_flag.store(true, Ordering::Release);
                 spawn_detached_daemon(&exe, ep, idle_timeout_secs, embed_sentinel)
             })
             .await
             .into_diagnostic()?;
 
             let status = client.daemon_status().await.into_diagnostic()?;
+            if !spawned.load(Ordering::Acquire) {
+                let mismatches = daemon_start_flag_mismatch_warnings(
+                    idle_timeout,
+                    no_idle_exit,
+                    embed_sentinel,
+                    &status,
+                );
+                if !mismatches.is_empty()
+                    && let Err(write_err) = writeln!(
+                        err,
+                        "Warning: connected to already-running daemon (pid {}); requested flags differ and were not applied: {}. Restart the daemon (`broomie daemon stop && broomie daemon start ...`) to apply new flags.",
+                        status.pid,
+                        mismatches.join("; ")
+                    )
+                    .and_then(|()| err.flush())
+                {
+                    tracing::debug!(%write_err, "failed to write daemon start flag mismatch warning");
+                }
+            }
             if json {
                 return write_json(out, &status);
             }
@@ -352,16 +435,7 @@ async fn attach_job_with_token(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     let (tx, mut rx) = mpsc::channel::<CoreEvent>(128);
-    let ctrl_c_handle = if listen_ctrl_c {
-        let ctrl_c_cancel = cancel.clone();
-        Some(tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                ctrl_c_cancel.cancel();
-            }
-        }))
-    } else {
-        None
-    };
+    let _ctrl_c = listen_ctrl_c.then(|| CtrlCGuard::spawn(&cancel));
 
     if !json {
         writeln!(
@@ -376,18 +450,17 @@ async fn attach_job_with_token(
     let drain_fut = async {
         let mut events = Vec::new();
         while let Some(ev) = rx.recv().await {
-            if !json {
+            if json {
+                events.push(ev);
+            } else {
                 write_attach_event_human(out, &ev)?;
             }
-            events.push(ev);
         }
         Ok::<Vec<CoreEvent>, miette::Report>(events)
     };
 
     let (attach_res, drain_res) = tokio::join!(attach_fut, drain_fut);
-    if let Some(handle) = ctrl_c_handle {
-        handle.abort();
-    }
+    drop(_ctrl_c);
     let collected = drain_res?;
 
     match attach_res {
@@ -766,5 +839,62 @@ mod tests {
         shutdown.cancel();
         drop(client);
         drop(server_task.await);
+    }
+
+    #[test]
+    fn daemon_start_flag_mismatch_warnings_detect_differing_flags() {
+        use super::daemon_start_flag_mismatch_warnings;
+        use broomie_core::daemon::DaemonStatusInfo;
+
+        let non_persistent = DaemonStatusInfo {
+            pid: 4242,
+            binary_version: "0.2.0".to_string(),
+            build_id: "test".to_string(),
+            protocol_version: 1,
+            uptime_secs: 10,
+            persistent: false,
+            idle_timeout_secs: Some(300),
+            connected_clients: 1,
+            active_commands: 0,
+            active_jobs: 0,
+            total_jobs: 0,
+            sentinel_embedded: false,
+            socket_path: "/tmp/d.sock".to_string(),
+            warm_telemetry_ready: true,
+        };
+
+        // Matching --idle-timeout 300 emits no warnings
+        assert!(
+            daemon_start_flag_mismatch_warnings(Some(300), false, false, &non_persistent)
+                .is_empty()
+        );
+        // Bare `daemon start` with no flags emits no warnings
+        assert!(
+            daemon_start_flag_mismatch_warnings(None, false, false, &non_persistent).is_empty()
+        );
+        // Differing --idle-timeout, --no-idle-exit, and --embed-sentinel all warn
+        let w1 = daemon_start_flag_mismatch_warnings(Some(60), false, false, &non_persistent);
+        assert_eq!(w1.len(), 1);
+        assert!(w1[0].contains("--idle-timeout 60"));
+
+        let w2 = daemon_start_flag_mismatch_warnings(None, true, true, &non_persistent);
+        assert_eq!(w2.len(), 2);
+        assert!(w2[0].contains("--no-idle-exit"));
+        assert!(w2[1].contains("--embed-sentinel"));
+
+        let persistent_with_sentinel = DaemonStatusInfo {
+            persistent: true,
+            idle_timeout_secs: None,
+            sentinel_embedded: true,
+            ..non_persistent
+        };
+        assert!(
+            daemon_start_flag_mismatch_warnings(None, true, true, &persistent_with_sentinel)
+                .is_empty()
+        );
+        let w3 =
+            daemon_start_flag_mismatch_warnings(Some(60), false, false, &persistent_with_sentinel);
+        assert_eq!(w3.len(), 1);
+        assert!(w3[0].contains("--idle-timeout 60"));
     }
 }

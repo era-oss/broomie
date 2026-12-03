@@ -70,7 +70,7 @@ pub fn render<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let lang = state.config.lang;
+    let lang = state.active_lang();
     let health = state.health_score();
 
     // 1. Top KPI Row
@@ -590,11 +590,7 @@ pub fn render<S: GuiHost>(
         tr(lang, "gui.dash.autostart_gui"),
         tr(lang, "gui.dash.autostart_sentinel"),
     ];
-    let current_mode = state
-        .auto_start_status
-        .as_ref()
-        .map(|s| s.mode)
-        .unwrap_or(state.selected_autostart_mode);
+    let current_mode = state.selected_autostart_mode;
     let mode_idx = mode_options.iter().position(|&m| m == current_mode);
 
     let auto_desc = state

@@ -36,7 +36,7 @@ pub fn render<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let lang = state.config.lang;
+    let lang = state.active_lang();
     let rec = &state.recovery;
 
     let sub_labels: Vec<&str> = RecoverySubTab::ALL
@@ -301,6 +301,17 @@ fn render_trash_undo<S: GuiHost>(
                         );
                     })
                     .build(k),
+            )
+            .child(
+                Button::new("Original Path")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .disabled(rec.trash_restore_dest.is_none())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetRecoveryTrashRestoreDest(None));
+                    })
+                    .build(k)
+                    .key("recovery-trash-dest-reset-btn"),
             )
             .child(
                 Button::new(tr(lang, "recovery.trash.restore_selected"))
@@ -1567,9 +1578,34 @@ fn render_imaging<S: GuiHost>(
                             GuiAction::PickFile(FilePickTarget::RecoveryDiskImageResumeMap),
                         );
                     })
-                    .build(k),
+                    .build(k)
+                    .key("recovery-image-resume-map-btn"),
             ),
     );
+
+    if let Some(map_path) = &rec.image_resume_map_path {
+        img_col = img_col.child(
+            row()
+                .key("recovery-image-resume-map-row")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(neutral_badge(
+                    theme,
+                    format!("Resume map: {}", map_path.display()),
+                ))
+                .child(
+                    Button::new("Clear Map")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetRecoveryImageMapPath(None));
+                        })
+                        .build(k)
+                        .key("recovery-image-resume-map-clear-btn"),
+                ),
+        );
+    }
 
     if let Some(chk) = rec.current_image_dest_check() {
         match chk {

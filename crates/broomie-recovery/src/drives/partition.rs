@@ -140,7 +140,9 @@ pub fn parse_gpt(data: &[u8], sector_size: u32) -> Result<Vec<PartitionEntry>, R
             type_name,
             type_guid: Some(type_guid),
             start_offset: first_lba.saturating_mul(u64::from(sector_size)),
-            size_bytes: (last_lba - first_lba + 1).saturating_mul(u64::from(sector_size)),
+            size_bytes: (last_lba - first_lba)
+                .saturating_add(1)
+                .saturating_mul(u64::from(sector_size)),
             bootable: (attrs & 0x04) != 0,
             filesystem_hint: None,
         });

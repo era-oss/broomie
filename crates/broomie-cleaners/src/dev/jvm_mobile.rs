@@ -204,17 +204,26 @@ fn parse_plist_value(input: &str) -> (PlistVal, &str) {
         }
     }
 
-    if let Some(gt) = input.find('>') {
-        let tag_header = &input[1..gt];
-        if tag_header.ends_with('/') {
-            return (PlistVal::Other, &input[gt + 1..]);
+    if let Some(after_lt) = input.strip_prefix('<') {
+        if let Some(gt) = after_lt.find('>') {
+            let tag_header = &after_lt[..gt];
+            let after_tag = &after_lt[gt + 1..];
+            if tag_header.ends_with('/') {
+                return (PlistVal::Other, after_tag);
+            }
+            let tag_name = tag_header.split_whitespace().next().unwrap_or("");
+            if !tag_name.is_empty() {
+                let close_tag = format!("</{tag_name}>");
+                if let Some(end) = after_tag.find(&close_tag) {
+                    return (PlistVal::Other, &after_tag[end + close_tag.len()..]);
+                }
+            }
+            return (PlistVal::Other, after_tag);
         }
-        let tag_name = tag_header.split_whitespace().next().unwrap_or("");
-        let close_tag = format!("</{tag_name}>");
-        if let Some(end) = input[gt + 1..].find(&close_tag) {
-            return (PlistVal::Other, &input[gt + 1 + end + close_tag.len()..]);
-        }
-        return (PlistVal::Other, &input[gt + 1..]);
+        return (PlistVal::Other, "");
+    }
+    if let Some(lt) = input.find('<') {
+        return (PlistVal::Other, &input[lt..]);
     }
 
     (PlistVal::Other, "")
@@ -532,4 +541,34 @@ async fn scan_shutdown_coresimulator_leaves(
     }
 
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_simulator_device_plist_handles_non_ascii_and_malformed_tags_without_panicking() {
+        // Non-ASCII character immediately before `>` outside a tag used to slice at byte 1 and panic.
+        let malformed_utf8 = r#"<plist version="1.0"><dict>
+            <key>extra</key>é>日本語
+            <key>UDID</key><string>11111111-2222-3333-4444-555555555555</string>
+            <key>name</key><string>iPhone 日本語</string>
+            <key>state</key><integer>1</integer>
+            <key>isDeleted</key><false/>
+        </dict></plist>"#;
+        let parsed = parse_simulator_device_plist(malformed_utf8)
+            .expect("non-ASCII stray text before '>' should parse without panicking");
+        assert_eq!(parsed.name, "iPhone 日本語");
+        assert_eq!(parsed.udid, "11111111-2222-3333-4444-555555555555");
+        assert!(parsed.is_shutdown);
+        assert!(!parsed.is_deleted);
+
+        // Leading `>` without `<` also must never panic.
+        let leading_gt = "<plist><dict><key>k</key>><key>UDID</key><string>ABC</string><key>state</key><integer>3</integer></dict></plist>";
+        let parsed2 = parse_simulator_device_plist(leading_gt)
+            .expect("leading '>' without '<' should not panic");
+        assert_eq!(parsed2.udid, "ABC");
+        assert!(!parsed2.is_shutdown);
+    }
 }

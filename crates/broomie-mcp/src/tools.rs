@@ -349,54 +349,67 @@ async fn handle_system_health(
         ));
     }
 
-    let platform_events = run_command(backend, CoreCommand::DetectPlatform, cancel.clone()).await?;
-    let platform = platform_events
-        .into_iter()
-        .find_map(|ev| match ev {
-            CoreEvent::PlatformDetected(profile) => Some(profile),
-            _ => None,
-        })
-        .unwrap_or_else(|| backend.profile());
+    let platform_fut = async {
+        let events = run_command(backend, CoreCommand::DetectPlatform, cancel.clone()).await?;
+        Ok::<PlatformProfile, McpError>(
+            events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::PlatformDetected(profile) => Some(profile),
+                    _ => None,
+                })
+                .unwrap_or_else(|| backend.profile()),
+        )
+    };
 
-    let resource_events =
-        run_command(backend, CoreCommand::SampleResources, cancel.clone()).await?;
-    let resources = resource_events
-        .into_iter()
-        .find_map(|ev| match ev {
-            CoreEvent::ResourceTick(snap) => Some(snap),
-            _ => None,
-        })
-        .ok_or(McpError::MissingEvent("ResourceTick"))?;
+    let resources_fut = async {
+        let events = run_command(backend, CoreCommand::SampleResources, cancel.clone()).await?;
+        events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::ResourceTick(snap) => Some(snap),
+                _ => None,
+            })
+            .ok_or(McpError::MissingEvent("ResourceTick"))
+    };
 
-    let anomalies = run_optional_command(
-        backend,
-        CoreCommand::ScanAgents,
-        cancel.clone(),
-        "agent scan",
-        |ev| match ev {
-            CoreEvent::AgentTick(snap) => {
-                Some(snap.zombie_count + snap.orphan_count + snap.runaway_count)
-            }
-            _ => None,
-        },
-    )
-    .await?
-    .unwrap_or(0);
+    let anomalies_fut = async {
+        Ok::<usize, McpError>(
+            run_optional_command(
+                backend,
+                CoreCommand::ScanAgents,
+                cancel.clone(),
+                "agent scan",
+                |ev| match ev {
+                    CoreEvent::AgentTick(snap) => {
+                        Some(snap.zombie_count + snap.orphan_count + snap.runaway_count)
+                    }
+                    _ => None,
+                },
+            )
+            .await?
+            .unwrap_or(0),
+        )
+    };
 
-    let hidden_space_insights = run_optional_command(
-        backend,
-        CoreCommand::ListHiddenSpaceInsights,
-        cancel.clone(),
-        "hidden space insights",
-        |ev| match ev {
-            CoreEvent::HiddenSpaceInsightsReady(insights) => Some(insights),
-            _ => None,
-        },
-    )
-    .await?
-    .unwrap_or_default();
+    let hidden_fut = async {
+        Ok::<Vec<HiddenSpaceInsight>, McpError>(
+            run_optional_command(
+                backend,
+                CoreCommand::ListHiddenSpaceInsights,
+                cancel.clone(),
+                "hidden space insights",
+                |ev| match ev {
+                    CoreEvent::HiddenSpaceInsightsReady(insights) => Some(insights),
+                    _ => None,
+                },
+            )
+            .await?
+            .unwrap_or_default(),
+        )
+    };
 
-    let hardware_health = run_optional_command(
+    let hardware_fut = run_optional_command(
         backend,
         CoreCommand::SampleHardwareHealth,
         cancel.clone(),
@@ -405,23 +418,26 @@ async fn handle_system_health(
             CoreEvent::HardwareHealthReady(snapshot) => Some(snapshot),
             _ => None,
         },
-    )
-    .await?;
+    );
 
-    let process_network = run_optional_command(
-        backend,
-        CoreCommand::SampleProcessNetwork { top: 10 },
-        cancel.clone(),
-        "process network telemetry",
-        |ev| match ev {
-            CoreEvent::ProcessNetworkReady(summaries) => Some(summaries),
-            _ => None,
-        },
-    )
-    .await?
-    .unwrap_or_default();
+    let network_fut = async {
+        Ok::<Vec<ProcessSocketSummary>, McpError>(
+            run_optional_command(
+                backend,
+                CoreCommand::SampleProcessNetwork { top: 10 },
+                cancel.clone(),
+                "process network telemetry",
+                |ev| match ev {
+                    CoreEvent::ProcessNetworkReady(summaries) => Some(summaries),
+                    _ => None,
+                },
+            )
+            .await?
+            .unwrap_or_default(),
+        )
+    };
 
-    let sentinel_status = run_optional_command(
+    let sentinel_status_fut = run_optional_command(
         backend,
         CoreCommand::SentinelStatus,
         cancel.clone(),
@@ -430,35 +446,59 @@ async fn handle_system_health(
             CoreEvent::SentinelStatusReady(status) => Some(status),
             _ => None,
         },
-    )
-    .await?;
+    );
 
-    let recent_sentinel_events = run_optional_command(
-        backend,
-        CoreCommand::ListSentinelEvents {
-            limit: DEFAULT_SENTINEL_EVENTS_LIMIT,
-        },
-        cancel.clone(),
-        "sentinel events",
-        |ev| match ev {
-            CoreEvent::SentinelEventsReady(events) => Some(events),
-            _ => None,
-        },
-    )
-    .await?
-    .unwrap_or_default();
+    let sentinel_events_fut = async {
+        Ok::<Vec<SentinelEventRecord>, McpError>(
+            run_optional_command(
+                backend,
+                CoreCommand::ListSentinelEvents {
+                    limit: DEFAULT_SENTINEL_EVENTS_LIMIT,
+                },
+                cancel.clone(),
+                "sentinel events",
+                |ev| match ev {
+                    CoreEvent::SentinelEventsReady(events) => Some(events),
+                    _ => None,
+                },
+            )
+            .await?
+            .unwrap_or_default(),
+        )
+    };
 
-    let auto_start = run_optional_command(
+    let auto_start_fut = run_optional_command(
         backend,
         CoreCommand::GetAutoStartStatus,
-        cancel,
+        cancel.clone(),
         "auto-start status",
         |ev| match ev {
             CoreEvent::AutoStartStatusReady(status) => Some(status),
             _ => None,
         },
-    )
-    .await?;
+    );
+
+    let (
+        platform,
+        resources,
+        anomalies,
+        hidden_space_insights,
+        hardware_health,
+        process_network,
+        sentinel_status,
+        recent_sentinel_events,
+        auto_start,
+    ) = tokio::try_join!(
+        platform_fut,
+        resources_fut,
+        anomalies_fut,
+        hidden_fut,
+        hardware_fut,
+        network_fut,
+        sentinel_status_fut,
+        sentinel_events_fut,
+        auto_start_fut,
+    )?;
 
     let alerts = compute_health_alerts(&resources);
     let health_score =

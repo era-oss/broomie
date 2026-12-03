@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use broomie_core::CoreBackend;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -13,6 +13,9 @@ use crate::tools::{call_tool_rpc_cancellable, list_tools};
 
 /// Maximum byte length accepted for a single incoming JSON-RPC line (2 MiB).
 pub const MAX_JSON_RPC_LINE_BYTES: usize = 2 * 1024 * 1024;
+const WORKER_QUEUE_CAPACITY: usize = 64;
+const RESPONSE_QUEUE_CAPACITY: usize = 64;
+const MAX_PENDING_PIPELINED: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum RequestIdKey {
@@ -37,17 +40,90 @@ impl RequestIdKey {
     }
 }
 
+struct InFlightEntry {
+    invocation_id: u64,
+    token: CancellationToken,
+}
+
 struct ToolCallTask {
     id: Value,
     id_key: RequestIdKey,
+    invocation_id: u64,
     name: String,
     arguments: Map<String, Value>,
     cancel: CancellationToken,
 }
 
+#[derive(Debug)]
 enum BoundedLine {
     Bytes(Vec<u8>),
     TooLarge,
+}
+
+/// Cancel-safe bounded line reader that retains partial-line state across `tokio::select!` drops.
+struct BoundedLineReader<R> {
+    reader: BufReader<R>,
+    max_bytes: usize,
+    line_buf: Vec<u8>,
+    oversized: bool,
+}
+
+impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
+    fn new(reader: R, max_bytes: usize) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            max_bytes,
+            line_buf: Vec::new(),
+            oversized: false,
+        }
+    }
+
+    async fn read_line(&mut self) -> Result<Option<BoundedLine>, std::io::Error> {
+        loop {
+            let chunk = self.reader.fill_buf().await?;
+            if chunk.is_empty() {
+                let was_oversized = std::mem::take(&mut self.oversized);
+                let mut buf = std::mem::take(&mut self.line_buf);
+                if was_oversized {
+                    return Ok(Some(BoundedLine::TooLarge));
+                }
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                if buf.ends_with(b"\r") {
+                    buf.pop();
+                }
+                return Ok(Some(BoundedLine::Bytes(buf)));
+            }
+
+            if let Some(nl_idx) = chunk.iter().position(|&b| b == b'\n') {
+                let was_oversized = std::mem::take(&mut self.oversized);
+                let mut buf = std::mem::take(&mut self.line_buf);
+                if !was_oversized && buf.len() + nl_idx <= self.max_bytes {
+                    buf.extend_from_slice(&chunk[..nl_idx]);
+                    if buf.ends_with(b"\r") {
+                        buf.pop();
+                    }
+                    self.reader.consume(nl_idx + 1);
+                    return Ok(Some(BoundedLine::Bytes(buf)));
+                }
+                self.reader.consume(nl_idx + 1);
+                return Ok(Some(BoundedLine::TooLarge));
+            }
+
+            if !self.oversized {
+                if self.line_buf.len() + chunk.len() > self.max_bytes {
+                    self.oversized = true;
+                    self.line_buf.clear();
+                    self.line_buf.shrink_to_fit();
+                } else {
+                    self.line_buf.extend_from_slice(chunk);
+                }
+            }
+            let consumed = chunk.len();
+            self.reader.consume(consumed);
+        }
+    }
 }
 
 enum ParsedRequest {
@@ -81,15 +157,15 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf_reader = BufReader::new(reader);
-    let in_flight: Arc<Mutex<HashMap<RequestIdKey, CancellationToken>>> =
+    let in_flight: Arc<Mutex<HashMap<RequestIdKey, Vec<InFlightEntry>>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let (tools_tx, mut tools_rx) = mpsc::channel::<ToolCallTask>(64);
-    let (resp_tx, mut resp_rx) = mpsc::channel::<String>(64);
+    let (tools_tx, mut tools_rx) = mpsc::channel::<ToolCallTask>(WORKER_QUEUE_CAPACITY);
+    let (resp_tx, mut resp_rx) = mpsc::channel::<String>(RESPONSE_QUEUE_CAPACITY);
 
     let worker_backend = Arc::clone(&backend);
     let worker_in_flight = Arc::clone(&in_flight);
-    tokio::spawn(async move {
+    let worker_resp_tx = resp_tx.clone();
+    let worker_handle = tokio::spawn(async move {
         while let Some(task) = tools_rx.recv().await {
             let outcome = call_tool_rpc_cancellable(
                 &task.name,
@@ -98,99 +174,117 @@ where
                 task.cancel.clone(),
             )
             .await;
-            if let Ok(mut guard) = worker_in_flight.lock() {
-                guard.remove(&task.id_key);
-            }
+            remove_in_flight(&worker_in_flight, &task.id_key, task.invocation_id);
             let rpc_resp = tool_outcome_to_rpc_response(task.id, outcome);
             if let Some(line) = rpc_resp.to_json_line()
-                && resp_tx.send(line).await.is_err()
+                && worker_resp_tx.send(line).await.is_err()
             {
                 break;
             }
         }
     });
 
+    let mut line_reader = BoundedLineReader::new(reader, MAX_JSON_RPC_LINE_BYTES);
     let mut tools_tx_opt = Some(tools_tx);
+    let mut resp_tx_opt = Some(resp_tx);
+    let mut pending_tasks: VecDeque<ToolCallTask> = VecDeque::new();
+    let mut pending_responses: VecDeque<String> = VecDeque::new();
+    let mut next_invocation_id: u64 = 0;
     let mut eof_reached = false;
 
-    loop {
-        tokio::select! {
-            maybe_resp = resp_rx.recv() => {
-                match maybe_resp {
-                    Some(resp_line) => {
-                        write_response_line(&mut writer, &resp_line).await?;
-                    }
-                    None => break,
-                }
+    let read_fut = async {
+        loop {
+            if eof_reached && pending_tasks.is_empty() && pending_responses.is_empty() {
+                tools_tx_opt.take();
+                resp_tx_opt.take();
+                break;
             }
-            read_res = read_bounded_line(&mut buf_reader, MAX_JSON_RPC_LINE_BYTES), if !eof_reached => {
-                match read_res? {
-                    None => {
-                        eof_reached = true;
-                        tools_tx_opt.take();
+
+            tokio::select! {
+                biased;
+                maybe_permit = reserve_opt(resp_tx_opt.as_ref()), if !pending_responses.is_empty() => {
+                    let Some(permit) = maybe_permit else {
+                        break;
+                    };
+                    if let Some(resp_line) = pending_responses.pop_front() {
+                        permit.send(resp_line);
                     }
-                    Some(BoundedLine::TooLarge) => {
-                        if let Some(err_line) = JsonRpcResponse::error(
-                            Value::Null,
-                            error_codes::PARSE_ERROR,
-                            "Parse error: frame exceeds maximum line size",
-                            None,
-                        )
-                        .to_json_line()
-                        {
-                            write_response_line(&mut writer, &err_line).await?;
+                }
+                maybe_permit = reserve_opt(tools_tx_opt.as_ref()), if !pending_tasks.is_empty() => {
+                    let Some(permit) = maybe_permit else {
+                        break;
+                    };
+                    if let Some(task) = pending_tasks.pop_front() {
+                        permit.send(task);
+                    }
+                }
+                read_res = line_reader.read_line(), if !eof_reached && (pending_tasks.len() + pending_responses.len() < MAX_PENDING_PIPELINED) => {
+                    match read_res? {
+                        None => {
+                            eof_reached = true;
                         }
-                    }
-                    Some(BoundedLine::Bytes(bytes)) => {
-                        let Ok(line) = String::from_utf8(bytes) else {
-                            if let Some(err_line) = JsonRpcResponse::error(
-                                Value::Null,
-                                error_codes::PARSE_ERROR,
-                                "Parse error: invalid UTF-8",
-                                None,
-                            )
-                            .to_json_line()
+                        Some(BoundedLine::TooLarge) => {
+                            if let Some(err_line) = parse_error_line("Parse error: frame exceeds maximum line size", None)
+                                && !enqueue_bounded(err_line, &mut pending_responses, &resp_tx_opt)
                             {
-                                write_response_line(&mut writer, &err_line).await?;
+                                break;
                             }
-                            continue;
-                        };
-                        if line.trim().is_empty() {
-                            continue;
                         }
-                        tracing::debug!(bytes = line.len(), "received MCP JSON-RPC line");
-                        match parse_and_route(&line) {
-                            ParsedRequest::ImmediateResponse(resp_line) => {
-                                write_response_line(&mut writer, &resp_line).await?;
-                            }
-                            ParsedRequest::NoopNotification => {}
-                            ParsedRequest::CancelNotification(maybe_key) => {
-                                if let Some(key) = maybe_key
-                                    && let Ok(guard) = in_flight.lock()
-                                    && let Some(token) = guard.get(&key)
+                        Some(BoundedLine::Bytes(bytes)) => {
+                            let Ok(line) = String::from_utf8(bytes) else {
+                                if let Some(err_line) = parse_error_line("Parse error: invalid UTF-8", None)
+                                    && !enqueue_bounded(err_line, &mut pending_responses, &resp_tx_opt)
                                 {
-                                    token.cancel();
+                                    break;
                                 }
+                                continue;
+                            };
+                            if line.trim().is_empty() {
+                                continue;
                             }
-                            ParsedRequest::ToolCall {
-                                id,
-                                id_key,
-                                name,
-                                arguments,
-                            } => {
-                                let cancel = CancellationToken::new();
-                                if let Ok(mut guard) = in_flight.lock() {
-                                    guard.insert(id_key.clone(), cancel.clone());
+                            tracing::debug!(bytes = line.len(), "received MCP JSON-RPC line");
+                            match parse_and_route(&line) {
+                                ParsedRequest::ImmediateResponse(resp_line) => {
+                                    if !enqueue_bounded(resp_line, &mut pending_responses, &resp_tx_opt) {
+                                        break;
+                                    }
                                 }
-                                if let Some(tx) = &tools_tx_opt {
+                                ParsedRequest::NoopNotification => {}
+                                ParsedRequest::CancelNotification(maybe_key) => {
+                                    if let Some(key) = maybe_key
+                                        && let Ok(guard) = in_flight.lock()
+                                        && let Some(entries) = guard.get(&key)
+                                    {
+                                        for entry in entries {
+                                            entry.token.cancel();
+                                        }
+                                    }
+                                }
+                                ParsedRequest::ToolCall {
+                                    id,
+                                    id_key,
+                                    name,
+                                    arguments,
+                                } => {
+                                    next_invocation_id = next_invocation_id.wrapping_add(1);
+                                    let invocation_id = next_invocation_id;
+                                    let cancel = CancellationToken::new();
+                                    if let Ok(mut guard) = in_flight.lock() {
+                                        guard.entry(id_key.clone()).or_default().push(InFlightEntry {
+                                            invocation_id,
+                                            token: cancel.clone(),
+                                        });
+                                    }
                                     let task = ToolCallTask {
                                         id,
-                                        id_key,
+                                        id_key: id_key.clone(),
+                                        invocation_id,
                                         name,
                                         arguments,
                                         cancel,
                                     };
-                                    if tx.send(task).await.is_err() {
+                                    if !enqueue_bounded(task, &mut pending_tasks, &tools_tx_opt) {
+                                        remove_in_flight(&in_flight, &id_key, invocation_id);
                                         break;
                                     }
                                 }
@@ -199,10 +293,89 @@ where
                     }
                 }
             }
+
+            if eof_reached && pending_tasks.is_empty() {
+                tools_tx_opt.take();
+            }
+            if eof_reached && pending_responses.is_empty() {
+                resp_tx_opt.take();
+            }
         }
+        Ok::<(), McpError>(())
+    };
+
+    let write_fut = async {
+        while let Some(resp_line) = resp_rx.recv().await {
+            write_response_line(&mut writer, &resp_line).await?;
+        }
+        Ok::<(), McpError>(())
+    };
+
+    let io_res = tokio::try_join!(read_fut, write_fut);
+    if io_res.is_err()
+        && let Ok(guard) = in_flight.lock()
+    {
+        for entries in guard.values() {
+            for entry in entries {
+                entry.token.cancel();
+            }
+        }
+    }
+    io_res?;
+    if let Err(err) = worker_handle.await {
+        tracing::warn!(%err, "MCP tool worker task terminated unexpectedly");
     }
 
     Ok(())
+}
+
+async fn reserve_opt<T>(tx: Option<&mpsc::Sender<T>>) -> Option<mpsc::Permit<'_, T>> {
+    match tx {
+        Some(sender) => sender.reserve().await.ok(),
+        None => std::future::pending().await,
+    }
+}
+
+fn enqueue_bounded<T>(
+    item: T,
+    pending: &mut VecDeque<T>,
+    tx_opt: &Option<mpsc::Sender<T>>,
+) -> bool {
+    let Some(tx) = tx_opt.as_ref() else {
+        return false;
+    };
+    if pending.is_empty() {
+        match tx.try_send(item) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(item)) => {
+                pending.push_back(item);
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    } else {
+        pending.push_back(item);
+        true
+    }
+}
+
+fn remove_in_flight(
+    in_flight: &Arc<Mutex<HashMap<RequestIdKey, Vec<InFlightEntry>>>>,
+    id_key: &RequestIdKey,
+    invocation_id: u64,
+) {
+    if let Ok(mut guard) = in_flight.lock()
+        && let Some(entries) = guard.get_mut(id_key)
+    {
+        entries.retain(|entry| entry.invocation_id != invocation_id);
+        if entries.is_empty() {
+            guard.remove(id_key);
+        }
+    }
+}
+
+fn parse_error_line(message: &str, data: Option<Value>) -> Option<String> {
+    JsonRpcResponse::error(Value::Null, error_codes::PARSE_ERROR, message, data).to_json_line()
 }
 
 async fn write_response_line<W: AsyncWrite + Unpin>(
@@ -213,55 +386,6 @@ async fn write_response_line<W: AsyncWrite + Unpin>(
     writer.write_all(b"\n").await?;
     writer.flush().await?;
     Ok(())
-}
-
-async fn read_bounded_line<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<Option<BoundedLine>, std::io::Error> {
-    let mut buf = Vec::new();
-    let mut oversized = false;
-
-    loop {
-        let chunk = reader.fill_buf().await?;
-        if chunk.is_empty() {
-            if oversized {
-                return Ok(Some(BoundedLine::TooLarge));
-            }
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            if buf.ends_with(b"\r") {
-                buf.pop();
-            }
-            return Ok(Some(BoundedLine::Bytes(buf)));
-        }
-
-        if let Some(nl_idx) = chunk.iter().position(|&b| b == b'\n') {
-            if !oversized && buf.len() + nl_idx <= max_bytes {
-                buf.extend_from_slice(&chunk[..nl_idx]);
-                if buf.ends_with(b"\r") {
-                    buf.pop();
-                }
-                reader.consume(nl_idx + 1);
-                return Ok(Some(BoundedLine::Bytes(buf)));
-            }
-            reader.consume(nl_idx + 1);
-            return Ok(Some(BoundedLine::TooLarge));
-        }
-
-        if !oversized {
-            if buf.len() + chunk.len() > max_bytes {
-                oversized = true;
-                buf.clear();
-                buf.shrink_to_fit();
-            } else {
-                buf.extend_from_slice(chunk);
-            }
-        }
-        let consumed = chunk.len();
-        reader.consume(consumed);
-    }
 }
 
 /// Processes a single JSON-RPC 2.0 request or notification line and returns an optional JSON response.
@@ -482,5 +606,91 @@ fn is_valid_id(val: &Value) -> bool {
         Value::String(_) => true,
         Value::Number(n) => n.is_i64() || n.is_u64(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::AsyncWriteExt;
+
+    use super::{BoundedLine, BoundedLineReader};
+
+    #[tokio::test]
+    async fn bounded_line_reader_is_cancel_safe_across_select_wakeups() {
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let mut bounded = BoundedLineReader::new(reader, 128);
+
+        if let Err(err) = writer.write_all(br#"{"jsonrpc":"2.0","#).await {
+            panic!("write partial line: {err}");
+        }
+        if let Err(err) = writer.flush().await {
+            panic!("flush partial line: {err}");
+        }
+
+        let cancelled = tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(15)) => true,
+            res = bounded.read_line() => {
+                panic!("partial line should not resolve before newline: {res:?}");
+            }
+        };
+        assert!(cancelled);
+
+        if let Err(err) = writer.write_all(br#""id":1,"method":"ping"}"#).await {
+            panic!("write remainder: {err}");
+        }
+        if let Err(err) = writer.write_all(b"\n").await {
+            panic!("write newline: {err}");
+        }
+        if let Err(err) = writer.flush().await {
+            panic!("flush remainder: {err}");
+        }
+
+        match bounded.read_line().await {
+            Ok(Some(BoundedLine::Bytes(bytes))) => {
+                assert_eq!(bytes, br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+            }
+            other => panic!("expected complete line after resume, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_preserves_oversized_state_across_select_wakeups() {
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let mut bounded = BoundedLineReader::new(reader, 16);
+
+        if let Err(err) = writer.write_all(&[b'a'; 24]).await {
+            panic!("write oversized prefix: {err}");
+        }
+        if let Err(err) = writer.flush().await {
+            panic!("flush oversized prefix: {err}");
+        }
+
+        let cancelled = tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(15)) => true,
+            res = bounded.read_line() => {
+                panic!("oversized prefix should wait for newline: {res:?}");
+            }
+        };
+        assert!(cancelled);
+
+        if let Err(err) = writer.write_all(b"bbbb\nok\n").await {
+            panic!("write trailing bytes and next line: {err}");
+        }
+        if let Err(err) = writer.flush().await {
+            panic!("flush trailing bytes: {err}");
+        }
+
+        match bounded.read_line().await {
+            Ok(Some(BoundedLine::TooLarge)) => {}
+            other => panic!("expected BoundedLine::TooLarge, got {other:?}"),
+        }
+        match bounded.read_line().await {
+            Ok(Some(BoundedLine::Bytes(bytes))) => {
+                assert_eq!(bytes, b"ok");
+            }
+            other => panic!("expected recovery on next line, got {other:?}"),
+        }
     }
 }

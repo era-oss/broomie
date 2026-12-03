@@ -964,3 +964,457 @@ async fn m3_media_and_broken_tools_support_cancellation_notification() {
             .expect("server ok");
     }
 }
+
+struct GatedTrashBackend {
+    inner: MockCoreBackend,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl CoreBackend for GatedTrashBackend {
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BroomieError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            if matches!(cmd, CoreCommand::ScanTrashAndAuditUndo) {
+                let _permit = tokio::select! {
+                    () = cancel.cancelled() => return Err(BroomieError::Cancelled),
+                    res = self.permits.acquire() => res.map_err(|_| BroomieError::Cancelled)?,
+                };
+            }
+            self.inner.execute(cmd, events, cancel).await
+        })
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.inner.profile()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.inner.config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.inner.paths()
+    }
+}
+
+#[tokio::test]
+async fn cancel_safe_line_reading_mid_line_in_run_reader_writer() {
+    let permits = Arc::new(tokio::sync::Semaphore::new(0));
+    let backend: Arc<dyn CoreBackend> = Arc::new(GatedTrashBackend {
+        inner: MockCoreBackend::new(),
+        permits: Arc::clone(&permits),
+    });
+
+    let (client_in, server_in) = tokio::io::duplex(65536);
+    let (server_out, client_out) = tokio::io::duplex(65536);
+
+    let server_handle =
+        tokio::spawn(async move { run_reader_writer(server_in, server_out, backend).await });
+
+    let mut writer = client_in;
+    let mut reader = BufReader::new(client_out);
+
+    // Fill worker (1) + bounded worker channel (64) + pending_tasks (1) = 66 calls.
+    for id in 1..=66 {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": TOOL_LIST_TRASH, "arguments": {} }
+        })
+        .to_string();
+        writer.write_all(req.as_bytes()).await.expect("write req");
+        writer.write_all(b"\n").await.expect("write nl");
+    }
+    // Send partial line #67 so BoundedLineReader holds buffered bytes while select! waits on tools_tx.reserve().
+    writer
+        .write_all(br#"{"jsonrpc":"2.0","id":67,"#)
+        .await
+        .expect("write partial line");
+    writer.flush().await.expect("flush");
+
+    // Yield briefly so the server reads through #66 and parks mid-line on #67,
+    // then unblock #1 so tools_tx.reserve() cancels read_line() mid-line.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    permits.add_permits(1);
+
+    let mut first_line = String::new();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut first_line))
+        .await
+        .expect("first response timeout")
+        .expect("read first response");
+    let first_resp: Value = serde_json::from_str(&first_line).expect("first json");
+    assert_eq!(first_resp["id"], 1);
+
+    // Finish line #67 and unblock remaining queued calls.
+    writer
+        .write_all(br#""method":"ping"}"#)
+        .await
+        .expect("write line remainder");
+    writer.write_all(b"\n").await.expect("write nl");
+    writer.flush().await.expect("flush remainder");
+    permits.add_permits(100);
+    drop(writer);
+
+    let mut seen_ids = std::collections::HashSet::from([1_i64]);
+    let mut ping_seen = false;
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+            .await
+            .expect("response read timeout")
+            .expect("read line");
+        if n == 0 {
+            break;
+        }
+        let resp: Value = serde_json::from_str(&line).expect("valid response json");
+        let id = resp["id"].as_i64().expect("integer id");
+        assert!(
+            resp.get("error").is_none(),
+            "unexpected error for id {id}: {resp}"
+        );
+        if id == 67 {
+            assert_eq!(resp["result"], json!({}));
+            ping_seen = true;
+        }
+        seen_ids.insert(id);
+    }
+
+    assert!(
+        ping_seen,
+        "partial line #67 must survive select! cancellation"
+    );
+    assert_eq!(seen_ids.len(), 67);
+
+    server_handle
+        .await
+        .expect("join server")
+        .expect("server ok");
+}
+
+#[tokio::test]
+async fn pipelined_requests_exceeding_channel_capacity_do_not_deadlock() {
+    let backend = mock_backend();
+    // Small duplex buffers force backpressure on both reader and writer simultaneously.
+    let (client_in, server_in) = tokio::io::duplex(1024);
+    let (server_out, client_out) = tokio::io::duplex(1024);
+
+    let server_handle =
+        tokio::spawn(async move { run_reader_writer(server_in, server_out, backend).await });
+
+    let mut writer = client_in;
+    let mut reader = BufReader::new(client_out);
+
+    let total_requests: usize = 160;
+    // Write all 160 pipelined requests BEFORE reading a single byte from client_out.
+    for idx in 1..=total_requests {
+        let line = if idx % 2 == 0 {
+            json!({
+                "jsonrpc": "2.0",
+                "id": idx,
+                "method": "ping"
+            })
+            .to_string()
+        } else {
+            json!({
+                "jsonrpc": "2.0",
+                "id": idx,
+                "method": "tools/call",
+                "params": { "name": TOOL_LIST_TRASH, "arguments": {} }
+            })
+            .to_string()
+        };
+        tokio::time::timeout(Duration::from_secs(3), writer.write_all(line.as_bytes()))
+            .await
+            .expect("pipelined write must not deadlock")
+            .expect("write line");
+        writer.write_all(b"\n").await.expect("write nl");
+    }
+    writer.flush().await.expect("flush");
+    drop(writer);
+
+    let mut seen_ids = std::collections::HashSet::new();
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+            .await
+            .expect("pipelined read must not deadlock")
+            .expect("read line");
+        if n == 0 {
+            break;
+        }
+        let resp: Value = serde_json::from_str(&line).expect("valid response json");
+        assert!(resp.get("error").is_none(), "unexpected error: {resp}");
+        let id = resp["id"].as_u64().expect("u64 id") as usize;
+        seen_ids.insert(id);
+    }
+
+    assert_eq!(seen_ids.len(), total_requests);
+    for idx in 1..=total_requests {
+        assert!(seen_ids.contains(&idx), "missing response id {idx}");
+    }
+
+    server_handle
+        .await
+        .expect("join server")
+        .expect("server ok");
+}
+
+struct FastTrashSlowSnapshotsBackend {
+    inner: MockCoreBackend,
+}
+
+impl CoreBackend for FastTrashSlowSnapshotsBackend {
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BroomieError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            if matches!(cmd, CoreCommand::ListSnapshots) {
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(BroomieError::Cancelled),
+                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+            }
+            self.inner.execute(cmd, events, cancel).await
+        })
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.inner.profile()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.inner.config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.inner.paths()
+    }
+}
+
+#[tokio::test]
+async fn duplicate_json_rpc_id_cancellation_tracks_each_invocation() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(FastTrashSlowSnapshotsBackend {
+        inner: MockCoreBackend::new(),
+    });
+
+    let (client_in, server_in) = tokio::io::duplex(4096);
+    let (server_out, client_out) = tokio::io::duplex(4096);
+
+    let server_handle =
+        tokio::spawn(async move { run_reader_writer(server_in, server_out, backend).await });
+
+    let mut writer = client_in;
+    let mut reader = BufReader::new(client_out);
+
+    // Case A: fast request (id=77) followed immediately by slow duplicate request (id=77).
+    // Fast request finishing must NOT remove the newer duplicate ID's cancellation entry.
+    let fast_req = json!({
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "tools/call",
+        "params": { "name": TOOL_LIST_TRASH, "arguments": {} }
+    })
+    .to_string();
+    let slow_req = json!({
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "tools/call",
+        "params": { "name": TOOL_LIST_SNAPSHOTS, "arguments": {} }
+    })
+    .to_string();
+    writer
+        .write_all(fast_req.as_bytes())
+        .await
+        .expect("write fast");
+    writer.write_all(b"\n").await.expect("nl");
+    writer
+        .write_all(slow_req.as_bytes())
+        .await
+        .expect("write slow");
+    writer.write_all(b"\n").await.expect("nl");
+    writer.flush().await.expect("flush");
+
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+        .await
+        .expect("fast request timeout")
+        .expect("read fast");
+    let fast_resp: Value = serde_json::from_str(&line).expect("fast json");
+    assert_eq!(fast_resp["id"], 77);
+    assert_eq!(fast_resp["result"]["isError"], false);
+
+    // Now cancel the newer invocation that reused id=77.
+    let cancel_77 = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 77 }
+    })
+    .to_string();
+    writer
+        .write_all(cancel_77.as_bytes())
+        .await
+        .expect("write cancel 77");
+    writer.write_all(b"\n").await.expect("nl");
+    writer.flush().await.expect("flush cancel 77");
+
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+        .await
+        .expect("duplicate id=77 must still cancel promptly")
+        .expect("read slow");
+    let slow_resp: Value = serde_json::from_str(&line).expect("slow json");
+    assert_eq!(slow_resp["id"], 77);
+    assert_eq!(slow_resp["result"]["isError"], true);
+
+    // Case B: two concurrent slow requests sharing string id="dup-id" both cancel on one notification.
+    for _ in 0..2 {
+        let dup_req = json!({
+            "jsonrpc": "2.0",
+            "id": "dup-id",
+            "method": "tools/call",
+            "params": { "name": TOOL_LIST_SNAPSHOTS, "arguments": {} }
+        })
+        .to_string();
+        writer
+            .write_all(dup_req.as_bytes())
+            .await
+            .expect("write dup");
+        writer.write_all(b"\n").await.expect("nl");
+    }
+    let cancel_dup = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": "dup-id" }
+    })
+    .to_string();
+    writer
+        .write_all(cancel_dup.as_bytes())
+        .await
+        .expect("write cancel dup");
+    writer.write_all(b"\n").await.expect("nl");
+    writer.flush().await.expect("flush dup");
+
+    for _ in 0..2 {
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+            .await
+            .expect("both duplicate string-id requests must cancel promptly")
+            .expect("read dup");
+        let resp: Value = serde_json::from_str(&line).expect("dup json");
+        assert_eq!(resp["id"], "dup-id");
+        assert_eq!(resp["result"]["isError"], true);
+    }
+
+    drop(writer);
+    server_handle
+        .await
+        .expect("join server")
+        .expect("server ok");
+}
+
+struct ParallelProbeBarrierBackend {
+    inner: MockCoreBackend,
+    barrier: Arc<tokio::sync::Barrier>,
+}
+
+impl CoreBackend for ParallelProbeBarrierBackend {
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BroomieError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            if matches!(
+                cmd,
+                CoreCommand::DetectPlatform
+                    | CoreCommand::SampleResources
+                    | CoreCommand::ScanAgents
+                    | CoreCommand::ListHiddenSpaceInsights
+                    | CoreCommand::SampleHardwareHealth
+                    | CoreCommand::SampleProcessNetwork { .. }
+                    | CoreCommand::SentinelStatus
+                    | CoreCommand::ListSentinelEvents { .. }
+                    | CoreCommand::GetAutoStartStatus
+            ) {
+                tokio::time::timeout(Duration::from_secs(1), self.barrier.wait())
+                    .await
+                    .map_err(|_| {
+                        BroomieError::Other(
+                            "system_health probes did not execute concurrently".to_string(),
+                        )
+                    })?;
+            }
+            self.inner.execute(cmd, events, cancel).await
+        })
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.inner.profile()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.inner.config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.inner.paths()
+    }
+}
+
+#[tokio::test]
+async fn system_health_runs_probes_in_parallel() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(ParallelProbeBarrierBackend {
+        inner: MockCoreBackend::new(),
+        barrier: Arc::new(tokio::sync::Barrier::new(9)),
+    });
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 901,
+        "method": "tools/call",
+        "params": { "name": TOOL_SYSTEM_HEALTH, "arguments": {} }
+    })
+    .to_string();
+
+    let resp_str =
+        tokio::time::timeout(Duration::from_secs(2), handle_json_rpc_line(&req, &backend))
+            .await
+            .expect("parallel system_health must complete before barrier timeout")
+            .expect("system_health response");
+    let resp: Value = serde_json::from_str(&resp_str).expect("valid response json");
+    assert_eq!(resp["id"], 901);
+    assert_eq!(resp["result"]["isError"], false);
+
+    let payload_text = resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("payload text");
+    let payload: Value = serde_json::from_str(payload_text).expect("payload json");
+    assert!(payload["platform"].is_object());
+    assert!(payload["resources"].is_object());
+    assert!(payload["health_score"].is_object());
+    assert!(payload["hardware_health"].is_object());
+    assert!(payload["process_network"].is_array());
+    assert!(payload["sentinel_status"].is_object());
+    assert!(payload["recent_sentinel_events"].is_array());
+}

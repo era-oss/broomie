@@ -666,7 +666,7 @@ Creation Time: 2026-12-03T12:00:00Z
     assert_eq!(vss[0].provider, SnapshotProvider::WindowsVss);
     assert_eq!(
         vss[0].root_path,
-        PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy7")
+        PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy7\")
     );
 
     Ok(())
@@ -1530,10 +1530,11 @@ fn tier3_synthetic_ext3_jbd2_journal_undelete() -> TestResult {
     disk[live_ino_off + 20..live_ino_off + 24].copy_from_slice(&100u32.to_le_bytes());
 
     // Journal blocks 10..13:
-    // Block 10: JBD2 Superblock v2
+    // Block 10: JBD2 Superblock v2 with JBD2_FEATURE_INCOMPAT_CSUM_V3 (0x10) => 16-byte tags
     let jb0 = &mut disk[10 * bs..11 * bs];
     jb0[0..4].copy_from_slice(&0xC03B_3998u32.to_be_bytes());
     jb0[4..8].copy_from_slice(&4u32.to_be_bytes()); // JBD2_SUPERBLOCK_V2
+    jb0[0x28..0x2C].copy_from_slice(&0x10u32.to_be_bytes()); // s_feature_incompat = CSUM_V3
 
     // Block 11: JBD2 Descriptor block tagging fs_blk=5 (inode table block) & fs_blk=30 (dir block)
     let jb1 = &mut disk[11 * bs..12 * bs];
@@ -1935,4 +1936,751 @@ fn build_minimal_ogg() -> Vec<u8> {
     }
     page[22..26].copy_from_slice(&crc.to_le_bytes());
     page
+}
+
+// ---------------------------------------------------------------------------
+// Wave B Regression Tests (BUG-07, BUG-08, BUG-09, Snapshots & Verbatim Paths)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bug07_malformed_ntfs_ext_fat_gpt_bmp_inputs_do_not_panic() -> TestResult {
+    let cancel = CancellationToken::new();
+    let mut next_id = 1u64;
+
+    // 1. NTFS boot[64] = i8::MIN (-128 = 0x80) and truncated/malformed $STANDARD_INFORMATION,
+    // $FILE_NAME, and $DATA attributes with attr.len() < 22 or val_off + val_len > attr.len().
+    let mut ntfs = vec![0u8; 64 * 1024];
+    ntfs[3..11].copy_from_slice(b"NTFS    ");
+    ntfs[11..13].copy_from_slice(&512u16.to_le_bytes()); // bytes_per_sector
+    ntfs[13] = 1; // sectors_per_cluster = 1
+    ntfs[40..48].copy_from_slice(&128u64.to_le_bytes()); // total_sectors
+    ntfs[48..56].copy_from_slice(&4u64.to_le_bytes()); // mft_lcn = 4 (offset 2048)
+    ntfs[64] = 0x80; // -128i8 (i8::MIN) -> must NOT panic on negate!
+    // Record 0 at offset 2048: deleted/malformed record with out-of-bounds resident attributes
+    let mft_off = 2048usize;
+    ntfs[mft_off..mft_off + 4].copy_from_slice(b"FILE");
+    ntfs[mft_off + 20..mft_off + 22].copy_from_slice(&48u16.to_le_bytes()); // first_attr_off
+    ntfs[mft_off + 22..mft_off + 24].copy_from_slice(&0u16.to_le_bytes()); // deleted
+    // Attr 1: $STANDARD_INFORMATION (0x10) with attr_len=20 (< 22)
+    let a1 = mft_off + 48;
+    ntfs[a1..a1 + 4].copy_from_slice(&0x10u32.to_le_bytes());
+    ntfs[a1 + 4..a1 + 8].copy_from_slice(&20u32.to_le_bytes());
+    // Attr 2: $FILE_NAME (0x30) with attr_len=88, val_off=24, val_len=500 (> attr_len)
+    let a2 = a1 + 20;
+    ntfs[a2..a2 + 4].copy_from_slice(&0x30u32.to_le_bytes());
+    ntfs[a2 + 4..a2 + 8].copy_from_slice(&88u32.to_le_bytes());
+    ntfs[a2 + 16..a2 + 20].copy_from_slice(&500u32.to_le_bytes());
+    ntfs[a2 + 20..a2 + 22].copy_from_slice(&24u16.to_le_bytes());
+    // Attr 3: $DATA (0x80) resident with attr_len=20 (< 22)
+    let a3 = a2 + 88;
+    ntfs[a3..a3 + 4].copy_from_slice(&0x80u32.to_le_bytes());
+    ntfs[a3 + 4..a3 + 8].copy_from_slice(&20u32.to_le_bytes());
+    ntfs[a3 + 20..a3 + 24].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    let ntfs_mem = MemorySource::new(ntfs);
+    let _ = broomie_recovery::fs_meta::ntfs::scan_ntfs(&ntfs_mem, &mut next_id, true, &cancel)?;
+
+    // 2. ext4 BGDT with desc_size=64 truncated between 32 and 64 bytes (must not panic).
+    let mut ext = vec![0u8; 4096 + 40];
+    ext[1024 + 0x38] = 0x53;
+    ext[1024 + 0x39] = 0xEF;
+    ext[1024 + 0x18..1024 + 0x1C].copy_from_slice(&2u32.to_le_bytes()); // log_bs = 2 -> 4096B
+    ext[1024 + 0x04..1024 + 0x08].copy_from_slice(&10u32.to_le_bytes()); // total_blocks
+    ext[1024 + 0x20..1024 + 0x24].copy_from_slice(&10u32.to_le_bytes()); // blocks_per_group
+    ext[1024 + 0x28..1024 + 0x2C].copy_from_slice(&10u32.to_le_bytes()); // inodes_per_group
+    ext[1024 + 0x4C..1024 + 0x50].copy_from_slice(&1u32.to_le_bytes()); // rev_level
+    ext[1024 + 0x58..1024 + 0x5A].copy_from_slice(&256u16.to_le_bytes()); // inode_size
+    ext[1024 + 0x60..1024 + 0x64].copy_from_slice(&0x00C0u32.to_le_bytes()); // EXTENTS | 64BIT
+    ext[1024 + 0xFE..1024 + 0x100].copy_from_slice(&64u16.to_le_bytes()); // desc_size = 64
+    let ext_mem = MemorySource::new(ext);
+    let _ = broomie_recovery::fs_meta::ext_journal::scan_ext(
+        &ext_mem,
+        FilesystemKind::Ext4,
+        &mut next_id,
+        &cancel,
+    )?;
+
+    // 3. FAT BPB detection with huge num_fats * fsz (u32 overflow guard in detect_filesystem).
+    let mut fat_big = vec![0u8; 4096];
+    fat_big[11..13].copy_from_slice(&512u16.to_le_bytes());
+    fat_big[13] = 1;
+    fat_big[14..16].copy_from_slice(&32u16.to_le_bytes());
+    fat_big[16] = 255; // num_fats
+    fat_big[36..40].copy_from_slice(&u32::MAX.to_le_bytes()); // fat_sz_32
+    fat_big[510] = 0x55;
+    fat_big[511] = 0xAA;
+    let _ = detect_filesystem(&MemorySource::new(fat_big))?;
+
+    // 4. GPT entry with first_lba = 0, last_lba = u64::MAX (no overflow in last_lba - first_lba + 1).
+    let mut gpt = vec![0u8; 4096];
+    let mut part = vec![0u8; 128];
+    part[0..16].copy_from_slice(&[1u8; 16]);
+    part[32..40].copy_from_slice(&0u64.to_le_bytes()); // first_lba
+    part[40..48].copy_from_slice(&u64::MAX.to_le_bytes()); // last_lba
+    gpt[1024..1024 + 128].copy_from_slice(&part);
+    let arr_crc = crc32fast::hash(&gpt[1024..1024 + 128]);
+    let hdr = &mut gpt[512..512 + 92];
+    hdr[0..8].copy_from_slice(b"EFI PART");
+    hdr[12..16].copy_from_slice(&92u32.to_le_bytes());
+    hdr[72..80].copy_from_slice(&2u64.to_le_bytes());
+    hdr[80..84].copy_from_slice(&1u32.to_le_bytes());
+    hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
+    hdr[88..92].copy_from_slice(&arr_crc.to_le_bytes());
+    let hdr_crc = crc32fast::hash(&hdr[..92]);
+    hdr[16..20].copy_from_slice(&hdr_crc.to_le_bytes());
+    let parsed_gpt = parse_gpt(&gpt, 512)?;
+    assert_eq!(parsed_gpt.len(), 1);
+    assert_eq!(parsed_gpt[0].size_bytes, u64::MAX);
+
+    // 5. BMP with i32::MIN height must return Invalid rather than panicking on .abs().
+    let mut bmp = vec![0u8; 64];
+    bmp[0..2].copy_from_slice(b"BM");
+    bmp[2..6].copy_from_slice(&64u32.to_le_bytes());
+    bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp[18..22].copy_from_slice(&10i32.to_le_bytes());
+    bmp[22..26].copy_from_slice(&i32::MIN.to_le_bytes());
+    let bmp_out = validate_candidate(&MemorySource::new(bmp), FormatId::Bmp, 0, 64, 64);
+    assert_eq!(bmp_out.end, CandidateEnd::Invalid);
+
+    Ok(())
+}
+
+#[test]
+fn bug08_jbd2_transaction_ordering_non_csum_v3_tags_and_extent_cycle_and_0x8000() -> TestResult {
+    let bs = 1024usize;
+    // Test 1: JBD2 v2 with 64BIT (0x02) -> 12-byte tags, SAME_UUID unset (16-byte UUID skip),
+    // and out-of-order wrapped transactions where seq=20 (deletion/zeroing) appears AFTER seq=15
+    // (intact file) and seq=10 (older smaller version). Must recover seq=15 (not wiped by seq=20!).
+    let mut disk = vec![0u8; 64 * bs];
+    let sb = &mut disk[1024..2048];
+    sb[0x04..0x08].copy_from_slice(&64u32.to_le_bytes());
+    sb[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+    sb[0x18..0x1C].copy_from_slice(&0u32.to_le_bytes()); // 1024B blocks
+    sb[0x20..0x24].copy_from_slice(&64u32.to_le_bytes());
+    sb[0x28..0x2C].copy_from_slice(&32u32.to_le_bytes());
+    sb[0x38..0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+    sb[0x4C..0x50].copy_from_slice(&1u32.to_le_bytes());
+    sb[0x58..0x5A].copy_from_slice(&128u16.to_le_bytes());
+    sb[0x5C..0x60].copy_from_slice(&0x0004u32.to_le_bytes()); // HAS_JOURNAL
+    sb[0x60..0x64].copy_from_slice(&0x00C0u32.to_le_bytes()); // EXTENTS | 64BIT
+    sb[0xE0..0xE4].copy_from_slice(&8u32.to_le_bytes());
+
+    let bgd = &mut disk[2 * bs..2 * bs + 64];
+    bgd[0..4].copy_from_slice(&3u32.to_le_bytes());
+    bgd[8..12].copy_from_slice(&4u32.to_le_bytes());
+
+    // Mark blocks 1..=20 used in bitmap, 21..63 free (data block 30 is free).
+    disk[3 * bs] = 0xFF;
+    disk[3 * bs + 1] = 0xFF;
+    disk[3 * bs + 2] = 0x0F;
+
+    // Journal inode 8 (block 4, slot 7): extent at blocks 10..20 (10 blocks)
+    let j_ino_off = 4 * bs + 7 * 128;
+    disk[j_ino_off..j_ino_off + 2].copy_from_slice(&0x8180u16.to_le_bytes());
+    disk[j_ino_off + 4..j_ino_off + 8].copy_from_slice(&(10 * bs as u32).to_le_bytes());
+    disk[j_ino_off + 32..j_ino_off + 36].copy_from_slice(&0x0008_0000u32.to_le_bytes());
+    let j_ib = &mut disk[j_ino_off + 40..j_ino_off + 100];
+    j_ib[0..2].copy_from_slice(&0xF30Au16.to_le_bytes());
+    j_ib[2..4].copy_from_slice(&1u16.to_le_bytes());
+    j_ib[4..6].copy_from_slice(&4u16.to_le_bytes());
+    j_ib[12 + 4..12 + 6].copy_from_slice(&10u16.to_le_bytes());
+    j_ib[12 + 8..12 + 12].copy_from_slice(&10u32.to_le_bytes());
+
+    // Live inode 12 (deleted!): block 5, slot 3
+    let live_ino_off = 5 * bs + 3 * 128;
+    disk[live_ino_off..live_ino_off + 2].copy_from_slice(&0x81A4u16.to_le_bytes());
+    disk[live_ino_off + 20..live_ino_off + 24].copy_from_slice(&999u32.to_le_bytes());
+
+    // Block 10: JBD2 Superblock v2 with s_feature_incompat = 0x02 (64BIT, NOT CSUM_V3 -> 12-byte tags!)
+    let jb0 = &mut disk[10 * bs..11 * bs];
+    jb0[0..4].copy_from_slice(&0xC03B_3998u32.to_be_bytes());
+    jb0[4..8].copy_from_slice(&4u32.to_be_bytes());
+    jb0[0x28..0x2C].copy_from_slice(&0x02u32.to_be_bytes());
+
+    // Helper closure to write a 12-byte descriptor block (1 tag -> fs_blk 5, optionally + 16B UUID)
+    let write_tx =
+        |d: &mut [u8], desc_blk: usize, seq: u32, same_uuid: bool, file_sz: u32, pblk: u32| {
+            let db = &mut d[desc_blk * bs..(desc_blk + 1) * bs];
+            db[0..4].copy_from_slice(&0xC03B_3998u32.to_be_bytes());
+            db[4..8].copy_from_slice(&1u32.to_be_bytes());
+            db[8..12].copy_from_slice(&seq.to_be_bytes());
+            // 12-byte tag at +12: t_blocknr=5, t_flags at +6..+8
+            db[12..16].copy_from_slice(&5u32.to_be_bytes());
+            let mut fl = 0x08u16; // LAST_TAG
+            if same_uuid {
+                fl |= 0x02;
+            }
+            db[18..20].copy_from_slice(&fl.to_be_bytes());
+            if same_uuid {
+                // Also verify tag parsing if there were a second tag without SAME_UUID:
+                // When same_uuid=false, 16-byte UUID sits at +24..+40.
+            } else {
+                // Put a second tag right after the 16-byte UUID (at +12+12+16 = +40) for dir block 35
+                db[18..20].copy_from_slice(&0x0000u16.to_be_bytes()); // neither SAME_UUID nor LAST_TAG
+                db[40..44].copy_from_slice(&35u32.to_be_bytes());
+                db[46..48].copy_from_slice(&0x000Au16.to_be_bytes()); // SAME_UUID | LAST_TAG
+            }
+
+            let data_b = &mut d[(desc_blk + 1) * bs..(desc_blk + 2) * bs];
+            let ino = &mut data_b[3 * 128..4 * 128];
+            ino[0..2].copy_from_slice(&0x81A4u16.to_le_bytes());
+            ino[4..8].copy_from_slice(&file_sz.to_le_bytes());
+            ino[26..28].copy_from_slice(&(u16::from(file_sz > 0)).to_le_bytes());
+            if pblk > 0 {
+                ino[32..36].copy_from_slice(&0x0008_0000u32.to_le_bytes());
+                ino[40..42].copy_from_slice(&0xF30Au16.to_le_bytes());
+                ino[42..44].copy_from_slice(&1u16.to_le_bytes());
+                ino[44..46].copy_from_slice(&4u16.to_le_bytes());
+                ino[40 + 12 + 4..40 + 12 + 6].copy_from_slice(&1u16.to_le_bytes());
+                ino[40 + 12 + 8..40 + 12 + 12].copy_from_slice(&pblk.to_le_bytes());
+            }
+            if !same_uuid {
+                let dir_b = &mut d[(desc_blk + 2) * bs..(desc_blk + 3) * bs];
+                dir_b[0..4].copy_from_slice(&12u32.to_le_bytes());
+                dir_b[4..6].copy_from_slice(&(bs as u16).to_le_bytes());
+                dir_b[6] = 11;
+                dir_b[8..19].copy_from_slice(b"ordered.bin");
+            }
+        };
+
+    // Physically at blk 11..13: seq=15 (intact 64B at blk 30, SAME_UUID=false -> tests 16B UUID skip!)
+    write_tx(&mut disk, 11, 15, false, 64, 30);
+    // Physically at blk 14..15: seq=20 (later deletion transaction zeroing size/extents!)
+    write_tx(&mut disk, 14, 20, true, 0, 0);
+    // Physically at blk 16..17: seq=10 (older stale version size=16 at blk 31!)
+    write_tx(&mut disk, 16, 10, true, 16, 31);
+
+    disk[30 * bs..30 * bs + 64].fill(0x5A);
+
+    let mem = MemorySource::new(disk.clone());
+    let cfg = RecoveryScanConfig {
+        source_path: PathBuf::from("ext4_jbd2.img"),
+        source_kind: RecoverySourceKind::Image,
+        mode: ScanMode::UnusedOnly,
+        categories: ScanCategories::all(),
+        max_candidates: None,
+        max_file_size: None,
+        include_resident_data: false,
+    };
+    let sum = scan_source_reader(&mem, 512, &cfg, &CancellationToken::new(), |_| {}, |_| {})?;
+    let cand = sum
+        .candidates
+        .iter()
+        .find(|c| c.original_name.as_deref() == Some("ordered.bin"))
+        .ok_or("missing ordered.bin (12-byte tag + UUID skip + h_sequence ordering)")?;
+    assert_eq!(
+        cand.size_bytes, 64,
+        "must pick seq=15 over seq=10 and not be wiped by seq=20"
+    );
+    assert_eq!(cand.offset, 30 * bs as u64);
+
+    // Test 2: Cyclic extent tree node & ee_len == 0x8000 (32768 initialized blocks) preservation.
+    let mut cyc_disk = vec![0u8; 64 * bs];
+    // Block 20 points back to block 20 (self-cycle!)
+    let n20 = &mut cyc_disk[20 * bs..21 * bs];
+    n20[0..2].copy_from_slice(&0xF30Au16.to_le_bytes());
+    n20[2..4].copy_from_slice(&1u16.to_le_bytes());
+    n20[4..6].copy_from_slice(&4u16.to_le_bytes());
+    n20[6..8].copy_from_slice(&1u16.to_le_bytes()); // depth = 1
+    n20[12 + 4..12 + 8].copy_from_slice(&20u32.to_le_bytes()); // points to itself!
+
+    let cyc_mem = MemorySource::new(cyc_disk);
+    let sb_obj = broomie_recovery::fs_meta::ext_journal::ExtSuperblock {
+        kind: FilesystemKind::Ext4,
+        block_size: 1024,
+        total_blocks: 100_000,
+        first_data_block: 1,
+        blocks_per_group: 8192,
+        inodes_per_group: 1024,
+        inode_size: 256,
+        desc_size: 64,
+        journal_inum: 8,
+        uses_extents: true,
+        groups: Vec::new(),
+    };
+    let mut raw_inode = vec![0u8; 256];
+    raw_inode[32..36].copy_from_slice(&0x0008_0000u32.to_le_bytes());
+    let ib = &mut raw_inode[40..100];
+    ib[0..2].copy_from_slice(&0xF30Au16.to_le_bytes());
+    ib[2..4].copy_from_slice(&1u16.to_le_bytes());
+    ib[4..6].copy_from_slice(&4u16.to_le_bytes());
+    ib[6..8].copy_from_slice(&2u16.to_le_bytes()); // depth = 2
+    ib[12 + 4..12 + 8].copy_from_slice(&20u32.to_le_bytes()); // points to block 20
+    let cyc_extents = broomie_recovery::fs_meta::ext_journal::extract_inode_extents(
+        &cyc_mem, &sb_obj, &raw_inode,
+    );
+    assert!(cyc_extents.is_empty());
+
+    // Verify ee_len == 0x8000 (32768 initialized blocks) is NOT masked to 0!
+    let mut init_inode = vec![0u8; 256];
+    init_inode[32..36].copy_from_slice(&0x0008_0000u32.to_le_bytes());
+    let iib = &mut init_inode[40..100];
+    iib[0..2].copy_from_slice(&0xF30Au16.to_le_bytes());
+    iib[2..4].copy_from_slice(&1u16.to_le_bytes());
+    iib[4..6].copy_from_slice(&4u16.to_le_bytes());
+    iib[6..8].copy_from_slice(&0u16.to_le_bytes()); // leaf
+    iib[12 + 4..12 + 6].copy_from_slice(&0x8000u16.to_le_bytes()); // EXT_INIT_MAX_LEN = 32768
+    iib[12 + 8..12 + 12].copy_from_slice(&100u32.to_le_bytes());
+    let init_extents = broomie_recovery::fs_meta::ext_journal::extract_inode_extents(
+        &cyc_mem,
+        &sb_obj,
+        &init_inode,
+    );
+    assert_eq!(init_extents.len(), 1);
+    assert_eq!(init_extents[0].length, 32768 * 1024);
+
+    Ok(())
+}
+
+#[test]
+fn bug09_large_over_8mib_png_jpeg_pdf_gif_gzip_ogg_and_multistrip_tiff() -> TestResult {
+    // 1. >8 MiB PNG (~8.5 MiB)
+    let mut big_png = Vec::with_capacity(9 * 1024 * 1024);
+    big_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut push_png_chunk = |ctype: &[u8; 4], payload: &[u8]| {
+        big_png.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        big_png.extend_from_slice(ctype);
+        big_png.extend_from_slice(payload);
+        let mut h = crc32fast::Hasher::new();
+        h.update(ctype);
+        h.update(payload);
+        big_png.extend_from_slice(&h.finalize().to_be_bytes());
+    };
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&100u32.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&100u32.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    push_png_chunk(b"IHDR", &ihdr);
+    let big_idat = vec![0x42u8; 8 * 1024 * 1024 + 256 * 1024];
+    push_png_chunk(b"IDAT", &big_idat);
+    push_png_chunk(b"IEND", &[]);
+    let png_len = big_png.len() as u64;
+    assert!(png_len > 8 * 1024 * 1024);
+    let mut png_disk = vec![0u8; 1024];
+    png_disk.extend_from_slice(&big_png);
+    png_disk.resize(png_disk.len() + 2048, 0);
+    let png_mem = MemorySource::new(png_disk);
+    let cfg = RecoveryScanConfig {
+        source_path: PathBuf::from("big_png.img"),
+        source_kind: RecoverySourceKind::Image,
+        mode: ScanMode::FullRaw,
+        categories: ScanCategories::all(),
+        max_candidates: None,
+        max_file_size: None,
+        include_resident_data: false,
+    };
+    let png_sum = scan_source_reader(
+        &png_mem,
+        512,
+        &cfg,
+        &CancellationToken::new(),
+        |_| {},
+        |_| {},
+    )?;
+    let carved_png = png_sum
+        .candidates
+        .iter()
+        .find(|c| c.extension == "png")
+        .ok_or("missing >8 MiB carved PNG")?;
+    assert_eq!(carved_png.size_bytes, png_len);
+    assert_eq!(carved_png.validation, ValidationLevel::Validated);
+
+    // 2. >8 MiB JPEG (~8.5 MiB)
+    let mut big_jpeg = Vec::with_capacity(9 * 1024 * 1024);
+    big_jpeg
+        .extend_from_slice(b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+    big_jpeg.extend_from_slice(b"\xFF\xC0\x00\x0B\x08\x00\x10\x00\x10\x01\x01\x11\x00"); // SOF0
+    big_jpeg.extend_from_slice(b"\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00"); // SOS
+    big_jpeg.resize(8 * 1024 * 1024 + 512 * 1024, 0x33);
+    big_jpeg.extend_from_slice(b"\xFF\x00\x11\xFF\xD9"); // byte-stuffed FF 00 then EOI
+    let jpg_len = big_jpeg.len() as u64;
+    let jpg_out = validate_candidate(
+        &MemorySource::new(big_jpeg),
+        FormatId::Jpeg,
+        0,
+        jpg_len + 4096,
+        128 * 1024 * 1024,
+    );
+    assert_eq!(jpg_out.end, CandidateEnd::Complete(jpg_len));
+    assert_eq!(jpg_out.level, ValidationLevel::Validated);
+
+    // 3. >8 MiB PDF (~8.5 MiB before %%EOF)
+    let mut big_pdf = b"%PDF-1.7\n1 0 obj\n".to_vec();
+    big_pdf.resize(8 * 1024 * 1024 + 512 * 1024, b'A');
+    big_pdf.extend_from_slice(b"\nendobj\ntrailer\n<<>>\n%%EOF\n");
+    let pdf_len = big_pdf.len() as u64;
+    let pdf_out = validate_candidate(
+        &MemorySource::new(big_pdf),
+        FormatId::Pdf,
+        0,
+        pdf_len + 4096,
+        256 * 1024 * 1024,
+    );
+    assert_eq!(pdf_out.end, CandidateEnd::Complete(pdf_len));
+    assert_eq!(pdf_out.level, ValidationLevel::Validated);
+
+    // 4. >8 MiB GIF (~8.5 MiB sub-blocks)
+    let mut big_gif = Vec::with_capacity(9 * 1024 * 1024);
+    big_gif.extend_from_slice(b"GIF89a\x10\x00\x10\x00\x00\x00\x00");
+    big_gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 16, 0, 16, 0, 0, 0x08]);
+    let mut rem_gif = 8 * 1024 * 1024 + 512 * 1024usize;
+    while rem_gif > 0 {
+        let block = rem_gif.min(255);
+        big_gif.push(block as u8);
+        big_gif.resize(big_gif.len() + block, 0x11);
+        rem_gif -= block;
+    }
+    big_gif.push(0x00);
+    big_gif.push(0x3B);
+    let gif_len = big_gif.len() as u64;
+    let gif_out = validate_candidate(
+        &MemorySource::new(big_gif),
+        FormatId::Gif,
+        0,
+        gif_len + 1024,
+        128 * 1024 * 1024,
+    );
+    assert_eq!(gif_out.end, CandidateEnd::Complete(gif_len));
+
+    // 5. >8 MiB GZIP (random-ish incompressible payload >8.5 MiB)
+    let mut gz_payload = vec![0u8; 8 * 1024 * 1024 + 512 * 1024];
+    let mut x = 0x1234_5678u32;
+    for chunk in gz_payload.as_chunks_mut::<4>().0 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        chunk.copy_from_slice(&x.to_le_bytes());
+    }
+    let big_gz = build_minimal_gzip(&gz_payload)?;
+    let gz_len = big_gz.len() as u64;
+    assert!(gz_len > 8 * 1024 * 1024);
+    let gz_out = validate_candidate(
+        &MemorySource::new(big_gz),
+        FormatId::Gzip,
+        0,
+        gz_len + 4096,
+        512 * 1024 * 1024,
+    );
+    assert_eq!(gz_out.end, CandidateEnd::Complete(gz_len));
+    assert_eq!(gz_out.level, ValidationLevel::Validated);
+
+    // 6. >8 MiB OGG (~8.5 MiB across multiple pages ending with EOS)
+    let mut big_ogg = Vec::new();
+    let total_pages = 140usize; // ~140 * 65KB > 8.5 MiB
+    for p_idx in 0..total_pages {
+        let mut page = vec![0u8; 27 + 255 + 255 * 255];
+        page[0..4].copy_from_slice(b"OggS");
+        page[4] = 0;
+        page[5] = if p_idx == 0 {
+            0x02 // BOS
+        } else if p_idx + 1 == total_pages {
+            0x04 // EOS
+        } else {
+            0x00
+        };
+        page[26] = 255;
+        page[27..27 + 255].fill(255);
+        let mut crc = 0u32;
+        for &b in &page {
+            crc ^= u32::from(b) << 24;
+            for _ in 0..8 {
+                crc = if (crc & 0x8000_0000) != 0 {
+                    (crc << 1) ^ 0x04C1_1DB7
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        big_ogg.extend_from_slice(&page);
+    }
+    let ogg_len = big_ogg.len() as u64;
+    assert!(ogg_len > 8 * 1024 * 1024);
+    let ogg_out = validate_candidate(
+        &MemorySource::new(big_ogg),
+        FormatId::Ogg,
+        0,
+        ogg_len + 4096,
+        1024 * 1024 * 1024,
+    );
+    assert_eq!(ogg_out.end, CandidateEnd::Complete(ogg_len));
+    assert_eq!(ogg_out.level, ValidationLevel::Validated);
+
+    // 7. Multi-strip TIFF with array-valued StripOffsets (0x0111) & StripByteCounts (0x0117)
+    // where byte_len > 4 (3 strips -> 12 bytes each).
+    let mut tiff = vec![0u8; 16_384];
+    tiff[0..4].copy_from_slice(b"II\x2A\x00");
+    tiff[4..8].copy_from_slice(&8u32.to_le_bytes()); // IFD0 at 8
+    tiff[8..10].copy_from_slice(&2u16.to_le_bytes()); // 2 entries
+    // Entry 0: StripOffsets (0x0111), LONG (4), count=3, array at offset 100
+    let e0 = 10usize;
+    tiff[e0..e0 + 2].copy_from_slice(&0x0111u16.to_le_bytes());
+    tiff[e0 + 2..e0 + 4].copy_from_slice(&4u16.to_le_bytes());
+    tiff[e0 + 4..e0 + 8].copy_from_slice(&3u32.to_le_bytes());
+    tiff[e0 + 8..e0 + 12].copy_from_slice(&100u32.to_le_bytes());
+    // Entry 1: StripByteCounts (0x0117), LONG (4), count=3, array at offset 120
+    let e1 = 22usize;
+    tiff[e1..e1 + 2].copy_from_slice(&0x0117u16.to_le_bytes());
+    tiff[e1 + 2..e1 + 4].copy_from_slice(&4u16.to_le_bytes());
+    tiff[e1 + 4..e1 + 8].copy_from_slice(&3u32.to_le_bytes());
+    tiff[e1 + 8..e1 + 12].copy_from_slice(&120u32.to_le_bytes());
+    // Strip offsets: [1000, 2000, 12000], Strip lengths: [500, 500, 2000] -> max_end = 14000
+    for (idx, off) in [1000u32, 2000, 12000].iter().enumerate() {
+        tiff[100 + idx * 4..104 + idx * 4].copy_from_slice(&off.to_le_bytes());
+    }
+    for (idx, len) in [500u32, 500, 2000].iter().enumerate() {
+        tiff[120 + idx * 4..124 + idx * 4].copy_from_slice(&len.to_le_bytes());
+    }
+    let tiff_out = validate_candidate(
+        &MemorySource::new(tiff),
+        FormatId::TiffRaw,
+        0,
+        16_384,
+        256 * 1024 * 1024,
+    );
+    assert_eq!(tiff_out.end, CandidateEnd::Complete(14_000));
+    assert_eq!(tiff_out.extension, "tif");
+
+    Ok(())
+}
+
+#[test]
+fn bug09_exfat_nofatchain_multicluster_subdir_ntfs_sparse_and_export_truncation() -> TestResult {
+    // 1. exFAT multi-cluster subdirectory with NoFatChain = true (FAT entries all 0!).
+    let mut exfat = vec![0u8; 64 * 512];
+    exfat[3..11].copy_from_slice(b"EXFAT   ");
+    exfat[80..84].copy_from_slice(&4u32.to_le_bytes()); // FatOffset sectors
+    exfat[84..88].copy_from_slice(&4u32.to_le_bytes()); // FatLength sectors
+    exfat[88..92].copy_from_slice(&8u32.to_le_bytes()); // ClusterHeapOffset sectors
+    exfat[92..96].copy_from_slice(&32u32.to_le_bytes()); // ClusterCount
+    exfat[96..100].copy_from_slice(&3u32.to_le_bytes()); // Root cluster = 3
+    exfat[108] = 9; // 512B/sector
+    exfat[109] = 0; // 512B/cluster
+    let heap = 8 * 512;
+    // Root cluster 3: Allocation Bitmap (0x81) at cluster 2 + Subdir "BIGDIR" at cluster 5 with NoFatChain
+    let root_off = heap + 512;
+    exfat[root_off] = 0x81;
+    exfat[root_off + 20..root_off + 24].copy_from_slice(&2u32.to_le_bytes());
+    exfat[root_off + 24..root_off + 32].copy_from_slice(&4u64.to_le_bytes());
+    // Subdir File entry (0x85, dir attr 0x0010)
+    let sd_off = root_off + 32;
+    exfat[sd_off] = 0x85;
+    exfat[sd_off + 1] = 2; // secondary_count
+    exfat[sd_off + 4..sd_off + 6].copy_from_slice(&0x0010u16.to_le_bytes());
+    // Subdir Stream entry (0xC0, flags = 0x02 NoFatChain, first_cluster = 5, data_length = 1024 = 2 clusters!)
+    exfat[sd_off + 32] = 0xC0;
+    exfat[sd_off + 33] = 0x02; // NoFatChain!
+    exfat[sd_off + 35] = 6; // name len "BIGDIR"
+    exfat[sd_off + 52..sd_off + 56].copy_from_slice(&5u32.to_le_bytes());
+    exfat[sd_off + 56..sd_off + 64].copy_from_slice(&1024u64.to_le_bytes());
+    // Subdir FileName entry (0xC1)
+    exfat[sd_off + 64] = 0xC1;
+    for (i, u) in "BIGDIR".encode_utf16().enumerate() {
+        exfat[sd_off + 66 + i * 2..sd_off + 68 + i * 2].copy_from_slice(&u.to_le_bytes());
+    }
+
+    // Subdir cluster 5 (first 512B): 16 dummy non-matching 32-byte entries (0x83 volume label) so
+    // the deleted file lives in cluster 6 (second contiguous cluster, FAT[5] == 0!).
+    let sub_c5 = heap + (5 - 2) * 512;
+    for i in 0..16 {
+        exfat[sub_c5 + i * 32] = 0x83;
+    }
+    let sub_c6 = heap + (6 - 2) * 512;
+    exfat[sub_c6] = 0x05; // deleted File
+    exfat[sub_c6 + 1] = 2;
+    exfat[sub_c6 + 32] = 0x40; // deleted Stream
+    exfat[sub_c6 + 33] = 0x02; // NoFatChain
+    exfat[sub_c6 + 35] = 8; // "deep.bin"
+    exfat[sub_c6 + 52..sub_c6 + 56].copy_from_slice(&10u32.to_le_bytes());
+    exfat[sub_c6 + 56..sub_c6 + 64].copy_from_slice(&64u64.to_le_bytes());
+    exfat[sub_c6 + 64] = 0x41;
+    for (i, u) in "deep.bin".encode_utf16().enumerate() {
+        exfat[sub_c6 + 66 + i * 2..sub_c6 + 68 + i * 2].copy_from_slice(&u.to_le_bytes());
+    }
+
+    let exfat_mem = MemorySource::new(exfat);
+    let mut next_id = 1u64;
+    let ex_scan = broomie_recovery::fs_meta::exfat::scan_exfat(
+        &exfat_mem,
+        &mut next_id,
+        &CancellationToken::new(),
+    )?;
+    assert!(
+        ex_scan
+            .candidates
+            .iter()
+            .any(|c| c.original_name.as_deref() == Some("deep.bin")
+                && c.virtual_path.as_deref() == Some("<Deleted Root>/BIGDIR/deep.bin")),
+        "must discover deleted file in 2nd cluster of NoFatChain directory"
+    );
+
+    // 2. NTFS sparse runs (`off_bytes == 0`): verify Extent::sparse + zero-fill preserves later offsets!
+    // Run 1: 1 cluster @ LCN 2 (header 0x11, len=1, off=2)
+    // Run 2: 2 sparse clusters (header 0x01, len=2, off_bytes=0)
+    // Run 3: 1 cluster @ LCN 5 (delta = +3 from LCN 2, header 0x11, len=1, off=3)
+    let runs = [0x11u8, 1, 2, 0x01, 2, 0x11, 1, 3, 0x00];
+    let extents = broomie_recovery::fs_meta::ntfs::decode_data_runs(&runs, 512);
+    assert_eq!(extents.len(), 3);
+    assert_eq!(
+        extents[0],
+        Extent {
+            offset: 1024,
+            length: 512
+        }
+    );
+    assert!(extents[1].is_sparse());
+    assert_eq!(extents[1].length, 1024);
+    assert_eq!(
+        extents[2],
+        Extent {
+            offset: 2560,
+            length: 512
+        }
+    );
+
+    let mut sparse_disk = vec![0u8; 4096];
+    sparse_disk[1024..1536].fill(0x11);
+    sparse_disk[2560..3072].fill(0x22);
+    let sparse_mem = MemorySource::new(sparse_disk);
+    let mut streamed = Vec::new();
+    let written = broomie_recovery::io_engine::stream_extents_to_writer(
+        &sparse_mem,
+        &extents,
+        2048,
+        &mut streamed,
+    )?;
+    assert_eq!(written, 2048);
+    assert!(streamed[0..512].iter().all(|&b| b == 0x11));
+    assert!(streamed[512..1536].iter().all(|&b| b == 0x00));
+    assert!(streamed[1536..2048].iter().all(|&b| b == 0x22));
+
+    // 3. `export_candidates` truncation reporting (short read / EOF must fail, not fake succeeded=1).
+    let tmp = TempDir::new()?;
+    let short_src = MemorySource::new(vec![0xABu8; 100]);
+    let fake_src_path = PathBuf::from("/nonexistent/virtual_short.img");
+    let export_dir = tmp.path().join("out");
+    let cand = broomie_recovery::RecoveryCandidate {
+        id: 42,
+        tier: RecoveryTier::RawCarving,
+        kind: "Test".to_string(),
+        category: broomie_recovery::MediaCategory::Other,
+        extension: "bin".to_string(),
+        original_name: Some("truncated.bin".to_string()),
+        virtual_path: None,
+        offset: 0,
+        extents: vec![Extent {
+            offset: 0,
+            length: 500,
+        }],
+        size_bytes: 500,
+        validation: ValidationLevel::Heuristic,
+        recoverability: Recoverability::Unverified,
+        timestamps: Default::default(),
+        resident_data: None,
+    };
+    let summary = export_candidates(
+        &short_src,
+        &fake_src_path,
+        &[cand],
+        &export_dir,
+        ConflictPolicy::Rename,
+        true,
+        false,
+        &[],
+    )?;
+    assert_eq!(summary.succeeded, 0);
+    assert_eq!(summary.failed, 1);
+    assert_eq!(summary.bytes_written, 100);
+    assert_eq!(summary.items[0].bytes_written, 100);
+    assert!(
+        summary.items[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("truncated"))
+    );
+
+    // 4. Aligned raw `ReadAt` bounce buffer rejects unaligned raw requests via mock check.
+    let mut raw_backing = vec![0u8; 16_384];
+    for (i, b) in raw_backing.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let mut out = vec![0u8; 1300];
+    let got = broomie_recovery::io_engine::read_at_sector_aligned(
+        4096,
+        raw_backing.len() as u64,
+        4099,
+        &mut out,
+        |off, buf| {
+            assert_eq!(off % 4096, 0, "offset must be 4096-aligned");
+            assert_eq!(buf.len() % 4096, 0, "length must be 4096-aligned");
+            let s = off as usize;
+            let n = (raw_backing.len() - s).min(buf.len());
+            buf[..n].copy_from_slice(&raw_backing[s..s + n]);
+            Ok(n)
+        },
+    )?;
+    assert_eq!(got, 1300);
+    assert_eq!(&out[..], &raw_backing[4099..4099 + 1300]);
+
+    Ok(())
+}
+
+#[test]
+fn snapshots_vss_apfs_and_windows_verbatim_prefix_containment() -> TestResult {
+    // 1. VSS trailing backslash normalization and real vssadmin Creation Time parsing.
+    let vss_out = "\
+Shadow Copy ID: {aaaa-bbbb}
+Original Volume: (C:)\\\\?\\Volume{xyz}\\
+Shadow Copy Volume: \\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy12
+Creation Time: 12/3/2026 2:30:00 PM
+";
+    let vss = parse_vssadmin_output(vss_out);
+    assert_eq!(vss.len(), 1);
+    assert_eq!(
+        vss[0].root_path,
+        PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy12\")
+    );
+    assert!(vss[0].created_at.is_some());
+    assert_eq!(
+        broomie_recovery::snapshots::normalize_vss_root(
+            r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy3\"
+        ),
+        r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy3\"
+    );
+
+    // 2. macOS APFS Time Machine `.backup` directory resolution.
+    let tmp = TempDir::new()?;
+    let backup_dir = tmp
+        .path()
+        .join(".timemachine")
+        .join("11111111-2222-3333-4444-555555555555")
+        .join("2026-12-03-141500.backup");
+    fs::create_dir_all(backup_dir.join("Users"))?;
+    let resolved_apfs = broomie_recovery::snapshots::resolve_apfs_snapshot_root_in(
+        tmp.path(),
+        "com.apple.TimeMachine.2026-12-03-141500.local",
+    );
+    assert_eq!(resolved_apfs, backup_dir);
+
+    // 3. Windows `\\?\` & `\\?\UNC\` verbatim prefix containment checks.
+    use broomie_recovery::safety::windows_path_starts_with_ci;
+    assert!(windows_path_starts_with_ci(
+        r"\\?\C:\Windows\System32",
+        r"C:\Windows"
+    ));
+    assert!(windows_path_starts_with_ci(
+        r"C:\Users\Alice\.ssh\id_rsa",
+        r"\\?\c:\users\alice\.ssh"
+    ));
+    assert!(windows_path_starts_with_ci(
+        r"\\?\UNC\fileserver\share\docs",
+        r"\\fileserver\share"
+    ));
+    assert!(!windows_path_starts_with_ci(
+        r"\\?\C:\Windows_Backup\file",
+        r"C:\Windows"
+    ));
+
+    Ok(())
 }

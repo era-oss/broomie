@@ -66,6 +66,7 @@ impl MediaHashCache for StorageMediaHashCache {
                     bitrate: rec.bitrate,
                     duration_ms: rec.duration_ms,
                     updated_at: now,
+                    is_lossless: false,
                 })
             })
             .collect();

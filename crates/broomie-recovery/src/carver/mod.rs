@@ -12,7 +12,7 @@ use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 use crate::carver::formats::{FormatId, FormatSpec, signature_bucket};
-use crate::carver::validation::{CandidateEnd, MAX_PROBE_BYTES, validate_candidate};
+use crate::carver::validation::{CandidateEnd, validate_candidate};
 use crate::drives::check_destination;
 use crate::fs_meta::{FreeExtentMap, compute_recoverability};
 use crate::io_engine::{ReadAt, ResilientReader, stream_extents_to_writer};
@@ -84,8 +84,10 @@ where
         }
     };
 
-    let target_total_bytes: u64 = ranges.iter().map(|r| r.length).sum();
-    let max_file_size = config.max_file_size.unwrap_or(MAX_PROBE_BYTES);
+    let target_total_bytes: u64 = ranges
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.length));
+    let max_file_size = config.max_file_size.unwrap_or(u64::MAX);
 
     let mut resilient = ResilientReader::new(reader, sector_size)?;
     let mut candidates = Vec::new();
@@ -338,7 +340,10 @@ pub fn export_candidates(
         }
     }
 
-    let total_needed: u64 = candidates.iter().map(|c| c.size_bytes).sum();
+    let total_needed: u64 = candidates
+        .iter()
+        .try_fold(0u64, |acc, c| acc.checked_add(c.size_bytes))
+        .unwrap_or(u64::MAX);
     if !dry_run {
         std::fs::create_dir_all(&safe_dest)?;
         if let Ok(avail) = available_space_bytes(&safe_dest)
@@ -396,26 +401,45 @@ pub fn export_candidates(
             continue;
         }
 
+        let mut actual_written = 0u64;
         let write_res = write_atomic_noclobber(&safe_dest, &base_name, |out| {
             use std::io::Write;
             if let Some(ref inline) = cand.resident_data {
                 out.write_all(inline)?;
+                actual_written = inline.len() as u64;
                 return Ok(());
             }
-            stream_extents_to_writer(reader, &cand.extents, cand.size_bytes, out)?;
+            actual_written = stream_extents_to_writer(reader, &cand.extents, cand.size_bytes, out)?;
             Ok(())
         });
 
         match write_res {
-            Ok(written_path) => {
-                summary.succeeded += 1;
-                summary.bytes_written = summary.bytes_written.saturating_add(cand.size_bytes);
+            Ok(written_path) if actual_written < cand.size_bytes => {
+                summary.failed += 1;
+                summary.bytes_written = summary.bytes_written.saturating_add(actual_written);
                 summary.items.push(RecoveryExportItemResult {
                     candidate_id: Some(cand.id),
                     label: base_name,
                     source_desc: format!("offset:0x{:x}", cand.offset),
                     destination: Some(written_path),
-                    bytes_written: cand.size_bytes,
+                    bytes_written: actual_written,
+                    skipped: false,
+                    dry_run: false,
+                    error: Some(format!(
+                        "truncated read: wrote {actual_written} of {} bytes",
+                        cand.size_bytes
+                    )),
+                });
+            }
+            Ok(written_path) => {
+                summary.succeeded += 1;
+                summary.bytes_written = summary.bytes_written.saturating_add(actual_written);
+                summary.items.push(RecoveryExportItemResult {
+                    candidate_id: Some(cand.id),
+                    label: base_name,
+                    source_desc: format!("offset:0x{:x}", cand.offset),
+                    destination: Some(written_path),
+                    bytes_written: actual_written,
                     skipped: false,
                     dry_run: false,
                     error: None,

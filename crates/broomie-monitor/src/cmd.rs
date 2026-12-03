@@ -1,12 +1,13 @@
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Runs a read-only external command with a hard wall-clock timeout and stdout byte cap.
 ///
 /// Returns `Some(stdout)` if the process exits before `timeout` (regardless of exit code,
 /// because diagnostic tools like `smartctl` encode SMART status flags in non-zero exit codes).
-/// Returns `None` if the binary cannot be spawned, times out, or produces no output error.
+/// Returns `None` if the binary cannot be spawned, times out, or produces an output error.
 pub(crate) fn run_command_bounded(
     program: &str,
     args: &[&str],
@@ -25,11 +26,27 @@ pub(crate) fn run_command_bounded(
         .spawn()
         .ok()?;
 
-    let stdout = child.stdout.take()?;
-    let reader_handle = std::thread::spawn(move || {
+    let mut stdout = child.stdout.take()?;
+    let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let (tx, rx) = mpsc::sync_channel(1);
+
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
-        drop(stdout.take(max_bytes).read_to_end(&mut buf));
-        buf
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = cap.saturating_sub(buf.len());
+                    if remaining > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        drop(tx.send(buf));
     });
 
     let deadline = Instant::now() + timeout;
@@ -37,12 +54,16 @@ pub(crate) fn run_command_bounded(
         match child.try_wait() {
             Ok(Some(_status)) => break true,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     drop(child.kill());
                     drop(child.wait());
                     break false;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                let sleep_for = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(10));
+                std::thread::sleep(sleep_for);
             }
             Err(_) => {
                 drop(child.kill());
@@ -52,10 +73,60 @@ pub(crate) fn run_command_bounded(
         }
     };
 
-    let bytes = reader_handle.join().ok()?;
     if !exited {
+        // Do not block on thread join: a descendant process that inherited stdout would hang past timeout.
         return None;
     }
 
+    // Bound pipe-drain wait to the remaining timeout budget (plus a tiny grace window for fast exits)
+    // so an orphaned grandchild keeping the stdout FD open cannot hang past timeout.
+    let drain_wait = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(25));
+    let bytes = rx.recv_timeout(drain_wait).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_command_bounded_returns_stdout_within_timeout_and_caps_bytes() {
+        let out = run_command_bounded(
+            "sh",
+            &["-c", "printf 'hello world'"],
+            Duration::from_secs(2),
+            5,
+        );
+        assert_eq!(out.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn run_command_bounded_does_not_hang_on_timeout_or_inherited_stdout() {
+        let start = Instant::now();
+        let timed_out =
+            run_command_bounded("sh", &["-c", "sleep 10"], Duration::from_millis(80), 4096);
+        assert_eq!(timed_out, None);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "sleep timeout took too long: {:?}",
+            start.elapsed()
+        );
+
+        // Parent exits immediately while backgrounded child inherits stdout FD.
+        let fd_start = Instant::now();
+        let inherited = run_command_bounded(
+            "sh",
+            &["-c", "sleep 10 & echo ok"],
+            Duration::from_millis(100),
+            4096,
+        );
+        assert_eq!(inherited, None);
+        assert!(
+            fd_start.elapsed() < Duration::from_secs(1),
+            "inherited stdout FD hung past timeout: {:?}",
+            fd_start.elapsed()
+        );
+    }
 }

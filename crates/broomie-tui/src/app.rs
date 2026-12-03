@@ -1,9 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use broomie_core::analyzer::{
@@ -84,6 +83,7 @@ use crate::views;
 
 static PANIC_HOOK_ONCE: Once = Once::new();
 static GUARD_PANIC_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GUARD_OWNER_THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
 
 /// Size threshold presets (in MiB) for `4: Disk -> Large/Old`.
 pub const LARGE_FILE_THRESHOLDS_MB: [u64; 4] = [50, 100, 500, 1024];
@@ -713,6 +713,7 @@ pub enum TuiEffect {
         item: CleanItem,
         plan: ElevationPlan,
     },
+    RunElevatedCore(CoreCommand),
     CopyClipboard(String),
     Quit,
 }
@@ -721,7 +722,11 @@ pub enum TuiEffect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum BusyOp {
     CleanerScan,
+    ExternalVolumeScan,
+    SmartCareScan,
     Clean,
+    SmartCareApply,
+    HygieneProfile,
     Reap,
     DiskTree,
     DiskLargeOld,
@@ -735,12 +740,15 @@ enum BusyOp {
     AuditLogs,
     DiagnosticLogs,
     ToolsApps,
+    ToolsInstalledApps,
     ToolsOrphans,
     ToolsOutdated,
     ToolsStartup,
     SentinelStatus,
+    SentinelService,
     SentinelEvents,
     AutoStartStatus,
+    AutoStartSet,
     Optimizations,
     ApplyOptimization,
     Uninstall,
@@ -748,11 +756,15 @@ enum BusyOp {
     UpdateApply,
     RecoveryTrash,
     RecoverySnapshots,
+    RecoverySnapshotBrowse,
     RecoveryDrives,
+    RecoverySourceInspect,
     RecoveryScan,
     RecoveryExport,
     RecoveryImage,
     RecoverySessions,
+    RecoverySessionLoad,
+    RecoverySessionDelete,
 }
 
 /// Complete Elm/TEA state for the 10-tab `broomie` terminal UI.
@@ -2052,6 +2064,12 @@ impl AppState {
         }
     }
 
+    fn clear_busy(&mut self) {
+        self.busy_ops.clear();
+        self.is_busy = false;
+        self.busy_label = None;
+    }
+
     fn clamp_selections(&mut self) {
         let cleaner_len = self.cleaner_items().len();
         self.cleaner_selected = clamp_index(self.cleaner_selected, cleaner_len);
@@ -2334,10 +2352,14 @@ impl AppState {
                 scanned_files,
                 ..
             } => {
-                self.start_busy(
-                    BusyOp::CleanerScan,
-                    Some(format!("{module_id} ({scanned_files})")),
-                );
+                let msg = Some(format!("{module_id} ({scanned_files})"));
+                if self.busy_ops.contains(&BusyOp::SmartCareScan) {
+                    self.start_busy(BusyOp::SmartCareScan, msg);
+                } else if self.busy_ops.contains(&BusyOp::ExternalVolumeScan) {
+                    self.start_busy(BusyOp::ExternalVolumeScan, msg);
+                } else {
+                    self.start_busy(BusyOp::CleanerScan, msg);
+                }
             }
             CoreEvent::ScanCompleted(mut summary) => {
                 self.finish_busy(BusyOp::CleanerScan);
@@ -2425,7 +2447,13 @@ impl AppState {
                     Language::En => format!("Clean {completed}/{total}"),
                     Language::Vi => format!("Đang dọn {completed}/{total}"),
                 };
-                self.start_busy(BusyOp::Clean, Some(msg));
+                if self.busy_ops.contains(&BusyOp::SmartCareApply) {
+                    self.start_busy(BusyOp::SmartCareApply, Some(msg));
+                } else if self.busy_ops.contains(&BusyOp::HygieneProfile) {
+                    self.start_busy(BusyOp::HygieneProfile, Some(msg));
+                } else {
+                    self.start_busy(BusyOp::Clean, Some(msg));
+                }
             }
             CoreEvent::CleanCompleted(summary) => {
                 self.finish_busy(BusyOp::Clean);
@@ -2847,7 +2875,7 @@ impl AppState {
                 }
             }
             CoreEvent::SmartCareReady(report) => {
-                self.finish_busy(BusyOp::CleanerScan);
+                self.finish_busy(BusyOp::SmartCareScan);
                 let safe_count = report.safe_clean_items.len();
                 let safe_bytes = format_bytes(report.safe_reclaimable_bytes);
                 let skipped = report.skipped_non_safe_count;
@@ -2864,7 +2892,7 @@ impl AppState {
                 self.smart_care_report = Some(report);
             }
             CoreEvent::SmartCareApplied(res) => {
-                self.finish_busy(BusyOp::Clean);
+                self.finish_busy(BusyOp::SmartCareApply);
                 let pre_score = self
                     .smart_care_report
                     .as_ref()
@@ -2959,7 +2987,7 @@ impl AppState {
                 profile_name,
                 summary,
             } => {
-                self.finish_busy(BusyOp::Clean);
+                self.finish_busy(BusyOp::HygieneProfile);
                 let dry_run = summary.mode == DeletionMode::DryRun;
                 if !dry_run {
                     let mut cleaned_ids = Vec::new();
@@ -3073,6 +3101,7 @@ impl AppState {
             }
             CoreEvent::SentinelStatusReady(status) => {
                 self.finish_busy(BusyOp::SentinelStatus);
+                self.finish_busy(BusyOp::SentinelService);
                 let was_toggle = std::mem::take(&mut self.sentinel_toggle_pending);
                 if was_toggle {
                     let state_lbl = if status.service_installed {
@@ -3104,6 +3133,7 @@ impl AppState {
             }
             CoreEvent::AutoStartStatusReady(status) => {
                 self.finish_busy(BusyOp::AutoStartStatus);
+                self.finish_busy(BusyOp::AutoStartSet);
                 self.config.start_with_system = status.enabled;
                 let was_toggle = std::mem::take(&mut self.auto_start_toggle_pending);
                 if was_toggle {
@@ -3189,7 +3219,7 @@ impl AppState {
                 rel_path,
                 entries,
             } => {
-                self.finish_busy(BusyOp::RecoverySnapshots);
+                self.finish_busy(BusyOp::RecoverySnapshotBrowse);
                 self.recovery_snapshot_browsing = Some(snapshot_id);
                 self.recovery_snapshot_rel_path = rel_path;
                 self.recovery_snapshot_entries = entries;
@@ -3202,7 +3232,7 @@ impl AppState {
                 self.clamp_selections();
             }
             CoreEvent::DriveInspectionReady(inspection) => {
-                self.finish_busy(BusyOp::RecoveryDrives);
+                self.finish_busy(BusyOp::RecoverySourceInspect);
                 self.recovery_inspection = Some(inspection);
             }
             CoreEvent::RecoverySourceHexReady {
@@ -3332,7 +3362,7 @@ impl AppState {
                 candidates,
                 virtual_tree,
             } => {
-                self.finish_busy(BusyOp::RecoverySessions);
+                self.finish_busy(BusyOp::RecoverySessionLoad);
                 self.recovery_scan_session_id = Some(session.id.clone());
                 self.recovery_scan_source_path = Some(PathBuf::from(&session.source_path));
                 self.recovery_candidates = candidates;
@@ -3360,19 +3390,19 @@ impl AppState {
                 session_id,
                 deleted,
             } => {
-                self.finish_busy(BusyOp::RecoverySessions);
+                self.finish_busy(BusyOp::RecoverySessionDelete);
                 if deleted {
                     self.recovery_sessions.retain(|s| s.id != session_id);
                     self.clamp_selections();
                 }
             }
             CoreEvent::Error(msg) => {
-                self.busy_ops.clear();
-                self.is_busy = false;
-                self.busy_label = None;
+                self.clear_busy();
                 self.sentinel_toggle_pending = false;
                 self.auto_start_toggle_pending = false;
                 self.recovery_pending_export = false;
+                self.recovery_scan_progress = None;
+                self.recovery_image_progress = None;
                 self.handle_elevation_submit_error(&msg);
                 self.record_core_error(msg);
             }
@@ -3650,7 +3680,7 @@ impl AppState {
                                 .filter(|items| !items.is_empty())
                             {
                                 let label = tr(self.language, "status.cleaning").to_string();
-                                self.start_busy(BusyOp::Clean, Some(label));
+                                self.start_busy(BusyOp::SmartCareApply, Some(label));
                                 effects.push(TuiEffect::DispatchCore(
                                     CoreCommand::ApplySmartCareSafe {
                                         items,
@@ -3727,7 +3757,7 @@ impl AppState {
                             ));
                         }
                         ConfirmAction::RecoveryDeleteSession { session_id } => {
-                            self.start_busy(BusyOp::RecoverySessions, None);
+                            self.start_busy(BusyOp::RecoverySessionDelete, None);
                             effects.push(TuiEffect::DispatchCore(
                                 CoreCommand::DeleteRecoverySession { session_id },
                             ));
@@ -3771,7 +3801,7 @@ impl AppState {
                         .map(PathBuf::from)
                         .filter(|_| !self.recovery_snapshot_rel_path.as_os_str().is_empty())
                     {
-                        self.start_busy(BusyOp::RecoverySnapshots, None);
+                        self.start_busy(BusyOp::RecoverySnapshotBrowse, None);
                         effects.push(TuiEffect::DispatchCore(CoreCommand::BrowseSnapshotDir {
                             snapshot_id: snap_id,
                             rel_path: parent,
@@ -4094,16 +4124,22 @@ impl AppState {
                 {
                     match modal.target.clone() {
                         ElevationTarget::Optimize(recommendation) => {
+                            let requires_tty = modal.plan.requires_tty;
                             modal.password.zeroize();
                             modal.submitting = true;
                             modal.error_message = None;
                             let label = tr(self.language, "status.optimizing").to_string();
                             self.start_busy(BusyOp::ApplyOptimization, Some(label));
-                            effects.push(TuiEffect::DispatchCore(CoreCommand::ApplyOptimization {
+                            let cmd = CoreCommand::ApplyOptimization {
                                 recommendation: *recommendation,
                                 dry_run: false,
                                 credential: ElevationCredential::NativePrompt,
-                            }));
+                            };
+                            if requires_tty {
+                                effects.push(TuiEffect::RunElevatedCore(cmd));
+                            } else {
+                                effects.push(TuiEffect::DispatchCore(cmd));
+                            }
                         }
                         ElevationTarget::CleanBatch => {
                             let single_tty = modal.items.len() == 1
@@ -4118,6 +4154,8 @@ impl AppState {
                                     });
                                 }
                             } else {
+                                let requires_tty = modal.plan.requires_tty
+                                    || modal.elevated_items.iter().any(|(_, p)| p.requires_tty);
                                 modal.password.zeroize();
                                 modal.submitting = true;
                                 modal.error_message = None;
@@ -4125,14 +4163,17 @@ impl AppState {
                                 let mode = modal.mode;
                                 let label = tr(self.language, "status.cleaning").to_string();
                                 self.start_busy(BusyOp::Clean, Some(label));
-                                effects.push(TuiEffect::DispatchCore(
-                                    CoreCommand::CleanItemsElevated {
-                                        items,
-                                        mode,
-                                        allow_active: false,
-                                        credential: ElevationCredential::NativePrompt,
-                                    },
-                                ));
+                                let cmd = CoreCommand::CleanItemsElevated {
+                                    items,
+                                    mode,
+                                    allow_active: false,
+                                    credential: ElevationCredential::NativePrompt,
+                                };
+                                if requires_tty {
+                                    effects.push(TuiEffect::RunElevatedCore(cmd));
+                                } else {
+                                    effects.push(TuiEffect::DispatchCore(cmd));
+                                }
                             }
                         }
                     }
@@ -4323,7 +4364,7 @@ impl AppState {
                     .is_some_and(|s| s.service_installed);
                 self.sentinel_toggle_pending = true;
                 let label = tr(self.language, "status.sentinel_updating").to_string();
-                self.start_busy(BusyOp::SentinelStatus, Some(label));
+                self.start_busy(BusyOp::SentinelService, Some(label));
                 if installed {
                     effects.push(TuiEffect::DispatchCore(
                         CoreCommand::UninstallSentinelService,
@@ -5578,7 +5619,7 @@ impl AppState {
                             });
                             Vec::new()
                         } else {
-                            self.start_busy(BusyOp::CleanerScan, Some(scan_label));
+                            self.start_busy(BusyOp::SmartCareScan, Some(scan_label));
                             vec![TuiEffect::DispatchCore(CoreCommand::RunSmartCareScan)]
                         }
                     }
@@ -5781,7 +5822,7 @@ impl AppState {
                                 .parent()
                                 .map(PathBuf::from)
                                 .unwrap_or_default();
-                            self.start_busy(BusyOp::RecoverySnapshots, None);
+                            self.start_busy(BusyOp::RecoverySnapshotBrowse, None);
                             vec![TuiEffect::DispatchCore(CoreCommand::BrowseSnapshotDir {
                                 snapshot_id,
                                 rel_path: parent,
@@ -5792,7 +5833,7 @@ impl AppState {
                                 && entry.is_dir
                             {
                                 let rel_path = entry.rel_path.clone();
-                                self.start_busy(BusyOp::RecoverySnapshots, None);
+                                self.start_busy(BusyOp::RecoverySnapshotBrowse, None);
                                 vec![TuiEffect::DispatchCore(CoreCommand::BrowseSnapshotDir {
                                     snapshot_id,
                                     rel_path,
@@ -5806,7 +5847,7 @@ impl AppState {
                         self.recovery_snapshots.len(),
                     )) {
                         let snapshot_id = snap.id.clone();
-                        self.start_busy(BusyOp::RecoverySnapshots, None);
+                        self.start_busy(BusyOp::RecoverySnapshotBrowse, None);
                         vec![TuiEffect::DispatchCore(CoreCommand::BrowseSnapshotDir {
                             snapshot_id,
                             rel_path: PathBuf::new(),
@@ -5824,7 +5865,7 @@ impl AppState {
                         self.recovery_drives.len(),
                     )) {
                         let source_path = drive.device_path.clone();
-                        self.start_busy(BusyOp::RecoveryDrives, None);
+                        self.start_busy(BusyOp::RecoverySourceInspect, None);
                         vec![TuiEffect::DispatchCore(
                             CoreCommand::InspectRecoverySource { source_path },
                         )]
@@ -5838,7 +5879,7 @@ impl AppState {
                         self.recovery_sessions.len(),
                     )) {
                         let session_id = session.id.clone();
-                        self.start_busy(BusyOp::RecoverySessions, None);
+                        self.start_busy(BusyOp::RecoverySessionLoad, None);
                         vec![TuiEffect::DispatchCore(CoreCommand::LoadRecoverySession {
                             session_id,
                             category: None,
@@ -6286,7 +6327,7 @@ impl AppState {
         };
         self.auto_start_toggle_pending = true;
         let label = tr(self.language, "status.autostart_updating").to_string();
-        self.start_busy(BusyOp::AutoStartStatus, Some(label));
+        self.start_busy(BusyOp::AutoStartSet, Some(label));
         vec![TuiEffect::DispatchCore(CoreCommand::SetAutoStart {
             enabled: !currently_enabled,
             mode,
@@ -6871,11 +6912,39 @@ fn restore_crossterm_terminal() {
     }
 }
 
+fn set_panic_guard_owner(thread_id: Option<std::thread::ThreadId>) {
+    let mut owner = GUARD_OWNER_THREAD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *owner = thread_id;
+}
+
+fn claim_panic_restore_for_thread(panicking_thread: std::thread::ThreadId) -> bool {
+    if !GUARD_PANIC_ACTIVE.load(Ordering::SeqCst) {
+        return false;
+    }
+    let owner_matches = {
+        let owner = GUARD_OWNER_THREAD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *owner == Some(panicking_thread)
+    };
+    if !owner_matches {
+        return false;
+    }
+    if GUARD_PANIC_ACTIVE.swap(false, Ordering::SeqCst) {
+        set_panic_guard_owner(None);
+        true
+    } else {
+        false
+    }
+}
+
 fn ensure_panic_hook_installed() {
     PANIC_HOOK_ONCE.call_once(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if GUARD_PANIC_ACTIVE.swap(false, Ordering::SeqCst) {
+            if claim_panic_restore_for_thread(std::thread::current().id()) {
                 restore_crossterm_terminal();
             }
             prev(info);
@@ -6906,6 +6975,7 @@ impl<O: TerminalOps> TerminalGuard<O> {
         }
         ops.enter()?;
         if install_panic_hook {
+            set_panic_guard_owner(Some(std::thread::current().id()));
             GUARD_PANIC_ACTIVE.store(true, Ordering::SeqCst);
         }
         Ok(Self {
@@ -6932,6 +7002,7 @@ impl<O: TerminalOps> TerminalGuard<O> {
             self.active = false;
             if self.install_global_panic_flag {
                 GUARD_PANIC_ACTIVE.store(false, Ordering::SeqCst);
+                set_panic_guard_owner(None);
             }
         }
         Ok(())
@@ -6943,6 +7014,7 @@ impl<O: TerminalOps> TerminalGuard<O> {
             self.ops.enter()?;
             self.active = true;
             if self.install_global_panic_flag {
+                set_panic_guard_owner(Some(std::thread::current().id()));
                 GUARD_PANIC_ACTIVE.store(true, Ordering::SeqCst);
             }
         }
@@ -6958,6 +7030,7 @@ impl<O: TerminalOps> TerminalGuard<O> {
             self.active = false;
             if self.install_global_panic_flag {
                 GUARD_PANIC_ACTIVE.store(false, Ordering::SeqCst);
+                set_panic_guard_owner(None);
             }
         }
     }
@@ -6974,7 +7047,7 @@ struct ElevationRunResult {
     summary_msg: String,
 }
 
-async fn suspend_for_elevation_outcome_with_runner<O, F>(
+async fn suspend_for_elevation_outcome_with_async_runner<O, F, Fut>(
     guard: &mut TerminalGuard<O>,
     backend: &Arc<dyn CoreBackend>,
     item: &CleanItem,
@@ -6983,10 +7056,11 @@ async fn suspend_for_elevation_outcome_with_runner<O, F>(
 ) -> Result<ElevationRunResult, TuiError>
 where
     O: TerminalOps,
-    F: FnOnce(&ElevationPlan) -> Result<bool, String>,
+    F: FnOnce(ElevationPlan) -> Fut,
+    Fut: std::future::Future<Output = Result<bool, String>>,
 {
     guard.suspend()?;
-    let run_res = runner(plan);
+    let run_res = runner(plan.clone()).await;
     let resume_res = guard.resume();
 
     let (succeeded, outcome, err_opt, summary_msg) = match run_res {
@@ -7031,6 +7105,22 @@ where
     })
 }
 
+async fn run_interactive_elevated_command(plan: ElevationPlan) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        println!(
+            "\n[broomie] Running elevated command: {}\n",
+            plan.display_command()
+        );
+        std::process::Command::new(&plan.command)
+            .args(&plan.args)
+            .status()
+            .map(|st| st.success())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("elevated command task failed: {e}"))?
+}
+
 /// Suspends the TUI cleanly, executes an elevated command via `runner`, records the outcome
 /// with [`CoreCommand::RecordElevatedAudit`], and restores the TUI raw/alternate screen.
 pub async fn suspend_for_elevation_with_runner<O, F>(
@@ -7044,9 +7134,11 @@ where
     O: TerminalOps,
     F: FnOnce(&ElevationPlan) -> Result<bool, String>,
 {
-    suspend_for_elevation_outcome_with_runner(guard, backend, item, plan, runner)
-        .await
-        .map(|r| r.summary_msg)
+    suspend_for_elevation_outcome_with_async_runner(guard, backend, item, plan, |p| async move {
+        runner(&p)
+    })
+    .await
+    .map(|r| r.summary_msg)
 }
 
 /// Suspends the TUI cleanly to run `plan` interactively (`sudo`, `pkexec`, `osascript`, etc.),
@@ -7057,18 +7149,15 @@ pub async fn suspend_for_elevation(
     item: &CleanItem,
     plan: &ElevationPlan,
 ) -> Result<String, TuiError> {
-    suspend_for_elevation_with_runner(guard, backend, item, plan, |p| {
-        println!(
-            "\n[broomie] Running elevated command: {}\n",
-            p.display_command()
-        );
-        std::process::Command::new(&p.command)
-            .args(&p.args)
-            .status()
-            .map(|st| st.success())
-            .map_err(|e| e.to_string())
-    })
+    suspend_for_elevation_outcome_with_async_runner(
+        guard,
+        backend,
+        item,
+        plan,
+        run_interactive_elevated_command,
+    )
     .await
+    .map(|r| r.summary_msg)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -7078,7 +7167,11 @@ enum TaskKind {
     HardwareHealth,
     ProcessNetwork,
     CleanerScan,
+    ExternalVolumeScan,
+    SmartCareScan,
     Clean,
+    SmartCareApply,
+    HygieneProfile,
     ElevatedAudit,
     Reap,
     DiskTree,
@@ -7091,17 +7184,26 @@ enum TaskKind {
     Snapshot,
     JunkReport,
     RadarTimer,
+    RadarTimerStatus,
+    HygieneTimerStatus,
+    HygieneTimerSet,
     AuditLogs,
     DiagnosticLogs,
     ToolsApps,
+    ToolsInstalledApps,
     ToolsOrphans,
     ToolsOutdated,
     ToolsStartup,
     SentinelStatus,
     SentinelEvents,
+    SentinelAcknowledge,
     SentinelService,
     AutoStartStatus,
     AutoStartSet,
+    TouchIdStatus,
+    TouchIdSet,
+    UniversalAppsScan,
+    UniversalAppsSlim,
     Uninstall,
     StartupToggle,
     ScanOptimizations,
@@ -7111,26 +7213,37 @@ enum TaskKind {
     SaveConfig,
     RecoveryTrash,
     RecoverySnapshots,
+    RecoverySnapshotBrowse,
     RecoveryDrives,
     RecoverySourceInspect,
+    RecoverySourceHex,
+    RecoveryDestCheck,
+    RecoveryPreview,
     RecoveryScan,
     RecoveryExport,
     RecoveryImage,
     RecoverySessions,
+    RecoverySessionLoad,
+    RecoverySessionDelete,
 }
 
 impl TaskKind {
     fn from_command(cmd: &CoreCommand) -> Self {
         match cmd {
             CoreCommand::DetectPlatform => Self::DetectPlatform,
-            CoreCommand::FindAppRemnants { .. } | CoreCommand::ListInstalledApps => Self::ToolsApps,
+            CoreCommand::FindAppRemnants { .. } => Self::ToolsApps,
+            CoreCommand::ListInstalledApps => Self::ToolsInstalledApps,
             CoreCommand::ScanOrphanedAppData => Self::ToolsOrphans,
             CoreCommand::ScanOutdatedPackages => Self::ToolsOutdated,
             CoreCommand::SampleResources => Self::Resources,
             CoreCommand::SampleHardwareHealth => Self::HardwareHealth,
             CoreCommand::SampleProcessNetwork { .. } => Self::ProcessNetwork,
             CoreCommand::ScanCleaners { .. } => Self::CleanerScan,
+            CoreCommand::ScanExternalVolume { .. } => Self::ExternalVolumeScan,
+            CoreCommand::RunSmartCareScan => Self::SmartCareScan,
             CoreCommand::CleanItems { .. } | CoreCommand::CleanItemsElevated { .. } => Self::Clean,
+            CoreCommand::ApplySmartCareSafe { .. } => Self::SmartCareApply,
+            CoreCommand::RunHygieneProfile { .. } => Self::HygieneProfile,
             CoreCommand::RecordElevatedAudit { .. } => Self::ElevatedAudit,
             CoreCommand::ReapAgents { .. } => Self::Reap,
             CoreCommand::ScanDisk { .. } => Self::DiskTree,
@@ -7140,6 +7253,7 @@ impl TaskKind {
             CoreCommand::FindMediaDuplicates { .. } => Self::MediaDuplicates,
             CoreCommand::ScanBrokenFiles { .. } => Self::BrokenFiles,
             CoreCommand::ListSentinelEvents { .. } => Self::SentinelEvents,
+            CoreCommand::AcknowledgeSentinelEvent { .. } => Self::SentinelAcknowledge,
             CoreCommand::SentinelStatus => Self::SentinelStatus,
             CoreCommand::InstallSentinelService | CoreCommand::UninstallSentinelService => {
                 Self::SentinelService
@@ -7147,20 +7261,20 @@ impl TaskKind {
             CoreCommand::ScanAgents => Self::AgentsScan,
             CoreCommand::TakeJunkSnapshot => Self::Snapshot,
             CoreCommand::GenerateJunkReport { .. } => Self::JunkReport,
-            CoreCommand::InstallRadarTimer { .. }
-            | CoreCommand::UninstallRadarTimer
-            | CoreCommand::RadarTimerStatus
-            | CoreCommand::HygieneTimerStatus { .. }
-            | CoreCommand::InstallHygieneTimer { .. }
-            | CoreCommand::UninstallHygieneTimer { .. } => Self::RadarTimer,
-            CoreCommand::AcknowledgeSentinelEvent { .. } => Self::SentinelEvents,
-            CoreCommand::ScanExternalVolume { .. } => Self::CleanerScan,
+            CoreCommand::InstallRadarTimer { .. } | CoreCommand::UninstallRadarTimer => {
+                Self::RadarTimer
+            }
+            CoreCommand::RadarTimerStatus => Self::RadarTimerStatus,
+            CoreCommand::HygieneTimerStatus { .. } => Self::HygieneTimerStatus,
+            CoreCommand::InstallHygieneTimer { .. } | CoreCommand::UninstallHygieneTimer { .. } => {
+                Self::HygieneTimerSet
+            }
             CoreCommand::CheckUpdate { .. } => Self::UpdateCheck,
             CoreCommand::ApplyUpdate { .. } => Self::UpdateApply,
-            CoreCommand::GetTouchIdStatus
-            | CoreCommand::SetTouchId { .. }
-            | CoreCommand::ScanUniversalApps { .. }
-            | CoreCommand::SlimUniversalApps { .. } => Self::AutoStartStatus,
+            CoreCommand::GetTouchIdStatus => Self::TouchIdStatus,
+            CoreCommand::SetTouchId { .. } => Self::TouchIdSet,
+            CoreCommand::ScanUniversalApps { .. } => Self::UniversalAppsScan,
+            CoreCommand::SlimUniversalApps { .. } => Self::UniversalAppsSlim,
             CoreCommand::ListAuditLogs { .. } => Self::AuditLogs,
             CoreCommand::ListDiagnosticLogs { .. } => Self::DiagnosticLogs,
             CoreCommand::ListStartup => Self::ToolsStartup,
@@ -7170,28 +7284,23 @@ impl TaskKind {
             CoreCommand::SetAutoStart { .. } => Self::AutoStartSet,
             CoreCommand::ScanOptimizations => Self::ScanOptimizations,
             CoreCommand::ApplyOptimization { .. } => Self::ApplyOptimization,
-            CoreCommand::RunSmartCareScan => Self::CleanerScan,
-            CoreCommand::ApplySmartCareSafe { .. } | CoreCommand::RunHygieneProfile { .. } => {
-                Self::Clean
-            }
             CoreCommand::SaveConfig(_) => Self::SaveConfig,
             CoreCommand::ScanTrashAndAuditUndo => Self::RecoveryTrash,
             CoreCommand::RestoreTrashItems { .. }
             | CoreCommand::RestoreSnapshotItems { .. }
             | CoreCommand::ExportRecoveryCandidates { .. } => Self::RecoveryExport,
-            CoreCommand::ListSnapshots | CoreCommand::BrowseSnapshotDir { .. } => {
-                Self::RecoverySnapshots
-            }
+            CoreCommand::ListSnapshots => Self::RecoverySnapshots,
+            CoreCommand::BrowseSnapshotDir { .. } => Self::RecoverySnapshotBrowse,
             CoreCommand::ListRecoveryDrives => Self::RecoveryDrives,
-            CoreCommand::InspectRecoverySource { .. }
-            | CoreCommand::ReadRecoverySourceHex { .. }
-            | CoreCommand::CheckRecoveryDestination { .. }
-            | CoreCommand::PreviewRecoveryCandidate { .. } => Self::RecoverySourceInspect,
+            CoreCommand::InspectRecoverySource { .. } => Self::RecoverySourceInspect,
+            CoreCommand::ReadRecoverySourceHex { .. } => Self::RecoverySourceHex,
+            CoreCommand::CheckRecoveryDestination { .. } => Self::RecoveryDestCheck,
+            CoreCommand::PreviewRecoveryCandidate { .. } => Self::RecoveryPreview,
             CoreCommand::StartRecoveryScan { .. } => Self::RecoveryScan,
             CoreCommand::CreateDiskImage { .. } => Self::RecoveryImage,
-            CoreCommand::ListRecoverySessions { .. }
-            | CoreCommand::LoadRecoverySession { .. }
-            | CoreCommand::DeleteRecoverySession { .. } => Self::RecoverySessions,
+            CoreCommand::ListRecoverySessions { .. } => Self::RecoverySessions,
+            CoreCommand::LoadRecoverySession { .. } => Self::RecoverySessionLoad,
+            CoreCommand::DeleteRecoverySession { .. } => Self::RecoverySessionDelete,
         }
     }
 
@@ -7201,6 +7310,8 @@ impl TaskKind {
             Self::HardwareHealth
                 | Self::ProcessNetwork
                 | Self::CleanerScan
+                | Self::ExternalVolumeScan
+                | Self::SmartCareScan
                 | Self::DiskTree
                 | Self::HiddenSpaceInsights
                 | Self::DiskLargeOld
@@ -7209,30 +7320,44 @@ impl TaskKind {
                 | Self::BrokenFiles
                 | Self::AgentsScan
                 | Self::JunkReport
+                | Self::RadarTimerStatus
+                | Self::HygieneTimerStatus
                 | Self::AuditLogs
+                | Self::DiagnosticLogs
                 | Self::ToolsApps
+                | Self::ToolsInstalledApps
                 | Self::ToolsOrphans
                 | Self::ToolsOutdated
                 | Self::ToolsStartup
                 | Self::SentinelStatus
                 | Self::SentinelEvents
                 | Self::AutoStartStatus
+                | Self::TouchIdStatus
+                | Self::UniversalAppsScan
                 | Self::ScanOptimizations
                 | Self::UpdateCheck
                 | Self::RecoveryTrash
                 | Self::RecoverySnapshots
+                | Self::RecoverySnapshotBrowse
                 | Self::RecoveryDrives
                 | Self::RecoverySourceInspect
+                | Self::RecoverySourceHex
+                | Self::RecoveryDestCheck
+                | Self::RecoveryPreview
                 | Self::RecoveryScan
-                | Self::RecoveryImage
                 | Self::RecoverySessions
+                | Self::RecoverySessionLoad
         )
     }
 
     fn busy_op(self) -> Option<BusyOp> {
         match self {
             Self::CleanerScan => Some(BusyOp::CleanerScan),
+            Self::ExternalVolumeScan => Some(BusyOp::ExternalVolumeScan),
+            Self::SmartCareScan => Some(BusyOp::SmartCareScan),
             Self::Clean => Some(BusyOp::Clean),
+            Self::SmartCareApply => Some(BusyOp::SmartCareApply),
+            Self::HygieneProfile => Some(BusyOp::HygieneProfile),
             Self::Reap => Some(BusyOp::Reap),
             Self::DiskTree => Some(BusyOp::DiskTree),
             Self::DiskLargeOld => Some(BusyOp::DiskLargeOld),
@@ -7246,12 +7371,15 @@ impl TaskKind {
             Self::AuditLogs => Some(BusyOp::AuditLogs),
             Self::DiagnosticLogs => Some(BusyOp::DiagnosticLogs),
             Self::ToolsApps => Some(BusyOp::ToolsApps),
+            Self::ToolsInstalledApps => Some(BusyOp::ToolsInstalledApps),
             Self::ToolsOrphans => Some(BusyOp::ToolsOrphans),
             Self::ToolsOutdated => Some(BusyOp::ToolsOutdated),
             Self::ToolsStartup => Some(BusyOp::ToolsStartup),
-            Self::SentinelStatus | Self::SentinelService => Some(BusyOp::SentinelStatus),
+            Self::SentinelStatus => Some(BusyOp::SentinelStatus),
+            Self::SentinelService => Some(BusyOp::SentinelService),
             Self::SentinelEvents => Some(BusyOp::SentinelEvents),
-            Self::AutoStartStatus | Self::AutoStartSet => Some(BusyOp::AutoStartStatus),
+            Self::AutoStartStatus => Some(BusyOp::AutoStartStatus),
+            Self::AutoStartSet => Some(BusyOp::AutoStartSet),
             Self::Uninstall => Some(BusyOp::Uninstall),
             Self::ScanOptimizations => Some(BusyOp::Optimizations),
             Self::ApplyOptimization => Some(BusyOp::ApplyOptimization),
@@ -7259,20 +7387,34 @@ impl TaskKind {
             Self::UpdateApply => Some(BusyOp::UpdateApply),
             Self::RecoveryTrash => Some(BusyOp::RecoveryTrash),
             Self::RecoverySnapshots => Some(BusyOp::RecoverySnapshots),
+            Self::RecoverySnapshotBrowse => Some(BusyOp::RecoverySnapshotBrowse),
             Self::RecoveryDrives => Some(BusyOp::RecoveryDrives),
+            Self::RecoverySourceInspect => Some(BusyOp::RecoverySourceInspect),
             Self::RecoveryScan => Some(BusyOp::RecoveryScan),
             Self::RecoveryExport => Some(BusyOp::RecoveryExport),
             Self::RecoveryImage => Some(BusyOp::RecoveryImage),
             Self::RecoverySessions => Some(BusyOp::RecoverySessions),
+            Self::RecoverySessionLoad => Some(BusyOp::RecoverySessionLoad),
+            Self::RecoverySessionDelete => Some(BusyOp::RecoverySessionDelete),
             Self::DetectPlatform
             | Self::Resources
             | Self::HardwareHealth
             | Self::ProcessNetwork
             | Self::HiddenSpaceInsights
             | Self::ElevatedAudit
+            | Self::RadarTimerStatus
+            | Self::HygieneTimerStatus
+            | Self::HygieneTimerSet
+            | Self::SentinelAcknowledge
+            | Self::TouchIdStatus
+            | Self::TouchIdSet
+            | Self::UniversalAppsScan
+            | Self::UniversalAppsSlim
             | Self::StartupToggle
             | Self::SaveConfig
-            | Self::RecoverySourceInspect => None,
+            | Self::RecoverySourceHex
+            | Self::RecoveryDestCheck
+            | Self::RecoveryPreview => None,
         }
     }
 }
@@ -7292,6 +7434,7 @@ enum TaggedCoreMsg {
 struct TaskTracker {
     root_cancel: CancellationToken,
     slots: HashMap<TaskKind, (u64, CancellationToken)>,
+    in_flight: HashSet<(TaskKind, u64)>,
     resource_in_flight: bool,
 }
 
@@ -7300,6 +7443,7 @@ impl TaskTracker {
         Self {
             root_cancel,
             slots: HashMap::new(),
+            in_flight: HashSet::new(),
             resource_in_flight: false,
         }
     }
@@ -7322,6 +7466,7 @@ impl TaskTracker {
         let next_gen = self.slots.get(&kind).map_or(1, |(g, _)| g + 1);
         let child_cancel = self.root_cancel.child_token();
         self.slots.insert(kind, (next_gen, child_cancel.clone()));
+        self.in_flight.insert((kind, next_gen));
         if kind == TaskKind::Resources {
             self.resource_in_flight = true;
         }
@@ -7348,8 +7493,10 @@ impl TaskTracker {
             }
         });
 
-        tokio::spawn(async move {
-            let res = backend.execute(cmd, local_tx, child_cancel.clone()).await;
+        let exec_cancel = child_cancel.clone();
+        let exec_tx = tagged_tx.clone();
+        let exec_handle = tokio::spawn(async move {
+            let res = backend.execute(cmd, local_tx, exec_cancel.clone()).await;
             if let Err(join_err) = fwd_handle.await {
                 tracing::debug!(%join_err, "event forwarder task ended unexpectedly");
             }
@@ -7357,8 +7504,8 @@ impl TaskTracker {
                 && !(matches!(
                     err,
                     BroomieError::Cancelled | BroomieError::ElevationAuthFailed(_)
-                ) || child_cancel.is_cancelled())
-                && let Err(send_err) = tagged_tx
+                ) || exec_cancel.is_cancelled())
+                && let Err(send_err) = exec_tx
                     .send(TaggedCoreMsg::Event {
                         kind,
                         generation: next_gen,
@@ -7367,6 +7514,25 @@ impl TaskTracker {
                     .await
             {
                 tracing::debug!(%send_err, "tagged event channel closed");
+            }
+        });
+
+        tokio::spawn(async move {
+            if let Err(join_err) = exec_handle.await {
+                tracing::error!(%join_err, ?kind, "core backend task terminated abnormally");
+                if !child_cancel.is_cancelled()
+                    && let Err(send_err) = tagged_tx
+                        .send(TaggedCoreMsg::Event {
+                            kind,
+                            generation: next_gen,
+                            event: Box::new(CoreEvent::Error(format!(
+                                "Background task failed unexpectedly: {join_err}"
+                            ))),
+                        })
+                        .await
+                {
+                    tracing::debug!(%send_err, "tagged event channel closed");
+                }
             }
             if let Err(send_err) = tagged_tx
                 .send(TaggedCoreMsg::Done {
@@ -7390,6 +7556,7 @@ impl TaskTracker {
     }
 
     fn mark_done(&mut self, kind: TaskKind, generation: u64) {
+        self.in_flight.remove(&(kind, generation));
         if kind == TaskKind::Resources
             && self
                 .slots
@@ -7398,6 +7565,17 @@ impl TaskTracker {
         {
             self.resource_in_flight = false;
         }
+    }
+
+    fn has_in_flight_busy_op(&self, op: BusyOp) -> bool {
+        self.in_flight.iter().any(|(k, _)| k.busy_op() == Some(op))
+    }
+
+    fn active_busy_count(&self) -> usize {
+        self.in_flight
+            .iter()
+            .filter(|(k, _)| k.busy_op().is_some())
+            .count()
     }
 }
 
@@ -7459,11 +7637,118 @@ impl InputReaderHandle {
             tracing::debug!(?err, "tui input reader thread panicked");
         }
     }
+
+    async fn stop_and_join_async(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            match tokio::task::spawn_blocking(move || handle.join()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => tracing::debug!(?err, "tui input reader thread panicked"),
+                Err(join_err) => {
+                    tracing::debug!(%join_err, "spawn_blocking join for input reader failed");
+                }
+            }
+        }
+    }
 }
 
 impl Drop for InputReaderHandle {
     fn drop(&mut self) {
         self.stop_and_join();
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_sigterm(sig: &mut tokio::signal::unix::Signal) {
+    let _ = sig.recv().await;
+}
+
+#[cfg(not(unix))]
+async fn wait_for_sigterm(_: &mut ()) {
+    std::future::pending::<()>().await;
+}
+
+fn clear_task_pending_flags(state: &mut AppState, kind: TaskKind) {
+    match kind {
+        TaskKind::SentinelStatus | TaskKind::SentinelService => {
+            state.sentinel_toggle_pending = false;
+        }
+        TaskKind::AutoStartStatus | TaskKind::AutoStartSet => {
+            state.auto_start_toggle_pending = false;
+        }
+        TaskKind::RecoveryDestCheck => {
+            state.recovery_pending_export = false;
+        }
+        TaskKind::RecoveryScan => {
+            state.recovery_scan_progress = None;
+        }
+        TaskKind::RecoveryImage => {
+            state.recovery_image_progress = None;
+        }
+        _ => {}
+    }
+}
+
+fn apply_tagged_core_msg(
+    msg: TaggedCoreMsg,
+    tracker: &mut TaskTracker,
+    state: &mut AppState,
+) -> bool {
+    match msg {
+        TaggedCoreMsg::Event {
+            kind,
+            generation,
+            event,
+        } => {
+            if !tracker.is_current(kind, generation) {
+                return false;
+            }
+            match *event {
+                CoreEvent::SentinelEventAcknowledged { .. }
+                | CoreEvent::HygieneTimerUpdated { .. }
+                | CoreEvent::ExternalVolumeScanned { .. }
+                | CoreEvent::TouchIdStatusReady(_)
+                | CoreEvent::TouchIdUpdated { .. }
+                | CoreEvent::SlimCandidatesReady(_)
+                | CoreEvent::SlimApplied(_) => {}
+                CoreEvent::Error(msg) => {
+                    if let Some(op) = kind.busy_op() {
+                        state.finish_busy(op);
+                    }
+                    clear_task_pending_flags(state, kind);
+                    if matches!(kind, TaskKind::Clean | TaskKind::ApplyOptimization) {
+                        state.handle_elevation_submit_error(&msg);
+                    }
+                    state.record_core_error(msg);
+                }
+                other => state.apply_event(other),
+            }
+            true
+        }
+        TaggedCoreMsg::Done { kind, generation } => {
+            let was_busy = state.is_busy;
+            let was_submitting = state.elevation_modal.as_ref().is_some_and(|m| m.submitting);
+            tracker.mark_done(kind, generation);
+            if tracker.is_current(kind, generation) {
+                if let Some(op) = kind.busy_op()
+                    && !tracker.has_in_flight_busy_op(op)
+                {
+                    state.finish_busy(op);
+                }
+                clear_task_pending_flags(state, kind);
+                if matches!(kind, TaskKind::Clean | TaskKind::ApplyOptimization)
+                    && let Some(modal) = &mut state.elevation_modal
+                    && modal.submitting
+                {
+                    modal.submitting = false;
+                }
+            }
+            if tracker.active_busy_count() == 0 && state.is_busy {
+                state.clear_busy();
+            }
+            let is_submitting = state.elevation_modal.as_ref().is_some_and(|m| m.submitting);
+            was_busy != state.is_busy || was_submitting != is_submitting
+        }
     }
 }
 
@@ -7475,6 +7760,11 @@ pub async fn run_tui(
     let mut guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     terminal.clear()?;
+
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(not(unix))]
+    let mut sigterm = ();
 
     let mut state = AppState::new(
         backend.profile(),
@@ -7539,57 +7829,15 @@ pub async fn run_tui(
         }
 
         tokio::select! {
+            _ = wait_for_sigterm(&mut sigterm) => {
+                running = false;
+            }
             core_opt = core_rx.recv() => {
                 let Some(msg) = core_opt else {
                     break;
                 };
-                match msg {
-                    TaggedCoreMsg::Event {
-                        kind,
-                        generation,
-                        event,
-                    } => {
-                        if tracker.is_current(kind, generation) {
-                            match *event {
-                                CoreEvent::SentinelEventAcknowledged { .. }
-                                | CoreEvent::HygieneTimerUpdated { .. }
-                                | CoreEvent::ExternalVolumeScanned { .. }
-                                | CoreEvent::TouchIdStatusReady(_)
-                                | CoreEvent::TouchIdUpdated { .. }
-                                | CoreEvent::SlimCandidatesReady(_)
-                                | CoreEvent::SlimApplied(_) => {}
-                                CoreEvent::Error(msg) => {
-                                    if let Some(op) = kind.busy_op() {
-                                        state.finish_busy(op);
-                                    }
-                                    if matches!(kind, TaskKind::Clean | TaskKind::ApplyOptimization) {
-                                        state.handle_elevation_submit_error(&msg);
-                                    }
-                                    state.record_core_error(msg);
-                                }
-                                other => state.apply_event(other),
-                            }
-                            needs_redraw = true;
-                        }
-                    }
-                    TaggedCoreMsg::Done { kind, generation } => {
-                        tracker.mark_done(kind, generation);
-                        if tracker.is_current(kind, generation)
-                            && let Some(op) = kind.busy_op()
-                        {
-                            let was_busy = state.is_busy;
-                            state.finish_busy(op);
-                            if matches!(kind, TaskKind::Clean | TaskKind::ApplyOptimization)
-                                && let Some(modal) = &mut state.elevation_modal
-                                && modal.submitting
-                            {
-                                modal.submitting = false;
-                            }
-                            if was_busy != state.is_busy {
-                                needs_redraw = true;
-                            }
-                        }
-                    }
+                if apply_tagged_core_msg(msg, &mut tracker, &mut state) {
+                    needs_redraw = true;
                 }
             }
             term_opt = input_rx.recv() => {
@@ -7624,24 +7872,14 @@ pub async fn run_tui(
                         TuiEffect::RunElevated { item, plan } => {
                             // Stop & join stdin reader before entering cooked mode for sudo/elevation
                             if let Some(mut reader) = input_reader.take() {
-                                reader.stop_and_join();
+                                reader.stop_and_join_async().await;
                             }
-                            let elev_res = suspend_for_elevation_outcome_with_runner(
+                            let elev_res = suspend_for_elevation_outcome_with_async_runner(
                                 &mut guard,
                                 &backend,
                                 &item,
                                 &plan,
-                                |p| {
-                                    println!(
-                                        "\n[broomie] Running elevated command: {}\n",
-                                        p.display_command()
-                                    );
-                                    std::process::Command::new(&p.command)
-                                        .args(&p.args)
-                                        .status()
-                                        .map(|st| st.success())
-                                        .map_err(|e| e.to_string())
-                                },
+                                run_interactive_elevated_command,
                             )
                             .await;
                             input_reader = Some(InputReaderHandle::spawn(input_tx.clone())?);
@@ -7657,6 +7895,60 @@ pub async fn run_tui(
                             }
                             terminal.clear()?;
                             needs_redraw = true;
+                        }
+                        TuiEffect::RunElevatedCore(cmd) => {
+                            // Stop & join stdin reader and suspend raw mode before interactive TTY elevation
+                            if let Some(mut reader) = input_reader.take() {
+                                reader.stop_and_join_async().await;
+                            }
+                            let kind = TaskKind::from_command(&cmd);
+                            let child_cancel = cancel.child_token();
+                            let (local_tx, mut local_rx) = mpsc::channel::<CoreEvent>(64);
+                            guard.suspend()?;
+                            println!("\n[broomie] Running elevated operation...\n");
+                            let exec_res = tokio::select! {
+                                res = backend.execute(cmd, local_tx, child_cancel.clone()) => Some(res),
+                                _ = wait_for_sigterm(&mut sigterm) => {
+                                    child_cancel.cancel();
+                                    running = false;
+                                    None
+                                }
+                            };
+                            while let Ok(evt) = local_rx.try_recv() {
+                                state.apply_event(evt);
+                            }
+                            if let Some(Err(err)) = exec_res {
+                                let msg = err.to_string();
+                                if !matches!(
+                                    err,
+                                    BroomieError::Cancelled | BroomieError::ElevationAuthFailed(_)
+                                ) {
+                                    state.record_core_error(msg.clone());
+                                }
+                                if matches!(kind, TaskKind::Clean | TaskKind::ApplyOptimization) {
+                                    state.handle_elevation_submit_error(&msg);
+                                }
+                            }
+                            if let Some(op) = kind.busy_op()
+                                && !tracker.has_in_flight_busy_op(op)
+                            {
+                                state.finish_busy(op);
+                            }
+                            if matches!(kind, TaskKind::Clean | TaskKind::ApplyOptimization)
+                                && let Some(modal) = &mut state.elevation_modal
+                                && modal.submitting
+                            {
+                                modal.submitting = false;
+                            }
+                            if running {
+                                let resume_res = guard.resume();
+                                input_reader = Some(InputReaderHandle::spawn(input_tx.clone())?);
+                                resume_res?;
+                                terminal.clear()?;
+                                needs_redraw = true;
+                            } else {
+                                break;
+                            }
                         }
                     }
                 }
@@ -7736,7 +8028,7 @@ pub async fn run_tui(
     cancel.cancel();
     drop(input_rx);
     if let Some(mut reader) = input_reader.take() {
-        reader.stop_and_join();
+        reader.stop_and_join_async().await;
     }
     guard.restore();
     drop(clipboard_worker);
@@ -7854,5 +8146,328 @@ mod tests {
             }) if source_path == &PathBuf::from("\\\\.\\D:")
                 && dest_img_path == &PathBuf::from("/tmp/recovery-out/D.img")
         )));
+    }
+
+    struct MockTerminalOps;
+
+    impl TerminalOps for MockTerminalOps {
+        fn enter(&mut self) -> Result<(), TuiError> {
+            Ok(())
+        }
+
+        fn leave(&mut self) -> Result<(), TuiError> {
+            Ok(())
+        }
+    }
+
+    enum TaskBehavior {
+        WaitCancel,
+        EmitError(String),
+        PanicNow,
+    }
+
+    struct ProbeBackend {
+        inner: MockCoreBackend,
+        tokens: Arc<Mutex<Vec<(String, CancellationToken)>>>,
+        behavior: TaskBehavior,
+    }
+
+    impl ProbeBackend {
+        fn new(behavior: TaskBehavior) -> Self {
+            Self {
+                inner: MockCoreBackend::new(),
+                tokens: Arc::new(Mutex::new(Vec::new())),
+                behavior,
+            }
+        }
+    }
+
+    impl CoreBackend for ProbeBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let tag = format!("{cmd:?}");
+            let tokens = self.tokens.clone();
+            let mode = match &self.behavior {
+                TaskBehavior::WaitCancel => 0,
+                TaskBehavior::EmitError(s) => {
+                    let msg = s.clone();
+                    return Box::pin(async move {
+                        if let Err(send_err) = events.send(CoreEvent::Error(msg)).await {
+                            tracing::debug!(%send_err, "probe event send failed");
+                        }
+                        Ok(())
+                    });
+                }
+                TaskBehavior::PanicNow => 2,
+            };
+            Box::pin(async move {
+                if mode == 2 {
+                    panic!("simulated backend worker panic");
+                }
+                tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((tag, cancel.clone()));
+                tokio::select! {
+                    _ = cancel.cancelled() => Err(BroomieError::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_millis(80)) => Ok(()),
+                }
+            })
+        }
+
+        fn profile(&self) -> PlatformProfile {
+            self.inner.profile()
+        }
+
+        fn config(&self) -> BroomieConfig {
+            self.inner.config()
+        }
+
+        fn paths(&self) -> StandardPaths {
+            self.inner.paths()
+        }
+    }
+
+    #[tokio::test]
+    async fn task_kind_does_not_alias_distinct_commands_or_cancel_siblings() {
+        let root_cancel = CancellationToken::new();
+        let mut tracker = TaskTracker::new(root_cancel.clone());
+        let backend = Arc::new(ProbeBackend::new(TaskBehavior::WaitCancel));
+        let (tx, mut rx) = mpsc::channel(64);
+
+        let distinct_cmds = vec![
+            CoreCommand::ScanCleaners {
+                profile: ScanProfile::Quick,
+                filter: None,
+                idle_days_override: None,
+                include_recent_projects: false,
+                sweep_days: None,
+            },
+            CoreCommand::RunSmartCareScan,
+            CoreCommand::ScanExternalVolume {
+                root: PathBuf::from("/tmp"),
+            },
+            CoreCommand::GetAutoStartStatus,
+            CoreCommand::GetTouchIdStatus,
+            CoreCommand::ScanUniversalApps { root: None },
+            CoreCommand::ListSentinelEvents { limit: 10 },
+            CoreCommand::AcknowledgeSentinelEvent { id: 1 },
+            CoreCommand::ListSnapshots,
+            CoreCommand::BrowseSnapshotDir {
+                snapshot_id: "snap-1".to_string(),
+                rel_path: PathBuf::new(),
+            },
+            CoreCommand::InspectRecoverySource {
+                source_path: PathBuf::from("/dev/null"),
+            },
+            CoreCommand::CheckRecoveryDestination {
+                source_path: PathBuf::from("/dev/null"),
+                dest_dir: PathBuf::from("/tmp"),
+            },
+            CoreCommand::ReadRecoverySourceHex {
+                source_path: PathBuf::from("/dev/null"),
+                offset: 0,
+                length: 64,
+            },
+            CoreCommand::PreviewRecoveryCandidate {
+                session_id: "sess-1".to_string(),
+                candidate_id: 1,
+            },
+            CoreCommand::ListRecoverySessions { limit: 10 },
+            CoreCommand::LoadRecoverySession {
+                session_id: "sess-1".to_string(),
+                category: None,
+                recoverability: None,
+                search: None,
+                limit: 10,
+                offset: 0,
+            },
+            CoreCommand::DeleteRecoverySession {
+                session_id: "sess-1".to_string(),
+            },
+            CoreCommand::FindAppRemnants { app_filter: None },
+            CoreCommand::ListInstalledApps,
+        ];
+
+        // Verify pairwise distinct TaskKinds for all of the above
+        let mut kinds = HashSet::new();
+        for cmd in &distinct_cmds {
+            let kind = TaskKind::from_command(cmd);
+            assert!(
+                kinds.insert(kind),
+                "TaskKind aliased for command {cmd:?}: {kind:?}"
+            );
+        }
+
+        for cmd in distinct_cmds {
+            tracker.spawn(backend.clone(), cmd, tx.clone());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        {
+            let recorded = backend.tokens.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(recorded.len(), kinds.len());
+            for (tag, tok) in recorded.iter() {
+                assert!(
+                    !tok.is_cancelled(),
+                    "distinct sibling task `{tag}` must not be cancelled"
+                );
+            }
+        }
+
+        // Re-spawning the SAME cancellable scan kind MUST cancel the older generation
+        tracker.spawn(backend.clone(), CoreCommand::RunSmartCareScan, tx.clone());
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        {
+            let recorded = backend.tokens.lock().unwrap_or_else(|e| e.into_inner());
+            let smart_care_tokens: Vec<&CancellationToken> = recorded
+                .iter()
+                .filter(|(tag, _)| tag.starts_with("RunSmartCareScan"))
+                .map(|(_, tok)| tok)
+                .collect();
+            assert_eq!(smart_care_tokens.len(), 2);
+            assert!(
+                smart_care_tokens[0].is_cancelled(),
+                "re-spawning same cancellable scan must cancel prior generation"
+            );
+            assert!(!smart_care_tokens[1].is_cancelled());
+        }
+
+        root_cancel.cancel();
+        while rx.try_recv().is_ok() {}
+    }
+
+    #[tokio::test]
+    async fn task_tracker_error_and_panic_termination_clear_is_busy() {
+        let mock = MockCoreBackend::new();
+        let mut state = AppState::new(mock.profile(), mock.config(), mock.paths(), None);
+
+        // 1. CoreEvent::Error from a spawned task clears is_busy and triggers redraw
+        let root_cancel = CancellationToken::new();
+        let mut tracker = TaskTracker::new(root_cancel.clone());
+        let err_backend = Arc::new(ProbeBackend::new(TaskBehavior::EmitError(
+            "disk inspect failed".to_string(),
+        )));
+        let (tx, mut rx) = mpsc::channel(32);
+
+        state.sentinel_toggle_pending = true;
+        state.auto_start_toggle_pending = true;
+        state.start_busy(BusyOp::SentinelService, Some("Updating".to_string()));
+        assert!(state.is_busy);
+        tracker.spawn(
+            Arc::new(ProbeBackend::new(TaskBehavior::EmitError(
+                "sentinel error".to_string(),
+            ))),
+            CoreCommand::InstallSentinelService,
+            tx.clone(),
+        );
+        drop(tx);
+        while let Some(msg) = rx.recv().await {
+            apply_tagged_core_msg(msg, &mut tracker, &mut state);
+        }
+        assert!(!state.is_busy);
+        assert!(!state.sentinel_toggle_pending);
+
+        let (tx, mut rx) = mpsc::channel(32);
+        state.start_busy(
+            BusyOp::RecoverySourceInspect,
+            Some("Inspecting".to_string()),
+        );
+        assert!(state.is_busy);
+        tracker.spawn(
+            err_backend,
+            CoreCommand::InspectRecoverySource {
+                source_path: PathBuf::from("/dev/null"),
+            },
+            tx,
+        );
+
+        let mut saw_redraw = false;
+        while let Some(msg) = rx.recv().await {
+            if apply_tagged_core_msg(msg, &mut tracker, &mut state) {
+                saw_redraw = true;
+            }
+        }
+        assert!(saw_redraw);
+        assert!(!state.is_busy, "CoreEvent::Error must clear is_busy");
+        assert!(state.busy_label.is_none());
+
+        // 2. Caught panic inside tokio::spawn task still sends Error + Done and clears is_busy
+        let panic_backend = Arc::new(ProbeBackend::new(TaskBehavior::PanicNow));
+        let (tx2, mut rx2) = mpsc::channel(32);
+        state.start_busy(BusyOp::DiskTree, Some("Scanning disk".to_string()));
+        assert!(state.is_busy);
+        tracker.spawn(
+            panic_backend,
+            CoreCommand::ScanDisk {
+                root: PathBuf::from("/tmp"),
+                max_depth: Some(2),
+            },
+            tx2,
+        );
+
+        let mut saw_panic_redraw = false;
+        while let Some(msg) = rx2.recv().await {
+            if apply_tagged_core_msg(msg, &mut tracker, &mut state) {
+                saw_panic_redraw = true;
+            }
+        }
+        assert!(saw_panic_redraw);
+        assert!(
+            !state.is_busy,
+            "task termination after worker panic must clear is_busy"
+        );
+        assert_eq!(tracker.active_busy_count(), 0);
+    }
+
+    #[test]
+    fn panic_hook_only_claims_restore_on_owner_thread() {
+        let mut guard = TerminalGuard::enter_with(MockTerminalOps, true).expect("enter guard");
+        assert!(GUARD_PANIC_ACTIVE.load(Ordering::SeqCst));
+        let main_thread_id = std::thread::current().id();
+
+        // A caught panic on a worker thread must NOT disarm the main-thread panic restore
+        let worker_handle = std::thread::spawn(move || {
+            let res = std::panic::catch_unwind(|| {
+                panic!("worker thread panic");
+            });
+            assert!(res.is_err());
+        });
+        worker_handle.join().expect("worker join");
+
+        assert!(
+            GUARD_PANIC_ACTIVE.load(Ordering::SeqCst),
+            "worker thread panic must not clear main-thread GUARD_PANIC_ACTIVE"
+        );
+        assert!(!claim_panic_restore_for_thread(
+            std::thread::spawn(|| std::thread::current().id())
+                .join()
+                .unwrap()
+        ));
+        assert!(GUARD_PANIC_ACTIVE.load(Ordering::SeqCst));
+
+        // Suspending clears and resuming re-arms for the owner thread
+        guard.suspend().expect("suspend");
+        assert!(!GUARD_PANIC_ACTIVE.load(Ordering::SeqCst));
+        guard.resume().expect("resume");
+        assert!(GUARD_PANIC_ACTIVE.load(Ordering::SeqCst));
+
+        // Main/owner thread panic DOES claim restore once and disarms it
+        assert!(claim_panic_restore_for_thread(main_thread_id));
+        assert!(!GUARD_PANIC_ACTIVE.load(Ordering::SeqCst));
+        assert!(!claim_panic_restore_for_thread(main_thread_id));
+
+        drop(guard);
+        assert!(!GUARD_PANIC_ACTIVE.load(Ordering::SeqCst));
     }
 }

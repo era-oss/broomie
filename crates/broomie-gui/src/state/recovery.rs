@@ -235,10 +235,12 @@ impl RecoveryState {
 
     /// Returns the currently selected [`DriveEntry`] if present in `drives` or `inspection`.
     pub fn active_drive(&self) -> Option<&DriveEntry> {
-        if let Some(insp) = &self.inspection {
+        let path = self.selected_source_path.as_ref()?;
+        if let Some(insp) = &self.inspection
+            && &insp.drive.device_path == path
+        {
             return Some(&insp.drive);
         }
-        let path = self.selected_source_path.as_ref()?;
         self.drives.iter().find(|d| &d.device_path == path)
     }
 

@@ -643,3 +643,95 @@ fn binary_daemon_e2e_start_detach_jobs_attach_and_stop() {
     }
     assert!(stopped_cleanly, "daemon should exit cleanly after stop");
 }
+
+#[test]
+fn binary_daemon_start_warns_on_flag_mismatch() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let sock_dir = tempfile::tempdir().expect("sock tempdir");
+    let sock_path = daemon_endpoint_path(sock_dir.path());
+
+    struct StopGuard<'a> {
+        home: &'a std::path::Path,
+        sock: &'a std::path::Path,
+    }
+    impl Drop for StopGuard<'_> {
+        fn drop(&mut self) {
+            drop(
+                broomie_cmd_raw(self.home)
+                    .env("BROOMIE_DAEMON_SOCKET", self.sock)
+                    .args(["daemon", "stop", "--force", "--json"])
+                    .output(),
+            );
+        }
+    }
+    let _guard = StopGuard {
+        home: home.path(),
+        sock: &sock_path,
+    };
+
+    // 1. Start daemon with --idle-timeout 300
+    let start_out = broomie_cmd_raw(home.path())
+        .env("BROOMIE_DAEMON_SOCKET", &sock_path)
+        .args(["daemon", "start", "--idle-timeout", "300", "--json"])
+        .output()
+        .expect("run daemon start --idle-timeout 300");
+    assert!(
+        start_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let start_val: Value = serde_json::from_slice(&start_out.stdout).expect("valid start json");
+    assert_eq!(start_val["persistent"], false);
+    assert_eq!(start_val["idle_timeout_secs"], 300);
+
+    // 2. Calling `daemon start --no-idle-exit --embed-sentinel --json` warns on stderr and keeps stdout pure JSON
+    let mismatch_out = broomie_cmd_raw(home.path())
+        .env("BROOMIE_DAEMON_SOCKET", &sock_path)
+        .args([
+            "daemon",
+            "start",
+            "--no-idle-exit",
+            "--embed-sentinel",
+            "--json",
+        ])
+        .output()
+        .expect("run daemon start with differing flags");
+    assert!(mismatch_out.status.success());
+    let mismatch_val: Value =
+        serde_json::from_slice(&mismatch_out.stdout).expect("stdout must remain pure JSON");
+    assert_eq!(mismatch_val["pid"], start_val["pid"]);
+    let mismatch_stderr = String::from_utf8_lossy(&mismatch_out.stderr);
+    assert!(
+        mismatch_stderr.contains("Warning:")
+            && mismatch_stderr.contains("--no-idle-exit")
+            && mismatch_stderr.contains("--embed-sentinel"),
+        "expected mismatch warning on stderr, got: {mismatch_stderr}"
+    );
+
+    // 3. Calling `daemon start --idle-timeout 60 --json` warns about --idle-timeout 60
+    let timeout_out = broomie_cmd_raw(home.path())
+        .env("BROOMIE_DAEMON_SOCKET", &sock_path)
+        .args(["daemon", "start", "--idle-timeout", "60", "--json"])
+        .output()
+        .expect("run daemon start with differing idle-timeout");
+    assert!(timeout_out.status.success());
+    let _: Value = serde_json::from_slice(&timeout_out.stdout).expect("pure JSON");
+    let timeout_stderr = String::from_utf8_lossy(&timeout_out.stderr);
+    assert!(
+        timeout_stderr.contains("--idle-timeout 60"),
+        "expected idle-timeout mismatch warning, got: {timeout_stderr}"
+    );
+
+    // 4. Calling `daemon start --idle-timeout 300 --json` (matching flags) emits no warning
+    let match_out = broomie_cmd_raw(home.path())
+        .env("BROOMIE_DAEMON_SOCKET", &sock_path)
+        .args(["daemon", "start", "--idle-timeout", "300", "--json"])
+        .output()
+        .expect("run daemon start with matching flags");
+    assert!(match_out.status.success());
+    let match_stderr = String::from_utf8_lossy(&match_out.stderr);
+    assert!(
+        !match_stderr.contains("Warning:"),
+        "matching flags should not emit warning, got: {match_stderr}"
+    );
+}

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_core::daemon::client::{connect_or_fallback_with_paths, connect_or_spawn_with_spawner};
 use broomie_core::daemon::protocol::{read_frame, write_frame};
-use broomie_core::daemon::server::is_background_job_allowed;
+use broomie_core::daemon::server::{is_background_job_allowed, is_mutating_command};
 use broomie_core::daemon::transport::{DaemonListener, connect_stream};
 use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, LinuxDistro, OsKind,
@@ -1386,4 +1386,272 @@ async fn gui_client_shares_daemon_control_and_falls_back_cleanly() {
             .await
             .expect("gui fallback to standalone");
     assert_eq!(fallback.runtime_info().mode, BackendMode::Standalone);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_unix_socket_parent_dir_returns_not_found_and_auto_spawn_secures_dir() {
+    let tmp = TempDir::new().expect("tempdir");
+    let missing_parent = tmp.path().join("does_not_exist_yet");
+    let ep = DaemonEndpoint {
+        socket_path: missing_parent.join("broomie.sock"),
+        lock_path: missing_parent.join("broomie.lock"),
+    };
+
+    let err = connect_stream(&ep)
+        .await
+        .err()
+        .expect("missing parent dir must fail connect_stream");
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::NotFound,
+        "missing Unix socket parent directory must preserve ErrorKind::NotFound, got: {err:?}"
+    );
+
+    // Verify connect_or_spawn creates & secures the parent directory before locking/spawning.
+    let (_paths, real_backend) = isolated_backend(&tmp);
+    let server_ep = ep.clone();
+    let shutdown = CancellationToken::new();
+    let cfg = DaemonClientConfig {
+        endpoint: ep.clone(),
+        client_kind: ClientKind::Cli,
+        auto_spawn: true,
+        idle_timeout_secs: None,
+        spawn_exe: None,
+        connect_timeout: Duration::from_secs(2),
+    };
+
+    let mut server_task: Option<tokio::task::JoinHandle<Result<(), BroomieError>>> = None;
+    let client = connect_or_spawn_with_spawner(cfg, build_id(), |spawn_ep| {
+        assert!(spawn_ep.socket_path.parent().expect("parent").exists());
+        let rt = tokio::runtime::Handle::current();
+        let srv = DaemonServerConfig {
+            endpoint: server_ep.clone(),
+            idle_timeout_secs: None,
+            embed_sentinel: false,
+        };
+        let backend = Arc::clone(&real_backend);
+        let tok = shutdown.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let server = rt
+                .block_on(DaemonServer::bind_with_options(srv, backend, None, tok))
+                .expect("bind");
+            drop(tx.send(rt.spawn(async move { server.serve().await })));
+        });
+        server_task = Some(rx.recv().expect("recv server handle"));
+        Ok(())
+    })
+    .await
+    .expect("connect_or_spawn succeeds from missing parent dir");
+
+    assert_eq!(
+        client.daemon_status().await.expect("status").pid,
+        std::process::id()
+    );
+    drop(client);
+    shutdown.cancel();
+    if let Some(h) = server_task {
+        h.await.expect("join").expect("server exit");
+    }
+}
+
+#[tokio::test]
+async fn create_disk_image_is_mutating_and_disconnect_fails_pending_and_new_rpcs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (paths, real_backend) = isolated_backend(&tmp);
+    let endpoint = isolated_endpoint(&tmp, "disconnect_mutating");
+
+    let disk_img_cmd = CoreCommand::CreateDiskImage {
+        source_path: tmp.path().join("src.img"),
+        dest_img_path: tmp.path().join("dst.img"),
+        resume_map_path: None,
+        allow_unknown_destination: true,
+    };
+    assert!(is_background_job_allowed(&disk_img_cmd));
+    assert!(is_mutating_command(&disk_img_cmd));
+
+    let shutdown = CancellationToken::new();
+    let handle = start_bound_server(endpoint.clone(), real_backend, None, shutdown.clone()).await;
+
+    let client = connect_existing(&endpoint, ClientKind::Cli)
+        .await
+        .expect("connect")
+        .expect("running");
+
+    // Slow consumer with capacity 1 on one command must NOT stall concurrent multiplexed RPCs.
+    let (slow_tx, _slow_rx) = mpsc::channel(1);
+    let (fast_tx, mut fast_rx) = mpsc::channel(8);
+    let (res_slow, res_fast) = tokio::join!(
+        client.execute(
+            CoreCommand::DetectPlatform,
+            slow_tx,
+            CancellationToken::new()
+        ),
+        client.execute(
+            CoreCommand::DetectPlatform,
+            fast_tx,
+            CancellationToken::new()
+        ),
+    );
+    res_slow.expect("slow consumer detect");
+    res_fast.expect("fast consumer detect");
+    assert!(matches!(
+        fast_rx.recv().await,
+        Some(CoreEvent::PlatformDetected(_))
+    ));
+
+    // Local elevated CleanItemsElevated (DryRun) persists audit records instead of dropping them.
+    let dry_elev_item = CleanItem {
+        id: "elev-audit-item".to_string(),
+        cleaner_id: "system.elev_test".to_string(),
+        label: "Elevated Audit Item".to_string(),
+        path: tmp.path().join("elevated_target"),
+        allowed_root: None,
+        size_bytes: 512,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: Some(ElevationPlan {
+            tool: ElevationTool::Sudo,
+            command: "sudo".to_string(),
+            args: vec![
+                "rm".to_string(),
+                tmp.path().join("elevated_target").display().to_string(),
+            ],
+            description: "elevated audit test".to_string(),
+            requires_tty: false,
+            target_program: "rm".to_string(),
+            target_args: vec![tmp.path().join("elevated_target").display().to_string()],
+            supports_password_stdin: false,
+        }),
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+    let (elev_tx, _elev_rx) = mpsc::channel(8);
+    client
+        .execute(
+            CoreCommand::CleanItemsElevated {
+                items: vec![dry_elev_item],
+                mode: DeletionMode::DryRun,
+                allow_active: false,
+                credential: ElevationCredential::NativePrompt,
+            },
+            elev_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("local CleanItemsElevated dry-run");
+    let local_db = StorageDb::open(&paths.broomie_telemetry_db()).expect("open telemetry db");
+    let local_audits = local_db.list_audit_logs(10).expect("list local audits");
+    assert!(
+        local_audits
+            .iter()
+            .any(|a| a.cleaner_id == "system.elev_test"),
+        "expected local elevated clean to persist SQLite audit record, got: {local_audits:?}"
+    );
+    let (ipc_audit_tx, mut ipc_audit_rx) = mpsc::channel(4);
+    client
+        .execute(
+            CoreCommand::ListAuditLogs { limit: 10 },
+            ipc_audit_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("list daemon audit logs");
+    match ipc_audit_rx.recv().await {
+        Some(CoreEvent::AuditLogsReady(logs)) => {
+            assert!(
+                logs.iter().any(|a| a.cleaner_id == "system.elev_test"),
+                "expected daemon audit log to include forwarded RecordElevatedAudit, got: {logs:?}"
+            );
+        }
+        other => panic!("unexpected ListAuditLogs event: {other:?}"),
+    }
+
+    // Shut down server and verify subsequent RPCs fail immediately rather than hanging.
+    let (accepted, _) = client
+        .request_shutdown(true, false)
+        .await
+        .expect("shutdown");
+    assert!(accepted);
+    handle.await.expect("join").expect("server exit");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        for _ in 0..20 {
+            if client.daemon_status().await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("expected daemon_status to fail after daemon shutdown");
+    })
+    .await
+    .expect("disconnected client RPC must fail promptly without hanging");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_mid_rpc_socket_close_fails_all_pending_rpcs_promptly() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ep = isolated_endpoint(&tmp, "mid_rpc_drop");
+    let mut listener = DaemonListener::bind(&ep).await.expect("bind");
+
+    let srv_handle = tokio::spawn(async move {
+        let stream = listener.accept().await.expect("accept");
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half);
+        let hello = read_frame::<_, ClientFrame>(&mut reader)
+            .await
+            .expect("read hello")
+            .expect("hello frame");
+        assert!(matches!(hello, ClientFrame::Hello { .. }));
+
+        let welcome = ServerFrame::Welcome {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            binary_version: env!("CARGO_PKG_VERSION").to_string(),
+            build_id: build_id().to_string(),
+            pid: std::process::id(),
+            uptime_secs: 0,
+            persistent: false,
+            idle_timeout_secs: None,
+            active_jobs: 0,
+            active_mutating_tasks: 0,
+            socket_path: String::new(),
+            profile: test_profile(),
+            config: BroomieConfig::default(),
+            paths: StandardPaths::for_home(PathBuf::from("/tmp/broomie-mid-drop")),
+            passwordless_elevation: false,
+        };
+        write_frame(&mut write_half, &welcome)
+            .await
+            .expect("write welcome");
+
+        // Read the Execute frame, then drop the socket abruptly without replying.
+        let _exec = read_frame::<_, ClientFrame>(&mut reader)
+            .await
+            .expect("read exec");
+        drop(write_half);
+        drop(reader);
+    });
+
+    let client = connect_existing(&ep, ClientKind::Cli)
+        .await
+        .expect("connect")
+        .expect("connected");
+    let (tx, _rx) = mpsc::channel(4);
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.execute(CoreCommand::DetectPlatform, tx, CancellationToken::new()),
+    )
+    .await
+    .expect("pending RPC must not hang when socket drops");
+    assert!(
+        res.is_err(),
+        "pending RPC must fail on mid-RPC socket close"
+    );
+    srv_handle.await.expect("server task");
 }

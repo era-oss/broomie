@@ -1067,3 +1067,68 @@ fn system_scoped_paths_lsbom_parser_and_apfs_clone_tracker() {
         }
     ));
 }
+
+#[test]
+fn config_reference_scan_and_xdg_toggle_handle_utf8_sections_and_startup_approved() {
+    use broomie_analyzer::startup::{
+        parse_startup_approved_enabled, parse_xdg_autostart_desktop, startup_approved_binary_value,
+        update_xdg_desktop_enabled,
+    };
+
+    // 1. UTF-8 boundary regression for scan_config_references (previously panicked on `start + 1`).
+    let tmp = tempdir().unwrap();
+    write_bytes(
+        &tmp.path().join(".zshrc"),
+        "# Café tool config\nexport PATH=\"$HOME/aé:$PATH\"\nalias é='echo ok'\n".as_bytes(),
+    );
+    let refs = scan_config_references(
+        tmp.path(),
+        &["é".to_string(), "café".to_string(), "日本語".to_string()],
+    );
+    assert!(
+        refs.iter()
+            .any(|r| r.matched_token == "café" && r.line == 1)
+    );
+    assert!(refs.iter().any(|r| r.matched_token == "é" && r.line == 3));
+
+    // 2. XDG .desktop toggling preserves [Desktop Action ...] sections, comments, and handles
+    //    both Hidden= and X-GNOME-Autostart-enabled= cleanly.
+    let desktop_with_action = "\
+# Comment preserved
+[Desktop Entry]
+Type=Application
+Name=MyApp
+Exec=/usr/bin/myapp --bg
+X-GNOME-Autostart-enabled=true
+
+[Desktop Action Settings]
+Name=Open Settings
+Hidden=false
+Exec=/usr/bin/myapp --settings
+";
+    let disabled = update_xdg_desktop_enabled(desktop_with_action, false);
+    assert!(disabled.contains("# Comment preserved"));
+    assert!(disabled.contains("X-GNOME-Autostart-enabled=false"));
+    assert!(disabled.contains("[Desktop Action Settings]\nName=Open Settings\nHidden=false"));
+    let parsed_disabled =
+        parse_xdg_autostart_desktop(&disabled, PathBuf::from("/tmp/myapp.desktop").as_path())
+            .unwrap();
+    assert!(!parsed_disabled.enabled);
+
+    let re_enabled = update_xdg_desktop_enabled(&disabled, true);
+    assert!(re_enabled.contains("X-GNOME-Autostart-enabled=true"));
+    let parsed_enabled =
+        parse_xdg_autostart_desktop(&re_enabled, PathBuf::from("/tmp/myapp.desktop").as_path())
+            .unwrap();
+    assert!(parsed_enabled.enabled);
+
+    // 3. Windows StartupApproved binary value roundtrip.
+    assert_eq!(
+        parse_startup_approved_enabled(&startup_approved_binary_value(true)),
+        Some(true)
+    );
+    assert_eq!(
+        parse_startup_approved_enabled(&startup_approved_binary_value(false)),
+        Some(false)
+    );
+}

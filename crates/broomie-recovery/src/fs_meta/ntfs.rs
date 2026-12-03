@@ -72,7 +72,7 @@ pub fn scan_ntfs(
     let mft_lcn = u64::from_le_bytes(arr8(&boot, 48));
     let raw_mft_rec_size = boot[64] as i8;
     let mft_record_size = if raw_mft_rec_size < 0 {
-        let shift = u32::from((-raw_mft_rec_size) as u8);
+        let shift = u32::from(raw_mft_rec_size.unsigned_abs());
         1usize.checked_shl(shift).unwrap_or(1024)
     } else {
         usize::try_from(u64::from(raw_mft_rec_size as u8) * cluster_size).unwrap_or(1024)
@@ -215,7 +215,11 @@ pub fn scan_ntfs(
             None => Some(format!("[Orphaned Files]/{safe_leaf}")),
         };
 
-        let primary_offset = rec.data_extents.first().map_or(0, |e| e.offset);
+        let primary_offset = rec
+            .data_extents
+            .iter()
+            .find(|e| !e.is_sparse())
+            .map_or(0, |e| e.offset);
         let size_bytes = if let Some(ref rd) = rec.resident_data {
             rd.len() as u64
         } else {
@@ -269,6 +273,13 @@ fn read_mft_record_by_index(
 ) -> Option<Vec<u8>> {
     let mut byte_off = target_idx.checked_mul(rec_size as u64)?;
     for ext in mft_extents {
+        if ext.is_sparse() {
+            if byte_off < ext.length {
+                return None;
+            }
+            byte_off -= ext.length;
+            continue;
+        }
         if byte_off < ext.length {
             let mut buf = vec![0u8; rec_size];
             let got = reader
@@ -300,6 +311,9 @@ fn read_extents_capped(
         let step = usize::try_from(ext.length.min(rem as u64)).unwrap_or(rem);
         let old = out.len();
         out.resize(old + step, 0);
+        if ext.is_sparse() {
+            continue;
+        }
         let got = reader
             .read_exact_or_eof(ext.offset, &mut out[old..old + step])
             .ok()?;
@@ -361,19 +375,26 @@ fn parse_mft_record(
         }
         let attr_len =
             u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]) as usize;
-        if attr_len < 16 || pos + attr_len > buf.len() {
+        let Some(attr_end) = pos.checked_add(attr_len) else {
+            break;
+        };
+        if attr_len < 16 || attr_end > buf.len() {
             break;
         }
-        let attr = &buf[pos..pos + attr_len];
+        let attr = &buf[pos..attr_end];
         let non_resident = attr[8] != 0;
         let name_len = attr[9];
 
         match attr_type {
             // $STANDARD_INFORMATION
-            0x10 if !non_resident => {
+            0x10 if !non_resident && attr.len() >= 22 => {
                 let val_off = u16::from_le_bytes([attr[20], attr[21]]) as usize;
                 let val_len = u32::from_le_bytes([attr[16], attr[17], attr[18], attr[19]]) as usize;
-                if val_off + 32 <= attr.len() && val_len >= 32 {
+                if val_len >= 32
+                    && val_off
+                        .checked_add(val_len)
+                        .is_some_and(|e| e <= attr.len())
+                {
                     let std_info = &attr[val_off..val_off + val_len];
                     timestamps.created = filetime_to_utc(u64::from_le_bytes(arr8(std_info, 0)));
                     timestamps.modified = filetime_to_utc(u64::from_le_bytes(arr8(std_info, 8)));
@@ -383,10 +404,14 @@ fn parse_mft_record(
                 }
             }
             // $FILE_NAME
-            0x30 if !non_resident => {
+            0x30 if !non_resident && attr.len() >= 22 => {
                 let val_off = u16::from_le_bytes([attr[20], attr[21]]) as usize;
                 let val_len = u32::from_le_bytes([attr[16], attr[17], attr[18], attr[19]]) as usize;
-                if val_off + 66 <= attr.len() && val_len >= 66 {
+                if val_len >= 66
+                    && val_off
+                        .checked_add(val_len)
+                        .is_some_and(|e| e <= attr.len())
+                {
                     let fn_attr = &attr[val_off..val_off + val_len];
                     let parent_raw = u64::from_le_bytes(arr8(fn_attr, 0));
                     let parent_frn = parent_raw & 0x0000_FFFF_FFFF_FFFF;
@@ -417,13 +442,18 @@ fn parse_mft_record(
             // Unnamed $DATA (default stream)
             0x80 if name_len == 0 => {
                 if !non_resident {
-                    let val_len =
-                        u32::from_le_bytes([attr[16], attr[17], attr[18], attr[19]]) as usize;
-                    let val_off = u16::from_le_bytes([attr[20], attr[21]]) as usize;
-                    if val_off + val_len <= attr.len() {
-                        data_size = val_len as u64;
-                        if capture_resident {
-                            resident_data = Some(attr[val_off..val_off + val_len].to_vec());
+                    if attr.len() >= 22 {
+                        let val_len =
+                            u32::from_le_bytes([attr[16], attr[17], attr[18], attr[19]]) as usize;
+                        let val_off = u16::from_le_bytes([attr[20], attr[21]]) as usize;
+                        if val_off
+                            .checked_add(val_len)
+                            .is_some_and(|e| e <= attr.len())
+                        {
+                            data_size = val_len as u64;
+                            if capture_resident {
+                                resident_data = Some(attr[val_off..val_off + val_len].to_vec());
+                            }
                         }
                     }
                 } else if attr.len() >= 56 {
@@ -490,7 +520,10 @@ pub fn decode_data_runs(runs: &[u8], cluster_size: u64) -> Vec<Extent> {
         pos += len_bytes;
 
         if off_bytes == 0 {
-            // Sparse run — skip advancing LCN.
+            // Sparse run — emit zero-filled sparse extent and skip advancing LCN.
+            if let Some(byte_len) = run_len.checked_mul(cluster_size) {
+                out.push(Extent::sparse(byte_len));
+            }
             continue;
         }
 

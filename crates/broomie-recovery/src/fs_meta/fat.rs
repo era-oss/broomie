@@ -180,7 +180,9 @@ pub fn scan_fat(
             };
 
             if is_dir {
-                if first_cluster >= 2 && first_cluster < bpb.total_clusters + 2 {
+                if first_cluster >= 2
+                    && u64::from(first_cluster) < u64::from(bpb.total_clusters) + 2
+                {
                     let sub_path = format!("{dir_path}/{safe_leaf}");
                     dir_nodes.push(DirNodeInput {
                         id: u64::from(first_cluster),
@@ -206,7 +208,10 @@ pub fn scan_fat(
             let file_size = u64::from(u32::from_le_bytes([
                 entry[28], entry[29], entry[30], entry[31],
             ]));
-            if file_size == 0 || first_cluster < 2 || first_cluster >= bpb.total_clusters + 2 {
+            if file_size == 0
+                || first_cluster < 2
+                || u64::from(first_cluster) >= u64::from(bpb.total_clusters) + 2
+            {
                 continue;
             }
 
@@ -406,7 +411,12 @@ fn read_cluster_chain(
     let mut visited = HashSet::new();
     let csize = usize::try_from(bpb.cluster_size).unwrap_or(4096);
 
-    while cur >= 2 && cur < bpb.total_clusters + 2 && visited.insert(cur) && out.len() < max_bytes {
+    let max_cluster_excl = u64::from(bpb.total_clusters) + 2;
+    while cur >= 2
+        && u64::from(cur) < max_cluster_excl
+        && visited.insert(cur)
+        && out.len() < max_bytes
+    {
         let off = bpb
             .data_offset
             .saturating_add(u64::from(cur - 2).saturating_mul(bpb.cluster_size));
@@ -439,9 +449,10 @@ fn recover_fat_file_extents(
     let mut visited = HashSet::new();
     let mut collected_clusters = 0u64;
 
+    let max_cluster_excl = u64::from(bpb.total_clusters) + 2;
     while collected_clusters < needed_clusters
         && cur >= 2
-        && cur < bpb.total_clusters + 2
+        && u64::from(cur) < max_cluster_excl
         && visited.insert(cur)
     {
         let off = bpb
@@ -464,13 +475,14 @@ fn recover_fat_file_extents(
             // Cluster entry was cleared on deletion; assume remaining clusters are contiguous.
             let rem = usize::try_from(needed_clusters - collected_clusters).unwrap_or(0);
             if rem > 0 {
-                for next_c in (cur + 1..).take(rem) {
-                    if next_c >= bpb.total_clusters + 2 {
+                for delta in 1..=(rem as u64) {
+                    let next_c = u64::from(cur).saturating_add(delta);
+                    if next_c >= max_cluster_excl {
                         break;
                     }
                     let cont_off = bpb
                         .data_offset
-                        .saturating_add(u64::from(next_c - 2).saturating_mul(bpb.cluster_size));
+                        .saturating_add((next_c - 2).saturating_mul(bpb.cluster_size));
                     if let Some(last) = extents.last_mut()
                         && last.offset.saturating_add(last.length) == cont_off
                     {

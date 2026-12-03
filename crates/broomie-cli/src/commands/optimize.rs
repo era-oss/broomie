@@ -6,7 +6,7 @@ use broomie_core::platform::{
 };
 use broomie_core::{
     BroomieError, CoreBackend, CoreCommand, CoreEvent, OptimizationAction, OptimizationApplyResult,
-    OptimizationRecommendation, OptimizationReport,
+    OptimizationOutcome, OptimizationRecommendation, OptimizationReport,
 };
 use miette::{IntoDiagnostic, miette};
 
@@ -26,7 +26,8 @@ pub async fn run(
 ) -> miette::Result<()> {
     match args.command {
         None => run_scan(args.json, backend, out).await,
-        Some(OptimizeSubcommand::Apply(apply_args)) => {
+        Some(OptimizeSubcommand::Apply(mut apply_args)) => {
+            apply_args.json |= args.json;
             run_apply(apply_args, backend, confirm, password_policy, out).await
         }
     }
@@ -91,16 +92,28 @@ async fn run_apply(
             manual_steps,
             docs_hint,
         } => {
-            let events = run_command(
-                backend,
-                CoreCommand::ApplyOptimization {
-                    recommendation: rec.clone(),
-                    dry_run: args.dry_run,
-                    credential: ElevationCredential::NativePrompt,
-                },
-            )
-            .await?;
-            let result = extract_apply_result(events)?;
+            let result = if args.dry_run {
+                OptimizationApplyResult {
+                    id: rec.id.clone(),
+                    title: rec.title.clone(),
+                    outcome: OptimizationOutcome::Attention,
+                    detail:
+                        "Advisory optimization requires manual steps; not executed automatically."
+                            .to_string(),
+                    dry_run: true,
+                }
+            } else {
+                let events = run_command(
+                    backend,
+                    CoreCommand::ApplyOptimization {
+                        recommendation: rec.clone(),
+                        dry_run: false,
+                        credential: ElevationCredential::NativePrompt,
+                    },
+                )
+                .await?;
+                extract_apply_result(events)?
+            };
             if args.json {
                 return write_json(out, &result);
             }
@@ -114,7 +127,21 @@ async fn run_apply(
             let cmd_display = format_command(program, cmd_args);
             let is_elevated = requires_elevation.is_some();
 
-            if !args.dry_run && !args.yes {
+            if args.dry_run {
+                let result = OptimizationApplyResult {
+                    id: rec.id.clone(),
+                    title: rec.title.clone(),
+                    outcome: OptimizationOutcome::DryRun,
+                    detail: format!("Dry-run: would execute `{cmd_display}`"),
+                    dry_run: true,
+                };
+                if args.json {
+                    return write_json(out, &result);
+                }
+                return write_apply_result_human(out, &rec, &result);
+            }
+
+            if !args.yes {
                 write_pre_apply_summary(&mut std::io::stderr(), &rec, &cmd_display, is_elevated)?;
                 let elev_note = if is_elevated { " [Admin Required]" } else { "" };
                 let prompt = format!(
@@ -127,35 +154,43 @@ async fn run_apply(
             }
 
             let profile_info = backend.profile();
-            let apply_events =
-                if is_elevated && profile_info.privilege == PrivilegeLevel::User && !args.dry_run {
-                    execute_elevated_optimization(
-                        backend,
-                        password_policy,
-                        rec.clone(),
-                        args.elevate,
-                        args.password_stdin,
-                        &profile_info,
-                    )
-                    .await?
-                } else {
-                    run_command(
-                        backend,
-                        CoreCommand::ApplyOptimization {
-                            recommendation: rec.clone(),
-                            dry_run: args.dry_run,
-                            credential: ElevationCredential::NativePrompt,
-                        },
-                    )
-                    .await?
-                };
+            let apply_events = if is_elevated && profile_info.privilege == PrivilegeLevel::User {
+                execute_elevated_optimization(
+                    backend,
+                    password_policy,
+                    rec.clone(),
+                    args.elevate,
+                    args.password_stdin,
+                    &profile_info,
+                )
+                .await?
+            } else {
+                run_command(
+                    backend,
+                    CoreCommand::ApplyOptimization {
+                        recommendation: rec.clone(),
+                        dry_run: false,
+                        credential: ElevationCredential::NativePrompt,
+                    },
+                )
+                .await?
+            };
 
             let result = extract_apply_result(apply_events)?;
             if args.json {
-                return write_json(out, &result);
+                write_json(out, &result)?;
+            } else {
+                write_apply_result_human(out, &rec, &result)?;
             }
 
-            write_apply_result_human(out, &rec, &result)
+            if result.outcome == OptimizationOutcome::Failed {
+                return Err(miette!(
+                    "optimization '{}' failed: {}",
+                    result.id,
+                    result.detail
+                ));
+            }
+            Ok(())
         }
     }
 }

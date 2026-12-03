@@ -37,22 +37,22 @@ pub(crate) fn insert_sentinel_event(
     let bytes_i64 = i64::try_from(event.remnant_bytes).unwrap_or(i64::MAX);
     let acknowledged_i64 = i64::from(event.acknowledged);
 
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO sentinel_events (
             captured_at_ms, app_name, trigger_path, event_kind,
             remnant_count, remnant_bytes, detail_json, acknowledged
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            captured_at_ms,
-            event.app_name,
-            event.trigger_path,
-            event.event_kind,
-            count_i64,
-            bytes_i64,
-            event.detail_json,
-            acknowledged_i64,
-        ],
     )?;
+    stmt.execute(params![
+        captured_at_ms,
+        event.app_name,
+        event.trigger_path,
+        event.event_kind,
+        count_i64,
+        bytes_i64,
+        event.detail_json,
+        acknowledged_i64,
+    ])?;
     Ok(conn.last_insert_rowid())
 }
 
@@ -61,7 +61,7 @@ pub(crate) fn select_sentinel_events(
     limit: usize,
 ) -> Result<Vec<SentinelEventRecord>, StorageError> {
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut stmt = match conn.prepare(
+    let mut stmt = match conn.prepare_cached(
         "SELECT id, captured_at_ms, app_name, trigger_path, event_kind,
                 remnant_count, remnant_bytes, detail_json, acknowledged
          FROM sentinel_events
@@ -109,9 +109,8 @@ pub(crate) fn mark_sentinel_event_acknowledged(
     conn: &Connection,
     id: i64,
 ) -> Result<bool, StorageError> {
-    let updated = conn.execute(
-        "UPDATE sentinel_events SET acknowledged = 1 WHERE id = ?1",
-        params![id],
-    )?;
+    let mut stmt =
+        conn.prepare_cached("UPDATE sentinel_events SET acknowledged = 1 WHERE id = ?1")?;
+    let updated = stmt.execute(params![id])?;
     Ok(updated > 0)
 }

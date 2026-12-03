@@ -287,14 +287,134 @@ fn parse_winget_row_fallback(line: &str) -> Option<(String, String, String, Stri
     Some((display_name, id, current, latest))
 }
 
+struct WingetHeaderCols {
+    id_col: usize,
+    version_col: usize,
+    available_col: usize,
+    source_col: Option<usize>,
+}
+
+fn find_winget_header_cols(header: &str) -> Option<WingetHeaderCols> {
+    let mut tokens: Vec<(usize, String)> = Vec::new();
+    let mut in_word = false;
+    let mut word_start = 0usize;
+    let mut word = String::new();
+
+    for (char_idx, ch) in header.chars().enumerate() {
+        if ch.is_whitespace() {
+            if in_word {
+                tokens.push((word_start, word.to_ascii_lowercase()));
+                word.clear();
+                in_word = false;
+            }
+        } else {
+            if !in_word {
+                word_start = char_idx;
+                in_word = true;
+            }
+            word.push(ch);
+        }
+    }
+    if in_word {
+        tokens.push((word_start, word.to_ascii_lowercase()));
+    }
+
+    let name_pos = tokens.iter().position(|(_, w)| w == "name")?;
+    let id_pos = tokens
+        .iter()
+        .skip(name_pos + 1)
+        .position(|(_, w)| w == "id")
+        .map(|rel| name_pos + 1 + rel)?;
+    let ver_pos = tokens
+        .iter()
+        .skip(id_pos + 1)
+        .position(|(_, w)| w == "version")
+        .map(|rel| id_pos + 1 + rel)?;
+    let avail_pos = tokens
+        .iter()
+        .skip(ver_pos + 1)
+        .position(|(_, w)| w == "available")
+        .map(|rel| ver_pos + 1 + rel)?;
+    let source_col = tokens
+        .iter()
+        .skip(avail_pos + 1)
+        .find(|(_, w)| w == "source")
+        .map(|(col, _)| *col);
+
+    Some(WingetHeaderCols {
+        id_col: tokens[id_pos].0,
+        version_col: tokens[ver_pos].0,
+        available_col: tokens[avail_pos].0,
+        source_col,
+    })
+}
+
+fn slice_winget_row_by_char_cols(
+    line: &str,
+    cols: &WingetHeaderCols,
+) -> Option<(String, String, String, String)> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= cols.available_col {
+        return None;
+    }
+
+    let mut boundaries = vec![cols.id_col, cols.version_col, cols.available_col];
+    let avail_end = match cols.source_col {
+        Some(sc) if sc < chars.len() => {
+            boundaries.push(sc);
+            sc
+        }
+        _ => chars.len(),
+    };
+
+    // Only trust fixed char-column slicing when each boundary falls on whitespace rather than
+    // splitting inside a token shifted by wide CJK/emoji characters or oversized fields.
+    for &b in &boundaries {
+        if b == 0 || b >= chars.len() {
+            return None;
+        }
+        if !chars[b - 1].is_whitespace() && !chars[b].is_whitespace() {
+            return None;
+        }
+    }
+
+    let name: String = chars[..cols.id_col].iter().collect();
+    let id: String = chars[cols.id_col..cols.version_col].iter().collect();
+    let current: String = chars[cols.version_col..cols.available_col].iter().collect();
+    let latest: String = chars[cols.available_col..avail_end].iter().collect();
+
+    let name = name.trim().to_string();
+    let id = id.trim().to_string();
+    let current = current.trim().to_string();
+    let latest = latest.trim().to_string();
+
+    if id.is_empty()
+        || id.chars().any(char::is_whitespace)
+        || current.is_empty()
+        || latest.is_empty()
+    {
+        return None;
+    }
+
+    Some((name, id, current, latest))
+}
+
+fn is_known_winget_source(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "winget" | "msstore" | "local"
+    )
+}
+
 /// Parses `winget upgrade --accept-source-agreements` table output into [`OutdatedPackage`] entries.
 pub fn parse_winget_upgrade(raw: &str) -> Vec<OutdatedPackage> {
     let mut packages = Vec::new();
-    let mut saw_header = false;
+    let mut header_cols: Option<WingetHeaderCols> = None;
     let mut past_separator = false;
 
     for raw_line in raw.lines() {
-        let segment = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim();
+        let untrimmed = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim_end();
+        let segment = untrimmed.trim_start();
         if segment.is_empty() {
             continue;
         }
@@ -305,13 +425,10 @@ pub fn parse_winget_upgrade(raw: &str) -> Vec<OutdatedPackage> {
         }
 
         let lower = segment.to_ascii_lowercase();
-        if !saw_header
-            && lower.contains("name")
-            && lower.contains("id")
-            && lower.contains("version")
-            && lower.contains("available")
+        if header_cols.is_none()
+            && let Some(cols) = find_winget_header_cols(untrimmed)
         {
-            saw_header = true;
+            header_cols = Some(cols);
             continue;
         }
 
@@ -334,17 +451,35 @@ pub fn parse_winget_upgrade(raw: &str) -> Vec<OutdatedPackage> {
             continue;
         }
 
-        let cols = split_multi_spaces(segment);
-        let parsed = if cols.len() >= 4 {
-            Some((
-                cols[0].clone(),
-                cols[1].clone(),
-                cols[2].clone(),
-                cols[3].clone(),
-            ))
-        } else {
-            parse_winget_row_fallback(segment)
-        };
+        let saw_source_col = header_cols.as_ref().is_some_and(|c| c.source_col.is_some());
+        let parsed = header_cols
+            .as_ref()
+            .and_then(|cols| slice_winget_row_by_char_cols(untrimmed, cols))
+            .or_else(|| {
+                let mut cols = split_multi_spaces(segment);
+                if cols.len() >= 5
+                    && (saw_source_col || cols.last().is_some_and(|s| is_known_winget_source(s)))
+                {
+                    cols.pop();
+                } else if cols.len() == 4 && cols.last().is_some_and(|s| is_known_winget_source(s))
+                {
+                    // `Name` and `Id` were separated by only one space while `Source` stayed
+                    // in `cols[3]`; let the right-anchored fallback separate `Name` and `Id`.
+                    return parse_winget_row_fallback(segment);
+                }
+                if cols.len() >= 4 {
+                    let n = cols.len();
+                    let display_name = cols[..n - 3].join(" ");
+                    Some((
+                        display_name,
+                        cols[n - 3].clone(),
+                        cols[n - 2].clone(),
+                        cols[n - 1].clone(),
+                    ))
+                } else {
+                    parse_winget_row_fallback(segment)
+                }
+            });
 
         let Some((display_name, id, current_version, latest_version)) = parsed else {
             continue;

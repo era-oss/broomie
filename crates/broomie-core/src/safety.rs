@@ -1803,6 +1803,8 @@ fn execute_cli_command(
     run_bounded_cli_command(program, args, DEFAULT_CLI_TIMEOUT, Some(path), cancel).map(|_| ())
 }
 
+const MAX_CLI_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+
 pub(crate) fn run_bounded_cli_command(
     program: &str,
     args: &[String],
@@ -1837,65 +1839,75 @@ pub(crate) fn run_bounded_cli_command(
         }
     };
 
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(io_err)?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
+    let mut child = cmd.spawn().map_err(io_err)?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let started = Instant::now();
 
-    let (status, stdout_bytes, stderr_bytes) = std::thread::scope(|scope| {
-        let out_handle = scope.spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut r) = stdout_pipe
-                && let Err(err) = r.read_to_end(&mut buf)
-            {
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            if let Err(err) = r.by_ref().take(MAX_CLI_OUTPUT_BYTES).read_to_end(&mut buf) {
                 tracing::debug!(%err, "failed reading child stdout");
             }
-            buf
-        });
-        let err_handle = scope.spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut r) = stderr_pipe
-                && let Err(err) = r.read_to_end(&mut buf)
-            {
+            drop(std::io::copy(&mut r, &mut std::io::sink()));
+        }
+        drop(out_tx.send(buf));
+    });
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            if let Err(err) = r.by_ref().take(MAX_CLI_OUTPUT_BYTES).read_to_end(&mut buf) {
                 tracing::debug!(%err, "failed reading child stderr");
             }
-            buf
-        });
-
-        let wait_res = loop {
-            if cancel.is_cancelled() {
-                terminate_child(&mut child);
-                break Err(BroomieError::Cancelled);
-            }
-            if started.elapsed() >= timeout {
-                terminate_child(&mut child);
-                break Err(BroomieError::CommandFailed {
-                    program: program.to_string(),
-                    reason: format!("timed out after {}s", timeout.as_secs()),
-                });
-            }
-            match child.try_wait() {
-                Ok(Some(st)) => break Ok(st),
-                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(source) => {
-                    break Err(io_err(source));
-                }
-            }
-        };
-
-        let out = out_handle.join().unwrap_or_default();
-        let err = err_handle.join().unwrap_or_default();
-        (wait_res, out, err)
+            drop(std::io::copy(&mut r, &mut std::io::sink()));
+        }
+        drop(err_tx.send(buf));
     });
 
-    let status = status?;
+    let status = loop {
+        if cancel.is_cancelled() {
+            terminate_child(&mut child);
+            return Err(BroomieError::Cancelled);
+        }
+        if started.elapsed() >= timeout {
+            terminate_child(&mut child);
+            return Err(BroomieError::CommandFailed {
+                program: program.to_string(),
+                reason: format!("timed out after {}s", timeout.as_secs()),
+            });
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(source) => {
+                terminate_child(&mut child);
+                return Err(io_err(source));
+            }
+        }
+    };
+
+    let stdout_bytes = out_rx
+        .recv_timeout(Duration::from_millis(250))
+        .unwrap_or_default();
+    let stderr_bytes = err_rx
+        .recv_timeout(Duration::from_millis(250))
+        .unwrap_or_default();
+
     let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     if status.success() {
         Ok(stdout)
@@ -1916,6 +1928,15 @@ pub(crate) fn run_bounded_cli_command(
 }
 
 fn terminate_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(child.id())
+        && let Err(err) = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+    {
+        tracing::debug!(%err, "killpg on timed-out/cancelled child returned error");
+    }
     if let Err(err) = child.kill() {
         tracing::debug!(%err, "failed to kill timed-out/cancelled child");
     }
@@ -2560,5 +2581,43 @@ mod tests {
             );
             assert!(runner.executed_commands().is_empty());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_cli_command_caps_output_and_never_hangs_on_timeout_with_background_fd() {
+        // Background child inherits stdout/stderr and sleeps 30s; timeout must return promptly.
+        let started = Instant::now();
+        let err = run_bounded_cli_command(
+            "sh",
+            &["-c".to_string(), "sleep 30 & wait".to_string()],
+            Duration::from_millis(120),
+            None,
+            &CancellationToken::new(),
+        )
+        .expect_err("command must time out");
+        assert!(matches!(err, BroomieError::CommandFailed { .. }));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timed-out child with inherited FD hung for {:?}",
+            started.elapsed()
+        );
+
+        // Excessive output (> MAX_CLI_OUTPUT_BYTES) is capped instead of OOMing.
+        let out = run_bounded_cli_command(
+            "sh",
+            &[
+                "-c".to_string(),
+                "head -c 5242880 /dev/zero | tr '\\0' 'a'".to_string(),
+            ],
+            Duration::from_secs(5),
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("bounded output succeeds");
+        assert_eq!(
+            out.len(),
+            usize::try_from(MAX_CLI_OUTPUT_BYTES).unwrap_or(0)
+        );
     }
 }

@@ -11,15 +11,15 @@ use broomie_core::platform::{
     ElevationCredential, ElevationPassword, PlatformProfile, PrivilegeLevel,
 };
 use broomie_core::{
-    BroomieError, CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, ScanProfile,
-    ScanSummary, write_clean_report_ledger,
+    BroomieError, CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent,
+    DeletionMode, ScanProfile, ScanSummary, write_clean_report_ledger,
 };
 use miette::{IntoDiagnostic, miette};
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{CleanArgs, DevArgs, InstallersArgs, ScanArgs};
 use crate::commands::daemon::submit_detached_job;
-use crate::commands::{ConfirmPolicy, PasswordPolicy, run_command, run_command_core};
+use crate::commands::{ConfirmPolicy, CtrlCGuard, PasswordPolicy, run_command, run_command_core};
 use crate::output::{format_bytes, truncate, write_json};
 
 const MAX_AUTH_ATTEMPTS: usize = 3;
@@ -124,13 +124,15 @@ pub async fn run_clean(
     let has_only = !only_ids.is_empty();
     let mut selected_items: Vec<CleanItem> = if let Some(ref ext_root) = args.external {
         let root_owned = ext_root.clone();
-        let ext_items = tokio::task::spawn_blocking(move || {
-            let cancel = CancellationToken::new();
-            scan_external_volume(&root_owned, &cancel)
-        })
-        .await
-        .into_diagnostic()?
-        .map_err(|e| miette!("{e}"))?;
+        let cancel = CancellationToken::new();
+        let _ctrl_c = CtrlCGuard::spawn(&cancel);
+        let cancel_bg = cancel.clone();
+        let ext_items =
+            tokio::task::spawn_blocking(move || scan_external_volume(&root_owned, &cancel_bg))
+                .await
+                .into_diagnostic()?
+                .map_err(|e| miette!("{e}"))?;
+        drop(_ctrl_c);
 
         if has_only {
             ext_items
@@ -239,27 +241,13 @@ pub async fn run_clean(
 
     let profile_info = backend.profile();
     let wants_elevation = args.elevate || args.password_stdin || has_only;
-    let clean_events = if mode == DeletionMode::DryRun
-        && profile_info.privilege == PrivilegeLevel::User
+    let clean_summary = if mode == DeletionMode::DryRun {
+        build_dry_run_clean_summary(selected_items)
+    } else if profile_info.privilege == PrivilegeLevel::User
         && elevated_count > 0
         && wants_elevation
     {
-        run_command(
-            backend,
-            CoreCommand::CleanItemsElevated {
-                items: selected_items,
-                mode,
-                allow_active: false,
-                credential: ElevationCredential::NativePrompt,
-            },
-        )
-        .await?
-    } else if mode != DeletionMode::DryRun
-        && profile_info.privilege == PrivilegeLevel::User
-        && elevated_count > 0
-        && wants_elevation
-    {
-        execute_elevated_clean(
+        let clean_events = execute_elevated_clean(
             backend,
             password_policy,
             selected_items,
@@ -269,9 +257,10 @@ pub async fn run_clean(
             args.password_stdin,
             &profile_info,
         )
-        .await?
+        .await?;
+        extract_clean_summary(clean_events)?
     } else {
-        run_command(
+        let clean_events = run_command(
             backend,
             CoreCommand::CleanItems {
                 items: selected_items,
@@ -279,10 +268,9 @@ pub async fn run_clean(
                 allow_active: false,
             },
         )
-        .await?
+        .await?;
+        extract_clean_summary(clean_events)?
     };
-
-    let clean_summary = extract_clean_summary(clean_events)?;
     if let Some(ref report_path) = args.report_file {
         let items_snapshot = items_for_report.as_deref().unwrap_or(&[]);
         write_clean_report_ledger(report_path, &clean_summary, items_snapshot)
@@ -290,10 +278,12 @@ pub async fn run_clean(
     }
 
     if args.json {
-        return write_json(out, &clean_summary);
+        write_json(out, &clean_summary)?;
+    } else {
+        write_clean_human(out, &clean_summary)?;
     }
 
-    write_clean_human(out, &clean_summary)
+    ensure_clean_did_not_fail_all(&clean_summary)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -515,22 +505,27 @@ pub async fn run_dev(
         }
     }
 
-    let clean_events = run_command(
-        backend,
-        CoreCommand::CleanItems {
-            items: selected_items,
-            mode,
-            allow_active: false,
-        },
-    )
-    .await?;
-
-    let clean_summary = extract_clean_summary(clean_events)?;
+    let clean_summary = if mode == DeletionMode::DryRun {
+        build_dry_run_clean_summary(selected_items)
+    } else {
+        let clean_events = run_command(
+            backend,
+            CoreCommand::CleanItems {
+                items: selected_items,
+                mode,
+                allow_active: false,
+            },
+        )
+        .await?;
+        extract_clean_summary(clean_events)?
+    };
     if args.json {
-        return write_json(out, &clean_summary);
+        write_json(out, &clean_summary)?;
+    } else {
+        write_clean_human(out, &clean_summary)?;
     }
 
-    write_clean_human(out, &clean_summary)
+    ensure_clean_did_not_fail_all(&clean_summary)
 }
 
 pub async fn run_installers(
@@ -585,22 +580,88 @@ pub async fn run_installers(
         }
     }
 
-    let clean_events = run_command(
-        backend,
-        CoreCommand::CleanItems {
-            items: selected_items,
-            mode,
-            allow_active: false,
-        },
-    )
-    .await?;
-
-    let clean_summary = extract_clean_summary(clean_events)?;
+    let clean_summary = if mode == DeletionMode::DryRun {
+        build_dry_run_clean_summary(selected_items)
+    } else {
+        let clean_events = run_command(
+            backend,
+            CoreCommand::CleanItems {
+                items: selected_items,
+                mode,
+                allow_active: false,
+            },
+        )
+        .await?;
+        extract_clean_summary(clean_events)?
+    };
     if args.json {
-        return write_json(out, &clean_summary);
+        write_json(out, &clean_summary)?;
+    } else {
+        write_clean_human(out, &clean_summary)?;
     }
 
-    write_clean_human(out, &clean_summary)
+    ensure_clean_did_not_fail_all(&clean_summary)
+}
+
+fn build_dry_run_clean_summary(items: Vec<CleanItem>) -> CleanSummary {
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let session_id = format!("dry-run-{ts_ms}");
+    let mut freed_bytes = 0u64;
+    let mut succeeded_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut outcomes = Vec::with_capacity(items.len());
+
+    for item in items {
+        let is_active = !item.active_pids.is_empty()
+            || matches!(item.activity, Some(ProjectActivityStatus::Active { .. }));
+        if is_active {
+            skipped_count += 1;
+            outcomes.push(CleanItemOutcome {
+                item_id: item.id,
+                path: item.path,
+                size_bytes: item.size_bytes,
+                outcome: "Skipped".to_string(),
+                error: Some("Active process running".to_string()),
+            });
+        } else {
+            succeeded_count += 1;
+            freed_bytes = freed_bytes.saturating_add(item.size_bytes);
+            outcomes.push(CleanItemOutcome {
+                item_id: item.id,
+                path: item.path,
+                size_bytes: item.size_bytes,
+                outcome: "DryRun".to_string(),
+                error: None,
+            });
+        }
+    }
+
+    CleanSummary {
+        session_id,
+        mode: DeletionMode::DryRun,
+        freed_bytes,
+        succeeded_count,
+        failed_count: 0,
+        skipped_count,
+        outcomes,
+    }
+}
+
+fn ensure_clean_did_not_fail_all(summary: &CleanSummary) -> miette::Result<()> {
+    if summary.mode != DeletionMode::DryRun
+        && summary.failed_count > 0
+        && summary.succeeded_count == 0
+    {
+        return Err(miette!(
+            "clean failed for all {} attempted item(s) (session: {})",
+            summary.failed_count,
+            summary.session_id
+        ));
+    }
+    Ok(())
 }
 
 fn extract_scan_summary(events: Vec<CoreEvent>) -> miette::Result<ScanSummary> {

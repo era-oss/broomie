@@ -569,10 +569,12 @@ pub async fn connect_stream(endpoint: &DaemonEndpoint) -> Result<DaemonStream, s
     #[cfg(unix)]
     {
         if let Err(err) = validate_unix_connect_target(&endpoint.socket_path) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                err.to_string(),
-            ));
+            return Err(match err {
+                BroomieError::Io(io_err) => io_err,
+                other => {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
+                }
+            });
         }
         let stream = tokio::net::UnixStream::connect(&endpoint.socket_path).await?;
         if let Err(err) = verify_peer_uid(&stream) {

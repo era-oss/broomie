@@ -229,6 +229,48 @@ fn virtual_disks_do_not_trigger_disk_exhaustion() {
 }
 
 #[test]
+fn appimage_fuse_squashfs_and_iso_mounts_do_not_cap_health_score() {
+    let mut snap = base_healthy_snapshot();
+    snap.disks.push(DiskStats {
+        name: "Cursor-0.45.AppImage".to_string(),
+        mount_point: PathBuf::from("/tmp/.mount_CursorAbCdEf"),
+        total_bytes: 256 * 1024 * 1024,
+        available_bytes: 0, // 100% full AppImage FUSE mount
+        read_bytes_per_sec: 0.0,
+        write_bytes_per_sec: 0.0,
+    });
+    snap.disks.push(DiskStats {
+        name: "fuse.squashfuse".to_string(),
+        mount_point: PathBuf::from("/var/tmp/.mount_Broomie123456"),
+        total_bytes: 128 * 1024 * 1024,
+        available_bytes: 0,
+        read_bytes_per_sec: 0.0,
+        write_bytes_per_sec: 0.0,
+    });
+    snap.disks.push(DiskStats {
+        name: "iso9660".to_string(),
+        mount_point: PathBuf::from("/media/ubuntu-live"),
+        total_bytes: 4 * GIB,
+        available_bytes: 0,
+        read_bytes_per_sec: 0.0,
+        write_bytes_per_sec: 0.0,
+    });
+
+    let health = snap.health_score(0);
+    assert_eq!(health.grade, HealthGrade::Healthy);
+    assert!(
+        health.score >= 85,
+        "100%-full AppImage/FUSE/ISO virtual mounts must not cap health score: {:?}",
+        health
+    );
+    assert!(
+        health.warnings.is_empty(),
+        "expected no disk exhaustion warnings for virtual mounts: {:?}",
+        health.warnings
+    );
+}
+
+#[test]
 fn zero_total_and_non_finite_edge_cases_never_panic() {
     let snap = ResourceSnapshot {
         captured_at: Utc::now(),

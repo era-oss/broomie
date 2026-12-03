@@ -466,10 +466,19 @@ pub(crate) async fn run_slim_with_owner_override(
     };
 
     if args.json {
-        return write_json(out, &output);
+        write_json(out, &output)?;
+    } else {
+        write_slim_human(out, &output)?;
     }
 
-    write_slim_human(out, &output)
+    if !output.results.is_empty() && output.results.iter().all(|r| r.error.is_some()) {
+        return Err(miette!(
+            "slim failed for all {} attempted app bundle(s)",
+            output.results.len()
+        ));
+    }
+
+    Ok(())
 }
 
 async fn validate_slim_password(

@@ -16,9 +16,13 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use chrono::{DateTime, Duration, Utc};
+use rusqlite::functions::FunctionFlags;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 
 pub use audit::AuditRecord;
+/// Alias for [`AuditRecord`].
+pub type AuditEntry = AuditRecord;
 pub use error::StorageError;
 pub use media_cache::MediaHashRecord;
 pub use recovery::{RecoveryCandidateFilter, RecoveryCandidateRecord, RecoverySessionRecord};
@@ -147,6 +151,16 @@ CREATE INDEX IF NOT EXISTS idx_recovery_candidates_session_cat
     ON recovery_candidates (session_id, category, recoverability);
 "#;
 
+const SCHEMA_V4_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_media_hashes_updated_at
+    ON media_hashes (updated_at_ms);
+DROP INDEX IF EXISTS idx_audit_logs_session;
+DROP INDEX IF EXISTS idx_media_hashes_kind;
+"#;
+
+/// Current SQLite schema version supported by this build.
+pub const LATEST_SCHEMA_VERSION: i64 = 4;
+
 const DEFAULT_TELEMETRY_RETENTION_DAYS: i64 = 30;
 static OPEN_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -171,6 +185,7 @@ impl StorageDb {
         let mut conn = Connection::open(path)?;
         // Set busy_timeout before WAL/migrations so concurrent processes wait instead of failing immediately.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        register_unicode_lower(&conn)?;
         retry_on_busy(|| {
             let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
             if !mode.eq_ignore_ascii_case("wal") {
@@ -204,6 +219,8 @@ impl StorageDb {
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "query_only", "ON")?;
+        register_unicode_lower(&conn)?;
+        check_not_newer_schema(&conn)?;
         tracing::debug!(path = %path.display(), "opened broomie storage database read-only");
         Ok(Some(Self {
             conn: Mutex::new(conn),
@@ -214,6 +231,7 @@ impl StorageDb {
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let mut conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        register_unicode_lower(&conn)?;
         apply_migrations(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -250,6 +268,27 @@ impl StorageDb {
         recovery::delete_finished_sessions_before(&mut guard, cutoff)
     }
 
+    /// Runs a passive WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE)`).
+    pub fn wal_checkpoint_passive(&self) -> Result<(), StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        guard.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    /// Prunes expired rows across `dir_snapshots`, `process_write_samples`, finished
+    /// `recovery_sessions` (plus their candidates), and `media_hashes` older than `cutoff`.
+    /// Returns the total number of deleted rows across those tables.
+    pub fn prune_retention_all(&self, cutoff: DateTime<Utc>) -> Result<usize, StorageError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        prune_retention_all_conn(&mut guard, cutoff)
+    }
+
     /// Inserts an [`AuditRecord`] and returns its assigned row ID.
     pub fn record_audit(&self, record: &AuditRecord) -> Result<i64, StorageError> {
         let guard = self
@@ -257,6 +296,15 @@ impl StorageDb {
             .lock()
             .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
         audit::insert_audit(&guard, record)
+    }
+
+    /// Inserts a batch of [`AuditRecord`] entries in a single transaction and returns their row IDs.
+    pub fn record_audits_batch(&self, entries: &[AuditRecord]) -> Result<Vec<i64>, StorageError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        audit::insert_audits_batch(&mut guard, entries)
     }
 
     /// Returns up to `limit` most recent [`AuditRecord`] entries.
@@ -416,6 +464,28 @@ impl StorageDb {
         recovery::upsert_recovery_session(&guard, session)
     }
 
+    /// Updates `status`, optional `last_scanned_offset`, and `updated_at_ms` on an existing
+    /// recovery session without overwriting `candidate_count`.
+    pub fn update_recovery_session_status(
+        &self,
+        session_id: &str,
+        status: &str,
+        last_scanned_offset: Option<u64>,
+        updated_at_ms: i64,
+    ) -> Result<(), StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        recovery::update_recovery_session_status(
+            &guard,
+            session_id,
+            status,
+            last_scanned_offset,
+            updated_at_ms,
+        )
+    }
+
     /// Fetches a [`RecoverySessionRecord`] by `id`.
     ///
     /// Returns `Ok(None)` if not found or if `recovery_sessions` is absent in a legacy read-only DB.
@@ -499,10 +569,89 @@ impl StorageDb {
 }
 
 pub(crate) fn is_missing_table_error(err: &rusqlite::Error) -> bool {
-    matches!(
-        err,
-        rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.contains("no such table")
-    )
+    match err {
+        rusqlite::Error::SqliteFailure(_, Some(msg))
+        | rusqlite::Error::SqlInputError { msg, .. } => msg.contains("no such table"),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_missing_column_error(err: &rusqlite::Error) -> bool {
+    match err {
+        rusqlite::Error::SqliteFailure(_, Some(msg))
+        | rusqlite::Error::SqlInputError { msg, .. } => msg.contains("no such column"),
+        _ => false,
+    }
+}
+
+fn unicode_lower_fn(
+    ctx: &mut rusqlite::functions::Context<'_>,
+) -> rusqlite::Result<Option<String>> {
+    match ctx.get_raw(0) {
+        ValueRef::Null => Ok(None),
+        ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes)
+                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            Ok(Some(s.to_lowercase()))
+        }
+        ValueRef::Integer(i) => Ok(Some(i.to_string())),
+        ValueRef::Real(f) => Ok(Some(f.to_string())),
+        ValueRef::Blob(b) => Ok(Some(String::from_utf8_lossy(b).to_lowercase())),
+    }
+}
+
+fn register_unicode_lower(conn: &Connection) -> Result<(), StorageError> {
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_scalar_function("lower", 1, flags, unicode_lower_fn)?;
+    conn.create_scalar_function("unicode_lower", 1, flags, unicode_lower_fn)?;
+    Ok(())
+}
+
+fn prune_retention_all_conn(
+    conn: &mut Connection,
+    cutoff: DateTime<Utc>,
+) -> Result<usize, StorageError> {
+    let (del_dirs, del_writes) = snapshots::delete_telemetry_before(conn, cutoff)?;
+    let del_sessions = recovery::delete_finished_sessions_before(conn, cutoff)?;
+    let del_media = match media_cache::delete_media_hashes_older_than(conn, cutoff) {
+        Ok(n) => n,
+        Err(StorageError::Sqlite(err)) if is_missing_table_error(&err) => 0,
+        Err(err) => return Err(err),
+    };
+    Ok(del_dirs + del_writes + del_sessions + del_media)
+}
+
+fn read_schema_version_if_present(conn: &Connection) -> Result<Option<i64>, StorageError> {
+    match conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+        row.get::<_, Option<i64>>(0)
+    }) {
+        Ok(ver) => Ok(ver),
+        Err(err) if is_missing_table_error(&err) => Ok(None),
+        Err(err) => Err(StorageError::Sqlite(err)),
+    }
+}
+
+fn check_not_newer_schema(conn: &Connection) -> Result<(), StorageError> {
+    if let Some(ver) = read_schema_version_if_present(conn)?
+        && ver > LATEST_SCHEMA_VERSION
+    {
+        return Err(StorageError::DataCorruption(format!(
+            "database schema version {ver} is newer than supported version {LATEST_SCHEMA_VERSION}"
+        )));
+    }
+    Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, StorageError> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for col in rows {
+        if col? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn retry_on_busy<T, F>(mut op: F) -> Result<T, StorageError>
@@ -530,6 +679,17 @@ where
 }
 
 fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
+    if let Some(current_version) = read_schema_version_if_present(conn)? {
+        if current_version == LATEST_SCHEMA_VERSION {
+            return Ok(());
+        }
+        if current_version > LATEST_SCHEMA_VERSION {
+            return Err(StorageError::DataCorruption(format!(
+                "database schema version {current_version} is newer than supported version {LATEST_SCHEMA_VERSION}"
+            )));
+        }
+    }
+
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(SCHEMA_V1)?;
     let current_version: i64 = tx.query_row(
@@ -537,6 +697,11 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         [],
         |row| row.get(0),
     )?;
+    if current_version > LATEST_SCHEMA_VERSION {
+        return Err(StorageError::DataCorruption(format!(
+            "database schema version {current_version} is newer than supported version {LATEST_SCHEMA_VERSION}"
+        )));
+    }
     if current_version < 1 {
         tx.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])?;
     }
@@ -547,6 +712,22 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
     if current_version < 3 {
         tx.execute_batch(SCHEMA_V3)?;
         tx.execute("INSERT INTO schema_migrations (version) VALUES (3)", [])?;
+    }
+    if current_version < 4 {
+        if !has_column(&tx, "recovery_sessions", "last_scanned_offset")? {
+            tx.execute(
+                "ALTER TABLE recovery_sessions ADD COLUMN last_scanned_offset INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !has_column(&tx, "media_hashes", "is_lossless")? {
+            tx.execute(
+                "ALTER TABLE media_hashes ADD COLUMN is_lossless INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        tx.execute_batch(SCHEMA_V4_INDEXES)?;
+        tx.execute("INSERT INTO schema_migrations (version) VALUES (4)", [])?;
     }
     tx.commit()?;
     Ok(())
@@ -904,8 +1085,8 @@ mod tests {
                     r.get(0)
                 })
                 .unwrap_or_else(|e| panic!("query max version: {e}"));
-            assert_eq!(max_ver, 3);
-            for ver in 1..=3_i64 {
+            assert_eq!(max_ver, 4);
+            for ver in 1..=4_i64 {
                 let count: i64 = guard
                     .query_row(
                         "SELECT COUNT(*) FROM schema_migrations WHERE version = ?1",
@@ -937,6 +1118,7 @@ mod tests {
             bitrate: None,
             duration_ms: None,
             updated_at: t0,
+            is_lossless: true,
         };
         db.upsert_media_hash(&img).expect("upsert image");
 
@@ -990,6 +1172,7 @@ mod tests {
                 bitrate: Some(950),
                 duration_ms: Some(245_123),
                 updated_at: t0,
+                is_lossless: true,
             },
             MediaHashRecord {
                 path: "/music/new.mp3".to_string(),
@@ -1003,6 +1186,7 @@ mod tests {
                 bitrate: Some(320),
                 duration_ms: Some(180_000),
                 updated_at: t1,
+                is_lossless: false,
             },
         ];
         db.upsert_media_hashes_batch(&batch).expect("batch upsert");
@@ -1099,6 +1283,7 @@ mod tests {
             bitrate: None,
             duration_ms: None,
             updated_at: now,
+            is_lossless: true,
         };
         let event = SentinelEventRecord {
             id: None,
@@ -1182,6 +1367,7 @@ mod tests {
             candidate_count: 0,
             created_at,
             updated_at,
+            last_scanned_offset: 0,
         }
     }
 
@@ -1251,20 +1437,21 @@ mod tests {
                 r.get(0)
             })
             .unwrap_or_else(|e| panic!("max version: {e}"));
-        assert_eq!(max_ver, 3);
+        assert_eq!(max_ver, 4);
 
-        let count_v3: i64 = guard
+        let count_v4: i64 = guard
             .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE version = 3",
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = 4",
                 [],
                 |r| r.get(0),
             )
-            .unwrap_or_else(|e| panic!("count v3: {e}"));
-        assert_eq!(count_v3, 1);
+            .unwrap_or_else(|e| panic!("count v4: {e}"));
+        assert_eq!(count_v4, 1);
 
         for idx_name in [
             "idx_recovery_candidates_session",
             "idx_recovery_candidates_session_cat",
+            "idx_media_hashes_updated_at",
         ] {
             let exists: i64 = guard
                 .query_row(
@@ -1274,6 +1461,16 @@ mod tests {
                 )
                 .unwrap_or_else(|e| panic!("check index {idx_name}: {e}"));
             assert_eq!(exists, 1, "index {idx_name} must exist");
+        }
+        for dropped_idx in ["idx_audit_logs_session", "idx_media_hashes_kind"] {
+            let exists: i64 = guard
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [dropped_idx],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|e| panic!("check dropped index {dropped_idx}: {e}"));
+            assert_eq!(exists, 0, "unused index {dropped_idx} must be dropped");
         }
     }
 
@@ -1683,5 +1880,188 @@ mod tests {
                 .unwrap_or_else(|e| panic!("v1 by ids: {e}"))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn schema_v3_to_v4_migration_rejects_newer_version_and_handles_unicode_lower() {
+        let tmp = TempDir::new().expect("tempdir");
+        let v3_path = tmp.path().join("legacy_v3.db");
+        {
+            let conn = Connection::open(&v3_path).expect("open raw v3");
+            conn.execute_batch(SCHEMA_V1).expect("v1");
+            conn.execute_batch(SCHEMA_V2).expect("v2");
+            conn.execute_batch(SCHEMA_V3).expect("v3");
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
+                .expect("v1 row");
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (2)", [])
+                .expect("v2 row");
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (3)", [])
+                .expect("v3 row");
+            conn.execute(
+                "INSERT INTO recovery_sessions (
+                    id, source_path, source_kind, filesystem, scan_mode,
+                    tier_mask, total_bytes, scanned_bytes, status,
+                    bad_ranges_json, candidate_count, created_at_ms, updated_at_ms
+                 ) VALUES ('v3-sess', '/dev/sda1', 'Volume', 'ext4', 'UnusedOnly',
+                           12, 1000, 400, 'Paused', '[]', 2, 1000, 2000)",
+                [],
+            )
+            .expect("seed v3 session");
+        }
+
+        // Read-only V3 DB still works with default is_lossless=false / last_scanned_offset=0.
+        let ro_v3 = StorageDb::open_read_only(&v3_path)
+            .expect("open v3 ro")
+            .expect("exists");
+        let ro_sess = ro_v3
+            .get_recovery_session("v3-sess")
+            .expect("ro get v3")
+            .expect("v3 session present");
+        assert_eq!(ro_sess.last_scanned_offset, 0);
+        assert_eq!(ro_sess.candidate_count, 2);
+        drop(ro_v3);
+
+        // Opening RW upgrades V3 -> V4 idempotently.
+        let db = StorageDb::open(&v3_path).expect("upgrade v3 -> v4");
+        let upgraded = db
+            .get_recovery_session("v3-sess")
+            .expect("get upgraded")
+            .expect("present");
+        assert_eq!(upgraded.candidate_count, 2);
+        assert_eq!(upgraded.last_scanned_offset, 0);
+
+        // Unicode LOWER search matches non-ASCII uppercase filenames.
+        let mut c_de = make_candidate("v3-sess", 3, 100, 50, "jpg", "Images", "High");
+        c_de.original_name = Some("Über.jpg".to_string());
+        let mut c_fr = make_candidate("v3-sess", 3, 200, 50, "pdf", "Documents", "High");
+        c_fr.original_name = Some("RÉSUMÉ.pdf".to_string());
+        let mut c_vi = make_candidate("v3-sess", 3, 300, 50, "docx", "Documents", "High");
+        c_vi.virtual_path = Some("/Tài_Liệu/Đơn_Xin_Việc.docx".to_string());
+        db.insert_recovery_candidates("v3-sess", &[c_de, c_fr, c_vi])
+            .expect("insert unicode candidates");
+
+        // candidate_count incremented from 2 -> 5 without recounting.
+        let after_insert = db
+            .get_recovery_session("v3-sess")
+            .expect("get after insert")
+            .expect("present");
+        assert_eq!(after_insert.candidate_count, 5);
+
+        // update_recovery_session_status preserves candidate_count while updating offset/status.
+        db.update_recovery_session_status("v3-sess", "Paused", Some(850), 9999)
+            .expect("update status");
+        let paused = db
+            .get_recovery_session("v3-sess")
+            .expect("get paused")
+            .expect("present");
+        assert_eq!(paused.status, "Paused");
+        assert_eq!(paused.last_scanned_offset, 850);
+        assert_eq!(paused.candidate_count, 5);
+
+        for (query, expected_count) in [("über", 1), ("résumé", 1), ("đơn_xin", 1), ("TÀI_LIỆU", 1)]
+        {
+            let hits = db
+                .list_recovery_candidates(
+                    "v3-sess",
+                    &RecoveryCandidateFilter {
+                        search: Some(query.to_string()),
+                        ..Default::default()
+                    },
+                    10,
+                    0,
+                )
+                .expect("unicode search");
+            assert_eq!(
+                hits.len(),
+                expected_count,
+                "Unicode LOWER search failed for query `{query}`"
+            );
+        }
+
+        // Upper schema version (v99) fails closed on both open and open_read_only.
+        {
+            let guard = db.conn.lock().expect("lock");
+            guard
+                .execute("INSERT INTO schema_migrations (version) VALUES (99)", [])
+                .expect("insert v99");
+        }
+        drop(db);
+        let err = StorageDb::open(&v3_path).expect_err("must reject newer schema v99");
+        assert!(matches!(err, StorageError::DataCorruption(_)));
+        let ro_err = StorageDb::open_read_only(&v3_path)
+            .expect_err("read-only must reject newer schema v99");
+        assert!(matches!(ro_err, StorageError::DataCorruption(_)));
+    }
+
+    #[test]
+    fn audits_batch_wal_checkpoint_and_prune_retention_all() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("batch_prune.db");
+        let db = StorageDb::open(&db_path).expect("open db");
+        let now = utc_ms(Utc::now());
+        let old = now - Duration::days(60);
+
+        let entries = vec![
+            AuditRecord {
+                id: None,
+                session_id: "batch-1".to_string(),
+                timestamp: now,
+                cleaner_id: "c.1".to_string(),
+                path: "/tmp/1".to_string(),
+                size_bytes: 100,
+                deletion_mode: "DryRun".to_string(),
+                risk_level: "Safe".to_string(),
+                outcome: "DryRun".to_string(),
+                error_msg: None,
+            },
+            AuditRecord {
+                id: None,
+                session_id: "batch-1".to_string(),
+                timestamp: now,
+                cleaner_id: "c.2".to_string(),
+                path: "/tmp/2".to_string(),
+                size_bytes: 200,
+                deletion_mode: "Trash".to_string(),
+                risk_level: "Moderate".to_string(),
+                outcome: "Trashed".to_string(),
+                error_msg: None,
+            },
+        ];
+        let ids = db.record_audits_batch(&entries).expect("batch audit");
+        assert_eq!(ids.len(), 2);
+        assert_eq!(db.list_audit_logs(10).expect("list").len(), 2);
+
+        db.record_dir_snapshots(
+            "old-snap",
+            old,
+            &[DirSnapshot {
+                dir_path: "/tmp/a".to_string(),
+                category: "Temp".to_string(),
+                size_bytes: 10,
+                file_count: 1,
+            }],
+        )
+        .expect("old snap");
+        db.upsert_media_hash(&MediaHashRecord {
+            path: "/tmp/old.png".to_string(),
+            mtime_secs: 1,
+            size_bytes: 10,
+            kind: "image".to_string(),
+            dhash: Some(1),
+            audio_key: None,
+            width: Some(10),
+            height: Some(10),
+            bitrate: None,
+            duration_ms: None,
+            updated_at: old,
+            is_lossless: true,
+        })
+        .expect("old media");
+
+        let total_pruned = db
+            .prune_retention_all(now - Duration::days(30))
+            .expect("prune all");
+        assert_eq!(total_pruned, 2);
+        db.wal_checkpoint_passive().expect("wal checkpoint passive");
     }
 }

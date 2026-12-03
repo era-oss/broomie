@@ -491,10 +491,30 @@ pub struct DriveInspection {
 /// Contiguous byte extent on the source device/image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Extent {
-    /// Byte offset from the start of the source.
+    /// Byte offset from the start of the source (or [`Self::SPARSE_OFFSET`] for sparse holes).
     pub offset: u64,
     /// Length in bytes.
     pub length: u64,
+}
+
+impl Extent {
+    /// Sentinel `offset` representing a zero-filled sparse hole with no physical disk backing.
+    pub const SPARSE_OFFSET: u64 = u64::MAX;
+
+    /// Creates a sparse (zero-filled) extent of `length` bytes.
+    #[must_use]
+    pub const fn sparse(length: u64) -> Self {
+        Self {
+            offset: Self::SPARSE_OFFSET,
+            length,
+        }
+    }
+
+    /// Returns `true` if this extent represents a zero-filled sparse hole.
+    #[must_use]
+    pub const fn is_sparse(&self) -> bool {
+        self.offset == Self::SPARSE_OFFSET
+    }
 }
 
 /// File timestamps recovered from filesystem metadata.

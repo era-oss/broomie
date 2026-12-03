@@ -577,23 +577,66 @@ pub async fn execute_cli_with_policies(
     }
 }
 
-pub(crate) async fn run_command_core(
+/// Aborts a spawned `ctrl_c` listener when dropped so foreground commands never leak signal tasks.
+pub(crate) struct CtrlCGuard {
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl CtrlCGuard {
+    pub(crate) fn spawn(cancel: &CancellationToken) -> Self {
+        let token = cancel.clone();
+        let handle = tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                token.cancel();
+            }
+        });
+        Self {
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for CtrlCGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn is_transient_progress_event(ev: &CoreEvent) -> bool {
+    matches!(
+        ev,
+        CoreEvent::ScanProgress { .. }
+            | CoreEvent::CleanProgress { .. }
+            | CoreEvent::RecoveryScanProgress { .. }
+            | CoreEvent::RecoveryCandidateFound { .. }
+            | CoreEvent::DiskImageProgress(_)
+    )
+}
+
+pub(crate) async fn run_command_core_with_cancel(
     backend: &Arc<dyn CoreBackend>,
     cmd: CoreCommand,
+    cancel: CancellationToken,
+    listen_ctrl_c: bool,
 ) -> Result<Vec<CoreEvent>, BroomieError> {
+    let _ctrl_c = listen_ctrl_c.then(|| CtrlCGuard::spawn(&cancel));
     let (tx, mut rx) = mpsc::channel::<CoreEvent>(64);
-    let cancel = CancellationToken::new();
 
     let exec_fut = backend.execute(cmd, tx, cancel);
     let collect_fut = async move {
         let mut events = Vec::new();
         while let Some(ev) = rx.recv().await {
-            events.push(ev);
+            if !is_transient_progress_event(&ev) {
+                events.push(ev);
+            }
         }
         events
     };
 
     let (exec_res, events) = tokio::join!(exec_fut, collect_fut);
+    drop(_ctrl_c);
     exec_res?;
 
     for ev in &events {
@@ -609,6 +652,13 @@ pub(crate) async fn run_command_core(
     }
 
     Ok(events)
+}
+
+pub(crate) async fn run_command_core(
+    backend: &Arc<dyn CoreBackend>,
+    cmd: CoreCommand,
+) -> Result<Vec<CoreEvent>, BroomieError> {
+    run_command_core_with_cancel(backend, cmd, CancellationToken::new(), true).await
 }
 
 pub(crate) async fn run_command(

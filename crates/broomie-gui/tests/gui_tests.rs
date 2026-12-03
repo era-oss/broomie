@@ -4541,3 +4541,216 @@ async fn headless_recovery_all_four_subtabs_safety_gates_and_preview() {
     rt.frame(0.0);
     assert_eq!(rt.state.recovery.sector_hex_offset, 512);
 }
+
+#[test]
+fn i18n_palette_cycle_theme_and_toggle_lang_keys_resolve() {
+    use broomie_core::Language;
+    use broomie_i18n::tr;
+
+    for lang in [Language::En, Language::Vi] {
+        let cycle = tr(lang, "palette.cycle_theme");
+        assert_ne!(cycle, "palette.cycle_theme");
+        assert!(!cycle.trim().is_empty());
+
+        let toggle = tr(lang, "palette.toggle_lang");
+        assert_ne!(toggle, "palette.toggle_lang");
+        assert!(!toggle.trim().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn adapter_recovery_auto_fetches_snapshot_entries_and_drive_inspection() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+    state.daemon_status = Some(broomie_core::DaemonStatusInfo {
+        pid: 1,
+        binary_version: "0.2.0".into(),
+        build_id: "old".into(),
+        protocol_version: 1,
+        uptime_secs: 5,
+        persistent: false,
+        idle_timeout_secs: Some(300),
+        connected_clients: 1,
+        active_commands: 0,
+        active_jobs: 0,
+        total_jobs: 0,
+        sentinel_embedded: false,
+        socket_path: "/tmp/old.sock".into(),
+        warm_telemetry_ready: true,
+    });
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Settings)
+        .await
+        .expect("refresh settings");
+    assert!(
+        state.daemon_status.is_none(),
+        "stale daemon_status must clear when standalone"
+    );
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Recovery)
+        .await
+        .expect("refresh recovery");
+    if state.recovery.selected_snapshot_id.is_some() {
+        assert!(!state.recovery.snapshot_entries.is_empty());
+    }
+    if state.recovery.selected_source_path.is_some() {
+        assert!(state.recovery.inspection.is_some());
+    }
+}
+
+#[cfg(feature = "rune-ui")]
+#[test]
+fn headless_command_palette_renders_all_entries_without_clipping_and_settings_reset_reverts() {
+    use broomie_core::{Language, ThemeKind};
+    use broomie_gui::state::{GuiAction, OptimizeSubView};
+    use broomie_gui::{GuiHost, new_headless_runtime};
+
+    let backend = MockCoreBackend::new();
+    let state = GuiState::new(backend.profile(), backend.config());
+    let orig_theme = state.config.theme;
+    let orig_lang = state.config.lang;
+    let orig_tray = state.config.minimize_to_tray;
+    let orig_hygiene_enabled = state.config.hygiene_profiles[0].enabled;
+
+    let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::ToggleCommandPalette);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("command-palette-list").is_some());
+    // Entries past index 12 (previously clipped by `.take(12)`) must render!
+    assert!(rt.find("palette-row-app:theme").is_some());
+    assert!(rt.find("palette-row-app:lang").is_some());
+
+    // Preview edits must NOT overwrite config, and Reset must revert them cleanly
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::CloseCommandPalette);
+        GuiHost::dispatch_action(s, tx, GuiAction::SetThemePreview(ThemeKind::Dracula));
+        GuiHost::dispatch_action(s, tx, GuiAction::SetLanguagePreview(Language::Vi));
+        GuiHost::dispatch_action(s, tx, GuiAction::ToggleMinimizeToTray);
+        let first_prof = s.settings_draft.hygiene_profiles[0].name.clone();
+        GuiHost::dispatch_action(s, tx, GuiAction::ToggleHygieneProfileEnabled(first_prof));
+        GuiHost::dispatch_action(s, tx, GuiAction::SetAutoStartMode(AutoStartMode::Sentinel));
+    });
+    rt.frame(0.0);
+    assert!(rt.state.settings_dirty);
+    assert_eq!(rt.state.config.theme, orig_theme);
+    assert_eq!(rt.state.config.lang, orig_lang);
+    assert_eq!(rt.state.config.minimize_to_tray, orig_tray);
+    assert_eq!(
+        rt.state.config.hygiene_profiles[0].enabled,
+        orig_hygiene_enabled
+    );
+    assert_eq!(rt.state.selected_autostart_mode, AutoStartMode::Sentinel);
+
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::ResetSettingsDraft);
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.settings_dirty);
+    assert_eq!(rt.state.settings_draft.theme, orig_theme);
+    assert_eq!(rt.state.settings_draft.lang, orig_lang);
+    assert_eq!(rt.state.settings_draft.minimize_to_tray, orig_tray);
+    assert_eq!(
+        rt.state.settings_draft.hygiene_profiles[0].enabled,
+        orig_hygiene_enabled
+    );
+
+    // Hygiene subview must expose Save & Reset controls
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Optimize));
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::SetOptimizeSubView(OptimizeSubView::Hygiene),
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.find("hygiene-save-btn").is_some());
+    assert!(rt.find("hygiene-reset-btn").is_some());
+
+    // Deleting active recovery session must clear tree & pixel caches
+    rt.update(|s, _tx| {
+        use broomie_core::recovery::{
+            Extent, MediaCategory, PreviewKind, PreviewPayload, Recoverability, RecoveryCandidate,
+            RecoveryTier, RecoveryTimestamps, ValidationLevel, VirtualTreeNode,
+        };
+        s.apply_event(CoreEvent::RecoverySessionLoaded {
+            session: broomie_core::RecoverySessionSummary {
+                id: "sess-del".to_string(),
+                source_path: "/dev/nvme0n1p2".to_string(),
+                source_kind: "block_device".to_string(),
+                filesystem: "ext4".to_string(),
+                scan_mode: "unused_only".to_string(),
+                tier_mask: 0x0f,
+                total_bytes: 1024,
+                scanned_bytes: 1024,
+                status: "completed".to_string(),
+                bad_ranges: Vec::new(),
+                candidate_count: 1,
+                created_at_ms: 1,
+                updated_at_ms: 2,
+            },
+            candidates: vec![RecoveryCandidate {
+                id: 7,
+                tier: RecoveryTier::RawCarving,
+                category: MediaCategory::Image,
+                kind: "png".to_string(),
+                extension: "png".to_string(),
+                original_name: Some("pic.png".to_string()),
+                virtual_path: Some("/pic.png".to_string()),
+                offset: 0,
+                size_bytes: 64,
+                extents: vec![Extent {
+                    offset: 0,
+                    length: 64,
+                }],
+                recoverability: Recoverability::High,
+                validation: ValidationLevel::Validated,
+                timestamps: RecoveryTimestamps::default(),
+                resident_data: None,
+            }],
+            virtual_tree: vec![VirtualTreeNode {
+                name: "pic.png".to_string(),
+                virtual_path: "/pic.png".to_string(),
+                is_dir: false,
+                size_bytes: 64,
+                candidate_id: Some(7),
+                children: Vec::new(),
+            }],
+        });
+        s.apply_event(CoreEvent::RecoveryPreviewReady {
+            session_id: "sess-del".to_string(),
+            candidate_id: 7,
+            preview: PreviewPayload {
+                candidate_id: 7,
+                kind: PreviewKind::ImageThumbnailPng,
+                data: vec![
+                    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49,
+                    0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06,
+                    0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44,
+                    0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00,
+                    0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+                    0x44, 0xAE, 0x42, 0x60, 0x82,
+                ],
+                text: None,
+                width: Some(1),
+                height: Some(1),
+                truncated: false,
+                note: None,
+            },
+        });
+        assert!(!s.widgets.recovery_tree_model.is_empty());
+        assert!(s.widgets.recovery_preview_pixels.is_some());
+
+        s.apply_event(CoreEvent::RecoverySessionDeleted {
+            session_id: "sess-del".to_string(),
+            deleted: true,
+        });
+        assert!(s.widgets.recovery_tree_model.is_empty());
+        assert!(s.widgets.recovery_preview_pixels.is_none());
+    });
+}

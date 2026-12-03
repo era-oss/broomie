@@ -17,8 +17,8 @@ use crate::daemon::protocol::{
     ServerFrame, read_frame, write_frame,
 };
 use crate::daemon::transport::{
-    DaemonEndpoint, DaemonLock, connect_stream, remove_stale_socket_if_dead,
-    resolve_daemon_endpoint, spawn_detached_daemon,
+    DaemonEndpoint, DaemonLock, connect_stream, ensure_secure_socket_dir,
+    remove_stale_socket_if_dead, resolve_daemon_endpoint, spawn_detached_daemon,
 };
 use crate::daemon::{
     BROOMIE_DAEMON_CHILD_ENV, BROOMIE_NO_DAEMON_ENV, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, build_id,
@@ -30,6 +30,7 @@ use crate::events::{
     BackendMode, BackendRuntimeInfo, CoreBackend, CoreCommand, CoreEvent, DaemonControl,
 };
 use crate::optimizer::OptimizationAction;
+use crate::storage::StorageDb;
 
 /// Configuration for connecting to or auto-spawning a Broomie daemon.
 #[derive(Debug, Clone)]
@@ -58,14 +59,38 @@ impl DaemonClientConfig {
 
 enum PendingRequest {
     Execute {
-        events: mpsc::Sender<CoreEvent>,
+        events: mpsc::UnboundedSender<CoreEvent>,
         done: oneshot::Sender<Result<(), BroomieError>>,
     },
     AttachJob {
-        events: mpsc::Sender<CoreEvent>,
+        events: mpsc::UnboundedSender<CoreEvent>,
         done: oneshot::Sender<Result<BackgroundJobInfo, BroomieError>>,
     },
     Single(oneshot::Sender<Result<ServerFrame, BroomieError>>),
+}
+
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    async fn finish(mut self) -> Result<T, tokio::task::JoinError> {
+        if let Some(handle) = self.0.take() {
+            handle.await
+        } else {
+            std::future::pending().await
+        }
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
 }
 
 struct WelcomeSnapshot {
@@ -86,6 +111,7 @@ struct DaemonRpcControl {
     next_req_id: AtomicU64,
     write_tx: mpsc::Sender<ClientFrame>,
     pending: Arc<Mutex<HashMap<u64, PendingRequest>>>,
+    shutdown: CancellationToken,
 }
 
 impl DaemonRpcControl {
@@ -97,6 +123,11 @@ impl DaemonRpcControl {
         let (tx, rx) = oneshot::channel();
         {
             let mut guard = self.pending.lock().await;
+            if self.shutdown.is_cancelled() {
+                return Err(BroomieError::Other(
+                    "daemon IPC connection closed".to_string(),
+                ));
+            }
             guard.insert(req_id, PendingRequest::Single(tx));
         }
 
@@ -175,17 +206,31 @@ impl DaemonControl for DaemonRpcControl {
         }
 
         let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
+        let (ev_fwd_tx, mut ev_fwd_rx) = mpsc::unbounded_channel::<CoreEvent>();
         let (done_tx, done_rx) = oneshot::channel();
         {
             let mut guard = self.pending.lock().await;
+            if self.shutdown.is_cancelled() {
+                return Err(BroomieError::Other(
+                    "daemon IPC connection closed".to_string(),
+                ));
+            }
             guard.insert(
                 req_id,
                 PendingRequest::AttachJob {
-                    events,
+                    events: ev_fwd_tx,
                     done: done_tx,
                 },
             );
         }
+
+        let fwd_handle = AbortOnDrop::new(tokio::spawn(async move {
+            while let Some(ev) = ev_fwd_rx.recv().await {
+                if events.send(ev).await.is_err() {
+                    break;
+                }
+            }
+        }));
 
         if let Err(err) = self
             .write_tx
@@ -202,19 +247,21 @@ impl DaemonControl for DaemonRpcControl {
         let cancel_listener = cancel.clone();
         let cancel_guard = CancellationToken::new();
         let cancel_guard_clone = cancel_guard.clone();
-        tokio::spawn(async move {
+        let cancel_handle = AbortOnDrop::new(tokio::spawn(async move {
             tokio::select! {
                 _ = cancel_guard_clone.cancelled() => {}
                 _ = cancel_listener.cancelled() => {
                     drop(cancel_tx.send(ClientFrame::Cancel { req_id }).await);
                 }
             }
-        });
+        }));
 
         let res = done_rx.await.map_err(|_| {
             BroomieError::Other("daemon attach response channel closed".to_string())
         })?;
         cancel_guard.cancel();
+        drop(cancel_handle);
+        drop(fwd_handle.finish().await);
         res
     }
 
@@ -271,7 +318,7 @@ pub struct DaemonCoreBackend {
     persistent: bool,
     socket_path: String,
     control: Arc<DaemonRpcControl>,
-    local_elevation_backend: OnceCell<Arc<RealCoreBackend>>,
+    local_elevation_backend: OnceCell<(Arc<RealCoreBackend>, bool, bool)>,
     shutdown: CancellationToken,
 }
 
@@ -387,6 +434,7 @@ impl DaemonCoreBackend {
         let shutdown = CancellationToken::new();
 
         let writer_shutdown = shutdown.clone();
+        let writer_pending = Arc::clone(&pending);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -399,6 +447,8 @@ impl DaemonCoreBackend {
                     }
                 }
             }
+            writer_shutdown.cancel();
+            fail_all_pending(&writer_pending, "daemon IPC writer closed").await;
             drop(write_half.shutdown().await);
         });
 
@@ -420,6 +470,7 @@ impl DaemonCoreBackend {
                     Ok(None) | Err(_) => break,
                 }
             }
+            reader_shutdown.cancel();
             fail_all_pending(&reader_pending, "daemon IPC connection closed").await;
         });
 
@@ -428,6 +479,7 @@ impl DaemonCoreBackend {
             next_req_id: AtomicU64::new(1),
             write_tx,
             pending,
+            shutdown: shutdown.clone(),
         });
 
         let backend = Self {
@@ -457,16 +509,37 @@ impl DaemonCoreBackend {
 
     async fn get_or_init_local_elevation_backend(
         &self,
-    ) -> Result<&Arc<RealCoreBackend>, BroomieError> {
+    ) -> Result<&(Arc<RealCoreBackend>, bool, bool), BroomieError> {
         self.local_elevation_backend
             .get_or_try_init(|| async {
+                let db_path = self.paths.broomie_telemetry_db();
+                let (storage, db_existed_before, has_local_storage) =
+                    tokio::task::spawn_blocking(move || {
+                        let existed = db_path.exists();
+                        match StorageDb::open(&db_path) {
+                            Ok(db) => (Some(db), existed, true),
+                            Err(err) => {
+                                tracing::warn!(
+                                    %err,
+                                    path = %db_path.display(),
+                                    "failed to open SQLite storage for local elevated backend"
+                                );
+                                (None, existed, false)
+                            }
+                        }
+                    })
+                    .await
+                    .map_err(|e| {
+                        BroomieError::Other(format!("local elevation storage init join error: {e}"))
+                    })?;
+
                 let local = RealCoreBackend::with_context(
                     self.profile.clone(),
                     self.paths.clone(),
                     self.config(),
-                    None,
+                    storage,
                 )?;
-                Ok(Arc::new(local))
+                Ok((Arc::new(local), db_existed_before, has_local_storage))
             })
             .await
     }
@@ -477,7 +550,8 @@ impl DaemonCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        let local = self.get_or_init_local_elevation_backend().await?;
+        let (local, db_existed_before, has_local_storage) =
+            self.get_or_init_local_elevation_backend().await?;
         let is_clean_elevated = matches!(cmd, CoreCommand::CleanItemsElevated { .. });
         if !is_clean_elevated {
             return local.execute(cmd, events, cancel).await;
@@ -506,14 +580,19 @@ impl DaemonCoreBackend {
         let res = local.execute(cmd, local_tx, cancel).await;
         drop(fwd_task.await);
 
-        if let Some(summary) = summary_slot.lock().await.take() {
+        // If `local` already had on-disk telemetry DB and it existed before (shared with the daemon),
+        // SafetyGuard already persisted every CleanItemOutcome audit row directly to SQLite.
+        // Otherwise (e.g. daemon running with an in-memory DB in tests, or local DB open failed),
+        // forward outcomes to the daemon via RecordElevatedAudit.
+        let need_ipc_audit = !*db_existed_before || !*has_local_storage;
+        if need_ipc_audit && let Some(summary) = summary_slot.lock().await.take() {
             let item_map: HashMap<String, _> =
                 clean_items.into_iter().map(|i| (i.id.clone(), i)).collect();
             for outcome in summary.outcomes {
                 if let Some(item) = item_map.get(&outcome.item_id) {
                     let (audit_tx, _audit_rx) = mpsc::channel(4);
-                    drop(
-                        self.send_execute_over_ipc(
+                    if let Err(err) = self
+                        .send_execute_over_ipc(
                             CoreCommand::RecordElevatedAudit {
                                 item: item.clone(),
                                 outcome: outcome.outcome,
@@ -522,8 +601,14 @@ impl DaemonCoreBackend {
                             audit_tx,
                             CancellationToken::new(),
                         )
-                        .await,
-                    );
+                        .await
+                    {
+                        tracing::warn!(
+                            %err,
+                            item_id = %outcome.item_id,
+                            "failed to forward elevated clean audit record over daemon IPC"
+                        );
+                    }
                 }
             }
         }
@@ -542,17 +627,31 @@ impl DaemonCoreBackend {
         }
 
         let req_id = self.control.next_req_id.fetch_add(1, Ordering::SeqCst);
+        let (ev_fwd_tx, mut ev_fwd_rx) = mpsc::unbounded_channel::<CoreEvent>();
         let (done_tx, done_rx) = oneshot::channel();
         {
             let mut guard = self.control.pending.lock().await;
+            if self.shutdown.is_cancelled() {
+                return Err(BroomieError::Other(
+                    "daemon IPC connection closed".to_string(),
+                ));
+            }
             guard.insert(
                 req_id,
                 PendingRequest::Execute {
-                    events,
+                    events: ev_fwd_tx,
                     done: done_tx,
                 },
             );
         }
+
+        let fwd_handle = AbortOnDrop::new(tokio::spawn(async move {
+            while let Some(ev) = ev_fwd_rx.recv().await {
+                if events.send(ev).await.is_err() {
+                    break;
+                }
+            }
+        }));
 
         if let Err(err) = self
             .control
@@ -570,19 +669,21 @@ impl DaemonCoreBackend {
         let cancel_listener = cancel.clone();
         let cancel_guard = CancellationToken::new();
         let cancel_guard_clone = cancel_guard.clone();
-        tokio::spawn(async move {
+        let cancel_handle = AbortOnDrop::new(tokio::spawn(async move {
             tokio::select! {
                 _ = cancel_guard_clone.cancelled() => {}
                 _ = cancel_listener.cancelled() => {
                     drop(cancel_tx.send(ClientFrame::Cancel { req_id }).await);
                 }
             }
-        });
+        }));
 
         let res = done_rx.await.map_err(|_| {
             BroomieError::Other("daemon execute response channel closed".to_string())
         })?;
         cancel_guard.cancel();
+        drop(cancel_handle);
+        drop(fwd_handle.finish().await);
         res
     }
 
@@ -765,7 +866,7 @@ async fn dispatch_server_frame(
                 }
             };
             if let Some(tx) = sender {
-                drop(tx.send(event).await);
+                drop(tx.send(event));
             }
         }
         ServerFrame::CommandDone { req_id, ok, error } => {
@@ -805,7 +906,7 @@ async fn dispatch_server_frame(
                 }
             };
             if let Some(tx) = sender {
-                drop(tx.send(event).await);
+                drop(tx.send(event));
             }
         }
         ServerFrame::JobDone { req_id, job } => {
@@ -1092,6 +1193,12 @@ where
             return Err(BroomieError::Other(
                 "daemon is not running and auto-spawn is disabled".to_string(),
             ));
+        }
+
+        if let Some(parent) = config.endpoint.socket_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            ensure_secure_socket_dir(parent)?;
         }
 
         // 2. Acquire exclusive lock to serialize spawn across concurrent clients.

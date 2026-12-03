@@ -64,7 +64,7 @@ pub fn render<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let lang = state.config.lang;
+    let lang = state.active_lang();
 
     let sub_labels: Vec<&str> = OptimizeSubView::ALL
         .iter()
@@ -139,7 +139,7 @@ fn render_rules<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let lang = state.config.lang;
+    let lang = state.active_lang();
     let recs = state.filtered_optimizations();
 
     // Category, Severity & Actionable-Only filter bar
@@ -600,13 +600,55 @@ fn render_hygiene<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let lang = state.config.lang;
-    let mut out = col().w_full().min_h(0.0).gap(10.0).child(
-        text(tr(lang, "hygiene.subtitle"))
-            .font(k.ty.body)
-            .color(k.c.text_muted)
-            .wrap(),
-    );
+    let lang = state.active_lang();
+    let mut hygiene_bar = row()
+        .key("hygiene-save-bar")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text(tr(lang, "hygiene.subtitle"))
+                .font(k.ty.body)
+                .color(k.c.text_muted)
+                .wrap()
+                .grow(1.0),
+        )
+        .child(
+            Button::new(tr(lang, "settings.save"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(!state.settings_dirty)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SaveSettings);
+                })
+                .build(k)
+                .key("hygiene-save-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "settings.reset"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(!state.settings_dirty)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ResetSettingsDraft);
+                })
+                .build(k)
+                .key("hygiene-reset-btn"),
+        );
+    if state.settings_dirty {
+        hygiene_bar = hygiene_bar.child(
+            status_pill(
+                theme,
+                tr(lang, "settings.unsaved"),
+                k.c.warning.fg,
+                k.c.warning.bg,
+                k.c.warning.border,
+            )
+            .key("hygiene-unsaved-badge"),
+        );
+    }
+    let mut out = col().w_full().min_h(0.0).gap(10.0).child(hygiene_bar);
 
     for profile in &state.settings_draft.hygiene_profiles {
         let pname_toggle = profile.name.clone();
@@ -802,7 +844,7 @@ fn render_utilities<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let lang = state.config.lang;
+    let lang = state.active_lang();
     let mut out = col().w_full().min_h(0.0).gap(12.0);
 
     let toolchains_str = if state.profile.toolchains.is_empty() {

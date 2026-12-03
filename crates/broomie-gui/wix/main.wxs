@@ -128,7 +128,39 @@
                                 Source='$(var.CargoTargetBinDir)\broomie-gui.exe'
                                 KeyPath='yes'/>
                         </Component>
+                        <Component Id='binary1' Guid='*'>
+                            <File
+                                Id='exe1'
+                                Name='broomie.exe'
+                                DiskId='1'
+                                Source='$(var.CargoTargetBinDir)\broomie.exe'
+                                KeyPath='yes'/>
+                        </Component>
                     </Directory>
+                </Directory>
+            </Directory>
+            <Directory Id='ProgramMenuFolder'>
+                <Directory Id='ApplicationProgramsFolder' Name='Broomie'>
+                    <Component Id='ApplicationShortcut' Guid='A8125A15-42D0-4451-A515-AB1315ADEDEE'>
+                        <Shortcut
+                            Id='ApplicationStartMenuShortcut'
+                            Name='Broomie'
+                            Description='Native GPU desktop UI for broomie'
+                            Target='[#exe0]'
+                            WorkingDirectory='Bin'
+                            Icon='ProductICO'/>
+                        <RemoveFolder
+                            Id='RemoveApplicationProgramsFolder'
+                            Directory='ApplicationProgramsFolder'
+                            On='uninstall'/>
+                        <RegistryValue
+                            Root='HKCU'
+                            Key='Software\Broomie Contributors\Broomie'
+                            Name='installed'
+                            Type='integer'
+                            Value='1'
+                            KeyPath='yes'/>
+                    </Component>
                 </Directory>
             </Directory>
         </Directory>
@@ -150,6 +182,8 @@
             <!--<ComponentRef Id='License'/>-->
 
             <ComponentRef Id='binary0'/>
+            <ComponentRef Id='binary1'/>
+            <ComponentRef Id='ApplicationShortcut'/>
 
             <Feature
                 Id='Environment'
@@ -170,8 +204,8 @@
           The product icon is the graphic that appears in the Add/Remove
           Programs control panel for the application.
         -->
-        <!--<Icon Id='ProductICO' SourceFile='wix\Product.ico'/>-->
-        <!--<Property Id='ARPPRODUCTICON' Value='ProductICO' />-->
+        <Icon Id='ProductICO' SourceFile='..\..\assets\icons\broomie.ico'/>
+        <Property Id='ARPPRODUCTICON' Value='ProductICO'/>
 
         <Property Id='ARPHELPLINK' Value='https://github.com/era-oss/broomie'/>
         

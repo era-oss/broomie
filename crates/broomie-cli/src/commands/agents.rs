@@ -151,10 +151,19 @@ async fn run_reap(
         .ok_or_else(|| miette!("backend did not emit AgentsReaped event"))?;
 
     if json {
-        return write_json(out, &report);
+        write_json(out, &report)?;
+    } else {
+        write_reap_human(out, &report)?;
     }
 
-    write_reap_human(out, &report)
+    if !report.dry_run && !report.failed.is_empty() && report.reaped_pids.is_empty() {
+        return Err(miette!(
+            "agent reap failed for all {} attempted PID(s)",
+            report.failed.len()
+        ));
+    }
+
+    Ok(())
 }
 
 fn extract_agent_tick(events: Vec<CoreEvent>) -> miette::Result<AgentTreeSnapshot> {

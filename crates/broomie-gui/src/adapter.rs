@@ -139,14 +139,52 @@ impl GuiAdapter {
                     .await?;
             }
             GuiSection::Recovery => {
+                let prev_snap = state.recovery.selected_snapshot_id.clone();
+                let prev_source = state.recovery.selected_source_path.clone();
                 let cmds = [
                     CoreCommand::ScanTrashAndAuditUndo,
                     CoreCommand::ListSnapshots,
                     CoreCommand::ListRecoveryDrives,
                     CoreCommand::ListRecoverySessions { limit: 30 },
                 ];
-                self.dispatch_section_commands(state, "Recovery", cmds, cancel)
+                self.dispatch_section_commands(state, "Recovery", cmds, cancel.clone())
                     .await?;
+                let mut followups = Vec::new();
+                if prev_snap.is_none()
+                    && let Some(snapshot_id) = state.recovery.selected_snapshot_id.clone()
+                    && state.recovery.snapshot_entries.is_empty()
+                {
+                    followups.push(CoreCommand::BrowseSnapshotDir {
+                        snapshot_id,
+                        rel_path: PathBuf::new(),
+                    });
+                }
+                if prev_source.is_none()
+                    && let Some(source_path) = state.recovery.selected_source_path.clone()
+                {
+                    if state.recovery.inspection.is_none() {
+                        followups.push(CoreCommand::InspectRecoverySource {
+                            source_path: source_path.clone(),
+                        });
+                    }
+                    if state.recovery.sector_hex_bytes.is_empty() {
+                        followups.push(CoreCommand::ReadRecoverySourceHex {
+                            source_path,
+                            offset: state.recovery.sector_hex_offset,
+                            length: 512,
+                        });
+                    }
+                }
+                for cmd in followups {
+                    match self
+                        .dispatch_command_cancellable(state, cmd, cancel.clone())
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(GuiError::Cancelled) => return Err(GuiError::Cancelled),
+                        Err(_) => {}
+                    }
+                }
             }
             GuiSection::Monitor => {
                 let cmds = [
@@ -201,24 +239,33 @@ impl GuiAdapter {
             GuiSection::Settings => {
                 self.dispatch_command_cancellable(state, CoreCommand::GetAutoStartStatus, cancel)
                     .await?;
-                if let Some(ctrl) = self.daemon_control()
-                    && let Ok(status) = ctrl.daemon_status().await
-                {
-                    state.daemon_status = Some(status);
+                state.runtime_info = self.backend.runtime_info();
+                if let Some(ctrl) = self.daemon_control() {
+                    match ctrl.daemon_status().await {
+                        Ok(status) => state.daemon_status = Some(status),
+                        Err(_) => state.daemon_status = None,
+                    }
+                } else {
+                    state.daemon_status = None;
                 }
             }
             GuiSection::Update => {
                 state.update_checking = true;
-                self.dispatch_command_cancellable(
-                    state,
-                    CoreCommand::CheckUpdate {
-                        repo: broomie_core::DEFAULT_UPDATE_REPO.to_string(),
-                        target_package: broomie_core::UpdatePackage::Gui,
-                        force: false,
-                    },
-                    cancel,
-                )
-                .await?;
+                let res = self
+                    .dispatch_command_cancellable(
+                        state,
+                        CoreCommand::CheckUpdate {
+                            repo: broomie_core::DEFAULT_UPDATE_REPO.to_string(),
+                            target_package: broomie_core::UpdatePackage::Gui,
+                            force: false,
+                        },
+                        cancel,
+                    )
+                    .await;
+                if res.is_err() {
+                    state.update_checking = false;
+                }
+                res?;
             }
             GuiSection::Logs => {
                 state.mark_logs_read();

@@ -266,51 +266,26 @@ impl ResourceMonitor {
     }
 
     fn collect_disks(&self, dt_secs: f64) -> Vec<DiskStats> {
-        let mut by_device: Vec<DiskStats> = Vec::new();
-        let mut device_idx: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-
-        for disk in &self.disks {
-            let name = disk.name().to_string_lossy().into_owned();
-            let fs = disk.file_system().to_string_lossy();
-            if disk.is_read_only()
-                && (fs.eq_ignore_ascii_case("squashfs") || name.starts_with("/dev/loop"))
-            {
-                continue;
-            }
-
-            let mount_point = disk.mount_point().to_path_buf();
-            let usage = disk.usage();
-            let candidate = DiskStats {
-                name: name.clone(),
-                mount_point: mount_point.clone(),
-                total_bytes: disk.total_space(),
-                available_bytes: disk.available_space(),
-                read_bytes_per_sec: usage.read_bytes as f64 / dt_secs,
-                write_bytes_per_sec: usage.written_bytes as f64 / dt_secs,
-            };
-
-            if !name.is_empty()
-                && let Some(&existing_i) = device_idx.get(&name)
-            {
-                let existing = &by_device[existing_i];
-                let replace = mount_point == std::path::Path::new("/")
-                    || (existing.mount_point != std::path::Path::new("/")
-                        && mount_point.as_os_str().len() < existing.mount_point.as_os_str().len());
-                if replace {
-                    by_device[existing_i] = candidate;
+        let candidates = self
+            .disks
+            .iter()
+            .map(|disk| {
+                let usage = disk.usage();
+                DiskCandidate {
+                    stats: DiskStats {
+                        name: disk.name().to_string_lossy().into_owned(),
+                        mount_point: disk.mount_point().to_path_buf(),
+                        total_bytes: disk.total_space(),
+                        available_bytes: disk.available_space(),
+                        read_bytes_per_sec: usage.read_bytes as f64 / dt_secs,
+                        write_bytes_per_sec: usage.written_bytes as f64 / dt_secs,
+                    },
+                    file_system: disk.file_system().to_string_lossy().into_owned(),
+                    is_read_only: disk.is_read_only(),
                 }
-                continue;
-            }
-
-            let idx = by_device.len();
-            if !name.is_empty() {
-                device_idx.insert(name, idx);
-            }
-            by_device.push(candidate);
-        }
-
-        by_device
+            })
+            .collect();
+        filter_and_dedup_disks(candidates)
     }
 
     fn collect_top_processes(&self, dt_secs: f64) -> Vec<TopProcessEntry> {
@@ -466,5 +441,172 @@ fn linux_sysfs_thermal_fallback() -> Option<f32> {
     #[cfg(not(target_os = "linux"))]
     {
         None
+    }
+}
+
+struct DiskCandidate {
+    stats: DiskStats,
+    file_system: String,
+    is_read_only: bool,
+}
+
+fn is_ignored_read_only_mount(cand: &DiskCandidate) -> bool {
+    if !cand.is_read_only {
+        return false;
+    }
+    let fs_lower = cand.file_system.to_ascii_lowercase();
+    let name_lower = cand.stats.name.to_ascii_lowercase();
+    let mount_lower = cand
+        .stats
+        .mount_point
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+
+    matches!(
+        fs_lower.as_str(),
+        "squashfs" | "erofs" | "cramfs" | "romfs" | "iso9660" | "udf" | "cdfs" | "squashfuse"
+    ) || fs_lower.starts_with("fuse.")
+        || name_lower.starts_with("/dev/loop")
+        || name_lower.ends_with(".appimage")
+        || mount_lower.split('/').any(|seg| seg.starts_with(".mount_"))
+}
+
+fn filter_and_dedup_disks(candidates: Vec<DiskCandidate>) -> Vec<DiskStats> {
+    let mut by_device: Vec<DiskStats> = Vec::new();
+    let mut device_idx: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    for cand in candidates {
+        if is_ignored_read_only_mount(&cand) {
+            continue;
+        }
+        let disk = cand.stats;
+        let name = &disk.name;
+        let mount_point = &disk.mount_point;
+
+        // Only deduplicate by device node path (`/dev/...` on Unix, e.g. btrfs subvolumes).
+        // Never deduplicate by volume label (Windows/macOS report volume labels in `name`,
+        // which frequently collide across distinct drives like `"Data"` or `"Untitled"`),
+        // and never collapse entries with empty `name` or empty `mount_point`.
+        let is_unix_block_device = name.starts_with("/dev/");
+        if is_unix_block_device && let Some(&existing_i) = device_idx.get(name) {
+            let existing = &by_device[existing_i];
+            let cand_non_empty = !mount_point.as_os_str().is_empty();
+            let existing_empty = existing.mount_point.as_os_str().is_empty();
+            let replace = (cand_non_empty && existing_empty)
+                || mount_point == std::path::Path::new("/")
+                || (cand_non_empty
+                    && existing.mount_point != std::path::Path::new("/")
+                    && mount_point.as_os_str().len() < existing.mount_point.as_os_str().len());
+            if replace {
+                by_device[existing_i] = disk;
+            }
+            continue;
+        }
+
+        let idx = by_device.len();
+        if is_unix_block_device {
+            device_idx.insert(name.clone(), idx);
+        }
+        by_device.push(disk);
+    }
+
+    by_device
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_cand(
+        name: &str,
+        mount: &str,
+        fs: &str,
+        ro: bool,
+        total: u64,
+        avail: u64,
+    ) -> DiskCandidate {
+        DiskCandidate {
+            stats: DiskStats {
+                name: name.to_string(),
+                mount_point: PathBuf::from(mount),
+                total_bytes: total,
+                available_bytes: avail,
+                read_bytes_per_sec: 0.0,
+                write_bytes_per_sec: 0.0,
+            },
+            file_system: fs.to_string(),
+            is_read_only: ro,
+        }
+    }
+
+    #[test]
+    fn windows_and_macos_disks_with_matching_labels_or_empty_fields_are_not_dropped() {
+        let disks = filter_and_dedup_disks(vec![
+            mk_cand("Data", r"D:\", "NTFS", false, 1_000, 500),
+            mk_cand("Data", r"E:\", "NTFS", false, 2_000, 1_000),
+            mk_cand("", r"F:\", "exFAT", false, 3_000, 2_000),
+            mk_cand("", r"G:\", "exFAT", false, 4_000, 3_000),
+            mk_cand("Untitled", "/Volumes/Untitled", "apfs", false, 5_000, 4_000),
+            mk_cand(
+                "Untitled",
+                "/Volumes/Untitled 1",
+                "apfs",
+                false,
+                6_000,
+                5_000,
+            ),
+            // Linux btrfs subvolumes share `/dev/nvme0n1p2` -> should still deduplicate to `/`
+            mk_cand("/dev/nvme0n1p2", "/home", "btrfs", false, 500, 200),
+            mk_cand("/dev/nvme0n1p2", "", "btrfs", false, 500, 200),
+            mk_cand("/dev/nvme0n1p2", "/", "btrfs", false, 500, 200),
+            // Read-only AppImage / squashfs / ISO virtual mounts are filtered out
+            mk_cand(
+                "Cursor.AppImage",
+                "/tmp/.mount_CursorXYZ",
+                "fuse.Cursor.AppImage",
+                true,
+                200,
+                0,
+            ),
+            mk_cand("/dev/loop4", "/snap/core/1", "squashfs", true, 100, 0),
+        ]);
+
+        assert_eq!(disks.len(), 7);
+        assert!(
+            disks
+                .iter()
+                .any(|d| d.mount_point == std::path::Path::new(r"D:\"))
+        );
+        assert!(
+            disks
+                .iter()
+                .any(|d| d.mount_point == std::path::Path::new(r"E:\"))
+        );
+        assert!(
+            disks
+                .iter()
+                .any(|d| d.mount_point == std::path::Path::new(r"F:\"))
+        );
+        assert!(
+            disks
+                .iter()
+                .any(|d| d.mount_point == std::path::Path::new(r"G:\"))
+        );
+        assert!(
+            disks
+                .iter()
+                .any(|d| d.mount_point == std::path::Path::new("/Volumes/Untitled"))
+        );
+        assert!(
+            disks
+                .iter()
+                .any(|d| d.mount_point == std::path::Path::new("/Volumes/Untitled 1"))
+        );
+        let root = disks
+            .iter()
+            .find(|d| d.name == "/dev/nvme0n1p2")
+            .expect("deduped root block device");
+        assert_eq!(root.mount_point, std::path::Path::new("/"));
     }
 }

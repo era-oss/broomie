@@ -12,9 +12,10 @@ use broomie_core::cleaners::CleanItem;
 use broomie_core::platform::{ElevationCredential, ElevationPassword, PrivilegeLevel};
 use broomie_core::recovery::MediaCategory;
 use broomie_core::{
-    BackendMode, CoreBackend, CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, DeletionMode,
-    DiagnosticEntry, InstallPackaging, ScanProfile, ThemeKind, UpdatePackage, format_bug_report,
-    global_diagnostics, read_recent_log_file, write_clean_report_ledger,
+    BackendMode, BroomieError, CoreBackend, CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO,
+    DeletionMode, DiagnosticEntry, DiagnosticLevel, InstallPackaging, RealCoreBackend, ScanProfile,
+    ThemeKind, UpdatePackage, format_bug_report, global_diagnostics, read_recent_log_file,
+    write_clean_report_ledger,
 };
 use broomie_i18n::{next_language, tr};
 use rune::{
@@ -29,14 +30,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::adapter::GuiAdapter;
 use crate::components::header::render_header;
-use crate::components::modals::{OverlayMenuState, mount_global_overlays};
+use crate::components::modals::{
+    OverlayMenuState, filtered_palette_entries, mount_global_overlays,
+};
 use crate::components::sidebar::render_sidebar;
 use crate::components::toasts::render_toast_region;
 use crate::state::{
     ALL_MEDIA_CATEGORIES, CommandPaletteAction, ElevationTarget, FilePickTarget, FolderPickTarget,
     GuiAction, GuiCleanAction, GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt,
     GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToastLevel,
-    format_bytes, format_deletion_mode, next_autostart_toggle_target, now_epoch_ms,
+    RecoverySubTab, format_bytes, format_deletion_mode, next_autostart_toggle_target, now_epoch_ms,
 };
 use crate::theme::BroomieTheme;
 use crate::views;
@@ -51,6 +54,8 @@ const TRAY_POLL_INTERVAL: Duration = Duration::from_secs(15);
 /// Independent concurrent execution slots managed by [`GuiTaskManager`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaskSlot {
+    DashboardInit,
+    MonitorInit,
     MonitorTick,
     CleanerScan,
     DevScan,
@@ -117,16 +122,22 @@ impl GuiTaskManager {
         self.slots.len()
     }
 
-    fn cancel_slot(&mut self, slot: TaskSlot) {
+    fn cancel_slot(&mut self, slot: TaskSlot) -> bool {
         if let Some(prev) = self.slots.remove(&slot) {
             prev.cancel.cancel();
+            true
+        } else {
+            false
         }
     }
 
-    fn cancel_all(&mut self) {
-        for (_, active) in self.slots.drain() {
+    fn cancel_all(&mut self) -> Vec<TaskSlot> {
+        let mut cancelled = Vec::with_capacity(self.slots.len());
+        for (slot, active) in self.slots.drain() {
             active.cancel.cancel();
+            cancelled.push(slot);
         }
+        cancelled
     }
 
     fn spawn_command(&mut self, slot: TaskSlot, cmd: CoreCommand) {
@@ -151,6 +162,7 @@ impl GuiTaskManager {
         let last_diag_id = Arc::clone(&self.last_diag_id);
 
         self.rt.spawn(async move {
+            let mut failed_disconnect = false;
             for cmd in cmds {
                 if cancel.is_cancelled() {
                     break;
@@ -214,10 +226,17 @@ impl GuiTaskManager {
 
                 match exec_fut.await {
                     Ok(Ok(())) => {}
-                    Ok(Err(broomie_core::BroomieError::Cancelled)) => {
+                    Ok(Err(BroomieError::Cancelled)) => {
+                        let handle_ref = handle.clone();
+                        handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
+                            if s.tasks.is_same_or_unreplaced(slot, gen_id) {
+                                on_slot_cancelled(&mut s.gui, slot);
+                                schedule_toast_prune(&s.gui, tx);
+                            }
+                        });
                         break;
                     }
-                    Ok(Err(broomie_core::BroomieError::ElevationAuthFailed(msg))) => {
+                    Ok(Err(BroomieError::ElevationAuthFailed(msg))) => {
                         let handle_ref = handle.clone();
                         handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
                             if s.tasks.is_current(slot, gen_id) {
@@ -228,10 +247,26 @@ impl GuiTaskManager {
                         break;
                     }
                     Ok(Err(err)) => {
+                        let is_disconnect =
+                            backend.daemon_control().is_some() && is_daemon_ipc_disconnect_error(&err);
                         let msg = err.to_string();
+                        if is_disconnect {
+                            failed_disconnect = true;
+                        }
                         let handle_ref = handle.clone();
                         handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
-                            if s.tasks.is_current(slot, gen_id) {
+                            if s.tasks.is_same_or_unreplaced(slot, gen_id) {
+                                on_slot_cancelled(&mut s.gui, slot);
+                            }
+                            if is_disconnect {
+                                s.fallback_to_standalone(
+                                    Some(format!(
+                                        "Disconnected from daemon ({msg}); switched to standalone mode."
+                                    )),
+                                    GuiToastLevel::Warn,
+                                    tx,
+                                );
+                            } else if s.tasks.is_current(slot, gen_id) {
                                 s.gui.apply_event(CoreEvent::Error(msg));
                                 schedule_toast_prune(&s.gui, tx);
                             }
@@ -243,6 +278,7 @@ impl GuiTaskManager {
                         let handle_ref = handle.clone();
                         handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
                             if s.tasks.is_current(slot, gen_id) {
+                                on_slot_cancelled(&mut s.gui, slot);
                                 s.gui.apply_event(CoreEvent::Error(msg));
                                 schedule_toast_prune(&s.gui, tx);
                             }
@@ -253,16 +289,17 @@ impl GuiTaskManager {
             }
 
             let diags = drain_live_diagnostics(&last_diag_id);
-            let runtime_info = backend.runtime_info();
+            let was_cancelled = cancel.is_cancelled();
             handle.update(move |s: &mut RuneAppState, tx: &mut Tx| {
                 s.tasks.finish_slot(slot, gen_id);
                 s.gui.active_slot_count = s.tasks.active_count();
                 s.gui.busy = s.gui.active_slot_count > 0;
-                if matches!(runtime_info.mode, BackendMode::Daemon { .. }) {
-                    s.gui.runtime_info = runtime_info;
-                }
+                s.gui.runtime_info = s.tasks.backend.runtime_info();
                 for entry in diags {
                     s.gui.push_diagnostic(entry, true);
+                }
+                if slot == TaskSlot::RecoveryMeta && !was_cancelled && !failed_disconnect {
+                    s.maybe_auto_fetch_recovery_details();
                 }
                 s.sync_tray_menu();
                 schedule_toast_prune(&s.gui, tx);
@@ -276,11 +313,104 @@ impl GuiTaskManager {
             .is_some_and(|active| active.gen_id == gen_id && !active.cancel.is_cancelled())
     }
 
+    fn is_same_or_unreplaced(&self, slot: TaskSlot, gen_id: u64) -> bool {
+        self.slots
+            .get(&slot)
+            .is_none_or(|active| active.gen_id == gen_id)
+    }
+
     fn finish_slot(&mut self, slot: TaskSlot, gen_id: u64) {
         if self.slots.get(&slot).is_some_and(|a| a.gen_id == gen_id) {
             self.slots.remove(&slot);
         }
     }
+}
+
+/// Resets slot-owned busy flags in [`GuiState`] when a task slot is cancelled, replaced, or fails.
+pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
+    match slot {
+        TaskSlot::Update => {
+            gui.update_checking = false;
+            gui.update_applying = false;
+        }
+        TaskSlot::RecoveryScan => {
+            gui.recovery.scanning = false;
+        }
+        TaskSlot::RecoveryImage => {
+            gui.recovery.imaging = false;
+        }
+        TaskSlot::RecoveryExport => {
+            gui.recovery.exporting = false;
+        }
+        TaskSlot::Mutation => {
+            if let Some(prompt) = &mut gui.elevation_prompt {
+                prompt.submitting = false;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns `true` when `err` indicates the shared daemon IPC connection closed or broke.
+pub(crate) fn is_daemon_ipc_disconnect_error(err: &BroomieError) -> bool {
+    match err {
+        BroomieError::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::NotConnected
+        ),
+        BroomieError::Other(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("daemon ipc connection closed")
+                || lower.contains("daemon execute response channel closed")
+                || lower.contains("daemon attach response channel closed")
+                || lower.contains("daemon rpc response channel closed")
+                || (lower.contains("failed to send") && lower.contains("to daemon"))
+                || lower.contains("daemon connection closed")
+                || lower.contains("daemon disconnected")
+        }
+        _ => false,
+    }
+}
+
+/// Transitions both `app_backend` and `tasks.backend` to `standalone` and updates `gui` cleanly.
+///
+/// Returns `true` on the first transition from daemon mode (emitting at most one toast).
+pub(crate) fn fallback_to_standalone_with(
+    gui: &mut GuiState,
+    app_backend: &mut Arc<dyn CoreBackend>,
+    tasks: &mut GuiTaskManager,
+    standalone: Arc<dyn CoreBackend>,
+    toast_msg: Option<String>,
+    toast_level: GuiToastLevel,
+) -> bool {
+    let was_daemon = app_backend.daemon_control().is_some()
+        || tasks.backend.daemon_control().is_some()
+        || matches!(gui.runtime_info.mode, BackendMode::Daemon { .. });
+    *app_backend = Arc::clone(&standalone);
+    tasks.backend = Arc::clone(&standalone);
+    gui.runtime_info = standalone.runtime_info();
+    gui.daemon_status = None;
+    gui.background_jobs.clear();
+    if !was_daemon {
+        return false;
+    }
+    for slot in tasks.cancel_all() {
+        on_slot_cancelled(gui, slot);
+    }
+    gui.active_slot_count = tasks.active_count();
+    gui.busy = gui.active_slot_count > 0;
+    if let Some(msg) = toast_msg {
+        gui.push_toast(toast_level, "Daemon", msg, None);
+    }
+    true
+}
+
+pub(crate) fn should_hide_to_tray(minimize_to_tray: bool, has_tray: bool) -> bool {
+    minimize_to_tray && has_tray
 }
 
 fn drain_live_diagnostics(last_diag_id: &AtomicU64) -> Vec<DiagnosticEntry> {
@@ -313,6 +443,8 @@ pub struct RuneAppState {
     field_menu: Option<FieldMenuRequest>,
     last_live_poll: Instant,
     last_tray_poll: Instant,
+    last_auto_fetched_snapshot: Option<String>,
+    last_auto_fetched_source: Option<PathBuf>,
     app_handle: AppHandle<RuneAppState>,
 }
 
@@ -331,8 +463,104 @@ impl GuiHost for RuneAppState {
 }
 
 impl RuneAppState {
+    fn cancel_slot(&mut self, slot: TaskSlot) {
+        self.tasks.cancel_slot(slot);
+        on_slot_cancelled(&mut self.gui, slot);
+    }
+
+    fn spawn_command(&mut self, slot: TaskSlot, cmd: CoreCommand) {
+        self.spawn_commands(slot, vec![cmd]);
+    }
+
+    fn spawn_commands(&mut self, slot: TaskSlot, cmds: Vec<CoreCommand>) {
+        if self.tasks.cancel_slot(slot) {
+            on_slot_cancelled(&mut self.gui, slot);
+        }
+        self.tasks.spawn_commands(slot, cmds);
+    }
+
+    fn fallback_to_standalone(
+        &mut self,
+        toast_msg: Option<String>,
+        toast_level: GuiToastLevel,
+        tx: &mut Tx,
+    ) {
+        let is_daemon = self.backend.daemon_control().is_some()
+            || self.tasks.backend.daemon_control().is_some()
+            || matches!(self.gui.runtime_info.mode, BackendMode::Daemon { .. });
+        if !is_daemon {
+            return;
+        }
+        let standalone: Arc<dyn CoreBackend> = match RealCoreBackend::new() {
+            Ok(local) => Arc::new(local),
+            Err(err) => {
+                tracing::error!(%err, "failed to create local RealCoreBackend fallback");
+                self.gui.push_toast(
+                    GuiToastLevel::Error,
+                    "Daemon",
+                    format!("Daemon disconnected and local fallback failed: {err}"),
+                    None,
+                );
+                schedule_toast_prune(&self.gui, tx);
+                return;
+            }
+        };
+        if fallback_to_standalone_with(
+            &mut self.gui,
+            &mut self.backend,
+            &mut self.tasks,
+            standalone,
+            toast_msg,
+            toast_level,
+        ) {
+            self.sync_tray_menu();
+            schedule_toast_prune(&self.gui, tx);
+        }
+    }
+
+    fn maybe_auto_fetch_recovery_details(&mut self) {
+        let mut cmds = Vec::new();
+        if let Some(sid) = self.gui.recovery.selected_snapshot_id.clone()
+            && self.gui.recovery.snapshot_entries.is_empty()
+            && self.last_auto_fetched_snapshot.as_ref() != Some(&sid)
+            && self
+                .gui
+                .recovery
+                .snapshots
+                .iter()
+                .any(|snap| snap.id == sid)
+        {
+            self.last_auto_fetched_snapshot = Some(sid.clone());
+            cmds.push(CoreCommand::BrowseSnapshotDir {
+                snapshot_id: sid,
+                rel_path: PathBuf::new(),
+            });
+        }
+        if let Some(src) = self.gui.recovery.selected_source_path.clone()
+            && self.last_auto_fetched_source.as_ref() != Some(&src)
+        {
+            self.last_auto_fetched_source = Some(src.clone());
+            if self.gui.recovery.inspection.is_none() {
+                cmds.push(CoreCommand::InspectRecoverySource {
+                    source_path: src.clone(),
+                });
+            }
+            if self.gui.recovery.sector_hex_bytes.is_empty() {
+                cmds.push(CoreCommand::ReadRecoverySourceHex {
+                    source_path: src,
+                    offset: self.gui.recovery.sector_hex_offset,
+                    length: 512,
+                });
+            }
+        }
+        if !cmds.is_empty() {
+            self.spawn_commands(TaskSlot::RecoveryMeta, cmds);
+            self.gui.active_slot_count = self.tasks.active_count();
+        }
+    }
+
     fn ensure_tray(&mut self) {
-        if !self.gui.config.minimize_to_tray {
+        if !self.gui.active_minimize_to_tray() {
             self.tray = None;
             self.tray_rx = None;
             return;
@@ -344,7 +572,7 @@ impl RuneAppState {
 
         let icon = load_tray_icon();
         let menu = build_tray_menu(&self.gui);
-        let lang = self.gui.config.lang;
+        let lang = self.gui.active_lang();
         let spec = TraySpec::new("dev.broomie.app", "Broomie", icon)
             .tooltip(tr(lang, "tray.tooltip"))
             .icon_name("broomie")
@@ -371,7 +599,7 @@ impl RuneAppState {
     fn sync_tray_menu(&mut self) {
         if let Some(tray) = &self.tray {
             tray.set_menu(build_tray_menu(&self.gui));
-            let lang = self.gui.config.lang;
+            let lang = self.gui.active_lang();
             let health = self
                 .gui
                 .health_score()
@@ -424,7 +652,23 @@ impl RuneAppState {
         };
         let handle = self.app_handle.clone();
         self.rt_handle.spawn(async move {
-            let status = ctrl.daemon_status().await.ok();
+            let status_res = ctrl.daemon_status().await;
+            if let Err(err) = &status_res
+                && is_daemon_ipc_disconnect_error(err)
+            {
+                let msg = err.to_string();
+                handle.update(move |s: &mut RuneAppState, tx: &mut Tx| {
+                    s.fallback_to_standalone(
+                        Some(format!(
+                            "Disconnected from daemon ({msg}); switched to standalone mode."
+                        )),
+                        GuiToastLevel::Warn,
+                        tx,
+                    );
+                });
+                return;
+            }
+            let status = status_res.ok();
             let jobs = ctrl.list_background_jobs().await.unwrap_or_default();
             handle.update(move |s: &mut RuneAppState, _tx: &mut Tx| {
                 s.gui.daemon_status = status;
@@ -446,7 +690,7 @@ fn load_tray_icon() -> TrayIcon {
 }
 
 fn build_tray_menu(gui: &GuiState) -> Vec<TrayItem> {
-    let lang = gui.config.lang;
+    let lang = gui.active_lang();
     let health_text = gui
         .health_score()
         .map(|h| format!("{}: {}/100", tr(lang, "tray.health_label"), h.score))
@@ -484,7 +728,7 @@ fn build_section_commands(
 ) -> (TaskSlot, Vec<CoreCommand>) {
     match section {
         GuiSection::Dashboard => (
-            TaskSlot::MonitorTick,
+            TaskSlot::DashboardInit,
             vec![
                 CoreCommand::DetectPlatform,
                 CoreCommand::ScanCleaners {
@@ -555,7 +799,7 @@ fn build_section_commands(
             ],
         ),
         GuiSection::Monitor => (
-            TaskSlot::MonitorTick,
+            TaskSlot::MonitorInit,
             vec![
                 CoreCommand::SampleResources,
                 CoreCommand::SampleHardwareHealth,
@@ -874,6 +1118,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::ToggleCommandPalette => {
             gui.command_palette.open = !gui.command_palette.open;
+            gui.command_palette.active_index = 0;
             if !gui.command_palette.open {
                 gui.command_palette.query.clear();
                 gui.widgets.palette_edit.clear();
@@ -1121,7 +1366,6 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
                     gui.settings_dirty = true;
                 }
             }
-            gui.config.hygiene_profiles = gui.settings_draft.hygiene_profiles.clone();
         }
         GuiAction::SetHygieneProfileInterval {
             profile_name,
@@ -1133,7 +1377,6 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
                     gui.settings_dirty = true;
                 }
             }
-            gui.config.hygiene_profiles = gui.settings_draft.hygiene_profiles.clone();
         }
         GuiAction::SetSlimRoot(root) => {
             gui.slim_root = Some(root.clone());
@@ -1143,12 +1386,10 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::SetThemePreview(theme) => {
             gui.settings_draft.theme = *theme;
-            gui.config.theme = *theme;
             gui.settings_dirty = true;
         }
         GuiAction::SetLanguagePreview(lang) => {
             gui.settings_draft.lang = *lang;
-            gui.config.lang = *lang;
             gui.settings_dirty = true;
         }
         GuiAction::SetDefaultScanProfile(prof) => {
@@ -1209,7 +1450,6 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::ToggleMinimizeToTray => {
             gui.settings_draft.minimize_to_tray = !gui.settings_draft.minimize_to_tray;
-            gui.config.minimize_to_tray = gui.settings_draft.minimize_to_tray;
             gui.settings_dirty = true;
         }
         GuiAction::ResetSettingsDraft => {
@@ -1636,9 +1876,6 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
 
     match action {
         GuiAction::Navigate(section) => {
-            if section == GuiSection::Update {
-                s.gui.update_checking = true;
-            }
             if section == GuiSection::Recovery && s.gui.recovery.loaded_once {
                 s.gui.active_slot_count = s.tasks.active_count();
                 s.sync_tray_menu();
@@ -1647,7 +1884,13 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
             }
             let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, section);
             s.gui.busy = true;
-            s.tasks.spawn_commands(slot, cmds);
+            s.spawn_commands(slot, cmds);
+            if section == GuiSection::Update {
+                s.gui.update_checking = true;
+            }
+            if section == GuiSection::Settings {
+                s.refresh_daemon_jobs_async();
+            }
             s.gui.active_slot_count = s.tasks.active_count();
         }
         GuiAction::RefreshActiveSection => {
@@ -1655,11 +1898,28 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
             let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, section);
             s.gui.busy = true;
             s.gui.status_message = format!("Refreshing {}...", section.label());
-            s.tasks.spawn_commands(slot, cmds);
+            s.spawn_commands(slot, cmds);
+            if section == GuiSection::Update {
+                s.gui.update_checking = true;
+            }
+            if section == GuiSection::Settings {
+                s.refresh_daemon_jobs_async();
+            }
             s.gui.active_slot_count = s.tasks.active_count();
         }
         GuiAction::CancelActiveSlot => {
-            s.tasks.cancel_all();
+            for slot in s.tasks.cancel_all() {
+                on_slot_cancelled(&mut s.gui, slot);
+            }
+            for slot in [
+                TaskSlot::Update,
+                TaskSlot::RecoveryScan,
+                TaskSlot::RecoveryImage,
+                TaskSlot::RecoveryExport,
+                TaskSlot::Mutation,
+            ] {
+                on_slot_cancelled(&mut s.gui, slot);
+            }
             s.gui.active_slot_count = 0;
             s.gui.busy = false;
             s.gui.status_message = "Cancelled active tasks".to_string();
@@ -1706,15 +1966,13 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
                         ThemeKind::Nord,
                         ThemeKind::HighContrast,
                     ];
-                    let idx = all
-                        .iter()
-                        .position(|&t| t == s.gui.config.theme)
-                        .unwrap_or(0);
+                    let current = s.gui.active_theme();
+                    let idx = all.iter().position(|&t| t == current).unwrap_or(0);
                     let next = all[(idx + 1) % all.len()];
                     dispatch_live(s, tx, GuiAction::SetThemePreview(next));
                 }
                 CommandPaletteAction::ToggleLanguage => {
-                    let next = next_language(s.gui.config.lang);
+                    let next = next_language(s.gui.active_lang());
                     dispatch_live(s, tx, GuiAction::SetLanguagePreview(next));
                 }
             }
@@ -1723,8 +1981,36 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
             let resolved = BroomieTheme::resolve(tk, false);
             tx.set_color_scheme(resolved.color_scheme());
         }
+        GuiAction::ResetSettingsDraft => {
+            let resolved = BroomieTheme::resolve(s.gui.config.theme, false);
+            tx.set_color_scheme(resolved.color_scheme());
+            s.ensure_tray();
+        }
+        GuiAction::SetAutoStartMode(mode) => {
+            if s.gui
+                .auto_start_status
+                .as_ref()
+                .is_some_and(|st| st.enabled && st.mode != mode)
+            {
+                s.spawn_command(
+                    TaskSlot::Startup,
+                    CoreCommand::SetAutoStart {
+                        enabled: true,
+                        mode,
+                    },
+                );
+            }
+        }
         GuiAction::ToggleMinimizeToTray => {
             s.ensure_tray();
+            if s.gui.active_minimize_to_tray() && s.tray.is_none() {
+                s.gui.push_toast(
+                    GuiToastLevel::Warn,
+                    "System Tray",
+                    "System tray is unavailable in this desktop session; closing the window will quit normally.",
+                    None,
+                );
+            }
         }
         GuiAction::RequestConfirm {
             title,
@@ -1800,69 +2086,66 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
         }
         GuiAction::PickFolder(target) => {
             let opts = FileDialogOptions {
-                title: tr(s.gui.config.lang, "picker.choose_folder").to_string(),
+                title: tr(s.gui.active_lang(), "picker.choose_folder").to_string(),
                 directory: Some(s.home_dir.clone()),
                 ..Default::default()
             };
             tx.open_folder(
                 opts,
-                move |app: &mut RuneAppState, res, inner_tx: &mut Tx| {
-                    if let Ok(Some(path)) = res {
-                        match target {
-                            FolderPickTarget::DiskRoot => {
-                                dispatch_live(app, inner_tx, GuiAction::SetDiskRoot(path));
-                                dispatch_live(app, inner_tx, GuiAction::ScanDiskRoot);
-                            }
-                            FolderPickTarget::ExternalVolume => {
-                                dispatch_live(
-                                    app,
-                                    inner_tx,
-                                    GuiAction::SetExternalVolumeRoot(path),
-                                );
-                                dispatch_live(app, inner_tx, GuiAction::ScanExternalVolume);
-                            }
-                            FolderPickTarget::SettingsExclude => {
-                                dispatch_live(
-                                    app,
-                                    inner_tx,
-                                    GuiAction::AddExcludePattern(
-                                        path.to_string_lossy().into_owned(),
-                                    ),
-                                );
-                            }
-                            FolderPickTarget::SlimRoot => {
-                                dispatch_live(app, inner_tx, GuiAction::SetSlimRoot(path));
-                                dispatch_live(app, inner_tx, GuiAction::ScanUniversalApps);
-                            }
-                            FolderPickTarget::RecoveryTrashDest => {
-                                dispatch_live(
-                                    app,
-                                    inner_tx,
-                                    GuiAction::SetRecoveryTrashRestoreDest(Some(path)),
-                                );
-                            }
-                            FolderPickTarget::RecoverySnapshotDest => {
-                                dispatch_live(
-                                    app,
-                                    inner_tx,
-                                    GuiAction::SetRecoverySnapshotRestoreDest(Some(path)),
-                                );
-                            }
-                            FolderPickTarget::RecoveryExportDest => {
-                                dispatch_live(
-                                    app,
-                                    inner_tx,
-                                    GuiAction::SetRecoveryExportDest(path),
-                                );
-                            }
+                move |app: &mut RuneAppState, res, inner_tx: &mut Tx| match res {
+                    Ok(Some(path)) => match target {
+                        FolderPickTarget::DiskRoot => {
+                            dispatch_live(app, inner_tx, GuiAction::SetDiskRoot(path));
+                            dispatch_live(app, inner_tx, GuiAction::ScanDiskRoot);
                         }
+                        FolderPickTarget::ExternalVolume => {
+                            dispatch_live(app, inner_tx, GuiAction::SetExternalVolumeRoot(path));
+                            dispatch_live(app, inner_tx, GuiAction::ScanExternalVolume);
+                        }
+                        FolderPickTarget::SettingsExclude => {
+                            dispatch_live(
+                                app,
+                                inner_tx,
+                                GuiAction::AddExcludePattern(path.to_string_lossy().into_owned()),
+                            );
+                        }
+                        FolderPickTarget::SlimRoot => {
+                            dispatch_live(app, inner_tx, GuiAction::SetSlimRoot(path));
+                            dispatch_live(app, inner_tx, GuiAction::ScanUniversalApps);
+                        }
+                        FolderPickTarget::RecoveryTrashDest => {
+                            dispatch_live(
+                                app,
+                                inner_tx,
+                                GuiAction::SetRecoveryTrashRestoreDest(Some(path)),
+                            );
+                        }
+                        FolderPickTarget::RecoverySnapshotDest => {
+                            dispatch_live(
+                                app,
+                                inner_tx,
+                                GuiAction::SetRecoverySnapshotRestoreDest(Some(path)),
+                            );
+                        }
+                        FolderPickTarget::RecoveryExportDest => {
+                            dispatch_live(app, inner_tx, GuiAction::SetRecoveryExportDest(path));
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(err) => {
+                        surface_file_dialog_error(
+                            app,
+                            "Folder picker failed",
+                            &err.to_string(),
+                            inner_tx,
+                        );
                     }
                 },
             );
         }
         GuiAction::PickFile(target) => {
             let mut opts = FileDialogOptions {
-                title: tr(s.gui.config.lang, "recovery.scan.choose_image").to_string(),
+                title: tr(s.gui.active_lang(), "recovery.scan.choose_image").to_string(),
                 directory: Some(s.home_dir.clone()),
                 ..Default::default()
             };
@@ -1876,34 +2159,50 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
             }
             tx.open_file(
                 opts,
-                move |app: &mut RuneAppState, res, inner_tx: &mut Tx| {
-                    if let Ok(Some(path)) = res {
-                        match target {
-                            FilePickTarget::RecoveryDiskImageSource => {
-                                dispatch_live(app, inner_tx, GuiAction::SelectRecoverySource(path));
-                            }
-                            FilePickTarget::RecoveryDiskImageResumeMap => {
-                                dispatch_live(
-                                    app,
-                                    inner_tx,
-                                    GuiAction::SetRecoveryImageMapPath(Some(path)),
-                                );
-                            }
+                move |app: &mut RuneAppState, res, inner_tx: &mut Tx| match res {
+                    Ok(Some(path)) => match target {
+                        FilePickTarget::RecoveryDiskImageSource => {
+                            dispatch_live(app, inner_tx, GuiAction::SelectRecoverySource(path));
                         }
+                        FilePickTarget::RecoveryDiskImageResumeMap => {
+                            dispatch_live(
+                                app,
+                                inner_tx,
+                                GuiAction::SetRecoveryImageMapPath(Some(path)),
+                            );
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(err) => {
+                        surface_file_dialog_error(
+                            app,
+                            "File picker failed",
+                            &err.to_string(),
+                            inner_tx,
+                        );
                     }
                 },
             );
         }
         GuiAction::PickSaveDiskImage => {
             let mut opts = FileDialogOptions::default().filter("Disk Image", &["img", "raw"]);
-            opts.title = tr(s.gui.config.lang, "recovery.imaging.create").to_string();
+            opts.title = tr(s.gui.active_lang(), "recovery.imaging.create").to_string();
             opts.directory = Some(s.home_dir.clone());
             opts.file_name = Some("broomie-recovery.img".to_string());
             tx.save_file(
                 opts,
-                move |app: &mut RuneAppState, res, inner_tx: &mut Tx| {
-                    if let Ok(Some(path)) = res {
+                move |app: &mut RuneAppState, res, inner_tx: &mut Tx| match res {
+                    Ok(Some(path)) => {
                         dispatch_live(app, inner_tx, GuiAction::SetRecoveryImageDest(path));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        surface_file_dialog_error(
+                            app,
+                            "Save dialog failed",
+                            &err.to_string(),
+                            inner_tx,
+                        );
                     }
                 },
             );
@@ -1913,7 +2212,7 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
                 s.gui.push_toast(
                     GuiToastLevel::Warn,
                     "Report",
-                    tr(s.gui.config.lang, "report.no_records"),
+                    tr(s.gui.active_lang(), "report.no_records"),
                     None,
                 );
                 return;
@@ -1925,26 +2224,67 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
                 .map(|scan| scan.items.clone())
                 .unwrap_or_default();
             let mut opts = FileDialogOptions::default().filter("Markdown / JSON", &["md", "txt"]);
-            opts.title = tr(s.gui.config.lang, "report.export_ledger").to_string();
+            opts.title = tr(s.gui.active_lang(), "report.export_ledger").to_string();
             opts.file_name = Some("broomie-clean-report.md".to_string());
             tx.save_file(
                 opts,
-                move |app: &mut RuneAppState, res, _inner_tx: &mut Tx| {
-                    if let Ok(Some(path)) = res {
-                        match write_clean_report_ledger(&path, &summary, &selected_items) {
-                            Ok(()) => app.gui.push_toast(
-                                GuiToastLevel::Success,
-                                "Report",
-                                tr(app.gui.config.lang, "report.export_success"),
-                                Some(path.display().to_string()),
-                            ),
-                            Err(err) => app.gui.push_toast(
-                                GuiToastLevel::Error,
-                                "Report",
-                                tr(app.gui.config.lang, "report.export_failed"),
-                                Some(err.to_string()),
-                            ),
-                        }
+                move |app: &mut RuneAppState, res, inner_tx: &mut Tx| match res {
+                    Ok(Some(path)) => {
+                        let handle = app.app_handle.clone();
+                        let summary_bg = summary.clone();
+                        let items_bg = selected_items.clone();
+                        let path_bg = path.clone();
+                        app.rt_handle.spawn(async move {
+                            let write_res = tokio::task::spawn_blocking(move || {
+                                write_clean_report_ledger(&path_bg, &summary_bg, &items_bg)
+                            })
+                            .await;
+                            handle.update(move |state: &mut RuneAppState, tx_upd: &mut Tx| {
+                                let lang = state.gui.active_lang();
+                                match write_res {
+                                    Ok(Ok(())) => state.gui.push_toast(
+                                        GuiToastLevel::Success,
+                                        "Report",
+                                        tr(lang, "report.export_success"),
+                                        Some(path.display().to_string()),
+                                    ),
+                                    Ok(Err(err)) => {
+                                        let detail = err.to_string();
+                                        let entry = state.gui.make_diagnostic(
+                                            DiagnosticLevel::Error,
+                                            "broomie_gui::report",
+                                            format!("Report export failed: {detail}"),
+                                            Some(path.display().to_string()),
+                                        );
+                                        state.gui.push_diagnostic(entry, true);
+                                        state.gui.push_toast(
+                                            GuiToastLevel::Error,
+                                            "Report",
+                                            tr(lang, "report.export_failed"),
+                                            Some(detail),
+                                        );
+                                    }
+                                    Err(join_err) => {
+                                        state.gui.push_toast(
+                                            GuiToastLevel::Error,
+                                            "Report",
+                                            tr(lang, "report.export_failed"),
+                                            Some(join_err.to_string()),
+                                        );
+                                    }
+                                }
+                                schedule_toast_prune(&state.gui, tx_upd);
+                            });
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        surface_file_dialog_error(
+                            app,
+                            "Export dialog failed",
+                            &err.to_string(),
+                            inner_tx,
+                        );
                     }
                 },
             );
@@ -2239,8 +2579,8 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
             }
         }
         GuiAction::RefreshMonitorNow => {
-            let (_, cmds) = build_section_commands(&s.gui, &s.home_dir, GuiSection::Monitor);
-            s.tasks.spawn_commands(TaskSlot::MonitorTick, cmds);
+            let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, GuiSection::Monitor);
+            s.spawn_commands(slot, cmds);
         }
         GuiAction::RequestReapAgents { action, dry_run } => {
             if dry_run {
@@ -2547,8 +2887,7 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
                 .spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
         }
         GuiAction::CheckForUpdates => {
-            s.gui.update_checking = true;
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::Update,
                 CoreCommand::CheckUpdate {
                     repo: DEFAULT_UPDATE_REPO.to_string(),
@@ -2556,6 +2895,7 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
                     force: false,
                 },
             );
+            s.gui.update_checking = true;
         }
         GuiAction::ApplyVerifiedUpdate => {
             if s.gui.update_packaging == InstallPackaging::PackagedBundle {
@@ -2598,8 +2938,20 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
                 };
                 let (res, ()) = tokio::join!(attach_fut, drain_fut);
                 if let Err(err) = res {
+                    let is_disconnect = is_daemon_ipc_disconnect_error(&err);
+                    let msg = err.to_string();
                     handle.update(move |app: &mut RuneAppState, tx: &mut Tx| {
-                        app.gui.apply_event(CoreEvent::Error(err.to_string()));
+                        if is_disconnect {
+                            app.fallback_to_standalone(
+                                Some(format!(
+                                    "Disconnected from daemon ({msg}); switched to standalone mode."
+                                )),
+                                GuiToastLevel::Warn,
+                                tx,
+                            );
+                        } else {
+                            app.gui.apply_event(CoreEvent::Error(msg));
+                        }
                         schedule_toast_prune(&app.gui, tx);
                     });
                 }
@@ -2660,12 +3012,15 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
                 s.gui.confirm_modal = Some(modal);
             }
         }
+        GuiAction::SetRecoverySubTab(RecoverySubTab::Snapshots | RecoverySubTab::Imaging) => {
+            s.maybe_auto_fetch_recovery_details();
+        }
         GuiAction::RefreshRecoverySnapshots => {
-            s.tasks
-                .spawn_command(TaskSlot::RecoveryMeta, CoreCommand::ListSnapshots);
+            s.spawn_command(TaskSlot::RecoveryMeta, CoreCommand::ListSnapshots);
         }
         GuiAction::SelectRecoverySnapshot(snapshot_id) => {
-            s.tasks.spawn_command(
+            s.last_auto_fetched_snapshot = Some(snapshot_id.clone());
+            s.spawn_command(
                 TaskSlot::RecoveryMeta,
                 CoreCommand::BrowseSnapshotDir {
                     snapshot_id,
@@ -2707,6 +3062,7 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
                 .spawn_command(TaskSlot::RecoveryMeta, CoreCommand::ListRecoveryDrives);
         }
         GuiAction::SelectRecoverySource(source_path) => {
+            s.last_auto_fetched_source = Some(source_path.clone());
             let mut cmds = vec![
                 CoreCommand::InspectRecoverySource {
                     source_path: source_path.clone(),
@@ -2729,22 +3085,26 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
                     dest_dir: img_dest,
                 });
             }
-            s.tasks.spawn_commands(TaskSlot::RecoveryMeta, cmds);
+            s.spawn_commands(TaskSlot::RecoveryMeta, cmds);
         }
         GuiAction::StartRecoveryScan => {
             if !s.gui.recovery.is_source_locked_encrypted()
                 && let Some(source_path) = s.gui.recovery.selected_source_path.clone()
             {
-                s.gui.recovery.scanning = true;
                 s.gui.recovery.candidates.clear();
                 s.gui.recovery.virtual_tree.clear();
+                #[cfg(feature = "rune-ui")]
+                {
+                    s.gui.widgets.sync_recovery_tree(&[]);
+                    s.gui.widgets.recovery_preview_pixels = None;
+                }
                 s.gui.recovery.selected_candidate_ids.clear();
                 s.gui.recovery.focused_candidate_id = None;
                 s.gui.recovery.preview = None;
                 s.gui.status_message =
-                    tr(s.gui.config.lang, "recovery.status.scanning").to_string();
+                    tr(s.gui.active_lang(), "recovery.status.scanning").to_string();
                 let categories = recovery_scan_categories(&s.gui.recovery.selected_categories);
-                s.tasks.spawn_command(
+                s.spawn_command(
                     TaskSlot::RecoveryScan,
                     CoreCommand::StartRecoveryScan {
                         source_path,
@@ -2753,6 +3113,7 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
                         resume_session_id: None,
                     },
                 );
+                s.gui.recovery.scanning = true;
             }
         }
         GuiAction::SubmitRecoveryScanBackgroundJob => {
@@ -2773,8 +3134,7 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
             }
         }
         GuiAction::CancelRecoveryScan => {
-            s.tasks.cancel_slot(TaskSlot::RecoveryScan);
-            s.gui.recovery.scanning = false;
+            s.cancel_slot(TaskSlot::RecoveryScan);
             s.gui.status_message = "Recovery scan cancelled".to_string();
         }
         GuiAction::FocusRecoveryCandidate(candidate_id) => {
@@ -2822,9 +3182,9 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
                     s.gui.recovery.image_dest_path.clone(),
                 )
             {
-                s.gui.recovery.imaging = true;
-                s.gui.status_message = tr(s.gui.config.lang, "recovery.status.imaging").to_string();
-                s.tasks.spawn_command(
+                s.gui.status_message =
+                    tr(s.gui.active_lang(), "recovery.status.imaging").to_string();
+                s.spawn_command(
                     TaskSlot::RecoveryImage,
                     CoreCommand::CreateDiskImage {
                         source_path,
@@ -2833,6 +3193,7 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
                         allow_unknown_destination: s.gui.recovery.image_allow_unknown_dest,
                     },
                 );
+                s.gui.recovery.imaging = true;
             }
         }
         GuiAction::SubmitRecoveryImageBackgroundJob => {
@@ -2855,19 +3216,18 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
             }
         }
         GuiAction::CancelRecoveryDiskImage => {
-            s.tasks.cancel_slot(TaskSlot::RecoveryImage);
-            s.gui.recovery.imaging = false;
+            s.cancel_slot(TaskSlot::RecoveryImage);
             s.gui.status_message = "Disk imaging cancelled".to_string();
         }
         GuiAction::RefreshRecoverySessions => {
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::RecoveryMeta,
                 CoreCommand::ListRecoverySessions { limit: 30 },
             );
         }
         GuiAction::LoadRecoverySession(session_id) => {
             s.gui.recovery.sub_tab = crate::state::RecoverySubTab::DeepScan;
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::RecoveryMeta,
                 CoreCommand::LoadRecoverySession {
                     session_id,
@@ -2889,10 +3249,9 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
                 .cloned()
             {
                 s.gui.recovery.sub_tab = crate::state::RecoverySubTab::DeepScan;
-                s.gui.recovery.scanning = true;
                 s.gui.recovery.selected_source_path = Some(PathBuf::from(&sess.source_path));
                 let categories = recovery_scan_categories(&s.gui.recovery.selected_categories);
-                s.tasks.spawn_command(
+                s.spawn_command(
                     TaskSlot::RecoveryScan,
                     CoreCommand::StartRecoveryScan {
                         source_path: PathBuf::from(sess.source_path),
@@ -2901,6 +3260,7 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
                         resume_session_id: Some(session_id),
                     },
                 );
+                s.gui.recovery.scanning = true;
             }
         }
         GuiAction::RequestDeleteRecoverySession(session_id) => {
@@ -2929,12 +3289,25 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
     schedule_toast_prune(&s.gui, tx);
 }
 
+fn surface_file_dialog_error(app: &mut RuneAppState, title: &str, detail: &str, tx: &mut Tx) {
+    let entry = app.gui.make_diagnostic(
+        DiagnosticLevel::Error,
+        "broomie_gui::dialog",
+        format!("{title}: {detail}"),
+        None,
+    );
+    app.gui.push_diagnostic(entry, true);
+    app.gui
+        .push_toast(GuiToastLevel::Error, title, detail.to_string(), None);
+    schedule_toast_prune(&app.gui, tx);
+}
+
 fn submit_daemon_job_helper(s: &mut RuneAppState, label: String, cmd: CoreCommand) {
     let Some(ctrl) = s.backend.daemon_control() else {
         s.gui.push_toast(
             GuiToastLevel::Warn,
             "Jobs",
-            tr(s.gui.config.lang, "jobs.daemon_offline"),
+            tr(s.gui.active_lang(), "jobs.daemon_offline"),
             None,
         );
         return;
@@ -2957,8 +3330,20 @@ fn submit_daemon_job_helper(s: &mut RuneAppState, label: String, cmd: CoreComman
                 });
             }
             Err(err) => {
+                let is_disconnect = is_daemon_ipc_disconnect_error(&err);
+                let msg = err.to_string();
                 handle.update(move |app: &mut RuneAppState, tx: &mut Tx| {
-                    app.gui.apply_event(CoreEvent::Error(err.to_string()));
+                    if is_disconnect {
+                        app.fallback_to_standalone(
+                            Some(format!(
+                                "Disconnected from daemon ({msg}); switched to standalone mode."
+                            )),
+                            GuiToastLevel::Warn,
+                            tx,
+                        );
+                    } else {
+                        app.gui.apply_event(CoreEvent::Error(msg));
+                    }
                     schedule_toast_prune(&app.gui, tx);
                 });
             }
@@ -3110,9 +3495,8 @@ fn execute_confirmed_action(s: &mut RuneAppState, action: GuiConfirmAction) {
             allow_unknown_destination,
             dry_run,
         } => {
-            s.gui.recovery.exporting = true;
             s.gui.busy = true;
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::RecoveryExport,
                 CoreCommand::ExportRecoveryCandidates {
                     session_id,
@@ -3123,23 +3507,24 @@ fn execute_confirmed_action(s: &mut RuneAppState, action: GuiConfirmAction) {
                     dry_run,
                 },
             );
+            s.gui.recovery.exporting = true;
         }
         GuiConfirmAction::DeleteRecoverySession { session_id } => {
-            s.tasks.spawn_command(
-                TaskSlot::RecoveryExport,
+            s.spawn_command(
+                TaskSlot::RecoveryMeta,
                 CoreCommand::DeleteRecoverySession { session_id },
             );
         }
         GuiConfirmAction::ApplyUpdate => {
-            s.gui.update_applying = true;
             s.gui.busy = true;
-            s.tasks.spawn_command(
+            s.spawn_command(
                 TaskSlot::Update,
                 CoreCommand::ApplyUpdate {
                     repo: DEFAULT_UPDATE_REPO.to_string(),
                     target_package: UpdatePackage::Gui,
                 },
             );
+            s.gui.update_applying = true;
         }
         GuiConfirmAction::StopDaemon => {
             if let Some(ctrl) = s.backend.daemon_control() {
@@ -3148,10 +3533,20 @@ fn execute_confirmed_action(s: &mut RuneAppState, action: GuiConfirmAction) {
                     let res = ctrl.request_shutdown(true, false).await;
                     handle.update(move |app: &mut RuneAppState, tx: &mut Tx| {
                         match res {
-                            Ok((_, msg)) => {
-                                app.gui.daemon_status = None;
-                                app.gui.background_jobs.clear();
-                                app.gui.push_toast(GuiToastLevel::Info, "Daemon", msg, None);
+                            Ok((true, msg)) => {
+                                app.fallback_to_standalone(Some(msg), GuiToastLevel::Info, tx);
+                            }
+                            Ok((false, msg)) => {
+                                app.gui.push_toast(GuiToastLevel::Warn, "Daemon", msg, None);
+                            }
+                            Err(err) if is_daemon_ipc_disconnect_error(&err) => {
+                                app.fallback_to_standalone(
+                                    Some(
+                                        "Daemon stopped; switched to standalone mode.".to_string(),
+                                    ),
+                                    GuiToastLevel::Info,
+                                    tx,
+                                );
                             }
                             Err(err) => {
                                 app.gui.apply_event(CoreEvent::Error(err.to_string()));
@@ -3200,7 +3595,6 @@ fn dispatch_elevation_command(s: &mut RuneAppState, credential: ElevationCredent
         let Some(prompt) = &mut s.gui.elevation_prompt else {
             return;
         };
-        prompt.submitting = true;
         prompt.error = None;
         prompt.target.clone()
     };
@@ -3229,7 +3623,10 @@ fn dispatch_elevation_command(s: &mut RuneAppState, credential: ElevationCredent
         },
     };
     s.gui.busy = true;
-    s.tasks.spawn_command(TaskSlot::Mutation, cmd);
+    s.spawn_command(TaskSlot::Mutation, cmd);
+    if let Some(prompt) = &mut s.gui.elevation_prompt {
+        prompt.submitting = true;
+    }
 }
 
 fn render_shell<S: GuiHost>(
@@ -3420,13 +3817,42 @@ fn handle_global_key_capture(s: &mut RuneAppState, ev: &KeyEvent, tx: &mut Tx) -
         dispatch_live(s, tx, GuiAction::RefreshActiveSection);
         return true;
     }
+    if s.gui.command_palette.open {
+        let entries = filtered_palette_entries(s.gui.active_lang(), &s.gui.command_palette.query);
+        if Chord::parse("up").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            if !entries.is_empty() {
+                let len = entries.len();
+                let cur = s.gui.command_palette.active_index.min(len - 1);
+                s.gui.command_palette.active_index = if cur == 0 { len - 1 } else { cur - 1 };
+            }
+            return true;
+        }
+        if Chord::parse("down").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            if !entries.is_empty() {
+                let len = entries.len();
+                let cur = s.gui.command_palette.active_index.min(len - 1);
+                s.gui.command_palette.active_index = (cur + 1) % len;
+            }
+            return true;
+        }
+        if Chord::parse("enter").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            if !entries.is_empty() {
+                let idx = s.gui.command_palette.active_index.min(entries.len() - 1);
+                let act = entries[idx].action.clone();
+                dispatch_live(s, tx, GuiAction::ExecutePaletteAction(act));
+            }
+            return true;
+        }
+    }
     if Chord::parse("escape").is_ok_and(|c| c.matches_tx(ev, tx)) {
         if s.gui.confirm_modal.is_some() {
             dispatch_live(s, tx, GuiAction::ConfirmModalCancel);
             return true;
         }
-        if s.gui.elevation_prompt.is_some() {
-            dispatch_live(s, tx, GuiAction::CancelElevation);
+        if let Some(prompt) = &s.gui.elevation_prompt {
+            if !prompt.submitting {
+                dispatch_live(s, tx, GuiAction::CancelElevation);
+            }
             return true;
         }
         if s.gui.command_palette.open {
@@ -3541,16 +3967,20 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
             }
         })
         .on_close_request(|s: &mut RuneAppState, tx: &mut Tx| {
-            if s.gui.config.minimize_to_tray {
+            if s.gui.active_minimize_to_tray() {
                 s.ensure_tray();
-                s.window_visible = false;
-                tx.wake_after(TRAY_POLL_INTERVAL);
-                CloseResponse::Close
-            } else {
-                s.tray = None;
-                tx.quit();
-                CloseResponse::Close
+                if should_hide_to_tray(s.gui.active_minimize_to_tray(), s.tray.is_some()) {
+                    s.window_visible = false;
+                    tx.wake_after(TRAY_POLL_INTERVAL);
+                    return CloseResponse::Close;
+                }
+                tracing::warn!(
+                    "minimize_to_tray is enabled but system tray is unavailable; quitting normally"
+                );
             }
+            s.tray = None;
+            tx.quit();
+            CloseResponse::Close
         });
 
     let handle = app.handle();
@@ -3579,15 +4009,16 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
             field_menu: None,
             last_live_poll: Instant::now(),
             last_tray_poll: Instant::now(),
+            last_auto_fetched_snapshot: None,
+            last_auto_fetched_source: None,
             app_handle: init_handle,
         };
         state.ensure_tray();
         let (slot, cmds) =
             build_section_commands(&state.gui, &state.home_dir, GuiSection::Dashboard);
         state.gui.busy = true;
-        state.tasks.spawn_commands(slot, cmds);
-        state.gui.update_checking = true;
-        state.tasks.spawn_command(
+        state.spawn_commands(slot, cmds);
+        state.spawn_command(
             TaskSlot::Update,
             CoreCommand::CheckUpdate {
                 repo: DEFAULT_UPDATE_REPO.to_string(),
@@ -3595,6 +4026,7 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
                 force: false,
             },
         );
+        state.gui.update_checking = true;
         state.gui.active_slot_count = state.tasks.active_count();
         state
     });
@@ -3729,5 +4161,297 @@ mod tests {
         assert!(state.elevation_prompt.is_none());
         handle_request_clean_media_duplicates(&mut state);
         assert!(state.confirm_modal.is_some());
+    }
+
+    #[test]
+    fn dashboard_init_and_monitor_init_are_separate_from_monitor_tick() {
+        let backend = MockCoreBackend::new();
+        let gui = GuiState::new(backend.profile(), backend.config());
+        let home = PathBuf::from("/tmp");
+
+        let (dash_slot, dash_cmds) = build_section_commands(&gui, &home, GuiSection::Dashboard);
+        assert_eq!(dash_slot, TaskSlot::DashboardInit);
+        assert_ne!(dash_slot, TaskSlot::MonitorTick);
+        assert!(
+            dash_cmds
+                .iter()
+                .any(|c| matches!(c, CoreCommand::ScanCleaners { .. }))
+        );
+        assert!(
+            dash_cmds
+                .iter()
+                .any(|c| matches!(c, CoreCommand::SampleHardwareHealth))
+        );
+
+        let (mon_slot, mon_cmds) = build_section_commands(&gui, &home, GuiSection::Monitor);
+        assert_eq!(mon_slot, TaskSlot::MonitorInit);
+        assert_ne!(mon_slot, TaskSlot::MonitorTick);
+        assert!(
+            mon_cmds
+                .iter()
+                .any(|c| matches!(c, CoreCommand::SampleHardwareHealth))
+        );
+    }
+
+    #[test]
+    fn on_slot_cancelled_resets_all_slot_owned_busy_flags() {
+        let backend = MockCoreBackend::new();
+        let mut gui = GuiState::new(backend.profile(), backend.config());
+
+        gui.update_checking = true;
+        gui.update_applying = true;
+        on_slot_cancelled(&mut gui, TaskSlot::Update);
+        assert!(!gui.update_checking);
+        assert!(!gui.update_applying);
+
+        gui.recovery.scanning = true;
+        on_slot_cancelled(&mut gui, TaskSlot::RecoveryScan);
+        assert!(!gui.recovery.scanning);
+
+        gui.recovery.imaging = true;
+        on_slot_cancelled(&mut gui, TaskSlot::RecoveryImage);
+        assert!(!gui.recovery.imaging);
+
+        gui.recovery.exporting = true;
+        on_slot_cancelled(&mut gui, TaskSlot::RecoveryExport);
+        assert!(!gui.recovery.exporting);
+
+        gui.elevation_prompt = Some(GuiElevationPrompt {
+            target: ElevationTarget::TouchId {
+                enabled: true,
+                dry_run: false,
+            },
+            items: Vec::new(),
+            elevated_items: Vec::new(),
+            optimization: None,
+            mode: None,
+            password_supported: true,
+            error: None,
+            attempts: 0,
+            submitting: true,
+        });
+        on_slot_cancelled(&mut gui, TaskSlot::Mutation);
+        assert!(!gui.elevation_prompt.as_ref().expect("prompt").submitting);
+    }
+
+    #[test]
+    fn should_hide_to_tray_requires_active_tray() {
+        assert!(!should_hide_to_tray(true, false));
+        assert!(!should_hide_to_tray(false, true));
+        assert!(!should_hide_to_tray(false, false));
+        assert!(should_hide_to_tray(true, true));
+    }
+
+    struct FakeDaemonControl;
+    impl broomie_core::DaemonControl for FakeDaemonControl {
+        fn daemon_status<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<broomie_core::DaemonStatusInfo, BroomieError>,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Err(BroomieError::Other("daemon IPC connection closed".into())) })
+        }
+        fn list_background_jobs<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<broomie_core::BackgroundJobInfo>, BroomieError>,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+        fn submit_background_job<'life0, 'async_trait>(
+            &'life0 self,
+            _label: String,
+            _cmd: CoreCommand,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<broomie_core::BackgroundJobInfo, BroomieError>,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Err(BroomieError::Other("daemon IPC connection closed".into())) })
+        }
+        fn attach_background_job<'life0, 'async_trait>(
+            &'life0 self,
+            _job_id: String,
+            _events: mpsc::Sender<CoreEvent>,
+            _cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<broomie_core::BackgroundJobInfo, BroomieError>,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Err(BroomieError::Other("daemon IPC connection closed".into())) })
+        }
+        fn cancel_background_job<'life0, 'async_trait>(
+            &'life0 self,
+            _job_id: String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<bool, BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(false) })
+        }
+        fn request_shutdown<'life0, 'async_trait>(
+            &'life0 self,
+            _graceful: bool,
+            _force: bool,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(bool, String), BroomieError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok((true, "Daemon stopped".into())) })
+        }
+    }
+
+    struct FakeDaemonBackend {
+        inner: MockCoreBackend,
+    }
+    impl CoreBackend for FakeDaemonBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.execute(cmd, events, cancel)
+        }
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            self.inner.profile()
+        }
+        fn config(&self) -> broomie_core::BroomieConfig {
+            self.inner.config()
+        }
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+        fn runtime_info(&self) -> broomie_core::BackendRuntimeInfo {
+            broomie_core::BackendRuntimeInfo {
+                mode: BackendMode::Daemon {
+                    pid: 4242,
+                    uptime_secs: 10,
+                    active_jobs: 1,
+                    persistent: false,
+                    socket_path: "/tmp/broomie.sock".to_string(),
+                },
+                build_id: "test-build".to_string(),
+            }
+        }
+        fn daemon_control(&self) -> Option<Arc<dyn broomie_core::DaemonControl>> {
+            Some(Arc::new(FakeDaemonControl))
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_to_standalone_updates_both_backends_and_emits_single_toast() {
+        assert!(is_daemon_ipc_disconnect_error(&BroomieError::Other(
+            "daemon IPC connection closed".to_string()
+        )));
+        assert!(is_daemon_ipc_disconnect_error(&BroomieError::Io(
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed")
+        )));
+        assert!(!is_daemon_ipc_disconnect_error(&BroomieError::Other(
+            "permission denied".to_string()
+        )));
+
+        let daemon_backend: Arc<dyn CoreBackend> = Arc::new(FakeDaemonBackend {
+            inner: MockCoreBackend::new(),
+        });
+        let standalone_backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let mut gui = GuiState::from_backend(daemon_backend.as_ref());
+        assert!(matches!(gui.runtime_info.mode, BackendMode::Daemon { .. }));
+
+        let spec = AppSpec::new("test", (800.0, 600.0), || unreachable!(), view_app_state);
+        let app = App::new(spec);
+        let handle = app.handle();
+        let mut app_backend = Arc::clone(&daemon_backend);
+        let mut tasks = GuiTaskManager::new(
+            tokio::runtime::Handle::current(),
+            Arc::clone(&daemon_backend),
+            handle,
+            Arc::new(AtomicU64::new(0)),
+        );
+        // Simulate an in-flight update task that had set update_checking = true
+        gui.update_checking = true;
+        tasks.slots.insert(
+            TaskSlot::Update,
+            ActiveSlot {
+                gen_id: 99,
+                cancel: CancellationToken::new(),
+            },
+        );
+
+        let transitioned = fallback_to_standalone_with(
+            &mut gui,
+            &mut app_backend,
+            &mut tasks,
+            Arc::clone(&standalone_backend),
+            Some("Switched to standalone".to_string()),
+            GuiToastLevel::Warn,
+        );
+        assert!(transitioned);
+        assert!(app_backend.daemon_control().is_none());
+        assert!(tasks.backend.daemon_control().is_none());
+        assert!(matches!(gui.runtime_info.mode, BackendMode::Standalone));
+        assert!(!gui.update_checking);
+        assert_eq!(gui.toasts.len(), 1);
+
+        // Second disconnect notification must NOT emit a duplicate toast
+        let second = fallback_to_standalone_with(
+            &mut gui,
+            &mut app_backend,
+            &mut tasks,
+            standalone_backend,
+            Some("Duplicate disconnect".to_string()),
+            GuiToastLevel::Warn,
+        );
+        assert!(!second);
+        assert_eq!(gui.toasts.len(), 1);
     }
 }

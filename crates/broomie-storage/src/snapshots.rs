@@ -80,7 +80,7 @@ pub(crate) fn insert_dir_snapshots(
     let ts_ms = captured_at.timestamp_millis();
     let tx = conn.transaction()?;
     {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare_cached(
             "INSERT INTO dir_snapshots (session_id, captured_at_ms, dir_path, category, size_bytes, file_count)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
@@ -107,7 +107,7 @@ pub(crate) fn select_dir_growth(
 ) -> Result<Vec<DirGrowthRecord>, StorageError> {
     let since_ms = since.timestamp_millis();
 
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "WITH latest AS (
             SELECT dir_path, category, size_bytes, captured_at_ms,
                    ROW_NUMBER() OVER (PARTITION BY dir_path ORDER BY captured_at_ms DESC, id DESC) AS rn
@@ -204,7 +204,7 @@ pub(crate) fn insert_process_write_samples(
     }
     let tx = conn.transaction()?;
     {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare_cached(
             "INSERT INTO process_write_samples (
                 captured_at_ms, pid, process_name, app_group, bytes_written_delta, rate_bytes_per_sec
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -235,7 +235,7 @@ pub(crate) fn select_top_writers_since(
     let since_ms = since.timestamp_millis();
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
 
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT app_group, process_name,
                 TOTAL(bytes_written_delta) AS total_written,
                 COALESCE(MAX(rate_bytes_per_sec), 0.0) AS peak_rate,

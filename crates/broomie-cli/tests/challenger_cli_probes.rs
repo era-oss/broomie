@@ -383,3 +383,69 @@ fn non_interactive_recover_destructive_subcommands_fail_closed_and_guard_overwri
     );
     assert!(!work.path().join("planned.img").exists());
 }
+
+#[test]
+fn dry_run_commands_never_mutate_sqlite_audit_logs() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let thumbs = home.path().join(".cache/thumbnails");
+    let downloads = home.path().join("Downloads");
+    let target_debug = home.path().join("demo-proj/target/debug");
+    std::fs::create_dir_all(&thumbs).expect("mkdir thumbs");
+    std::fs::create_dir_all(&downloads).expect("mkdir downloads");
+    std::fs::create_dir_all(&target_debug).expect("mkdir target");
+    std::fs::write(thumbs.join("thumb.png"), vec![1u8; 1024]).expect("write thumb");
+    std::fs::write(downloads.join("pkg.dmg"), vec![2u8; 2048]).expect("write dmg");
+    std::fs::write(
+        home.path().join("demo-proj/Cargo.toml"),
+        "[package]\nname=\"demo\"\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(target_debug.join("demo.bin"), vec![3u8; 1024]).expect("write bin");
+
+    // Seed telemetry.db via `radar snapshot` so the DB exists before dry-runs
+    let snap = broomie_cmd(home.path())
+        .args(["radar", "snapshot", "--json"])
+        .output()
+        .expect("run radar snapshot");
+    assert!(snap.status.success());
+
+    for args in [
+        vec!["clean", "--dry-run", "--json"],
+        vec![
+            "dev",
+            "--idle-days",
+            "0",
+            "--all",
+            "--clean",
+            "--dry-run",
+            "--json",
+        ],
+        vec!["installers", "--clean", "--dry-run", "--json"],
+        vec!["agents", "reap", "--dry-run", "--json"],
+    ] {
+        let out = broomie_cmd(home.path())
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run dry-run command");
+        assert!(
+            out.status.success(),
+            "dry-run `{args:?}` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _: Value =
+            serde_json::from_slice(&out.stdout).expect("dry-run --json must emit pure valid JSON");
+    }
+
+    let hist = broomie_cmd(home.path())
+        .args(["history", "--json"])
+        .output()
+        .expect("run broomie history --json");
+    assert!(hist.status.success());
+    let logs: Value = serde_json::from_slice(&hist.stdout).expect("valid history json");
+    assert_eq!(
+        logs.as_array().map(Vec::len),
+        Some(0),
+        "dry-run commands must never write audit_logs to SQLite: {logs}"
+    );
+}

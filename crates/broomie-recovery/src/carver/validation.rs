@@ -3,7 +3,7 @@
 //! Adapted from `sudo-py-dev/reclaim` (`validation.rs`, `zip.rs`, `formats/*`, `large/*`) under
 //! the MIT License, extended with MP4/MOV, ZIP64, HEIF/HEIC, and Camera RAW (CR2/NEF/ARW/DNG).
 
-use std::io::Read;
+use std::io::{BufReader, Read};
 
 use flate2::read::DeflateDecoder;
 
@@ -76,7 +76,7 @@ pub fn validate_candidate(
         return ValidationOutcome::invalid(spec);
     }
 
-    let head_len = usize::try_from(avail.min(8 * 1024 * 1024)).unwrap_or(8 * 1024 * 1024);
+    let head_len = usize::try_from(avail.min(1024 * 1024)).unwrap_or(1024 * 1024);
     let mut buf = vec![0u8; head_len];
     let n = reader
         .read_exact_or_eof(start_offset, &mut buf)
@@ -87,79 +87,221 @@ pub fn validate_candidate(
     let data = &buf[..n];
 
     match format {
-        FormatId::Png => validate_png(data, spec),
-        FormatId::Jpeg => validate_jpeg(data, spec),
-        FormatId::Gif => validate_gif(data, spec),
+        FormatId::Png => validate_png_stream(reader, start_offset, data, avail, spec),
+        FormatId::Jpeg => validate_jpeg_stream(reader, start_offset, data, avail, spec),
+        FormatId::Gif => validate_gif_stream(reader, start_offset, data, avail, spec),
         FormatId::Riff => validate_riff(reader, start_offset, data, avail, spec),
         FormatId::Bmp => validate_bmp(data, avail, spec),
         FormatId::IsoBmff => validate_isobmff(reader, start_offset, data, avail, spec),
         FormatId::TiffRaw => validate_tiff_raw(reader, start_offset, data, avail, spec),
-        FormatId::Pdf => validate_pdf(data, spec),
+        FormatId::Pdf => validate_pdf_stream(reader, start_offset, data, avail, spec),
         FormatId::Zip => validate_zip(reader, start_offset, data, avail, spec),
-        FormatId::Gzip => validate_gzip(data, spec),
+        FormatId::Gzip => validate_gzip_stream(reader, start_offset, data, avail, spec),
         FormatId::Tar => validate_tar(reader, start_offset, data, avail, spec),
         FormatId::SevenZip => validate_7z(data, avail, spec),
         FormatId::Ebml => validate_ebml(reader, start_offset, data, avail, spec),
-        FormatId::Ogg => validate_ogg(data, spec),
+        FormatId::Ogg => validate_ogg_stream(reader, start_offset, data, avail, spec),
         FormatId::Sqlite => validate_sqlite(data, avail, spec),
     }
 }
 
-fn validate_png(data: &[u8], spec: FormatSpec) -> ValidationOutcome {
-    if !data.starts_with(b"\x89PNG\r\n\x1a\n") || data.len() < 33 {
+struct ReadAtCursor<'a> {
+    reader: &'a dyn ReadAt,
+    start_offset: u64,
+    avail: u64,
+    pos: u64,
+    buf: Vec<u8>,
+    buf_start: u64,
+    buf_len: usize,
+}
+
+impl<'a> ReadAtCursor<'a> {
+    fn new(reader: &'a dyn ReadAt, start_offset: u64, initial: &[u8], avail: u64) -> Self {
+        Self {
+            reader,
+            start_offset,
+            avail,
+            pos: 0,
+            buf: initial.to_vec(),
+            buf_start: 0,
+            buf_len: initial.len(),
+        }
+    }
+
+    const fn pos(&self) -> u64 {
+        self.pos
+    }
+
+    fn ensure_buf(&mut self) -> bool {
+        let buf_end = self.buf_start.saturating_add(self.buf_len as u64);
+        if self.pos >= self.buf_start && self.pos < buf_end {
+            return true;
+        }
+        if self.pos >= self.avail {
+            return false;
+        }
+        const CHUNK_SIZE: usize = 256 * 1024;
+        let rem = self.avail - self.pos;
+        let to_read = usize::try_from(rem.min(CHUNK_SIZE as u64)).unwrap_or(CHUNK_SIZE);
+        self.buf.resize(to_read, 0);
+        let got = self
+            .reader
+            .read_exact_or_eof(self.start_offset.saturating_add(self.pos), &mut self.buf)
+            .unwrap_or(0);
+        self.buf_start = self.pos;
+        self.buf_len = got;
+        got > 0
+    }
+
+    fn read_byte(&mut self) -> Option<u8> {
+        if !self.ensure_buf() {
+            return None;
+        }
+        let idx = (self.pos - self.buf_start) as usize;
+        let b = self.buf[idx];
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn read_exact_bytes(&mut self, dst: &mut [u8]) -> bool {
+        let mut filled = 0usize;
+        while filled < dst.len() {
+            if !self.ensure_buf() {
+                return false;
+            }
+            let idx = (self.pos - self.buf_start) as usize;
+            let avail_in_buf = self.buf_len - idx;
+            let take = avail_in_buf.min(dst.len() - filled);
+            dst[filled..filled + take].copy_from_slice(&self.buf[idx..idx + take]);
+            self.pos += take as u64;
+            filled += take;
+        }
+        true
+    }
+
+    fn skip(&mut self, len: u64) -> bool {
+        let Some(next) = self.pos.checked_add(len) else {
+            return false;
+        };
+        if next > self.avail {
+            return false;
+        }
+        self.pos = next;
+        true
+    }
+
+    fn current_slice(&mut self) -> &[u8] {
+        if !self.ensure_buf() {
+            return &[];
+        }
+        let idx = (self.pos - self.buf_start) as usize;
+        &self.buf[idx..self.buf_len]
+    }
+
+    fn advance_in_slice(&mut self, n: u64) {
+        self.pos = self.pos.saturating_add(n);
+    }
+}
+
+struct ReadAtIoReader<'a> {
+    reader: &'a dyn ReadAt,
+    cur: u64,
+    end: u64,
+}
+
+impl Read for ReadAtIoReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.cur >= self.end || out.is_empty() {
+            return Ok(0);
+        }
+        let rem = self.end - self.cur;
+        let step = usize::try_from(rem.min(out.len() as u64)).unwrap_or(out.len());
+        let got = self.reader.read_exact_or_eof(self.cur, &mut out[..step])?;
+        self.cur = self.cur.saturating_add(got as u64);
+        Ok(got)
+    }
+}
+
+fn validate_png_stream(
+    reader: &dyn ReadAt,
+    start_offset: u64,
+    initial: &[u8],
+    avail: u64,
+    spec: FormatSpec,
+) -> ValidationOutcome {
+    if !initial.starts_with(b"\x89PNG\r\n\x1a\n") || initial.len() < 33 {
         return ValidationOutcome::invalid(spec);
     }
-    let mut pos = 8usize;
+    let mut stream = ReadAtCursor::new(reader, start_offset, initial, avail);
+    if !stream.skip(8) {
+        return ValidationOutcome::invalid(spec);
+    }
+
     let mut saw_ihdr = false;
-    while pos + 12 <= data.len() {
-        let len =
-            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        let ctype = &data[pos + 4..pos + 8];
+    let mut hdr = [0u8; 8];
+    let mut scratch = [0u8; 64 * 1024];
+
+    while stream.pos().saturating_add(12) <= avail {
+        if !stream.read_exact_bytes(&mut hdr) {
+            return ValidationOutcome::more(spec);
+        }
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let ctype = [hdr[4], hdr[5], hdr[6], hdr[7]];
         if !saw_ihdr {
-            if ctype != b"IHDR" || len != 13 {
+            if &ctype != b"IHDR" || len != 13 {
                 return ValidationOutcome::invalid(spec);
             }
             saw_ihdr = true;
         }
-        let Some(data_end) = pos.checked_add(8).and_then(|p| p.checked_add(len)) else {
+        let Some(crc_end) = stream
+            .pos()
+            .checked_add(u64::from(len))
+            .and_then(|p| p.checked_add(4))
+        else {
             return ValidationOutcome::invalid(spec);
         };
-        let Some(crc_end) = data_end.checked_add(4) else {
-            return ValidationOutcome::invalid(spec);
-        };
-        if crc_end > data.len() {
+        if crc_end > avail {
             return ValidationOutcome::more(spec);
         }
 
-        let expected_crc = u32::from_be_bytes([
-            data[data_end],
-            data[data_end + 1],
-            data[data_end + 2],
-            data[data_end + 3],
-        ]);
-        let actual_crc = crc32fast::hash(&data[pos + 4..data_end]);
-        if actual_crc != expected_crc {
-            return ValidationOutcome::invalid(spec);
-        }
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&ctype);
 
-        if ctype == b"IHDR" {
-            let w =
-                u32::from_be_bytes([data[pos + 8], data[pos + 9], data[pos + 10], data[pos + 11]]);
-            let h = u32::from_be_bytes([
-                data[pos + 12],
-                data[pos + 13],
-                data[pos + 14],
-                data[pos + 15],
-            ]);
+        if &ctype == b"IHDR" {
+            let mut ihdr = [0u8; 13];
+            if !stream.read_exact_bytes(&mut ihdr) {
+                return ValidationOutcome::more(spec);
+            }
+            hasher.update(&ihdr);
+            let w = u32::from_be_bytes([ihdr[0], ihdr[1], ihdr[2], ihdr[3]]);
+            let h = u32::from_be_bytes([ihdr[4], ihdr[5], ihdr[6], ihdr[7]]);
             if w == 0 || h == 0 || w > 65_535 || h > 65_535 {
                 return ValidationOutcome::invalid(spec);
             }
+        } else {
+            let mut rem = u64::from(len);
+            while rem > 0 {
+                let take = usize::try_from(rem.min(scratch.len() as u64)).unwrap_or(scratch.len());
+                if !stream.read_exact_bytes(&mut scratch[..take]) {
+                    return ValidationOutcome::more(spec);
+                }
+                hasher.update(&scratch[..take]);
+                rem -= take as u64;
+            }
         }
 
-        pos = crc_end;
-        if ctype == b"IEND" {
+        let mut crc_bytes = [0u8; 4];
+        if !stream.read_exact_bytes(&mut crc_bytes) {
+            return ValidationOutcome::more(spec);
+        }
+        let expected_crc = u32::from_be_bytes(crc_bytes);
+        if hasher.finalize() != expected_crc {
+            return ValidationOutcome::invalid(spec);
+        }
+
+        if &ctype == b"IEND" {
             return ValidationOutcome {
-                end: CandidateEnd::Complete(pos as u64),
+                end: CandidateEnd::Complete(stream.pos()),
                 level: ValidationLevel::Validated,
                 extension: spec.extension,
                 kind: spec.name,
@@ -167,38 +309,50 @@ fn validate_png(data: &[u8], spec: FormatSpec) -> ValidationOutcome {
             };
         }
     }
+
     ValidationOutcome::more(spec)
 }
 
-fn validate_jpeg(data: &[u8], spec: FormatSpec) -> ValidationOutcome {
-    if !data.starts_with(b"\xFF\xD8\xFF") || data.len() < 16 {
+fn validate_jpeg_stream(
+    reader: &dyn ReadAt,
+    start_offset: u64,
+    initial: &[u8],
+    avail: u64,
+    spec: FormatSpec,
+) -> ValidationOutcome {
+    if !initial.starts_with(b"\xFF\xD8\xFF") || initial.len() < 16 {
         return ValidationOutcome::invalid(spec);
     }
     // Marker byte after FF D8 FF must be plausible (APP0..APP15, DQT, SOF, etc.).
-    if data[3] < 0xC0 {
+    if initial[3] < 0xC0 {
         return ValidationOutcome::invalid(spec);
     }
 
-    let mut pos = 2usize;
+    let mut stream = ReadAtCursor::new(reader, start_offset, initial, avail);
+    if !stream.skip(2) {
+        return ValidationOutcome::invalid(spec);
+    }
     let mut saw_sof = false;
     let mut saw_sos = false;
 
-    while pos + 1 < data.len() {
-        if data[pos] != 0xFF {
+    while stream.pos().saturating_add(1) < avail {
+        let Some(first) = stream.read_byte() else {
+            return ValidationOutcome::more(spec);
+        };
+        if first != 0xFF {
             if saw_sos {
-                pos += 1;
                 continue;
             }
             return ValidationOutcome::invalid(spec);
         }
-        while pos < data.len() && data[pos] == 0xFF {
-            pos += 1;
+
+        let mut marker = 0xFFu8;
+        while marker == 0xFF {
+            let Some(next) = stream.read_byte() else {
+                return ValidationOutcome::more(spec);
+            };
+            marker = next;
         }
-        if pos >= data.len() {
-            return ValidationOutcome::more(spec);
-        }
-        let marker = data[pos];
-        pos += 1;
 
         if marker == 0x00 || (0xD0..=0xD7).contains(&marker) {
             continue;
@@ -206,7 +360,7 @@ fn validate_jpeg(data: &[u8], spec: FormatSpec) -> ValidationOutcome {
         if marker == 0xD9 {
             if saw_sos || saw_sof {
                 return ValidationOutcome {
-                    end: CandidateEnd::Complete(pos as u64),
+                    end: CandidateEnd::Complete(stream.pos()),
                     level: ValidationLevel::Validated,
                     extension: spec.extension,
                     kind: spec.name,
@@ -219,47 +373,76 @@ fn validate_jpeg(data: &[u8], spec: FormatSpec) -> ValidationOutcome {
             continue;
         }
 
-        if pos + 2 > data.len() {
+        let mut len_bytes = [0u8; 2];
+        if !stream.read_exact_bytes(&mut len_bytes) {
             return ValidationOutcome::more(spec);
         }
-        let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
-        if seg_len < 2 || pos + seg_len > data.len() {
-            if pos + seg_len > data.len() {
-                return ValidationOutcome::more(spec);
-            }
+        let seg_len = u16::from_be_bytes(len_bytes) as usize;
+        if seg_len < 2 {
             return ValidationOutcome::invalid(spec);
+        }
+        if !stream.skip((seg_len - 2) as u64) {
+            return ValidationOutcome::more(spec);
         }
         if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
             saw_sof = true;
         }
-        pos += seg_len;
 
         if marker == 0xDA {
             saw_sos = true;
             // Scan entropy-coded stream skipping `FF 00` byte stuffing and RST0..RST7 until `FF D9`.
-            while pos + 1 < data.len() {
-                if data[pos] == 0xFF {
-                    let next = data[pos + 1];
-                    if next == 0x00 || (0xD0..=0xD7).contains(&next) || next == 0xFF {
-                        pos += if next == 0xFF { 1 } else { 2 };
+            loop {
+                let slice = stream.current_slice();
+                if slice.is_empty() {
+                    return ValidationOutcome::more(spec);
+                }
+                if let Some(ff_idx) = slice.iter().position(|&b| b == 0xFF) {
+                    stream.advance_in_slice(ff_idx as u64);
+                    // Read the `0xFF` and peek/consume following marker byte.
+                    let _ = stream.read_byte();
+                    let mut next = 0xFFu8;
+                    while next == 0xFF {
+                        let Some(b) = stream.read_byte() else {
+                            return ValidationOutcome::more(spec);
+                        };
+                        next = b;
+                    }
+                    if next == 0x00 || (0xD0..=0xD7).contains(&next) {
                         continue;
                     }
                     if next == 0xD9 {
                         return ValidationOutcome {
-                            end: CandidateEnd::Complete((pos + 2) as u64),
+                            end: CandidateEnd::Complete(stream.pos()),
                             level: ValidationLevel::Validated,
                             extension: spec.extension,
                             kind: spec.name,
                             category: spec.category,
                         };
                     }
-                    // Another marker (e.g. progressive SOS/DHT).
-                    break;
+                    // Another marker (e.g. progressive SOS/DHT): step back 2 so outer loop reads FF + marker.
+                    // Better: handle non-stuffing marker directly or step back?
+                    // `stream.pos` is right after `0xFF next`; rewind 2 bytes if possible or handle directly:
+                    if next == 0x01 || next == 0xD8 {
+                        continue;
+                    }
+                    let mut seg_len_bytes = [0u8; 2];
+                    if !stream.read_exact_bytes(&mut seg_len_bytes) {
+                        return ValidationOutcome::more(spec);
+                    }
+                    let next_seg_len = u16::from_be_bytes(seg_len_bytes) as usize;
+                    if next_seg_len < 2 {
+                        return ValidationOutcome::invalid(spec);
+                    }
+                    if !stream.skip((next_seg_len - 2) as u64) {
+                        return ValidationOutcome::more(spec);
+                    }
+                    if next != 0xDA {
+                        break;
+                    }
+                } else {
+                    let adv = slice.len() as u64;
+                    stream.advance_in_slice(adv);
                 }
-                pos += 1;
-            }
-            if pos + 1 >= data.len() {
-                return ValidationOutcome::more(spec);
             }
         }
     }
@@ -267,30 +450,50 @@ fn validate_jpeg(data: &[u8], spec: FormatSpec) -> ValidationOutcome {
     ValidationOutcome::more(spec)
 }
 
-fn validate_gif(data: &[u8], spec: FormatSpec) -> ValidationOutcome {
-    if data.len() < 14 || (!data.starts_with(b"GIF87a") && !data.starts_with(b"GIF89a")) {
+fn validate_gif_stream(
+    reader: &dyn ReadAt,
+    start_offset: u64,
+    initial: &[u8],
+    avail: u64,
+    spec: FormatSpec,
+) -> ValidationOutcome {
+    if initial.len() < 14 || (!initial.starts_with(b"GIF87a") && !initial.starts_with(b"GIF89a")) {
         return ValidationOutcome::invalid(spec);
     }
-    let w = u16::from_le_bytes([data[6], data[7]]);
-    let h = u16::from_le_bytes([data[8], data[9]]);
+    let w = u16::from_le_bytes([initial[6], initial[7]]);
+    let h = u16::from_le_bytes([initial[8], initial[9]]);
     if w == 0 || h == 0 {
         return ValidationOutcome::invalid(spec);
     }
-    let packed = data[10];
-    let mut pos = 13usize;
-    if (packed & 0x80) != 0 {
-        let gct_size = 3usize * (1usize << ((packed & 0x07) + 1));
-        pos += gct_size;
-    }
-    if pos >= data.len() {
+    let packed = initial[10];
+    let mut stream = ReadAtCursor::new(reader, start_offset, initial, avail);
+    if !stream.skip(13) {
         return ValidationOutcome::more(spec);
     }
+    if (packed & 0x80) != 0 {
+        let gct_size = 3u64 * (1u64 << ((packed & 0x07) + 1));
+        if !stream.skip(gct_size) {
+            return ValidationOutcome::more(spec);
+        }
+    }
 
-    while pos < data.len() {
-        match data[pos] {
+    let skip_sub_blocks = |s: &mut ReadAtCursor<'_>| -> bool {
+        while let Some(sub_len) = s.read_byte() {
+            if sub_len == 0 {
+                return true;
+            }
+            if !s.skip(u64::from(sub_len)) {
+                return false;
+            }
+        }
+        false
+    };
+
+    while let Some(tag) = stream.read_byte() {
+        match tag {
             0x3B => {
                 return ValidationOutcome {
-                    end: CandidateEnd::Complete((pos + 1) as u64),
+                    end: CandidateEnd::Complete(stream.pos()),
                     level: ValidationLevel::Validated,
                     extension: spec.extension,
                     kind: spec.name,
@@ -298,41 +501,24 @@ fn validate_gif(data: &[u8], spec: FormatSpec) -> ValidationOutcome {
                 };
             }
             0x21 => {
-                // Extension block: skip sub-blocks until 0-length terminator.
-                if pos + 2 >= data.len() {
+                if stream.read_byte().is_none() || !skip_sub_blocks(&mut stream) {
                     return ValidationOutcome::more(spec);
-                }
-                pos += 2;
-                while pos < data.len() {
-                    let sub_len = usize::from(data[pos]);
-                    pos += 1;
-                    if sub_len == 0 {
-                        break;
-                    }
-                    pos += sub_len;
                 }
             }
             0x2C => {
-                // Image descriptor: 10 bytes + optional LCT + LZW min code + sub-blocks.
-                if pos + 11 >= data.len() {
+                let mut desc = [0u8; 9];
+                if !stream.read_exact_bytes(&mut desc) {
                     return ValidationOutcome::more(spec);
                 }
-                let lct_packed = data[pos + 9];
-                pos += 10;
+                let lct_packed = desc[8];
                 if (lct_packed & 0x80) != 0 {
-                    pos += 3usize * (1usize << ((lct_packed & 0x07) + 1));
-                }
-                if pos >= data.len() {
-                    return ValidationOutcome::more(spec);
-                }
-                pos += 1; // LZW minimum code size
-                while pos < data.len() {
-                    let sub_len = usize::from(data[pos]);
-                    pos += 1;
-                    if sub_len == 0 {
-                        break;
+                    let lct_size = 3u64 * (1u64 << ((lct_packed & 0x07) + 1));
+                    if !stream.skip(lct_size) {
+                        return ValidationOutcome::more(spec);
                     }
-                    pos += sub_len;
+                }
+                if stream.read_byte().is_none() || !skip_sub_blocks(&mut stream) {
+                    return ValidationOutcome::more(spec);
                 }
             }
             _ => return ValidationOutcome::invalid(spec),
@@ -436,8 +622,8 @@ fn validate_bmp(data: &[u8], avail: u64, spec: FormatSpec) -> ValidationOutcome 
         return ValidationOutcome::invalid(spec);
     }
     let width = i32::from_le_bytes([data[18], data[19], data[20], data[21]]);
-    let height = i32::from_le_bytes([data[22], data[23], data[24], data[25]]).abs();
-    if width <= 0 || height <= 0 || width > 32768 || height > 32768 {
+    let height = i32::from_le_bytes([data[22], data[23], data[24], data[25]]).unsigned_abs();
+    if width <= 0 || height == 0 || width > 32768 || height > 32768 {
         return ValidationOutcome::invalid(spec);
     }
 
@@ -583,8 +769,8 @@ fn is_known_bmff_box(b: &[u8]) -> bool {
 }
 
 fn validate_tiff_raw(
-    _reader: &dyn ReadAt,
-    _start_offset: u64,
+    reader: &dyn ReadAt,
+    start_offset: u64,
     data: &[u8],
     avail: u64,
     spec: FormatSpec,
@@ -630,7 +816,66 @@ fn validate_tiff_raw(
     let mut is_dng = false;
     let mut strip_offsets: Vec<u64> = Vec::new();
     let mut strip_counts: Vec<u64> = Vec::new();
+    let mut tile_offsets: Vec<u64> = Vec::new();
+    let mut tile_counts: Vec<u64> = Vec::new();
     let mut make_hint: Option<&'static str> = None;
+
+    let read_tiff_u64_values = |typ: u16, count: u64, eoff: usize, val_or_off: u32| -> Vec<u64> {
+        let elem_size = match typ {
+            1 => 1usize,
+            3 => 2usize,
+            4 => 4usize,
+            _ => return Vec::new(),
+        };
+        let Ok(cnt) = usize::try_from(count) else {
+            return Vec::new();
+        };
+        if cnt == 0 || cnt > 262_144 {
+            return Vec::new();
+        }
+        let Some(byte_len) = cnt.checked_mul(elem_size) else {
+            return Vec::new();
+        };
+
+        let mut owned = Vec::new();
+        let raw: &[u8] = if byte_len <= 4 {
+            &data[eoff + 8..eoff + 8 + byte_len]
+        } else {
+            let arr_off = u64::from(val_or_off);
+            if arr_off.saturating_add(byte_len as u64) > avail {
+                return Vec::new();
+            }
+            if let Ok(off_usize) = usize::try_from(arr_off)
+                && off_usize
+                    .checked_add(byte_len)
+                    .is_some_and(|e| e <= data.len())
+            {
+                &data[off_usize..off_usize + byte_len]
+            } else {
+                owned.resize(byte_len, 0);
+                let got = reader
+                    .read_exact_or_eof(start_offset.saturating_add(arr_off), &mut owned)
+                    .unwrap_or(0);
+                if got < byte_len {
+                    return Vec::new();
+                }
+                &owned
+            }
+        };
+
+        let mut vals = Vec::with_capacity(cnt);
+        for idx in 0..cnt {
+            let pos = idx * elem_size;
+            let v = match elem_size {
+                1 => u64::from(raw[pos]),
+                2 => u64::from(read_u16(raw, pos)),
+                4 => u64::from(read_u32(raw, pos)),
+                _ => 0,
+            };
+            vals.push(v);
+        }
+        vals
+    };
 
     for i in 0..entry_count {
         let eoff = ifd0_off + 2 + i * 12;
@@ -656,10 +901,12 @@ fn validate_tiff_raw(
             if ext_end <= avail {
                 max_end = max_end.max(ext_end);
             }
-            if tag == 0x010F && (val_or_off as usize) + (count as usize) <= data.len() {
-                let make = String::from_utf8_lossy(
-                    &data[val_or_off as usize..(val_or_off as usize + count as usize)],
-                );
+            if tag == 0x010F
+                && count <= 256
+                && let Some(end) = (val_or_off as usize).checked_add(count as usize)
+                && end <= data.len()
+            {
+                let make = String::from_utf8_lossy(&data[val_or_off as usize..end]);
                 let upper = make.to_ascii_uppercase();
                 if upper.contains("NIKON") {
                     make_hint = Some("nef");
@@ -671,16 +918,20 @@ fn validate_tiff_raw(
             }
         }
 
-        if tag == 0x0111 || tag == 0x0144 {
-            if byte_len <= 4 {
-                strip_offsets.push(u64::from(val_or_off));
-            }
-        } else if (tag == 0x0117 || tag == 0x0145) && byte_len <= 4 {
-            strip_counts.push(u64::from(val_or_off));
+        match tag {
+            0x0111 => strip_offsets.extend(read_tiff_u64_values(typ, count, eoff, val_or_off)),
+            0x0117 => strip_counts.extend(read_tiff_u64_values(typ, count, eoff, val_or_off)),
+            0x0144 => tile_offsets.extend(read_tiff_u64_values(typ, count, eoff, val_or_off)),
+            0x0145 => tile_counts.extend(read_tiff_u64_values(typ, count, eoff, val_or_off)),
+            _ => {}
         }
     }
 
-    for (off, len) in strip_offsets.iter().zip(strip_counts.iter()) {
+    for (off, len) in strip_offsets
+        .iter()
+        .zip(strip_counts.iter())
+        .chain(tile_offsets.iter().zip(tile_counts.iter()))
+    {
         let end = off.saturating_add(*len);
         if end <= avail {
             max_end = max_end.max(end);
@@ -716,37 +967,95 @@ fn validate_tiff_raw(
     }
 }
 
-fn validate_pdf(data: &[u8], spec: FormatSpec) -> ValidationOutcome {
-    if !data.starts_with(b"%PDF-1.") && !data.starts_with(b"%PDF-2.") {
+fn validate_pdf_stream(
+    reader: &dyn ReadAt,
+    start_offset: u64,
+    initial: &[u8],
+    avail: u64,
+    spec: FormatSpec,
+) -> ValidationOutcome {
+    if !initial.starts_with(b"%PDF-1.") && !initial.starts_with(b"%PDF-2.") {
         return ValidationOutcome::invalid(spec);
     }
-    // Find last `%%EOF` in bounded window before another distinct file header or end.
+
+    const CHUNK_SIZE: usize = 1024 * 1024;
+    const OVERLAP: usize = 32;
+    const INITIAL_EOF_SEARCH_CAP: u64 = 8 * 1024 * 1024;
     let needle = b"%%EOF";
-    let mut last_eof: Option<usize> = None;
-    let mut i = 8usize;
-    while i + needle.len() <= data.len() {
-        if &data[i..i + needle.len()] == needle {
-            let mut end = i + needle.len();
-            if data.get(end) == Some(&b'\r') {
-                end += 1;
-            }
-            if data.get(end) == Some(&b'\n') {
-                end += 1;
-            }
-            last_eof = Some(end);
-            // Stop after `%%EOF` if followed by non-PDF zero padding or next signature.
-            if let Some(rest) = data.get(end..end + 16)
-                && (rest.iter().all(|&b| b == 0) || rest.starts_with(b"%PDF-"))
-            {
+
+    let mut last_eof: Option<u64> = None;
+    let mut chunk_start = 0u64;
+    let mut buf = Vec::new();
+
+    while chunk_start < avail {
+        let step =
+            usize::try_from((avail - chunk_start).min(CHUNK_SIZE as u64)).unwrap_or(CHUNK_SIZE);
+        let slice: &[u8] = if chunk_start == 0 && initial.len() >= step {
+            &initial[..step]
+        } else {
+            buf.resize(step, 0);
+            let got = reader
+                .read_exact_or_eof(start_offset.saturating_add(chunk_start), &mut buf)
+                .unwrap_or(0);
+            if got == 0 {
                 break;
             }
+            &buf[..got]
+        };
+
+        let mut i = if chunk_start == 0 { 8usize } else { 0usize };
+        while i + needle.len() <= slice.len() {
+            if &slice[i..i + needle.len()] == needle {
+                let mut end = i + needle.len();
+                if slice.get(end) == Some(&b'\r') {
+                    end += 1;
+                }
+                if slice.get(end) == Some(&b'\n') {
+                    end += 1;
+                }
+                let abs_end = chunk_start.saturating_add(end as u64);
+                last_eof = Some(abs_end);
+
+                // Stop after `%%EOF` if followed by non-PDF zero padding or next signature.
+                if let Some(rest) = slice.get(end..end + 16)
+                    && (rest.iter().all(|&b| b == 0) || rest.starts_with(b"%PDF-"))
+                {
+                    return ValidationOutcome {
+                        end: CandidateEnd::Complete(abs_end),
+                        level: ValidationLevel::Validated,
+                        extension: spec.extension,
+                        kind: spec.name,
+                        category: spec.category,
+                    };
+                }
+            }
+            i += 1;
         }
-        i += 1;
+
+        let chunk_end = chunk_start.saturating_add(slice.len() as u64);
+        // If we already found `%%EOF` within the initial 8 MiB window (or in the current chunk
+        // beyond 8 MiB), don't scan unbounded trailing disk sectors after a finished PDF.
+        if let Some(end) = last_eof
+            && chunk_end >= INITIAL_EOF_SEARCH_CAP
+        {
+            return ValidationOutcome {
+                end: CandidateEnd::Complete(end),
+                level: ValidationLevel::Validated,
+                extension: spec.extension,
+                kind: spec.name,
+                category: spec.category,
+            };
+        }
+
+        if chunk_end >= avail || slice.len() <= OVERLAP {
+            break;
+        }
+        chunk_start = chunk_end - OVERLAP as u64;
     }
 
     if let Some(end) = last_eof {
         ValidationOutcome {
-            end: CandidateEnd::Complete(end as u64),
+            end: CandidateEnd::Complete(end),
             level: ValidationLevel::Validated,
             extension: spec.extension,
             kind: spec.name,
@@ -825,46 +1134,77 @@ fn validate_zip(
     ValidationOutcome::invalid(spec)
 }
 
-fn validate_gzip(data: &[u8], spec: FormatSpec) -> ValidationOutcome {
-    if data.len() < 18 || data[0] != 0x1F || data[1] != 0x8B || data[2] != 0x08 {
+fn validate_gzip_stream(
+    reader: &dyn ReadAt,
+    start_offset: u64,
+    initial: &[u8],
+    avail: u64,
+    spec: FormatSpec,
+) -> ValidationOutcome {
+    if initial.len() < 18 || initial[0] != 0x1F || initial[1] != 0x8B || initial[2] != 0x08 {
         return ValidationOutcome::invalid(spec);
     }
-    let flags = data[3];
+    let flags = initial[3];
     if (flags & 0xE0) != 0 {
         return ValidationOutcome::invalid(spec);
     }
 
-    let mut pos = 10usize;
+    let mut stream = ReadAtCursor::new(reader, start_offset, initial, avail);
+    if !stream.skip(10) {
+        return ValidationOutcome::more(spec);
+    }
     if (flags & 0x04) != 0 {
-        if pos + 2 > data.len() {
+        let mut xlen_b = [0u8; 2];
+        if !stream.read_exact_bytes(&mut xlen_b) {
             return ValidationOutcome::more(spec);
         }
-        let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
-        pos += 2 + xlen;
+        let xlen = u16::from_le_bytes(xlen_b) as u64;
+        if !stream.skip(xlen) {
+            return ValidationOutcome::more(spec);
+        }
     }
     if (flags & 0x08) != 0 {
-        while pos < data.len() && data[pos] != 0 {
-            pos += 1;
+        loop {
+            match stream.read_byte() {
+                Some(0) => break,
+                Some(_) => {}
+                None => return ValidationOutcome::more(spec),
+            }
         }
-        pos += 1;
     }
     if (flags & 0x10) != 0 {
-        while pos < data.len() && data[pos] != 0 {
-            pos += 1;
+        loop {
+            match stream.read_byte() {
+                Some(0) => break,
+                Some(_) => {}
+                None => return ValidationOutcome::more(spec),
+            }
         }
-        pos += 1;
     }
-    if (flags & 0x02) != 0 {
-        pos += 2;
-    }
-    if pos >= data.len() {
+    if (flags & 0x02) != 0 && !stream.skip(2) {
         return ValidationOutcome::more(spec);
     }
 
-    // Decompress raw DEFLATE stream bounded to 64 MiB output to find exact stream end and check CRC32/ISIZE.
-    let mut decoder = DeflateDecoder::new(&data[pos..]);
+    let deflate_start = stream.pos();
+    if deflate_start >= avail {
+        return ValidationOutcome::more(spec);
+    }
+
+    // Stream DEFLATE directly from `reader` so >8 MiB gzip files validate in O(1) memory.
+    let io_reader = BufReader::with_capacity(
+        64 * 1024,
+        ReadAtIoReader {
+            reader,
+            cur: start_offset.saturating_add(deflate_start),
+            end: start_offset.saturating_add(avail),
+        },
+    );
+    let mut decoder = DeflateDecoder::new(io_reader);
     let mut hasher = crc32fast::Hasher::new();
     let mut out_total: u64 = 0;
+    let out_cap: u64 = avail
+        .saturating_mul(8)
+        .clamp(256 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
     let mut scratch = [0u8; 8192];
     loop {
         match decoder.read(&mut scratch) {
@@ -872,7 +1212,7 @@ fn validate_gzip(data: &[u8], spec: FormatSpec) -> ValidationOutcome {
             Ok(n) => {
                 hasher.update(&scratch[..n]);
                 out_total = out_total.saturating_add(n as u64);
-                if out_total > 64 * 1024 * 1024 {
+                if out_total > out_cap {
                     return ValidationOutcome::invalid(spec);
                 }
             }
@@ -880,24 +1220,24 @@ fn validate_gzip(data: &[u8], spec: FormatSpec) -> ValidationOutcome {
         }
     }
 
-    let consumed = usize::try_from(decoder.total_in()).unwrap_or(0);
-    let trailer_pos = pos.saturating_add(consumed);
-    if trailer_pos + 8 > data.len() {
+    let consumed = decoder.total_in();
+    let Some(trailer_pos) = deflate_start.checked_add(consumed) else {
         return ValidationOutcome::invalid(spec);
+    };
+    if trailer_pos.saturating_add(8) > avail {
+        return ValidationOutcome::more(spec);
     }
 
-    let expected_crc = u32::from_le_bytes([
-        data[trailer_pos],
-        data[trailer_pos + 1],
-        data[trailer_pos + 2],
-        data[trailer_pos + 3],
-    ]);
-    let expected_isize = u32::from_le_bytes([
-        data[trailer_pos + 4],
-        data[trailer_pos + 5],
-        data[trailer_pos + 6],
-        data[trailer_pos + 7],
-    ]);
+    let mut trailer = [0u8; 8];
+    let got = reader
+        .read_exact_or_eof(start_offset.saturating_add(trailer_pos), &mut trailer)
+        .unwrap_or(0);
+    if got < 8 {
+        return ValidationOutcome::more(spec);
+    }
+
+    let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+    let expected_isize = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
     let actual_crc = hasher.finalize();
     let actual_isize = (out_total & 0xFFFF_FFFF) as u32;
 
@@ -906,7 +1246,7 @@ fn validate_gzip(data: &[u8], spec: FormatSpec) -> ValidationOutcome {
     }
 
     ValidationOutcome {
-        end: CandidateEnd::Complete((trailer_pos + 8) as u64),
+        end: CandidateEnd::Complete(trailer_pos + 8),
         level: ValidationLevel::Validated,
         extension: spec.extension,
         kind: spec.name,
@@ -1097,39 +1437,71 @@ fn parse_ebml_vint(bytes: &[u8]) -> Option<(u64, usize)> {
     Some((val, len))
 }
 
-fn validate_ogg(data: &[u8], spec: FormatSpec) -> ValidationOutcome {
-    if data.len() < 28 || &data[0..4] != b"OggS" || data[4] != 0 {
+fn validate_ogg_stream(
+    reader: &dyn ReadAt,
+    start_offset: u64,
+    initial: &[u8],
+    avail: u64,
+    spec: FormatSpec,
+) -> ValidationOutcome {
+    if initial.len() < 28 || &initial[0..4] != b"OggS" || initial[4] != 0 {
         return ValidationOutcome::invalid(spec);
     }
 
-    let mut pos = 0usize;
+    let mut pos = 0u64;
     let mut pages = 0usize;
-    while pos + 27 <= data.len() {
-        if &data[pos..pos + 4] != b"OggS" || data[pos + 4] != 0 {
+    let mut page_buf = Vec::with_capacity(65_536);
+
+    while pos.saturating_add(27) <= avail {
+        let mut hdr = [0u8; 27];
+        let got_hdr = reader
+            .read_exact_or_eof(start_offset.saturating_add(pos), &mut hdr)
+            .unwrap_or(0);
+        if got_hdr < 27 || &hdr[0..4] != b"OggS" || hdr[4] != 0 {
             break;
         }
-        let seg_count = usize::from(data[pos + 26]);
+        let seg_count = usize::from(hdr[26]);
         let hdr_len = 27 + seg_count;
-        if pos + hdr_len > data.len() {
-            break;
-        }
-        let payload_len: usize = data[pos + 27..pos + hdr_len]
-            .iter()
-            .map(|&b| usize::from(b))
-            .sum();
-        let page_end = pos + hdr_len + payload_len;
-        if page_end > data.len() {
+        if pos.saturating_add(hdr_len as u64) > avail {
             break;
         }
 
+        page_buf.resize(hdr_len, 0);
+        page_buf[..27].copy_from_slice(&hdr);
+        if seg_count > 0 {
+            let got_seg = reader
+                .read_exact_or_eof(start_offset.saturating_add(pos + 27), &mut page_buf[27..])
+                .unwrap_or(0);
+            if got_seg < seg_count {
+                break;
+            }
+        }
+        let payload_len: usize = page_buf[27..hdr_len].iter().map(|&b| usize::from(b)).sum();
+        let page_len = hdr_len + payload_len;
+        let Some(page_end) = pos.checked_add(page_len as u64) else {
+            break;
+        };
+        if page_end > avail {
+            break;
+        }
+
+        page_buf.resize(page_len, 0);
+        if payload_len > 0 {
+            let got_payload = reader
+                .read_exact_or_eof(
+                    start_offset.saturating_add(pos + hdr_len as u64),
+                    &mut page_buf[hdr_len..],
+                )
+                .unwrap_or(0);
+            if got_payload < payload_len {
+                break;
+            }
+        }
+
         // Verify Ogg unreflected CRC32 (bytes 22..26 zeroed).
-        let expected_crc = u32::from_le_bytes([
-            data[pos + 22],
-            data[pos + 23],
-            data[pos + 24],
-            data[pos + 25],
-        ]);
-        let actual_crc = ogg_crc32(&data[pos..page_end], 22);
+        let expected_crc =
+            u32::from_le_bytes([page_buf[22], page_buf[23], page_buf[24], page_buf[25]]);
+        let actual_crc = ogg_crc32(&page_buf, 22);
         if actual_crc != expected_crc {
             if pages == 0 {
                 return ValidationOutcome::invalid(spec);
@@ -1137,12 +1509,12 @@ fn validate_ogg(data: &[u8], spec: FormatSpec) -> ValidationOutcome {
             break;
         }
         pages += 1;
-        let header_type = data[pos + 5];
+        let header_type = page_buf[5];
         pos = page_end;
         // EOS flag = 0x04
         if (header_type & 0x04) != 0 {
             return ValidationOutcome {
-                end: CandidateEnd::Complete(pos as u64),
+                end: CandidateEnd::Complete(pos),
                 level: ValidationLevel::Validated,
                 extension: spec.extension,
                 kind: spec.name,
@@ -1153,7 +1525,7 @@ fn validate_ogg(data: &[u8], spec: FormatSpec) -> ValidationOutcome {
 
     if pages > 0 {
         ValidationOutcome {
-            end: CandidateEnd::Complete(pos as u64),
+            end: CandidateEnd::Complete(pos),
             level: ValidationLevel::Heuristic,
             extension: spec.extension,
             kind: spec.name,

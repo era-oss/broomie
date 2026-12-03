@@ -267,26 +267,27 @@ struct BlockDiscardInfo {
 }
 
 fn unescape_proc_mounts(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
     let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 3 < bytes.len() {
-            let oct = &raw[i + 1..i + 4];
-            if let Ok(val) = u8::from_str_radix(oct, 8) {
-                out.push(val as char);
-                i += 4;
-                continue;
-            }
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'3').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            decoded.push(val);
+            i += 4;
+            continue;
         }
-        if let Some(ch) = raw[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+        decoded.push(bytes[i]);
+        i += 1;
     }
-    out
+    String::from_utf8(decoded)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 fn parse_proc_mounts(proc_mounts: &str) -> Vec<MountEntry> {
@@ -1111,44 +1112,73 @@ fn probe_command_output(
     args: &[&str],
     timeout: Duration,
 ) -> Option<(bool, String, String)> {
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
+    let mut child = cmd.spawn().ok()?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let started = Instant::now();
 
-    std::thread::scope(|scope| {
-        let out_h = scope.spawn(move || read_bounded_pipe(stdout_pipe, MAX_PROBE_OUTPUT_BYTES));
-        let err_h = scope.spawn(move || read_bounded_pipe(stderr_pipe, MAX_PROBE_OUTPUT_BYTES));
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
 
-        let status = loop {
-            if started.elapsed() >= timeout {
-                if let Err(err) = child.kill() {
-                    tracing::debug!(%err, "failed killing timed-out probe process");
-                }
-                if let Err(err) = child.wait() {
-                    tracing::debug!(%err, "failed reaping timed-out probe process");
-                }
+    std::thread::spawn(move || {
+        drop(out_tx.send(read_bounded_pipe(stdout_pipe, MAX_PROBE_OUTPUT_BYTES)));
+    });
+    std::thread::spawn(move || {
+        drop(err_tx.send(read_bounded_pipe(stderr_pipe, MAX_PROBE_OUTPUT_BYTES)));
+    });
+
+    let status = loop {
+        if started.elapsed() >= timeout {
+            terminate_probe_child(&mut child);
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                terminate_probe_child(&mut child);
                 return None;
             }
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(_) => return None,
-            }
-        }?;
+        }
+    };
 
-        let stdout = out_h.join().unwrap_or_default();
-        let stderr = err_h.join().unwrap_or_default();
-        Some((status.success(), stdout, stderr))
-    })
+    let stdout = out_rx
+        .recv_timeout(Duration::from_millis(250))
+        .unwrap_or_default();
+    let stderr = err_rx
+        .recv_timeout(Duration::from_millis(250))
+        .unwrap_or_default();
+    Some((status.success(), stdout, stderr))
+}
+
+fn terminate_probe_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(child.id())
+        && let Err(err) = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+    {
+        tracing::debug!(%err, "killpg on timed-out probe process returned error");
+    }
+    if let Err(err) = child.kill() {
+        tracing::debug!(%err, "failed killing timed-out probe process");
+    }
+    if let Err(err) = child.wait() {
+        tracing::debug!(%err, "failed reaping timed-out probe process");
+    }
 }
 
 fn read_bounded_pipe(pipe: Option<impl Read>, max_bytes: usize) -> String {
@@ -1156,20 +1186,10 @@ fn read_bounded_pipe(pipe: Option<impl Read>, max_bytes: usize) -> String {
         return String::new();
     };
     let mut buf = Vec::new();
-    let mut chunk = [0_u8; 2048];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() < max_bytes {
-                    let keep = (max_bytes - buf.len()).min(n);
-                    buf.extend_from_slice(&chunk[..keep]);
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
+    if let Err(err) = reader.by_ref().take(max_bytes as u64).read_to_end(&mut buf) {
+        tracing::debug!(%err, "failed reading bounded probe pipe");
     }
+    drop(std::io::copy(&mut reader, &mut std::io::sink()));
     String::from_utf8_lossy(&buf).into_owned()
 }
 

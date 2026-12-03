@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 chrono = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["functions"] }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

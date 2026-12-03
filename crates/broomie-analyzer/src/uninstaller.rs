@@ -1605,17 +1605,26 @@ fn contains_token_with_boundaries(haystack_lower: &str, needle_lower: &str) -> b
     if needle_lower.is_empty() {
         return false;
     }
-    let bytes = haystack_lower.as_bytes();
     let mut offset = 0;
     while let Some(pos) = haystack_lower[offset..].find(needle_lower) {
         let start = offset + pos;
         let end = start + needle_lower.len();
-        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        let before_ok = haystack_lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = haystack_lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
         if before_ok && after_ok {
             return true;
         }
-        offset = start + 1;
+        let step = haystack_lower[start..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        offset = start + step;
     }
     false
 }

@@ -1241,3 +1241,122 @@ fn daemon_background_job_allowlist_covers_recovery_commands() {
         );
     }
 }
+
+#[tokio::test]
+async fn recovery_scan_cancel_preserves_candidate_count_and_resume_adds_new_without_duplicates()
+-> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    let paths = StandardPaths::for_home(home);
+
+    let png_bytes = build_test_png_bytes()?;
+    let mut disk = build_synthetic_ntfs_with_png(b"Initial resident payload", &png_bytes);
+    let img_path = tmp.path().join("resumable.img");
+    std::fs::write(&img_path, &disk)?;
+
+    let db = StorageDb::open(&paths.broomie_telemetry_db())?;
+    let backend = RealCoreBackend::with_context(
+        test_profile(),
+        paths.clone(),
+        BroomieConfig::default(),
+        Some(db),
+    )?;
+
+    // 1. Run an initial scan and persist its session + candidates.
+    let evs1 = dispatch(
+        &backend,
+        CoreCommand::StartRecoveryScan {
+            source_path: img_path.clone(),
+            mode: ScanMode::UnusedOnly,
+            categories: Vec::new(),
+            resume_session_id: None,
+        },
+    )
+    .await?;
+    let (session_id, initial_summary) = evs1
+        .iter()
+        .find_map(|ev| match ev {
+            CoreEvent::RecoveryScanCompleted {
+                session_id,
+                summary,
+                ..
+            } => Some((session_id.clone(), summary.clone())),
+            _ => None,
+        })
+        .ok_or("missing RecoveryScanCompleted on initial scan")?;
+    let initial_count = initial_summary.candidates.len() as u64;
+    assert!(initial_count >= 2);
+
+    // Simulate a paused session with persisted candidates & offset > 0.
+    let db_check = StorageDb::open(&paths.broomie_telemetry_db())?;
+    db_check.update_recovery_session_status(
+        &session_id,
+        "Paused",
+        Some(32_768),
+        Utc::now().timestamp_millis(),
+    )?;
+    let paused_rec = db_check
+        .get_recovery_session(&session_id)?
+        .ok_or("missing paused session")?;
+    assert_eq!(paused_rec.status, "Paused");
+    assert_eq!(paused_rec.candidate_count, initial_count);
+    assert_eq!(paused_rec.last_scanned_offset, 32_768);
+
+    // 2. Append a second carved PNG into unallocated cluster 16 (offset 65536) before resuming.
+    let extra_off = 16 * 4096usize;
+    disk[extra_off..extra_off + png_bytes.len()].copy_from_slice(&png_bytes);
+    std::fs::write(&img_path, &disk)?;
+
+    // 3. Resume the paused session -> existing candidates preserved (no wipe/duplication),
+    //    new candidate at cluster 16 added cleanly!
+    let evs2 = dispatch(
+        &backend,
+        CoreCommand::StartRecoveryScan {
+            source_path: img_path.clone(),
+            mode: ScanMode::UnusedOnly,
+            categories: Vec::new(),
+            resume_session_id: Some(session_id.clone()),
+        },
+    )
+    .await?;
+    let resumed_summary = evs2
+        .iter()
+        .find_map(|ev| match ev {
+            CoreEvent::RecoveryScanCompleted { summary, .. } => Some(summary.clone()),
+            _ => None,
+        })
+        .ok_or("missing RecoveryScanCompleted on resumed scan")?;
+    assert_eq!(resumed_summary.candidates.len() as u64, initial_count + 1);
+
+    let after_resume = db_check
+        .get_recovery_session(&session_id)?
+        .ok_or("missing resumed session")?;
+    assert_eq!(after_resume.status, "Completed");
+    assert_eq!(after_resume.candidate_count, initial_count + 1);
+    assert!(after_resume.last_scanned_offset >= 32_768);
+
+    // 4. Verify cancelling a scan with a full/small event channel stops promptly and never clobbers candidate_count.
+    let (small_tx, _small_rx) = mpsc::channel(1);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let cancel_res = backend
+        .execute(
+            CoreCommand::StartRecoveryScan {
+                source_path: img_path,
+                mode: ScanMode::UnusedOnly,
+                categories: Vec::new(),
+                resume_session_id: Some(session_id.clone()),
+            },
+            small_tx,
+            cancel,
+        )
+        .await;
+    assert!(matches!(cancel_res, Err(BroomieError::Cancelled)));
+    let after_cancel = db_check
+        .get_recovery_session(&session_id)?
+        .ok_or("missing session after cancel")?;
+    assert_eq!(after_cancel.candidate_count, initial_count + 1);
+
+    Ok(())
+}

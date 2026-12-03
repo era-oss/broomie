@@ -3,12 +3,12 @@ use rusqlite::{Connection, OptionalExtension, Statement, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
-use crate::is_missing_table_error;
+use crate::{is_missing_column_error, is_missing_table_error};
 
 const UPSERT_MEDIA_HASH_SQL: &str = "INSERT INTO media_hashes (
         path, mtime_secs, size_bytes, kind, dhash, audio_key,
-        width, height, bitrate, duration_ms, updated_at_ms
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        width, height, bitrate, duration_ms, updated_at_ms, is_lossless
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
     ON CONFLICT(path) DO UPDATE SET
         mtime_secs    = excluded.mtime_secs,
         size_bytes    = excluded.size_bytes,
@@ -19,7 +19,8 @@ const UPSERT_MEDIA_HASH_SQL: &str = "INSERT INTO media_hashes (
         height        = excluded.height,
         bitrate       = excluded.bitrate,
         duration_ms   = excluded.duration_ms,
-        updated_at_ms = excluded.updated_at_ms";
+        updated_at_ms = excluded.updated_at_ms,
+        is_lossless   = excluded.is_lossless";
 
 /// Cached perceptual hash or audio fingerprint metadata for a media file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +47,9 @@ pub struct MediaHashRecord {
     pub duration_ms: Option<u64>,
     /// UTC timestamp when this cache entry was last updated.
     pub updated_at: DateTime<Utc>,
+    /// Whether this media item uses a lossless format/codec.
+    #[serde(default)]
+    pub is_lossless: bool,
 }
 
 pub(crate) fn select_media_hash(
@@ -55,14 +59,27 @@ pub(crate) fn select_media_hash(
     size_bytes: u64,
 ) -> Result<Option<MediaHashRecord>, StorageError> {
     let size_i64 = i64::try_from(size_bytes).unwrap_or(i64::MAX);
-    let mut stmt = match conn.prepare(
+    let (mut stmt, has_lossless_col) = match conn.prepare_cached(
         "SELECT path, mtime_secs, size_bytes, kind, dhash, audio_key,
-                width, height, bitrate, duration_ms, updated_at_ms
+                width, height, bitrate, duration_ms, updated_at_ms, is_lossless
          FROM media_hashes
          WHERE path = ?1 AND mtime_secs = ?2 AND size_bytes = ?3",
     ) {
-        Ok(stmt) => stmt,
+        Ok(stmt) => (stmt, true),
         Err(err) if is_missing_table_error(&err) => return Ok(None),
+        Err(err) if is_missing_column_error(&err) => {
+            let legacy = match conn.prepare_cached(
+                "SELECT path, mtime_secs, size_bytes, kind, dhash, audio_key,
+                        width, height, bitrate, duration_ms, updated_at_ms
+                 FROM media_hashes
+                 WHERE path = ?1 AND mtime_secs = ?2 AND size_bytes = ?3",
+            ) {
+                Ok(stmt) => stmt,
+                Err(e) if is_missing_table_error(&e) => return Ok(None),
+                Err(e) => return Err(StorageError::Sqlite(e)),
+            };
+            (legacy, false)
+        }
         Err(err) => return Err(StorageError::Sqlite(err)),
     };
 
@@ -79,6 +96,11 @@ pub(crate) fn select_media_hash(
             let bitrate_i64: Option<i64> = row.get(8)?;
             let duration_i64: Option<i64> = row.get(9)?;
             let updated_at_ms: i64 = row.get(10)?;
+            let is_lossless = if has_lossless_col {
+                row.get::<_, i64>(11)? != 0
+            } else {
+                false
+            };
 
             Ok(MediaHashRecord {
                 path,
@@ -93,6 +115,7 @@ pub(crate) fn select_media_hash(
                 duration_ms: duration_i64.and_then(|v| u64::try_from(v).ok()),
                 updated_at: DateTime::from_timestamp_millis(updated_at_ms)
                     .unwrap_or(DateTime::UNIX_EPOCH),
+                is_lossless,
             })
         })
         .optional()?;
@@ -104,7 +127,7 @@ pub(crate) fn upsert_media_hash(
     conn: &Connection,
     record: &MediaHashRecord,
 ) -> Result<(), StorageError> {
-    let mut stmt = conn.prepare(UPSERT_MEDIA_HASH_SQL)?;
+    let mut stmt = conn.prepare_cached(UPSERT_MEDIA_HASH_SQL)?;
     execute_upsert(&mut stmt, record)
 }
 
@@ -117,7 +140,7 @@ pub(crate) fn upsert_media_hashes_batch(
     }
     let tx = conn.transaction()?;
     {
-        let mut stmt = tx.prepare(UPSERT_MEDIA_HASH_SQL)?;
+        let mut stmt = tx.prepare_cached(UPSERT_MEDIA_HASH_SQL)?;
         for record in records {
             execute_upsert(&mut stmt, record)?;
         }
@@ -148,6 +171,7 @@ fn execute_upsert(stmt: &mut Statement<'_>, record: &MediaHashRecord) -> Result<
         .duration_ms
         .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
     let updated_at_ms = record.updated_at.timestamp_millis();
+    let is_lossless_i64 = i64::from(record.is_lossless);
 
     stmt.execute(params![
         record.path,
@@ -161,6 +185,7 @@ fn execute_upsert(stmt: &mut Statement<'_>, record: &MediaHashRecord) -> Result<
         bitrate_i64,
         duration_i64,
         updated_at_ms,
+        is_lossless_i64,
     ])?;
     Ok(())
 }

@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{SentinelArgs, SentinelSubcommand};
-use crate::commands::run_command;
+use crate::commands::{CtrlCGuard, run_command};
 use crate::output::{format_bytes, truncate, write_json, write_json_line};
 
 /// Dispatches `broomie sentinel <run|status|events|install|uninstall>`.
@@ -139,14 +139,7 @@ pub(crate) async fn run_sentinel_daemon_with_paths(
         })
     });
 
-    if listen_ctrl_c {
-        let ctrl_c_cancel = cancel.clone();
-        tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                ctrl_c_cancel.cancel();
-            }
-        });
-    }
+    let _ctrl_c = listen_ctrl_c.then(|| CtrlCGuard::spawn(&cancel));
 
     while let Some(item) = rx.recv().await {
         match item {

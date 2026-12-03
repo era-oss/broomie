@@ -739,3 +739,50 @@ fn media_dedupe_avoids_empty_artist_false_collisions_and_matches_album_title() {
     assert!(paths.contains(&&alpha_a));
     assert!(paths.contains(&&alpha_b));
 }
+
+#[test]
+fn hygiene_deep_ignores_marker_files_json_mentioning_pdf_and_compatible_extensions() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    // Empty marker files & tiny placeholder marker files must never be flagged.
+    write_bytes(&root.join(".gitkeep"), b"");
+    write_bytes(&root.join("pkg/__init__.py"), b"");
+    write_bytes(&root.join("pkg/py.typed"), b"\n");
+
+    // Non-PDF JSON/text/code files mentioning `%PDF-` in body must NOT be flagged as broken PDFs.
+    write_bytes(
+        &root.join("fixture.json"),
+        br#"{"magic":"%PDF-1.7","ok":true}"#,
+    );
+    write_bytes(
+        &root.join("notes.txt"),
+        b"PDF header starts with %PDF-1.4\n",
+    );
+
+    // Adobe Illustrator .ai (PDF-backed) and backup/versioned filenames (.bak, .1) must not trigger false bad_extensions.
+    let valid_pdf = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n";
+    write_bytes(&root.join("artwork.ai"), valid_pdf);
+    write_bytes(&root.join("artwork.pdf.bak"), valid_pdf);
+
+    let img = make_test_image(16, 16, false);
+    let valid_png = encode_image_bytes(&img, ImageFormat::Png);
+    write_bytes(&root.join("snapshot.png.1"), &valid_png);
+
+    // Valid symlink to a file must not break or produce false positives.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("fixture.json"), root.join("link.json")).unwrap();
+
+    let cancel = CancellationToken::new();
+    let report = find_broken_and_mismatched_files(root, true, &cancel).unwrap();
+    assert!(
+        report.broken_files.is_empty(),
+        "unexpected broken files: {:?}",
+        report.broken_files
+    );
+    assert!(
+        report.bad_extensions.is_empty(),
+        "unexpected bad extensions: {:?}",
+        report.bad_extensions
+    );
+}

@@ -321,8 +321,9 @@ fn is_cancelled_error(err: &BroomieError) -> bool {
     )
 }
 
-fn is_mutating_command(cmd: &CoreCommand) -> bool {
-    !is_background_job_allowed(cmd)
+/// Returns `true` if `cmd` mutates disk/system state (requiring graceful shutdown to wait).
+pub fn is_mutating_command(cmd: &CoreCommand) -> bool {
+    matches!(cmd, CoreCommand::CreateDiskImage { .. }) || !is_background_job_allowed(cmd)
 }
 
 fn is_elevated_ipc_rejected(cmd: &CoreCommand) -> bool {
@@ -498,6 +499,8 @@ impl DaemonServer {
             compute_idle_deadline(&state, state.idle_duration);
 
         loop {
+            while clients.try_join_next().is_some() {}
+
             let idle_fut = async {
                 match idle_deadline {
                     Some(dl) => tokio::time::sleep_until(dl).await,
@@ -534,11 +537,19 @@ impl DaemonServer {
                             state.state_notify.notify_waiters();
                             let client_state = Arc::clone(&state);
                             clients.spawn(async move {
-                                if let Err(err) = handle_client_connection(stream, Arc::clone(&client_state)).await {
+                                struct ClientConnectionGuard(Arc<ServerState>);
+                                impl Drop for ClientConnectionGuard {
+                                    fn drop(&mut self) {
+                                        self.0.connected_clients.fetch_sub(1, Ordering::SeqCst);
+                                        self.0.state_notify.notify_waiters();
+                                    }
+                                }
+                                let _conn_guard = ClientConnectionGuard(Arc::clone(&client_state));
+                                if let Err(err) =
+                                    handle_client_connection(stream, client_state).await
+                                {
                                     tracing::debug!(%err, "daemon client session ended");
                                 }
-                                client_state.connected_clients.fetch_sub(1, Ordering::SeqCst);
-                                client_state.state_notify.notify_waiters();
                             });
                         }
                         Err(err) => {
@@ -689,6 +700,8 @@ fn spawn_signal_handlers(shutdown: CancellationToken) -> tokio::task::JoinHandle
     })
 }
 
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn handle_client_connection(
     stream: DaemonStream,
     state: Arc<ServerState>,
@@ -696,8 +709,31 @@ async fn handle_client_connection(
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
-    let Some(first_frame) = read_frame::<_, ClientFrame>(&mut reader).await? else {
-        return Ok(());
+    let first_frame = tokio::select! {
+        biased;
+        _ = state.shutdown.cancelled() => return Ok(()),
+        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame::<_, ClientFrame>(&mut reader)) => {
+            match res {
+                Ok(Ok(Some(frame))) => frame,
+                Ok(Ok(None)) => return Ok(()),
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    drop(
+                        write_frame(
+                            &mut write_half,
+                            &ServerFrame::Error {
+                                req_id: None,
+                                message: "handshake timed out".to_string(),
+                            },
+                        )
+                        .await,
+                    );
+                    return Err(BroomieError::Other(
+                        "daemon client handshake timed out".to_string(),
+                    ));
+                }
+            }
+        }
     };
     let ClientFrame::Hello {
         protocol_version: _,
@@ -1121,6 +1157,17 @@ async fn stream_attached_job(
                     Err(broadcast::error::RecvError::Closed) => {
                         if let Some(latest) = state.jobs.get_info(job_id).await {
                             drop(out_tx.send(ServerFrame::JobDone { req_id, job: latest }).await);
+                        } else {
+                            drop(
+                                out_tx
+                                    .send(ServerFrame::Error {
+                                        req_id: Some(req_id),
+                                        message: format!(
+                                            "background job '{job_id}' was pruned before completion status could be read"
+                                        ),
+                                    })
+                                    .await,
+                            );
                         }
                         return;
                     }

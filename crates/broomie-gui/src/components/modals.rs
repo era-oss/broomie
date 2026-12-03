@@ -3,13 +3,14 @@
 
 use broomie_core::{BackgroundJobState, DeletionMode, Language};
 use broomie_i18n::tr;
-use rune::{El, FieldMenuRequest, PopupEntry, PopupMenuRequest, Tx, col, el, row, text};
+use rune::{
+    El, FieldMenuRequest, PopupEntry, PopupMenuRequest, ScrollSpec, Tx, col, row, spacer, text,
+};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Menu, MenuItem, PopupItem, PopupList,
-    TextInput, glyphs,
+    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Menu, MenuItem, TextInput, glyphs,
 };
 
-use crate::components::inspector::{copyable_command_box, kv_row, status_pill};
+use crate::components::inspector::{copyable_command_box, kv_row, neutral_badge, status_pill};
 use crate::state::{
     CommandPaletteAction, CommandPaletteEntry, GuiAction, GuiSection, GuiState, format_bytes,
     format_deletion_mode, format_runtime_mode_badge,
@@ -426,7 +427,7 @@ fn mount_elevation_modal<S: GuiHost>(
         .build(k, layer);
 }
 
-fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> {
+pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> {
     let nav_cat = tr(lang, "gui.palette.cat_navigation").to_string();
     let act_cat = tr(lang, "gui.palette.cat_actions").to_string();
     let app_cat = tr(lang, "gui.palette.cat_appearance").to_string();
@@ -503,6 +504,21 @@ fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> {
     entries
 }
 
+pub(crate) fn filtered_palette_entries(
+    lang: Language,
+    raw_query: &str,
+) -> Vec<CommandPaletteEntry> {
+    let query = raw_query.trim().to_ascii_lowercase();
+    build_palette_entries(lang)
+        .into_iter()
+        .filter(|e| {
+            query.is_empty()
+                || e.label.to_ascii_lowercase().contains(&query)
+                || e.category.to_ascii_lowercase().contains(&query)
+        })
+        .collect()
+}
+
 fn mount_command_palette<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
@@ -514,15 +530,16 @@ fn mount_command_palette<S: GuiHost>(
         return;
     }
     let k = &theme.kit;
-    let query = state.command_palette.query.trim().to_ascii_lowercase();
-    let entries: Vec<CommandPaletteEntry> = build_palette_entries(lang)
-        .into_iter()
-        .filter(|e| {
-            query.is_empty()
-                || e.label.to_ascii_lowercase().contains(&query)
-                || e.category.to_ascii_lowercase().contains(&query)
-        })
-        .collect();
+    let entries = filtered_palette_entries(lang, &state.command_palette.query);
+    let active_idx = if entries.is_empty() {
+        0
+    } else {
+        state
+            .command_palette
+            .active_index
+            .min(entries.len().saturating_sub(1))
+    };
+    let active_action = entries.get(active_idx).map(|e| e.action.clone());
 
     let search_box = TextInput::new(&state.widgets.palette_edit)
         .placeholder(tr(lang, "gui.palette.placeholder"))
@@ -534,47 +551,22 @@ fn mount_command_palette<S: GuiHost>(
             let q = s.gui().widgets.palette_edit.text.clone();
             dispatch(s, tx, GuiAction::SetCommandPaletteQuery(q));
         })
+        .on_submit(move |s: &mut S, tx: &mut Tx| {
+            if let Some(act) = active_action.clone() {
+                dispatch(s, tx, GuiAction::ExecutePaletteAction(act));
+            }
+        })
         .build(k)
         .key("command-palette-input");
 
-    let mut list_items: Vec<PopupItem> = Vec::with_capacity(entries.len());
-    for e in &entries {
-        let mut item =
-            PopupItem::new(e.id.clone(), e.label.clone()).description(e.category.clone());
-        if let Some(sc) = &e.shortcut {
-            item = item.trailing(text(sc).font(k.ty.small).color(k.c.text_faint));
-        }
-        list_items.push(item);
-    }
-
-    let entries_for_cb = entries.clone();
-    let list_trigger = el().key("command-palette-anchor").w_full().h(1.0);
-    let mut sub_layer = Vec::new();
-    PopupList::<S>::new("command-palette-list", "command-palette-anchor")
-        .open(true)
-        .width(520.0)
-        .max_height(300.0)
-        .items(list_items)
-        .active(
-            (!entries.is_empty()).then_some(
-                state
-                    .command_palette
-                    .active_index
-                    .min(entries.len().saturating_sub(1)),
-            ),
-        )
-        .empty_message(tr(lang, "gui.palette.no_results"))
-        .on_choose(move |s: &mut S, id: &str, tx: &mut Tx| {
-            if let Some(found) = entries_for_cb.iter().find(|e| e.id == id) {
-                dispatch(s, tx, GuiAction::ExecutePaletteAction(found.action.clone()));
-            }
-        })
-        .on_close(|s: &mut S| {
-            s.gui_mut().command_palette.open = false;
-        })
-        .build(k, &mut sub_layer);
-
-    let mut rows_col = col().w_full().gap(4.0).max_h(300.0);
+    let mut rows_col = col()
+        .key("command-palette-list")
+        .w_full()
+        .gap(4.0)
+        .max_h(320.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
     if entries.is_empty() {
         rows_col = rows_col.child(
             text(tr(lang, "gui.palette.no_results"))
@@ -582,23 +574,48 @@ fn mount_command_palette<S: GuiHost>(
                 .color(k.c.text_muted),
         );
     } else {
-        for entry in entries.into_iter().take(12) {
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let is_active = idx == active_idx;
             let act = entry.action.clone();
-            rows_col = rows_col.child(
-                Button::new(format!("{} — {}", entry.label, entry.category))
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .icon(&glyphs::ARROW_RIGHT)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ExecutePaletteAction(act.clone()));
-                    })
-                    .build(k)
-                    .w_full()
-                    .key(format!("palette-row-{}", entry.id)),
-            );
+            let mut item_row = row()
+                .key(format!("palette-row-{}", entry.id))
+                .role("button")
+                .label(format!("{} — {}", entry.label, entry.category))
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(if is_active {
+                    k.c.layer_02
+                } else {
+                    k.c.layer_01
+                })
+                .border(
+                    1.0,
+                    if is_active {
+                        k.c.border_focus
+                    } else {
+                        k.c.border_muted
+                    },
+                )
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ExecutePaletteAction(act.clone()));
+                })
+                .child(
+                    text(&entry.label)
+                        .font(if is_active { k.ty.ui_medium } else { k.ty.body })
+                        .color(k.c.text_base),
+                )
+                .child(text(&entry.category).font(k.ty.small).color(k.c.text_muted))
+                .child(spacer());
+            if let Some(sc) = &entry.shortcut {
+                item_row = item_row.child(neutral_badge(theme, sc));
+            }
+            rows_col = rows_col.child(item_row);
         }
     }
-    let _ = (list_trigger, sub_layer);
 
     let body = col()
         .key("command-palette-modal")

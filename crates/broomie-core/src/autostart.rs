@@ -118,7 +118,7 @@ mod windows_native {
             let _guard = RegKeyGuard(hkey);
 
             let mut buf_u16 = vec![0u16; 512];
-            loop {
+            for _attempt in 0..16 {
                 let mut val_type: u32 = 0;
                 let mut byte_len =
                     u32::try_from(buf_u16.len() * std::mem::size_of::<u16>()).unwrap_or(u32::MAX);
@@ -159,6 +159,9 @@ mod windows_native {
                     .collect::<Vec<u16>>();
                 return Ok(Some(String::from_utf16_lossy(&trimmed)));
             }
+            Err(BroomieError::Other(
+                "Windows Registry Run key value exceeded buffer resize retry limit".to_string(),
+            ))
         }
 
         fn write_value(&self, command: &str) -> Result<(), BroomieError> {
@@ -357,7 +360,7 @@ fn validate_command_parts(exe: &Path, args: &[String]) -> Result<String, Broomie
 }
 
 fn contains_forbidden_control_chars(s: &str) -> bool {
-    s.chars().any(|c| c == '\0' || c == '\r' || c == '\n')
+    s.chars().any(char::is_control)
 }
 
 fn escape_xdg_exec_arg(arg: &str) -> String {
@@ -385,7 +388,7 @@ fn escape_xdg_exec_arg(arg: &str) -> String {
                 )
         });
     if !needs_quoting {
-        return arg.to_string();
+        return arg.replace('%', "%%");
     }
     let mut out = String::with_capacity(arg.len() + 4);
     out.push('"');
@@ -395,6 +398,7 @@ fn escape_xdg_exec_arg(arg: &str) -> String {
                 out.push('\\');
                 out.push(ch);
             }
+            '%' => out.push_str("%%"),
             _ => out.push(ch),
         }
     }
@@ -417,6 +421,10 @@ fn tokenize_xdg_exec(exec_value: &str) -> Vec<String> {
                         current.push(next);
                     }
                 }
+                '%' if chars.peek() == Some(&'%') => {
+                    chars.next();
+                    current.push('%');
+                }
                 '"' => {
                     in_quotes = false;
                 }
@@ -435,6 +443,10 @@ fn tokenize_xdg_exec(exec_value: &str) -> Vec<String> {
             if let Some(next) = chars.next() {
                 current.push(next);
             }
+        } else if ch == '%' && chars.peek() == Some(&'%') {
+            saw_token = true;
+            chars.next();
+            current.push('%');
         } else {
             saw_token = true;
             current.push(ch);
@@ -581,12 +593,33 @@ fn escape_xml(input: &str) -> String {
 }
 
 fn unescape_xml(input: &str) -> String {
-    input
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx..];
+        if let Some(stripped) = after_amp.strip_prefix("&lt;") {
+            out.push('<');
+            rest = stripped;
+        } else if let Some(stripped) = after_amp.strip_prefix("&gt;") {
+            out.push('>');
+            rest = stripped;
+        } else if let Some(stripped) = after_amp.strip_prefix("&quot;") {
+            out.push('"');
+            rest = stripped;
+        } else if let Some(stripped) = after_amp.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = stripped;
+        } else if let Some(stripped) = after_amp.strip_prefix("&amp;") {
+            out.push('&');
+            rest = stripped;
+        } else {
+            out.push('&');
+            rest = &after_amp[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Builds a macOS `LaunchAgents` XML `.plist` for `com.broomie.autostart`.
@@ -1059,6 +1092,11 @@ pub fn set_autostart_for_os(
             if enabled {
                 let (exe, args) = resolve_autostart_command(current_exe, mode);
                 let content = build_macos_launch_agent_plist(&exe, &args, mode)?;
+                if path.exists()
+                    && let Err(err) = runner.run("launchctl", &["unload", "-w", &location])
+                {
+                    tracing::debug!(%err, "launchctl unload -w before reload returned error (best-effort)");
+                }
                 write_file_atomic(&path, &content)?;
                 if let Err(err) = runner.run("launchctl", &["load", "-w", &location]) {
                     tracing::debug!(%err, "launchctl load -w returned error (best-effort)");
@@ -1684,5 +1722,65 @@ mod tests {
         let (win_en, win_mode, _) = parse_windows_run_command(&win_cmd);
         assert!(win_en);
         assert_eq!(win_mode, AutoStartMode::Daemon);
+    }
+
+    #[test]
+    fn xdg_percent_escaping_xml_single_pass_and_macos_reload_unload() {
+        let entry = build_linux_xdg_desktop_entry(
+            Path::new("/opt/100%App/broomie"),
+            &["--tag=a%b".to_string()],
+            AutoStartMode::Gui,
+        )
+        .expect("build xdg with percent");
+        assert!(entry.contains("100%%App"));
+        assert!(entry.contains("--tag=a%%b"));
+        let exec_line = entry
+            .lines()
+            .find_map(|l| l.strip_prefix("Exec="))
+            .expect("Exec line");
+        let tokens = tokenize_xdg_exec(exec_line);
+        assert_eq!(tokens, vec!["/opt/100%App/broomie", "--tag=a%b"]);
+
+        let plist = build_macos_launch_agent_plist(
+            Path::new("/Applications/A&lt;B&C/broomie-gui"),
+            &[],
+            AutoStartMode::Gui,
+        )
+        .expect("plist with literal entity");
+        let (_, _, cmd) = parse_macos_launch_agent_plist(&plist);
+        assert_eq!(cmd.as_deref(), Some("/Applications/A&lt;B&C/broomie-gui"));
+
+        // Re-enabling macOS autostart when plist already exists unloads before loading.
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let os = OsKind::MacOs {
+            version: "15.0".to_string(),
+        };
+        let runner = MockRunner::new(false);
+        set_autostart_for_os(
+            &os,
+            &paths,
+            Path::new("/Applications/broomie"),
+            true,
+            AutoStartMode::Gui,
+            &runner,
+            None,
+        )
+        .expect("initial enable");
+        set_autostart_for_os(
+            &os,
+            &paths,
+            Path::new("/Applications/broomie"),
+            true,
+            AutoStartMode::Daemon,
+            &runner,
+            None,
+        )
+        .expect("reload mode");
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].1[0], "load");
+        assert_eq!(calls[1].1[0], "unload");
+        assert_eq!(calls[2].1[0], "load");
     }
 }

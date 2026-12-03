@@ -5005,3 +5005,198 @@ async fn recovery_tab_subviews_events_rendering_and_safety_modals() {
     state.apply_action(prev_sub);
     assert_eq!(state.recovery_subview, RecoverySubView::DeepScan);
 }
+
+#[tokio::test]
+async fn elevation_routing_suspends_tty_for_optimize_and_multi_item_clean_batch() {
+    use broomie_core::OptimizationAction;
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::platform::{
+        ElevationCredential, ElevationPlan, ElevationTool, PrivilegeLevel,
+    };
+
+    let (backend, mut state) = populated_mock_state().await;
+    let mut sudo_profile = backend.profile();
+    sudo_profile.privilege = PrivilegeLevel::User;
+    sudo_profile.elevation_tools = vec![ElevationTool::Sudo];
+
+    let sudo_plan =
+        ElevationPlan::for_command(&sudo_profile, "fstrim", &["-av"], "Run fstrim").unwrap();
+    assert!(sudo_plan.requires_tty);
+
+    // 1. Optimize with requires_tty=true MUST route through TuiEffect::RunElevatedCore (suspended TTY)
+    let mut opt_rec = fetch_elevated_opt_rec(&backend).await;
+    if let OptimizationAction::Command {
+        ref mut requires_elevation,
+        ..
+    } = opt_rec.action
+    {
+        *requires_elevation = Some(sudo_plan.clone());
+    }
+    state.elevation_modal = Some(ElevationModal::for_optimization(
+        opt_rec.clone(),
+        sudo_plan.clone(),
+        true,
+    ));
+    state.apply_action(Action::ToggleElevationMode);
+    let opt_tty_eff = state.apply_action(Action::ExecuteElevation);
+    assert!(
+        matches!(
+            opt_tty_eff.as_slice(),
+            [TuiEffect::RunElevatedCore(CoreCommand::ApplyOptimization {
+                credential: ElevationCredential::NativePrompt,
+                ..
+            })]
+        ),
+        "Optimize with requires_tty=true must suspend TTY via RunElevatedCore, got {opt_tty_eff:?}"
+    );
+
+    // 2. Optimize with requires_tty=false (e.g. pkexec) continues to dispatch via DispatchCore
+    let mut pkexec_profile = backend.profile();
+    pkexec_profile.privilege = PrivilegeLevel::User;
+    pkexec_profile.elevation_tools = vec![ElevationTool::Pkexec];
+    let pkexec_plan =
+        ElevationPlan::for_command(&pkexec_profile, "fstrim", &["-av"], "Run fstrim").unwrap();
+    assert!(!pkexec_plan.requires_tty);
+    if let OptimizationAction::Command {
+        ref mut requires_elevation,
+        ..
+    } = opt_rec.action
+    {
+        *requires_elevation = Some(pkexec_plan.clone());
+    }
+    state.elevation_modal = Some(ElevationModal::for_optimization(
+        opt_rec,
+        pkexec_plan.clone(),
+        true,
+    ));
+    state.apply_action(Action::ToggleElevationMode);
+    let opt_non_tty_eff = state.apply_action(Action::ExecuteElevation);
+    assert!(matches!(
+        opt_non_tty_eff.as_slice(),
+        [TuiEffect::DispatchCore(CoreCommand::ApplyOptimization {
+            credential: ElevationCredential::NativePrompt,
+            ..
+        })]
+    ));
+
+    // 3. Multi-item CleanBatch with requires_tty=true MUST route through RunElevatedCore (suspended TTY)
+    let normal_item = CleanItem {
+        id: "sys.normal".to_string(),
+        cleaner_id: "system.common".to_string(),
+        label: "Normal Item".to_string(),
+        path: PathBuf::from("/tmp/normal"),
+        allowed_root: None,
+        size_bytes: 1024,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: true,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+    let locked_sudo_item = CleanItem {
+        id: "sys.sudo_locked".to_string(),
+        cleaner_id: "system.journal".to_string(),
+        label: "Journal".to_string(),
+        path: PathBuf::from("/var/log/journal"),
+        allowed_root: None,
+        size_bytes: 4096,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "journalctl".to_string(),
+            args: vec!["--vacuum-time=7d".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: Some(
+            ElevationPlan::for_command(&sudo_profile, "journalctl", &["--vacuum-time=7d"], "Vac")
+                .unwrap(),
+        ),
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+    state.elevation_modal = Some(ElevationModal::for_batch(
+        vec![normal_item, locked_sudo_item],
+        broomie_core::DeletionMode::Trash,
+        true,
+    ));
+    state.apply_action(Action::ToggleElevationMode);
+    let batch_tty_eff = state.apply_action(Action::ExecuteElevation);
+    assert!(
+        matches!(
+            batch_tty_eff.as_slice(),
+            [TuiEffect::RunElevatedCore(
+                CoreCommand::CleanItemsElevated {
+                    credential: ElevationCredential::NativePrompt,
+                    ..
+                }
+            )]
+        ),
+        "Multi-item CleanBatch with requires_tty=true must suspend TTY via RunElevatedCore, got {batch_tty_eff:?}"
+    );
+}
+
+#[tokio::test]
+async fn core_error_resets_is_busy_pending_flags_and_recovery_progress() {
+    use broomie_core::CoreEvent;
+    use broomie_core::recovery::{DiskImageProgress, RecoveryScanProgress};
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.is_busy = true;
+    state.busy_label = Some("Scanning...".to_string());
+    state.recovery_pending_export = true;
+    state.recovery_scan_progress = Some(RecoveryScanProgress {
+        phase: "carving".to_string(),
+        bytes_scanned: 512,
+        total_bytes: 1024,
+        candidates_found: 1,
+        bad_sector_ranges: 0,
+    });
+    state.recovery_image_progress = Some(DiskImageProgress {
+        bytes_done: 512,
+        total_bytes: 1024,
+        bytes_unreadable: 0,
+        current_offset: 512,
+    });
+
+    state.apply_event(CoreEvent::Error("backend failure".to_string()));
+
+    assert!(!state.is_busy);
+    assert!(state.busy_label.is_none());
+    assert!(!state.recovery_pending_export);
+    assert!(state.recovery_scan_progress.is_none());
+    assert!(state.recovery_image_progress.is_none());
+}
+
+async fn fetch_elevated_opt_rec(
+    backend: &Arc<dyn CoreBackend>,
+) -> broomie_core::OptimizationRecommendation {
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(CoreCommand::ScanOptimizations, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    while let Some(evt) = rx.recv().await {
+        if let broomie_core::CoreEvent::OptimizationsReady(report) = evt {
+            return report
+                .recommendations
+                .into_iter()
+                .find(|r| {
+                    matches!(
+                        r.action,
+                        broomie_core::OptimizationAction::Command {
+                            requires_elevation: Some(_),
+                            ..
+                        }
+                    )
+                })
+                .unwrap();
+        }
+    }
+    panic!("expected elevated optimization recommendation in MockCoreBackend");
+}

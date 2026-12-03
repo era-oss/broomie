@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -351,6 +352,7 @@ pub(crate) async fn execute_real_recovery_command(
             }
 
             let source_kind = detect_source_kind(&source_path, &inspection);
+            let is_resume = resume_session_id.is_some();
             let session_id = resume_session_id.unwrap_or_else(next_recovery_session_id);
             let scan_categories = if categories.is_empty() {
                 ScanCategories::all()
@@ -368,6 +370,7 @@ pub(crate) async fn execute_real_recovery_command(
                     storage,
                     read_only,
                     session_id_bg,
+                    is_resume,
                     source_path,
                     source_kind,
                     inspection,
@@ -682,11 +685,40 @@ pub(crate) async fn execute_real_recovery_command(
     }
 }
 
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+enum ResumeCandidateKey {
+    Offset {
+        tier: u8,
+        offset: u64,
+    },
+    Resident {
+        kind: String,
+        original_name: Option<String>,
+        size_bytes: u64,
+    },
+}
+
+fn candidate_resume_key(cand: &RecoveryCandidate) -> ResumeCandidateKey {
+    if cand.offset > 0 {
+        ResumeCandidateKey::Offset {
+            tier: cand.tier.tier_number(),
+            offset: cand.offset,
+        }
+    } else {
+        ResumeCandidateKey::Resident {
+            kind: cand.kind.clone(),
+            original_name: cand.original_name.clone(),
+            size_bytes: cand.size_bytes,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_recovery_scan_blocking(
     storage: Option<Arc<StorageDb>>,
     read_only: bool,
     session_id: String,
+    is_resume: bool,
     source_path: PathBuf,
     source_kind: RecoverySourceKind,
     inspection: DriveInspection,
@@ -698,42 +730,72 @@ fn run_recovery_scan_blocking(
 ) -> Result<(RecoveryScanSummary, Vec<VirtualTreeNode>), BroomieError> {
     let persist_db = if read_only { None } else { storage.as_deref() };
     let now = Utc::now();
-    let created_at = if let Some(db) = persist_db {
-        let existing_created = db
-            .get_recovery_session(&session_id)?
-            .map(|existing| existing.created_at);
-        // If resuming/re-running an existing session ID, clear prior partial rows to avoid duplicates.
-        if existing_created.is_some() {
-            let _deleted = db.delete_recovery_session(&session_id)?;
+
+    let mut existing_candidates: Vec<RecoveryCandidate> = Vec::new();
+    let mut seen_keys: HashSet<ResumeCandidateKey> = HashSet::new();
+    let mut resume_offset: u64 = 0;
+
+    let mut session_rec = if let (true, Some(db)) = (is_resume, persist_db)
+        && let Some(existing) = db.get_recovery_session(&session_id)?
+    {
+        const PAGE_SIZE: usize = 1000;
+        let mut page_offset = 0usize;
+        loop {
+            let page = db.list_recovery_candidates(
+                &session_id,
+                &RecoveryCandidateFilter::default(),
+                PAGE_SIZE,
+                page_offset,
+            )?;
+            let count = page.len();
+            for rec in page {
+                let cand = record_to_candidate(rec);
+                seen_keys.insert(candidate_resume_key(&cand));
+                existing_candidates.push(cand);
+            }
+            if count < PAGE_SIZE {
+                break;
+            }
+            page_offset += count;
         }
-        existing_created.unwrap_or(now)
+        resume_offset = existing.last_scanned_offset.max(existing.scanned_bytes);
+        db.update_recovery_session_status(
+            &session_id,
+            "Running",
+            Some(resume_offset),
+            now.timestamp_millis(),
+        )?;
+        let mut rec = existing;
+        rec.status = "Running".to_string();
+        rec.last_scanned_offset = resume_offset;
+        rec.updated_at = now;
+        rec
     } else {
-        now
+        let rec = RecoverySessionRecord {
+            id: session_id.clone(),
+            source_path: source_path.display().to_string(),
+            source_kind: source_kind_str(source_kind).to_string(),
+            filesystem: inspection
+                .drive
+                .filesystem
+                .clone()
+                .unwrap_or_else(|| "Unknown".to_string()),
+            scan_mode: scan_mode_str(mode).to_string(),
+            tier_mask,
+            total_bytes: inspection.drive.total_bytes,
+            scanned_bytes: 0,
+            status: "Running".to_string(),
+            bad_ranges_json: "[]".to_string(),
+            candidate_count: 0,
+            created_at: now,
+            updated_at: now,
+            last_scanned_offset: 0,
+        };
+        if let Some(db) = persist_db {
+            db.upsert_recovery_session(&rec)?;
+        }
+        rec
     };
-
-    let mut session_rec = RecoverySessionRecord {
-        id: session_id.clone(),
-        source_path: source_path.display().to_string(),
-        source_kind: source_kind_str(source_kind).to_string(),
-        filesystem: inspection
-            .drive
-            .filesystem
-            .clone()
-            .unwrap_or_else(|| "Unknown".to_string()),
-        scan_mode: scan_mode_str(mode).to_string(),
-        tier_mask,
-        total_bytes: inspection.drive.total_bytes,
-        scanned_bytes: 0,
-        status: "Running".to_string(),
-        bad_ranges_json: "[]".to_string(),
-        candidate_count: 0,
-        created_at,
-        updated_at: now,
-    };
-
-    if let Some(db) = persist_db {
-        db.upsert_recovery_session(&session_rec)?;
-    }
 
     let config = RecoveryScanConfig {
         source_path,
@@ -745,15 +807,46 @@ fn run_recovery_scan_blocking(
         include_resident_data: true,
     };
 
+    let has_existing_candidates = !existing_candidates.is_empty();
+    let existing_count = existing_candidates.len();
+    let scan_cancel = cancel.child_token();
     let mut pending_candidates: Vec<RecoveryCandidate> = Vec::with_capacity(CANDIDATE_BATCH_SIZE);
     let mut id_map: HashMap<u64, u64> = HashMap::new();
+    let mut kept_raw_ids: HashSet<u64> = HashSet::new();
     let mut db_error: Option<BroomieError> = None;
     let mut last_progress = Instant::now() - PROGRESS_THROTTLE;
+    let highest_offset = Cell::new(resume_offset);
+    let last_persisted_offset = Cell::new(resume_offset);
+    let last_offset_persist_at = Cell::new(Instant::now());
+    let new_candidates_count = Cell::new(0usize);
 
     let scan_res = scan_source(
         &config,
-        &cancel,
-        |progress| {
+        &scan_cancel,
+        |mut progress| {
+            let new_highest = highest_offset.get().max(progress.bytes_scanned);
+            highest_offset.set(new_highest);
+            if progress.bytes_scanned < resume_offset {
+                progress.bytes_scanned = resume_offset;
+            }
+            progress.candidates_found = existing_count.saturating_add(new_candidates_count.get());
+
+            if let Some(db) = persist_db
+                && new_highest > last_persisted_offset.get()
+                && last_offset_persist_at.get().elapsed() >= Duration::from_millis(500)
+                && db
+                    .update_recovery_session_status(
+                        &session_id,
+                        "Running",
+                        Some(new_highest),
+                        Utc::now().timestamp_millis(),
+                    )
+                    .is_ok()
+            {
+                last_persisted_offset.set(new_highest);
+                last_offset_persist_at.set(Instant::now());
+            }
+
             if last_progress.elapsed() >= PROGRESS_THROTTLE {
                 last_progress = Instant::now();
                 drop(events.try_send(CoreEvent::RecoveryScanProgress {
@@ -763,38 +856,65 @@ fn run_recovery_scan_blocking(
             }
         },
         |candidate| {
+            if db_error.is_some() || cancel.is_cancelled() {
+                return;
+            }
+            if !seen_keys.insert(candidate_resume_key(candidate)) {
+                return;
+            }
+            kept_raw_ids.insert(candidate.id);
+            new_candidates_count.set(new_candidates_count.get().saturating_add(1));
             pending_candidates.push(candidate.clone());
-            if pending_candidates.len() >= CANDIDATE_BATCH_SIZE
-                && let Err(err) = flush_candidate_batch(
+            if pending_candidates.len() >= CANDIDATE_BATCH_SIZE {
+                if let Err(err) = flush_candidate_batch(
                     persist_db,
                     &session_id,
                     &mut pending_candidates,
                     &mut id_map,
                     &events,
-                )
-                && db_error.is_none()
-            {
-                db_error = Some(err);
+                    &cancel,
+                ) {
+                    db_error = Some(err);
+                    scan_cancel.cancel();
+                } else if let Some(db) = persist_db
+                    && highest_offset.get() > last_persisted_offset.get()
+                    && db
+                        .update_recovery_session_status(
+                            &session_id,
+                            "Running",
+                            Some(highest_offset.get()),
+                            Utc::now().timestamp_millis(),
+                        )
+                        .is_ok()
+                {
+                    last_persisted_offset.set(highest_offset.get());
+                    last_offset_persist_at.set(Instant::now());
+                }
             }
         },
     );
 
-    if let Err(err) = flush_candidate_batch(
-        persist_db,
-        &session_id,
-        &mut pending_candidates,
-        &mut id_map,
-        &events,
-    ) && db_error.is_none()
+    if db_error.is_none()
+        && let Err(err) = flush_candidate_batch(
+            persist_db,
+            &session_id,
+            &mut pending_candidates,
+            &mut id_map,
+            &events,
+            &cancel,
+        )
     {
         db_error = Some(err);
     }
 
     if let Some(err) = db_error {
         if let Some(db) = persist_db {
-            session_rec.status = "Failed".to_string();
-            session_rec.updated_at = Utc::now();
-            drop(db.upsert_recovery_session(&session_rec));
+            drop(db.update_recovery_session_status(
+                &session_id,
+                "Failed",
+                Some(highest_offset.get()),
+                Utc::now().timestamp_millis(),
+            ));
         }
         return Err(err);
     }
@@ -804,9 +924,13 @@ fn run_recovery_scan_blocking(
         Err(err) => {
             let is_cancelled = matches!(err, RecoveryError::Cancelled) || cancel.is_cancelled();
             if let Some(db) = persist_db {
-                session_rec.status = if is_cancelled { "Paused" } else { "Failed" }.to_string();
-                session_rec.updated_at = Utc::now();
-                drop(db.upsert_recovery_session(&session_rec));
+                let status = if is_cancelled { "Paused" } else { "Failed" };
+                drop(db.update_recovery_session_status(
+                    &session_id,
+                    status,
+                    Some(highest_offset.get()),
+                    Utc::now().timestamp_millis(),
+                ));
             }
             return Err(if is_cancelled {
                 BroomieError::Cancelled
@@ -816,12 +940,23 @@ fn run_recovery_scan_blocking(
         }
     };
 
-    for cand in &mut summary.candidates {
-        if let Some(&persisted_id) = id_map.get(&cand.id) {
-            cand.id = persisted_id;
+    let final_highest_offset = highest_offset.get().max(summary.bytes_scanned);
+    summary.bytes_scanned = final_highest_offset;
+
+    let mut combined_candidates = existing_candidates;
+    for mut cand in summary.candidates {
+        if kept_raw_ids.contains(&cand.id) {
+            if let Some(&persisted_id) = id_map.get(&cand.id) {
+                cand.id = persisted_id;
+            }
+            combined_candidates.push(cand);
         }
     }
-    if let Some(ref mut tree) = summary.virtual_tree {
+    summary.candidates = combined_candidates;
+
+    if has_existing_candidates {
+        summary.virtual_tree = build_virtual_tree(&[], &mut summary.candidates, &HashMap::new());
+    } else if let Some(ref mut tree) = summary.virtual_tree {
         remap_virtual_tree_ids(tree, &id_map);
     }
 
@@ -830,21 +965,48 @@ fn run_recovery_scan_blocking(
     } else {
         "Completed"
     };
-    session_rec.filesystem = summary.filesystem.clone();
-    session_rec.total_bytes = summary.total_bytes;
-    session_rec.scanned_bytes = summary.bytes_scanned;
-    session_rec.status = final_status.to_string();
-    session_rec.bad_ranges_json =
-        serde_json::to_string(&summary.bad_ranges).unwrap_or_else(|_| "[]".to_string());
-    session_rec.candidate_count = u64::try_from(summary.candidates.len()).unwrap_or(u64::MAX);
-    session_rec.updated_at = Utc::now();
 
     if let Some(db) = persist_db {
+        let persisted_count = db
+            .get_recovery_session(&session_id)?
+            .map(|s| s.candidate_count)
+            .unwrap_or(0);
+        session_rec.filesystem = summary.filesystem.clone();
+        session_rec.total_bytes = summary.total_bytes;
+        session_rec.scanned_bytes = summary.bytes_scanned;
+        session_rec.status = final_status.to_string();
+        session_rec.bad_ranges_json =
+            serde_json::to_string(&summary.bad_ranges).unwrap_or_else(|_| "[]".to_string());
+        session_rec.candidate_count =
+            persisted_count.max(u64::try_from(summary.candidates.len()).unwrap_or(u64::MAX));
+        session_rec.last_scanned_offset = final_highest_offset;
+        session_rec.updated_at = Utc::now();
         db.upsert_recovery_session(&session_rec)?;
     }
 
     let virtual_tree = summary.virtual_tree.clone().into_iter().collect();
     Ok((summary, virtual_tree))
+}
+
+fn send_event_respecting_cancel(
+    events: &mpsc::Sender<CoreEvent>,
+    event: CoreEvent,
+    cancel: &CancellationToken,
+) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.block_on(async {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => false,
+                res = events.send(event) => res.is_ok(),
+            }
+        })
+    } else {
+        events.blocking_send(event).is_ok()
+    }
 }
 
 fn flush_candidate_batch(
@@ -853,6 +1015,7 @@ fn flush_candidate_batch(
     pending: &mut Vec<RecoveryCandidate>,
     id_map: &mut HashMap<u64, u64>,
     events: &mpsc::Sender<CoreEvent>,
+    cancel: &CancellationToken,
 ) -> Result<(), BroomieError> {
     if pending.is_empty() {
         return Ok(());
@@ -873,14 +1036,16 @@ fn flush_candidate_batch(
     }
 
     for candidate in pending.drain(..) {
-        if events
-            .blocking_send(CoreEvent::RecoveryCandidateFound {
+        if !send_event_respecting_cancel(
+            events,
+            CoreEvent::RecoveryCandidateFound {
                 session_id: session_id.to_string(),
                 candidate,
-            })
-            .is_err()
-        {
-            tracing::debug!("recovery candidate event receiver dropped");
+            },
+            cancel,
+        ) {
+            tracing::debug!("recovery candidate event delivery stopped on cancel or drop");
+            break;
         }
     }
 

@@ -566,14 +566,39 @@ fn collect_windows_startup_folder(paths: &StandardPaths, out: &mut Vec<StartupEn
 
         for item in entries.flatten() {
             let path = item.path();
+            if path.is_dir() {
+                continue;
+            }
             let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if fname.eq_ignore_ascii_case("desktop.ini") {
+            if fname.eq_ignore_ascii_case("desktop.ini") || fname.eq_ignore_ascii_case("thumbs.db")
+            {
                 continue;
             }
-            let enabled = !fname.ends_with(".disabled");
+            let enabled_by_ext = !fname.ends_with(".disabled");
             let id = fname.strip_suffix(".disabled").unwrap_or(fname).to_string();
+            #[cfg(target_os = "windows")]
+            let enabled = {
+                use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+                let approved_hkcu = read_startup_approved_map(
+                    HKEY_CURRENT_USER,
+                    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder",
+                );
+                let approved_hklm = read_startup_approved_map(
+                    HKEY_LOCAL_MACHINE,
+                    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder",
+                );
+                let key_lower = id.to_ascii_lowercase();
+                let approved = approved_hkcu
+                    .get(&key_lower)
+                    .or_else(|| approved_hklm.get(&key_lower))
+                    .copied()
+                    .unwrap_or(true);
+                enabled_by_ext && approved
+            };
+            #[cfg(not(target_os = "windows"))]
+            let enabled = enabled_by_ext;
             let name = Path::new(&id)
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -642,6 +667,7 @@ fn collect_windows_run_keys(out: &mut Vec<StartupEntry>) {
         }
 
         let mut idx: u32 = 0;
+        let mut retries: u32 = 0;
         let mut name_buf = vec![0u16; 256];
         let mut data_buf = vec![0u8; 2048];
 
@@ -663,19 +689,20 @@ fn collect_windows_run_keys(out: &mut Vec<StartupEntry>) {
                 )
             };
             if rc == ERROR_MORE_DATA {
-                if name_len as usize >= name_buf.len() {
-                    name_buf.resize(
-                        (name_len as usize)
-                            .saturating_add(1)
-                            .max(name_buf.len() * 2),
-                        0,
-                    );
+                if grow_reg_enum_buffers(
+                    &mut name_buf,
+                    &mut data_buf,
+                    name_len,
+                    data_bytes,
+                    &mut retries,
+                ) {
+                    continue;
                 }
-                if data_bytes as usize > data_buf.len() {
-                    data_buf.resize(data_bytes as usize, 0);
-                }
+                idx = idx.saturating_add(1);
+                retries = 0;
                 continue;
             }
+            retries = 0;
             if rc == ERROR_NO_MORE_ITEMS || rc != ERROR_SUCCESS {
                 break;
             }
@@ -733,6 +760,7 @@ fn read_startup_approved_map(
     }
 
     let mut idx: u32 = 0;
+    let mut retries: u32 = 0;
     let mut name_buf = vec![0u16; 256];
     let mut data_buf = vec![0u8; 64];
     loop {
@@ -753,28 +781,31 @@ fn read_startup_approved_map(
             )
         };
         if rc == ERROR_MORE_DATA {
-            if name_len as usize >= name_buf.len() {
-                name_buf.resize(
-                    (name_len as usize)
-                        .saturating_add(1)
-                        .max(name_buf.len() * 2),
-                    0,
-                );
+            if grow_reg_enum_buffers(
+                &mut name_buf,
+                &mut data_buf,
+                name_len,
+                data_bytes,
+                &mut retries,
+            ) {
+                continue;
             }
-            if data_bytes as usize > data_buf.len() {
-                data_buf.resize(data_bytes as usize, 0);
-            }
+            idx = idx.saturating_add(1);
+            retries = 0;
             continue;
         }
+        retries = 0;
         if rc == ERROR_NO_MORE_ITEMS || rc != ERROR_SUCCESS {
             break;
         }
         idx = idx.saturating_add(1);
-        if val_type == REG_BINARY && data_bytes >= 1 {
+        if val_type == REG_BINARY
+            && let Some(is_enabled) =
+                parse_startup_approved_enabled(&data_buf[..data_bytes as usize])
+        {
             let name =
                 String::from_utf16_lossy(&name_buf[..name_len as usize]).to_ascii_lowercase();
-            // Even first byte (e.g. 0x02 / 0x06) = enabled; odd (e.g. 0x03) = disabled by Task Manager.
-            map.insert(name, data_buf[0] % 2 == 0);
+            map.insert(name, is_enabled);
         }
     }
 
@@ -801,6 +832,18 @@ pub fn set_startup_enabled(entry: &StartupEntry, enabled: bool) -> Result<(), An
                 return Ok(());
             }
             let content = std::fs::read_to_string(path)?;
+            if enabled
+                && !desktop_has_exec(&content)
+                && let Some(sys_path) = path
+                    .file_name()
+                    .map(|fname| Path::new("/etc/xdg/autostart").join(fname))
+                    .filter(|p| p.is_file())
+            {
+                let sys_content = std::fs::read_to_string(&sys_path)?;
+                let updated = update_xdg_desktop_enabled(&sys_content, true);
+                std::fs::write(path, &updated)?;
+                return Ok(());
+            }
             let updated = update_xdg_desktop_enabled(&content, enabled);
             match std::fs::write(path, &updated) {
                 Ok(()) => Ok(()),
@@ -886,13 +929,17 @@ pub fn set_startup_enabled(entry: &StartupEntry, enabled: bool) -> Result<(), An
             };
             let target = path.with_file_name(target_name);
             if target != *path {
-                std::fs::rename(path, target)?;
+                if target.exists() {
+                    return Err(AnalyzerError::ParseError(format!(
+                        "target startup entry '{}' already exists",
+                        target.display()
+                    )));
+                }
+                std::fs::rename(path, &target)?;
             }
             Ok(())
         }
-        StartupBackend::WindowsRunKey => Err(AnalyzerError::Unsupported(
-            "Windows Run key toggling is not yet supported via CLI".to_string(),
-        )),
+        StartupBackend::WindowsRunKey => set_windows_run_key_enabled(&entry.id, enabled),
     }
 }
 
@@ -938,20 +985,20 @@ pub fn update_xdg_desktop_enabled(content: &str, enabled: bool) -> String {
 
     let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
     let mut in_desktop_entry = false;
+    let mut desktop_start_idx: Option<usize> = None;
     let mut desktop_section_end: Option<usize> = None;
-    let mut saw_desktop_section = false;
     let mut updated_hidden = false;
 
     let mut idx = 0usize;
     while idx < lines.len() {
         let trimmed = lines[idx].trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if in_desktop_entry {
+            if in_desktop_entry && desktop_section_end.is_none() {
                 desktop_section_end = Some(idx);
             }
             in_desktop_entry = trimmed == "[Desktop Entry]";
-            if in_desktop_entry {
-                saw_desktop_section = true;
+            if in_desktop_entry && desktop_start_idx.is_none() {
+                desktop_start_idx = Some(idx);
             }
         } else if in_desktop_entry && let Some((k, _)) = trimmed.split_once('=') {
             let key = k.trim();
@@ -966,13 +1013,15 @@ pub fn update_xdg_desktop_enabled(content: &str, enabled: bool) -> String {
     }
 
     if !updated_hidden {
-        if !saw_desktop_section {
+        if let Some(start_idx) = desktop_start_idx {
+            let mut insert_at = desktop_section_end.unwrap_or(lines.len());
+            while insert_at > start_idx + 1 && lines[insert_at - 1].trim().is_empty() {
+                insert_at -= 1;
+            }
+            lines.insert(insert_at, format!("Hidden={hidden_val}"));
+        } else {
             lines.insert(0, "[Desktop Entry]".to_string());
             lines.insert(1, format!("Hidden={hidden_val}"));
-        } else if let Some(end_idx) = desktop_section_end {
-            lines.insert(end_idx, format!("Hidden={hidden_val}"));
-        } else {
-            lines.push(format!("Hidden={hidden_val}"));
         }
     }
 
@@ -981,6 +1030,242 @@ pub fn update_xdg_desktop_enabled(content: &str, enabled: bool) -> String {
         out.push('\n');
     }
     out
+}
+
+fn desktop_has_exec(content: &str) -> bool {
+    let mut in_section = false;
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line == "[Desktop Entry]";
+            continue;
+        }
+        if in_section
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim() == "Exec"
+            && !v.trim().is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Decodes a Windows `StartupApproved` `REG_BINARY` value (even first byte = enabled, odd = disabled).
+pub fn parse_startup_approved_enabled(bytes: &[u8]) -> Option<bool> {
+    bytes.first().map(|&b| b % 2 == 0)
+}
+
+/// Encodes a 12-byte Windows `StartupApproved` `REG_BINARY` value for `enabled`.
+pub fn startup_approved_binary_value(enabled: bool) -> [u8; 12] {
+    let mut bytes = [0u8; 12];
+    bytes[0] = if enabled { 0x02 } else { 0x03 };
+    bytes
+}
+
+#[cfg(any(target_os = "windows", test))]
+const MAX_REG_ENUM_RETRIES: u32 = 8;
+#[cfg(any(target_os = "windows", test))]
+const MAX_REG_NAME_CHARS: usize = 32_768;
+#[cfg(any(target_os = "windows", test))]
+const MAX_REG_DATA_BYTES: usize = 1024 * 1024;
+
+#[cfg(any(target_os = "windows", test))]
+fn grow_reg_enum_buffers(
+    name_buf: &mut Vec<u16>,
+    data_buf: &mut Vec<u8>,
+    reported_name_len: u32,
+    reported_data_bytes: u32,
+    retries: &mut u32,
+) -> bool {
+    *retries = retries.saturating_add(1);
+    if *retries > MAX_REG_ENUM_RETRIES {
+        return false;
+    }
+
+    let prev_name_len = name_buf.len();
+    let prev_data_len = data_buf.len();
+
+    let reported_name = reported_name_len as usize;
+    if reported_name >= prev_name_len.saturating_sub(1) && prev_name_len < MAX_REG_NAME_CHARS {
+        let next_name_len = reported_name
+            .saturating_add(2)
+            .max(prev_name_len.saturating_mul(2))
+            .min(MAX_REG_NAME_CHARS);
+        if next_name_len > prev_name_len {
+            name_buf.resize(next_name_len, 0);
+        }
+    }
+
+    let reported_data = reported_data_bytes as usize;
+    if reported_data > prev_data_len && prev_data_len < MAX_REG_DATA_BYTES {
+        let next_data_len = reported_data
+            .max(prev_data_len.saturating_mul(2))
+            .min(MAX_REG_DATA_BYTES);
+        if next_data_len > prev_data_len {
+            data_buf.resize(next_data_len, 0);
+        }
+    }
+
+    // If `ERROR_MORE_DATA` did not increase either reported length past current buffer capacity,
+    // double both buffers up to their caps so we never spin in an unchanged retry loop.
+    if name_buf.len() == prev_name_len && data_buf.len() == prev_data_len {
+        if prev_name_len < MAX_REG_NAME_CHARS {
+            name_buf.resize(prev_name_len.saturating_mul(2).min(MAX_REG_NAME_CHARS), 0);
+        }
+        if prev_data_len < MAX_REG_DATA_BYTES {
+            data_buf.resize(prev_data_len.saturating_mul(2).min(MAX_REG_DATA_BYTES), 0);
+        }
+    }
+
+    name_buf.len() > prev_name_len || data_buf.len() > prev_data_len
+}
+
+fn set_windows_run_key_enabled(id: &str, enabled: bool) -> Result<(), AnalyzerError> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY,
+            REG_OPTION_NON_VOLATILE, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW,
+            RegSetValueExW,
+        };
+
+        let candidates: [(HKEY, &str, &str); 3] = [
+            (
+                HKEY_CURRENT_USER,
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+            ),
+            (
+                HKEY_LOCAL_MACHINE,
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+            ),
+            (
+                HKEY_LOCAL_MACHINE,
+                "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32",
+            ),
+        ];
+
+        let wide_val_name: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut target: Option<(HKEY, &str)> = None;
+
+        for (root, run_subkey, approved_subkey) in candidates {
+            let wide_run: Vec<u16> = run_subkey
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut hkey: HKEY = std::ptr::null_mut();
+            // SAFETY: `wide_run` is null-terminated UTF-16 and `hkey` receives the opened handle.
+            let open_rc = unsafe { RegOpenKeyExW(root, wide_run.as_ptr(), 0, KEY_READ, &mut hkey) };
+            if open_rc != ERROR_SUCCESS || hkey.is_null() {
+                continue;
+            }
+            let mut val_type: u32 = 0;
+            let mut size: u32 = 0;
+            // SAFETY: `hkey` is open and `wide_val_name` is null-terminated UTF-16.
+            let query_rc = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    wide_val_name.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut val_type,
+                    std::ptr::null_mut(),
+                    &mut size,
+                )
+            };
+            // SAFETY: `hkey` was opened via `RegOpenKeyExW`.
+            unsafe {
+                RegCloseKey(hkey);
+            }
+            if query_rc == ERROR_SUCCESS {
+                target = Some((root, approved_subkey));
+                break;
+            }
+        }
+
+        let Some((root, approved_subkey)) = target else {
+            return Err(AnalyzerError::ParseError(format!(
+                "Windows Run key entry '{id}' was not found"
+            )));
+        };
+
+        let wide_approved: Vec<u16> = approved_subkey
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut approved_hkey: HKEY = std::ptr::null_mut();
+        let mut disposition: u32 = 0;
+        // SAFETY: `wide_approved` is null-terminated UTF-16 and `approved_hkey` receives the key handle.
+        let create_rc = unsafe {
+            RegCreateKeyExW(
+                root,
+                wide_approved.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut approved_hkey,
+                &mut disposition,
+            )
+        };
+        if create_rc != ERROR_SUCCESS || approved_hkey.is_null() {
+            let kind = if create_rc == ERROR_ACCESS_DENIED {
+                std::io::ErrorKind::PermissionDenied
+            } else {
+                std::io::ErrorKind::Other
+            };
+            return Err(std::io::Error::new(
+                kind,
+                format!("RegCreateKeyExW failed for '{approved_subkey}': error {create_rc}"),
+            )
+            .into());
+        }
+
+        let payload = startup_approved_binary_value(enabled);
+        // SAFETY: `approved_hkey` is open with `KEY_SET_VALUE`, `wide_val_name` is null-terminated,
+        // and `payload` is a 12-byte `REG_BINARY` buffer.
+        let set_rc = unsafe {
+            RegSetValueExW(
+                approved_hkey,
+                wide_val_name.as_ptr(),
+                0,
+                REG_BINARY,
+                payload.as_ptr(),
+                payload.len() as u32,
+            )
+        };
+        // SAFETY: `approved_hkey` was opened via `RegCreateKeyExW`.
+        unsafe {
+            RegCloseKey(approved_hkey);
+        }
+        if set_rc != ERROR_SUCCESS {
+            let kind = if set_rc == ERROR_ACCESS_DENIED {
+                std::io::ErrorKind::PermissionDenied
+            } else {
+                std::io::ErrorKind::Other
+            };
+            return Err(std::io::Error::new(
+                kind,
+                format!("RegSetValueExW failed for '{id}': error {set_rc}"),
+            )
+            .into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (id, enabled);
+        Err(AnalyzerError::Unsupported(
+            "Windows Run key toggling requires Windows".to_string(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1039,5 +1324,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unit.command, "/usr/bin/worker --ok");
+    }
+
+    #[test]
+    fn reg_enum_buffer_growth_caps_retries_and_never_loops_infinitely() {
+        let mut name_buf = vec![0u16; 4];
+        let mut data_buf = vec![0u8; 8];
+        let mut retries = 0u32;
+
+        // Even if Windows returns ERROR_MORE_DATA without raising reported sizes, buffers grow.
+        assert!(grow_reg_enum_buffers(
+            &mut name_buf,
+            &mut data_buf,
+            0,
+            0,
+            &mut retries
+        ));
+        assert!(name_buf.len() > 4);
+        assert!(data_buf.len() > 8);
+
+        // Retrying past MAX_REG_ENUM_RETRIES must return false so caller advances index.
+        let mut exhausted = false;
+        for _ in 0..=MAX_REG_ENUM_RETRIES {
+            if !grow_reg_enum_buffers(&mut name_buf, &mut data_buf, 0, 0, &mut retries) {
+                exhausted = true;
+                break;
+            }
+        }
+        assert!(
+            exhausted,
+            "ERROR_MORE_DATA retry loop must terminate within MAX_REG_ENUM_RETRIES"
+        );
     }
 }

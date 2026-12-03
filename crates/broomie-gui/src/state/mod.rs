@@ -27,11 +27,11 @@ use broomie_core::storage::{AuditRecord, SentinelEventRecord};
 use broomie_core::{
     AutoStartBackend, AutoStartMode, AutoStartStatus, BackendMode, BackendRuntimeInfo,
     BackgroundJobInfo, BroomieConfig, CleanSummary, CoreBackend, CoreEvent, DaemonStatusInfo,
-    DeletionMode, DiagnosticEntry, DiagnosticLevel, InstallPackaging, OptimizationApplyResult,
-    OptimizationCategory, OptimizationOutcome, OptimizationRecommendation, OptimizationReport,
-    OptimizationRisk, OptimizationSeverity, ScanProfile, ScanSummary, SlimCandidate,
-    SlimExecutionOutcome, SmartCareApplyResult, SmartCareReport, ThemeKind, TouchIdStatus,
-    UpdateApplyResult, UpdateCheckResult, detect_install_packaging,
+    DeletionMode, DiagnosticEntry, DiagnosticLevel, InstallPackaging, Language,
+    OptimizationApplyResult, OptimizationCategory, OptimizationOutcome, OptimizationRecommendation,
+    OptimizationReport, OptimizationRisk, OptimizationSeverity, ScanProfile, ScanSummary,
+    SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult, SmartCareReport, ThemeKind,
+    TouchIdStatus, UpdateApplyResult, UpdateCheckResult, detect_install_packaging,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -536,6 +536,33 @@ impl GuiState {
         state.runtime_info = backend.runtime_info();
         state.disk_root = backend.paths().home;
         state
+    }
+
+    /// Returns the active UI language, honoring live preview edits when `settings_dirty` is set.
+    pub fn active_lang(&self) -> Language {
+        if self.settings_dirty {
+            self.settings_draft.lang
+        } else {
+            self.config.lang
+        }
+    }
+
+    /// Returns the active UI theme, honoring live preview edits when `settings_dirty` is set.
+    pub fn active_theme(&self) -> ThemeKind {
+        if self.settings_dirty {
+            self.settings_draft.theme
+        } else {
+            self.config.theme
+        }
+    }
+
+    /// Returns the active `minimize_to_tray` setting, honoring unsaved draft edits when dirty.
+    pub fn active_minimize_to_tray(&self) -> bool {
+        if self.settings_dirty {
+            self.settings_draft.minimize_to_tray
+        } else {
+            self.config.minimize_to_tray
+        }
     }
 
     /// Applies a single [`CoreEvent`] emitted by [`CoreBackend::execute`] to this state.
@@ -1411,6 +1438,16 @@ impl GuiState {
                     self.recovery.candidates = summary.candidates.clone();
                 }
                 self.recovery.virtual_tree = virtual_tree;
+                if let Some(focused) = self.recovery.focused_candidate_id
+                    && !self.recovery.candidates.iter().any(|c| c.id == focused)
+                {
+                    self.recovery.focused_candidate_id = None;
+                    self.recovery.preview = None;
+                    #[cfg(feature = "rune-ui")]
+                    {
+                        self.widgets.recovery_preview_pixels = None;
+                    }
+                }
                 #[cfg(feature = "rune-ui")]
                 self.widgets.sync_recovery_tree(&self.recovery.virtual_tree);
                 self.status_message = format!(
@@ -1497,15 +1534,33 @@ impl GuiState {
                 candidates,
                 virtual_tree,
             } => {
+                let next_source = PathBuf::from(&session.source_path);
+                let source_changed =
+                    self.recovery.selected_source_path.as_ref() != Some(&next_source);
                 self.recovery.active_session_id = Some(session.id.clone());
-                self.recovery.selected_source_path = Some(PathBuf::from(&session.source_path));
+                self.recovery.selected_source_path = Some(next_source);
+                if source_changed {
+                    self.recovery.inspection = None;
+                    self.recovery.dest_check = None;
+                    self.recovery.image_dest_check = None;
+                    self.recovery.sector_hex_offset = 0;
+                    self.recovery.sector_hex_bytes.clear();
+                }
                 self.recovery.candidates = candidates;
                 self.recovery.virtual_tree = virtual_tree;
                 #[cfg(feature = "rune-ui")]
-                self.widgets.sync_recovery_tree(&self.recovery.virtual_tree);
+                {
+                    self.widgets.sync_recovery_tree(&self.recovery.virtual_tree);
+                    self.widgets.recovery_preview_pixels = None;
+                    if source_changed {
+                        self.widgets.recovery_hex_offset_edit.text = "0".to_string();
+                    }
+                }
                 self.recovery.selected_candidate_ids.clear();
                 self.recovery.focused_candidate_id = None;
                 self.recovery.preview = None;
+                self.recovery.scan_summary = None;
+                self.recovery.scan_progress = None;
                 self.status_message = format!(
                     "Loaded recovery session {}: {} candidate(s)",
                     session.id,
@@ -1523,9 +1578,16 @@ impl GuiState {
                         self.recovery.active_session_id = None;
                         self.recovery.candidates.clear();
                         self.recovery.virtual_tree.clear();
+                        #[cfg(feature = "rune-ui")]
+                        {
+                            self.widgets.sync_recovery_tree(&[]);
+                            self.widgets.recovery_preview_pixels = None;
+                        }
                         self.recovery.selected_candidate_ids.clear();
                         self.recovery.focused_candidate_id = None;
                         self.recovery.preview = None;
+                        self.recovery.scan_summary = None;
+                        self.recovery.scan_progress = None;
                     }
                     self.status_message = format!("Deleted recovery session {session_id}");
                 }

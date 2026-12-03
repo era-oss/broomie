@@ -74,7 +74,15 @@ pub fn scan_exfat(
     fat.truncate(fat_read);
 
     // Read root directory first to find the Allocation Bitmap (`0x81`) and walk subdirectories.
-    let root_bytes = read_exfat_chain(reader, &hdr, &fat, hdr.root_cluster, 8 * 1024 * 1024)?;
+    let root_bytes = read_exfat_chain(
+        reader,
+        &hdr,
+        &fat,
+        hdr.root_cluster,
+        8 * 1024 * 1024,
+        false,
+        None,
+    )?;
     let mut free_map: Option<FreeExtentMap> = None;
 
     for ent in root_bytes.as_chunks::<32>().0 {
@@ -94,6 +102,8 @@ pub fn scan_exfat(
                     bm_cluster,
                     usize::try_from(bm_len.min(MAX_BITMAP_BYTES as u64))
                         .unwrap_or(MAX_BITMAP_BYTES),
+                    false,
+                    Some(bm_len),
                 )?;
                 free_map = Some(FreeExtentMap::from_bitmap(
                     &bm_bytes,
@@ -116,16 +126,30 @@ pub fn scan_exfat(
     }];
     let mut candidates = Vec::new();
     let mut visited = HashSet::new();
-    let mut queue = vec![("<Deleted Root>".to_string(), hdr.root_cluster, 0usize)];
+    let mut queue = vec![(
+        "<Deleted Root>".to_string(),
+        hdr.root_cluster,
+        0usize,
+        false,
+        None::<u64>,
+    )];
 
-    while let Some((dir_path, cluster, depth)) = queue.pop() {
+    while let Some((dir_path, cluster, depth, dir_no_fat_chain, dir_data_len)) = queue.pop() {
         if cancel.is_cancelled() || depth > 32 || !visited.insert(cluster) {
             continue;
         }
         let dir_bytes = if cluster == hdr.root_cluster {
             root_bytes.clone()
         } else {
-            read_exfat_chain(reader, &hdr, &fat, cluster, 8 * 1024 * 1024)?
+            read_exfat_chain(
+                reader,
+                &hdr,
+                &fat,
+                cluster,
+                8 * 1024 * 1024,
+                dir_no_fat_chain,
+                dir_data_len,
+            )?
         };
 
         let entries: Vec<&[u8]> = dir_bytes
@@ -193,20 +217,31 @@ pub fn scan_exfat(
             }
             let safe_leaf = portable_name(&orig_name);
 
+            let max_cluster_excl = u64::from(hdr.cluster_count) + 2;
             if is_dir {
-                if first_cluster >= 2 && first_cluster < hdr.cluster_count + 2 {
+                if first_cluster >= 2 && u64::from(first_cluster) < max_cluster_excl {
                     dir_nodes.push(DirNodeInput {
                         id: u64::from(first_cluster),
                         parent_id: u64::from(cluster),
                         name: safe_leaf.clone(),
                         is_root: false,
                     });
-                    queue.push((format!("{dir_path}/{safe_leaf}"), first_cluster, depth + 1));
+                    queue.push((
+                        format!("{dir_path}/{safe_leaf}"),
+                        first_cluster,
+                        depth + 1,
+                        no_fat_chain,
+                        Some(data_length),
+                    ));
                 }
                 continue;
             }
 
-            if !is_deleted || data_length == 0 || first_cluster < 2 {
+            if !is_deleted
+                || data_length == 0
+                || first_cluster < 2
+                || u64::from(first_cluster) >= max_cluster_excl
+            {
                 continue;
             }
 
@@ -277,15 +312,50 @@ fn read_exfat_chain(
     fat: &[u8],
     start_cluster: u32,
     max_bytes: usize,
+    no_fat_chain: bool,
+    data_length: Option<u64>,
 ) -> Result<Vec<u8>, RecoveryError> {
+    let target_bytes = match data_length {
+        Some(len) => usize::try_from(len.min(max_bytes as u64)).unwrap_or(max_bytes),
+        None => max_bytes,
+    };
+    if target_bytes == 0 {
+        return Ok(Vec::new());
+    }
+
     let mut out = Vec::new();
+    let csize = usize::try_from(hdr.cluster_size).unwrap_or(4096);
+    let max_cluster_excl = u64::from(hdr.cluster_count) + 2;
+
+    if no_fat_chain {
+        let mut cur_u64 = u64::from(start_cluster);
+        while cur_u64 >= 2 && cur_u64 < max_cluster_excl && out.len() < target_bytes {
+            let off = hdr
+                .cluster_heap_offset
+                .saturating_add((cur_u64 - 2).saturating_mul(hdr.cluster_size));
+            let take = csize.min(target_bytes - out.len());
+            let old = out.len();
+            out.resize(old + take, 0);
+            let got = reader.read_exact_or_eof(off, &mut out[old..old + take])?;
+            out.truncate(old + got);
+            if got < take {
+                break;
+            }
+            cur_u64 = cur_u64.saturating_add(1);
+        }
+        return Ok(out);
+    }
+
     let mut cur = start_cluster;
     let mut visited = HashSet::new();
-    let csize = usize::try_from(hdr.cluster_size).unwrap_or(4096);
 
-    while cur >= 2 && cur < hdr.cluster_count + 2 && visited.insert(cur) && out.len() < max_bytes {
+    while cur >= 2
+        && u64::from(cur) < max_cluster_excl
+        && visited.insert(cur)
+        && out.len() < target_bytes
+    {
         let off = cluster_to_offset(hdr, cur);
-        let take = csize.min(max_bytes - out.len());
+        let take = csize.min(target_bytes - out.len());
         let old = out.len();
         out.resize(old + take, 0);
         let got = reader.read_exact_or_eof(off, &mut out[old..old + take])?;
@@ -311,8 +381,9 @@ fn recover_exfat_extents(
     let mut cur = start_cluster;
     let mut visited = HashSet::new();
     let mut count = 0u64;
+    let max_cluster_excl = u64::from(hdr.cluster_count) + 2;
 
-    while count < needed && cur >= 2 && cur < hdr.cluster_count + 2 && visited.insert(cur) {
+    while count < needed && cur >= 2 && u64::from(cur) < max_cluster_excl && visited.insert(cur) {
         let off = cluster_to_offset(hdr, cur);
         if let Some(last) = out.last_mut()
             && last.offset.saturating_add(last.length) == off
@@ -330,11 +401,13 @@ fn recover_exfat_extents(
         if next == 0 {
             let rem = needed - count;
             for delta in 1..=rem {
-                let c = cur.saturating_add(u32::try_from(delta).unwrap_or(u32::MAX));
-                if c >= hdr.cluster_count + 2 {
+                let c = u64::from(cur).saturating_add(delta);
+                if c >= max_cluster_excl {
                     break;
                 }
-                let coff = cluster_to_offset(hdr, c);
+                let coff = hdr
+                    .cluster_heap_offset
+                    .saturating_add((c - 2).saturating_mul(hdr.cluster_size));
                 if let Some(last) = out.last_mut()
                     && last.offset.saturating_add(last.length) == coff
                 {

@@ -239,7 +239,7 @@ pub fn parse_tmutil_output(stdout: &str) -> Vec<SnapshotInfo> {
             continue;
         }
         let created_at = parse_tmutil_timestamp(trimmed);
-        let root_path = PathBuf::from("/Volumes/.timemachine").join(trimmed);
+        let root_path = resolve_apfs_snapshot_root(trimmed);
         out.push(SnapshotInfo {
             id: format!("apfs:{trimmed}"),
             provider: SnapshotProvider::ApfsTimeMachine,
@@ -270,13 +270,19 @@ pub fn parse_vssadmin_output(stdout: &str) -> Vec<SnapshotInfo> {
             if let Some(dev) = cur_device.take() {
                 let id = cur_id.take().unwrap_or_else(|| dev.clone());
                 let vol = cur_vol.take().unwrap_or_default();
-                let name = dev.rsplit('\\').next().unwrap_or(&dev).to_string();
+                let normalized_dev = normalize_vss_root(&dev);
+                let name = normalized_dev
+                    .trim_end_matches('\\')
+                    .rsplit('\\')
+                    .next()
+                    .unwrap_or(&normalized_dev)
+                    .to_string();
                 out.push(SnapshotInfo {
                     id: format!("vss:{id}"),
                     provider: SnapshotProvider::WindowsVss,
                     name,
                     created_at: cur_created.take(),
-                    root_path: PathBuf::from(dev),
+                    root_path: PathBuf::from(normalized_dev),
                     volume: vol,
                     description: None,
                     is_read_only: true,
@@ -291,22 +297,26 @@ pub fn parse_vssadmin_output(stdout: &str) -> Vec<SnapshotInfo> {
         } else if let Some(val) = trimmed.strip_prefix("Shadow Copy Volume:") {
             cur_device = Some(val.trim().to_string());
         } else if let Some(val) = trimmed.strip_prefix("Creation Time:") {
-            cur_created = DateTime::parse_from_rfc3339(val.trim())
-                .ok()
-                .map(|d| d.with_timezone(&Utc));
+            cur_created = parse_vss_creation_time(val.trim());
         }
     }
 
     if let Some(dev) = cur_device {
         let id = cur_id.unwrap_or_else(|| dev.clone());
         let vol = cur_vol.unwrap_or_default();
-        let name = dev.rsplit('\\').next().unwrap_or(&dev).to_string();
+        let normalized_dev = normalize_vss_root(&dev);
+        let name = normalized_dev
+            .trim_end_matches('\\')
+            .rsplit('\\')
+            .next()
+            .unwrap_or(&normalized_dev)
+            .to_string();
         out.push(SnapshotInfo {
             id: format!("vss:{id}"),
             provider: SnapshotProvider::WindowsVss,
             name,
             created_at: cur_created,
-            root_path: PathBuf::from(dev),
+            root_path: PathBuf::from(normalized_dev),
             volume: vol,
             description: None,
             is_read_only: true,
@@ -356,6 +366,179 @@ fn parse_tmutil_timestamp(name: &str) -> Option<DateTime<Utc>> {
         .map(|n| Utc.from_utc_datetime(&n))
 }
 
+/// Ensures Windows VSS `\\?\GLOBALROOT\...` paths carry a trailing backslash so Win32 directory
+/// enumeration opens the filesystem root rather than the raw volume device.
+#[must_use]
+pub fn normalize_vss_root(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let unified = trimmed.replace('/', "\\");
+    if unified.len() >= 15
+        && unified[..15].eq_ignore_ascii_case(r"\\?\GLOBALROOT\")
+        && !unified.ends_with('\\')
+    {
+        format!(r"{unified}\")
+    } else {
+        unified
+    }
+}
+
+fn is_vss_globalroot_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let unified = s.replace('/', "\\");
+    unified.len() >= 15 && unified[..15].eq_ignore_ascii_case(r"\\?\GLOBALROOT\")
+}
+
+fn parse_vss_creation_time(raw: &str) -> Option<DateTime<Utc>> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for fmt in [
+        "%m/%d/%Y %I:%M:%S %p",
+        "%m/%d/%Y %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y/%m/%d %H:%M:%S",
+        "%d/%m/%Y %H:%M:%S",
+        "%d.%m.%Y %H:%M:%S",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(raw, fmt) {
+            return Some(Utc.from_utc_datetime(&naive));
+        }
+    }
+    None
+}
+
+fn resolve_apfs_snapshot_root(snapshot_name: &str) -> PathBuf {
+    resolve_apfs_snapshot_root_in(Path::new("/Volumes"), snapshot_name)
+}
+
+/// Resolves mounted macOS APFS Time Machine local snapshot paths beneath `volumes_root`.
+#[must_use]
+pub fn resolve_apfs_snapshot_root_in(volumes_root: &Path, snapshot_name: &str) -> PathBuf {
+    let tm_root = volumes_root.join(".timemachine");
+    let direct = tm_root.join(snapshot_name);
+    if direct.is_dir() {
+        return direct;
+    }
+
+    if let Some(date_stem) = snapshot_name
+        .strip_prefix("com.apple.TimeMachine.")
+        .and_then(|rest| rest.split('.').next())
+    {
+        let backup_name = format!("{date_stem}.backup");
+        if let Ok(uuids) = fs::read_dir(&tm_root) {
+            for uuid_ent in uuids.flatten() {
+                let uuid_path = uuid_ent.path();
+                if !uuid_path.is_dir() {
+                    continue;
+                }
+                let backup_dir = uuid_path.join(&backup_name);
+                if backup_dir.is_dir() {
+                    return backup_dir;
+                }
+                let named_dir = uuid_path.join(snapshot_name);
+                if named_dir.is_dir() {
+                    return named_dir;
+                }
+            }
+        }
+
+        let legacy_db = volumes_root
+            .join("com.apple.TimeMachine.localsnapshots")
+            .join("Backups.backupdb");
+        if let Ok(hosts) = fs::read_dir(&legacy_db) {
+            for host_ent in hosts.flatten() {
+                let host_dir = host_ent.path();
+                if !host_dir.is_dir() {
+                    continue;
+                }
+                let Ok(snaps) = fs::read_dir(&host_dir) else {
+                    continue;
+                };
+                for snap_ent in snaps.flatten() {
+                    let sname = snap_ent.file_name().to_string_lossy().into_owned();
+                    if sname.starts_with(date_stem) && snap_ent.path().is_dir() {
+                        return snap_ent.path();
+                    }
+                }
+            }
+        }
+    }
+
+    direct
+}
+
+fn resolve_snapshot_root(snapshot_root: &Path) -> Result<(PathBuf, bool), RecoveryError> {
+    if is_vss_globalroot_path(snapshot_root) {
+        let normalized = PathBuf::from(normalize_vss_root(&snapshot_root.to_string_lossy()));
+        if let Ok(canon) = fs::canonicalize(&normalized)
+            && is_vss_globalroot_path(&canon)
+        {
+            return Ok((canon, true));
+        }
+        let meta = fs::metadata(&normalized)?;
+        if !meta.is_dir() {
+            return Err(RecoveryError::NotFound(format!(
+                "snapshot directory does not exist: {}",
+                normalized.display()
+            )));
+        }
+        return Ok((normalized, true));
+    }
+
+    if !snapshot_root.exists()
+        && let Some(file_name) = snapshot_root.file_name().and_then(|s| s.to_str())
+        && file_name.starts_with("com.apple.TimeMachine.")
+    {
+        let resolved = resolve_apfs_snapshot_root(file_name);
+        if resolved.is_dir() {
+            return Ok((fs::canonicalize(resolved)?, false));
+        }
+    }
+
+    Ok((fs::canonicalize(snapshot_root)?, false))
+}
+
+fn resolve_snapshot_subpath(
+    canon_root: &Path,
+    is_vss_globalroot: bool,
+    safe_rel: &Path,
+) -> Result<PathBuf, RecoveryError> {
+    if safe_rel.as_os_str().is_empty() {
+        return Ok(canon_root.to_path_buf());
+    }
+
+    // Walk component-by-component first to reject any symlink/junction inside the snapshot tree.
+    let mut cur = canon_root.to_path_buf();
+    for comp in safe_rel.components() {
+        cur.push(comp.as_os_str());
+        let meta = fs::symlink_metadata(&cur)?;
+        if meta.file_type().is_symlink() {
+            return Err(RecoveryError::PathTraversal(format!(
+                "symlink escaped snapshot root: {}",
+                safe_rel.display()
+            )));
+        }
+    }
+
+    if is_vss_globalroot {
+        if let Ok(canon_target) = fs::canonicalize(&cur)
+            && canon_target.starts_with(canon_root)
+        {
+            return Ok(canon_target);
+        }
+        return Ok(cur);
+    }
+
+    let canon_target = fs::canonicalize(&cur)?;
+    if !canon_target.starts_with(canon_root) {
+        return Err(RecoveryError::PathTraversal(format!(
+            "symlink escaped snapshot root: {}",
+            safe_rel.display()
+        )));
+    }
+    Ok(canon_target)
+}
+
 /// Lazily lists immediate children of `snapshot_root / rel_path` while enforcing strict
 /// relative-path traversal rejection and symlink confinement within `snapshot_root`.
 pub fn browse_snapshot_dir(
@@ -363,20 +546,8 @@ pub fn browse_snapshot_dir(
     rel_path: &Path,
 ) -> Result<Vec<SnapshotEntry>, RecoveryError> {
     let safe_rel = validate_relative_subpath(rel_path)?;
-    let canon_root = fs::canonicalize(snapshot_root)?;
-    let target_dir = if safe_rel.as_os_str().is_empty() {
-        canon_root.clone()
-    } else {
-        canon_root.join(&safe_rel)
-    };
-
-    let canon_target = fs::canonicalize(&target_dir)?;
-    if !canon_target.starts_with(&canon_root) {
-        return Err(RecoveryError::PathTraversal(format!(
-            "symlink escaped snapshot root: {}",
-            rel_path.display()
-        )));
-    }
+    let (canon_root, is_vss) = resolve_snapshot_root(snapshot_root)?;
+    let canon_target = resolve_snapshot_subpath(&canon_root, is_vss, &safe_rel)?;
     if !canon_target.is_dir() {
         return Err(RecoveryError::NotFound(format!(
             "snapshot directory does not exist: {}",
@@ -431,7 +602,7 @@ pub fn restore_snapshot_items(
     forbidden_prefixes: &[PathBuf],
 ) -> Result<RecoveryExportSummary, RecoveryError> {
     let safe_dest = validate_safe_restore_target(dest_dir, forbidden_prefixes)?;
-    let canon_root = fs::canonicalize(snapshot_root)?;
+    let (canon_root, is_vss) = resolve_snapshot_root(snapshot_root)?;
 
     let mut summary = RecoveryExportSummary {
         total_requested: rel_paths.len(),
@@ -444,7 +615,14 @@ pub fn restore_snapshot_items(
     };
 
     for rel in rel_paths {
-        match restore_single_snapshot_path(&canon_root, rel, &safe_dest, conflict_policy, dry_run) {
+        match restore_single_snapshot_path(
+            &canon_root,
+            is_vss,
+            rel,
+            &safe_dest,
+            conflict_policy,
+            dry_run,
+        ) {
             Ok(item) => {
                 if item.skipped {
                     summary.skipped += 1;
@@ -476,6 +654,7 @@ pub fn restore_snapshot_items(
 
 fn restore_single_snapshot_path(
     canon_root: &Path,
+    is_vss: bool,
     rel: &Path,
     safe_dest: &Path,
     conflict_policy: ConflictPolicy,
@@ -488,14 +667,7 @@ fn restore_single_snapshot_path(
         ));
     }
 
-    let src_path = canon_root.join(&safe_rel);
-    let canon_src = fs::canonicalize(&src_path)?;
-    if !canon_src.starts_with(canon_root) {
-        return Err(RecoveryError::PathTraversal(format!(
-            "snapshot path escaped root: {}",
-            rel.display()
-        )));
-    }
+    let canon_src = resolve_snapshot_subpath(canon_root, is_vss, &safe_rel)?;
 
     let meta = fs::symlink_metadata(&canon_src)?;
     let leaf_name = safe_rel

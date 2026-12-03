@@ -194,15 +194,24 @@ fn inspect_file(path: &Path, size_bytes: u64, check_bad_extensions: bool) -> Opt
     };
     let header = &header[..n];
 
-    let detected = infer::get(header);
     let current_ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .filter(|e| !e.is_empty());
 
+    // `infer` scans the first ~1 KiB for `%PDF-`, which false-positives on `.json`/`.txt`/source
+    // files that merely mention `"%PDF-"` in text. Only treat a `pdf` detection as genuine when
+    // `%PDF-` begins the file (after optional BOM/whitespace) or the extension is `.pdf`/`.ai`.
+    let detected = infer::get(header).filter(|kind| {
+        kind.extension() != "pdf"
+            || matches!(current_ext.as_deref(), Some("pdf" | "ai"))
+            || is_pdf_magic_header(header)
+    });
+
     let bad_extension = if check_bad_extensions
         && let (Some(curr), Some(kind)) = (current_ext.as_deref(), detected)
+        && !is_ignored_extension(curr)
         && !extensions_are_compatible(curr, kind.extension(), kind.mime_type())
     {
         Some(BadExtensionEntry {
@@ -228,6 +237,10 @@ fn inspect_file(path: &Path, size_bytes: u64, check_bad_extensions: bool) -> Opt
             })
     });
 
+    if broken.is_none() && bad_extension.is_none() {
+        return None;
+    }
+
     Some(FileOutcome {
         broken,
         bad_extension,
@@ -250,10 +263,7 @@ fn select_structural_format(
     if header.starts_with(b"PK\x03\x04") || header.starts_with(b"PK\x05\x06") {
         return Some(StructuralFormat::Zip);
     }
-    if header[..header.len().min(PDF_HEADER_SEARCH_BYTES)]
-        .windows(5)
-        .any(|w| w == b"%PDF-")
-    {
+    if is_pdf_magic_header(header) {
         return Some(StructuralFormat::Pdf);
     }
 
@@ -354,8 +364,11 @@ fn verify_png(path: &Path, file: &mut File, size_bytes: u64, header: &[u8]) -> R
     if size_bytes <= SMALL_IMAGE_DECODE_LIMIT_BYTES {
         let bytes = read_entire_file(file, size_bytes)
             .map_err(|e| format!("failed reading PNG for decode ({}): {e}", path.display()))?;
-        image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-            .map_err(|e| format!("PNG decode failed: {e}"))?;
+        if let Err(err) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+            && !is_non_corrupt_image_error(&err)
+        {
+            return Err(format!("PNG decode failed: {err}"));
+        }
     }
 
     Ok(())
@@ -372,8 +385,11 @@ fn verify_jpeg(path: &Path, file: &mut File, size_bytes: u64, header: &[u8]) -> 
         if !bytes_contain_jpeg_eoi(&bytes) {
             return Err("missing JPEG EOI marker".to_string());
         }
-        image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
-            .map_err(|e| format!("JPEG decode failed: {e}"))?;
+        if let Err(err) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+            && !is_non_corrupt_image_error(&err)
+        {
+            return Err(format!("JPEG decode failed: {err}"));
+        }
         return Ok(());
     }
 
@@ -524,6 +540,26 @@ fn read_entire_file(file: &mut File, size_bytes: u64) -> std::io::Result<Vec<u8>
     Ok(buf)
 }
 
+fn is_pdf_magic_header(header: &[u8]) -> bool {
+    let stripped_bom = header.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(header);
+    stripped_bom.trim_ascii_start().starts_with(b"%PDF-")
+}
+
+fn is_non_corrupt_image_error(err: &image::ImageError) -> bool {
+    matches!(
+        err,
+        image::ImageError::Limits(_) | image::ImageError::Unsupported(_)
+    )
+}
+
+fn is_ignored_extension(ext: &str) -> bool {
+    ext.bytes().all(|b| b.is_ascii_digit())
+        || matches!(
+            ext,
+            "bak" | "tmp" | "part" | "crdownload" | "download" | "orig" | "old"
+        )
+}
+
 fn extensions_are_compatible(current: &str, detected_ext: &str, detected_mime: &str) -> bool {
     if current == detected_ext {
         return true;
@@ -531,9 +567,34 @@ fn extensions_are_compatible(current: &str, detected_ext: &str, detected_mime: &
 
     match detected_ext {
         "jpg" if matches!(current, "jpg" | "jpeg" | "jpe" | "jfif") => return true,
-        "tif" if matches!(current, "tif" | "tiff") => return true,
+        "tif"
+            if matches!(
+                current,
+                "tif" | "tiff" | "dng" | "cr2" | "nef" | "arw" | "orf" | "pef" | "sr2" | "rw2"
+            ) =>
+        {
+            return true;
+        }
+        "bmp" if matches!(current, "bmp" | "dib") => return true,
+        "ico" if matches!(current, "ico" | "cur") => return true,
+        "psd" if matches!(current, "psd" | "psb") => return true,
+        "pdf" if matches!(current, "pdf" | "ai") => return true,
+        "ps" if matches!(current, "ps" | "eps" | "ai") => return true,
         "html" if matches!(current, "htm" | "html" | "xhtml") => return true,
-        "mp4" | "m4v" | "m4a" if matches!(current, "mp4" | "m4v" | "m4a" | "f4v") => return true,
+        "mp4" | "m4v" | "m4a"
+            if matches!(
+                current,
+                "mp4" | "m4v" | "m4a" | "m4b" | "m4p" | "m4r" | "f4v" | "3gp" | "3g2"
+            ) =>
+        {
+            return true;
+        }
+        "heic" | "heif" | "avif" if matches!(current, "heic" | "heif" | "hif" | "avif") => {
+            return true;
+        }
+        "mkv" | "webm" if matches!(current, "mkv" | "webm" | "mka" | "mks" | "mk3d") => {
+            return true;
+        }
         "mpg" if matches!(current, "mpg" | "mpeg") => return true,
         "ogg" | "oga" | "ogv" | "opus" if matches!(current, "ogg" | "oga" | "ogv" | "opus") => {
             return true;
@@ -544,7 +605,22 @@ fn extensions_are_compatible(current: &str, detected_ext: &str, detected_mime: &
         "exe" | "dll"
             if matches!(
                 current,
-                "exe" | "dll" | "sys" | "scr" | "ocx" | "cpl" | "efi" | "pyd"
+                "exe"
+                    | "dll"
+                    | "sys"
+                    | "scr"
+                    | "ocx"
+                    | "cpl"
+                    | "efi"
+                    | "pyd"
+                    | "node"
+                    | "ax"
+                    | "drv"
+                    | "mui"
+                    | "acm"
+                    | "ime"
+                    | "tsp"
+                    | "winmd"
             ) =>
         {
             return true;
@@ -552,7 +628,7 @@ fn extensions_are_compatible(current: &str, detected_ext: &str, detected_mime: &
         "elf"
             if matches!(
                 current,
-                "elf" | "so" | "o" | "ko" | "node" | "axf" | "bin" | "appimage"
+                "elf" | "so" | "o" | "ko" | "node" | "axf" | "bin" | "appimage" | "out" | "prx"
             ) =>
         {
             return true;
@@ -560,11 +636,39 @@ fn extensions_are_compatible(current: &str, detected_ext: &str, detected_mime: &
         "mach" if matches!(current, "mach" | "dylib" | "so" | "o" | "bundle") => {
             return true;
         }
-        "gz" if matches!(current, "gz" | "tgz" | "svgz" | "crate") => return true,
+        "tar" if matches!(current, "tar" | "ova" | "gem" | "cpgz") => return true,
+        "gz" if matches!(
+            current,
+            "gz" | "tgz"
+                | "svgz"
+                | "crate"
+                | "blend"
+                | "dia"
+                | "xopp"
+                | "gnumeric"
+                | "cpgz"
+                | "unitypackage"
+        ) =>
+        {
+            return true;
+        }
         "bz2" if matches!(current, "bz2" | "tbz" | "tbz2") => return true,
-        "xz" if matches!(current, "xz" | "txz") => return true,
+        "xz" if matches!(current, "xz" | "txz" | "lzma" | "tlz") => return true,
         "zst" if matches!(current, "zst" | "zstd" | "tzst") => return true,
-        "sqlite" if matches!(current, "sqlite" | "sqlite3" | "db" | "db3" | "s3db") => {
+        "sqlite"
+            if matches!(
+                current,
+                "sqlite"
+                    | "sqlite3"
+                    | "db"
+                    | "db3"
+                    | "s3db"
+                    | "sqlitedb"
+                    | "gpkg"
+                    | "mbtiles"
+                    | "anki2"
+            ) =>
+        {
             return true;
         }
         _ => {}
@@ -663,6 +767,44 @@ fn is_zip_container_extension(ext: &str) -> bool {
             | "odg"
             | "odf"
             | "odb"
+            | "sketch"
+            | "love"
+            | "mcpack"
+            | "mcworld"
+            | "mcaddon"
+            | "ipsw"
+            | "sublime-package"
+            | "osz"
+            | "egg"
+            | "pex"
+            | "pyz"
+            | "potm"
+            | "xlam"
+            | "docb"
+            | "ppsx"
+            | "ppsm"
+            | "sldx"
+            | "sldm"
+            | "xltm"
+            | "dotm"
+            | "oxt"
+            | "xmind"
+            | "sb3"
+            | "jmod"
+            | "ggb"
+            | "twbx"
+            | "pbix"
+            | "usdz"
+            | "reality"
+            | "appxbundle"
+            | "msixbundle"
+            | "eappx"
+            | "emsix"
+            | "xap"
+            | "slx"
+            | "mlx"
+            | "ifczip"
+            | "f3d"
     )
 }
 
@@ -678,6 +820,9 @@ fn is_markup_extension(ext: &str) -> bool {
             | "csproj"
             | "fsproj"
             | "vbproj"
+            | "vcproj"
+            | "vcxproj"
+            | "vcxitems"
             | "props"
             | "targets"
             | "xsd"
@@ -695,6 +840,39 @@ fn is_markup_extension(ext: &str) -> bool {
             | "manifest"
             | "ui"
             | "qrc"
+            | "iml"
+            | "ipr"
+            | "iws"
+            | "resx"
+            | "dtd"
+            | "wsdl"
+            | "wadl"
+            | "xib"
+            | "storyboard"
+            | "xcworkspacedata"
+            | "xcscheme"
+            | "entitlements"
+            | "tcx"
+            | "osm"
+            | "drawio"
+            | "dio"
+            | "rdf"
+            | "owl"
+            | "opml"
+            | "xspf"
+            | "ttml"
+            | "smil"
+            | "mml"
+            | "mathml"
+            | "fb2"
+            | "ncx"
+            | "scxml"
+            | "bpmn"
+            | "dmn"
+            | "jrxml"
+            | "glade"
+            | "ts"
+            | "strings"
     )
 }
 

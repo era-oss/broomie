@@ -133,7 +133,16 @@ pub async fn run_touchid_at(
                 return write_action_human(out, &output);
             }
 
-            let existing = std::fs::read_to_string(sudo_local_path).ok();
+            let existing = match std::fs::read_to_string(sudo_local_path) {
+                Ok(content) => Some(content),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => {
+                    return Err(miette!(
+                        "refusing to modify {}: failed to read existing PAM file ({err})",
+                        sudo_local_path.display()
+                    ));
+                }
+            };
             let rendered = render_sudo_local_with_tid(existing.as_deref(), enable);
             let diff = render_line_diff(
                 existing.as_deref().unwrap_or(""),

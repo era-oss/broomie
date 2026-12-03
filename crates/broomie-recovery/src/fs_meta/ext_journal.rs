@@ -4,7 +4,7 @@
 //! Adapted from `sudo-py-dev/reclaim` (`allocation/ext.rs`, `allocation/journal.rs`) under the
 //! MIT License.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::DateTime;
 use tokio_util::sync::CancellationToken;
@@ -26,6 +26,11 @@ const JBD2_DESCRIPTOR_BLOCK: u32 = 1;
 const JBD2_COMMIT_BLOCK: u32 = 2;
 const JBD2_SUPERBLOCK_V1: u32 = 3;
 const JBD2_SUPERBLOCK_V2: u32 = 4;
+const JBD2_FEATURE_INCOMPAT_64BIT: u32 = 0x02;
+const JBD2_FEATURE_INCOMPAT_CSUM_V3: u32 = 0x10;
+const JBD2_FLAG_SAME_UUID: u32 = 0x02;
+const JBD2_FLAG_LAST_TAG: u32 = 0x08;
+const MAX_EXTENTS_PER_INODE: usize = 65_536;
 
 /// Parsed ext2/3/4 superblock geometry.
 #[derive(Debug, Clone)]
@@ -172,7 +177,7 @@ fn parse_ext_superblock(
     let mut groups = Vec::with_capacity(group_count);
     for g in 0..group_count {
         let off = g * desc_size;
-        if off + 32 > bgdt.len() {
+        if off.saturating_add(desc_size) > bgdt.len() {
             break;
         }
         let rec = &bgdt[off..off + desc_size];
@@ -312,10 +317,29 @@ fn scan_jbd2_journal(
     }
 
     let total_j_blocks = journal_blocks.len() / j_bs;
-    let tag_size = if btype == JBD2_SUPERBLOCK_V2 { 16 } else { 8 };
+    let s_feature_incompat = if btype == JBD2_SUPERBLOCK_V2 && j_bs >= 0x2C {
+        u32::from_be_bytes([
+            journal_blocks[0x28],
+            journal_blocks[0x29],
+            journal_blocks[0x2A],
+            journal_blocks[0x2B],
+        ])
+    } else {
+        0
+    };
+    let has_csum_v3 = (s_feature_incompat & JBD2_FEATURE_INCOMPAT_CSUM_V3) != 0;
+    let has_64bit = (s_feature_incompat & JBD2_FEATURE_INCOMPAT_64BIT) != 0;
+    let tag_size = if has_csum_v3 {
+        16usize
+    } else if has_64bit {
+        12usize
+    } else {
+        8usize
+    };
 
-    // Map backed-up inode table block numbers -> latest older copy in journal, plus directory entries.
-    let mut inode_table_blocks: HashMap<u64, Vec<u8>> = HashMap::new();
+    // Map backed-up inode table block numbers -> per-transaction copies `(h_sequence, data)`,
+    // plus directory entries.
+    let mut inode_table_blocks: BTreeMap<u64, Vec<(u32, Vec<u8>)>> = BTreeMap::new();
     let mut dir_names: HashMap<u32, String> = HashMap::new();
     let inode_blocks_per_group =
         (sb.inodes_per_group * sb.inode_size as u64).div_ceil(sb.block_size);
@@ -325,6 +349,7 @@ fn scan_jbd2_journal(
         let blk = &journal_blocks[j_idx * j_bs..(j_idx + 1) * j_bs];
         let h_magic = u32::from_be_bytes([blk[0], blk[1], blk[2], blk[3]]);
         let h_type = u32::from_be_bytes([blk[4], blk[5], blk[6], blk[7]]);
+        let h_sequence = u32::from_be_bytes([blk[8], blk[9], blk[10], blk[11]]);
 
         if h_magic != JBD2_MAGIC || h_type != JBD2_DESCRIPTOR_BLOCK {
             j_idx += 1;
@@ -341,8 +366,18 @@ fn scan_jbd2_journal(
                 blk[pos + 2],
                 blk[pos + 3],
             ]));
-            let (flags, fs_blk) = if btype == JBD2_SUPERBLOCK_V2 {
-                let fl = u16::from_be_bytes([blk[pos + 6], blk[pos + 7]]);
+            let (flags, fs_blk) = if has_csum_v3 {
+                let fl =
+                    u32::from_be_bytes([blk[pos + 4], blk[pos + 5], blk[pos + 6], blk[pos + 7]]);
+                let hi = u64::from(u32::from_be_bytes([
+                    blk[pos + 8],
+                    blk[pos + 9],
+                    blk[pos + 10],
+                    blk[pos + 11],
+                ]));
+                (fl, (hi << 32) | fs_blk_lo)
+            } else if has_64bit {
+                let fl = u32::from(u16::from_be_bytes([blk[pos + 6], blk[pos + 7]]));
                 let hi = u64::from(u32::from_be_bytes([
                     blk[pos + 8],
                     blk[pos + 9],
@@ -351,7 +386,7 @@ fn scan_jbd2_journal(
                 ]));
                 (fl, (hi << 32) | fs_blk_lo)
             } else {
-                let fl = u16::from_be_bytes([blk[pos + 6], blk[pos + 7]]);
+                let fl = u32::from(u16::from_be_bytes([blk[pos + 6], blk[pos + 7]]));
                 (fl, fs_blk_lo)
             };
 
@@ -361,18 +396,21 @@ fn scan_jbd2_journal(
             });
 
             if is_inode_tbl {
-                inode_table_blocks.insert(fs_blk, data_blk.to_vec());
+                inode_table_blocks
+                    .entry(fs_blk)
+                    .or_default()
+                    .push((h_sequence, data_blk.to_vec()));
             } else {
                 parse_ext_dir_block(data_blk, &mut dir_names);
             }
 
             // JBD2_FLAG_SAME_UUID = 0x02 (omits 16-byte UUID); JBD2_FLAG_LAST_TAG = 0x08.
             pos += tag_size;
-            if (flags & 0x02) == 0 {
+            if (flags & JBD2_FLAG_SAME_UUID) == 0 {
                 pos += 16;
             }
             data_idx += 1;
-            if (flags & 0x08) != 0 {
+            if (flags & JBD2_FLAG_LAST_TAG) != 0 {
                 break;
             }
         }
@@ -395,7 +433,10 @@ fn scan_jbd2_journal(
     let mut seen_inodes = HashSet::new();
     let mut candidates = Vec::new();
 
-    for (blk_num, blk_data) in inode_table_blocks {
+    for (blk_num, mut snapshots) in inode_table_blocks {
+        // Order newest transaction first so we pick the most recent intact inode snapshot.
+        snapshots.sort_by_key(|a| std::cmp::Reverse(a.0));
+
         // Find matching block group to compute inode numbers.
         let Some((g_idx, grp)) = sb.groups.iter().enumerate().find(|(_, g)| {
             blk_num >= g.inode_table && blk_num < g.inode_table + inode_blocks_per_group
@@ -405,14 +446,6 @@ fn scan_jbd2_journal(
         let rel_blk = blk_num - grp.inode_table;
 
         for slot in 0..inodes_per_block {
-            let off = slot * sb.inode_size;
-            let raw_inode = &blk_data[off..off + sb.inode_size];
-            let mode = u16::from_le_bytes([raw_inode[0], raw_inode[1]]);
-            let is_regular = (mode & 0xF000) == 0x8000;
-            if !is_regular {
-                continue;
-            }
-
             let inum_u64 = (g_idx as u64) * sb.inodes_per_group
                 + rel_blk * (inodes_per_block as u64)
                 + (slot as u64)
@@ -420,95 +453,109 @@ fn scan_jbd2_journal(
             let Ok(inum) = u32::try_from(inum_u64) else {
                 continue;
             };
-            if !seen_inodes.insert(inum) {
+            if seen_inodes.contains(&inum) {
                 continue;
             }
 
-            let size_lo = u64::from(u32::from_le_bytes([
-                raw_inode[4],
-                raw_inode[5],
-                raw_inode[6],
-                raw_inode[7],
-            ]));
-            let size_hi = if sb.inode_size >= 112 {
-                u64::from(u32::from_le_bytes([
-                    raw_inode[108],
-                    raw_inode[109],
-                    raw_inode[110],
-                    raw_inode[111],
-                ]))
-            } else {
-                0
-            };
-            let file_size = (size_hi << 32) | size_lo;
-            if file_size == 0 {
-                continue;
-            }
+            let off = slot * sb.inode_size;
 
-            // Confirm live inode is deleted (dtime != 0 or links == 0 or size == 0).
-            let live_deleted = match read_inode(reader, sb, inum)? {
-                Some(live) => {
-                    let live_links = u16::from_le_bytes([live[26], live[27]]);
-                    let live_dtime = u32::from_le_bytes([live[20], live[21], live[22], live[23]]);
-                    live_links == 0 || live_dtime != 0
+            for (_, blk_data) in &snapshots {
+                let raw_inode = &blk_data[off..off + sb.inode_size];
+                let mode = u16::from_le_bytes([raw_inode[0], raw_inode[1]]);
+                let is_regular = (mode & 0xF000) == 0x8000;
+                if !is_regular {
+                    continue;
                 }
-                None => true,
-            };
-            if !live_deleted {
-                continue;
-            }
 
-            let mut extents = extract_inode_extents(reader, sb, raw_inode);
-            clamp_extents_to_size(&mut extents, file_size);
-            if extents.is_empty() {
-                continue;
-            }
-
-            let orig_name = dir_names
-                .get(&inum)
-                .cloned()
-                .unwrap_or_else(|| format!("ext_inode_{inum}.bin"));
-            let safe_leaf = portable_name(&orig_name);
-            let (category, ext) = classify_filename(&safe_leaf);
-
-            let mtime_secs = i64::from(u32::from_le_bytes([
-                raw_inode[16],
-                raw_inode[17],
-                raw_inode[18],
-                raw_inode[19],
-            ]));
-            let timestamps = RecoveryTimestamps {
-                modified: DateTime::from_timestamp(mtime_secs, 0),
-                ..Default::default()
-            };
-
-            let id = *next_candidate_id;
-            *next_candidate_id += 1;
-
-            candidates.push(RecoveryCandidate {
-                id,
-                tier: RecoveryTier::FilesystemMetadata,
-                kind: format!("{} Journal Deleted File", sb.kind),
-                category: if dir_names.contains_key(&inum) {
-                    category
+                let size_lo = u64::from(u32::from_le_bytes([
+                    raw_inode[4],
+                    raw_inode[5],
+                    raw_inode[6],
+                    raw_inode[7],
+                ]));
+                let size_hi = if sb.inode_size >= 112 {
+                    u64::from(u32::from_le_bytes([
+                        raw_inode[108],
+                        raw_inode[109],
+                        raw_inode[110],
+                        raw_inode[111],
+                    ]))
                 } else {
-                    MediaCategory::Other
-                },
-                extension: if ext.is_empty() {
-                    "bin".to_string()
-                } else {
-                    ext
-                },
-                original_name: Some(orig_name),
-                virtual_path: Some(format!("[Orphaned Files]/{safe_leaf}")),
-                offset: extents[0].offset,
-                extents,
-                size_bytes: file_size,
-                validation: ValidationLevel::Heuristic,
-                recoverability: Recoverability::Unverified,
-                timestamps,
-                resident_data: None,
-            });
+                    0
+                };
+                let file_size = (size_hi << 32) | size_lo;
+                if file_size == 0 {
+                    continue;
+                }
+
+                let mut extents = extract_inode_extents(reader, sb, raw_inode);
+                clamp_extents_to_size(&mut extents, file_size);
+                if extents.is_empty() {
+                    continue;
+                }
+
+                let live_deleted = match read_inode(reader, sb, inum)? {
+                    Some(live) => {
+                        let live_links = u16::from_le_bytes([live[26], live[27]]);
+                        let live_dtime =
+                            u32::from_le_bytes([live[20], live[21], live[22], live[23]]);
+                        live_links == 0 || live_dtime != 0
+                    }
+                    None => true,
+                };
+                if !live_deleted {
+                    seen_inodes.insert(inum);
+                    break;
+                }
+
+                seen_inodes.insert(inum);
+                let orig_name = dir_names
+                    .get(&inum)
+                    .cloned()
+                    .unwrap_or_else(|| format!("ext_inode_{inum}.bin"));
+                let safe_leaf = portable_name(&orig_name);
+                let (category, ext) = classify_filename(&safe_leaf);
+
+                let mtime_secs = i64::from(u32::from_le_bytes([
+                    raw_inode[16],
+                    raw_inode[17],
+                    raw_inode[18],
+                    raw_inode[19],
+                ]));
+                let timestamps = RecoveryTimestamps {
+                    modified: DateTime::from_timestamp(mtime_secs, 0),
+                    ..Default::default()
+                };
+
+                let id = *next_candidate_id;
+                *next_candidate_id += 1;
+
+                candidates.push(RecoveryCandidate {
+                    id,
+                    tier: RecoveryTier::FilesystemMetadata,
+                    kind: format!("{} Journal Deleted File", sb.kind),
+                    category: if dir_names.contains_key(&inum) {
+                        category
+                    } else {
+                        MediaCategory::Other
+                    },
+                    extension: if ext.is_empty() {
+                        "bin".to_string()
+                    } else {
+                        ext
+                    },
+                    original_name: Some(orig_name),
+                    virtual_path: Some(format!("[Orphaned Files]/{safe_leaf}")),
+                    offset: extents[0].offset,
+                    extents,
+                    size_bytes: file_size,
+                    validation: ValidationLevel::Heuristic,
+                    recoverability: Recoverability::Unverified,
+                    timestamps,
+                    resident_data: None,
+                });
+                break;
+            }
         }
     }
 
@@ -574,7 +621,10 @@ pub fn extract_inode_extents(
 
     // EXT4_EXTENTS_FL = 0x0008_0000 and extent header magic 0xF30A.
     if (flags & 0x0008_0000) != 0 && iblock[0] == 0x0A && iblock[1] == 0xF3 {
-        return parse_extent_tree_node(reader, sb, iblock, 0);
+        let mut visited = HashSet::new();
+        let mut out = Vec::new();
+        parse_extent_tree_node(reader, sb, iblock, 0, &mut visited, &mut out);
+        return out;
     }
 
     // Classic ext2/3 direct (0..12) + single indirect (12) + double indirect (13).
@@ -607,23 +657,37 @@ fn parse_extent_tree_node(
     sb: &ExtSuperblock,
     node: &[u8],
     depth_guard: u8,
-) -> Vec<Extent> {
-    if depth_guard > 6 || node.len() < 12 || node[0] != 0x0A || node[1] != 0xF3 {
-        return Vec::new();
+    visited_blocks: &mut HashSet<u64>,
+    out: &mut Vec<Extent>,
+) {
+    if depth_guard > 6
+        || out.len() >= MAX_EXTENTS_PER_INODE
+        || node.len() < 12
+        || node[0] != 0x0A
+        || node[1] != 0xF3
+    {
+        return;
     }
     let entries = u16::from_le_bytes([node[2], node[3]]) as usize;
     let depth = u16::from_le_bytes([node[6], node[7]]);
-    let mut out = Vec::new();
 
     if depth == 0 {
         for i in 0..entries {
+            if out.len() >= MAX_EXTENTS_PER_INODE {
+                break;
+            }
             let off = 12 + i * 12;
             if off + 12 > node.len() {
                 break;
             }
             let e = &node[off..off + 12];
             let ee_len = u16::from_le_bytes([e[4], e[5]]);
-            let raw_len = u64::from(ee_len & 0x7FFF); // mask unwritten bit
+            // Per Linux ext4 EXT_INIT_MAX_LEN: 1..=0x8000 is initialized; > 0x8000 is unwritten.
+            let raw_len = if ee_len <= 0x8000 {
+                u64::from(ee_len)
+            } else {
+                u64::from(ee_len - 0x8000)
+            };
             let hi = u64::from(u16::from_le_bytes([e[6], e[7]]));
             let lo = u64::from(u32::from_le_bytes([e[8], e[9], e[10], e[11]]));
             let pblk = (hi << 32) | lo;
@@ -638,6 +702,9 @@ fn parse_extent_tree_node(
         let bs = usize::try_from(sb.block_size).unwrap_or(4096);
         let mut child_buf = vec![0u8; bs];
         for i in 0..entries {
+            if out.len() >= MAX_EXTENTS_PER_INODE {
+                break;
+            }
             let off = 12 + i * 12;
             if off + 12 > node.len() {
                 break;
@@ -647,20 +714,22 @@ fn parse_extent_tree_node(
             let hi = u64::from(u16::from_le_bytes([e[8], e[9]]));
             let leaf_blk = (hi << 32) | lo;
             if leaf_blk < sb.total_blocks
+                && visited_blocks.insert(leaf_blk)
                 && reader
                     .read_exact_or_eof(leaf_blk.saturating_mul(sb.block_size), &mut child_buf)
                     .is_ok()
             {
-                out.extend(parse_extent_tree_node(
+                parse_extent_tree_node(
                     reader,
                     sb,
                     &child_buf,
                     depth_guard + 1,
-                ));
+                    visited_blocks,
+                    out,
+                );
             }
         }
     }
-    out
 }
 
 fn collect_indirect_block(reader: &dyn ReadAt, sb: &ExtSuperblock, blk: u64, out: &mut Vec<u64>) {

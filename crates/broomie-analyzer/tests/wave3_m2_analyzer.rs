@@ -604,6 +604,37 @@ Git                         Git.Git                      < 2.47.1      2.48.1   
 }
 
 #[test]
+fn winget_upgrade_parser_handles_utf8_ellipsis_single_space_and_shifted_columns() {
+    let raw = "\
+Name                        Id                           Version       Available     Source
+---------------------------------------------------------------------------------------------------
+Café Reader Pro 2025 Editi… Cafe.ReaderPro               1.2.3         1.3.0         winget
+Microsoft Visual C++ 2022… Microsoft.VCRedist.2015+.x64   14.40.33816.0 14.42.34433.0 winget
+日本語アプリ名              Vendor.JapaneseApp           1.0.0         2.0.0         winget
+Some App                    Very.Long.Package.Identifier.12345  < 3.1.0  3.2.0       msstore
+4 upgrades available.
+";
+    let parsed = parse_winget_upgrade(raw);
+    assert_eq!(parsed.len(), 4, "parsed winget entries: {parsed:?}");
+
+    assert_eq!(parsed[0].name, "Cafe.ReaderPro");
+    assert_eq!(parsed[0].current_version, "1.2.3");
+    assert_eq!(parsed[0].latest_version, "1.3.0");
+
+    assert_eq!(parsed[1].name, "Microsoft.VCRedist.2015+.x64");
+    assert_eq!(parsed[1].current_version, "14.40.33816.0");
+    assert_eq!(parsed[1].latest_version, "14.42.34433.0");
+
+    assert_eq!(parsed[2].name, "Vendor.JapaneseApp");
+    assert_eq!(parsed[2].current_version, "1.0.0");
+    assert_eq!(parsed[2].latest_version, "2.0.0");
+
+    assert_eq!(parsed[3].name, "Very.Long.Package.Identifier.12345");
+    assert_eq!(parsed[3].current_version, "< 3.1.0");
+    assert_eq!(parsed[3].latest_version, "3.2.0");
+}
+
+#[test]
 fn collect_outdated_packages_honors_cancellation_and_serializes_report() {
     let profile = synthetic_profile(OsKind::Linux(LinuxDistro::Arch));
     let cancel = CancellationToken::new();

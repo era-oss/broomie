@@ -839,48 +839,68 @@ fn parse_windows_hardware_json(raw: &str) -> Option<HardwareHealthSnapshot> {
         });
     }
 
-    if let Some(disks) = root.get("Disks").and_then(Value::as_array) {
-        for disk in disks {
-            let dev_id = disk
-                .get("DeviceId")
-                .and_then(|v| {
-                    v.as_str()
-                        .map(ToString::to_string)
-                        .or_else(|| json_u64(v).map(|n| n.to_string()))
-                })
-                .unwrap_or_else(|| "0".to_string());
-            let device = format!("PhysicalDrive{dev_id}");
-            let model = disk
-                .get("FriendlyName")
-                .and_then(Value::as_str)
+    let disk_entries: Vec<&Value> = match root.get("Disks") {
+        Some(Value::Array(arr)) => arr.iter().collect(),
+        Some(obj @ Value::Object(_)) => vec![obj],
+        _ => Vec::new(),
+    };
+
+    for disk in disk_entries {
+        if !disk.is_object() {
+            continue;
+        }
+        let dev_id_opt = disk.get("DeviceId").and_then(|v| {
+            v.as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let healthy = disk
-                .get("HealthStatus")
-                .and_then(parse_windows_health_status);
-            let wear_percent_used = disk.get("Wear").and_then(json_u8_clamped);
-            let temperature_celsius = disk.get("Temperature").and_then(json_f64).map(|t| t as f32);
-            let power_on_hours = disk.get("PowerOnHours").and_then(json_u64);
-            let detail = format_disk_detail(
-                &device,
-                model.as_deref(),
-                wear_percent_used,
-                temperature_celsius,
-                None,
-                healthy,
-            );
-            smart_disks.push(DiskSmartHealth {
-                device,
-                model,
-                wear_percent_used,
-                temperature_celsius,
-                power_on_hours,
-                data_units_written_tb: None,
-                healthy,
-                detail,
-            });
+                .map(ToString::to_string)
+                .or_else(|| json_u64(v).map(|n| n.to_string()))
+        });
+        let model = disk
+            .get("FriendlyName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let healthy = disk
+            .get("HealthStatus")
+            .and_then(parse_windows_health_status);
+        let wear_percent_used = disk.get("Wear").and_then(json_u8_clamped);
+        let temperature_celsius = disk.get("Temperature").and_then(json_f64).map(|t| t as f32);
+        let power_on_hours = disk.get("PowerOnHours").and_then(json_u64);
+
+        // PowerShell `@($null)` or empty WMI/CIM objects can yield `{}` with all-null fields;
+        // skip ghost entries that carry neither a device ID nor any hardware metrics.
+        if dev_id_opt.is_none()
+            && model.is_none()
+            && healthy.is_none()
+            && wear_percent_used.is_none()
+            && temperature_celsius.is_none()
+            && power_on_hours.is_none()
+        {
+            continue;
         }
+
+        let dev_id = dev_id_opt.unwrap_or_else(|| "0".to_string());
+        let device = format!("PhysicalDrive{dev_id}");
+        let detail = format_disk_detail(
+            &device,
+            model.as_deref(),
+            wear_percent_used,
+            temperature_celsius,
+            None,
+            healthy,
+        );
+        smart_disks.push(DiskSmartHealth {
+            device,
+            model,
+            wear_percent_used,
+            temperature_celsius,
+            power_on_hours,
+            data_units_written_tb: None,
+            healthy,
+            detail,
+        });
     }
 
     Some(HardwareHealthSnapshot {
@@ -917,11 +937,11 @@ fn sample_windows() -> HardwareHealthSnapshot {
 
     let ps_script = concat!(
         "$bat = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1 EstimatedChargeRemaining,BatteryStatus;",
-        "$disks = Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {",
+        "$disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ } | ForEach-Object {",
         "  $rel = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue;",
         "  [PSCustomObject]@{ DeviceId=$_.DeviceId; FriendlyName=$_.FriendlyName; HealthStatus=\"$($_.HealthStatus)\"; Wear=$rel.Wear; Temperature=$rel.Temperature; PowerOnHours=$rel.PowerOnHours }",
-        "};",
-        "[PSCustomObject]@{ Battery=$bat; Disks=@($disks) } | ConvertTo-Json -Compress -Depth 4"
+        "});",
+        "[PSCustomObject]@{ Battery=$bat; Disks=@($disks | Where-Object { $null -ne $_ }) } | ConvertTo-Json -Compress -Depth 4"
     );
 
     let mut snapshot = run_command_bounded(
@@ -1050,6 +1070,35 @@ mod tests {
             enriched_temp.detail.contains("39°C"),
             "detail missing temperature when only sysfs_temp added: {}",
             enriched_temp.detail
+        );
+    }
+
+    #[test]
+    fn windows_hardware_json_filters_powershell_null_and_empty_ghost_disks() {
+        let null_array_raw = r#"{ "Battery": null, "Disks": [null] }"#;
+        let parsed_null = parse_windows_hardware_json(null_array_raw).expect("valid json");
+        assert!(parsed_null.battery.is_none());
+        assert!(
+            parsed_null.smart_disks.is_empty(),
+            "PowerShell [null] must not produce a ghost PhysicalDrive0: {:?}",
+            parsed_null.smart_disks
+        );
+
+        let mixed_raw = r#"{
+            "Battery": null,
+            "Disks": [
+                null,
+                {},
+                { "DeviceId": null, "FriendlyName": null, "HealthStatus": "", "Wear": null, "Temperature": null, "PowerOnHours": null },
+                { "DeviceId": "1", "FriendlyName": "Real NVMe", "HealthStatus": "Healthy" }
+            ]
+        }"#;
+        let parsed_mixed = parse_windows_hardware_json(mixed_raw).expect("valid mixed json");
+        assert_eq!(parsed_mixed.smart_disks.len(), 1);
+        assert_eq!(parsed_mixed.smart_disks[0].device, "PhysicalDrive1");
+        assert_eq!(
+            parsed_mixed.smart_disks[0].model.as_deref(),
+            Some("Real NVMe")
         );
     }
 }

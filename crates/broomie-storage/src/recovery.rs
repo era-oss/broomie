@@ -3,26 +3,28 @@ use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter, typ
 use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
-use crate::is_missing_table_error;
+use crate::{is_missing_column_error, is_missing_table_error};
 
 const UPSERT_RECOVERY_SESSION_SQL: &str = "INSERT INTO recovery_sessions (
         id, source_path, source_kind, filesystem, scan_mode,
         tier_mask, total_bytes, scanned_bytes, status,
-        bad_ranges_json, candidate_count, created_at_ms, updated_at_ms
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+        bad_ranges_json, candidate_count, created_at_ms, updated_at_ms,
+        last_scanned_offset
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
     ON CONFLICT(id) DO UPDATE SET
-        source_path     = excluded.source_path,
-        source_kind     = excluded.source_kind,
-        filesystem      = excluded.filesystem,
-        scan_mode       = excluded.scan_mode,
-        tier_mask       = excluded.tier_mask,
-        total_bytes     = excluded.total_bytes,
-        scanned_bytes   = excluded.scanned_bytes,
-        status          = excluded.status,
-        bad_ranges_json = excluded.bad_ranges_json,
-        candidate_count = excluded.candidate_count,
-        created_at_ms   = excluded.created_at_ms,
-        updated_at_ms   = excluded.updated_at_ms";
+        source_path         = excluded.source_path,
+        source_kind         = excluded.source_kind,
+        filesystem          = excluded.filesystem,
+        scan_mode           = excluded.scan_mode,
+        tier_mask           = excluded.tier_mask,
+        total_bytes         = excluded.total_bytes,
+        scanned_bytes       = excluded.scanned_bytes,
+        status              = excluded.status,
+        bad_ranges_json     = excluded.bad_ranges_json,
+        candidate_count     = excluded.candidate_count,
+        created_at_ms       = excluded.created_at_ms,
+        updated_at_ms       = excluded.updated_at_ms,
+        last_scanned_offset = excluded.last_scanned_offset";
 
 const SELECT_CANDIDATE_COLUMNS: &str = "id, session_id, tier, offset, extents_json, size_bytes,
     kind, category, original_name, virtual_path,
@@ -59,6 +61,9 @@ pub struct RecoverySessionRecord {
     pub created_at: DateTime<Utc>,
     /// UTC timestamp when the session was last updated.
     pub updated_at: DateTime<Utc>,
+    /// Last byte offset scanned so far (used for incremental resume).
+    #[serde(default)]
+    pub last_scanned_offset: u64,
 }
 
 /// A single recoverable file candidate discovered during a recovery session.
@@ -123,25 +128,44 @@ pub(crate) fn upsert_recovery_session(
     let candidate_count_i64 = i64::try_from(session.candidate_count).unwrap_or(i64::MAX);
     let created_at_ms = session.created_at.timestamp_millis();
     let updated_at_ms = session.updated_at.timestamp_millis();
+    let last_scanned_offset_i64 = i64::try_from(session.last_scanned_offset).unwrap_or(i64::MAX);
 
-    conn.execute(
-        UPSERT_RECOVERY_SESSION_SQL,
-        params![
-            session.id,
-            session.source_path,
-            session.source_kind,
-            session.filesystem,
-            session.scan_mode,
-            tier_mask_i64,
-            total_bytes_i64,
-            scanned_bytes_i64,
-            session.status,
-            session.bad_ranges_json,
-            candidate_count_i64,
-            created_at_ms,
-            updated_at_ms,
-        ],
+    let mut stmt = conn.prepare_cached(UPSERT_RECOVERY_SESSION_SQL)?;
+    stmt.execute(params![
+        session.id,
+        session.source_path,
+        session.source_kind,
+        session.filesystem,
+        session.scan_mode,
+        tier_mask_i64,
+        total_bytes_i64,
+        scanned_bytes_i64,
+        session.status,
+        session.bad_ranges_json,
+        candidate_count_i64,
+        created_at_ms,
+        updated_at_ms,
+        last_scanned_offset_i64,
+    ])?;
+    Ok(())
+}
+
+pub(crate) fn update_recovery_session_status(
+    conn: &Connection,
+    session_id: &str,
+    status: &str,
+    last_scanned_offset: Option<u64>,
+    updated_at_ms: i64,
+) -> Result<(), StorageError> {
+    let offset_i64 = last_scanned_offset.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+    let mut stmt = conn.prepare_cached(
+        "UPDATE recovery_sessions
+         SET status = ?2,
+             last_scanned_offset = COALESCE(?3, last_scanned_offset),
+             updated_at_ms = ?4
+         WHERE id = ?1",
     )?;
+    stmt.execute(params![session_id, status, offset_i64, updated_at_ms])?;
     Ok(())
 }
 
@@ -149,19 +173,36 @@ pub(crate) fn select_recovery_session(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<RecoverySessionRecord>, StorageError> {
-    let mut stmt = match conn.prepare(
+    let (mut stmt, has_offset_col) = match conn.prepare_cached(
         "SELECT id, source_path, source_kind, filesystem, scan_mode,
                 tier_mask, total_bytes, scanned_bytes, status,
-                bad_ranges_json, candidate_count, created_at_ms, updated_at_ms
+                bad_ranges_json, candidate_count, created_at_ms, updated_at_ms,
+                last_scanned_offset
          FROM recovery_sessions
          WHERE id = ?1",
     ) {
-        Ok(stmt) => stmt,
+        Ok(stmt) => (stmt, true),
         Err(err) if is_missing_table_error(&err) => return Ok(None),
+        Err(err) if is_missing_column_error(&err) => {
+            let legacy = match conn.prepare_cached(
+                "SELECT id, source_path, source_kind, filesystem, scan_mode,
+                        tier_mask, total_bytes, scanned_bytes, status,
+                        bad_ranges_json, candidate_count, created_at_ms, updated_at_ms
+                 FROM recovery_sessions
+                 WHERE id = ?1",
+            ) {
+                Ok(stmt) => stmt,
+                Err(e) if is_missing_table_error(&e) => return Ok(None),
+                Err(e) => return Err(StorageError::Sqlite(e)),
+            };
+            (legacy, false)
+        }
         Err(err) => return Err(StorageError::Sqlite(err)),
     };
 
-    let record = stmt.query_row(params![id], map_session_row).optional()?;
+    let record = stmt
+        .query_row(params![id], |row| map_session_row(row, has_offset_col))
+        .optional()?;
     Ok(record)
 }
 
@@ -170,20 +211,38 @@ pub(crate) fn select_recovery_sessions(
     limit: usize,
 ) -> Result<Vec<RecoverySessionRecord>, StorageError> {
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut stmt = match conn.prepare(
+    let (mut stmt, has_offset_col) = match conn.prepare_cached(
         "SELECT id, source_path, source_kind, filesystem, scan_mode,
                 tier_mask, total_bytes, scanned_bytes, status,
-                bad_ranges_json, candidate_count, created_at_ms, updated_at_ms
+                bad_ranges_json, candidate_count, created_at_ms, updated_at_ms,
+                last_scanned_offset
          FROM recovery_sessions
          ORDER BY updated_at_ms DESC, created_at_ms DESC, id DESC
          LIMIT ?1",
     ) {
-        Ok(stmt) => stmt,
+        Ok(stmt) => (stmt, true),
         Err(err) if is_missing_table_error(&err) => return Ok(Vec::new()),
+        Err(err) if is_missing_column_error(&err) => {
+            let legacy = match conn.prepare_cached(
+                "SELECT id, source_path, source_kind, filesystem, scan_mode,
+                        tier_mask, total_bytes, scanned_bytes, status,
+                        bad_ranges_json, candidate_count, created_at_ms, updated_at_ms
+                 FROM recovery_sessions
+                 ORDER BY updated_at_ms DESC, created_at_ms DESC, id DESC
+                 LIMIT ?1",
+            ) {
+                Ok(stmt) => stmt,
+                Err(e) if is_missing_table_error(&e) => return Ok(Vec::new()),
+                Err(e) => return Err(StorageError::Sqlite(e)),
+            };
+            (legacy, false)
+        }
         Err(err) => return Err(StorageError::Sqlite(err)),
     };
 
-    let rows = stmt.query_map(params![limit_i64], map_session_row)?;
+    let rows = stmt.query_map(params![limit_i64], |row| {
+        map_session_row(row, has_offset_col)
+    })?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row?);
@@ -227,7 +286,7 @@ pub(crate) fn insert_recovery_candidates(
     let tx = conn.transaction()?;
     let mut inserted_ids = Vec::with_capacity(candidates.len());
     {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare_cached(
             "INSERT INTO recovery_candidates (
                 session_id, tier, offset, extents_json, size_bytes,
                 kind, category, original_name, virtual_path,
@@ -259,15 +318,16 @@ pub(crate) fn insert_recovery_candidates(
         }
     }
 
-    tx.execute(
-        "UPDATE recovery_sessions
-         SET candidate_count = (
-                 SELECT COUNT(*) FROM recovery_candidates WHERE session_id = ?1
-             ),
-             updated_at_ms = ?2
-         WHERE id = ?1",
-        params![session_id, now_ms],
-    )?;
+    let added_i64 = i64::try_from(candidates.len()).unwrap_or(i64::MAX);
+    {
+        let mut update_stmt = tx.prepare_cached(
+            "UPDATE recovery_sessions
+             SET candidate_count = candidate_count + ?3,
+                 updated_at_ms = ?2
+             WHERE id = ?1",
+        )?;
+        update_stmt.execute(params![session_id, now_ms, added_i64])?;
+    }
     tx.commit()?;
     Ok(inserted_ids)
 }
@@ -468,7 +528,7 @@ fn escape_like(input: &str) -> String {
     escaped
 }
 
-fn map_session_row(row: &Row<'_>) -> rusqlite::Result<RecoverySessionRecord> {
+fn map_session_row(row: &Row<'_>, has_offset_col: bool) -> rusqlite::Result<RecoverySessionRecord> {
     let id: String = row.get(0)?;
     let source_path: String = row.get(1)?;
     let source_kind: String = row.get(2)?;
@@ -482,6 +542,7 @@ fn map_session_row(row: &Row<'_>) -> rusqlite::Result<RecoverySessionRecord> {
     let candidate_count_i64: i64 = row.get(10)?;
     let created_at_ms: i64 = row.get(11)?;
     let updated_at_ms: i64 = row.get(12)?;
+    let last_scanned_offset_i64: i64 = if has_offset_col { row.get(13)? } else { 0 };
 
     Ok(RecoverySessionRecord {
         id,
@@ -497,6 +558,7 @@ fn map_session_row(row: &Row<'_>) -> rusqlite::Result<RecoverySessionRecord> {
         candidate_count: u64::try_from(candidate_count_i64).unwrap_or(0),
         created_at: DateTime::from_timestamp_millis(created_at_ms).unwrap_or(DateTime::UNIX_EPOCH),
         updated_at: DateTime::from_timestamp_millis(updated_at_ms).unwrap_or(DateTime::UNIX_EPOCH),
+        last_scanned_offset: u64::try_from(last_scanned_offset_i64).unwrap_or(0),
     })
 }
 
