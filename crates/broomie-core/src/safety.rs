@@ -44,6 +44,7 @@ pub struct SafetyGuard {
     win_prefix_protected: Vec<String>,
     home_dir: PathBuf,
     home_norm_lower: String,
+    canon_home_norm_lower: Option<String>,
     privilege: PrivilegeLevel,
 }
 
@@ -52,11 +53,16 @@ impl SafetyGuard {
     pub fn new(paths: &StandardPaths, privilege: PrivilegeLevel) -> Self {
         let home_norm = lexical_normalize(&paths.home);
         let home_norm_lower = normalize_slashes_lower(&home_norm);
+        let canon_home = std::fs::canonicalize(&paths.home).ok();
+        let canon_home_norm_lower = canon_home
+            .as_ref()
+            .map(|p| normalize_slashes_lower(p))
+            .filter(|s| s != &home_norm_lower);
         let mut exact_protected = vec![PathBuf::from("/"), home_norm.clone()];
-        if let Ok(canon_home) = std::fs::canonicalize(&paths.home)
-            && canon_home != home_norm
+        if let Some(ref ch) = canon_home
+            && *ch != home_norm
         {
-            exact_protected.push(canon_home);
+            exact_protected.push(ch.clone());
         }
 
         let mut prefix_protected = Vec::new();
@@ -73,6 +79,12 @@ impl SafetyGuard {
         for cred in [".ssh", ".gnupg", ".aws"] {
             let p = home_norm.join(cred);
             prefix_protected.push(p.clone());
+            if let Some(ref ch) = canon_home {
+                let canon_cred = ch.join(cred);
+                if !prefix_protected.contains(&canon_cred) {
+                    prefix_protected.push(canon_cred);
+                }
+            }
             if let Ok(canon) = std::fs::canonicalize(&p)
                 && !prefix_protected.contains(&canon)
             {
@@ -105,6 +117,7 @@ impl SafetyGuard {
             win_prefix_protected,
             home_dir: home_norm,
             home_norm_lower,
+            canon_home_norm_lower,
             privilege,
         }
     }
@@ -175,19 +188,24 @@ impl SafetyGuard {
         }
 
         // On case-insensitive filesystems (Windows & macOS), enforce case-insensitive matching
-        // for home directory and credential directories (`.ssh`, `.gnupg`, `.aws`).
+        // for home directory (including canonicalized symlinked home aliases like `/private/var/...`)
+        // and credential directories (`.ssh`, `.gnupg`, `.aws`).
         if cfg!(any(windows, target_os = "macos")) {
-            if slash_norm == self.home_norm_lower {
-                return true;
-            }
-            for cred in [".ssh", ".gnupg", ".aws"] {
-                let cred_prefix = format!("{}/{cred}", self.home_norm_lower.trim_end_matches('/'));
-                if slash_norm == cred_prefix
-                    || slash_norm
-                        .strip_prefix(&cred_prefix)
-                        .is_some_and(|rest| rest.starts_with('/'))
-                {
+            let home_aliases = std::iter::once(self.home_norm_lower.as_str())
+                .chain(self.canon_home_norm_lower.as_deref());
+            for home_lower in home_aliases {
+                if slash_norm == home_lower {
                     return true;
+                }
+                for cred in [".ssh", ".gnupg", ".aws"] {
+                    let cred_prefix = format!("{}/{cred}", home_lower.trim_end_matches('/'));
+                    if slash_norm == cred_prefix
+                        || slash_norm
+                            .strip_prefix(&cred_prefix)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                    {
+                        return true;
+                    }
                 }
             }
         }

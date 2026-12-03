@@ -179,6 +179,22 @@ fn symlink_escape_rejected_on_direct_and_nested_targets() {
         .validate_path(&ssh_link, None)
         .expect_err("symlink to ~/.ssh must fail");
     assert!(matches!(prot_err, SafetyError::ProtectedPath { .. }));
+
+    // 4. Symlinked home directory (mirrors macOS /var -> /private/var) still protects
+    //    credential directories created after SafetyGuard::new.
+    let real_home = tmp.path().join("real_home");
+    std::fs::create_dir_all(real_home.join(".cache")).expect("mkdir real_home cache");
+    let alias_home = tmp.path().join("alias_home");
+    symlink(&real_home, &alias_home).expect("symlink alias_home");
+    let alias_paths = StandardPaths::for_home(alias_home.clone());
+    let alias_guard = SafetyGuard::new(&alias_paths, PrivilegeLevel::User);
+    std::fs::create_dir_all(real_home.join(".ssh")).expect("mkdir real_home .ssh later");
+    let alias_ssh_link = alias_home.join(".cache/ssh-alias");
+    symlink(alias_home.join(".ssh"), &alias_ssh_link).expect("symlink alias ssh");
+    let alias_err = alias_guard
+        .validate_path(&alias_ssh_link, None)
+        .expect_err("symlinked home must protect ~/.ssh created after SafetyGuard::new");
+    assert!(matches!(alias_err, SafetyError::ProtectedPath { .. }));
 }
 
 #[test]
