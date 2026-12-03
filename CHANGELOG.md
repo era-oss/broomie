@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0](https://github.com/era-oss/broomie/releases/tag/v0.3.0) - 2026-12-03
+
+### Added
+
+- **v0.3:** Add zero-loss reflink dedupe, cloud dehydrator, ncdu diff, Win uninstaller, browser privacy/extensions, and predictive SMART gate ([a850312](https://github.com/era-oss/broomie/commit/a8503125356ce50cad2b1a4135f61c5c7af7b115))
+- **v0.4:** Ship AI/LLM, dev infra, security audits, MCP plans, and fix cross-OS CI ([5356b4e](https://github.com/era-oss/broomie/commit/5356b4e4e9a916c594a427a2854f9b54dd31cff6))
+
+### Fixed
+
+- **safety,ci:** Rescue macOS/Windows builds and harden security and data-loss guards ([9ffae52](https://github.com/era-oss/broomie/commit/9ffae52cd196b3f54728e8bbc931690a24eec593))
+- **runtime,recovery,storage:** Harden parsers, IPC lifecycles, SCHEMA_V4, frontends, and Windows signing ([ca55845](https://github.com/era-oss/broomie/commit/ca5584532ce43b8f66a7423438ab5bca45a83543))
+- **tests,ci:** Fix macOS BSD touch and Windows runtime test portability ([fc05d67](https://github.com/era-oss/broomie/commit/fc05d676d466358e1c8e11a92f150221a6338073))
+- **windows,daemon,tests:** Fix Windows named pipe owner SID, BROOMIE_HOME, reflink identity, and warm telemetry flake ([1d5db64](https://github.com/era-oss/broomie/commit/1d5db64840e7a2a9c7373bd0209d35a07a111143))
+- **ci,platform,daemon:** Bound OS probes, fix Windows stdio inheritance and macOS tests ([ab79e32](https://github.com/era-oss/broomie/commit/ab79e32107499e8762dc1041c468e6c8a1a2a5db))
+- **windows,macos,tests:** Fix deepest remnant anchor, empty-inspector net probe, and cross-OS path tests ([a16448c](https://github.com/era-oss/broomie/commit/a16448cf087dd894e76af1a4725f71469469abec))
+- **safety,ci:** Protect canonicalized home credential dirs on symlinked homes and bump CI timeout ([3260982](https://github.com/era-oss/broomie/commit/326098247c48c248c195d860e48f58cf0de735b7))
+- **ci,monitor:** Harden Windows timing budgets and cap concurrent cli_integration e2e workers ([25247ac](https://github.com/era-oss/broomie/commit/25247ac9f21bcc89388eaab3125310f970ea3a78))
+
+### Performance
+
+- Eliminate carver, SQLite, process-scan, analyzer, and UI O(N^2) and I/O bottlenecks ([47d6e23](https://github.com/era-oss/broomie/commit/47d6e23a23d10ac432687893a9fea58a54672ead))
+
+### Changed
+
+- **workspace:** Split god modules, trim deps, gate test-support, box enums, unify unicode-width, and sync docs ([f809052](https://github.com/era-oss/broomie/commit/f8090527722c3f3047826e9a68ce1879285130c3))
 ## [0.2.0](https://github.com/era-oss/broomie/releases/tag/v0.2.0) - 2026-12-03
 
 ### Added
