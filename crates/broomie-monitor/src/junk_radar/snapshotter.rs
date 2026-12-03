@@ -13,6 +13,18 @@ pub fn capture_hot_dir_snapshots(
     paths: &StandardPaths,
     profile: &PlatformProfile,
 ) -> Vec<DirSnapshot> {
+    capture_hot_dir_snapshots_with_entry_limit(paths, profile, MAX_ENTRIES_PER_DIR)
+}
+
+/// Captures directory snapshots with a configurable per-directory entry cap.
+///
+/// Directories that hit `max_entries_per_dir` are omitted rather than emitted with partial
+/// byte totals so cross-session growth deltas never report bogus shrinkage or growth.
+pub fn capture_hot_dir_snapshots_with_entry_limit(
+    paths: &StandardPaths,
+    profile: &PlatformProfile,
+    max_entries_per_dir: usize,
+) -> Vec<DirSnapshot> {
     let mut candidates: Vec<(PathBuf, &str)> = Vec::new();
 
     if let Some(user_cache) = paths.cache_dir.parent()
@@ -90,7 +102,16 @@ pub fn capture_hot_dir_snapshots(
             .filter(|other| *other != &canonical && other.starts_with(&canonical))
             .cloned()
             .collect();
-        let (size_bytes, file_count) = measure_dir_bounded(&dir, &excluded);
+        let (size_bytes, file_count, hit_entry_cap) =
+            measure_dir_bounded(&dir, &canonical, &excluded, max_entries_per_dir);
+        if hit_entry_cap {
+            tracing::warn!(
+                dir = %dir.display(),
+                max_entries = max_entries_per_dir,
+                "directory hit snapshot entry cap; omitting incomplete snapshot to avoid bogus growth delta"
+            );
+            continue;
+        }
         snapshots.push(DirSnapshot {
             dir_path: dir.to_string_lossy().into_owned(),
             category: category.to_string(),
@@ -102,23 +123,34 @@ pub fn capture_hot_dir_snapshots(
     snapshots
 }
 
-fn measure_dir_bounded(root: &Path, excluded_subdirs: &HashSet<PathBuf>) -> (u64, u64) {
+fn measure_dir_bounded(
+    root: &Path,
+    canonical_root: &Path,
+    excluded_subdirs: &HashSet<PathBuf>,
+    max_entries_per_dir: usize,
+) -> (u64, u64, bool) {
     let mut total_bytes = 0_u64;
     let mut total_files = 0_u64;
     let mut visited_entries = 0_usize;
-    let mut stack = vec![(root.to_path_buf(), 0_usize)];
+    let mut hit_entry_cap = false;
+    let mut stack = vec![(root.to_path_buf(), canonical_root.to_path_buf(), 0_usize)];
     #[cfg(unix)]
     let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
 
-    while let Some((dir, depth)) = stack.pop() {
-        if depth > MAX_DIR_DEPTH || visited_entries >= MAX_ENTRIES_PER_DIR {
+    while let Some((dir, canon_dir, depth)) = stack.pop() {
+        if depth > MAX_DIR_DEPTH {
             continue;
+        }
+        if visited_entries >= max_entries_per_dir {
+            hit_entry_cap = true;
+            break;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            if visited_entries >= MAX_ENTRIES_PER_DIR {
+            if visited_entries >= max_entries_per_dir {
+                hit_entry_cap = true;
                 break;
             }
             visited_entries += 1;
@@ -131,15 +163,17 @@ fn measure_dir_bounded(root: &Path, excluded_subdirs: &HashSet<PathBuf>) -> (u64
             }
             let entry_path = entry.path();
             if ft.is_dir() {
-                if !excluded_subdirs.is_empty() {
-                    let canon =
-                        std::fs::canonicalize(&entry_path).unwrap_or_else(|_| entry_path.clone());
+                let child_canon = if excluded_subdirs.is_empty() {
+                    PathBuf::new()
+                } else {
+                    let canon = canon_dir.join(entry.file_name());
                     if excluded_subdirs.contains(&canon) {
                         continue;
                     }
-                }
+                    canon
+                };
                 if depth < MAX_DIR_DEPTH {
-                    stack.push((entry_path, depth + 1));
+                    stack.push((entry_path, child_canon, depth + 1));
                 }
             } else if ft.is_file()
                 && let Ok(meta) = entry.metadata()
@@ -155,7 +189,10 @@ fn measure_dir_bounded(root: &Path, excluded_subdirs: &HashSet<PathBuf>) -> (u64
                 total_bytes = total_bytes.saturating_add(meta.len());
             }
         }
+        if hit_entry_cap {
+            break;
+        }
     }
 
-    (total_bytes, total_files)
+    (total_bytes, total_files, hit_entry_cap)
 }

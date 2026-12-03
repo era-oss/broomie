@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -389,52 +390,47 @@ impl SafetyGuard {
 
     /// Verifies no active process is using `item` unless `allow_active` is `true`.
     ///
-    /// Uses tri-state process probing: if `inspector.list_processes()` fails/is inconclusive for an
-    /// item with active PIDs or process guards, returns [`SafetyError::ProcessProbeInconclusive`]
-    /// (fail-closed) rather than assuming the target is idle.
+    /// Uses tri-state process probing: if `inspector.list_processes_light()` fails/is inconclusive
+    /// for an item with active PIDs or process guards, returns
+    /// [`SafetyError::ProcessProbeInconclusive`] (fail-closed) rather than assuming the target is idle.
     pub fn check_active_process(
         &self,
         item: &CleanItem,
         inspector: &dyn ProcessInspector,
         allow_active: bool,
     ) -> Result<(), SafetyError> {
+        let mut proc_snapshot = BatchProcessSnapshot::new();
+        self.check_active_process_with_snapshot(item, inspector, allow_active, &mut proc_snapshot)
+    }
+
+    fn check_active_process_with_snapshot(
+        &self,
+        item: &CleanItem,
+        inspector: &dyn ProcessInspector,
+        allow_active: bool,
+        proc_snapshot: &mut BatchProcessSnapshot,
+    ) -> Result<(), SafetyError> {
         if allow_active {
             return Ok(());
         }
 
-        let has_process_guard = !item.active_pids.is_empty()
-            || item.activity.is_some()
-            || matches!(
-                item.method,
-                CleanMethod::SqliteVacuum | CleanMethod::SqliteDomainPrune { .. }
-            )
-            || matches!(
-                item.category,
-                CleanerCategory::Browser
-                    | CleanerCategory::Privacy
-                    | CleanerCategory::AiAgent
-                    | CleanerCategory::DevProject
-            );
+        let has_process_guard = item_has_process_guard(item);
+        if !has_process_guard {
+            return Ok(());
+        }
 
-        let listed_procs = match inspector.list_processes() {
-            Ok(procs) => Some(procs),
-            Err(err) => {
-                if has_process_guard {
-                    return Err(SafetyError::ProcessProbeInconclusive {
-                        path: item.path.clone(),
-                        reason: err.to_string(),
-                    });
-                }
-                None
+        let live_pids = match proc_snapshot.get_or_probe(inspector) {
+            Ok(pids) => pids,
+            Err(reason) => {
+                return Err(SafetyError::ProcessProbeInconclusive {
+                    path: item.path.clone(),
+                    reason: reason.to_string(),
+                });
             }
         };
 
-        let is_pid_active = |pid: u32| -> bool {
-            listed_procs
-                .as_ref()
-                .is_some_and(|procs| procs.iter().any(|p| p.pid == pid))
-                || inspector.is_process_alive(pid)
-        };
+        let is_pid_active =
+            |pid: u32| -> bool { live_pids.contains(&pid) || inspector.is_process_alive(pid) };
 
         let mut active: Vec<u32> = item
             .active_pids
@@ -522,8 +518,10 @@ impl SafetyGuard {
         item: &CleanItem,
         inspector: &dyn ProcessInspector,
         allow_active: bool,
+        proc_snapshot: &mut BatchProcessSnapshot,
     ) -> Option<String> {
-        match self.check_active_process(item, inspector, allow_active) {
+        match self.check_active_process_with_snapshot(item, inspector, allow_active, proc_snapshot)
+        {
             Ok(()) => None,
             Err(SafetyError::ActiveProcess { pids, .. }) => {
                 Some(format!("Active process running (PIDs: {pids:?})"))
@@ -572,23 +570,18 @@ impl SafetyGuard {
         }
 
         let mut batch = CleanBatchAcc::new(items.len(), mode);
+        let mut proc_snapshot = BatchProcessSnapshot::new();
         let total = items.len();
 
         for (idx, item) in items.iter().enumerate() {
             if cancel.is_cancelled() {
+                drop(batch.flush_audits(storage));
                 return Err(BroomieError::Cancelled);
             }
 
             if item.requires_elevation.is_some() && self.privilege == PrivilegeLevel::User {
                 let err_msg = "Requires elevation".to_string();
-                self.record_item_audit(
-                    storage,
-                    &batch.session_id,
-                    item,
-                    mode,
-                    "Skipped",
-                    Some(err_msg.clone()),
-                )?;
+                batch.push_audit(item, mode, "Skipped", Some(err_msg.clone()));
                 batch.push_skipped(item, err_msg);
                 if let Some(cb) = progress_cb {
                     cb(idx + 1, total, batch.freed_bytes);
@@ -596,21 +589,25 @@ impl SafetyGuard {
                 continue;
             }
 
-            self.execute_normal_item(
+            if let Err(err) = self.execute_normal_item(
                 item,
                 mode,
                 allow_active,
                 inspector,
-                storage,
+                &mut proc_snapshot,
                 cancel,
                 &mut batch,
-            )?;
+            ) {
+                drop(batch.flush_audits(storage));
+                return Err(err);
+            }
 
             if let Some(cb) = progress_cb {
                 cb(idx + 1, total, batch.freed_bytes);
             }
         }
 
+        batch.flush_audits(storage)?;
         Ok(batch.into_summary())
     }
 
@@ -670,25 +667,22 @@ impl SafetyGuard {
         }
 
         let mut batch = CleanBatchAcc::new(items.len(), mode);
+        let mut proc_snapshot = BatchProcessSnapshot::new();
         let total = items.len();
 
         for (idx, item) in items.iter().enumerate() {
             if cancel.is_cancelled() {
+                drop(batch.flush_audits(storage));
                 return Err(BroomieError::Cancelled);
             }
 
             if let Some(plan) = &item.requires_elevation
                 && self.privilege == PrivilegeLevel::User
             {
-                if let Some(err_msg) = self.active_skip_reason(item, inspector, allow_active) {
-                    self.record_item_audit(
-                        storage,
-                        &batch.session_id,
-                        item,
-                        mode,
-                        "Skipped",
-                        Some(err_msg.clone()),
-                    )?;
+                if let Some(err_msg) =
+                    self.active_skip_reason(item, inspector, allow_active, &mut proc_snapshot)
+                {
+                    batch.push_audit(item, mode, "Skipped", Some(err_msg.clone()));
                     batch.push_skipped(item, err_msg);
                     if let Some(cb) = progress_cb {
                         cb(idx + 1, total, batch.freed_bytes);
@@ -706,9 +700,7 @@ impl SafetyGuard {
                     && let Err(err) = self.validate_path(&item.path, item.allowed_root.as_deref())
                 {
                     let err_msg = err.to_string();
-                    self.record_item_audit_with_mode_label(
-                        storage,
-                        &batch.session_id,
+                    batch.push_audit_with_mode_label(
                         item,
                         item.size_bytes,
                         if mode == DeletionMode::DryRun {
@@ -718,11 +710,12 @@ impl SafetyGuard {
                         },
                         "Failed",
                         Some(err_msg.clone()),
-                    )?;
+                    );
                     if matches!(
                         err,
                         SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }
                     ) {
+                        drop(batch.flush_audits(storage));
                         return Err(BroomieError::SafetyViolation(err));
                     }
                     batch.push_failed(item, err_msg);
@@ -738,14 +731,7 @@ impl SafetyGuard {
                 ) && let Err(err) = self.check_sqlite_wal_in_use(&item.path, allow_active)
                 {
                     let err_msg = err.to_string();
-                    self.record_item_audit(
-                        storage,
-                        &batch.session_id,
-                        item,
-                        mode,
-                        "Skipped",
-                        Some(err_msg.clone()),
-                    )?;
+                    batch.push_audit(item, mode, "Skipped", Some(err_msg.clone()));
                     batch.push_skipped(item, err_msg);
                     if let Some(cb) = progress_cb {
                         cb(idx + 1, total, batch.freed_bytes);
@@ -755,9 +741,7 @@ impl SafetyGuard {
 
                 if let Err(err) = self.validate_elevated_plan(item, plan) {
                     let err_msg = err.to_string();
-                    self.record_item_audit_with_mode_label(
-                        storage,
-                        &batch.session_id,
+                    batch.push_audit_with_mode_label(
                         item,
                         item.size_bytes,
                         if mode == DeletionMode::DryRun {
@@ -767,11 +751,12 @@ impl SafetyGuard {
                         },
                         "Failed",
                         Some(err_msg.clone()),
-                    )?;
+                    );
                     if matches!(
                         err,
                         SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }
                     ) {
+                        drop(batch.flush_audits(storage));
                         return Err(BroomieError::SafetyViolation(err));
                     }
                     batch.push_failed(item, err_msg);
@@ -782,7 +767,7 @@ impl SafetyGuard {
                 }
 
                 if mode == DeletionMode::DryRun {
-                    self.record_item_audit(storage, &batch.session_id, item, mode, "DryRun", None)?;
+                    batch.push_audit(item, mode, "DryRun", None);
                     batch.push_succeeded(item, "DryRun".to_string(), item.size_bytes);
                     if let Some(cb) = progress_cb {
                         cb(idx + 1, total, batch.freed_bytes);
@@ -792,15 +777,13 @@ impl SafetyGuard {
 
                 if mode == DeletionMode::Trash {
                     let msg = "Refused elevated destructive command in Trash mode; re-run with Permanent or Shred deletion mode".to_string();
-                    self.record_item_audit_with_mode_label(
-                        storage,
-                        &batch.session_id,
+                    batch.push_audit_with_mode_label(
                         item,
                         item.size_bytes,
                         "Elevated",
                         "Failed",
                         Some(msg.clone()),
-                    )?;
+                    );
                     batch.push_failed(item, msg);
                     if let Some(cb) = progress_cb {
                         cb(idx + 1, total, batch.freed_bytes);
@@ -811,42 +794,38 @@ impl SafetyGuard {
                 let is_cancelled = || cancel.is_cancelled();
                 match runner.execute(plan, credential, ELEVATION_TIMEOUT, &is_cancelled) {
                     ElevationExecOutcome::Succeeded => {
-                        self.record_item_audit_with_mode_label(
-                            storage,
-                            &batch.session_id,
+                        batch.push_audit_with_mode_label(
                             item,
                             item.size_bytes,
                             "Elevated",
                             "Deleted",
                             None,
-                        )?;
+                        );
                         batch.push_succeeded(item, "Deleted".to_string(), item.size_bytes);
                     }
                     ElevationExecOutcome::AuthFailed(msg) => {
-                        self.record_item_audit_with_mode_label(
-                            storage,
-                            &batch.session_id,
+                        batch.push_audit_with_mode_label(
                             item,
                             item.size_bytes,
                             "Elevated",
                             "Failed",
                             Some(msg.clone()),
-                        )?;
+                        );
+                        drop(batch.flush_audits(storage));
                         return Err(BroomieError::ElevationAuthFailed(msg));
                     }
                     ElevationExecOutcome::Failed(msg) => {
                         if cancel.is_cancelled() {
+                            drop(batch.flush_audits(storage));
                             return Err(BroomieError::Cancelled);
                         }
-                        self.record_item_audit_with_mode_label(
-                            storage,
-                            &batch.session_id,
+                        batch.push_audit_with_mode_label(
                             item,
                             item.size_bytes,
                             "Elevated",
                             "Failed",
                             Some(msg.clone()),
-                        )?;
+                        );
                         batch.push_failed(item, msg);
                     }
                 }
@@ -857,21 +836,25 @@ impl SafetyGuard {
                 continue;
             }
 
-            self.execute_normal_item(
+            if let Err(err) = self.execute_normal_item(
                 item,
                 mode,
                 allow_active,
                 inspector,
-                storage,
+                &mut proc_snapshot,
                 cancel,
                 &mut batch,
-            )?;
+            ) {
+                drop(batch.flush_audits(storage));
+                return Err(err);
+            }
 
             if let Some(cb) = progress_cb {
                 cb(idx + 1, total, batch.freed_bytes);
             }
         }
 
+        batch.flush_audits(storage)?;
         Ok(batch.into_summary())
     }
 
@@ -882,19 +865,13 @@ impl SafetyGuard {
         mode: DeletionMode,
         allow_active: bool,
         inspector: &dyn ProcessInspector,
-        storage: Option<&StorageDb>,
+        proc_snapshot: &mut BatchProcessSnapshot,
         cancel: &CancellationToken,
         batch: &mut CleanBatchAcc,
     ) -> Result<(), BroomieError> {
-        if let Some(err_msg) = self.active_skip_reason(item, inspector, allow_active) {
-            self.record_item_audit(
-                storage,
-                &batch.session_id,
-                item,
-                mode,
-                "Skipped",
-                Some(err_msg.clone()),
-            )?;
+        if let Some(err_msg) = self.active_skip_reason(item, inspector, allow_active, proc_snapshot)
+        {
+            batch.push_audit(item, mode, "Skipped", Some(err_msg.clone()));
             batch.push_skipped(item, err_msg);
             return Ok(());
         }
@@ -909,14 +886,7 @@ impl SafetyGuard {
             && let Err(err) = self.validate_path(&item.path, item.allowed_root.as_deref())
         {
             let err_msg = err.to_string();
-            self.record_item_audit(
-                storage,
-                &batch.session_id,
-                item,
-                mode,
-                "Failed",
-                Some(err_msg.clone()),
-            )?;
+            batch.push_audit(item, mode, "Failed", Some(err_msg.clone()));
             if matches!(
                 err,
                 SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }
@@ -933,20 +903,13 @@ impl SafetyGuard {
         ) && let Err(err) = self.check_sqlite_wal_in_use(&item.path, allow_active)
         {
             let err_msg = err.to_string();
-            self.record_item_audit(
-                storage,
-                &batch.session_id,
-                item,
-                mode,
-                "Skipped",
-                Some(err_msg.clone()),
-            )?;
+            batch.push_audit(item, mode, "Skipped", Some(err_msg.clone()));
             batch.push_skipped(item, err_msg);
             return Ok(());
         }
 
         if mode == DeletionMode::DryRun {
-            self.record_item_audit(storage, &batch.session_id, item, mode, "DryRun", None)?;
+            batch.push_audit(item, mode, "DryRun", None);
             batch.push_succeeded(item, "DryRun".to_string(), item.size_bytes);
             return Ok(());
         }
@@ -1000,15 +963,7 @@ impl SafetyGuard {
 
         match exec_result {
             Ok((outcome_label, item_freed)) => {
-                self.record_item_audit_with_size(
-                    storage,
-                    &batch.session_id,
-                    item,
-                    item_freed,
-                    mode,
-                    &outcome_label,
-                    None,
-                )?;
+                batch.push_audit_with_size(item, item_freed, mode, &outcome_label, None);
                 batch.push_succeeded(item, outcome_label, item_freed);
             }
             Err(BroomieError::Cancelled) => {
@@ -1016,102 +971,16 @@ impl SafetyGuard {
             }
             Err(BroomieError::SafetyViolation(err)) => {
                 let err_msg = err.to_string();
-                self.record_item_audit(
-                    storage,
-                    &batch.session_id,
-                    item,
-                    mode,
-                    "Failed",
-                    Some(err_msg),
-                )?;
+                batch.push_audit(item, mode, "Failed", Some(err_msg));
                 return Err(BroomieError::SafetyViolation(err));
             }
             Err(err) => {
                 let err_msg = err.to_string();
-                self.record_item_audit(
-                    storage,
-                    &batch.session_id,
-                    item,
-                    mode,
-                    "Failed",
-                    Some(err_msg.clone()),
-                )?;
+                batch.push_audit(item, mode, "Failed", Some(err_msg.clone()));
                 batch.push_failed(item, err_msg);
             }
         }
 
-        Ok(())
-    }
-
-    fn record_item_audit(
-        &self,
-        storage: Option<&StorageDb>,
-        session_id: &str,
-        item: &CleanItem,
-        mode: DeletionMode,
-        outcome: &str,
-        error_msg: Option<String>,
-    ) -> Result<(), BroomieError> {
-        self.record_item_audit_with_size(
-            storage,
-            session_id,
-            item,
-            item.size_bytes,
-            mode,
-            outcome,
-            error_msg,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_item_audit_with_size(
-        &self,
-        storage: Option<&StorageDb>,
-        session_id: &str,
-        item: &CleanItem,
-        size_bytes: u64,
-        mode: DeletionMode,
-        outcome: &str,
-        error_msg: Option<String>,
-    ) -> Result<(), BroomieError> {
-        self.record_item_audit_with_mode_label(
-            storage,
-            session_id,
-            item,
-            size_bytes,
-            deletion_mode_str(mode),
-            outcome,
-            error_msg,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_item_audit_with_mode_label(
-        &self,
-        storage: Option<&StorageDb>,
-        session_id: &str,
-        item: &CleanItem,
-        size_bytes: u64,
-        deletion_mode_label: &str,
-        outcome: &str,
-        error_msg: Option<String>,
-    ) -> Result<(), BroomieError> {
-        let Some(db) = storage else {
-            return Ok(());
-        };
-        let record = AuditRecord {
-            id: None,
-            session_id: session_id.to_string(),
-            timestamp: Utc::now(),
-            cleaner_id: item.cleaner_id.clone(),
-            path: item.path.to_string_lossy().into_owned(),
-            size_bytes,
-            deletion_mode: deletion_mode_label.to_string(),
-            risk_level: risk_level_str(item.risk).to_string(),
-            outcome: outcome.to_string(),
-            error_msg,
-        };
-        db.record_audit(&record)?;
         Ok(())
     }
 
@@ -2250,6 +2119,47 @@ fn risk_level_str(risk: RiskLevel) -> &'static str {
     }
 }
 
+fn item_has_process_guard(item: &CleanItem) -> bool {
+    !item.active_pids.is_empty()
+        || item.activity.is_some()
+        || matches!(
+            item.method,
+            CleanMethod::SqliteVacuum | CleanMethod::SqliteDomainPrune { .. }
+        )
+        || matches!(
+            item.category,
+            CleanerCategory::Browser
+                | CleanerCategory::Privacy
+                | CleanerCategory::AiAgent
+                | CleanerCategory::DevProject
+        )
+}
+
+struct BatchProcessSnapshot {
+    snapshot: Option<Result<HashSet<u32>, String>>,
+}
+
+impl BatchProcessSnapshot {
+    fn new() -> Self {
+        Self { snapshot: None }
+    }
+
+    fn get_or_probe(&mut self, inspector: &dyn ProcessInspector) -> Result<&HashSet<u32>, &str> {
+        if self.snapshot.is_none() {
+            let probed = inspector
+                .list_processes_light()
+                .map(|procs| procs.into_iter().map(|p| p.pid).collect::<HashSet<u32>>())
+                .map_err(|err| err.to_string());
+            self.snapshot = Some(probed);
+        }
+        match self.snapshot.as_ref() {
+            Some(Ok(pids)) => Ok(pids),
+            Some(Err(reason)) => Err(reason.as_str()),
+            None => unreachable!("initialized above"),
+        }
+    }
+}
+
 struct CleanBatchAcc {
     session_id: String,
     mode: DeletionMode,
@@ -2258,6 +2168,7 @@ struct CleanBatchAcc {
     failed_count: usize,
     skipped_count: usize,
     outcomes: Vec<CleanItemOutcome>,
+    pending_audits: Vec<AuditRecord>,
 }
 
 impl CleanBatchAcc {
@@ -2272,7 +2183,68 @@ impl CleanBatchAcc {
             failed_count: 0,
             skipped_count: 0,
             outcomes: Vec::with_capacity(capacity),
+            pending_audits: Vec::with_capacity(capacity),
         }
+    }
+
+    fn push_audit(
+        &mut self,
+        item: &CleanItem,
+        mode: DeletionMode,
+        outcome: &str,
+        error_msg: Option<String>,
+    ) {
+        self.push_audit_with_size(item, item.size_bytes, mode, outcome, error_msg);
+    }
+
+    fn push_audit_with_size(
+        &mut self,
+        item: &CleanItem,
+        size_bytes: u64,
+        mode: DeletionMode,
+        outcome: &str,
+        error_msg: Option<String>,
+    ) {
+        self.push_audit_with_mode_label(
+            item,
+            size_bytes,
+            deletion_mode_str(mode),
+            outcome,
+            error_msg,
+        );
+    }
+
+    fn push_audit_with_mode_label(
+        &mut self,
+        item: &CleanItem,
+        size_bytes: u64,
+        deletion_mode_label: &str,
+        outcome: &str,
+        error_msg: Option<String>,
+    ) {
+        self.pending_audits.push(AuditRecord {
+            id: None,
+            session_id: self.session_id.clone(),
+            timestamp: Utc::now(),
+            cleaner_id: item.cleaner_id.clone(),
+            path: item.path.to_string_lossy().into_owned(),
+            size_bytes,
+            deletion_mode: deletion_mode_label.to_string(),
+            risk_level: risk_level_str(item.risk).to_string(),
+            outcome: outcome.to_string(),
+            error_msg,
+        });
+    }
+
+    fn flush_audits(&mut self, storage: Option<&StorageDb>) -> Result<(), BroomieError> {
+        if self.pending_audits.is_empty() {
+            return Ok(());
+        }
+        if let Some(db) = storage {
+            db.record_audits_batch(&self.pending_audits)?;
+        }
+        self.pending_audits.clear();
+        Ok(())
     }
 
     fn push_succeeded(&mut self, item: &CleanItem, outcome: String, freed: u64) {

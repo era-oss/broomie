@@ -399,23 +399,24 @@ fn recover_exfat_extents(
 
         let next = read_exfat_fat(fat, cur).unwrap_or(0);
         if next == 0 {
-            let rem = needed - count;
-            for delta in 1..=rem {
-                let c = u64::from(cur).saturating_add(delta);
-                if c >= max_cluster_excl {
-                    break;
-                }
-                let coff = hdr
+            // Compute remaining contiguous cluster run in O(1) math.
+            let rem = needed.saturating_sub(count);
+            let avail_after_cur = max_cluster_excl.saturating_sub(u64::from(cur).saturating_add(1));
+            let cont_clusters = rem.min(avail_after_cur);
+            if cont_clusters > 0 {
+                let first_cont_c = u64::from(cur) + 1;
+                let cont_off = hdr
                     .cluster_heap_offset
-                    .saturating_add((c - 2).saturating_mul(hdr.cluster_size));
+                    .saturating_add((first_cont_c - 2).saturating_mul(hdr.cluster_size));
+                let cont_len = cont_clusters.saturating_mul(hdr.cluster_size);
                 if let Some(last) = out.last_mut()
-                    && last.offset.saturating_add(last.length) == coff
+                    && last.offset.saturating_add(last.length) == cont_off
                 {
-                    last.length = last.length.saturating_add(hdr.cluster_size);
+                    last.length = last.length.saturating_add(cont_len);
                 } else {
                     out.push(Extent {
-                        offset: coff,
-                        length: hdr.cluster_size,
+                        offset: cont_off,
+                        length: cont_len,
                     });
                 }
             }

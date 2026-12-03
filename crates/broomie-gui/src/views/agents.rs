@@ -9,9 +9,11 @@ use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, SplitPane, glyphs};
 
 use crate::components::inspector::{empty_state, kv_row, section_card, status_pill};
 use crate::state::{
-    FlatAgentRow, GuiAction, GuiState, format_agent_role, format_agent_state, format_bytes,
+    FlatAgentRow, GuiAction, GuiListKind, GuiState, format_agent_role, format_agent_state,
+    format_bytes,
 };
 use crate::theme::BroomieTheme;
+use crate::views::pagination_bar;
 use crate::widgets::GuiHost;
 
 /// Renders the Coding Agents view.
@@ -185,7 +187,7 @@ fn render_agent_tree_list<S: GuiHost>(
     lang: Language,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    let rows = state.filtered_flattened_agents();
+    let rows = state.filtered_agent_rows();
     let mut table_col = col().key("agents-table").w_full().min_h(0.0).gap(6.0);
     if rows.is_empty() {
         table_col = table_col.child(empty_state(
@@ -197,10 +199,26 @@ fn render_agent_tree_list<S: GuiHost>(
         return table_col;
     }
 
-    for r in &rows {
-        let selected = state.selected_agent_pid == Some(r.pid)
-            || (state.selected_agent_pid.is_none()
-                && state.selected_agent_node().is_some_and(|n| n.pid == r.pid));
+    let (start, end, page_bar) = pagination_bar(
+        theme,
+        "agents",
+        GuiListKind::Agents,
+        rows.len(),
+        state,
+        dispatch,
+    );
+    if let Some(bar) = page_bar {
+        table_col = table_col.child(bar);
+    }
+    let selected_fallback_pid = if state.selected_agent_pid.is_none() {
+        state.selected_agent_node().map(|n| n.pid)
+    } else {
+        None
+    };
+
+    for r in &rows[start..end] {
+        let selected =
+            state.selected_agent_pid == Some(r.pid) || selected_fallback_pid == Some(r.pid);
         table_col = table_col.child(render_agent_row(theme, r, selected, dispatch));
     }
     table_col

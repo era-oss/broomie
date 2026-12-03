@@ -159,6 +159,7 @@ fn storage_media_hash_cache_respects_read_only_flag() {
         height: Some(1080),
         bitrate: None,
         duration_ms: Some(5000),
+        is_lossless: true,
     };
 
     // Read-only cache must strictly ignore put_batch.
@@ -176,6 +177,27 @@ fn storage_media_hash_cache_respects_read_only_flag() {
         .get(&sample.path, sample.mtime_secs, sample.size_bytes)
         .expect("cached record should exist");
     assert_eq!(loaded, sample);
+    assert!(loaded.is_lossless);
+
+    let lossy = CachedMediaHash {
+        path: PathBuf::from("/tmp/lossy.m4a"),
+        mtime_secs: 1_700_000_001,
+        size_bytes: 512,
+        kind: MediaKind::Audio,
+        dhash: None,
+        audio_key: Some("artist|title".to_string()),
+        width: None,
+        height: None,
+        bitrate: Some(256),
+        duration_ms: Some(3000),
+        is_lossless: false,
+    };
+    rw_cache.put_batch(std::slice::from_ref(&lossy));
+    let loaded_lossy = rw_cache
+        .get(&lossy.path, lossy.mtime_secs, lossy.size_bytes)
+        .expect("lossy cached record should exist");
+    assert_eq!(loaded_lossy, lossy);
+    assert!(!loaded_lossy.is_lossless);
 }
 
 #[tokio::test]

@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
@@ -105,7 +107,7 @@ impl ApfsCloneTracker {
 
 #[cfg(target_os = "macos")]
 mod macos_apfs {
-    use std::ffi::{CString, c_char, c_int, c_ulong, c_void};
+    use std::ffi::{c_char, c_int, c_ulong, c_void};
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
@@ -162,7 +164,22 @@ mod macos_apfs {
     /// Queries APFS `ATTR_CMNEXT_CLONEID` and `ATTR_CMNEXT_EXT_FLAGS` via `getattrlist`.
     /// Returns `None` on non-APFS volumes or when the filesystem does not support clone IDs.
     pub fn query_apfs_clone_info(path: &Path) -> Option<ApfsCloneInfo> {
-        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.contains(&0) {
+            return None;
+        }
+        let mut stack_buf = [0u8; 1024];
+        let mut heap_buf: Vec<u8> = Vec::new();
+        let c_ptr = if bytes.len() < stack_buf.len() {
+            stack_buf[..bytes.len()].copy_from_slice(bytes);
+            stack_buf[bytes.len()] = 0;
+            stack_buf.as_ptr().cast::<c_char>()
+        } else {
+            heap_buf.reserve_exact(bytes.len() + 1);
+            heap_buf.extend_from_slice(bytes);
+            heap_buf.push(0);
+            heap_buf.as_ptr().cast::<c_char>()
+        };
         let mut attr_list = AttrList {
             bitmapcount: ATTR_BIT_MAP_COUNT,
             reserved: 0,
@@ -174,11 +191,12 @@ mod macos_apfs {
         };
         let mut buf = CloneAttrBuf::default();
 
-        // SAFETY: `c_path` is NUL-terminated; `attr_list` is initialized with `ATTR_BIT_MAP_COUNT`;
+        // SAFETY: `c_ptr` points to a NUL-terminated buffer (`stack_buf` or `heap_buf`) valid
+        // for the duration of this call; `attr_list` is initialized with `ATTR_BIT_MAP_COUNT`;
         // `buf` is zero-initialized `CloneAttrBuf` whose exact byte size is passed as `attr_buf_size`.
         let rc = unsafe {
             getattrlist(
-                c_path.as_ptr(),
+                c_ptr,
                 (&raw mut attr_list).cast::<c_void>(),
                 (&raw mut buf).cast::<c_void>(),
                 std::mem::size_of::<CloneAttrBuf>(),
@@ -209,17 +227,15 @@ pub fn query_apfs_clone_info(path: &Path) -> Option<ApfsCloneInfo> {
 
 #[derive(Debug)]
 struct TempNode {
-    name: String,
-    path: PathBuf,
-    depth: usize,
-    parent: Option<PathBuf>,
+    basename: OsString,
+    parent: Option<u32>,
     is_dir: bool,
     size_bytes: u64,
     apparent_bytes: u64,
     file_count: u64,
     dir_count: u64,
     modified_at: Option<DateTime<Utc>>,
-    children_paths: Vec<PathBuf>,
+    children: Vec<u32>,
 }
 
 #[cfg(unix)]
@@ -358,6 +374,18 @@ pub fn build_disk_tree_from_mft_records(
     root_frn: u64,
     records: &[MftRecordEntry],
 ) -> Option<DiskTreeNode> {
+    build_disk_tree_from_mft_records_with_max_depth(root_path, root_frn, records, None)
+}
+
+/// Builds a recursive [`DiskTreeNode`] tree from flat NTFS MFT/USN records rooted at `root_frn`,
+/// enforcing an optional `max_depth` iteratively during tree construction while still rolling up
+/// deeper subtree totals into kept ancestor nodes.
+pub fn build_disk_tree_from_mft_records_with_max_depth(
+    root_path: &Path,
+    root_frn: u64,
+    records: &[MftRecordEntry],
+    max_depth: Option<usize>,
+) -> Option<DiskTreeNode> {
     let mut by_frn: HashMap<u64, &MftRecordEntry> = HashMap::with_capacity(records.len());
     for rec in records {
         by_frn.entry(rec.file_ref_number).or_insert(rec);
@@ -383,6 +411,7 @@ pub fn build_disk_tree_from_mft_records(
             frn: u64,
             path: PathBuf,
             is_root: bool,
+            depth: usize,
         },
         Exit {
             path: PathBuf,
@@ -390,6 +419,10 @@ pub fn build_disk_tree_from_mft_records(
             is_dir: bool,
             own_size: u64,
             child_count: usize,
+            extra_size: u64,
+            extra_apparent: u64,
+            extra_files: u64,
+            extra_dirs: u64,
         },
     }
 
@@ -400,12 +433,19 @@ pub fn build_disk_tree_from_mft_records(
         frn: root_frn,
         path: root_path.to_path_buf(),
         is_root: true,
+        depth: 0,
     }];
     let mut built: Vec<DiskTreeNode> = Vec::new();
+    let keep_limit = max_depth.unwrap_or(usize::MAX);
 
     while let Some(frame) = stack.pop() {
         match frame {
-            Frame::Enter { frn, path, is_root } => {
+            Frame::Enter {
+                frn,
+                path,
+                is_root,
+                depth,
+            } => {
                 let Some(rec) = by_frn.get(&frn) else {
                     continue;
                 };
@@ -414,6 +454,53 @@ pub fn build_disk_tree_from_mft_records(
                 } else {
                     rec.name.clone()
                 };
+
+                if rec.is_dir && depth >= keep_limit {
+                    let mut extra_size = 0u64;
+                    let mut extra_apparent = 0u64;
+                    let mut extra_files = 0u64;
+                    let mut extra_dirs = 0u64;
+                    let mut rollup_stack = Vec::new();
+                    if let Some(raw_children) = children_by_parent.get(&frn) {
+                        for &child_frn in raw_children {
+                            if by_frn.contains_key(&child_frn) && visited.insert(child_frn) {
+                                rollup_stack.push(child_frn);
+                            }
+                        }
+                    }
+                    while let Some(desc_frn) = rollup_stack.pop() {
+                        let Some(desc_rec) = by_frn.get(&desc_frn) else {
+                            continue;
+                        };
+                        if desc_rec.is_dir {
+                            extra_dirs = extra_dirs.saturating_add(1);
+                            if let Some(raw_children) = children_by_parent.get(&desc_frn) {
+                                for &child_frn in raw_children {
+                                    if by_frn.contains_key(&child_frn) && visited.insert(child_frn)
+                                    {
+                                        rollup_stack.push(child_frn);
+                                    }
+                                }
+                            }
+                        } else {
+                            extra_size = extra_size.saturating_add(desc_rec.size_bytes);
+                            extra_apparent = extra_apparent.saturating_add(desc_rec.size_bytes);
+                            extra_files = extra_files.saturating_add(1);
+                        }
+                    }
+                    stack.push(Frame::Exit {
+                        path,
+                        name,
+                        is_dir: true,
+                        own_size: rec.size_bytes,
+                        child_count: 0,
+                        extra_size,
+                        extra_apparent,
+                        extra_files,
+                        extra_dirs,
+                    });
+                    continue;
+                }
 
                 let mut child_frns = Vec::new();
                 if rec.is_dir
@@ -433,6 +520,10 @@ pub fn build_disk_tree_from_mft_records(
                     is_dir: rec.is_dir,
                     own_size: rec.size_bytes,
                     child_count,
+                    extra_size: 0,
+                    extra_apparent: 0,
+                    extra_files: 0,
+                    extra_dirs: 0,
                 });
 
                 for child_frn in child_frns.into_iter().rev() {
@@ -441,6 +532,7 @@ pub fn build_disk_tree_from_mft_records(
                             frn: child_frn,
                             path: path.join(&child_rec.name),
                             is_root: false,
+                            depth: depth + 1,
                         });
                     }
                 }
@@ -451,15 +543,19 @@ pub fn build_disk_tree_from_mft_records(
                 is_dir,
                 own_size,
                 child_count,
+                extra_size,
+                extra_apparent,
+                extra_files,
+                extra_dirs,
             } => {
                 let split_idx = built.len().saturating_sub(child_count);
                 let mut children = built.split_off(split_idx);
 
                 let (size_bytes, apparent_bytes, file_count, dir_count) = if is_dir {
-                    let mut sz = 0u64;
-                    let mut app = 0u64;
-                    let mut fc = 0u64;
-                    let mut dc = 0u64;
+                    let mut sz = extra_size;
+                    let mut app = extra_apparent;
+                    let mut fc = extra_files;
+                    let mut dc = extra_dirs;
                     for child in &children {
                         sz = sz.saturating_add(child.size_bytes);
                         app = app.saturating_add(child.apparent_bytes);
@@ -518,7 +614,9 @@ mod windows_mft {
         USN_RECORD_V2,
     };
 
-    use super::{DiskTreeNode, MftRecordEntry, build_disk_tree_from_mft_records, node_name};
+    use super::{
+        DiskTreeNode, MftRecordEntry, build_disk_tree_from_mft_records_with_max_depth, node_name,
+    };
 
     const NTFS_ROOT_FRN: u64 = 5;
     const FRN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
@@ -548,16 +646,6 @@ mod windows_mft {
             }
         }
         None
-    }
-
-    fn trim_tree_depth(node: &mut DiskTreeNode, depth: usize, max_depth: usize) {
-        if depth >= max_depth {
-            node.children.clear();
-            return;
-        }
-        for child in &mut node.children {
-            trim_tree_depth(child, depth + 1, max_depth);
-        }
     }
 
     fn query_file_size_by_id(volume_handle: HANDLE, raw_frn: u64) -> Option<u64> {
@@ -774,18 +862,59 @@ mod windows_mft {
             return None;
         }
 
-        let mut file_count = 0u64;
-        let mut total_resolved_bytes = 0u64;
-        for (idx, raw_frn) in file_targets {
-            if cancel.is_cancelled() {
-                return None;
+        let worker_count = std::thread::available_parallelism()
+            .map_or(4, |n| n.get().clamp(2, 8))
+            .min(file_targets.len().max(1));
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let file_count = std::sync::atomic::AtomicU64::new(0);
+        let total_resolved_bytes = std::sync::atomic::AtomicU64::new(0);
+        let vol_handle_addr = handle.0 as usize;
+
+        let chunk_results: Vec<Vec<(usize, u64)>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(s.spawn(|| {
+                    let mut local_updates = Vec::new();
+                    let mut local_count = 0u64;
+                    let mut local_bytes = 0u64;
+                    let vol_handle = vol_handle_addr as HANDLE;
+                    const CHUNK: usize = 256;
+                    loop {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        let start = next_idx.fetch_add(CHUNK, std::sync::atomic::Ordering::Relaxed);
+                        if start >= file_targets.len() {
+                            break;
+                        }
+                        let end = (start + CHUNK).min(file_targets.len());
+                        for &(rec_idx, raw_frn) in &file_targets[start..end] {
+                            local_count = local_count.saturating_add(1);
+                            if let Some(sz) = query_file_size_by_id(vol_handle, raw_frn) {
+                                local_updates.push((rec_idx, sz));
+                                local_bytes = local_bytes.saturating_add(sz);
+                            }
+                        }
+                    }
+                    file_count.fetch_add(local_count, std::sync::atomic::Ordering::Relaxed);
+                    total_resolved_bytes
+                        .fetch_add(local_bytes, std::sync::atomic::Ordering::Relaxed);
+                    local_updates
+                }));
             }
-            file_count = file_count.saturating_add(1);
-            if let Some(sz) = query_file_size_by_id(handle.0, raw_frn) {
-                records[idx].size_bytes = sz;
-                total_resolved_bytes = total_resolved_bytes.saturating_add(sz);
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+
+        if cancel.is_cancelled() {
+            return None;
+        }
+        for updates in chunk_results {
+            for (rec_idx, sz) in updates {
+                records[rec_idx].size_bytes = sz;
             }
         }
+        let file_count = file_count.load(std::sync::atomic::Ordering::Relaxed);
+        let total_resolved_bytes = total_resolved_bytes.load(std::sync::atomic::Ordering::Relaxed);
         if file_count > 0 && total_resolved_bytes == 0 {
             tracing::debug!(
                 path = %root.display(),
@@ -805,11 +934,7 @@ mod windows_mft {
             });
         }
 
-        let mut tree = build_disk_tree_from_mft_records(root, NTFS_ROOT_FRN, &records)?;
-        if let Some(limit) = max_depth {
-            trim_tree_depth(&mut tree, 0, limit);
-        }
-        Some(tree)
+        build_disk_tree_from_mft_records_with_max_depth(root, NTFS_ROOT_FRN, &records, max_depth)
     }
 }
 
@@ -873,23 +998,19 @@ pub fn scan_disk_tree(
         Some(root_meta.dev())
     };
 
-    let mut nodes: HashMap<PathBuf, TempNode> = HashMap::new();
-    nodes.insert(
-        walk_root.clone(),
-        TempNode {
-            name: node_name(root),
-            path: root.to_path_buf(),
-            depth: 0,
-            parent: None,
-            is_dir: true,
-            size_bytes: 0,
-            apparent_bytes: 0,
-            file_count: 0,
-            dir_count: 0,
-            modified_at: modified_utc(&root_meta),
-            children_paths: Vec::new(),
-        },
-    );
+    let mut arena: Vec<TempNode> = vec![TempNode {
+        basename: OsString::new(),
+        parent: None,
+        is_dir: true,
+        size_bytes: 0,
+        apparent_bytes: 0,
+        file_count: 0,
+        dir_count: 0,
+        modified_at: modified_utc(&root_meta),
+        children: Vec::new(),
+    }];
+    let mut lookup: HashMap<(u32, OsString), u32> = HashMap::new();
+    let mut last_parent: (PathBuf, u32) = (walk_root.clone(), 0);
 
     let walker = configure_walk(
         &walk_root,
@@ -900,6 +1021,7 @@ pub fn scan_disk_tree(
 
     let keep_limit = max_depth.unwrap_or(usize::MAX);
     let mut max_kept_depth = 0usize;
+    let mut by_depth: Vec<Vec<u32>> = vec![vec![0]];
     #[cfg(unix)]
     let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
     #[cfg(target_os = "macos")]
@@ -923,11 +1045,10 @@ pub fn scan_disk_tree(
             continue;
         }
 
-        let path = entry.path();
         let meta = match entry.metadata() {
             Ok(m) => m,
             Err(err) => {
-                tracing::debug!(path = %path.display(), error = %err, "skipping entry metadata error");
+                tracing::debug!(path = %entry.path().display(), error = %err, "skipping entry metadata error");
                 continue;
             }
         };
@@ -950,10 +1071,10 @@ pub fn scan_disk_tree(
             if !is_dir
                 && raw_phys > 0
                 && meta.is_file()
-                && let Some(clone_info) = query_apfs_clone_info(&path)
+                && let Some(clone_info) = query_apfs_clone_info(&entry.path())
                 && clone_tracker.is_duplicate_full_clone(meta.dev(), clone_info)
             {
-                (0, 0)
+                (0, raw_apparent)
             } else {
                 (raw_phys, raw_apparent)
             }
@@ -962,46 +1083,69 @@ pub fn scan_disk_tree(
         let (phys, apparent) = (raw_phys, raw_apparent);
         let mod_at = modified_utc(&meta);
 
-        if depth <= keep_limit {
-            max_kept_depth = max_kept_depth.max(depth);
-            let parent_path = entry.parent_path().to_path_buf();
-            if let Some(parent_node) = nodes.get_mut(&parent_path) {
-                parent_node.children_paths.push(path.clone());
+        let parent_path = entry.parent_path();
+        let parent_id = if parent_path == last_parent.0 {
+            last_parent.1
+        } else {
+            let Ok(rel_parent) = parent_path.strip_prefix(&walk_root) else {
+                continue;
+            };
+            let mut cur = 0u32;
+            let mut found = true;
+            for comp in rel_parent.components().take(keep_limit) {
+                let key = (cur, comp.as_os_str().to_os_string());
+                if let Some(&next_id) = lookup.get(&key) {
+                    cur = next_id;
+                } else {
+                    found = false;
+                    break;
+                }
             }
-            nodes.insert(
-                path.clone(),
-                TempNode {
-                    name: node_name(&path),
-                    path,
-                    depth,
-                    parent: Some(parent_path),
-                    is_dir,
-                    size_bytes: phys,
-                    apparent_bytes: apparent,
-                    file_count: u64::from(!is_dir),
-                    dir_count: 0,
-                    modified_at: mod_at,
-                    children_paths: Vec::new(),
-                },
-            );
+            if !found {
+                continue;
+            }
+            last_parent = (parent_path.to_path_buf(), cur);
+            cur
+        };
+
+        if depth <= keep_limit {
+            let Ok(id) = u32::try_from(arena.len()) else {
+                return Err(AnalyzerError::InvalidRoot {
+                    path: root.to_path_buf(),
+                    reason: "directory entry count exceeds u32::MAX".to_string(),
+                });
+            };
+            max_kept_depth = max_kept_depth.max(depth);
+            let basename = entry.file_name().to_os_string();
+            if is_dir {
+                lookup.insert((parent_id, basename.clone()), id);
+            }
+            arena[parent_id as usize].children.push(id);
+            arena.push(TempNode {
+                basename,
+                parent: Some(parent_id),
+                is_dir,
+                size_bytes: phys,
+                apparent_bytes: apparent,
+                file_count: u64::from(!is_dir),
+                dir_count: 0,
+                modified_at: mod_at,
+                children: Vec::new(),
+            });
+            if by_depth.len() <= depth {
+                by_depth.resize_with(depth + 1, Vec::new);
+            }
+            by_depth[depth].push(id);
         } else {
             // Roll entries deeper than `max_depth` directly into their kept ancestor.
-            let steps_up = depth - keep_limit;
-            let mut ancestor = path.as_path();
-            for _ in 0..steps_up {
-                if let Some(p) = ancestor.parent() {
-                    ancestor = p;
-                }
-            }
-            if let Some(ancestor_node) = nodes.get_mut(ancestor) {
-                if is_dir {
-                    ancestor_node.dir_count = ancestor_node.dir_count.saturating_add(1);
-                } else {
-                    ancestor_node.size_bytes = ancestor_node.size_bytes.saturating_add(phys);
-                    ancestor_node.apparent_bytes =
-                        ancestor_node.apparent_bytes.saturating_add(apparent);
-                    ancestor_node.file_count = ancestor_node.file_count.saturating_add(1);
-                }
+            let ancestor_node = &mut arena[parent_id as usize];
+            if is_dir {
+                ancestor_node.dir_count = ancestor_node.dir_count.saturating_add(1);
+            } else {
+                ancestor_node.size_bytes = ancestor_node.size_bytes.saturating_add(phys);
+                ancestor_node.apparent_bytes =
+                    ancestor_node.apparent_bytes.saturating_add(apparent);
+                ancestor_node.file_count = ancestor_node.file_count.saturating_add(1);
             }
         }
     }
@@ -1010,28 +1154,19 @@ pub fn scan_disk_tree(
         return Err(AnalyzerError::Cancelled);
     }
 
-    // Group kept paths by depth so we can aggregate bottom-up in O(N).
-    let mut by_depth: Vec<Vec<PathBuf>> = vec![Vec::new(); max_kept_depth + 1];
-    for (path, node) in &nodes {
-        by_depth[node.depth].push(path.clone());
-    }
-
     for depth in (1..=max_kept_depth).rev() {
-        for path in &by_depth[depth] {
-            let (parent_opt, sz, app, fc, dc, is_dir) = match nodes.get(path) {
-                Some(n) => (
-                    n.parent.clone(),
-                    n.size_bytes,
-                    n.apparent_bytes,
-                    n.file_count,
-                    n.dir_count,
-                    n.is_dir,
-                ),
-                None => continue,
-            };
-            if let Some(parent_path) = parent_opt
-                && let Some(parent) = nodes.get_mut(&parent_path)
-            {
+        for &id in &by_depth[depth] {
+            let node = &arena[id as usize];
+            let (parent_opt, sz, app, fc, dc, is_dir) = (
+                node.parent,
+                node.size_bytes,
+                node.apparent_bytes,
+                node.file_count,
+                node.dir_count,
+                node.is_dir,
+            );
+            if let Some(pid) = parent_opt {
+                let parent = &mut arena[pid as usize];
                 parent.size_bytes = parent.size_bytes.saturating_add(sz);
                 parent.apparent_bytes = parent.apparent_bytes.saturating_add(app);
                 parent.file_count = parent.file_count.saturating_add(fc);
@@ -1043,42 +1178,120 @@ pub fn scan_disk_tree(
         }
     }
 
-    build_tree_node_iterative(&walk_root, &mut nodes).ok_or_else(|| AnalyzerError::InvalidRoot {
-        path: root.to_path_buf(),
-        reason: "root missing after scan".to_string(),
+    // Drop temporary lookup indices before materializing output `DiskTreeNode`s.
+    drop(lookup);
+    drop(last_parent);
+    drop(by_depth);
+
+    build_tree_node_iterative(root, &walk_root, &mut arena).ok_or_else(|| {
+        AnalyzerError::InvalidRoot {
+            path: root.to_path_buf(),
+            reason: "root missing after scan".to_string(),
+        }
     })
 }
 
 fn build_tree_node_iterative(
     root_path: &Path,
-    nodes: &mut HashMap<PathBuf, TempNode>,
+    walk_root: &Path,
+    arena: &mut [TempNode],
 ) -> Option<DiskTreeNode> {
-    enum Frame {
-        Enter(PathBuf),
-        Exit { temp: TempNode, child_count: usize },
+    if arena.is_empty() {
+        return None;
     }
 
-    let mut stack = vec![Frame::Enter(root_path.to_path_buf())];
+    enum Frame {
+        Enter {
+            id: u32,
+            node_path: PathBuf,
+            children_base: PathBuf,
+        },
+        Exit {
+            name: String,
+            path: PathBuf,
+            size_bytes: u64,
+            apparent_bytes: u64,
+            file_count: u64,
+            dir_count: u64,
+            is_dir: bool,
+            modified_at: Option<DateTime<Utc>>,
+            child_count: usize,
+        },
+    }
+
+    let mut stack = vec![Frame::Enter {
+        id: 0,
+        node_path: root_path.to_path_buf(),
+        children_base: walk_root.to_path_buf(),
+    }];
     let mut built: Vec<DiskTreeNode> = Vec::new();
 
     while let Some(frame) = stack.pop() {
         match frame {
-            Frame::Enter(path) => {
-                let Some(mut temp) = nodes.remove(&path) else {
-                    continue;
+            Frame::Enter {
+                id,
+                node_path,
+                children_base,
+            } => {
+                let temp = &mut arena[id as usize];
+                let children_ids = std::mem::take(&mut temp.children);
+                let basename = std::mem::take(&mut temp.basename);
+                let name = if id == 0 {
+                    node_name(root_path)
+                } else {
+                    let s = basename.to_string_lossy().into_owned();
+                    if s.is_empty() {
+                        node_name(&node_path)
+                    } else {
+                        s
+                    }
                 };
-                let child_paths = std::mem::take(&mut temp.children_paths);
-                let existing_children: Vec<PathBuf> = child_paths
-                    .into_iter()
-                    .filter(|p| nodes.contains_key(p))
-                    .collect();
-                let child_count = existing_children.len();
-                stack.push(Frame::Exit { temp, child_count });
-                for child_path in existing_children.into_iter().rev() {
-                    stack.push(Frame::Enter(child_path));
+                let child_count = children_ids.len();
+                let size_bytes = temp.size_bytes;
+                let apparent_bytes = temp.apparent_bytes;
+                let file_count = temp.file_count;
+                let dir_count = temp.dir_count;
+                let is_dir = temp.is_dir;
+                let modified_at = temp.modified_at;
+
+                stack.push(Frame::Exit {
+                    name,
+                    path: node_path,
+                    size_bytes,
+                    apparent_bytes,
+                    file_count,
+                    dir_count,
+                    is_dir,
+                    modified_at,
+                    child_count,
+                });
+
+                for cid in children_ids.into_iter().rev() {
+                    let child = &arena[cid as usize];
+                    let child_path = children_base.join(&child.basename);
+                    let next_base = if child.is_dir && !child.children.is_empty() {
+                        child_path.clone()
+                    } else {
+                        PathBuf::new()
+                    };
+                    stack.push(Frame::Enter {
+                        id: cid,
+                        node_path: child_path,
+                        children_base: next_base,
+                    });
                 }
             }
-            Frame::Exit { temp, child_count } => {
+            Frame::Exit {
+                name,
+                path,
+                size_bytes,
+                apparent_bytes,
+                file_count,
+                dir_count,
+                is_dir,
+                modified_at,
+                child_count,
+            } => {
                 let split_idx = built.len().saturating_sub(child_count);
                 let mut children = built.split_off(split_idx);
                 children.sort_by(|a, b| {
@@ -1088,14 +1301,14 @@ fn build_tree_node_iterative(
                         .then_with(|| a.name.cmp(&b.name))
                 });
                 built.push(DiskTreeNode {
-                    name: temp.name,
-                    path: temp.path,
-                    size_bytes: temp.size_bytes,
-                    apparent_bytes: temp.apparent_bytes,
-                    file_count: temp.file_count,
-                    dir_count: temp.dir_count,
-                    is_dir: temp.is_dir,
-                    modified_at: temp.modified_at,
+                    name,
+                    path,
+                    size_bytes,
+                    apparent_bytes,
+                    file_count,
+                    dir_count,
+                    is_dir,
+                    modified_at,
                     children,
                 });
             }
@@ -1103,6 +1316,36 @@ fn build_tree_node_iterative(
     }
 
     built.pop()
+}
+
+#[derive(Debug, Clone)]
+struct BoundedLargeFile(LargeFileEntry);
+
+impl PartialEq for BoundedLargeFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for BoundedLargeFile {}
+
+impl PartialOrd for BoundedLargeFile {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BoundedLargeFile {
+    fn cmp(&self, other: &Self) -> Ordering {
+        compare_large_file_best_first(&self.0, &other.0)
+    }
+}
+
+fn compare_large_file_best_first(a: &LargeFileEntry, b: &LargeFileEntry) -> Ordering {
+    b.size_bytes
+        .cmp(&a.size_bytes)
+        .then_with(|| b.age_days.cmp(&a.age_days))
+        .then_with(|| a.path.cmp(&b.path))
 }
 
 /// Finds files under `root` matching size and age criteria in `filter`, sorted largest-first
@@ -1120,6 +1363,10 @@ pub fn find_large_old_files(
         path: root.to_path_buf(),
         reason: e.to_string(),
     })?;
+
+    if filter.top == 0 {
+        return Ok(Vec::new());
+    }
 
     #[cfg(unix)]
     let root_dev = {
@@ -1143,7 +1390,7 @@ pub fn find_large_old_files(
         cancel,
     );
 
-    let mut matches = Vec::new();
+    let mut heap: BinaryHeap<BoundedLargeFile> = BinaryHeap::with_capacity(filter.top);
     for entry_res in walker {
         if cancel.is_cancelled() {
             return Err(AnalyzerError::Cancelled);
@@ -1173,6 +1420,12 @@ pub fn find_large_old_files(
         if size_bytes < filter.min_size_bytes {
             continue;
         }
+        if heap.len() == filter.top
+            && let Some(worst) = heap.peek()
+            && size_bytes < worst.0.size_bytes
+        {
+            continue;
+        }
 
         let Some(modified_at) = modified_utc(&meta) else {
             continue;
@@ -1190,21 +1443,23 @@ pub fn find_large_old_files(
             continue;
         }
 
-        matches.push(LargeFileEntry {
+        let cand = BoundedLargeFile(LargeFileEntry {
             path: entry.path(),
             size_bytes,
             age_days,
             modified_at,
         });
+        if heap.len() < filter.top {
+            heap.push(cand);
+        } else if let Some(mut worst) = heap.peek_mut()
+            && cand < *worst
+        {
+            *worst = cand;
+        }
     }
 
-    matches.sort_by(|a, b| {
-        b.size_bytes
-            .cmp(&a.size_bytes)
-            .then_with(|| b.age_days.cmp(&a.age_days))
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    matches.truncate(filter.top);
+    let mut matches: Vec<LargeFileEntry> = heap.into_iter().map(|e| e.0).collect();
+    matches.sort_by(compare_large_file_best_first);
     Ok(matches)
 }
 
@@ -1215,8 +1470,24 @@ fn is_real_home_dir(home: &Path) -> bool {
         .is_some_and(|real| real == home)
 }
 
+#[allow(dead_code)]
 fn measure_dir_physical_bytes(root: &Path, min_age_days: Option<u64>) -> u64 {
-    if !root.is_dir() {
+    measure_dir_physical_bytes_with_cancel(root, min_age_days, &CancellationToken::new())
+}
+
+pub(crate) fn measure_dir_physical_bytes_with_cancel(
+    root: &Path,
+    min_age_days: Option<u64>,
+    cancel: &CancellationToken,
+) -> u64 {
+    if cancel.is_cancelled() || !root.is_dir() {
+        return 0;
+    }
+
+    let Ok((_walk_root, root_meta, walker)) = prepare_safe_walk(root, cancel) else {
+        return 0;
+    };
+    if !root_meta.is_dir() {
         return 0;
     }
 
@@ -1227,7 +1498,10 @@ fn measure_dir_physical_bytes(root: &Path, min_age_days: Option<u64>) -> u64 {
     let mut clone_tracker = ApfsCloneTracker::new();
 
     let mut total: u64 = 0;
-    for entry_res in WalkDir::new(root).skip_hidden(false).follow_links(false) {
+    for entry_res in walker {
+        if cancel.is_cancelled() {
+            return 0;
+        }
         let Ok(entry) = entry_res else {
             continue;
         };

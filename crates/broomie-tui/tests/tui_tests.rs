@@ -5200,3 +5200,130 @@ async fn fetch_elevated_opt_rec(
     }
     panic!("expected elevated optimization recommendation in MockCoreBackend");
 }
+
+#[tokio::test]
+async fn recovery_candidate_upsert_o1_dedup_and_single_copy_completed() {
+    use broomie_core::CoreEvent;
+    use broomie_core::recovery::{
+        Extent, MediaCategory, Recoverability, RecoveryCandidate, RecoveryScanSummary,
+        RecoverySourceKind, RecoveryTier, RecoveryTimestamps, ScanMode, ValidationLevel,
+    };
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.clear_recovery_candidates();
+
+    let make = |id: u64, name: &str| RecoveryCandidate {
+        id,
+        tier: RecoveryTier::RawCarving,
+        category: MediaCategory::Image,
+        kind: "png".to_string(),
+        extension: "png".to_string(),
+        original_name: Some(name.to_string()),
+        virtual_path: Some(format!("/{name}")),
+        offset: id * 512,
+        extents: vec![Extent {
+            offset: id * 512,
+            length: 256,
+        }],
+        size_bytes: 256,
+        validation: ValidationLevel::Validated,
+        recoverability: Recoverability::High,
+        timestamps: RecoveryTimestamps::default(),
+        resident_data: None,
+    };
+
+    state.apply_event(CoreEvent::RecoveryCandidateFound {
+        session_id: "tui-s1".to_string(),
+        candidate: make(1, "img1.png"),
+    });
+    state.apply_event(CoreEvent::RecoveryCandidateFound {
+        session_id: "tui-s1".to_string(),
+        candidate: make(2, "img2.png"),
+    });
+    state.apply_event(CoreEvent::RecoveryCandidateFound {
+        session_id: "tui-s1".to_string(),
+        candidate: make(1, "img1_updated.png"),
+    });
+
+    assert_eq!(state.recovery_candidates.len(), 2);
+    assert_eq!(
+        state.recovery_candidates[0].original_name.as_deref(),
+        Some("img1_updated.png")
+    );
+
+    state.apply_event(CoreEvent::RecoveryScanCompleted {
+        session_id: "tui-s1".to_string(),
+        summary: RecoveryScanSummary {
+            source_path: PathBuf::from("/dev/loop2"),
+            source_kind: RecoverySourceKind::Volume,
+            filesystem: "ext4".to_string(),
+            mode: ScanMode::UnusedOnly,
+            total_bytes: 4096,
+            bytes_scanned: 4096,
+            candidates: vec![make(1, "img1_final.png"), make(2, "img2_final.png")],
+            virtual_tree: None,
+            bad_ranges: Vec::new(),
+            warnings: Vec::new(),
+            cancelled: false,
+        },
+        virtual_tree: Vec::new(),
+    });
+
+    assert_eq!(state.recovery_candidates.len(), 2);
+    assert!(
+        state
+            .recovery_scan_summary
+            .as_ref()
+            .is_some_and(|s| s.candidates.is_empty()),
+        "RecoveryScanCompleted must move candidates without keeping a duplicate copy"
+    );
+}
+
+#[tokio::test]
+async fn dirty_flagged_clamp_selections_skips_clean_and_background_ticks() {
+    use broomie_core::CoreEvent;
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.active_tab = TabId::Dashboard;
+    state.selection_dirty = false;
+    let runs_before = state.selection_clamp_runs;
+
+    // Clean state: clamp_selections() must be an immediate no-op
+    state.clamp_selections();
+    assert_eq!(state.selection_clamp_runs, runs_before);
+
+    // 2s ResourceTick while on Dashboard marks dirty without clamping all 11 tabs
+    let res_snap = state.resources.clone().unwrap();
+    state.monitor_selected = 999;
+    state.apply_event(CoreEvent::ResourceTick(res_snap));
+    assert!(state.selection_dirty);
+    assert_eq!(state.selection_clamp_runs, runs_before);
+
+    // Switching to Monitor flushes dirty clamp once and clears selection_dirty
+    state.apply_action(Action::SelectTab(TabId::Monitor));
+    assert!(!state.selection_dirty);
+    assert_eq!(state.selection_clamp_runs, runs_before + 1);
+    let proc_len = state.filtered_top_processes().len();
+    assert!(state.monitor_selected < proc_len.max(1));
+}
+
+#[tokio::test]
+async fn idle_tui_poll_interval_drops_when_idle() {
+    use broomie_tui::app::{StatusLevel, tui_ui_tick_interval};
+    use std::time::Duration;
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.is_busy = false;
+    state.dismiss_toasts();
+    assert!(
+        tui_ui_tick_interval(&state) >= Duration::from_millis(500),
+        "idle poll interval must relax to >=500ms"
+    );
+
+    state.is_busy = true;
+    assert_eq!(tui_ui_tick_interval(&state), Duration::from_millis(150));
+
+    state.is_busy = false;
+    state.push_toast(StatusLevel::Info, "test", "hello");
+    assert_eq!(tui_ui_tick_interval(&state), Duration::from_millis(150));
+}

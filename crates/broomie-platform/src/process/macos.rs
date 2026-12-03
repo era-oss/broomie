@@ -1,4 +1,57 @@
 use std::collections::HashMap;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+use std::io::Read;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+use std::process::{Command, Stdio};
+#[cfg(any(target_os = "macos", all(test, unix)))]
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+const LSOF_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const MAX_LSOF_STDOUT_BYTES: u64 = 16 * 1024 * 1024;
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn run_command_stdout_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take(MAX_LSOF_STDOUT_BYTES);
+        drop(limited.read_to_end(&mut buf));
+        buf
+    });
+
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                let bytes = reader_handle.join().ok()?;
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    drop(child.kill());
+                    drop(child.wait());
+                    // Detach reader without blocking in case a descendant inherited stdout.
+                    drop(reader_handle);
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                drop(child.kill());
+                drop(child.wait());
+                drop(reader_handle);
+                return None;
+            }
+        }
+    }
+}
 
 /// Parses `lsof -nP -iTCP -sTCP:LISTEN -Fpn` output into `pid -> sorted listening ports`.
 pub fn parse_lsof_ports(output: &str) -> HashMap<u32, Vec<u16>> {
@@ -41,7 +94,7 @@ mod native {
     use nix::unistd::Pid;
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-    use super::parse_lsof_ports;
+    use super::{LSOF_TIMEOUT, parse_lsof_ports, run_command_stdout_with_timeout};
     use crate::error::PlatformError;
     use crate::process::{ProcessInfo, SignalKind, map_sysinfo_status};
 
@@ -50,8 +103,26 @@ mod native {
         list_processes_with_system(&mut sys)
     }
 
+    pub fn list_processes_light() -> Result<Vec<ProcessInfo>, PlatformError> {
+        let mut sys = Some(System::new().map_err(|e| PlatformError::System(e.to_string()))?);
+        list_processes_light_with_system(&mut sys)
+    }
+
     pub fn list_processes_with_system(
         sys_slot: &mut Option<System>,
+    ) -> Result<Vec<ProcessInfo>, PlatformError> {
+        list_processes_inner(sys_slot, true)
+    }
+
+    pub fn list_processes_light_with_system(
+        sys_slot: &mut Option<System>,
+    ) -> Result<Vec<ProcessInfo>, PlatformError> {
+        list_processes_inner(sys_slot, false)
+    }
+
+    fn list_processes_inner(
+        sys_slot: &mut Option<System>,
+        include_ports: bool,
     ) -> Result<Vec<ProcessInfo>, PlatformError> {
         let sys = match sys_slot {
             Some(s) => s,
@@ -72,7 +143,11 @@ mod native {
             .with_cwd(UpdateKind::OnlyIfNotSet);
         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
 
-        let ports_by_pid = collect_lsof_ports();
+        let ports_by_pid = if include_ports {
+            collect_lsof_ports()
+        } else {
+            HashMap::new()
+        };
         let mut out = Vec::with_capacity(sys.processes().len());
 
         for (sys_pid, proc_entry) in sys.processes() {
@@ -154,18 +229,45 @@ mod native {
     }
 
     fn collect_lsof_ports() -> HashMap<u32, Vec<u16>> {
-        let Ok(output) = Command::new("lsof")
-            .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"])
-            .output()
-        else {
+        let mut cmd = Command::new("lsof");
+        cmd.args(["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"]);
+        let Some(stdout) = run_command_stdout_with_timeout(&mut cmd, LSOF_TIMEOUT) else {
             return HashMap::new();
         };
-        let stdout = String::from_utf8_lossy(&output.stdout);
         parse_lsof_ports(&stdout)
     }
 }
 
 #[cfg(target_os = "macos")]
 pub use native::{
-    is_process_alive, list_processes, list_processes_with_system, send_signal, send_signal_pgid,
+    is_process_alive, list_processes, list_processes_light, list_processes_light_with_system,
+    list_processes_with_system, send_signal, send_signal_pgid,
 };
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsof_timeout_helper_kills_stalled_subprocess() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 10"]);
+        let started = Instant::now();
+        let out = run_command_stdout_with_timeout(&mut cmd, Duration::from_millis(80));
+        assert!(out.is_none(), "stalled subprocess must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout helper must abort promptly"
+        );
+    }
+
+    #[test]
+    fn lsof_timeout_helper_captures_fast_output() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf 'p101\\nn127.0.0.1:3000\\n'"]);
+        let out = run_command_stdout_with_timeout(&mut cmd, Duration::from_secs(2))
+            .expect("fast command should return stdout");
+        let ports = parse_lsof_ports(&out);
+        assert_eq!(ports.get(&101), Some(&vec![3000]));
+    }
+}

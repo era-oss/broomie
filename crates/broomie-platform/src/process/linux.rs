@@ -20,9 +20,29 @@ pub fn list_processes() -> Result<Vec<ProcessInfo>, PlatformError> {
     list_processes_with_system(&mut sys)
 }
 
+/// Lists processes on Linux without scanning `/proc/*/fd/*` or `/proc/net/{tcp,tcp6}`.
+pub fn list_processes_light() -> Result<Vec<ProcessInfo>, PlatformError> {
+    let mut sys = Some(System::new().map_err(|e| PlatformError::System(e.to_string()))?);
+    list_processes_light_with_system(&mut sys)
+}
+
 /// Lists processes reusing a persistent `sysinfo::System` so CPU usage deltas are populated.
 pub fn list_processes_with_system(
     sys_slot: &mut Option<System>,
+) -> Result<Vec<ProcessInfo>, PlatformError> {
+    list_processes_inner(sys_slot, true)
+}
+
+/// Lists processes reusing a persistent `sysinfo::System` without resolving listening TCP ports.
+pub fn list_processes_light_with_system(
+    sys_slot: &mut Option<System>,
+) -> Result<Vec<ProcessInfo>, PlatformError> {
+    list_processes_inner(sys_slot, false)
+}
+
+fn list_processes_inner(
+    sys_slot: &mut Option<System>,
+    include_ports: bool,
 ) -> Result<Vec<ProcessInfo>, PlatformError> {
     let sys = match sys_slot {
         Some(s) => s,
@@ -43,10 +63,14 @@ pub fn list_processes_with_system(
         .with_cwd(UpdateKind::OnlyIfNotSet);
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
 
-    let pids: Vec<u32> = sys.processes().keys().map(|p| p.as_u32()).collect();
-    let ports_by_pid = collect_listening_ports_by_pid(&pids);
+    let ports_by_pid = if include_ports {
+        let pids: Vec<u32> = sys.processes().keys().map(|p| p.as_u32()).collect();
+        collect_listening_ports_by_pid(&pids)
+    } else {
+        std::collections::HashMap::new()
+    };
 
-    let mut out = Vec::with_capacity(pids.len());
+    let mut out = Vec::with_capacity(sys.processes().len());
     for (sys_pid, proc_entry) in sys.processes() {
         let pid = sys_pid.as_u32();
         let proc_stat = fs::read_to_string(format!("/proc/{pid}/stat"))

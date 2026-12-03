@@ -1,10 +1,11 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
+use broomie_recovery::drives::{detect_encryption_from_header, detect_partition_scheme};
 use broomie_recovery::fs_meta::dir_tree::build_virtual_tree;
 use broomie_recovery::{
     AuditDeletionRef, AuditUndoSession, DestinationCheck, DiskImageProgress, DiskImageSummary,
@@ -34,8 +35,143 @@ const PROGRESS_THROTTLE: Duration = Duration::from_millis(60);
 const CANDIDATE_BATCH_SIZE: usize = 64;
 const AUDIT_UNDO_QUERY_LIMIT: usize = 2_000;
 const MAX_SOURCE_HEX_BYTES: usize = 64 * 1024;
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(5);
+const MAX_CACHED_INSPECTIONS: usize = 16;
 
 static RECOVERY_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+type FileFingerprint = (u64, Option<SystemTime>);
+type SnapshotCacheSlot = Mutex<Option<(Instant, Vec<SnapshotInfo>)>>;
+type InspectionCacheSlot = Mutex<HashMap<PathBuf, CachedInspectionEntry>>;
+
+struct CachedInspectionEntry {
+    captured_at: Instant,
+    fingerprint: Option<FileFingerprint>,
+    inspection: DriveInspection,
+}
+
+static SNAPSHOT_CACHE: OnceLock<SnapshotCacheSlot> = OnceLock::new();
+static INSPECTION_CACHE: OnceLock<InspectionCacheSlot> = OnceLock::new();
+
+fn file_fingerprint(path: &Path) -> Option<(bool, FileFingerprint)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.is_file(), (meta.len(), meta.modified().ok())))
+}
+
+fn list_snapshots_cached(force_refresh: bool) -> Result<Vec<SnapshotInfo>, BroomieError> {
+    let cache = SNAPSHOT_CACHE.get_or_init(|| Mutex::new(None));
+    if !force_refresh
+        && let Ok(guard) = cache.lock()
+        && let Some((captured_at, ref snaps)) = *guard
+        && captured_at.elapsed() < PROBE_CACHE_TTL
+    {
+        return Ok(snaps.clone());
+    }
+    let fresh = list_snapshots()?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    Ok(fresh)
+}
+
+fn find_snapshot_by_id(snapshot_id: &str) -> Result<SnapshotInfo, BroomieError> {
+    let cached = list_snapshots_cached(false)?;
+    if let Some(found) = cached.into_iter().find(|s| s.id == snapshot_id) {
+        return Ok(found);
+    }
+    let fresh = list_snapshots_cached(true)?;
+    fresh
+        .into_iter()
+        .find(|s| s.id == snapshot_id)
+        .ok_or_else(|| BroomieError::NotFound(format!("snapshot `{snapshot_id}` not found")))
+}
+
+fn store_cached_inspection(
+    path: &Path,
+    fingerprint: Option<FileFingerprint>,
+    inspection: &DriveInspection,
+) {
+    let cache = INSPECTION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHED_INSPECTIONS && !guard.contains_key(path) {
+            guard.clear();
+        }
+        guard.insert(
+            path.to_path_buf(),
+            CachedInspectionEntry {
+                captured_at: Instant::now(),
+                fingerprint,
+                inspection: inspection.clone(),
+            },
+        );
+    }
+}
+
+fn inspect_source_and_cache(path: &Path) -> Result<DriveInspection, BroomieError> {
+    let fp = file_fingerprint(path).map(|(_, fp)| fp);
+    let inspection = inspect_source(path)?;
+    store_cached_inspection(path, fp, &inspection);
+    Ok(inspection)
+}
+
+fn inspect_for_recovery_scan(path: &Path) -> Result<DriveInspection, BroomieError> {
+    let fp_info = file_fingerprint(path);
+    let current_fp = fp_info.map(|(_, fp)| fp);
+    let cache = INSPECTION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.get(path)
+        && entry.captured_at.elapsed() < PROBE_CACHE_TTL
+        && entry.fingerprint == current_fp
+    {
+        return Ok(entry.inspection.clone());
+    }
+
+    let path_str = path.to_string_lossy();
+    let is_regular_image = fp_info.is_some_and(|(is_file, _)| is_file)
+        && !path_str.starts_with(r"\\.\")
+        && !path_str.starts_with("/dev/");
+
+    if is_regular_image {
+        // Regular image files never appear in `list_drives()`, so inspect header directly
+        // without triggering a host-wide physical-drive probe.
+        let source = SourceFile::open(path)?;
+        let total_bytes = source.len()?;
+        let sector_size = source.sector_size();
+        let probe_len = usize::try_from(total_bytes.min(256 * 1024)).unwrap_or(256 * 1024);
+        let mut buf = vec![0u8; probe_len];
+        let n = source.read_at(0, &mut buf)?;
+        let header = &buf[..n];
+        let encryption = detect_encryption_from_header(header);
+        let scheme = detect_partition_scheme(header, sector_size);
+        let inspection = DriveInspection {
+            drive: DriveEntry {
+                id: path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string()),
+                name: path.display().to_string(),
+                device_path: path.to_path_buf(),
+                mount_points: Vec::new(),
+                total_bytes,
+                sector_size,
+                filesystem: None,
+                removable: false,
+                is_ssd: None,
+                is_system_volume: false,
+                encryption,
+                scheme,
+            },
+            partitions: Vec::new(),
+            header_hex: None,
+            warnings: Vec::new(),
+            free_bytes_estimate: None,
+        };
+        store_cached_inspection(path, current_fp, &inspection);
+        return Ok(inspection);
+    }
+
+    inspect_source_and_cache(path)
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct StoredExtentsPayload {
@@ -173,7 +309,7 @@ pub(crate) async fn execute_real_recovery_command(
         }
 
         CoreCommand::ListSnapshots => {
-            let snapshots = tokio::task::spawn_blocking(list_snapshots)
+            let snapshots = tokio::task::spawn_blocking(|| list_snapshots_cached(true))
                 .await
                 .map_err(|e| BroomieError::Other(format!("list snapshots join error: {e}")))??;
             emit_event(events, CoreEvent::SnapshotsReady(snapshots)).await;
@@ -188,13 +324,7 @@ pub(crate) async fn execute_real_recovery_command(
             let rel_bg = rel_path.clone();
             let entries =
                 tokio::task::spawn_blocking(move || -> Result<Vec<SnapshotEntry>, BroomieError> {
-                    let snapshots = list_snapshots()?;
-                    let snap = snapshots
-                        .into_iter()
-                        .find(|s| s.id == snap_id_bg)
-                        .ok_or_else(|| {
-                            BroomieError::NotFound(format!("snapshot `{snap_id_bg}` not found"))
-                        })?;
+                    let snap = find_snapshot_by_id(&snap_id_bg)?;
                     Ok(browse_snapshot_dir(&snap.root_path, &rel_bg)?)
                 })
                 .await
@@ -233,13 +363,7 @@ pub(crate) async fn execute_real_recovery_command(
                         }
                     }
 
-                    let snapshots = list_snapshots()?;
-                    let snap = snapshots
-                        .into_iter()
-                        .find(|s| s.id == snapshot_id)
-                        .ok_or_else(|| {
-                            BroomieError::NotFound(format!("snapshot `{snapshot_id}` not found"))
-                        })?;
+                    let snap = find_snapshot_by_id(&snapshot_id)?;
 
                     let forbidden = guard_owned.recovery_forbidden_prefixes();
                     Ok(restore_snapshot_items(
@@ -268,9 +392,12 @@ pub(crate) async fn execute_real_recovery_command(
         }
 
         CoreCommand::InspectRecoverySource { source_path } => {
-            let inspection = tokio::task::spawn_blocking(move || inspect_source(&source_path))
-                .await
-                .map_err(|e| BroomieError::Other(format!("inspect source join error: {e}")))??;
+            let inspection =
+                tokio::task::spawn_blocking(move || inspect_source_and_cache(&source_path))
+                    .await
+                    .map_err(|e| {
+                        BroomieError::Other(format!("inspect source join error: {e}"))
+                    })??;
             emit_event(events, CoreEvent::DriveInspectionReady(inspection)).await;
             Ok(())
         }
@@ -334,24 +461,6 @@ pub(crate) async fn execute_real_recovery_command(
             categories,
             resume_session_id,
         } => {
-            let src_for_inspect = source_path.clone();
-            let inspection = tokio::task::spawn_blocking(move || inspect_source(&src_for_inspect))
-                .await
-                .map_err(|e| {
-                    BroomieError::Other(format!("inspect recovery source join error: {e}"))
-                })??;
-
-            if let Some((provider, hint)) = locked_encryption_details(inspection.drive.encryption) {
-                let msg =
-                    format!("Encrypted volume ({provider}) cannot be scanned directly: {hint}");
-                emit_event(events, CoreEvent::Error(msg)).await;
-                return Err(BroomieError::Recovery(RecoveryError::EncryptedVolume {
-                    provider,
-                    hint,
-                }));
-            }
-
-            let source_kind = detect_source_kind(&source_path, &inspection);
             let is_resume = resume_session_id.is_some();
             let session_id = resume_session_id.unwrap_or_else(next_recovery_session_id);
             let scan_categories = if categories.is_empty() {
@@ -365,24 +474,50 @@ pub(crate) async fn execute_real_recovery_command(
             let events_bg = events.clone();
             let cancel_bg = cancel.clone();
 
-            let (summary, virtual_tree) = tokio::task::spawn_blocking(move || {
-                run_recovery_scan_blocking(
-                    storage,
-                    read_only,
-                    session_id_bg,
-                    is_resume,
-                    source_path,
-                    source_kind,
-                    inspection,
-                    mode,
-                    scan_categories,
-                    tier_mask,
-                    events_bg,
-                    cancel_bg,
-                )
-            })
+            let outcome = tokio::task::spawn_blocking(
+                move || -> Result<(RecoveryScanSummary, Vec<VirtualTreeNode>), BroomieError> {
+                    let inspection = inspect_for_recovery_scan(&source_path)?;
+                    if let Some((provider, hint)) =
+                        locked_encryption_details(inspection.drive.encryption)
+                    {
+                        return Err(BroomieError::Recovery(RecoveryError::EncryptedVolume {
+                            provider,
+                            hint,
+                        }));
+                    }
+                    let source_kind = detect_source_kind(&source_path, &inspection);
+                    run_recovery_scan_blocking(
+                        storage,
+                        read_only,
+                        session_id_bg,
+                        is_resume,
+                        source_path,
+                        source_kind,
+                        inspection,
+                        mode,
+                        scan_categories,
+                        tier_mask,
+                        events_bg,
+                        cancel_bg,
+                    )
+                },
+            )
             .await
-            .map_err(|e| BroomieError::Other(format!("recovery scan join error: {e}")))??;
+            .map_err(|e| BroomieError::Other(format!("recovery scan join error: {e}")))?;
+
+            let (summary, virtual_tree) = match outcome {
+                Ok(res) => res,
+                Err(BroomieError::Recovery(RecoveryError::EncryptedVolume { provider, hint })) => {
+                    let msg =
+                        format!("Encrypted volume ({provider}) cannot be scanned directly: {hint}");
+                    emit_event(events, CoreEvent::Error(msg)).await;
+                    return Err(BroomieError::Recovery(RecoveryError::EncryptedVolume {
+                        provider,
+                        hint,
+                    }));
+                }
+                Err(err) => return Err(err),
+            };
 
             emit_event(
                 events,
@@ -943,21 +1078,31 @@ fn run_recovery_scan_blocking(
     let final_highest_offset = highest_offset.get().max(summary.bytes_scanned);
     summary.bytes_scanned = final_highest_offset;
 
-    let mut combined_candidates = existing_candidates;
-    for mut cand in summary.candidates {
-        if kept_raw_ids.contains(&cand.id) {
+    if has_existing_candidates {
+        existing_candidates.reserve(kept_raw_ids.len());
+        for mut cand in summary.candidates.drain(..) {
+            if kept_raw_ids.contains(&cand.id) {
+                if let Some(&persisted_id) = id_map.get(&cand.id) {
+                    cand.id = persisted_id;
+                }
+                existing_candidates.push(cand);
+            }
+        }
+        summary.candidates = existing_candidates;
+        summary.virtual_tree = build_virtual_tree(&[], &mut summary.candidates, &HashMap::new());
+    } else {
+        summary.candidates.retain_mut(|cand| {
+            if !kept_raw_ids.contains(&cand.id) {
+                return false;
+            }
             if let Some(&persisted_id) = id_map.get(&cand.id) {
                 cand.id = persisted_id;
             }
-            combined_candidates.push(cand);
+            true
+        });
+        if let Some(ref mut tree) = summary.virtual_tree {
+            remap_virtual_tree_ids(tree, &id_map);
         }
-    }
-    summary.candidates = combined_candidates;
-
-    if has_existing_candidates {
-        summary.virtual_tree = build_virtual_tree(&[], &mut summary.candidates, &HashMap::new());
-    } else if let Some(ref mut tree) = summary.virtual_tree {
-        remap_virtual_tree_ids(tree, &id_map);
     }
 
     let final_status = if summary.cancelled {
@@ -984,7 +1129,7 @@ fn run_recovery_scan_blocking(
         db.upsert_recovery_session(&session_rec)?;
     }
 
-    let virtual_tree = summary.virtual_tree.clone().into_iter().collect();
+    let virtual_tree = summary.virtual_tree.take().into_iter().collect();
     Ok((summary, virtual_tree))
 }
 

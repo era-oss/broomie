@@ -14,9 +14,11 @@ use crate::components::inspector::{
     status_pill,
 };
 use crate::state::{
-    CargoSweepOption, GuiAction, GuiState, format_activity, format_bytes, format_cleaner_category,
+    CargoSweepOption, GuiAction, GuiListKind, GuiState, format_activity, format_bytes,
+    format_cleaner_category,
 };
 use crate::theme::BroomieTheme;
+use crate::views::pagination_bar;
 use crate::widgets::GuiHost;
 
 const IDLE_DAY_PRESETS: [u64; 5] = [7, 14, 30, 60, 90];
@@ -168,17 +170,28 @@ pub fn render<S: GuiHost>(
         ));
     } else {
         let max_bytes = items.iter().map(|i| i.size_bytes).max().unwrap_or(1).max(1);
-        let global_items: Vec<(usize, &CleanItem)> = items
+        let (start, end, page_bar) = pagination_bar(
+            theme,
+            "dev",
+            GuiListKind::DevCaches,
+            items.len(),
+            state,
+            dispatch,
+        );
+        if let Some(bar) = page_bar {
+            list_col = list_col.child(bar);
+        }
+        let global_items: Vec<(usize, &CleanItem)> = items[start..end]
             .iter()
             .enumerate()
             .filter(|(_, i)| i.activity.is_none())
-            .map(|(idx, i)| (idx, *i))
+            .map(|(offset, i)| (start + offset, *i))
             .collect();
-        let project_items: Vec<(usize, &CleanItem)> = items
+        let project_items: Vec<(usize, &CleanItem)> = items[start..end]
             .iter()
             .enumerate()
             .filter(|(_, i)| i.activity.is_some())
-            .map(|(idx, i)| (idx, *i))
+            .map(|(offset, i)| (start + offset, *i))
             .collect();
 
         if !global_items.is_empty() {

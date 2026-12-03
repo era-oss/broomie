@@ -16,7 +16,7 @@ use super::monitor::ProcessSort;
 use super::radar::{RadarSubView, RadarWindow};
 use super::recovery::{RecoverySubTab, RecoveryViewMode};
 use super::tools::{AppsSubView, OptimizeSubView, RemnantConfidenceFilter};
-use super::{GuiNavGroup, GuiSection};
+use super::{GuiListKind, GuiNavGroup, GuiSection};
 
 /// Unified action enum dispatched by all 13 views, global overlays, keyboard shortcuts, and tray.
 #[derive(Debug, Clone)]
@@ -33,6 +33,10 @@ pub enum GuiAction {
     ExecutePaletteAction(CommandPaletteAction),
     ToggleJobsDrawer,
     CloseJobsDrawer,
+    SetListPage {
+        kind: GuiListKind,
+        page: usize,
+    },
 
     // Deletion mode & Modals
     SetDeletionMode(DeletionMode),

@@ -66,7 +66,7 @@ impl MediaHashCache for StorageMediaHashCache {
                     bitrate: rec.bitrate,
                     duration_ms: rec.duration_ms,
                     updated_at: now,
-                    is_lossless: false,
+                    is_lossless: rec.is_lossless,
                 })
             })
             .collect();
@@ -109,5 +109,6 @@ fn record_to_cached(rec: MediaHashRecord) -> Option<CachedMediaHash> {
         height: rec.height,
         bitrate: rec.bitrate,
         duration_ms: rec.duration_ms,
+        is_lossless: rec.is_lossless,
     })
 }

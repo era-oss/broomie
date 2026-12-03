@@ -928,6 +928,7 @@ pub struct AppState {
     pub recovery_scan_progress: Option<RecoveryScanProgress>,
     pub recovery_scan_summary: Option<RecoveryScanSummary>,
     pub recovery_candidates: Vec<RecoveryCandidate>,
+    recovery_candidate_index: HashMap<u64, usize>,
     pub recovery_virtual_tree: Vec<VirtualTreeNode>,
     pub recovery_candidate_selected: usize,
     pub recovery_selected_candidate_ids: BTreeSet<u64>,
@@ -953,6 +954,8 @@ pub struct AppState {
     auto_start_toggle_pending: bool,
     update_manual_recheck: bool,
     next_toast_id: u64,
+    pub selection_dirty: bool,
+    pub selection_clamp_runs: u64,
 }
 
 impl AppState {
@@ -1116,6 +1119,7 @@ impl AppState {
             recovery_scan_progress: None,
             recovery_scan_summary: None,
             recovery_candidates: Vec::new(),
+            recovery_candidate_index: HashMap::new(),
             recovery_virtual_tree: Vec::new(),
             recovery_candidate_selected: 0,
             recovery_selected_candidate_ids: BTreeSet::new(),
@@ -1140,6 +1144,8 @@ impl AppState {
             auto_start_toggle_pending: false,
             update_manual_recheck: false,
             next_toast_id: 1,
+            selection_dirty: false,
+            selection_clamp_runs: 0,
         }
     }
 
@@ -1288,7 +1294,12 @@ impl AppState {
 
         self.diagnostic_logs.insert(0, entry);
         self.diagnostic_logs.truncate(MAX_DIAGNOSTIC_LOGS);
-        self.clamp_selections();
+        if self.active_tab == TabId::Logs {
+            let logs_len = self.filtered_diagnostic_logs().len();
+            self.logs_selected = clamp_index(self.logs_selected, logs_len);
+        } else {
+            self.selection_dirty = true;
+        }
     }
 
     fn merge_historical_diagnostics(&mut self, entries: Vec<DiagnosticEntry>) {
@@ -1312,7 +1323,12 @@ impl AppState {
         self.diagnostic_logs
             .sort_by_key(|a| std::cmp::Reverse(a.timestamp));
         self.diagnostic_logs.truncate(MAX_DIAGNOSTIC_LOGS);
-        self.clamp_selections();
+        if self.active_tab == TabId::Logs {
+            let logs_len = self.filtered_diagnostic_logs().len();
+            self.logs_selected = clamp_index(self.logs_selected, logs_len);
+        } else {
+            self.selection_dirty = true;
+        }
     }
 
     /// Removes expired toasts and returns `true` if any toast expired.
@@ -2070,7 +2086,52 @@ impl AppState {
         self.busy_label = None;
     }
 
-    fn clamp_selections(&mut self) {
+    /// Clears all TUI recovery candidates and their `O(1)` lookup index.
+    pub fn clear_recovery_candidates(&mut self) {
+        self.recovery_candidates.clear();
+        self.recovery_candidate_index.clear();
+    }
+
+    /// Replaces TUI recovery candidates and rebuilds the `O(1)` index in `O(N)`.
+    pub fn set_recovery_candidates(&mut self, candidates: Vec<RecoveryCandidate>) {
+        self.recovery_candidates = candidates;
+        self.recovery_candidate_index.clear();
+        self.recovery_candidate_index
+            .reserve(self.recovery_candidates.len());
+        for (idx, candidate) in self.recovery_candidates.iter().enumerate() {
+            self.recovery_candidate_index.insert(candidate.id, idx);
+        }
+    }
+
+    /// Inserts or updates a single recovery candidate in `O(1)` amortized time.
+    pub fn upsert_recovery_candidate(&mut self, candidate: RecoveryCandidate) {
+        if let Some(&idx) = self.recovery_candidate_index.get(&candidate.id)
+            && let Some(slot) = self.recovery_candidates.get_mut(idx)
+        {
+            *slot = candidate;
+            return;
+        }
+        let idx = self.recovery_candidates.len();
+        self.recovery_candidate_index.insert(candidate.id, idx);
+        self.recovery_candidates.push(candidate);
+    }
+
+    /// Marks selection state dirty so [`Self::clamp_selections`] refreshes indices before rendering.
+    pub fn mark_selection_dirty(&mut self) {
+        self.selection_dirty = true;
+    }
+
+    fn mark_dirty_and_clamp_selections(&mut self) {
+        self.selection_dirty = true;
+        self.clamp_selections();
+    }
+
+    pub fn clamp_selections(&mut self) {
+        if !self.selection_dirty {
+            return;
+        }
+        self.selection_dirty = false;
+        self.selection_clamp_runs = self.selection_clamp_runs.saturating_add(1);
         let cleaner_len = self.cleaner_items().len();
         self.cleaner_selected = clamp_index(self.cleaner_selected, cleaner_len);
         let dev_len = self.dev_items().len();
@@ -2338,7 +2399,7 @@ impl AppState {
                 compute_dedup_scan_totals(&report.safe_clean_items, &all_safe_ids);
             report.safe_reclaimable_bytes = dedup_safe_bytes;
         }
-        self.clamp_selections();
+        self.mark_dirty_and_clamp_selections();
     }
 
     /// Applies an asynchronous [`CoreEvent`] emitted by [`CoreBackend`].
@@ -2428,7 +2489,7 @@ impl AppState {
                 summary.total_bytes = total_bytes;
                 summary.selected_bytes = selected_bytes;
                 self.scan_summary = Some(summary);
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
 
                 let msg = match self.language {
                     Language::En => {
@@ -2563,7 +2624,7 @@ impl AppState {
                             .retain(|p| !trashed_or_deleted_paths.contains(p));
                         self.selected_hygiene_paths
                             .retain(|p| !trashed_or_deleted_paths.contains(p));
-                        self.clamp_selections();
+                        self.mark_dirty_and_clamp_selections();
                     }
                 }
                 let msg = match self.language {
@@ -2625,7 +2686,12 @@ impl AppState {
                     48,
                 );
                 self.resources = Some(snap);
-                self.clamp_selections();
+                if self.active_tab == TabId::Monitor {
+                    let monitor_len = self.filtered_top_processes().len();
+                    self.monitor_selected = clamp_index(self.monitor_selected, monitor_len);
+                } else {
+                    self.selection_dirty = true;
+                }
             }
             CoreEvent::AgentTick(snap) => {
                 self.finish_busy(BusyOp::AgentsScan);
@@ -2635,7 +2701,12 @@ impl AppState {
                     &snap.roots,
                 );
                 self.agents = Some(snap);
-                self.clamp_selections();
+                if self.active_tab == TabId::Agents {
+                    let agents_len = self.flattened_agents().len();
+                    self.agent_selected = clamp_index(self.agent_selected, agents_len);
+                } else {
+                    self.selection_dirty = true;
+                }
             }
             CoreEvent::AgentsReaped(report) => {
                 self.finish_busy(BusyOp::Reap);
@@ -2686,7 +2757,7 @@ impl AppState {
                 self.disk_breadcrumb.clear();
                 self.disk_selected = 0;
                 self.disk_tree = Some(tree);
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::HiddenSpaceInsightsReady(insights) => {
                 self.hidden_space_insights = insights;
@@ -2697,7 +2768,7 @@ impl AppState {
                 self.selected_large_paths
                     .retain(|p| valid_paths.contains(p));
                 self.large_files = entries;
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::DuplicatesReady {
                 duplicates,
@@ -2727,7 +2798,7 @@ impl AppState {
                     .retain(|p| valid_hyg_paths.contains(p));
                 self.duplicates = Some(duplicates);
                 self.hygiene = Some(hygiene);
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::JunkSnapshotSaved { count } => {
                 self.finish_busy(BusyOp::Snapshot);
@@ -2740,7 +2811,7 @@ impl AppState {
             CoreEvent::JunkReportReady(report) => {
                 self.finish_busy(BusyOp::JunkReport);
                 self.junk_report = Some(report);
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::RadarTimerUpdated(status) => {
                 self.finish_busy(BusyOp::RadarTimer);
@@ -2750,7 +2821,7 @@ impl AppState {
             CoreEvent::AuditLogsReady(logs) => {
                 self.finish_busy(BusyOp::AuditLogs);
                 self.audit_logs = logs;
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::DiagnosticLogsReady(entries) => {
                 self.finish_busy(BusyOp::DiagnosticLogs);
@@ -2760,7 +2831,7 @@ impl AppState {
             CoreEvent::StartupListReady(entries) => {
                 self.finish_busy(BusyOp::ToolsStartup);
                 self.startup_entries = entries;
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::StartupUpdated { id, enabled } => {
                 if let Some(entry) = self.startup_entries.iter_mut().find(|e| e.id == id) {
@@ -2779,7 +2850,7 @@ impl AppState {
                 self.finish_busy(BusyOp::ToolsApps);
                 self.installed_apps = apps;
                 self.app_remnants = remnants;
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::UninstallConfigRefsReady {
                 app_identifier,
@@ -2836,7 +2907,7 @@ impl AppState {
             CoreEvent::OptimizationsReady(report) => {
                 self.finish_busy(BusyOp::Optimizations);
                 self.optimizations = Some(report);
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::OptimizationApplied(res) => {
                 self.finish_busy(BusyOp::ApplyOptimization);
@@ -3088,12 +3159,12 @@ impl AppState {
                 self.media_selected
                     .retain(|p| valid_selectable_paths.contains(p));
                 self.media_duplicates = Some(report);
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::BrokenFilesReady(report) => {
                 self.finish_busy(BusyOp::DiskBrokenFiles);
                 self.broken_files = Some(report);
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::SentinelEventsReady(events) => {
                 self.finish_busy(BusyOp::SentinelEvents);
@@ -3207,12 +3278,12 @@ impl AppState {
                     .retain(|id| valid_ids.contains(id.as_str()));
                 self.recovery_undo_sessions = sessions;
                 self.recovery_trash_items = items;
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::SnapshotsReady(snapshots) => {
                 self.finish_busy(BusyOp::RecoverySnapshots);
                 self.recovery_snapshots = snapshots;
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::SnapshotEntriesReady {
                 snapshot_id,
@@ -3224,12 +3295,12 @@ impl AppState {
                 self.recovery_snapshot_rel_path = rel_path;
                 self.recovery_snapshot_entries = entries;
                 self.recovery_snapshot_entry_selected = 0;
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::RecoveryDrivesReady(drives) => {
                 self.finish_busy(BusyOp::RecoveryDrives);
                 self.recovery_drives = drives;
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::DriveInspectionReady(inspection) => {
                 self.finish_busy(BusyOp::RecoverySourceInspect);
@@ -3271,28 +3342,24 @@ impl AppState {
                 candidate,
             } => {
                 self.recovery_scan_session_id = Some(session_id);
-                if !self
-                    .recovery_candidates
-                    .iter()
-                    .any(|c| c.id == candidate.id)
-                {
-                    self.recovery_candidates.push(candidate);
-                }
+                self.upsert_recovery_candidate(candidate);
             }
             CoreEvent::RecoveryScanCompleted {
                 session_id,
-                summary,
+                mut summary,
                 virtual_tree,
             } => {
                 self.finish_busy(BusyOp::RecoveryScan);
                 self.recovery_scan_session_id = Some(session_id);
                 self.recovery_scan_source_path = Some(summary.source_path.clone());
-                self.recovery_candidates = summary.candidates.clone();
+                if !summary.candidates.is_empty() {
+                    self.set_recovery_candidates(std::mem::take(&mut summary.candidates));
+                }
                 self.recovery_virtual_tree = virtual_tree;
                 self.recovery_scan_summary = Some(summary);
                 self.recovery_scan_progress = None;
                 self.recovery_selected_candidate_ids.clear();
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
                 let count = self.recovery_candidates.len();
                 let msg = match self.language {
                     Language::En => format!("Recovery scan finished: {count} candidate(s) found."),
@@ -3355,7 +3422,7 @@ impl AppState {
             CoreEvent::RecoverySessionsReady(sessions) => {
                 self.finish_busy(BusyOp::RecoverySessions);
                 self.recovery_sessions = sessions;
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::RecoverySessionLoaded {
                 session,
@@ -3365,13 +3432,13 @@ impl AppState {
                 self.finish_busy(BusyOp::RecoverySessionLoad);
                 self.recovery_scan_session_id = Some(session.id.clone());
                 self.recovery_scan_source_path = Some(PathBuf::from(&session.source_path));
-                self.recovery_candidates = candidates;
+                self.set_recovery_candidates(candidates);
                 self.recovery_virtual_tree = virtual_tree;
                 self.recovery_selected_candidate_ids.clear();
                 self.recovery_candidate_selected = 0;
                 self.recovery_preview = None;
                 self.recovery_subview = RecoverySubView::DeepScan;
-                self.clamp_selections();
+                self.mark_dirty_and_clamp_selections();
                 let msg = match self.language {
                     Language::En => format!(
                         "Loaded session {} ({} candidate(s)).",
@@ -3393,7 +3460,7 @@ impl AppState {
                 self.finish_busy(BusyOp::RecoverySessionDelete);
                 if deleted {
                     self.recovery_sessions.retain(|s| s.id != session_id);
-                    self.clamp_selections();
+                    self.mark_dirty_and_clamp_selections();
                 }
             }
             CoreEvent::Error(msg) => {
@@ -3431,6 +3498,7 @@ impl AppState {
                 self.focus_pane = FocusPane::Master;
                 self.inspector_scroll = 0;
                 self.inspector_max_scroll = None;
+                self.clamp_selections();
                 effects.extend(self.effects_for_tab_entry());
             }
             Action::PrevTab => {
@@ -3438,6 +3506,7 @@ impl AppState {
                 self.focus_pane = FocusPane::Master;
                 self.inspector_scroll = 0;
                 self.inspector_max_scroll = None;
+                self.clamp_selections();
                 effects.extend(self.effects_for_tab_entry());
             }
             Action::SelectTab(tab) => {
@@ -3445,6 +3514,7 @@ impl AppState {
                 self.focus_pane = FocusPane::Master;
                 self.inspector_scroll = 0;
                 self.inspector_max_scroll = None;
+                self.clamp_selections();
                 effects.extend(self.effects_for_tab_entry());
             }
             Action::CycleTheme => {
@@ -3534,10 +3604,10 @@ impl AppState {
                 } else if self.search_active {
                     self.search_active = false;
                     self.search_input.reset();
-                    self.clamp_selections();
+                    self.mark_dirty_and_clamp_selections();
                 } else if !self.search_input.value().is_empty() {
                     self.search_input.reset();
-                    self.clamp_selections();
+                    self.mark_dirty_and_clamp_selections();
                 } else if self.focus_pane == FocusPane::Inspector {
                     self.focus_pane = FocusPane::Master;
                     self.inspector_scroll = 0;
@@ -4429,7 +4499,7 @@ impl AppState {
                 if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::Tree {
                     self.disk_bar_mode = !self.disk_bar_mode;
                     self.disk_selected = 0;
-                    self.clamp_selections();
+                    self.mark_dirty_and_clamp_selections();
                 }
             }
             Action::ToggleMediaDupeMode => {
@@ -4445,7 +4515,7 @@ impl AppState {
                             include_video: false,
                         }));
                     }
-                    self.clamp_selections();
+                    self.mark_dirty_and_clamp_selections();
                 }
             }
             Action::RecoveryUndo => {
@@ -4732,6 +4802,7 @@ impl AppState {
                 self.logs_selected = 0;
                 self.recovery_trash_selected = 0;
                 self.recovery_candidate_selected = 0;
+                self.mark_selection_dirty();
             }
         }
     }
@@ -5056,7 +5127,7 @@ impl AppState {
                     )) {
                         let source_path = drive.device_path.clone();
                         self.recovery_scan_source_path = Some(source_path.clone());
-                        self.recovery_candidates.clear();
+                        self.clear_recovery_candidates();
                         self.recovery_virtual_tree.clear();
                         self.recovery_preview = None;
                         self.start_busy(
@@ -5560,7 +5631,7 @@ impl AppState {
                     } else {
                         self.agent_tree_state.open(path);
                     }
-                    self.clamp_selections();
+                    self.mark_dirty_and_clamp_selections();
                 }
             }
             TabId::Logs => {
@@ -5571,6 +5642,7 @@ impl AppState {
                     .unwrap_or(0);
                 self.log_filter = order[shift_wrap(idx, dir, order.len())];
                 self.logs_selected = 0;
+                self.mark_selection_dirty();
             }
             TabId::Recovery => {
                 let order = [
@@ -5717,7 +5789,7 @@ impl AppState {
                         if !self.collapsed_media_groups.remove(group_key) {
                             self.collapsed_media_groups.insert(group_key.clone());
                         }
-                        self.clamp_selections();
+                        self.mark_dirty_and_clamp_selections();
                     }
                 } else {
                     let rows = self.flattened_dupe_rows();
@@ -5726,7 +5798,7 @@ impl AppState {
                         if !self.expanded_dupe_groups.remove(hash_hex) {
                             self.expanded_dupe_groups.insert(hash_hex.clone());
                         }
-                        self.clamp_selections();
+                        self.mark_dirty_and_clamp_selections();
                     }
                 }
                 Vec::new()
@@ -6781,6 +6853,7 @@ impl PersistentClipboard {
 
 /// Pure render entry point for `broomie-tui` — directly testable via `ratatui::backend::TestBackend`.
 pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
+    state.clamp_selections();
     let full = frame.area();
     let palette = state.palette();
     let tier = LayoutTier::from_width(full.width);
@@ -7752,6 +7825,19 @@ fn apply_tagged_core_msg(
     }
 }
 
+const FAST_UI_TICK: Duration = Duration::from_millis(150);
+const IDLE_UI_TICK: Duration = Duration::from_millis(750);
+
+/// Returns the UI tick interval for [`run_tui`]: fast (`150ms`) while busy or toast
+/// animations are active, and relaxed (`750ms`) when completely idle.
+pub fn tui_ui_tick_interval(state: &AppState) -> Duration {
+    if state.is_busy || !state.toasts.is_empty() {
+        FAST_UI_TICK
+    } else {
+        IDLE_UI_TICK
+    }
+}
+
 /// Runs the interactive 9-tab Ratatui TUI until the user exits (`q` / `Ctrl+C`).
 pub async fn run_tui(
     backend: Arc<dyn CoreBackend>,
@@ -7815,8 +7901,7 @@ pub async fn run_tui(
 
     let mut resource_tick = tokio::time::interval(Duration::from_secs(2));
     resource_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut ui_tick = tokio::time::interval(Duration::from_millis(150));
-    ui_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut next_ui_tick = tokio::time::Instant::now() + tui_ui_tick_interval(&state);
 
     let mut last_diag_id = global_diagnostics().latest_id();
     let mut running = true;
@@ -7826,6 +7911,10 @@ pub async fn run_tui(
             state.runtime_info = backend.runtime_info();
             terminal.draw(|frame| render_app(frame, &mut state))?;
             needs_redraw = false;
+        }
+        let desired_tick = tokio::time::Instant::now() + tui_ui_tick_interval(&state);
+        if next_ui_tick > desired_tick {
+            next_ui_tick = desired_tick;
         }
 
         tokio::select! {
@@ -8005,7 +8094,7 @@ pub async fn run_tui(
             _ = resource_tick.tick() => {
                 tracker.spawn(backend.clone(), CoreCommand::SampleResources, core_tx.clone());
             }
-            _ = ui_tick.tick() => {
+            _ = tokio::time::sleep_until(next_ui_tick) => {
                 let new_diags = global_diagnostics().entries_since(last_diag_id);
                 if !new_diags.is_empty() {
                     for entry in new_diags {
@@ -8021,6 +8110,7 @@ pub async fn run_tui(
                     state.throbber_state.calc_next();
                     needs_redraw = true;
                 }
+                next_ui_tick = tokio::time::Instant::now() + tui_ui_tick_interval(&state);
             }
         }
     }

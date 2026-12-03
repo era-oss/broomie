@@ -83,11 +83,24 @@ pub trait ProcessInspector: Send + Sync {
     /// Enumerates processes visible to the current user.
     fn list_processes(&self) -> Result<Vec<ProcessInfo>, PlatformError>;
 
+    /// Enumerates processes without resolving listening TCP ports (faster for hot paths like
+    /// 1 Hz I/O tracking, ancestor protection, and clean-batch active-PID checks).
+    fn list_processes_light(&self) -> Result<Vec<ProcessInfo>, PlatformError> {
+        self.list_processes()
+    }
+
     /// Returns `true` if `pid` currently exists in the process table.
     fn is_process_alive(&self, pid: u32) -> bool;
 
     /// Returns the PID of the current `broomie` process.
     fn current_pid(&self) -> u32;
+
+    /// Fallible ancestor protection lookup propagating enumeration errors so callers fail closed.
+    fn try_protected_ancestor_pids(&self) -> Result<Vec<u32>, PlatformError> {
+        let self_pid = self.current_pid();
+        let procs = self.list_processes_light()?;
+        Ok(compute_protected_ancestors(self_pid, &procs))
+    }
 
     /// Returns PIDs that must never be terminated (`0`, `1`, self, and ancestor shell/terminal chain).
     fn protected_ancestor_pids(&self) -> Vec<u32>;
@@ -127,6 +140,42 @@ impl SysProcessBackend {
             sys: std::sync::Mutex::new(sysinfo::System::new().ok()),
         }
     }
+
+    fn send_signal_with_protected(
+        &self,
+        pid: u32,
+        signal: SignalKind,
+        protected: &[u32],
+    ) -> Result<(), PlatformError> {
+        if signal != SignalKind::SigChld {
+            ensure_not_protected(pid, protected)?;
+        } else if pid <= 1 {
+            return Err(PlatformError::ProtectedProcess {
+                pid,
+                reason: "PID 0/1 cannot be signaled".to_string(),
+            });
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            linux::send_signal(pid, signal)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos::send_signal(pid, signal)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            windows::send_signal(pid, signal)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (pid, signal);
+            Err(PlatformError::Unsupported(
+                "process signaling not implemented for this OS".to_string(),
+            ))
+        }
+    }
 }
 
 impl ProcessInspector for SysProcessBackend {
@@ -154,6 +203,39 @@ impl ProcessInspector for SysProcessBackend {
                 .lock()
                 .map_err(|_| PlatformError::System("process system mutex poisoned".to_string()))?;
             windows::list_processes_with_system(&mut guard)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            Err(PlatformError::Unsupported(
+                "process listing not implemented for this OS".to_string(),
+            ))
+        }
+    }
+
+    fn list_processes_light(&self) -> Result<Vec<ProcessInfo>, PlatformError> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut guard = self
+                .sys
+                .lock()
+                .map_err(|_| PlatformError::System("process system mutex poisoned".to_string()))?;
+            linux::list_processes_light_with_system(&mut guard)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut guard = self
+                .sys
+                .lock()
+                .map_err(|_| PlatformError::System("process system mutex poisoned".to_string()))?;
+            macos::list_processes_light_with_system(&mut guard)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut guard = self
+                .sys
+                .lock()
+                .map_err(|_| PlatformError::System("process system mutex poisoned".to_string()))?;
+            windows::list_processes_light_with_system(&mut guard)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
@@ -191,9 +273,18 @@ impl ProcessInspector for SysProcessBackend {
 
     fn protected_ancestor_pids(&self) -> Vec<u32> {
         let self_pid = self.current_pid();
-        match self.list_processes() {
-            Ok(procs) => compute_protected_ancestors(self_pid, &procs),
-            Err(_) => vec![0, 1, self_pid],
+        match self.try_protected_ancestor_pids() {
+            Ok(pids) => pids,
+            Err(_) => {
+                #[cfg(unix)]
+                {
+                    let ppid = nix::unistd::getppid().as_raw().cast_unsigned();
+                    if ppid > 1 && ppid != self_pid {
+                        return vec![0, 1, self_pid, ppid];
+                    }
+                }
+                vec![0, 1, self_pid]
+            }
         }
     }
 }
@@ -201,32 +292,11 @@ impl ProcessInspector for SysProcessBackend {
 impl ProcessSignaler for SysProcessBackend {
     fn send_signal(&self, pid: u32, signal: SignalKind) -> Result<(), PlatformError> {
         if signal != SignalKind::SigChld {
-            ensure_not_protected(pid, &self.protected_ancestor_pids())?;
-        } else if pid <= 1 {
-            return Err(PlatformError::ProtectedProcess {
-                pid,
-                reason: "PID 0/1 cannot be signaled".to_string(),
-            });
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            linux::send_signal(pid, signal)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            macos::send_signal(pid, signal)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            windows::send_signal(pid, signal)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            let _ = (pid, signal);
-            Err(PlatformError::Unsupported(
-                "process signaling not implemented for this OS".to_string(),
-            ))
+            // Fail closed on ancestor lookup error so parent shell/terminal cannot lose protection.
+            let protected = self.try_protected_ancestor_pids()?;
+            self.send_signal_with_protected(pid, signal, &protected)
+        } else {
+            self.send_signal_with_protected(pid, signal, &[])
         }
     }
 
@@ -249,7 +319,7 @@ impl ProcessSignaler for SysProcessBackend {
             }
 
             // Fail closed if process enumeration fails so we never signal an unverified PGID.
-            let procs = self.list_processes()?;
+            let procs = self.list_processes_light()?;
             let protected: HashSet<u32> = compute_protected_ancestors(self.current_pid(), &procs)
                 .into_iter()
                 .collect();
@@ -288,11 +358,10 @@ impl ProcessSignaler for SysProcessBackend {
     }
 
     fn terminate_tree(&self, root_pid: u32, force: bool) -> Result<Vec<u32>, PlatformError> {
-        let procs = self.list_processes()?;
-        let protected: HashSet<u32> = compute_protected_ancestors(self.current_pid(), &procs)
-            .into_iter()
-            .collect();
-        if protected.contains(&root_pid) {
+        let procs = self.list_processes_light()?;
+        let protected = compute_protected_ancestors(self.current_pid(), &procs);
+        let protected_set: HashSet<u32> = protected.iter().copied().collect();
+        if protected_set.contains(&root_pid) {
             return Err(PlatformError::ProtectedProcess {
                 pid: root_pid,
                 reason: "root PID is in protected ancestor set".to_string(),
@@ -308,10 +377,13 @@ impl ProcessSignaler for SysProcessBackend {
 
         let mut signaled = Vec::new();
         for pid in tree_pids {
-            if protected.contains(&pid) {
+            if protected_set.contains(&pid) {
                 continue;
             }
-            if self.send_signal(pid, signal).is_ok() {
+            if self
+                .send_signal_with_protected(pid, signal, &protected)
+                .is_ok()
+            {
                 signaled.push(pid);
             }
         }
@@ -353,10 +425,22 @@ pub fn compute_protected_ancestors(self_pid: u32, procs: &[ProcessInfo]) -> Vec<
 }
 
 /// Collects `root_pid` and all descendants ordered deepest-children-first (`post-order`).
+///
+/// Rejects parent-child edges where both processes have positive `start_time_secs` and the child
+/// started earlier than the parent (tolerating 1s integer-second clock granularity), preventing
+/// PID-reuse collateral termination.
 pub fn collect_descendants_postorder(root_pid: u32, procs: &[ProcessInfo]) -> Vec<u32> {
+    let proc_by_pid: HashMap<u32, &ProcessInfo> = procs.iter().map(|p| (p.pid, p)).collect();
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
     for p in procs {
         if let Some(ppid) = p.ppid {
+            if let Some(parent) = proc_by_pid.get(&ppid)
+                && p.start_time_secs > 0
+                && parent.start_time_secs > 0
+                && p.start_time_secs.saturating_add(1) < parent.start_time_secs
+            {
+                continue;
+            }
             children_map.entry(ppid).or_default().push(p.pid);
         }
     }
@@ -393,5 +477,220 @@ pub(crate) fn map_sysinfo_status(status: sysinfo::ProcessStatus) -> ProcessStatu
         sysinfo::ProcessStatus::Stop | sysinfo::ProcessStatus::Tracing => ProcessStatus::Stopped,
         sysinfo::ProcessStatus::Idle => ProcessStatus::Idle,
         _ => ProcessStatus::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::process::mock::{MockProcessBackend, RecordedSignal};
+
+    fn make_proc(
+        pid: u32,
+        ppid: Option<u32>,
+        pgid: Option<u32>,
+        name: &str,
+        start_time_secs: u64,
+    ) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            ppid,
+            pgid,
+            name: name.to_string(),
+            cmd: vec![name.to_string()],
+            exe: None,
+            cwd: Some(PathBuf::from("/tmp")),
+            status: ProcessStatus::Sleeping,
+            cpu_percent: 0.0,
+            memory_bytes: 1024,
+            written_bytes: 0,
+            start_time_secs,
+            run_time_secs: 10,
+            listening_ports: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn list_processes_light_returns_self_without_listening_ports() {
+        let sys = SysProcessBackend::new();
+        let self_pid = sys.current_pid();
+        let procs = sys
+            .list_processes_light()
+            .expect("list_processes_light should succeed");
+        assert!(procs.iter().any(|p| p.pid == self_pid));
+        assert!(
+            procs.iter().all(|p| p.listening_ports.is_empty()),
+            "light listing must skip port enumeration"
+        );
+        let procs2 = sys
+            .list_processes_light()
+            .expect("second list_processes_light should reuse System");
+        assert!(procs2.iter().any(|p| p.pid == self_pid));
+    }
+
+    #[test]
+    fn collect_descendants_postorder_guards_against_pid_reuse_by_start_time() {
+        let procs = vec![
+            make_proc(500, Some(1), Some(500), "agent", 1_000),
+            make_proc(501, Some(500), Some(500), "worker", 1_002),
+            // Within 1s integer-second clock granularity tolerance (999 + 1 >= 1000).
+            make_proc(502, Some(500), Some(500), "helper", 999),
+            make_proc(503, Some(501), Some(500), "subworker", 1_005),
+            // Started long before parent 500 -> PID reuse / stale PPID link, must be excluded.
+            make_proc(504, Some(500), Some(504), "unrelated-old", 500),
+            make_proc(505, Some(504), Some(504), "unrelated-child", 510),
+        ];
+
+        let order = collect_descendants_postorder(500, &procs);
+        assert_eq!(order.last().copied(), Some(500));
+        assert!(order.contains(&501));
+        assert!(order.contains(&502));
+        assert!(order.contains(&503));
+        assert!(
+            !order.contains(&504),
+            "must not collect older PID-reused child"
+        );
+        assert!(
+            !order.contains(&505),
+            "must not collect descendants of older child"
+        );
+        let pos_503 = order.iter().position(|&p| p == 503).expect("503");
+        let pos_501 = order.iter().position(|&p| p == 501).expect("501");
+        assert!(pos_503 < pos_501, "grandchild must precede child");
+    }
+
+    #[test]
+    fn terminate_tree_uses_single_snapshot_and_skips_reused_or_protected_pids() {
+        let procs = vec![
+            make_proc(1, None, Some(1), "init", 1),
+            make_proc(200, Some(1), Some(200), "zsh", 100),
+            make_proc(300, Some(200), Some(300), "broomie", 200),
+            make_proc(400, Some(1), Some(400), "target-root", 1_000),
+            make_proc(401, Some(400), Some(400), "child", 1_001),
+            make_proc(402, Some(400), Some(402), "older-reused", 500),
+        ];
+        let mock = MockProcessBackend::new(procs, 300);
+
+        struct SingleSnapshotSpy<'a> {
+            inner: &'a MockProcessBackend,
+            light_calls: AtomicUsize,
+            full_calls: AtomicUsize,
+        }
+        impl ProcessInspector for SingleSnapshotSpy<'_> {
+            fn list_processes(&self) -> Result<Vec<ProcessInfo>, PlatformError> {
+                self.full_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.list_processes()
+            }
+            fn list_processes_light(&self) -> Result<Vec<ProcessInfo>, PlatformError> {
+                self.light_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.list_processes_light()
+            }
+            fn is_process_alive(&self, pid: u32) -> bool {
+                self.inner.is_process_alive(pid)
+            }
+            fn current_pid(&self) -> u32 {
+                self.inner.current_pid()
+            }
+            fn protected_ancestor_pids(&self) -> Vec<u32> {
+                self.inner.protected_ancestor_pids()
+            }
+        }
+        impl ProcessSignaler for SingleSnapshotSpy<'_> {
+            fn send_signal(&self, pid: u32, signal: SignalKind) -> Result<(), PlatformError> {
+                self.inner.send_signal(pid, signal)
+            }
+            fn send_signal_pgid(&self, pgid: u32, signal: SignalKind) -> Result<(), PlatformError> {
+                self.inner.send_signal_pgid(pgid, signal)
+            }
+            fn terminate_tree(
+                &self,
+                root_pid: u32,
+                force: bool,
+            ) -> Result<Vec<u32>, PlatformError> {
+                let procs = self.list_processes_light()?;
+                let protected = compute_protected_ancestors(self.current_pid(), &procs);
+                let protected_set: HashSet<u32> = protected.iter().copied().collect();
+                if protected_set.contains(&root_pid) {
+                    return Err(PlatformError::ProtectedProcess {
+                        pid: root_pid,
+                        reason: "protected".to_string(),
+                    });
+                }
+                let order = collect_descendants_postorder(root_pid, &procs);
+                let signal = if force {
+                    SignalKind::SigKill
+                } else {
+                    SignalKind::SigTerm
+                };
+                let mut signaled = Vec::new();
+                for pid in order {
+                    if !protected_set.contains(&pid) && self.send_signal(pid, signal).is_ok() {
+                        signaled.push(pid);
+                    }
+                }
+                Ok(signaled)
+            }
+        }
+
+        let spy = SingleSnapshotSpy {
+            inner: &mock,
+            light_calls: AtomicUsize::new(0),
+            full_calls: AtomicUsize::new(0),
+        };
+        let reaped = spy.terminate_tree(400, false).expect("terminate_tree");
+        assert_eq!(reaped, vec![401, 400]);
+        assert_eq!(spy.light_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spy.full_calls.load(Ordering::SeqCst), 0);
+        assert!(mock.is_process_alive(402), "older reused PID must survive");
+        assert_eq!(
+            mock.recorded_signals(),
+            vec![
+                RecordedSignal::Pid {
+                    pid: 401,
+                    signal: SignalKind::SigTerm,
+                },
+                RecordedSignal::Pid {
+                    pid: 400,
+                    signal: SignalKind::SigTerm,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sys_process_backend_send_signal_fails_closed_on_ancestor_lookup_error() {
+        let sys = Arc::new(SysProcessBackend::new());
+        let sys_poison = Arc::clone(&sys);
+        let handle = std::thread::spawn(move || {
+            let _guard = sys_poison.sys.lock().expect("lock sys mutex");
+            panic!("intentional panic to poison sys mutex");
+        });
+        assert!(handle.join().is_err());
+
+        assert!(
+            sys.list_processes_light().is_err(),
+            "poisoned mutex must error on list_processes_light"
+        );
+        assert!(
+            sys.try_protected_ancestor_pids().is_err(),
+            "ancestor lookup must propagate error"
+        );
+        let sig_err = sys
+            .send_signal(999_999, SignalKind::SigTerm)
+            .expect_err("send_signal must fail closed when ancestor lookup fails");
+        assert!(matches!(sig_err, PlatformError::System(_)));
+
+        let pgid_err = sys
+            .send_signal_pgid(999_999, SignalKind::SigTerm)
+            .expect_err("send_signal_pgid must fail closed when process lookup fails");
+        assert!(matches!(pgid_err, PlatformError::System(_)));
+
+        let tree_err = sys
+            .terminate_tree(999_999, false)
+            .expect_err("terminate_tree must fail closed when process lookup fails");
+        assert!(matches!(tree_err, PlatformError::System(_)));
     }
 }

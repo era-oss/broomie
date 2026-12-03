@@ -5,7 +5,7 @@ use broomie_core::{
     AutoStartMode, BackendMode, InstallPackaging, Language, ScanProfile, ThemeKind,
 };
 use broomie_i18n::tr;
-use rune::{Cx, El, Tx, col, el, row, text};
+use rune::{Color, Cx, El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, SegmentedControl, Switch, TextInput, glyphs};
 
 use crate::components::inspector::{kv_row, neutral_badge, section_card, status_pill};
@@ -27,6 +27,74 @@ const ALL_THEMES: [ThemeKind; 7] = [
 ];
 
 const ALL_PROFILES: [ScanProfile; 3] = [ScanProfile::Quick, ScanProfile::Dev, ScanProfile::Deep];
+
+struct ThemeSwatch {
+    bg: Color,
+    fg: Color,
+    accent: Color,
+    border: Color,
+}
+
+fn swatch_rgb(r: u8, g: u8, b: u8) -> Color {
+    Color {
+        r: rune::theme::srgb_decode(r as f32 / 255.0),
+        g: rune::theme::srgb_decode(g as f32 / 255.0),
+        b: rune::theme::srgb_decode(b as f32 / 255.0),
+        a: 1.0,
+    }
+}
+
+/// Lightweight static swatch colors matching [`BroomieTheme::resolve`] without allocating a [`Kit`].
+fn theme_swatch(kind: ThemeKind, system_dark: bool) -> ThemeSwatch {
+    let (bg, fg, accent) = match kind {
+        ThemeKind::Adaptive if !system_dark => (
+            swatch_rgb(246, 247, 249),
+            swatch_rgb(23, 27, 34),
+            swatch_rgb(14, 116, 144),
+        ),
+        ThemeKind::Adaptive => (
+            swatch_rgb(17, 20, 26),
+            swatch_rgb(233, 237, 243),
+            swatch_rgb(56, 189, 248),
+        ),
+        ThemeKind::Catppuccin => (
+            swatch_rgb(30, 30, 46),
+            swatch_rgb(205, 214, 244),
+            swatch_rgb(137, 180, 250),
+        ),
+        ThemeKind::TokyoNight => (
+            swatch_rgb(26, 27, 38),
+            swatch_rgb(192, 202, 245),
+            swatch_rgb(122, 162, 247),
+        ),
+        ThemeKind::Gruvbox => (
+            swatch_rgb(40, 40, 40),
+            swatch_rgb(235, 219, 178),
+            swatch_rgb(250, 189, 47),
+        ),
+        ThemeKind::Dracula => (
+            swatch_rgb(40, 42, 54),
+            swatch_rgb(248, 248, 242),
+            swatch_rgb(189, 147, 249),
+        ),
+        ThemeKind::Nord => (
+            swatch_rgb(46, 52, 64),
+            swatch_rgb(236, 239, 244),
+            swatch_rgb(136, 192, 208),
+        ),
+        ThemeKind::HighContrast => (
+            swatch_rgb(0, 0, 0),
+            swatch_rgb(255, 255, 255),
+            swatch_rgb(0, 229, 255),
+        ),
+    };
+    ThemeSwatch {
+        bg,
+        fg,
+        accent,
+        border: bg.mix(fg, 0.25),
+    }
+}
 
 pub fn render<S: GuiHost>(
     _host: &S,
@@ -91,7 +159,7 @@ pub fn render<S: GuiHost>(
         .gap(8.0)
         .flex_wrap();
     for tk in ALL_THEMES {
-        let preview = BroomieTheme::resolve(tk, system_dark);
+        let swatch = theme_swatch(tk, system_dark);
         let active = draft.theme == tk;
         let label = tr(lang, theme_i18n_key(tk));
         theme_cards_row = theme_cards_row.child(
@@ -103,11 +171,7 @@ pub fn render<S: GuiHost>(
                 .gap(6.0)
                 .center_y()
                 .radius(k.radius.sm)
-                .fill(if active {
-                    k.c.layer_02
-                } else {
-                    preview.kit.c.bg_base
-                })
+                .fill(if active { k.c.layer_02 } else { swatch.bg })
                 .border(
                     if active { 2.0 } else { 1.0 },
                     if active {
@@ -123,8 +187,8 @@ pub fn render<S: GuiHost>(
                 .child(
                     el().size(12.0, 12.0)
                         .radius(6.0)
-                        .fill(preview.kit.c.bg_accent)
-                        .border(1.0, preview.kit.c.border_base),
+                        .fill(swatch.accent)
+                        .border(1.0, swatch.border),
                 )
                 .child(
                     text(label)
@@ -133,11 +197,7 @@ pub fn render<S: GuiHost>(
                         } else {
                             k.ty.small_medium
                         })
-                        .color(if active {
-                            k.c.text_base
-                        } else {
-                            preview.kit.c.text_base
-                        }),
+                        .color(if active { k.c.text_base } else { swatch.fg }),
                 ),
         );
     }

@@ -897,3 +897,121 @@ fn sqlite_wal_shm_guard_skips_recently_active_wal_and_allows_override() {
         .expect("vacuum succeeds when WAL cleared");
     assert_eq!(vac_ok.succeeded_count, 1);
 }
+
+#[test]
+fn execute_clean_snapshots_light_processes_once_and_batches_audits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingInspector {
+        full_calls: AtomicUsize,
+        light_calls: AtomicUsize,
+        processes: Vec<ProcessInfo>,
+    }
+
+    impl broomie_core::platform::ProcessInspector for CountingInspector {
+        fn list_processes(
+            &self,
+        ) -> Result<Vec<ProcessInfo>, broomie_core::platform::PlatformError> {
+            self.full_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.processes.clone())
+        }
+
+        fn list_processes_light(
+            &self,
+        ) -> Result<Vec<ProcessInfo>, broomie_core::platform::PlatformError> {
+            self.light_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.processes.clone())
+        }
+
+        fn is_process_alive(&self, pid: u32) -> bool {
+            self.processes.iter().any(|p| p.pid == pid)
+        }
+
+        fn current_pid(&self) -> u32 {
+            9999
+        }
+
+        fn protected_ancestor_pids(&self) -> Vec<u32> {
+            vec![0, 1, 9999]
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let sys_cache = home.join(".cache/system_batch");
+    let browser_cache = home.join(".cache/firefox_batch");
+    std::fs::create_dir_all(&sys_cache).expect("mkdir sys");
+    std::fs::create_dir_all(&browser_cache).expect("mkdir browser");
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let db = StorageDb::open_in_memory().expect("db");
+    let inspector = CountingInspector {
+        full_calls: AtomicUsize::new(0),
+        light_calls: AtomicUsize::new(0),
+        processes: Vec::new(),
+    };
+
+    // 1. Unguarded batch (System items, empty active_pids, activity=None) -> 0 process scans.
+    let mut unguarded_items = Vec::new();
+    for idx in 0..5 {
+        let p = sys_cache.join(format!("item-{idx}.tmp"));
+        std::fs::write(&p, b"abc").expect("write");
+        unguarded_items.push(make_file_item(
+            &format!("sys-{idx}"),
+            p,
+            Some(sys_cache.clone()),
+            3,
+        ));
+    }
+    let sum1 = guard
+        .execute_clean(
+            &unguarded_items,
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            Some(&db),
+            &CancellationToken::new(),
+        )
+        .expect("unguarded batch clean");
+    assert_eq!(sum1.succeeded_count, 5);
+    assert_eq!(inspector.full_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(inspector.light_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Guarded batch of 5 items -> exactly 1 light process scan, 0 full scans.
+    let mut guarded_items = Vec::new();
+    for idx in 0..5 {
+        let p = browser_cache.join(format!("cache-{idx}.bin"));
+        std::fs::write(&p, b"xyz").expect("write");
+        let mut item = make_file_item(&format!("browser-{idx}"), p, Some(browser_cache.clone()), 3);
+        item.category = CleanerCategory::Browser;
+        guarded_items.push(item);
+    }
+    let sum2 = guard
+        .execute_clean(
+            &guarded_items,
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            Some(&db),
+            &CancellationToken::new(),
+        )
+        .expect("guarded batch clean");
+    assert_eq!(sum2.succeeded_count, 5);
+    assert_eq!(inspector.full_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(inspector.light_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Verify all 10 audit rows were batched cleanly with their batch session IDs.
+    let audits = db.list_audit_logs(20).expect("list audits");
+    assert_eq!(audits.len(), 10);
+    let session1_count = audits
+        .iter()
+        .filter(|a| a.session_id == sum1.session_id)
+        .count();
+    let session2_count = audits
+        .iter()
+        .filter(|a| a.session_id == sum2.session_id)
+        .count();
+    assert_eq!(session1_count, 5);
+    assert_eq!(session2_count, 5);
+}

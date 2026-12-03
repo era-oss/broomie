@@ -1960,3 +1960,95 @@ async fn phase0_new_core_commands_and_cargo_sweep_parity() {
         [CoreEvent::SlimApplied(outcomes)] if outcomes.len() == 1 && outcomes[0].error.is_none()
     ));
 }
+
+#[tokio::test]
+async fn sample_resources_uses_list_processes_light_for_io_tracker() {
+    use broomie_core::platform::{PlatformError, ProcessInspector, ProcessSignaler, SignalKind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SpyProcessBackend {
+        full_calls: AtomicUsize,
+        light_calls: AtomicUsize,
+        written: AtomicUsize,
+    }
+
+    impl ProcessInspector for SpyProcessBackend {
+        fn list_processes(&self) -> Result<Vec<ProcessInfo>, PlatformError> {
+            self.full_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+
+        fn list_processes_light(&self) -> Result<Vec<ProcessInfo>, PlatformError> {
+            self.light_calls.fetch_add(1, Ordering::SeqCst);
+            let bytes = self.written.fetch_add(4096, Ordering::SeqCst) as u64 + 4096;
+            Ok(vec![ProcessInfo {
+                pid: 4242,
+                ppid: Some(1),
+                pgid: Some(4242),
+                name: "cargo".to_string(),
+                cmd: vec!["cargo".to_string()],
+                exe: None,
+                cwd: None,
+                status: ProcessStatus::Running,
+                cpu_percent: 5.0,
+                memory_bytes: 1024,
+                written_bytes: bytes,
+                start_time_secs: 1000,
+                run_time_secs: 10,
+                listening_ports: Vec::new(),
+            }])
+        }
+
+        fn is_process_alive(&self, pid: u32) -> bool {
+            pid == 4242
+        }
+
+        fn current_pid(&self) -> u32 {
+            9999
+        }
+
+        fn protected_ancestor_pids(&self) -> Vec<u32> {
+            vec![0, 1, 9999]
+        }
+    }
+
+    impl ProcessSignaler for SpyProcessBackend {
+        fn send_signal(&self, _pid: u32, _signal: SignalKind) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn send_signal_pgid(&self, _pgid: u32, _signal: SignalKind) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn terminate_tree(&self, _root_pid: u32, _force: bool) -> Result<Vec<u32>, PlatformError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    let paths = StandardPaths::for_home(home);
+    let db = StorageDb::open_in_memory().expect("in-memory db");
+    let spy = Arc::new(SpyProcessBackend {
+        full_calls: AtomicUsize::new(0),
+        light_calls: AtomicUsize::new(0),
+        written: AtomicUsize::new(0),
+    });
+
+    let backend = RealCoreBackend::with_context(
+        PlatformProfile::detect(),
+        paths,
+        BroomieConfig::default(),
+        Some(db),
+    )
+    .expect("real backend")
+    .with_process_backends(spy.clone(), spy.clone());
+
+    let evs1 = dispatch(&backend, CoreCommand::SampleResources).await;
+    assert!(matches!(evs1.as_slice(), [CoreEvent::ResourceTick(_)]));
+    let evs2 = dispatch(&backend, CoreCommand::SampleResources).await;
+    assert!(matches!(evs2.as_slice(), [CoreEvent::ResourceTick(_)]));
+
+    assert_eq!(spy.full_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(spy.light_calls.load(Ordering::SeqCst), 2);
+}

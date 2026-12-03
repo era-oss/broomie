@@ -2684,3 +2684,496 @@ Creation Time: 12/3/2026 2:30:00 PM
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Wave C Performance & Correctness Regression Tests (PERF-01, PERF-02, Preview)
+// ---------------------------------------------------------------------------
+
+struct CountingReadSource {
+    data: Vec<u8>,
+    reported_len: Option<u64>,
+    bad_sectors: Vec<(u64, u64)>,
+    read_calls: std::sync::atomic::AtomicUsize,
+    bytes_read: std::sync::atomic::AtomicU64,
+}
+
+impl CountingReadSource {
+    fn new(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            reported_len: None,
+            bad_sectors: Vec::new(),
+            read_calls: std::sync::atomic::AtomicUsize::new(0),
+            bytes_read: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.read_calls.load(Ordering::SeqCst)
+    }
+
+    fn total_bytes_read(&self) -> u64 {
+        self.bytes_read.load(Ordering::SeqCst)
+    }
+}
+
+impl ReadAt for CountingReadSource {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read_calls.fetch_add(1, Ordering::SeqCst);
+        let end = offset.saturating_add(buf.len() as u64);
+        for &(bad_s, bad_e) in &self.bad_sectors {
+            if offset < bad_e && end > bad_s {
+                return Err(std::io::Error::other("simulated bad sector"));
+            }
+        }
+        let start = usize::try_from(offset).unwrap_or(self.data.len());
+        if start >= self.data.len() {
+            return Ok(0);
+        }
+        let n = (self.data.len() - start).min(buf.len());
+        buf[..n].copy_from_slice(&self.data[start..start + n]);
+        self.bytes_read.fetch_add(n as u64, Ordering::SeqCst);
+        Ok(n)
+    }
+
+    fn len(&self) -> std::io::Result<u64> {
+        Ok(self.reported_len.unwrap_or(self.data.len() as u64))
+    }
+}
+
+#[test]
+fn perf01_bm_false_positives_and_jump_skip_avoid_read_amplification() -> TestResult {
+    // 1. 4 MiB buffer packed with ~16,000 false-positive "BM" signatures (every 256B),
+    //    plus one valid BMP at the end. Must NOT trigger 1 MiB/hit read amplification!
+    let total_size = 4 * 1024 * 1024usize;
+    let mut disk = vec![0xAAu8; total_size];
+    for off in (0..total_size - 4096).step_by(256) {
+        disk[off..off + 2].copy_from_slice(b"BM");
+        // Corrupt size / DIB so it fails pre-validation in-window.
+        disk[off + 2..off + 6].copy_from_slice(&u32::MAX.to_le_bytes());
+    }
+    let bmp_off = total_size - 2048;
+    disk[bmp_off..bmp_off + 2].copy_from_slice(b"BM");
+    disk[bmp_off + 2..bmp_off + 6].copy_from_slice(&512u32.to_le_bytes());
+    disk[bmp_off + 10..bmp_off + 14].copy_from_slice(&54u32.to_le_bytes());
+    disk[bmp_off + 14..bmp_off + 18].copy_from_slice(&40u32.to_le_bytes());
+    disk[bmp_off + 18..bmp_off + 22].copy_from_slice(&8i32.to_le_bytes());
+    disk[bmp_off + 22..bmp_off + 26].copy_from_slice(&8i32.to_le_bytes());
+
+    let src = CountingReadSource::new(disk);
+    let cfg = RecoveryScanConfig {
+        source_path: PathBuf::from("bm_storm.img"),
+        source_kind: RecoverySourceKind::Image,
+        mode: ScanMode::FullRaw,
+        categories: ScanCategories::all(),
+        max_candidates: None,
+        max_file_size: None,
+        include_resident_data: false,
+    };
+    let mut next_id = 1u64;
+    let out = broomie_recovery::carver::carve_source(
+        &src,
+        512,
+        &cfg,
+        None,
+        &std::collections::HashSet::new(),
+        &mut next_id,
+        &CancellationToken::new(),
+        |_| {},
+        |_| {},
+    )?;
+    assert_eq!(out.candidates.len(), 1);
+    assert_eq!(out.candidates[0].offset, bmp_off as u64);
+    assert_eq!(out.candidates[0].size_bytes, 512);
+    // Only the ~4 sequential 1 MiB windows should be read (plus at most tiny boundary checks),
+    // nowhere near 16,000 * 1 MiB.
+    assert!(
+        src.total_bytes_read() <= (total_size as u64) + 64 * 1024,
+        "unexpected read amplification: read {} bytes on 4 MiB image",
+        src.total_bytes_read()
+    );
+    assert!(
+        src.calls() <= 32,
+        "too many read_at calls on BM false positives: {}",
+        src.calls()
+    );
+
+    // 2. Jump-skipping: a 6 MiB BMP at offset 0 inside an 8 MiB area must skip the
+    //    jumped-over middle 5 MiB directly instead of reading 1 MiB at a time.
+    let jump_total = 8 * 1024 * 1024usize;
+    let mut jump_disk = vec![0u8; jump_total];
+    let bmp_len = 6 * 1024 * 1024u32;
+    jump_disk[0..2].copy_from_slice(b"BM");
+    jump_disk[2..6].copy_from_slice(&bmp_len.to_le_bytes());
+    jump_disk[10..14].copy_from_slice(&54u32.to_le_bytes());
+    jump_disk[14..18].copy_from_slice(&40u32.to_le_bytes());
+    jump_disk[18..22].copy_from_slice(&1024i32.to_le_bytes());
+    jump_disk[22..26].copy_from_slice(&1024i32.to_le_bytes());
+
+    let jump_src = CountingReadSource::new(jump_disk);
+    let mut jump_id = 1u64;
+    let jump_out = broomie_recovery::carver::carve_source(
+        &jump_src,
+        512,
+        &cfg,
+        None,
+        &std::collections::HashSet::new(),
+        &mut jump_id,
+        &CancellationToken::new(),
+        |_| {},
+        |_| {},
+    )?;
+    assert_eq!(jump_out.candidates.len(), 1);
+    assert_eq!(jump_out.candidates[0].size_bytes, u64::from(bmp_len));
+    assert_eq!(jump_out.bytes_scanned, jump_total as u64);
+    // Only window [0..1 MiB) and windows [6 MiB..8 MiB) = ~3 MiB should be read!
+    assert!(
+        jump_src.total_bytes_read() <= 3 * 1024 * 1024 + 64 * 1024,
+        "expected jump_to to skip reading 5 MiB payload, actually read {} bytes",
+        jump_src.total_bytes_read()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn perf02_resilient_bad_range_count_ranges_in_and_source_reader_cache() -> TestResult {
+    let data = vec![0x33u8; 1024 * 1024];
+    let mut src = CountingReadSource::new(data);
+    src.bad_sectors = vec![(4096, 4608), (16_384, 16_896)];
+
+    let mut sr = broomie_recovery::io_engine::SourceReader::new(&src, 512)?;
+    let mut buf = [0u8; 4096];
+    // First read populates 1 MiB cache around bad sectors via subdivision.
+    let n1 = sr.read_at(0, &mut buf)?;
+    assert_eq!(n1, 4096);
+    let calls_after_fill = src.calls();
+
+    // Subsequent reads of good sub-ranges inside the same 1 MiB window must hit cache (0 new calls!).
+    let n2 = sr.read_at(4608, &mut buf)?;
+    assert_eq!(n2, 4096);
+    let n3 = sr.read_at(32_768, &mut buf)?;
+    assert_eq!(n3, 4096);
+    assert_eq!(
+        src.calls(),
+        calls_after_fill,
+        "good sub-ranges in window with bad sector should hit SourceReader cache"
+    );
+    // Reading the bad sector itself must return Err immediately from cached sector bitmap.
+    assert!(sr.read_at(4096, &mut buf[..512]).is_err());
+    assert_eq!(src.calls(), calls_after_fill);
+
+    // ResilientReader::bad_range_count & bad_ranges_in
+    let mut rr = ResilientReader::new(&src, 512)?;
+    let mut span = vec![0u8; 32_768];
+    let (got, had_bad) = rr.read_span(0, &mut span, 1024 * 1024)?;
+    assert_eq!(got, 32_768);
+    assert!(had_bad);
+    assert_eq!(rr.bad_range_count(), 2);
+    assert_eq!(
+        rr.bad_ranges_in(4200..10_000),
+        vec![Extent {
+            offset: 4096,
+            length: 512,
+        }]
+    );
+    assert_eq!(
+        rr.bad_ranges_in(16_000..20_000),
+        vec![Extent {
+            offset: 16_384,
+            length: 512,
+        }]
+    );
+
+    Ok(())
+}
+
+#[test]
+fn perf02_disk_imager_block_size_cap_and_unexpected_eof_incomplete() -> TestResult {
+    let tmp = TempDir::new()?;
+
+    // 1. Corrupt map with absurd block_size (u64::MAX) must be capped (<= 64 MiB), not OOM.
+    let src_bytes = vec![0x7Au8; 64 * 1024];
+    let src_path = tmp.path().join("src.img");
+    let img_path = tmp.path().join("out.img");
+    let map_path = tmp.path().join("out.map");
+    let corrupt_map = DiskImageMap {
+        version: 1,
+        source_path: src_path.clone(),
+        image_path: img_path.clone(),
+        total_bytes: src_bytes.len() as u64,
+        sector_size: 512,
+        block_size: u64::MAX,
+        ranges: vec![broomie_recovery::DiskImageMapRange {
+            offset: 0,
+            length: src_bytes.len() as u64,
+            state: DiskImageRangeState::Pending,
+        }],
+    };
+    fs::write(&map_path, serde_json::to_vec(&corrupt_map)?)?;
+
+    let src = MemorySource::new(src_bytes.clone());
+    let summary = broomie_recovery::io_engine::create_disk_image_from_reader(
+        &src,
+        512,
+        &src_path,
+        &img_path,
+        &map_path,
+        &CancellationToken::new(),
+        |_| {},
+    )?;
+    assert!(summary.completed);
+    assert_eq!(summary.bytes_written, src_bytes.len() as u64);
+    let saved_map: DiskImageMap = serde_json::from_str(&fs::read_to_string(&map_path)?)?;
+    assert!(saved_map.block_size <= 64 * 1024 * 1024);
+
+    // 2. Unexpected EOF (`read_n == 0` when source reports 2 MiB but ends at 1 MiB) must preserve
+    //    remaining Pending range and report `completed == false`.
+    let mut eof_src = CountingReadSource::new(vec![0x55u8; 1024 * 1024]);
+    eof_src.reported_len = Some(2 * 1024 * 1024);
+    let eof_img = tmp.path().join("eof.img");
+    let eof_map = tmp.path().join("eof.map");
+    let eof_summary = broomie_recovery::io_engine::create_disk_image_from_reader(
+        &eof_src,
+        512,
+        &src_path,
+        &eof_img,
+        &eof_map,
+        &CancellationToken::new(),
+        |_| {},
+    )?;
+    assert!(
+        !eof_summary.completed,
+        "unexpected EOF must not report completed"
+    );
+    assert!(!eof_summary.cancelled);
+    assert_eq!(eof_summary.bytes_written, 1024 * 1024);
+    let persisted_eof_map: DiskImageMap = serde_json::from_str(&fs::read_to_string(&eof_map)?)?;
+    assert!(
+        persisted_eof_map
+            .ranges
+            .iter()
+            .any(|r| r.state == DiskImageRangeState::Pending
+                && r.offset == 1024 * 1024
+                && r.length == 1024 * 1024),
+        "remaining Pending range must be preserved on unexpected EOF: {:?}",
+        persisted_eof_map.ranges
+    );
+
+    Ok(())
+}
+
+#[test]
+fn perf02_ntfs_buffered_mft_survives_bad_sector_and_fat_exfat_o1_fallback() -> TestResult {
+    // 1. NTFS MFT with 64 records where record 10 sits on a bad sector (`Err` on read):
+    //    buffered ResilientReader scan must survive and still recover deleted record 11!
+    let mut disk = vec![0u8; 256 * 1024];
+    disk[3..11].copy_from_slice(b"NTFS    ");
+    disk[11..13].copy_from_slice(&512u16.to_le_bytes());
+    disk[13] = 8; // 4096B cluster
+    disk[40..48].copy_from_slice(&(512u64).to_le_bytes());
+    disk[48..56].copy_from_slice(&4u64.to_le_bytes()); // $MFT at cluster 4 (offset 16384)
+    disk[64] = (-10i8) as u8; // 1024B MFT record
+
+    let mft_off = 4 * 4096usize;
+    let write_mft_rec = |buf: &mut [u8], rec_idx: usize, in_use: bool, name: &str, data: &[u8]| {
+        let base = mft_off + rec_idx * 1024;
+        let rec = &mut buf[base..base + 1024];
+        rec[0..4].copy_from_slice(b"FILE");
+        rec[4..6].copy_from_slice(&48u16.to_le_bytes()); // USA off
+        rec[6..8].copy_from_slice(&3u16.to_le_bytes()); // USA count
+        rec[20..22].copy_from_slice(&56u16.to_le_bytes()); // first attr
+        rec[22..24].copy_from_slice(&(u16::from(in_use)).to_le_bytes());
+        rec[48..50].copy_from_slice(&1u16.to_le_bytes());
+        rec[510..512].copy_from_slice(&1u16.to_le_bytes());
+        rec[1022..1024].copy_from_slice(&1u16.to_le_bytes());
+
+        // $FILE_NAME (0x30)
+        let mut pos = 56usize;
+        let name_u16: Vec<u16> = name.encode_utf16().collect();
+        let fn_val_len = 66 + name_u16.len() * 2;
+        let fn_attr_len = (24 + fn_val_len).div_ceil(8) * 8;
+        rec[pos..pos + 4].copy_from_slice(&0x30u32.to_le_bytes());
+        rec[pos + 4..pos + 8].copy_from_slice(&(fn_attr_len as u32).to_le_bytes());
+        rec[pos + 16..pos + 20].copy_from_slice(&(fn_val_len as u32).to_le_bytes());
+        rec[pos + 20..pos + 22].copy_from_slice(&24u16.to_le_bytes());
+        rec[pos + 24..pos + 32].copy_from_slice(&5u64.to_le_bytes()); // parent = root
+        rec[pos + 24 + 64] = name_u16.len() as u8;
+        rec[pos + 24 + 65] = 1;
+        for (i, u) in name_u16.iter().enumerate() {
+            rec[pos + 24 + 66 + i * 2..pos + 24 + 68 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        pos += fn_attr_len;
+
+        // $DATA (0x80) resident
+        let d_attr_len = (24 + data.len()).div_ceil(8) * 8;
+        rec[pos..pos + 4].copy_from_slice(&0x80u32.to_le_bytes());
+        rec[pos + 4..pos + 8].copy_from_slice(&(d_attr_len as u32).to_le_bytes());
+        rec[pos + 16..pos + 20].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        rec[pos + 20..pos + 22].copy_from_slice(&24u16.to_le_bytes());
+        rec[pos + 24..pos + 24 + data.len()].copy_from_slice(data);
+        pos += d_attr_len;
+        rec[pos..pos + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    };
+
+    // Record 0 ($MFT) with non-resident run covering 64 KiB (16 clusters = 64 records)
+    let r0 = &mut disk[mft_off..mft_off + 1024];
+    r0[0..4].copy_from_slice(b"FILE");
+    r0[4..6].copy_from_slice(&48u16.to_le_bytes());
+    r0[6..8].copy_from_slice(&3u16.to_le_bytes());
+    r0[20..22].copy_from_slice(&56u16.to_le_bytes());
+    r0[22..24].copy_from_slice(&1u16.to_le_bytes());
+    r0[48..50].copy_from_slice(&1u16.to_le_bytes());
+    r0[510..512].copy_from_slice(&1u16.to_le_bytes());
+    r0[1022..1024].copy_from_slice(&1u16.to_le_bytes());
+    r0[56..60].copy_from_slice(&0x80u32.to_le_bytes());
+    r0[60..64].copy_from_slice(&72u32.to_le_bytes());
+    r0[64] = 1;
+    r0[56 + 32..56 + 34].copy_from_slice(&64u16.to_le_bytes());
+    r0[56 + 48..56 + 56].copy_from_slice(&(64 * 1024u64).to_le_bytes());
+    r0[56 + 64..56 + 68].copy_from_slice(&[0x11, 16, 4, 0x00]); // 16 clusters @ LCN 4
+    r0[56 + 72..56 + 76].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+
+    // Record 11 (deleted file after bad sector at record 10)
+    write_mft_rec(
+        &mut disk,
+        11,
+        false,
+        "survivor.txt",
+        b"survived bad mft sector",
+    );
+
+    let mut ntfs_src = CountingReadSource::new(disk);
+    let bad_rec10 = (mft_off + 10 * 1024) as u64;
+    ntfs_src.bad_sectors = vec![(bad_rec10, bad_rec10 + 512)];
+
+    let mut next_id = 1u64;
+    let ntfs_scan = broomie_recovery::fs_meta::ntfs::scan_ntfs(
+        &ntfs_src,
+        &mut next_id,
+        true,
+        &CancellationToken::new(),
+    )?;
+    assert!(
+        ntfs_scan
+            .candidates
+            .iter()
+            .any(|c| c.original_name.as_deref() == Some("survivor.txt")
+                && c.resident_data.as_deref() == Some(b"survived bad mft sector")),
+        "buffered NTFS $MFT scan must survive bad sector and recover record 11"
+    );
+
+    // 2. FAT32 O(1) contiguous fallback run with huge u32::MAX file size must complete instantly.
+    let mut fat_disk = vec![0u8; 64 * 512];
+    fat_disk[11..13].copy_from_slice(&512u16.to_le_bytes());
+    fat_disk[13] = 1; // 512B/cluster
+    fat_disk[14..16].copy_from_slice(&4u16.to_le_bytes()); // reserved
+    fat_disk[16] = 1; // 1 FAT
+    fat_disk[32..36].copy_from_slice(&64u32.to_le_bytes()); // total sectors
+    fat_disk[36..40].copy_from_slice(&4u32.to_le_bytes()); // FAT sectors
+    fat_disk[44..48].copy_from_slice(&2u32.to_le_bytes()); // root cluster = 2
+    fat_disk[510] = 0x55;
+    fat_disk[511] = 0xAA;
+    let fat_off = 4 * 512;
+    fat_disk[fat_off + 8..fat_off + 12].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes()); // root EOC
+    let root_off = 8 * 512;
+    fat_disk[root_off..root_off + 11].copy_from_slice(b"\xE5UGEFILEBIN");
+    fat_disk[root_off + 11] = 0x20;
+    fat_disk[root_off + 26..root_off + 28].copy_from_slice(&3u16.to_le_bytes()); // cluster 3 (FAT[3] == 0)
+    fat_disk[root_off + 28..root_off + 32].copy_from_slice(&u32::MAX.to_le_bytes());
+    let fat_mem = MemorySource::new(fat_disk);
+    let mut fat_id = 1u64;
+    let fat_scan = broomie_recovery::fs_meta::fat::scan_fat(
+        &fat_mem,
+        FilesystemKind::Fat32,
+        &mut fat_id,
+        &CancellationToken::new(),
+    )?;
+    assert_eq!(fat_scan.candidates.len(), 1);
+    assert_eq!(fat_scan.candidates[0].extents.len(), 1);
+
+    Ok(())
+}
+
+#[test]
+fn preview_header_first_bounds_reads_for_non_images_and_dimension_bombs() -> TestResult {
+    // 1. 4 MiB non-image (PDF) candidate: preview must read <= 16 KiB (8 KiB text snippet), NOT 4 MiB.
+    let mut pdf_bytes = b"%PDF-1.7\n% header text\n".to_vec();
+    pdf_bytes.resize(4 * 1024 * 1024, b'A');
+    let pdf_src = CountingReadSource::new(pdf_bytes);
+    let pdf_cand = broomie_recovery::RecoveryCandidate {
+        id: 1,
+        tier: RecoveryTier::RawCarving,
+        kind: "PDF Document".to_string(),
+        category: broomie_recovery::MediaCategory::Document,
+        extension: "pdf".to_string(),
+        original_name: None,
+        virtual_path: None,
+        offset: 0,
+        extents: vec![Extent {
+            offset: 0,
+            length: 4 * 1024 * 1024,
+        }],
+        size_bytes: 4 * 1024 * 1024,
+        validation: ValidationLevel::Validated,
+        recoverability: Recoverability::Unverified,
+        timestamps: Default::default(),
+        resident_data: None,
+    };
+    let pdf_prev = preview_candidate(&pdf_src, &pdf_cand)?;
+    assert_eq!(pdf_prev.kind, PreviewKind::TextSnippet);
+    assert!(pdf_prev.truncated);
+    assert!(
+        pdf_src.total_bytes_read() <= 16 * 1024,
+        "non-image preview read {} bytes instead of <= 8 KiB prefix",
+        pdf_src.total_bytes_read()
+    );
+
+    // 2. 4 MiB PNG dimension-bomb (IHDR claims 50,000 x 50,000): `into_dimensions` + `Limits`
+    //    must reject from the <= 64 KiB header probe and fall back to HexDump without reading 4 MiB.
+    let mut bomb = Vec::with_capacity(4 * 1024 * 1024);
+    bomb.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&50_000u32.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&50_000u32.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    bomb.extend_from_slice(&13u32.to_be_bytes());
+    bomb.extend_from_slice(b"IHDR");
+    bomb.extend_from_slice(&ihdr);
+    let mut h = crc32fast::Hasher::new();
+    h.update(b"IHDR");
+    h.update(&ihdr);
+    bomb.extend_from_slice(&h.finalize().to_be_bytes());
+    bomb.resize(4 * 1024 * 1024, 0x11);
+
+    let bomb_src = CountingReadSource::new(bomb);
+    let bomb_cand = broomie_recovery::RecoveryCandidate {
+        id: 2,
+        tier: RecoveryTier::RawCarving,
+        kind: "PNG Image".to_string(),
+        category: broomie_recovery::MediaCategory::Image,
+        extension: "png".to_string(),
+        original_name: None,
+        virtual_path: None,
+        offset: 0,
+        extents: vec![Extent {
+            offset: 0,
+            length: 4 * 1024 * 1024,
+        }],
+        size_bytes: 4 * 1024 * 1024,
+        validation: ValidationLevel::Validated,
+        recoverability: Recoverability::Unverified,
+        timestamps: Default::default(),
+        resident_data: None,
+    };
+    let bomb_prev = preview_candidate(&bomb_src, &bomb_cand)?;
+    assert_eq!(bomb_prev.kind, PreviewKind::HexDump);
+    assert!(
+        bomb_src.total_bytes_read() <= 64 * 1024,
+        "dimension-bomb preview read {} bytes instead of stopping after <= 64 KiB header probe",
+        bomb_src.total_bytes_read()
+    );
+
+    Ok(())
+}

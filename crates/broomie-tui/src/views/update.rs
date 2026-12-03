@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use broomie_core::{DEFAULT_UPDATE_REPO, InstallPackaging, Language, detect_install_packaging};
 use chrono::{DateTime, Utc};
@@ -245,6 +246,11 @@ fn render_version_banner(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
+fn cached_current_exe() -> &'static PathBuf {
+    static CURRENT_EXE: OnceLock<PathBuf> = OnceLock::new();
+    CURRENT_EXE.get_or_init(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("broomie")))
+}
+
 fn render_packaging_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let palette = state.palette();
     let g = glyphs(state.icon_set);
@@ -267,8 +273,8 @@ fn render_packaging_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         return;
     }
 
-    let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("broomie"));
-    let packaging: InstallPackaging = detect_install_packaging(&current_exe, &state.profile);
+    let packaging: InstallPackaging =
+        detect_install_packaging(cached_current_exe(), &state.profile);
     let packaging_label = format_install_packaging_label(packaging, lang);
 
     let asset_name = state

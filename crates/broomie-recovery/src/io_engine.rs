@@ -30,6 +30,12 @@ const MAX_SECTOR_SIZE: u32 = 64 * 1024;
 /// Default block size for [`DiskImager`] chunks (1 MiB).
 const DEFAULT_IMAGE_BLOCK_SIZE: u64 = 1024 * 1024;
 
+/// Maximum allowed block size loaded from a `.map` file (64 MiB) to prevent OOM on corrupt maps.
+const MAX_IMAGE_BLOCK_SIZE: u64 = 64 * 1024 * 1024;
+
+/// Minimum wall-clock interval between periodic `.map` checkpoint writes.
+const MAP_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Thread-safe, cursor-independent random-access reader used across Tier 3, Tier 4, and Preview.
 pub trait ReadAt: Send + Sync {
     /// Reads up to `buf.len()` bytes starting at `offset` without mutating any shared cursor.
@@ -347,6 +353,9 @@ pub struct SourceReader<'a> {
     total_bytes: u64,
     cache_start: u64,
     cache_data: Vec<u8>,
+    /// Per-sector readability bitmap for the cached window; empty means all bytes in
+    /// `cache_data` were read cleanly without errors.
+    cache_sector_ok: Vec<bool>,
 }
 
 impl<'a> SourceReader<'a> {
@@ -360,6 +369,7 @@ impl<'a> SourceReader<'a> {
             total_bytes,
             cache_start: 0,
             cache_data: Vec::new(),
+            cache_sector_ok: Vec::new(),
         })
     }
 
@@ -377,14 +387,128 @@ impl<'a> SourceReader<'a> {
 
     /// Reads bytes at `offset` into `out`, using the 1 MiB sector-aligned cache when possible.
     pub fn read_at(&mut self, offset: u64, out: &mut [u8]) -> std::io::Result<usize> {
-        if offset >= self.total_bytes || out.is_empty() {
+        self.read_at_bounded(offset, out, self.total_bytes)
+    }
+
+    fn sectors_all_ok(&self, offset: u64, len: usize) -> bool {
+        if self.cache_sector_ok.is_empty() {
+            return true;
+        }
+        if len == 0 {
+            return true;
+        }
+        let sec = self.sector_size;
+        let rel_start = offset.saturating_sub(self.cache_start);
+        let rel_end = rel_start.saturating_add(len as u64);
+        let first_sec = usize::try_from(rel_start / sec).unwrap_or(usize::MAX);
+        let last_sec = usize::try_from((rel_end - 1) / sec).unwrap_or(usize::MAX);
+        if last_sec >= self.cache_sector_ok.len() {
+            return false;
+        }
+        self.cache_sector_ok[first_sec..=last_sec]
+            .iter()
+            .all(|&ok| ok)
+    }
+
+    fn cached_good_slice(&self, offset: u64, len: usize) -> Option<&[u8]> {
+        if self.cache_data.is_empty() || len == 0 {
+            return None;
+        }
+        let cache_end = self
+            .cache_start
+            .saturating_add(self.cache_data.len() as u64);
+        if offset < self.cache_start || offset.saturating_add(len as u64) > cache_end {
+            return None;
+        }
+        if !self.sectors_all_ok(offset, len) {
+            return None;
+        }
+        let local_start = usize::try_from(offset - self.cache_start).ok()?;
+        Some(&self.cache_data[local_start..local_start + len])
+    }
+
+    fn is_cached_bad_range(&self, offset: u64, len: usize) -> bool {
+        if self.cache_data.is_empty() || self.cache_sector_ok.is_empty() || len == 0 {
+            return false;
+        }
+        let cache_end = self
+            .cache_start
+            .saturating_add(self.cache_data.len() as u64);
+        if offset < self.cache_start || offset.saturating_add(len as u64) > cache_end {
+            return false;
+        }
+        !self.sectors_all_ok(offset, len)
+    }
+
+    fn fill_window_subdivided(&mut self, aligned_start: u64, window_len: usize) {
+        let sec = usize::try_from(self.sector_size).unwrap_or(512).max(1);
+        let num_sectors = window_len.div_ceil(sec);
+        self.cache_start = aligned_start;
+        self.cache_data.resize(window_len, 0);
+        self.cache_sector_ok.clear();
+        self.cache_sector_ok.resize(num_sectors, false);
+
+        let mut work = vec![(0usize, window_len)];
+        while let Some((rel, len)) = work.pop() {
+            if len == 0 {
+                continue;
+            }
+            let abs_off = aligned_start.saturating_add(rel as u64);
+            match self
+                .source
+                .read_exact_or_eof(abs_off, &mut self.cache_data[rel..rel + len])
+            {
+                Ok(got) if got == len => {
+                    let first = rel / sec;
+                    let last_excl = (rel + len).div_ceil(sec).min(num_sectors);
+                    for flag in &mut self.cache_sector_ok[first..last_excl] {
+                        *flag = true;
+                    }
+                }
+                Ok(got) => {
+                    let first = rel / sec;
+                    let full_secs_end = (rel + got) / sec;
+                    if full_secs_end > first {
+                        let clamped = full_secs_end.min(num_sectors);
+                        for flag in &mut self.cache_sector_ok[first..clamped] {
+                            *flag = true;
+                        }
+                    }
+                    self.cache_data[rel + got..rel + len].fill(0);
+                }
+                Err(_) => {
+                    if len <= sec {
+                        self.cache_data[rel..rel + len].fill(0);
+                    } else {
+                        let mid_secs = (len / sec) / 2;
+                        let split = (mid_secs.max(1)) * sec;
+                        if split < len {
+                            work.push((rel + split, len - split));
+                            work.push((rel, split));
+                        } else {
+                            self.cache_data[rel..rel + len].fill(0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_at_bounded(
+        &mut self,
+        offset: u64,
+        out: &mut [u8],
+        hard_end: u64,
+    ) -> std::io::Result<usize> {
+        let effective_end = hard_end.min(self.total_bytes);
+        if offset >= effective_end || out.is_empty() {
             return Ok(0);
         }
 
         let target_len =
-            usize::try_from((self.total_bytes - offset).min(out.len() as u64)).unwrap_or(out.len());
+            usize::try_from((effective_end - offset).min(out.len() as u64)).unwrap_or(out.len());
 
-        // Fast path: full hit inside cached window.
+        // Fast path: hit inside cached window.
         let cache_end = self
             .cache_start
             .saturating_add(self.cache_data.len() as u64);
@@ -392,6 +516,9 @@ impl<'a> SourceReader<'a> {
             && offset >= self.cache_start
             && offset.saturating_add(target_len as u64) <= cache_end
         {
+            if !self.sectors_all_ok(offset, target_len) {
+                return Err(std::io::Error::other("cached unreadable sector in range"));
+            }
             let local_start = usize::try_from(offset - self.cache_start).unwrap_or(0);
             out[..target_len]
                 .copy_from_slice(&self.cache_data[local_start..local_start + target_len]);
@@ -408,14 +535,24 @@ impl<'a> SourceReader<'a> {
         // Populate 1 MiB sector-aligned cache window starting at sector boundary <= offset.
         let aligned_start = (offset / self.sector_size) * self.sector_size;
         let window_len =
-            usize::try_from((self.total_bytes - aligned_start).min(CACHE_WINDOW_BYTES as u64))
+            usize::try_from((effective_end - aligned_start).min(CACHE_WINDOW_BYTES as u64))
                 .unwrap_or(CACHE_WINDOW_BYTES);
+        self.cache_data.clear();
+        self.cache_sector_ok.clear();
         self.cache_data.resize(window_len, 0);
-        let filled = self
+
+        match self
             .source
-            .read_exact_or_eof(aligned_start, &mut self.cache_data)?;
-        self.cache_data.truncate(filled);
-        self.cache_start = aligned_start;
+            .read_exact_or_eof(aligned_start, &mut self.cache_data)
+        {
+            Ok(filled) => {
+                self.cache_data.truncate(filled);
+                self.cache_start = aligned_start;
+            }
+            Err(_) => {
+                self.fill_window_subdivided(aligned_start, window_len);
+            }
+        }
 
         let new_end = self
             .cache_start
@@ -424,6 +561,9 @@ impl<'a> SourceReader<'a> {
             let local_start = usize::try_from(offset - self.cache_start).unwrap_or(0);
             let avail = self.cache_data.len().saturating_sub(local_start);
             let copy_len = avail.min(target_len);
+            if !self.sectors_all_ok(offset, copy_len) {
+                return Err(std::io::Error::other("unreadable sector in range"));
+            }
             out[..copy_len].copy_from_slice(&self.cache_data[local_start..local_start + copy_len]);
             Ok(copy_len)
         } else {
@@ -479,10 +619,11 @@ impl<'a> ResilientReader<'a> {
             usize::try_from((hard_end - offset).min(buf.len() as u64)).unwrap_or(buf.len());
         let slice = &mut buf[..target_len];
 
-        match self.inner.read_at(offset, slice) {
+        match self.inner.read_at_bounded(offset, slice, hard_end) {
             Ok(n) if n == target_len => Ok((n, false)),
             Ok(n) if n > 0 && offset.saturating_add(n as u64) >= hard_end => Ok((n, false)),
-            Ok(_) | Err(_) => {
+            Ok(n) => Ok((n, false)),
+            Err(_) => {
                 // Retry sector-by-sector within [offset..offset + target_len], zero-filling failures.
                 let sec = self.inner.sector_size();
                 let mut pos = 0usize;
@@ -495,12 +636,20 @@ impl<'a> ResilientReader<'a> {
                     let chunk_len = usize::try_from(chunk_end_off - cur_off).unwrap_or(1);
                     let chunk = &mut slice[pos..pos + chunk_len];
 
-                    match self.inner.source.read_exact_or_eof(cur_off, chunk) {
-                        Ok(n) if n == chunk_len => {}
-                        _ => {
-                            chunk.fill(0);
-                            had_error = true;
-                            self.record_bad_range(cur_off, chunk_len as u64);
+                    if let Some(cached) = self.inner.cached_good_slice(cur_off, chunk_len) {
+                        chunk.copy_from_slice(cached);
+                    } else if self.inner.is_cached_bad_range(cur_off, chunk_len) {
+                        chunk.fill(0);
+                        had_error = true;
+                        self.record_bad_range(cur_off, chunk_len as u64);
+                    } else {
+                        match self.inner.source.read_exact_or_eof(cur_off, chunk) {
+                            Ok(n) if n == chunk_len => {}
+                            _ => {
+                                chunk.fill(0);
+                                had_error = true;
+                                self.record_bad_range(cur_off, chunk_len as u64);
+                            }
                         }
                     }
                     pos += chunk_len;
@@ -556,6 +705,33 @@ impl<'a> ResilientReader<'a> {
         false
     }
 
+    /// Returns the number of coalesced bad-sector ranges currently recorded in O(1) time.
+    #[must_use]
+    pub fn bad_range_count(&self) -> usize {
+        self.bad_ranges.len()
+    }
+
+    /// Returns only the coalesced unreadable extents intersecting `range` via `BTreeMap::range`.
+    #[must_use]
+    pub fn bad_ranges_in(&self, range: std::ops::Range<u64>) -> Vec<Extent> {
+        if range.start >= range.end || self.bad_ranges.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some((&prev_s, &prev_l)) = self.bad_ranges.range(..range.start).next_back()
+            && prev_s.saturating_add(prev_l) > range.start
+        {
+            out.push(Extent {
+                offset: prev_s,
+                length: prev_l,
+            });
+        }
+        for (&offset, &length) in self.bad_ranges.range(range.start..range.end) {
+            out.push(Extent { offset, length });
+        }
+        out
+    }
+
     /// Returns all coalesced unreadable extents recorded so far.
     #[must_use]
     pub fn bad_extents(&self) -> Vec<Extent> {
@@ -578,7 +754,7 @@ pub fn create_disk_image<F>(
     map_path: &Path,
     allow_unknown_destination: bool,
     cancel: &CancellationToken,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<DiskImageSummary, RecoveryError>
 where
     F: FnMut(DiskImageProgress),
@@ -613,8 +789,39 @@ where
     }
 
     let source = SourceFile::open(source_path)?;
-    let total_bytes = source.len()?;
     let sector_size = source.sector_size();
+    create_disk_image_from_reader(
+        &source,
+        sector_size,
+        source_path,
+        image_path,
+        map_path,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Creates or resumes a byte-to-byte raw `.img` disk image from any [`ReadAt`] source
+/// (assuming destination safety checks have already been performed).
+pub fn create_disk_image_from_reader<F>(
+    source: &dyn ReadAt,
+    sector_size: u32,
+    source_path: &Path,
+    image_path: &Path,
+    map_path: &Path,
+    cancel: &CancellationToken,
+    mut on_progress: F,
+) -> Result<DiskImageSummary, RecoveryError>
+where
+    F: FnMut(DiskImageProgress),
+{
+    let dest_dir = image_path
+        .parent()
+        .ok_or_else(|| RecoveryError::UnsafeTargetPath {
+            path: image_path.to_path_buf(),
+            reason: "image path has no parent directory".to_string(),
+        })?;
+    let total_bytes = source.len()?;
 
     let mut map = if map_path.is_file() {
         let raw = std::fs::read_to_string(map_path)?;
@@ -658,9 +865,11 @@ where
         out_file.set_len(total_bytes)?;
     }
 
-    let mut resilient = ResilientReader::new(&source, sector_size)?;
-    let block_size = map.block_size.max(u64::from(sector_size));
-    let mut buf = vec![0u8; usize::try_from(block_size).unwrap_or(1024 * 1024)];
+    let mut resilient = ResilientReader::new(source, sector_size)?;
+    let min_block_size = u64::from(sector_size.max(512));
+    let block_size = map.block_size.clamp(min_block_size, MAX_IMAGE_BLOCK_SIZE);
+    map.block_size = block_size;
+    let mut buf = vec![0u8; block_size as usize];
 
     let mut new_ranges: Vec<DiskImageMapRange> = Vec::with_capacity(map.ranges.len() + 16);
     let mut bytes_done = map
@@ -677,7 +886,8 @@ where
         .sum::<u64>();
 
     let mut cancelled = false;
-    let mut blocks_since_sync = 0u32;
+    let mut unexpected_eof = false;
+    let mut last_checkpoint = std::time::Instant::now();
 
     for idx in 0..map.ranges.len() {
         let range = map.ranges[idx].clone();
@@ -692,29 +902,47 @@ where
         while cursor < range_end {
             if cancel.is_cancelled() {
                 cancelled = true;
-                push_coalesced_range(
-                    &mut new_ranges,
-                    DiskImageMapRange {
-                        offset: cursor,
-                        length: range_end - cursor,
-                        state: DiskImageRangeState::Pending,
-                    },
-                );
-                // Preserve remaining untouched ranges from the map.
-                for rem in map.ranges.iter().skip(idx + 1) {
-                    push_coalesced_range(&mut new_ranges, rem.clone());
-                }
+                append_pending_tail(&mut new_ranges, cursor, range_end, &map.ranges[idx + 1..]);
                 break;
             }
 
             let step = usize::try_from((range_end - cursor).min(block_size)).unwrap_or(buf.len());
-            let (read_n, had_bad) = resilient.read_span(cursor, &mut buf[..step], range_end)?;
+            let (read_n, had_bad) = match resilient.read_span(cursor, &mut buf[..step], range_end) {
+                Ok(res) => res,
+                Err(err) => {
+                    checkpoint_on_error(
+                        &mut out_file,
+                        map_path,
+                        &map,
+                        &new_ranges,
+                        cursor,
+                        range_end,
+                        &map.ranges[idx + 1..],
+                    );
+                    return Err(err);
+                }
+            };
             if read_n == 0 {
+                unexpected_eof = true;
+                append_pending_tail(&mut new_ranges, cursor, range_end, &map.ranges[idx + 1..]);
                 break;
             }
 
-            out_file.seek(SeekFrom::Start(cursor))?;
-            out_file.write_all(&buf[..read_n])?;
+            if let Err(err) = out_file
+                .seek(SeekFrom::Start(cursor))
+                .and_then(|_| out_file.write_all(&buf[..read_n]))
+            {
+                checkpoint_on_error(
+                    &mut out_file,
+                    map_path,
+                    &map,
+                    &new_ranges,
+                    cursor,
+                    range_end,
+                    &map.ranges[idx + 1..],
+                );
+                return Err(err.into());
+            }
 
             if !had_bad {
                 push_coalesced_range(
@@ -727,19 +955,19 @@ where
                 );
                 bytes_done = bytes_done.saturating_add(read_n as u64);
             } else {
-                // Split into Finished and Unreadable sub-ranges using resilient bad_extents.
+                let local_bad =
+                    resilient.bad_ranges_in(cursor..cursor.saturating_add(read_n as u64));
                 append_split_ranges(
                     &mut new_ranges,
                     cursor,
                     read_n as u64,
-                    &resilient.bad_extents(),
+                    &local_bad,
                     &mut bytes_done,
                     &mut bytes_unreadable,
                 );
             }
 
             cursor = cursor.saturating_add(read_n as u64);
-            blocks_since_sync += 1;
 
             on_progress(DiskImageProgress {
                 bytes_done,
@@ -748,29 +976,20 @@ where
                 current_offset: cursor,
             });
 
-            if blocks_since_sync >= 16 {
-                blocks_since_sync = 0;
-                let mut snapshot = map.clone();
-                snapshot.ranges = new_ranges.clone();
-                if cursor < range_end {
-                    push_coalesced_range(
-                        &mut snapshot.ranges,
-                        DiskImageMapRange {
-                            offset: cursor,
-                            length: range_end - cursor,
-                            state: DiskImageRangeState::Pending,
-                        },
-                    );
-                }
-                for rem in map.ranges.iter().skip(idx + 1) {
-                    push_coalesced_range(&mut snapshot.ranges, rem.clone());
-                }
-                let json = serde_json::to_vec_pretty(&snapshot)?;
-                write_state_file_atomic(map_path, &json)?;
+            if last_checkpoint.elapsed() >= MAP_CHECKPOINT_INTERVAL {
+                write_map_checkpoint(
+                    map_path,
+                    &map,
+                    &new_ranges,
+                    cursor,
+                    range_end,
+                    &map.ranges[idx + 1..],
+                )?;
+                last_checkpoint = std::time::Instant::now();
             }
         }
 
-        if cancelled {
+        if cancelled || unexpected_eof {
             break;
         }
     }
@@ -778,7 +997,7 @@ where
     out_file.flush()?;
     out_file.sync_all()?;
     map.ranges = new_ranges;
-    let map_json = serde_json::to_vec_pretty(&map)?;
+    let map_json = serde_json::to_vec(&map)?;
     write_state_file_atomic(map_path, &map_json)?;
 
     let bytes_written = map
@@ -802,10 +1021,12 @@ where
             length: r.length,
         })
         .collect();
-    let completed = !map
-        .ranges
-        .iter()
-        .any(|r| r.state == DiskImageRangeState::Pending);
+    let completed = !cancelled
+        && !unexpected_eof
+        && !map
+            .ranges
+            .iter()
+            .any(|r| r.state == DiskImageRangeState::Pending);
 
     Ok(DiskImageSummary {
         source_path: source_path.to_path_buf(),
@@ -818,6 +1039,66 @@ where
         completed,
         cancelled,
     })
+}
+
+fn append_pending_tail(
+    ranges: &mut Vec<DiskImageMapRange>,
+    cursor: u64,
+    range_end: u64,
+    remaining_ranges: &[DiskImageMapRange],
+) {
+    if cursor < range_end {
+        push_coalesced_range(
+            ranges,
+            DiskImageMapRange {
+                offset: cursor,
+                length: range_end - cursor,
+                state: DiskImageRangeState::Pending,
+            },
+        );
+    }
+    for rem in remaining_ranges {
+        push_coalesced_range(ranges, rem.clone());
+    }
+}
+
+fn checkpoint_on_error(
+    out_file: &mut File,
+    map_path: &Path,
+    map_template: &DiskImageMap,
+    processed_ranges: &[DiskImageMapRange],
+    cursor: u64,
+    range_end: u64,
+    remaining_ranges: &[DiskImageMapRange],
+) {
+    if let Err(flush_err) = out_file.flush() {
+        tracing::warn!(error = %flush_err, "failed to flush image output before error exit");
+    }
+    if let Err(cp_err) = write_map_checkpoint(
+        map_path,
+        map_template,
+        processed_ranges,
+        cursor,
+        range_end,
+        remaining_ranges,
+    ) {
+        tracing::warn!(error = %cp_err, "failed to persist image map checkpoint on error");
+    }
+}
+
+fn write_map_checkpoint(
+    map_path: &Path,
+    map_template: &DiskImageMap,
+    processed_ranges: &[DiskImageMapRange],
+    cursor: u64,
+    range_end: u64,
+    remaining_ranges: &[DiskImageMapRange],
+) -> Result<(), RecoveryError> {
+    let mut snapshot = map_template.clone();
+    snapshot.ranges = processed_ranges.to_vec();
+    append_pending_tail(&mut snapshot.ranges, cursor, range_end, remaining_ranges);
+    let json = serde_json::to_vec(&snapshot)?;
+    write_state_file_atomic(map_path, &json)
 }
 
 fn push_coalesced_range(ranges: &mut Vec<DiskImageMapRange>, next: DiskImageMapRange) {

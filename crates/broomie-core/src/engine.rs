@@ -231,6 +231,15 @@ impl RealCoreBackend {
         self.storage.as_deref()
     }
 
+    /// Returns a cloned handle to the writable backing [`StorageDb`], if configured and not read-only.
+    pub(crate) fn storage_arc(&self) -> Option<Arc<StorageDb>> {
+        if self.read_only {
+            None
+        } else {
+            self.storage.clone()
+        }
+    }
+
     /// Returns a reference to the [`SafetyGuard`].
     pub fn safety_guard(&self) -> &SafetyGuard {
         &self.guard
@@ -326,7 +335,7 @@ impl RealCoreBackend {
         if !self.read_only
             && let Some(db) = storage
             && let Err(err) = tokio::task::spawn_blocking(move || {
-                if let Ok(procs) = inspector.list_processes()
+                if let Ok(procs) = inspector.list_processes_light()
                     && let Ok(mut tracker) = tracker_arc.lock()
                 {
                     let samples = tracker.tick(&procs);
@@ -803,19 +812,20 @@ impl CoreBackend for RealCoreBackend {
                 max_hamming_distance,
                 include_video,
             } => {
-                let storage = if let Some(db) = self.storage.clone() {
-                    Some(db)
-                } else if self.read_only {
-                    StorageDb::open_read_only(&self.paths.broomie_telemetry_db())?.map(Arc::new)
-                } else {
-                    Some(Arc::new(StorageDb::open(
-                        &self.paths.broomie_telemetry_db(),
-                    )?))
-                };
-                let cache = StorageMediaHashCache::new(storage, self.read_only);
+                let existing_storage = self.storage.clone();
+                let read_only = self.read_only;
+                let db_path = self.paths.broomie_telemetry_db();
                 let cancel_bg = cancel.clone();
                 let report = tokio::task::spawn_blocking(
                     move || -> Result<MediaDuplicateReport, BroomieError> {
+                        let storage = if let Some(db) = existing_storage {
+                            Some(db)
+                        } else if read_only {
+                            StorageDb::open_read_only(&db_path)?.map(Arc::new)
+                        } else {
+                            Some(Arc::new(StorageDb::open(&db_path)?))
+                        };
+                        let cache = StorageMediaHashCache::new(storage, read_only);
                         Ok(find_media_duplicates(
                             &root,
                             max_hamming_distance,
@@ -854,24 +864,24 @@ impl CoreBackend for RealCoreBackend {
             }
 
             CoreCommand::ListSentinelEvents { limit } => {
-                let storage = if let Some(db) = self.storage.clone() {
-                    Some(db)
-                } else {
-                    StorageDb::open_read_only(&self.paths.broomie_telemetry_db())?.map(Arc::new)
-                };
-                let sentinel_events = if let Some(db) = storage {
-                    tokio::task::spawn_blocking(
-                        move || -> Result<Vec<SentinelEventRecord>, BroomieError> {
+                let existing_storage = self.storage.clone();
+                let db_path = self.paths.broomie_telemetry_db();
+                let sentinel_events = tokio::task::spawn_blocking(
+                    move || -> Result<Vec<SentinelEventRecord>, BroomieError> {
+                        let storage = if let Some(db) = existing_storage {
+                            Some(db)
+                        } else {
+                            StorageDb::open_read_only(&db_path)?.map(Arc::new)
+                        };
+                        if let Some(db) = storage {
                             Ok(db.list_sentinel_events(limit)?)
-                        },
-                    )
-                    .await
-                    .map_err(|e| {
-                        BroomieError::Other(format!("sentinel events join error: {e}"))
-                    })??
-                } else {
-                    Vec::new()
-                };
+                        } else {
+                            Ok(Vec::new())
+                        }
+                    },
+                )
+                .await
+                .map_err(|e| BroomieError::Other(format!("sentinel events join error: {e}")))??;
                 Self::emit(&events, CoreEvent::SentinelEventsReady(sentinel_events)).await;
                 Ok(())
             }
@@ -1710,19 +1720,20 @@ impl CoreBackend for RealCoreBackend {
                 if self.read_only {
                     return Err(BroomieError::Other("backend is read-only".to_string()));
                 }
-                let db = if let Some(existing) = self.storage.clone() {
-                    existing
-                } else {
-                    Arc::new(StorageDb::open(&self.paths.broomie_telemetry_db())?)
-                };
-                let updated =
-                    tokio::task::spawn_blocking(move || db.acknowledge_sentinel_event(id))
-                        .await
-                        .map_err(|e| {
-                            BroomieError::Other(format!(
-                                "acknowledge sentinel event join error: {e}"
-                            ))
-                        })??;
+                let existing_storage = self.storage.clone();
+                let db_path = self.paths.broomie_telemetry_db();
+                let updated = tokio::task::spawn_blocking(move || -> Result<bool, BroomieError> {
+                    let db = if let Some(existing) = existing_storage {
+                        existing
+                    } else {
+                        Arc::new(StorageDb::open(&db_path)?)
+                    };
+                    Ok(db.acknowledge_sentinel_event(id)?)
+                })
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("acknowledge sentinel event join error: {e}"))
+                })??;
                 if !updated {
                     return Err(BroomieError::NotFound(format!("sentinel event {id}")));
                 }

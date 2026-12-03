@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::Path;
 
 use broomie_platform::{ProcessInfo, StandardPaths};
@@ -65,11 +66,124 @@ struct SignaturesFile {
     helpers: Vec<HelperSignature>,
 }
 
+#[derive(Debug, Clone)]
+enum CompiledCmdPattern {
+    Whitespace(String),
+    Flag {
+        exact: String,
+        eq_prefix: String,
+    },
+    PathOrPkg {
+        pat: String,
+        end_slash: String,
+        mid_slash: String,
+    },
+    Plain {
+        pat: String,
+        node_modules: String,
+        bin_dir: String,
+    },
+}
+
+impl CompiledCmdPattern {
+    fn compile(raw: &str) -> Option<Self> {
+        let pat = raw.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            return None;
+        }
+        if pat.contains(char::is_whitespace) {
+            return Some(Self::Whitespace(pat));
+        }
+        if pat.starts_with("--") {
+            let eq_prefix = format!("{pat}=");
+            return Some(Self::Flag {
+                exact: pat,
+                eq_prefix,
+            });
+        }
+        if pat.starts_with('@') || pat.contains('/') {
+            let trimmed = pat.trim_end_matches('/');
+            return Some(Self::PathOrPkg {
+                end_slash: format!("/{trimmed}"),
+                mid_slash: format!("/{trimmed}/"),
+                pat,
+            });
+        }
+        Some(Self::Plain {
+            node_modules: format!("/node_modules/{pat}/"),
+            bin_dir: format!("/{pat}/bin/"),
+            pat,
+        })
+    }
+
+    fn needs_joined_cmd(&self) -> bool {
+        matches!(self, Self::Whitespace(_))
+    }
+
+    fn matches(&self, cmd_lower: &[String], cmd_joined: Option<&str>) -> bool {
+        match self {
+            Self::Whitespace(pat) => cmd_joined
+                .is_some_and(|joined| contains_with_token_boundaries(joined, pat.as_str())),
+            Self::Flag { exact, eq_prefix } => cmd_lower
+                .iter()
+                .any(|arg| arg == exact || arg.starts_with(eq_prefix.as_str())),
+            Self::PathOrPkg {
+                pat,
+                end_slash,
+                mid_slash,
+            } => cmd_lower.iter().any(|arg| {
+                if arg == pat {
+                    return true;
+                }
+                let normalized = normalize_slashes(arg);
+                if basename_matches(normalized.as_ref(), pat) {
+                    return true;
+                }
+                normalized.ends_with(end_slash.as_str()) || normalized.contains(mid_slash.as_str())
+            }),
+            Self::Plain {
+                pat,
+                node_modules,
+                bin_dir,
+            } => cmd_lower.iter().any(|arg| {
+                if arg == pat {
+                    return true;
+                }
+                let normalized = normalize_slashes(arg);
+                if basename_matches(normalized.as_ref(), pat) {
+                    return true;
+                }
+                normalized.contains(node_modules.as_str()) || normalized.contains(bin_dir.as_str())
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledHarnessRule {
+    id: String,
+    proc_names: Vec<String>,
+    cmd_patterns: Vec<CompiledCmdPattern>,
+    sandbox_proc_patterns: Vec<CompiledCmdPattern>,
+    has_whitespace_pattern: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledHelperRule {
+    harness_id: String,
+    role: AgentRole,
+    proc_names: Vec<String>,
+    cmd_patterns: Vec<CompiledCmdPattern>,
+    has_whitespace_pattern: bool,
+}
+
 /// Loaded coding-agent harness and helper signature database.
 #[derive(Debug, Clone)]
 pub struct AgentSignatures {
     harnesses: Vec<HarnessSignature>,
     helpers: Vec<HelperSignature>,
+    compiled_harnesses: Vec<CompiledHarnessRule>,
+    compiled_helpers: Vec<CompiledHelperRule>,
 }
 
 impl Default for AgentSignatures {
@@ -77,7 +191,73 @@ impl Default for AgentSignatures {
         Self::from_toml_str(EMBEDDED_SIGNATURES_TOML).unwrap_or(Self {
             harnesses: Vec::new(),
             helpers: Vec::new(),
+            compiled_harnesses: Vec::new(),
+            compiled_helpers: Vec::new(),
         })
+    }
+}
+
+fn compile_proc_names(raw_names: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw_names.len());
+    for rn in raw_names {
+        let lower = rn.to_ascii_lowercase();
+        if !lower.is_empty() && !out.contains(&lower) {
+            out.push(lower.clone());
+        }
+        if let Some(stripped) = lower.strip_suffix(".exe")
+            && !stripped.is_empty()
+        {
+            let stripped_owned = stripped.to_string();
+            if !out.contains(&stripped_owned) {
+                out.push(stripped_owned);
+            }
+        }
+    }
+    out
+}
+
+fn compile_harness(h: &HarnessSignature) -> CompiledHarnessRule {
+    let cmd_patterns: Vec<CompiledCmdPattern> = h
+        .cmd_patterns
+        .iter()
+        .filter_map(|p| CompiledCmdPattern::compile(p))
+        .collect();
+    let has_whitespace_pattern = cmd_patterns
+        .iter()
+        .any(CompiledCmdPattern::needs_joined_cmd);
+    let sandbox_proc_patterns = h
+        .process_names
+        .iter()
+        .filter(|p| p.trim().len() >= 3)
+        .filter_map(|p| CompiledCmdPattern::compile(p))
+        .collect();
+    CompiledHarnessRule {
+        id: h.id.clone(),
+        proc_names: compile_proc_names(&h.process_names),
+        cmd_patterns,
+        sandbox_proc_patterns,
+        has_whitespace_pattern,
+    }
+}
+
+fn compile_helper(h: &HelperSignature) -> CompiledHelperRule {
+    let cmd_patterns: Vec<CompiledCmdPattern> = h
+        .cmd_patterns
+        .iter()
+        .filter_map(|p| CompiledCmdPattern::compile(p))
+        .collect();
+    let has_whitespace_pattern = cmd_patterns
+        .iter()
+        .any(CompiledCmdPattern::needs_joined_cmd);
+    CompiledHelperRule {
+        harness_id: h
+            .parent_harness_hint
+            .clone()
+            .unwrap_or_else(|| h.id.clone()),
+        role: h.role,
+        proc_names: compile_proc_names(&h.process_names),
+        cmd_patterns,
+        has_whitespace_pattern,
     }
 }
 
@@ -109,26 +289,36 @@ impl AgentSignatures {
     /// Parses signature definitions from a TOML string.
     pub fn from_toml_str(content: &str) -> Result<Self, MonitorError> {
         let parsed: SignaturesFile = toml::from_str(content)?;
+        let compiled_harnesses = parsed.harnesses.iter().map(compile_harness).collect();
+        let compiled_helpers = parsed.helpers.iter().map(compile_helper).collect();
         Ok(Self {
             harnesses: parsed.harnesses,
             helpers: parsed.helpers,
+            compiled_harnesses,
+            compiled_helpers,
         })
     }
 
     /// Merges `other` into `self`, replacing entries with matching `id` and appending new ones.
     pub fn merge(&mut self, other: Self) {
         for h in other.harnesses {
-            if let Some(existing) = self.harnesses.iter_mut().find(|e| e.id == h.id) {
-                *existing = h;
+            let compiled = compile_harness(&h);
+            if let Some(idx) = self.harnesses.iter().position(|e| e.id == h.id) {
+                self.harnesses[idx] = h;
+                self.compiled_harnesses[idx] = compiled;
             } else {
                 self.harnesses.push(h);
+                self.compiled_harnesses.push(compiled);
             }
         }
         for helper in other.helpers {
-            if let Some(existing) = self.helpers.iter_mut().find(|e| e.id == helper.id) {
-                *existing = helper;
+            let compiled = compile_helper(&helper);
+            if let Some(idx) = self.helpers.iter().position(|e| e.id == helper.id) {
+                self.helpers[idx] = helper;
+                self.compiled_helpers[idx] = compiled;
             } else {
                 self.helpers.push(helper);
+                self.compiled_helpers.push(compiled);
             }
         }
     }
@@ -154,30 +344,34 @@ impl AgentSignatures {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
+        let allow_cmd = !cmd_lower.is_empty() && !is_non_agent_inspection_tool(&names);
+        let mut cmd_joined_cache: Option<String> = None;
 
-        for harness in &self.harnesses {
-            if matches_rule(
+        for harness in &self.compiled_harnesses {
+            if matches_compiled_rule(
                 &names,
                 &cmd_lower,
-                &harness.process_names,
+                allow_cmd,
+                &mut cmd_joined_cache,
+                &harness.proc_names,
                 &harness.cmd_patterns,
+                harness.has_whitespace_pattern,
             ) {
                 return Some((harness.id.clone(), AgentRole::Harness));
             }
         }
 
-        for helper in &self.helpers {
-            if matches_rule(
+        for helper in &self.compiled_helpers {
+            if matches_compiled_rule(
                 &names,
                 &cmd_lower,
-                &helper.process_names,
+                allow_cmd,
+                &mut cmd_joined_cache,
+                &helper.proc_names,
                 &helper.cmd_patterns,
+                helper.has_whitespace_pattern,
             ) {
-                let harness_id = helper
-                    .parent_harness_hint
-                    .clone()
-                    .unwrap_or_else(|| helper.id.clone());
-                return Some((harness_id, helper.role));
+                return Some((helper.harness_id.clone(), helper.role));
             }
         }
 
@@ -185,7 +379,8 @@ impl AgentSignatures {
         // globally when their command line shows explicit coding-agent provenance; otherwise
         // they are included only when descended from a matched coding-agent harness.
         if is_generic_sandbox_binary(&names)
-            && let Some(harness_id) = self.match_sandbox_agent_provenance(&cmd_lower)
+            && let Some(harness_id) =
+                self.match_sandbox_agent_provenance(&cmd_lower, &mut cmd_joined_cache)
         {
             return Some((harness_id, AgentRole::Helper));
         }
@@ -193,20 +388,31 @@ impl AgentSignatures {
         None
     }
 
-    fn match_sandbox_agent_provenance(&self, cmd_lower: &[String]) -> Option<String> {
+    fn match_sandbox_agent_provenance(
+        &self,
+        cmd_lower: &[String],
+        cmd_joined_cache: &mut Option<String>,
+    ) -> Option<String> {
         if cmd_lower.is_empty() {
             return None;
         }
-        let cmd_joined = cmd_lower.join(" ");
-        for harness in &self.harnesses {
-            if matches_rule(&[], cmd_lower, &[], &harness.cmd_patterns) {
+        let joined = cmd_joined_cache
+            .get_or_insert_with(|| cmd_lower.join(" "))
+            .as_str();
+        for harness in &self.compiled_harnesses {
+            if harness
+                .cmd_patterns
+                .iter()
+                .any(|pat| pat.matches(cmd_lower, Some(joined)))
+            {
                 return Some(harness.id.clone());
             }
-            for pname in &harness.process_names {
-                let p_lower = pname.trim().to_ascii_lowercase();
-                if p_lower.len() >= 3 && matches_cmd_pattern(cmd_lower, &cmd_joined, &p_lower) {
-                    return Some(harness.id.clone());
-                }
+            if harness
+                .sandbox_proc_patterns
+                .iter()
+                .any(|pat| pat.matches(cmd_lower, Some(joined)))
+            {
+                return Some(harness.id.clone());
             }
         }
         const SANDBOX_AGENT_MARKERS: &[&str] = &[
@@ -226,7 +432,7 @@ impl AgentSignatures {
         ];
         if SANDBOX_AGENT_MARKERS
             .iter()
-            .any(|marker| cmd_joined.contains(marker))
+            .any(|marker| joined.contains(marker))
         {
             return Some("agent.helper".to_string());
         }
@@ -277,30 +483,37 @@ fn push_normalized_name(out: &mut Vec<String>, raw: &str) {
     }
 }
 
-fn matches_rule(
+fn matches_compiled_rule(
     proc_names: &[String],
     cmd_lower: &[String],
+    allow_cmd: bool,
+    cmd_joined_cache: &mut Option<String>,
     rule_names: &[String],
-    rule_cmd_patterns: &[String],
+    rule_cmd_patterns: &[CompiledCmdPattern],
+    has_whitespace_pattern: bool,
 ) -> bool {
-    for rn in rule_names {
-        let rn_lower = rn.to_ascii_lowercase();
-        let rn_stripped = rn_lower.strip_suffix(".exe").unwrap_or(&rn_lower);
-        if proc_names
-            .iter()
-            .any(|proc_name| proc_name == &rn_lower || proc_name == rn_stripped)
-        {
-            return true;
-        }
+    if rule_names
+        .iter()
+        .any(|rn| proc_names.iter().any(|proc_name| proc_name == rn))
+    {
+        return true;
     }
 
-    if !cmd_lower.is_empty() && !is_non_agent_inspection_tool(proc_names) {
-        let cmd_joined = cmd_lower.join(" ");
-        for pat in rule_cmd_patterns {
-            let pat_lower = pat.trim().to_ascii_lowercase();
-            if !pat_lower.is_empty() && matches_cmd_pattern(cmd_lower, &cmd_joined, &pat_lower) {
-                return true;
-            }
+    if allow_cmd && !rule_cmd_patterns.is_empty() {
+        let joined = if has_whitespace_pattern {
+            Some(
+                cmd_joined_cache
+                    .get_or_insert_with(|| cmd_lower.join(" "))
+                    .as_str(),
+            )
+        } else {
+            None
+        };
+        if rule_cmd_patterns
+            .iter()
+            .any(|pat| pat.matches(cmd_lower, joined))
+        {
+            return true;
         }
     }
 
@@ -334,48 +547,19 @@ fn is_non_agent_inspection_tool(proc_names: &[String]) -> bool {
     })
 }
 
-fn matches_cmd_pattern(cmd_lower: &[String], cmd_joined: &str, pat: &str) -> bool {
-    if pat.contains(char::is_whitespace) {
-        return contains_with_token_boundaries(cmd_joined, pat);
+fn normalize_slashes(arg: &str) -> Cow<'_, str> {
+    if arg.contains('\\') {
+        Cow::Owned(arg.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(arg)
     }
-
-    if pat.starts_with("--") {
-        return cmd_lower
-            .iter()
-            .any(|arg| arg == pat || arg.starts_with(&format!("{pat}=")));
-    }
-
-    cmd_lower.iter().any(|arg| arg_matches_pattern(arg, pat))
 }
 
-fn arg_matches_pattern(arg: &str, pat: &str) -> bool {
-    if arg == pat {
-        return true;
-    }
-
-    // Match path basenames (e.g. `/usr/bin/rust-analyzer` or `C:\...\mcp-server.exe`).
-    let normalized = arg.replace('\\', "/");
-    if let Some(base) = normalized.rsplit('/').next() {
+fn basename_matches(normalized_arg: &str, pat: &str) -> bool {
+    if let Some(base) = normalized_arg.rsplit('/').next() {
         let base_no_ext = strip_script_ext(base);
-        if base == pat || base_no_ext == pat {
-            return true;
-        }
+        return base == pat || base_no_ext == pat;
     }
-
-    // Match scoped/unscoped package directories (e.g. `node_modules/@openai/codex/bin/codex.js`).
-    if pat.starts_with('@') || pat.contains('/') {
-        let trimmed = pat.trim_end_matches('/');
-        if normalized.ends_with(&format!("/{trimmed}"))
-            || normalized.contains(&format!("/{trimmed}/"))
-        {
-            return true;
-        }
-    } else if normalized.contains(&format!("/node_modules/{pat}/"))
-        || normalized.contains(&format!("/{pat}/bin/"))
-    {
-        return true;
-    }
-
     false
 }
 

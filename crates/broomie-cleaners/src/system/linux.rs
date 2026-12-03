@@ -468,6 +468,11 @@ impl CleanerModule for LinuxSystemCleaner {
                     {
                         // Avoid walking the entire /nix/store during scan.
                         (0, 1)
+                    } else if matches!(cand.id_suffix.as_str(), "flatpak" | "flatpak_user")
+                        || cand.path.join("repo").join("objects").is_dir()
+                    {
+                        // Avoid walking 100k+ OSTree objects in `repo/objects`; inspect summary/metadata only.
+                        measure_ostree_or_flatpak_summary(&cand.path, &cancel_bg)?
                     } else {
                         measure_path(&cand.path, &cancel_bg)?
                     };
@@ -519,5 +524,91 @@ impl CleanerModule for LinuxSystemCleaner {
         }
 
         Ok(items)
+    }
+}
+
+fn measure_ostree_or_flatpak_summary(
+    root: &Path,
+    cancel: &CancellationToken,
+) -> Result<(u64, u64), CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return Ok((0, 0));
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Ok((0, 0));
+    }
+
+    let mut summary_bytes: u64 = 0;
+    let mut entry_count: u64 = 0;
+
+    let repo_dir = root.join("repo");
+    for rel in ["summary", "config"] {
+        let meta_path = repo_dir.join(rel);
+        if let Ok(m) = std::fs::symlink_metadata(&meta_path)
+            && !m.file_type().is_symlink()
+            && m.is_file()
+        {
+            summary_bytes = summary_bytes.saturating_add(m.len());
+            entry_count = entry_count.saturating_add(1);
+        }
+    }
+
+    let tmp_dir = repo_dir.join("tmp");
+    if let Ok(entries) = std::fs::read_dir(&tmp_dir) {
+        for entry in entries.flatten().take(256) {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            if let Ok(m) = std::fs::symlink_metadata(entry.path())
+                && !m.file_type().is_symlink()
+                && m.is_file()
+            {
+                summary_bytes = summary_bytes.saturating_add(m.len());
+                entry_count = entry_count.saturating_add(1);
+            }
+        }
+    }
+
+    for sub in ["app", "runtime"] {
+        if let Ok(entries) = std::fs::read_dir(root.join(sub)) {
+            for entry in entries.flatten().take(512) {
+                if cancel.is_cancelled() {
+                    return Err(CleanerError::Cancelled);
+                }
+                let _ = entry;
+                entry_count = entry_count.saturating_add(1);
+            }
+        }
+    }
+
+    if entry_count == 0 && repo_dir.join("objects").is_dir() {
+        entry_count = 1;
+    }
+
+    Ok((summary_bytes, entry_count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn ostree_summary_skips_objects_walk_and_reads_metadata() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path().join("flatpak");
+        let objects = root.join("repo/objects/ab");
+        std::fs::create_dir_all(&objects).unwrap();
+        std::fs::write(objects.join("deadbeef.file"), vec![1u8; 65_536]).unwrap();
+        std::fs::write(root.join("repo/summary"), vec![2u8; 512]).unwrap();
+        std::fs::create_dir_all(root.join("app/org.example.App")).unwrap();
+
+        let cancel = CancellationToken::new();
+        let (bytes, count) = measure_ostree_or_flatpak_summary(&root, &cancel).unwrap();
+        assert_eq!(bytes, 512, "must not walk repo/objects");
+        assert!(count >= 2);
     }
 }

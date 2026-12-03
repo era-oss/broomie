@@ -15,10 +15,11 @@ use crate::components::inspector::{
     status_pill,
 };
 use crate::state::{
-    CleanerCategoryFilter, FolderPickTarget, GuiAction, GuiState, RiskFilter, format_bytes,
-    format_cleaner_category, format_deletion_mode,
+    CleanerCategoryFilter, FolderPickTarget, GuiAction, GuiListKind, GuiState, RiskFilter,
+    format_bytes, format_cleaner_category, format_deletion_mode,
 };
 use crate::theme::BroomieTheme;
+use crate::views::pagination_bar;
 use crate::widgets::GuiHost;
 
 fn category_order(cat: CleanerCategory) -> u8 {
@@ -202,10 +203,22 @@ pub fn render<S: GuiHost>(
             .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes))
             .max(1);
 
-        // Group items cleanly by CleanerCategory while preserving indexed test keys `cleaner-item-{idx}`
+        // Group visible page items cleanly by CleanerCategory while preserving global indexed test keys `cleaner-item-{idx}`
+        let (start, end, page_bar) = pagination_bar(
+            theme,
+            "cleaner",
+            GuiListKind::Cleaner,
+            items.len(),
+            state,
+            dispatch,
+        );
+        if let Some(bar) = page_bar {
+            left_list = left_list.child(bar);
+        }
         type GroupedCleanItems<'a> = BTreeMap<u8, (CleanerCategory, Vec<(usize, &'a CleanItem)>)>;
         let mut grouped: GroupedCleanItems<'_> = BTreeMap::new();
-        for (idx, item) in items.iter().enumerate() {
+        for (offset, item) in items[start..end].iter().enumerate() {
+            let idx = start + offset;
             let entry = grouped
                 .entry(category_order(item.category))
                 .or_insert_with(|| (item.category, Vec::new()));

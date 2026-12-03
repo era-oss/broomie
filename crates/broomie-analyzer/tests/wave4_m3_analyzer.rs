@@ -786,3 +786,55 @@ fn hygiene_deep_ignores_marker_files_json_mentioning_pdf_and_compatible_extensio
         report.bad_extensions
     );
 }
+
+#[test]
+fn media_dedupe_preserves_is_lossless_from_cache_without_reopening_m4a() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    // Place a `.m4a` file whose bytes are NOT a valid MP4 container, paired with a lossless FLAC,
+    // and pre-populate the cache with `is_lossless: true` for the `.m4a` entry.
+    // On a cache hit, `find_media_duplicates` must trust `cached.is_lossless` without opening
+    // the `.m4a` file!
+    let m4a_path = root.join("alac_cached.m4a");
+    write_bytes(&m4a_path, b"not-a-valid-mp4-container");
+    let mtime = std::fs::metadata(&m4a_path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let size = std::fs::metadata(&m4a_path).unwrap().len();
+
+    let mut mp3_bytes = make_tagged_mp3("Cache Artist", "Cached Song", 80);
+    let mp3_path = root.join("lossy.mp3");
+    // Ensure mp3 is larger in bytes than the dummy m4a so ranking must rely on `is_lossless`!
+    mp3_bytes.resize(40_000, 0);
+    write_bytes(&mp3_path, &mp3_bytes);
+
+    let cache = MockMediaCache::default();
+    cache.put_batch(&[CachedMediaHash {
+        path: m4a_path.clone(),
+        mtime_secs: mtime,
+        size_bytes: size,
+        kind: MediaKind::Audio,
+        dhash: None,
+        audio_key: Some("cache artist|cached song".to_string()),
+        width: None,
+        height: None,
+        bitrate: Some(900),
+        duration_ms: Some(2_089),
+        is_lossless: true,
+    }]);
+
+    let cancel = CancellationToken::new();
+    let report = find_media_duplicates(root, 6, false, Some(&cache), &cancel).unwrap();
+    assert_eq!(report.cache_hits, 1);
+    assert_eq!(report.groups.len(), 1);
+    let group = &report.groups[0];
+    assert_eq!(group.items.len(), 2);
+    assert_eq!(group.items[0].path, m4a_path);
+    assert!(group.items[0].is_lossless);
+    assert!(group.items[0].is_recommended_keep);
+}

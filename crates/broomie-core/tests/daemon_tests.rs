@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_core::daemon::client::{connect_or_fallback_with_paths, connect_or_spawn_with_spawner};
 use broomie_core::daemon::protocol::{read_frame, write_frame};
-use broomie_core::daemon::server::{is_background_job_allowed, is_mutating_command};
+use broomie_core::daemon::server::{
+    is_background_job_allowed, is_mutating_command, run_db_maintenance_once,
+};
 use broomie_core::daemon::transport::{DaemonListener, connect_stream};
 use broomie_core::platform::{
-    ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, LinuxDistro, OsKind,
-    PlatformProfile, PrivilegeLevel, StandardPaths,
+    ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, LinuxDistro,
+    MockElevationRunner, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
 };
 use broomie_core::storage::StorageDb;
 use broomie_core::{
@@ -58,7 +60,8 @@ fn isolated_backend(tmp: &TempDir) -> (StandardPaths, Arc<RealCoreBackend>) {
         BroomieConfig::default(),
         Some(db),
     )
-    .expect("real backend");
+    .expect("real backend")
+    .with_elevation_runner(Arc::new(MockElevationRunner::new()));
     (paths, Arc::new(backend))
 }
 
@@ -849,10 +852,10 @@ async fn build_id_mismatch_replaces_idle_daemon_and_preserves_busy_daemon() {
         .expect("running");
 
     let deep_root = tmp_b.path().join("busy_tree");
-    for d in 0..100 {
+    for d in 0..200 {
         let sub = deep_root.join(format!("d{d}"));
         std::fs::create_dir_all(&sub).expect("mkdir");
-        for f in 0..30 {
+        for f in 0..50 {
             std::fs::write(sub.join(format!("f{f}.bin")), b"busy").expect("write");
         }
     }
@@ -1654,4 +1657,54 @@ async fn daemon_mid_rpc_socket_close_fails_all_pending_rpcs_promptly() {
         "pending RPC must fail on mid-RPC socket close"
     );
     srv_handle.await.expect("server task");
+}
+
+#[tokio::test]
+async fn daemon_periodic_db_maintenance_prunes_old_samples_and_checkpoints_wal() {
+    use broomie_core::storage::ProcessWriteSample;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    let paths = StandardPaths::for_home(home);
+    let db = StorageDb::open(&paths.broomie_telemetry_db()).expect("open file db");
+
+    let now = Utc::now();
+    let old_ts = now - chrono::Duration::days(45);
+    db.record_process_write_samples(&[
+        ProcessWriteSample {
+            captured_at: old_ts,
+            pid: 1001,
+            process_name: "old-writer".to_string(),
+            app_group: "other".to_string(),
+            bytes_written_delta: 4096,
+            rate_bytes_per_sec: 4096.0,
+        },
+        ProcessWriteSample {
+            captured_at: now,
+            pid: 1002,
+            process_name: "recent-writer".to_string(),
+            app_group: "other".to_string(),
+            bytes_written_delta: 8192,
+            rate_bytes_per_sec: 8192.0,
+        },
+    ])
+    .expect("record samples");
+
+    let backend =
+        RealCoreBackend::with_context(test_profile(), paths, BroomieConfig::default(), Some(db))
+            .expect("real backend");
+
+    let pruned = run_db_maintenance_once(&backend, 30)
+        .await
+        .expect("maintenance pass succeeds");
+    assert_eq!(pruned, 1, "expired sample (>30d) must be pruned");
+
+    let remaining = backend
+        .storage()
+        .expect("storage")
+        .query_top_writers_since(now - chrono::Duration::days(60), 10)
+        .expect("query remaining");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].process_name, "recent-writer");
 }

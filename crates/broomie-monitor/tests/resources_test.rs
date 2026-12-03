@@ -29,4 +29,9 @@ fn resource_monitor_samples_valid_telemetry_on_first_call() {
         serde_json::from_str(&json).expect("deserialize ResourceSnapshot");
     assert_eq!(decoded.mem_total_bytes, snap.mem_total_bytes);
     assert_eq!(decoded.cpu_per_core.len(), snap.cpu_per_core.len());
+
+    // Repeated ticks reuse cached GPU/NVML handles cleanly without errors.
+    let snap2 = monitor.sample();
+    assert_eq!(snap2.mem_total_bytes, snap.mem_total_bytes);
+    assert_eq!(snap2.cpu_per_core.len(), snap.cpu_per_core.len());
 }

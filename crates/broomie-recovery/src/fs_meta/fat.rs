@@ -472,27 +472,25 @@ fn recover_fat_file_extents(
 
         let next = read_fat_entry(bpb.kind, fat, cur).unwrap_or(0);
         if next == 0 {
-            // Cluster entry was cleared on deletion; assume remaining clusters are contiguous.
-            let rem = usize::try_from(needed_clusters - collected_clusters).unwrap_or(0);
-            if rem > 0 {
-                for delta in 1..=(rem as u64) {
-                    let next_c = u64::from(cur).saturating_add(delta);
-                    if next_c >= max_cluster_excl {
-                        break;
-                    }
-                    let cont_off = bpb
-                        .data_offset
-                        .saturating_add((next_c - 2).saturating_mul(bpb.cluster_size));
-                    if let Some(last) = extents.last_mut()
-                        && last.offset.saturating_add(last.length) == cont_off
-                    {
-                        last.length = last.length.saturating_add(bpb.cluster_size);
-                    } else {
-                        extents.push(Extent {
-                            offset: cont_off,
-                            length: bpb.cluster_size,
-                        });
-                    }
+            // Cluster entry was cleared on deletion; compute remaining contiguous run in O(1).
+            let rem = needed_clusters.saturating_sub(collected_clusters);
+            let avail_after_cur = max_cluster_excl.saturating_sub(u64::from(cur).saturating_add(1));
+            let cont_clusters = rem.min(avail_after_cur);
+            if cont_clusters > 0 {
+                let first_cont_c = u64::from(cur) + 1;
+                let cont_off = bpb
+                    .data_offset
+                    .saturating_add((first_cont_c - 2).saturating_mul(bpb.cluster_size));
+                let cont_len = cont_clusters.saturating_mul(bpb.cluster_size);
+                if let Some(last) = extents.last_mut()
+                    && last.offset.saturating_add(last.length) == cont_off
+                {
+                    last.length = last.length.saturating_add(cont_len);
+                } else {
+                    extents.push(Extent {
+                        offset: cont_off,
+                        length: cont_len,
+                    });
                 }
             }
             break;

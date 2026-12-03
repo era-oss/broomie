@@ -100,6 +100,36 @@ impl MockProcessBackend {
         }
         protected
     }
+    fn send_signal_with_protected_locked(
+        state: &mut MockState,
+        pid: u32,
+        signal: SignalKind,
+        protected: &[u32],
+    ) -> Result<(), PlatformError> {
+        if signal != SignalKind::SigChld {
+            ensure_not_protected(pid, protected)?;
+        } else if pid <= 1 {
+            return Err(PlatformError::ProtectedProcess {
+                pid,
+                reason: "PID 0/1 cannot be signaled".to_string(),
+            });
+        }
+
+        if !state.processes.iter().any(|p| p.pid == pid) || state.dead_pids.contains(&pid) {
+            return Err(PlatformError::SignalFailed {
+                pid,
+                reason: "process does not exist".to_string(),
+            });
+        }
+
+        state
+            .recorded_signals
+            .push(RecordedSignal::Pid { pid, signal });
+        if matches!(signal, SignalKind::SigTerm | SignalKind::SigKill) {
+            state.dead_pids.insert(pid);
+        }
+        Ok(())
+    }
 }
 
 impl ProcessInspector for MockProcessBackend {
@@ -136,29 +166,7 @@ impl ProcessSignaler for MockProcessBackend {
     fn send_signal(&self, pid: u32, signal: SignalKind) -> Result<(), PlatformError> {
         let mut state = self.lock_state()?;
         let protected = Self::protected_from_state(&state);
-        if signal != SignalKind::SigChld {
-            ensure_not_protected(pid, &protected)?;
-        } else if pid <= 1 {
-            return Err(PlatformError::ProtectedProcess {
-                pid,
-                reason: "PID 0/1 cannot be signaled".to_string(),
-            });
-        }
-
-        if !state.processes.iter().any(|p| p.pid == pid) || state.dead_pids.contains(&pid) {
-            return Err(PlatformError::SignalFailed {
-                pid,
-                reason: "process does not exist".to_string(),
-            });
-        }
-
-        state
-            .recorded_signals
-            .push(RecordedSignal::Pid { pid, signal });
-        if matches!(signal, SignalKind::SigTerm | SignalKind::SigKill) {
-            state.dead_pids.insert(pid);
-        }
-        Ok(())
+        Self::send_signal_with_protected_locked(&mut state, pid, signal, &protected)
     }
 
     fn send_signal_pgid(&self, pgid: u32, signal: SignalKind) -> Result<(), PlatformError> {
@@ -200,9 +208,16 @@ impl ProcessSignaler for MockProcessBackend {
     }
 
     fn terminate_tree(&self, root_pid: u32, force: bool) -> Result<Vec<u32>, PlatformError> {
-        let procs = self.list_processes()?;
-        let protected: HashSet<u32> = self.protected_ancestor_pids().into_iter().collect();
-        if protected.contains(&root_pid) {
+        let mut state = self.lock_state()?;
+        let procs: Vec<ProcessInfo> = state
+            .processes
+            .iter()
+            .filter(|p| !state.dead_pids.contains(&p.pid))
+            .cloned()
+            .collect();
+        let protected = Self::protected_from_state(&state);
+        let protected_set: HashSet<u32> = protected.iter().copied().collect();
+        if protected_set.contains(&root_pid) {
             return Err(PlatformError::ProtectedProcess {
                 pid: root_pid,
                 reason: "root PID is protected".to_string(),
@@ -216,7 +231,10 @@ impl ProcessSignaler for MockProcessBackend {
         };
         let mut reaped = Vec::new();
         for pid in order {
-            if !protected.contains(&pid) && self.send_signal(pid, signal).is_ok() {
+            if !protected_set.contains(&pid)
+                && Self::send_signal_with_protected_locked(&mut state, pid, signal, &protected)
+                    .is_ok()
+            {
                 reaped.push(pid);
             }
         }

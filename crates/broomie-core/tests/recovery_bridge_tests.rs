@@ -1360,3 +1360,83 @@ async fn recovery_scan_cancel_preserves_candidate_count_and_resume_adds_new_with
 
     Ok(())
 }
+
+#[tokio::test]
+async fn inspect_then_scan_and_modified_image_handle_cache_freshness_cleanly() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    let paths = StandardPaths::for_home(home);
+    let backend =
+        RealCoreBackend::with_context(test_profile(), paths, BroomieConfig::default(), None)?;
+
+    let png_bytes = build_test_png_bytes()?;
+    let disk = build_synthetic_ntfs_with_png(b"cached inspection payload", &png_bytes);
+    let img_path = tmp.path().join("cached_scan.img");
+    std::fs::write(&img_path, &disk)?;
+
+    // Inspect first (populates cache), then StartRecoveryScan immediately (reuses inspection).
+    let inspect_evs = dispatch(
+        &backend,
+        CoreCommand::InspectRecoverySource {
+            source_path: img_path.clone(),
+        },
+    )
+    .await?;
+    assert!(matches!(
+        inspect_evs.as_slice(),
+        [CoreEvent::DriveInspectionReady(_)]
+    ));
+
+    let scan1_evs = dispatch(
+        &backend,
+        CoreCommand::StartRecoveryScan {
+            source_path: img_path.clone(),
+            mode: ScanMode::UnusedOnly,
+            categories: Vec::new(),
+            resume_session_id: None,
+        },
+    )
+    .await?;
+    let summary1 = scan1_evs
+        .iter()
+        .find_map(|ev| match ev {
+            CoreEvent::RecoveryScanCompleted {
+                summary,
+                virtual_tree,
+                ..
+            } => {
+                assert!(!virtual_tree.is_empty());
+                Some(summary)
+            }
+            _ => None,
+        })
+        .ok_or("missing RecoveryScanCompleted")?;
+    assert_eq!(summary1.filesystem, "NTFS");
+
+    // Replace the file at the exact same path with a larger LUKS header -> size/mtime changes,
+    // so scan must detect LUKS instead of reusing stale unencrypted inspection cache!
+    let mut luks_img = vec![0u8; disk.len() + 4096];
+    luks_img[0..6].copy_from_slice(b"LUKS\xba\xbe");
+    luks_img[6..8].copy_from_slice(&2u16.to_be_bytes());
+    std::fs::write(&img_path, &luks_img)?;
+
+    let res = dispatch(
+        &backend,
+        CoreCommand::StartRecoveryScan {
+            source_path: img_path,
+            mode: ScanMode::UnusedOnly,
+            categories: Vec::new(),
+            resume_session_id: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        res,
+        Err(BroomieError::Recovery(
+            RecoveryError::EncryptedVolume { .. }
+        ))
+    ));
+
+    Ok(())
+}

@@ -1,5 +1,7 @@
 use std::cmp::Ordering;
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -121,6 +123,14 @@ impl ResourceMonitor {
         let networks = Networks::new_with_refreshed_list()
             .map_err(|e| MonitorError::Sysinfo(e.to_string()))?;
         let components = Components::new_with_refreshed_list().ok();
+        #[cfg(target_os = "linux")]
+        let gpus = if linux_has_nvidia_drm() {
+            let _ = linux_nvml_max_usage();
+            None
+        } else {
+            Gpus::new_with_refreshed_list().ok()
+        };
+        #[cfg(not(target_os = "linux"))]
         let gpus = Gpus::new_with_refreshed_list().ok();
 
         let baseline_at = Instant::now();
@@ -348,17 +358,214 @@ impl ResourceMonitor {
     }
 
     fn collect_gpu_usage(&self) -> Option<f32> {
-        let gpus = self.gpus.as_ref()?;
         let mut max_usage: Option<f32> = None;
-        for gpu in gpus {
-            if let Some(usage) = gpu.usage()
-                && usage.is_finite()
+        if let Some(gpus) = self.gpus.as_ref() {
+            for gpu in gpus {
+                if let Some(usage) = gpu.usage()
+                    && usage.is_finite()
+                {
+                    max_usage = Some(max_usage.map_or(usage, |prev| prev.max(usage)));
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(nvml_usage) = linux_nvml_max_usage()
+                && nvml_usage.is_finite()
             {
-                max_usage = Some(max_usage.map_or(usage, |prev| prev.max(usage)));
+                max_usage = Some(max_usage.map_or(nvml_usage, |prev| prev.max(nvml_usage)));
+            }
+            if self.gpus.is_none()
+                && let Some(drm_usage) = linux_drm_sysfs_max_usage()
+                && drm_usage.is_finite()
+            {
+                max_usage = Some(max_usage.map_or(drm_usage, |prev| prev.max(drm_usage)));
             }
         }
         max_usage
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_has_nvidia_drm() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        if !bytes.starts_with(b"card") || bytes.contains(&b'-') {
+            continue;
+        }
+        if let Ok(vendor) = std::fs::read_to_string(entry.path().join("device/vendor"))
+            && vendor.trim().eq_ignore_ascii_case("0x10de")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn linux_drm_sysfs_max_usage() -> Option<f32> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    let mut max_usage: Option<f32> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        if !bytes.starts_with(b"card") || bytes.contains(&b'-') {
+            continue;
+        }
+        let busy_path = entry.path().join("device/gpu_busy_percent");
+        if let Ok(raw) = std::fs::read_to_string(busy_path)
+            && let Ok(pct) = raw.trim().parse::<f32>()
+            && pct.is_finite()
+        {
+            max_usage = Some(max_usage.map_or(pct, |prev| prev.max(pct)));
+        }
+    }
+    max_usage
+}
+
+#[cfg(target_os = "linux")]
+mod linux_nvml {
+    use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+    use std::ptr::null_mut;
+
+    use super::{Mutex, OnceLock};
+
+    const RTLD_NOW: c_int = 2;
+    const NVML_SUCCESS: c_int = 0;
+
+    type NvmlDeviceHandle = *mut c_void;
+    type NvmlInitFn = unsafe extern "C" fn() -> c_int;
+    type NvmlDeviceGetCountFn = unsafe extern "C" fn(*mut c_uint) -> c_int;
+    type NvmlDeviceGetHandleByIndexFn =
+        unsafe extern "C" fn(c_uint, *mut NvmlDeviceHandle) -> c_int;
+    type NvmlDeviceGetUtilizationRatesFn =
+        unsafe extern "C" fn(NvmlDeviceHandle, *mut NvmlUtilization) -> c_int;
+
+    #[repr(C)]
+    struct NvmlUtilization {
+        gpu: c_uint,
+        memory: c_uint,
+    }
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    pub(super) struct CachedNvml {
+        _lib_handle: *mut c_void,
+        get_utilization: NvmlDeviceGetUtilizationRatesFn,
+        devices: Vec<NvmlDeviceHandle>,
+    }
+
+    // SAFETY: Access to `CachedNvml` is serialized through `Mutex<CachedNvml>`, and NVML library
+    // and device handles remain valid for the process lifetime inside the `OnceLock`.
+    unsafe impl Send for CachedNvml {}
+    // SAFETY: Access to `CachedNvml` is serialized through `Mutex<CachedNvml>`.
+    unsafe impl Sync for CachedNvml {}
+
+    unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
+        // SAFETY: `handle` is a valid `dlopen` handle and `name` is NUL-terminated.
+        let sym = unsafe { dlsym(handle, name.as_ptr()) };
+        if sym.is_null() {
+            return None;
+        }
+        // SAFETY: Caller guarantees `T` matches the exact C function pointer ABI of `name`.
+        Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&sym) })
+    }
+
+    impl CachedNvml {
+        fn init_once() -> Option<Mutex<Self>> {
+            // SAFETY: Passing a static NUL-terminated library name to `dlopen`.
+            let lib_handle = unsafe { dlopen(c"libnvidia-ml.so.1".as_ptr(), RTLD_NOW) };
+            if lib_handle.is_null() {
+                return None;
+            }
+            // SAFETY: `lib_handle` is a valid open shared object handle from `dlopen`.
+            let loaded = unsafe { Self::load_from_handle(lib_handle) };
+            match loaded {
+                Some(nvml) => Some(Mutex::new(nvml)),
+                None => {
+                    // SAFETY: `lib_handle` was opened above and initialization failed.
+                    unsafe {
+                        dlclose(lib_handle);
+                    }
+                    None
+                }
+            }
+        }
+
+        unsafe fn load_from_handle(lib_handle: *mut c_void) -> Option<Self> {
+            // SAFETY: Symbol names match NVML C ABI signatures in `libnvidia-ml.so.1`.
+            let init: NvmlInitFn = unsafe { load_sym(lib_handle, c"nvmlInit_v2") }?;
+            // SAFETY: Matches `nvmlDeviceGetCount_v2` C ABI.
+            let get_count: NvmlDeviceGetCountFn =
+                unsafe { load_sym(lib_handle, c"nvmlDeviceGetCount_v2") }?;
+            // SAFETY: Matches `nvmlDeviceGetHandleByIndex_v2` C ABI.
+            let get_handle: NvmlDeviceGetHandleByIndexFn =
+                unsafe { load_sym(lib_handle, c"nvmlDeviceGetHandleByIndex_v2") }?;
+            // SAFETY: Matches `nvmlDeviceGetUtilizationRates` C ABI.
+            let get_utilization: NvmlDeviceGetUtilizationRatesFn =
+                unsafe { load_sym(lib_handle, c"nvmlDeviceGetUtilizationRates") }?;
+
+            // SAFETY: `init` takes no arguments and initializes the process NVML context once.
+            if unsafe { init() } != NVML_SUCCESS {
+                return None;
+            }
+            let mut count: c_uint = 0;
+            // SAFETY: `count` points to valid stack storage.
+            if unsafe { get_count(&mut count) } != NVML_SUCCESS || count == 0 {
+                return None;
+            }
+            let mut devices = Vec::with_capacity(count as usize);
+            for idx in 0..count {
+                let mut dev: NvmlDeviceHandle = null_mut();
+                // SAFETY: `dev` points to valid stack storage for device handle output.
+                if unsafe { get_handle(idx, &mut dev) } == NVML_SUCCESS && !dev.is_null() {
+                    devices.push(dev);
+                }
+            }
+            if devices.is_empty() {
+                return None;
+            }
+            Some(Self {
+                _lib_handle: lib_handle,
+                get_utilization,
+                devices,
+            })
+        }
+
+        fn query_max_usage(&self) -> Option<f32> {
+            let mut max_usage: Option<f32> = None;
+            for &dev in &self.devices {
+                let mut util = NvmlUtilization { gpu: 0, memory: 0 };
+                // SAFETY: `dev` is a cached NVML device handle and `util` is valid stack storage.
+                if unsafe { (self.get_utilization)(dev, &mut util) } == NVML_SUCCESS {
+                    let pct = util.gpu as f32;
+                    max_usage = Some(max_usage.map_or(pct, |prev| prev.max(pct)));
+                }
+            }
+            max_usage
+        }
+    }
+
+    pub(super) static LINUX_NVML: OnceLock<Option<Mutex<CachedNvml>>> = OnceLock::new();
+
+    pub(super) fn query_max_usage() -> Option<f32> {
+        let cell = LINUX_NVML.get_or_init(CachedNvml::init_once).as_ref()?;
+        let guard = cell.lock().ok()?;
+        guard.query_max_usage()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_nvml_max_usage() -> Option<f32> {
+    linux_nvml::query_max_usage()
 }
 
 fn is_loopback_iface(name: &str) -> bool {

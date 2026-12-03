@@ -4,14 +4,14 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs::Metadata;
-use std::io::{BufReader, Read};
+use std::fs::{File, Metadata};
+use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use image::ImageReader;
 use image::imageops::FilterType;
+use image::{ImageFormat, ImageReader, Limits};
 use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::mp4::{AudioObjectType, Mp4Codec, Mp4File};
@@ -27,6 +27,13 @@ const AUDIO_DURATION_TOLERANCE_MS: u64 = 2_000;
 const FFMPEG_VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 const FFMPEG_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FFMPEG_FRAME_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_IMAGE_WIDTH: u32 = 32_768;
+const MAX_IMAGE_HEIGHT: u32 = 32_768;
+const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_CONCURRENT_MEDIA_WORKERS: usize = 4;
+const MIN_FRAME_LUMA_RANGE: u8 = 12;
+const MIN_FRAME_H_GRAD_SUM: u32 = 64;
+const MIN_FRAME_V_GRAD_SUM: u32 = 63;
 
 /// Media category for perceptual deduplication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -123,6 +130,8 @@ pub struct CachedMediaHash {
     pub bitrate: Option<u32>,
     /// Cached duration in milliseconds.
     pub duration_ms: Option<u64>,
+    /// Whether the container/codec is lossless (e.g. PNG/FLAC/ALAC).
+    pub is_lossless: bool,
 }
 
 /// Optional persistence layer for perceptual media hashes keyed by `(path, mtime_secs, size_bytes)`.
@@ -135,22 +144,45 @@ pub trait MediaHashCache: Sync {
 
 /// Computes a 64-bit horizontal difference hash (dHash) for `img`.
 ///
-/// Converts `img` to 8-bit grayscale, resizes to `9×8` with [`FilterType::Triangle`],
-/// and sets bit `y * 8 + x` whenever `luma(x, y) > luma(x + 1, y)`.
+/// Resizes `img` directly to `9×8` with [`FilterType::Triangle`], converts the `9×8`
+/// thumbnail to 8-bit grayscale, and sets bit `y * 8 + x` whenever `luma(x, y) > luma(x + 1, y)`.
 pub fn compute_image_dhash(img: &image::DynamicImage) -> u64 {
-    let luma = img.to_luma8();
-    let resized = image::imageops::resize(&luma, 9, 8, FilterType::Triangle);
+    compute_dhash_and_entropy(img).0
+}
+
+fn compute_dhash_and_entropy(img: &image::DynamicImage) -> (u64, bool) {
+    let small = if img.width() == 9 && img.height() == 8 {
+        img.to_luma8()
+    } else {
+        img.resize_exact(9, 8, FilterType::Triangle).to_luma8()
+    };
     let mut hash = 0u64;
+    let mut min_luma = u8::MAX;
+    let mut max_luma = u8::MIN;
+    let mut h_grad_sum = 0u32;
+    let mut v_grad_sum = 0u32;
     for y in 0..8u32 {
-        for x in 0..8u32 {
-            let left = resized.get_pixel(x, y).0[0];
-            let right = resized.get_pixel(x + 1, y).0[0];
-            if left > right {
-                hash |= 1u64 << (y * 8 + x);
+        for x in 0..9u32 {
+            let px = small.get_pixel(x, y).0[0];
+            min_luma = min_luma.min(px);
+            max_luma = max_luma.max(px);
+            if x < 8 {
+                let right = small.get_pixel(x + 1, y).0[0];
+                if px > right {
+                    hash |= 1u64 << (y * 8 + x);
+                }
+                h_grad_sum = h_grad_sum.saturating_add(u32::from(px.abs_diff(right)));
+            }
+            if y < 7 {
+                let down = small.get_pixel(x, y + 1).0[0];
+                v_grad_sum = v_grad_sum.saturating_add(u32::from(px.abs_diff(down)));
             }
         }
     }
-    hash
+    let luma_range = max_luma.saturating_sub(min_luma);
+    let is_informative = luma_range >= MIN_FRAME_LUMA_RANGE
+        && (h_grad_sum >= MIN_FRAME_H_GRAD_SUM || v_grad_sum >= MIN_FRAME_V_GRAD_SUM);
+    (hash, is_informative)
 }
 
 /// Computes the bitwise Hamming distance between two 64-bit perceptual hashes.
@@ -300,15 +332,33 @@ pub fn find_media_duplicates(
         return Err(AnalyzerError::Cancelled);
     }
 
-    let processed: Vec<ProcessedCandidate> = candidates
-        .into_par_iter()
-        .map(|cand| {
-            if cancel.is_cancelled() {
-                return ProcessedCandidate::Skipped { kind: cand.kind };
-            }
-            process_candidate(cand, cache, cancel)
-        })
-        .collect();
+    let worker_count = std::thread::available_parallelism()
+        .map_or(2, |n| n.get().clamp(1, MAX_CONCURRENT_MEDIA_WORKERS));
+    let processed: Vec<ProcessedCandidate> = match rayon::ThreadPoolBuilder::new()
+        .num_threads(worker_count)
+        .build()
+    {
+        Ok(pool) => pool.install(|| {
+            candidates
+                .into_par_iter()
+                .map(|cand| {
+                    if cancel.is_cancelled() {
+                        return ProcessedCandidate::Skipped { kind: cand.kind };
+                    }
+                    process_candidate(cand, cache, cancel)
+                })
+                .collect()
+        }),
+        Err(_) => candidates
+            .into_iter()
+            .map(|cand| {
+                if cancel.is_cancelled() {
+                    return ProcessedCandidate::Skipped { kind: cand.kind };
+                }
+                process_candidate(cand, cache, cancel)
+            })
+            .collect(),
+    };
 
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
@@ -433,14 +483,6 @@ fn process_candidate(
         && let Some(cached) = c.get(&cand.path, cand.mtime_secs, cand.size_bytes)
         && cached.kind == cand.kind
     {
-        let is_lossless = if cand.kind == MediaKind::Audio
-            && !cand.is_lossless
-            && is_mp4_audio_extension(&cand.path)
-        {
-            is_mp4_lossless(&cand.path)
-        } else {
-            cand.is_lossless
-        };
         let item = MediaItem {
             path: cand.path,
             kind: cand.kind,
@@ -449,7 +491,7 @@ fn process_candidate(
             height: cached.height,
             bitrate: cached.bitrate,
             duration_ms: cached.duration_ms,
-            is_lossless,
+            is_lossless: cached.is_lossless || cand.is_lossless,
             dhash: cached.dhash,
             audio_key: cached.audio_key,
             is_recommended_keep: false,
@@ -481,12 +523,13 @@ fn process_candidate(
                     mtime_secs: cand.mtime_secs,
                     size_bytes: cand.size_bytes,
                     kind: MediaKind::Image,
-                    dhash: Some(dhash),
+                    dhash,
                     audio_key: None,
                     width: Some(width),
                     height: Some(height),
                     bitrate: None,
                     duration_ms: None,
+                    is_lossless: cand.is_lossless,
                 };
                 ProcessedCandidate::Image {
                     item: MediaItem {
@@ -498,7 +541,7 @@ fn process_candidate(
                         bitrate: None,
                         duration_ms: None,
                         is_lossless: cand.is_lossless,
-                        dhash: Some(dhash),
+                        dhash,
                         audio_key: None,
                         is_recommended_keep: false,
                     },
@@ -523,6 +566,7 @@ fn process_candidate(
                     height: None,
                     bitrate: meta.bitrate,
                     duration_ms: meta.duration_ms,
+                    is_lossless: meta.is_lossless,
                 };
                 ProcessedCandidate::Audio {
                     item: MediaItem {
@@ -553,24 +597,25 @@ fn process_candidate(
                     mtime_secs: cand.mtime_secs,
                     size_bytes: cand.size_bytes,
                     kind: MediaKind::Video,
-                    dhash: Some(dhash),
+                    dhash,
                     audio_key: None,
-                    width: Some(width),
-                    height: Some(height),
+                    width,
+                    height,
                     bitrate: None,
                     duration_ms: None,
+                    is_lossless: cand.is_lossless,
                 };
                 ProcessedCandidate::Video {
                     item: MediaItem {
                         path: cand.path,
                         kind: MediaKind::Video,
                         size_bytes: cand.size_bytes,
-                        width: Some(width),
-                        height: Some(height),
+                        width,
+                        height,
                         bitrate: None,
                         duration_ms: None,
                         is_lossless: cand.is_lossless,
-                        dhash: Some(dhash),
+                        dhash,
                         audio_key: None,
                         is_recommended_keep: false,
                     },
@@ -585,39 +630,64 @@ fn process_candidate(
     }
 }
 
-fn decode_image_metadata(path: &Path) -> Option<(u32, u32, u64)> {
-    let reader = match ImageReader::open(path) {
-        Ok(r) => r,
+fn strict_image_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_WIDTH);
+    limits.max_image_height = Some(MAX_IMAGE_HEIGHT);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
+    limits
+}
+
+fn decode_image_metadata(path: &Path) -> Option<(u32, u32, Option<u64>)> {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
         Err(err) => {
             tracing::debug!(path = %path.display(), error = %err, "failed to open image");
             return None;
         }
     };
-    let reader = match reader.with_guessed_format() {
+    let mut dim_reader = match ImageReader::new(BufReader::new(&file)).with_guessed_format() {
         Ok(r) => r,
         Err(err) => {
             tracing::debug!(path = %path.display(), error = %err, "failed to guess image format");
             return None;
         }
     };
+    dim_reader.limits(strict_image_limits());
+    let (w, h) = match dim_reader.into_dimensions() {
+        Ok(dims) => dims,
+        Err(err) => {
+            tracing::debug!(path = %path.display(), error = %err, "image rejected by dimension/header check");
+            return None;
+        }
+    };
+    if w == 0 || h == 0 || w > MAX_IMAGE_WIDTH || h > MAX_IMAGE_HEIGHT {
+        tracing::debug!(path = %path.display(), width = w, height = h, "image exceeds safe dimension limits");
+        return None;
+    }
+
+    if let Err(err) = file.rewind() {
+        tracing::debug!(path = %path.display(), error = %err, "failed to rewind image file");
+        return None;
+    }
+    let mut reader = match ImageReader::new(BufReader::new(file)).with_guessed_format() {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::debug!(path = %path.display(), error = %err, "failed to guess image format");
+            return None;
+        }
+    };
+    reader.limits(strict_image_limits());
     match reader.decode() {
         Ok(img) => {
-            let w = img.width();
-            let h = img.height();
-            let dhash = compute_image_dhash(&img);
-            Some((w, h, dhash))
+            let (dhash, is_informative) = compute_dhash_and_entropy(&img);
+            Some((w, h, is_informative.then_some(dhash)))
         }
         Err(err) => {
             tracing::debug!(path = %path.display(), error = %err, "failed to decode image");
             None
         }
     }
-}
-
-fn is_mp4_audio_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("m4a"))
 }
 
 fn is_mp4_lossless(path: &Path) -> bool {
@@ -773,28 +843,127 @@ fn ffmpeg_input_arg(path: &Path) -> OsString {
     }
 }
 
-fn extract_video_frame_dhash(path: &Path, cancel: &CancellationToken) -> Option<(u32, u32, u64)> {
-    let png_bytes = run_ffmpeg_frame(path, "1", cancel)
-        .filter(|bytes| !bytes.is_empty())
-        .or_else(|| run_ffmpeg_frame(path, "0", cancel))?;
+fn probe_video_metadata(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> (Option<u32>, Option<u32>, Option<f64>) {
+    let input_arg = ffmpeg_input_arg(path);
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height:format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=0",
+    ])
+    .arg(input_arg);
 
-    let img = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png).ok()?;
-    let w = img.width();
-    let h = img.height();
-    let dhash = compute_image_dhash(&img);
-    Some((w, h, dhash))
+    let Some((status, stdout)) =
+        run_command_bounded(&mut cmd, FFMPEG_VERSION_TIMEOUT, true, cancel)
+    else {
+        return (None, None, None);
+    };
+    if !status.success() {
+        return (None, None, None);
+    }
+
+    let text = String::from_utf8_lossy(&stdout);
+    let mut width = None;
+    let mut height = None;
+    let mut duration = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("width=") {
+            width = val.parse::<u32>().ok().filter(|&v| v > 0);
+        } else if let Some(val) = trimmed.strip_prefix("height=") {
+            height = val.parse::<u32>().ok().filter(|&v| v > 0);
+        } else if let Some(val) = trimmed.strip_prefix("duration=") {
+            duration = val
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0);
+        }
+    }
+    (width, height, duration)
+}
+
+fn video_probe_timestamps(duration_secs: Option<f64>) -> Vec<String> {
+    if let Some(dur) = duration_secs
+        && dur.is_finite()
+        && dur > 0.5
+    {
+        let mut out = Vec::with_capacity(4);
+        for frac in [0.10_f64, 0.50_f64, 0.80_f64] {
+            let ts = format!("{:.3}", dur * frac);
+            if !out.contains(&ts) {
+                out.push(ts);
+            }
+        }
+        if !out.iter().any(|s| s == "0") {
+            out.push("0".to_string());
+        }
+        return out;
+    }
+    vec![
+        "1".to_string(),
+        "3".to_string(),
+        "5".to_string(),
+        "0".to_string(),
+    ]
+}
+
+fn extract_video_frame_dhash(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Option<(Option<u32>, Option<u32>, Option<u64>)> {
+    let (width, height, duration) = probe_video_metadata(path, cancel);
+    let timestamps = video_probe_timestamps(duration);
+    let mut decoded_any_frame = false;
+
+    for ts in timestamps {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let Some(png_bytes) = run_ffmpeg_frame(path, &ts, cancel) else {
+            continue;
+        };
+        let mut reader = ImageReader::new(std::io::Cursor::new(&png_bytes));
+        reader.set_format(ImageFormat::Png);
+        reader.limits(strict_image_limits());
+        let Ok(img) = reader.decode() else {
+            continue;
+        };
+        decoded_any_frame = true;
+        let (dhash, is_informative) = compute_dhash_and_entropy(&img);
+        if is_informative && dhash != 0 && dhash != u64::MAX {
+            return Some((width, height, Some(dhash)));
+        }
+    }
+
+    decoded_any_frame.then_some((width, height, None))
 }
 
 fn run_ffmpeg_frame(path: &Path, seek_secs: &str, cancel: &CancellationToken) -> Option<Vec<u8>> {
     let input_arg = ffmpeg_input_arg(path);
     let mut cmd = Command::new("ffmpeg");
-    cmd.arg("-v")
-        .arg("error")
-        .arg("-ss")
-        .arg(seek_secs)
-        .arg("-i")
+    cmd.args(["-threads", "1", "-v", "error", "-ss", seek_secs, "-i"])
         .arg(input_arg)
-        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]);
+        .args([
+            "-threads",
+            "1",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=9:8",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ]);
 
     let (status, stdout) = run_command_bounded(&mut cmd, FFMPEG_FRAME_TIMEOUT, true, cancel)?;
     if status.success() && !stdout.is_empty() {
@@ -815,66 +984,202 @@ fn cluster_dhash_items(
         return Ok(Vec::new());
     }
 
-    let hashes: Vec<u64> = items.iter().filter_map(|i| i.dhash).collect();
-    let mut dsu = DisjointSet::new(items.len());
-
-    for (i, &ha) in hashes.iter().enumerate() {
-        if cancel.is_cancelled() {
-            return Err(AnalyzerError::Cancelled);
+    let mut hash_to_node: HashMap<u64, usize> = HashMap::new();
+    let mut unique_hashes: Vec<u64> = Vec::new();
+    let mut items_by_node: Vec<Vec<MediaItem>> = Vec::new();
+    for item in items {
+        let Some(h) = item.dhash else {
+            continue;
+        };
+        if let Some(&node_idx) = hash_to_node.get(&h) {
+            items_by_node[node_idx].push(item);
+        } else {
+            let node_idx = unique_hashes.len();
+            hash_to_node.insert(h, node_idx);
+            unique_hashes.push(h);
+            items_by_node.push(vec![item]);
         }
-        for (offset, &hb) in hashes[(i + 1)..].iter().enumerate() {
-            if hamming_distance(ha, hb) <= max_hamming_distance {
-                dsu.union(i, i + 1 + offset);
+    }
+    drop(hash_to_node);
+
+    let n = unique_hashes.len();
+    let mut dsu = DisjointSet::new(n);
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    if max_hamming_distance == 0 {
+        // Exact matches are already grouped in `items_by_node`.
+    } else if max_hamming_distance <= 3 {
+        // 4x16-bit pigeonhole multi-index hashing: any pair with Hamming <= 3
+        // MUST share at least one 16-bit band.
+        let mut bands: [HashMap<u16, Vec<usize>>; 4] = Default::default();
+        for (idx, &h) in unique_hashes.iter().enumerate() {
+            for (b, map) in bands.iter_mut().enumerate() {
+                let key = ((h >> (b * 16)) & 0xFFFF) as u16;
+                map.entry(key).or_default().push(idx);
             }
         }
-    }
-
-    let mut buckets: HashMap<usize, Vec<MediaItem>> = HashMap::new();
-    for (idx, item) in items.into_iter().enumerate() {
-        let root = dsu.find(idx);
-        buckets.entry(root).or_default().push(item);
-    }
-
-    let mut groups = Vec::new();
-    for (_, mut members) in buckets {
-        if members.len() < 2 {
-            continue;
-        }
-
-        let mut observed_max = 0u32;
-        for i in 0..members.len() {
-            if let Some(ha) = members[i].dhash {
-                for member_j in &members[(i + 1)..] {
-                    if let Some(hb) = member_j.dhash {
-                        observed_max = observed_max.max(hamming_distance(ha, hb));
+        let mut seen_stamp = vec![0usize; n];
+        for (u, &ha) in unique_hashes.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(AnalyzerError::Cancelled);
+            }
+            let stamp = u + 1;
+            for (b, map) in bands.iter().enumerate() {
+                let key = ((ha >> (b * 16)) & 0xFFFF) as u16;
+                if let Some(bucket) = map.get(&key) {
+                    for &v in bucket {
+                        if v <= u || seen_stamp[v] == stamp {
+                            continue;
+                        }
+                        seen_stamp[v] = stamp;
+                        if hamming_distance(ha, unique_hashes[v]) <= max_hamming_distance {
+                            dsu.union(u, v);
+                            adj[u].push(v);
+                            adj[v].push(u);
+                        }
                     }
                 }
             }
         }
-
-        rank_visual_items(&mut members);
-        if let Some(first) = members.first_mut() {
-            first.is_recommended_keep = true;
+    } else {
+        for u in 0..n {
+            if cancel.is_cancelled() {
+                return Err(AnalyzerError::Cancelled);
+            }
+            let ha = unique_hashes[u];
+            for (v_off, &hb) in unique_hashes[(u + 1)..].iter().enumerate() {
+                if hamming_distance(ha, hb) <= max_hamming_distance {
+                    let v = u + 1 + v_off;
+                    dsu.union(u, v);
+                    adj[u].push(v);
+                    adj[v].push(u);
+                }
+            }
         }
-        let wasted_bytes = members[1..]
-            .iter()
-            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
-        let prefix = if kind == MediaKind::Video {
-            "video:dhash"
-        } else {
-            "dhash"
-        };
-        let rep_hash = members[0].dhash.unwrap_or(0);
-        groups.push(MediaDuplicateGroup {
-            kind,
-            group_key: format!("{prefix}:{rep_hash:016x}"),
-            max_hamming_distance: observed_max,
-            items: members,
-            wasted_bytes,
+    }
+
+    let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
+    for idx in 0..n {
+        let root = dsu.find(idx);
+        components.entry(root).or_default().push(idx);
+    }
+
+    let mut assigned = vec![false; n];
+    let mut groups = Vec::new();
+    for (_, mut comp) in components {
+        if cancel.is_cancelled() {
+            return Err(AnalyzerError::Cancelled);
+        }
+        if comp.len() == 1 {
+            let node = comp[0];
+            let members = std::mem::take(&mut items_by_node[node]);
+            if members.len() >= 2 {
+                groups.push(finalize_dhash_group(kind, members, 0));
+            }
+            continue;
+        }
+
+        let comp_len = comp.len();
+        let is_clique = comp.iter().all(|&u| adj[u].len() + 1 == comp_len);
+        if is_clique {
+            let mut observed_max = 0u32;
+            for (i, &u) in comp.iter().enumerate() {
+                for &v in &comp[(i + 1)..] {
+                    observed_max =
+                        observed_max.max(hamming_distance(unique_hashes[u], unique_hashes[v]));
+                }
+            }
+            let mut members = Vec::new();
+            for u in comp {
+                members.append(&mut items_by_node[u]);
+            }
+            if members.len() >= 2 {
+                groups.push(finalize_dhash_group(kind, members, observed_max));
+            }
+            continue;
+        }
+
+        // Medoid-seeded complete-linkage: prevents `A~B~...~Z` single-linkage chaining
+        // by verifying every candidate against all existing cluster members.
+        comp.sort_by(|&a, &b| {
+            adj[b]
+                .len()
+                .cmp(&adj[a].len())
+                .then_with(|| items_by_node[b].len().cmp(&items_by_node[a].len()))
+                .then_with(|| unique_hashes[a].cmp(&unique_hashes[b]))
         });
+
+        for &seed in &comp {
+            if assigned[seed] {
+                continue;
+            }
+            assigned[seed] = true;
+            let mut cluster_nodes = vec![seed];
+            let mut neighbors: Vec<usize> = adj[seed]
+                .iter()
+                .copied()
+                .filter(|&v| !assigned[v])
+                .collect();
+            neighbors.sort_by(|&a, &b| {
+                hamming_distance(unique_hashes[seed], unique_hashes[a])
+                    .cmp(&hamming_distance(unique_hashes[seed], unique_hashes[b]))
+                    .then_with(|| unique_hashes[a].cmp(&unique_hashes[b]))
+            });
+
+            for cand in neighbors {
+                if cluster_nodes.iter().all(|&m| {
+                    hamming_distance(unique_hashes[m], unique_hashes[cand]) <= max_hamming_distance
+                }) {
+                    assigned[cand] = true;
+                    cluster_nodes.push(cand);
+                }
+            }
+
+            let mut observed_max = 0u32;
+            for (i, &u) in cluster_nodes.iter().enumerate() {
+                for &v in &cluster_nodes[(i + 1)..] {
+                    observed_max =
+                        observed_max.max(hamming_distance(unique_hashes[u], unique_hashes[v]));
+                }
+            }
+            let mut members = Vec::new();
+            for u in cluster_nodes {
+                members.append(&mut items_by_node[u]);
+            }
+            if members.len() >= 2 {
+                groups.push(finalize_dhash_group(kind, members, observed_max));
+            }
+        }
     }
 
     Ok(groups)
+}
+
+fn finalize_dhash_group(
+    kind: MediaKind,
+    mut members: Vec<MediaItem>,
+    observed_max: u32,
+) -> MediaDuplicateGroup {
+    rank_visual_items(&mut members);
+    if let Some(first) = members.first_mut() {
+        first.is_recommended_keep = true;
+    }
+    let wasted_bytes = members[1..]
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+    let prefix = if kind == MediaKind::Video {
+        "video:dhash"
+    } else {
+        "dhash"
+    };
+    let rep_hash = members[0].dhash.unwrap_or(0);
+    MediaDuplicateGroup {
+        kind,
+        group_key: format!("{prefix}:{rep_hash:016x}"),
+        max_hamming_distance: observed_max,
+        items: members,
+        wasted_bytes,
+    }
 }
 
 fn cluster_audio_items(
@@ -883,13 +1188,15 @@ fn cluster_audio_items(
 ) -> Result<Vec<MediaDuplicateGroup>, AnalyzerError> {
     let mut by_key: BTreeMap<String, Vec<MediaItem>> = BTreeMap::new();
     for item in items {
-        if let Some(ref key) = item.audio_key {
+        if item.duration_ms.is_some()
+            && let Some(ref key) = item.audio_key
+        {
             by_key.entry(key.clone()).or_default().push(item);
         }
     }
 
     let mut groups = Vec::new();
-    for (key, bucket) in by_key {
+    for (key, mut bucket) in by_key {
         if cancel.is_cancelled() {
             return Err(AnalyzerError::Cancelled);
         }
@@ -897,25 +1204,52 @@ fn cluster_audio_items(
             continue;
         }
 
-        let mut dsu = DisjointSet::new(bucket.len());
-        for i in 0..bucket.len() {
-            for j in (i + 1)..bucket.len() {
-                if audio_durations_match(bucket[i].duration_ms, bucket[j].duration_ms) {
-                    dsu.union(i, j);
+        bucket.sort_by(|a, b| {
+            a.duration_ms
+                .cmp(&b.duration_ms)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+
+        while bucket.len() >= 2 {
+            let mut best_start = 0usize;
+            let mut best_end = 0usize;
+            let mut best_span = u64::MAX;
+            let mut end = 0usize;
+
+            for start in 0..bucket.len() {
+                let Some(start_dur) = bucket[start].duration_ms else {
+                    continue;
+                };
+                if end < start {
+                    end = start;
+                }
+                while end < bucket.len()
+                    && bucket[end]
+                        .duration_ms
+                        .is_some_and(|d| d.saturating_sub(start_dur) <= AUDIO_DURATION_TOLERANCE_MS)
+                {
+                    end += 1;
+                }
+                let count = end - start;
+                if count >= 2 {
+                    let span = bucket[end - 1]
+                        .duration_ms
+                        .unwrap_or(start_dur)
+                        .saturating_sub(start_dur);
+                    let best_count = best_end.saturating_sub(best_start);
+                    if count > best_count || (count == best_count && span < best_span) {
+                        best_start = start;
+                        best_end = end;
+                        best_span = span;
+                    }
                 }
             }
-        }
 
-        let mut clusters: HashMap<usize, Vec<MediaItem>> = HashMap::new();
-        for (idx, item) in bucket.into_iter().enumerate() {
-            let root = dsu.find(idx);
-            clusters.entry(root).or_default().push(item);
-        }
-
-        for (_, mut members) in clusters {
-            if members.len() < 2 {
-                continue;
+            if best_end.saturating_sub(best_start) < 2 {
+                break;
             }
+
+            let mut members: Vec<MediaItem> = bucket.drain(best_start..best_end).collect();
             rank_audio_items(&mut members);
             if let Some(first) = members.first_mut() {
                 first.is_recommended_keep = true;
@@ -934,14 +1268,6 @@ fn cluster_audio_items(
     }
 
     Ok(groups)
-}
-
-fn audio_durations_match(a: Option<u64>, b: Option<u64>) -> bool {
-    match (a, b) {
-        (Some(da), Some(db)) => da.abs_diff(db) <= AUDIO_DURATION_TOLERANCE_MS,
-        (None, None) => true,
-        _ => false,
-    }
 }
 
 fn rank_visual_items(items: &mut [MediaItem]) {
@@ -1169,5 +1495,157 @@ mod tests {
         );
         assert_eq!(alac_meta.bitrate, Some(900));
         assert_eq!(alac_meta.duration_ms, Some(2000));
+    }
+
+    #[test]
+    fn cluster_dhash_multi_index_and_anti_single_linkage() {
+        let cancel = CancellationToken::new();
+        let mk_img = |name: &str, dhash: u64| MediaItem {
+            path: PathBuf::from(name),
+            kind: MediaKind::Image,
+            size_bytes: 1000,
+            width: Some(100),
+            height: Some(100),
+            bitrate: None,
+            duration_ms: None,
+            is_lossless: false,
+            dhash: Some(dhash),
+            audio_key: None,
+            is_recommended_keep: false,
+        };
+
+        // 1. Multi-index hashing (max_hamming = 3): 1 bit flipped in 3 different 16-bit bands
+        //    leaves band 3 identical -> MUST match.
+        let base = 0x1234_5678_9ABC_DEF0u64;
+        let near = base ^ (1u64 << 1) ^ (1u64 << 18) ^ (1u64 << 35);
+        let mih_groups = cluster_dhash_items(
+            vec![mk_img("a.png", base), mk_img("b.png", near)],
+            MediaKind::Image,
+            3,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(mih_groups.len(), 1);
+        assert_eq!(mih_groups[0].max_hamming_distance, 3);
+
+        // 2. Anti-single-linkage chain: A ~ B ~ C ~ D where consecutive Hamming == 2,
+        //    but dist(A, C) == 4 and dist(A, D) == 6. No group may exceed diameter 2!
+        let h_a = 0b0000_0000u64;
+        let h_b = 0b0000_0011u64;
+        let h_c = 0b0000_1111u64;
+        let h_d = 0b0011_1111u64;
+        let chain_groups = cluster_dhash_items(
+            vec![
+                mk_img("a.png", h_a),
+                mk_img("b.png", h_b),
+                mk_img("c.png", h_c),
+                mk_img("d.png", h_d),
+            ],
+            MediaKind::Image,
+            2,
+            &cancel,
+        )
+        .unwrap();
+        assert!(!chain_groups.is_empty());
+        for g in &chain_groups {
+            assert!(
+                g.max_hamming_distance <= 2,
+                "single-linkage chaining violated diameter bound: {g:?}"
+            );
+            for i in 0..g.items.len() {
+                for j in (i + 1)..g.items.len() {
+                    assert!(
+                        hamming_distance(g.items[i].dhash.unwrap(), g.items[j].dhash.unwrap()) <= 2
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cluster_audio_anti_chaining_and_never_matches_none_durations() {
+        let cancel = CancellationToken::new();
+        let mk_audio = |name: &str, dur: Option<u64>| MediaItem {
+            path: PathBuf::from(name),
+            kind: MediaKind::Audio,
+            size_bytes: 5000,
+            width: None,
+            height: None,
+            bitrate: Some(320),
+            duration_ms: dur,
+            is_lossless: false,
+            dhash: None,
+            audio_key: Some("artist|song".to_string()),
+            is_recommended_keep: false,
+        };
+
+        // None durations must NEVER match each other.
+        let none_groups = cluster_audio_items(
+            vec![mk_audio("n1.mp3", None), mk_audio("n2.mp3", None)],
+            &cancel,
+        )
+        .unwrap();
+        assert!(none_groups.is_empty());
+
+        // Chained durations 10s, 11.8s, 13.6s, 15.4s must NOT collapse into one group.
+        let chained = cluster_audio_items(
+            vec![
+                mk_audio("t1.mp3", Some(10_000)),
+                mk_audio("t2.mp3", Some(11_800)),
+                mk_audio("t3.mp3", Some(13_600)),
+                mk_audio("t4.mp3", Some(15_400)),
+            ],
+            &cancel,
+        )
+        .unwrap();
+        for g in &chained {
+            let min_d = g.items.iter().filter_map(|i| i.duration_ms).min().unwrap();
+            let max_d = g.items.iter().filter_map(|i| i.duration_ms).max().unwrap();
+            assert!(max_d - min_d <= AUDIO_DURATION_TOLERANCE_MS);
+        }
+    }
+
+    #[test]
+    fn rejects_uniform_black_images_and_oversized_dimensions() {
+        let tmp = tempdir().unwrap();
+
+        // Two solid black PNG files and two solid white PNG files must NOT cluster as duplicates.
+        let black = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            32,
+            32,
+            image::Rgb([0, 0, 0]),
+        ));
+        let white = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            32,
+            32,
+            image::Rgb([255, 255, 255]),
+        ));
+        black.save(tmp.path().join("black1.png")).unwrap();
+        black.save(tmp.path().join("black2.png")).unwrap();
+        white.save(tmp.path().join("white1.png")).unwrap();
+        white.save(tmp.path().join("white2.png")).unwrap();
+
+        // Oversized PNG IHDR (40_000 x 40_000 > 32_768) must be rejected cleanly before decode.
+        let mut big_ihdr = Vec::new();
+        big_ihdr.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr_data = Vec::new();
+        ihdr_data.extend_from_slice(&40_000u32.to_be_bytes());
+        ihdr_data.extend_from_slice(&40_000u32.to_be_bytes());
+        ihdr_data.extend_from_slice(&[8, 2, 0, 0, 0]);
+        big_ihdr.extend_from_slice(&(ihdr_data.len() as u32).to_be_bytes());
+        big_ihdr.extend_from_slice(b"IHDR");
+        big_ihdr.extend_from_slice(&ihdr_data);
+        big_ihdr.extend_from_slice(&0u32.to_be_bytes());
+        let big_path = tmp.path().join("huge_header.png");
+        std::fs::write(&big_path, &big_ihdr).unwrap();
+        assert!(decode_image_metadata(&big_path).is_none());
+
+        let cancel = CancellationToken::new();
+        let report = find_media_duplicates(tmp.path(), 6, false, None, &cancel).unwrap();
+        assert!(
+            report.groups.is_empty(),
+            "uniform/black images must never collapse into duplicate groups: {:?}",
+            report.groups
+        );
     }
 }

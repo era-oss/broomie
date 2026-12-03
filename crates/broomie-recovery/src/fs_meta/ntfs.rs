@@ -11,7 +11,7 @@ use crate::fs_meta::dir_tree::{DirNodeInput, resolve_parent_paths};
 use crate::fs_meta::{
     FreeExtentMap, FsMetadataScan, MAX_BITMAP_BYTES, MAX_RESIDENT_CACHE_BYTES, classify_filename,
 };
-use crate::io_engine::ReadAt;
+use crate::io_engine::{ReadAt, ResilientReader};
 use crate::model::{
     Extent, Recoverability, RecoveryCandidate, RecoveryError, RecoveryTier, RecoveryTimestamps,
     ValidationLevel,
@@ -21,6 +21,7 @@ use crate::trash_undo::filetime_to_utc;
 
 const MAX_RUNS_PER_FILE: usize = 4096;
 const MAX_MFT_RECORDS: u64 = 2_000_000;
+const MFT_READ_CHUNK_BYTES: usize = 1024 * 1024;
 const NTFS_ROOT_FRN: u64 = 5;
 
 #[derive(Debug, Clone)]
@@ -138,58 +139,92 @@ pub fn scan_ntfs(
 
     let mut raw_deleted: Vec<ParsedNtfsRecord> = Vec::new();
     let mut resident_budget_used = 0usize;
-    let mut rec_buf = vec![0u8; mft_record_size];
+    let mut resilient = ResilientReader::new(reader, u32::from(bytes_per_sector))?;
+    let chunk_cap = (MFT_READ_CHUNK_BYTES / mft_record_size).max(1) * mft_record_size;
+    let mut chunk_buf = vec![0u8; chunk_cap];
     let mut record_index = 0u64;
 
     'outer: for mft_ext in &mft_extents {
+        if mft_ext.is_sparse() {
+            record_index = record_index.saturating_add(mft_ext.length / (mft_record_size as u64));
+            if record_index >= MAX_MFT_RECORDS {
+                break;
+            }
+            continue;
+        }
         let mut off = mft_ext.offset;
         let end = mft_ext.offset.saturating_add(mft_ext.length);
         while off.saturating_add(mft_record_size as u64) <= end {
             if cancel.is_cancelled() || record_index >= MAX_MFT_RECORDS {
                 break 'outer;
             }
-            let got = reader.read_exact_or_eof(off, &mut rec_buf)?;
-            if got < mft_record_size {
+            let rem_bytes = (MAX_MFT_RECORDS - record_index).saturating_mul(mft_record_size as u64);
+            let ext_rem_aligned =
+                ((end - off) / (mft_record_size as u64)).saturating_mul(mft_record_size as u64);
+            let step = usize::try_from(ext_rem_aligned.min(rem_bytes).min(chunk_cap as u64))
+                .unwrap_or(chunk_cap);
+            if step < mft_record_size {
+                break;
+            }
+
+            let (got, _had_bad) = resilient.read_span(off, &mut chunk_buf[..step], end)?;
+            let usable = (got / mft_record_size) * mft_record_size;
+            if usable == 0 {
                 break 'outer;
             }
 
-            let allow_resident =
-                include_resident_data && resident_budget_used < MAX_RESIDENT_CACHE_BYTES;
-            if let Ok(Some(mut parsed)) =
-                parse_mft_record(&mut rec_buf, record_index, cluster_size, allow_resident)
-            {
-                if let Some(ref data) = parsed.resident_data {
-                    if resident_budget_used + data.len() > MAX_RESIDENT_CACHE_BYTES {
-                        parsed.resident_data = None;
-                    } else {
-                        resident_budget_used += data.len();
-                    }
+            for rec_slice in chunk_buf[..usable].chunks_exact_mut(mft_record_size) {
+                if cancel.is_cancelled() || record_index >= MAX_MFT_RECORDS {
+                    break 'outer;
                 }
+                let allow_resident =
+                    include_resident_data && resident_budget_used < MAX_RESIDENT_CACHE_BYTES;
+                if let Ok(Some(mut parsed)) =
+                    parse_mft_record(rec_slice, record_index, cluster_size, allow_resident)
+                {
+                    if let Some(ref data) = parsed.resident_data {
+                        if resident_budget_used + data.len() > MAX_RESIDENT_CACHE_BYTES {
+                            parsed.resident_data = None;
+                        } else {
+                            resident_budget_used += data.len();
+                        }
+                    }
 
-                if parsed.is_dir
-                    && let Some(ref name) = parsed.name
-                {
-                    let parent = parsed.parent_frn.unwrap_or(NTFS_ROOT_FRN);
-                    if parsed.frn != NTFS_ROOT_FRN {
-                        dir_nodes.push(DirNodeInput {
-                            id: parsed.frn,
-                            parent_id: parent,
-                            name: name.clone(),
-                            is_root: false,
-                        });
+                    if parsed.is_dir
+                        && let Some(ref name) = parsed.name
+                    {
+                        let parent = parsed.parent_frn.unwrap_or(NTFS_ROOT_FRN);
+                        if parsed.frn != NTFS_ROOT_FRN {
+                            dir_nodes.push(DirNodeInput {
+                                id: parsed.frn,
+                                parent_id: parent,
+                                name: name.clone(),
+                                is_root: false,
+                            });
+                        }
+                    } else if !parsed.is_in_use
+                        && !parsed.is_dir
+                        && (parsed.data_size > 0
+                            || parsed.resident_data.as_ref().is_some_and(|d| !d.is_empty()))
+                    {
+                        raw_deleted.push(parsed);
                     }
-                } else if !parsed.is_in_use
-                    && !parsed.is_dir
-                    && (parsed.data_size > 0
-                        || parsed.resident_data.as_ref().is_some_and(|d| !d.is_empty()))
-                {
-                    raw_deleted.push(parsed);
                 }
+                record_index += 1;
             }
 
-            record_index += 1;
-            off = off.saturating_add(mft_record_size as u64);
+            off = off.saturating_add(usable as u64);
+            if got < step {
+                break 'outer;
+            }
         }
+    }
+
+    if resilient.bad_range_count() > 0 {
+        warnings.push(format!(
+            "NTFS $MFT encountered {} unreadable sector range(s); damaged records were skipped.",
+            resilient.bad_range_count()
+        ));
     }
 
     let dir_paths = resolve_parent_paths(&dir_nodes);

@@ -12,7 +12,7 @@ use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 use crate::carver::formats::{FormatId, FormatSpec, signature_bucket};
-use crate::carver::validation::{CandidateEnd, validate_candidate};
+use crate::carver::validation::{CandidateEnd, ValidationScratch, validate_candidate_in_window};
 use crate::drives::check_destination;
 use crate::fs_meta::{FreeExtentMap, compute_recoverability};
 use crate::io_engine::{ReadAt, ResilientReader, stream_extents_to_writer};
@@ -94,15 +94,19 @@ where
     let mut seen_starts = existing_offsets.clone();
     let mut bytes_scanned = 0u64;
     let mut buf = vec![0u8; CARVE_WINDOW_BYTES];
+    let mut val_scratch = ValidationScratch::default();
     let mut cancelled = false;
+    let mut reached_cap = false;
 
     for area in ranges {
         if cancel.is_cancelled() {
             cancelled = true;
             break;
         }
-        if let Some(cap) = config.max_candidates
-            && candidates.len() >= cap
+        if reached_cap
+            || config
+                .max_candidates
+                .is_some_and(|cap| candidates.len() >= cap)
         {
             break;
         }
@@ -116,9 +120,11 @@ where
                 cancelled = true;
                 break;
             }
-            if let Some(cap) = config.max_candidates
-                && candidates.len() >= cap
+            if config
+                .max_candidates
+                .is_some_and(|cap| candidates.len() >= cap)
             {
+                reached_cap = true;
                 break;
             }
 
@@ -132,6 +138,10 @@ where
             let window = &buf[..read_n];
             let mut idx = 0usize;
             while idx < read_n {
+                if (idx & 4095) == 0 && cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
                 let abs_pos = cursor.saturating_add(idx as u64);
                 if abs_pos < jump_to {
                     idx = usize::try_from((jump_to - cursor).min(read_n as u64)).unwrap_or(read_n);
@@ -149,10 +159,10 @@ where
                     if idx < hit.start_backtrack {
                         continue;
                     }
-                    let cand_start = abs_pos - (hit.start_backtrack as u64);
                     if !quick_magic_match(hit.format, window, idx, hit.start_backtrack) {
                         continue;
                     }
+                    let cand_start = abs_pos - (hit.start_backtrack as u64);
                     if seen_starts.contains(&cand_start) {
                         continue;
                     }
@@ -161,13 +171,21 @@ where
                         continue;
                     }
 
-                    let outcome = validate_candidate(
+                    let start_in_win = idx - hit.start_backtrack;
+                    let outcome = validate_candidate_in_window(
                         reader,
                         hit.format,
                         cand_start,
                         area_end,
                         max_file_size.min(spec.max_size),
+                        &window[start_in_win..],
+                        &mut val_scratch,
+                        cancel,
                     );
+                    if cancel.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
                     if !config.categories.contains(outcome.category) {
                         continue;
                     }
@@ -213,8 +231,19 @@ where
                     }
                 }
 
+                if cancelled {
+                    break;
+                }
+
                 if let Some(end_off) = matched_end {
                     jump_to = end_off;
+                    if config
+                        .max_candidates
+                        .is_some_and(|cap| candidates.len() >= cap)
+                    {
+                        reached_cap = true;
+                        break;
+                    }
                     idx = usize::try_from((end_off.saturating_sub(cursor)).min(read_n as u64))
                         .unwrap_or(read_n);
                 } else {
@@ -222,7 +251,16 @@ where
                 }
             }
 
-            let advance = if cursor.saturating_add(read_n as u64) >= area_end {
+            if cancelled || reached_cap {
+                bytes_scanned = bytes_scanned.saturating_add(idx as u64);
+                break;
+            }
+
+            let window_end = cursor.saturating_add(read_n as u64);
+            let advance = if jump_to > window_end {
+                let next_cursor = jump_to.min(area_end);
+                next_cursor.saturating_sub(cursor)
+            } else if window_end >= area_end {
                 read_n as u64
             } else {
                 (read_n.saturating_sub(CARVE_OVERLAP_BYTES)).max(1) as u64
@@ -235,7 +273,7 @@ where
                 bytes_scanned,
                 total_bytes: target_total_bytes,
                 candidates_found: candidates.len(),
-                bad_sector_ranges: resilient.bad_extents().len(),
+                bad_sector_ranges: resilient.bad_range_count(),
             });
         }
     }

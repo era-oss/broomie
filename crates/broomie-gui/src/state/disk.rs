@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use broomie_core::analyzer::{
     DiskTreeNode, LargeFileEntry, MediaKind, TreemapRect, compute_squarified_treemap,
@@ -12,6 +14,45 @@ use broomie_core::{
 
 use super::GuiState;
 use super::modals::GuiCleanAction;
+
+type TreemapCacheKey = (PathBuf, usize, u64, u32, u32, usize);
+
+#[derive(Debug, Clone)]
+struct CachedTreemap {
+    key: TreemapCacheKey,
+    rects: Vec<TreemapRect>,
+}
+
+/// Thread-safe memoization cache for squarified treemap layout rectangles.
+#[derive(Debug, Default)]
+pub struct TreemapCache {
+    inner: Mutex<Option<CachedTreemap>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl Clone for TreemapCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl TreemapCache {
+    /// Clears any memoized treemap layout rectangles.
+    pub fn invalidate(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Returns `(hits, misses)` counters for treemap memoization diagnostics/tests.
+    pub fn stats(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
+    }
+}
 
 /// Preset minimum file size thresholds (in MiB) offered in the Disk & Large Files view.
 pub const GUI_LARGE_FILE_THRESHOLDS_MB: [u64; 4] = [50, 100, 500, 1024];
@@ -166,7 +207,8 @@ impl GuiState {
         self.disk_breadcrumb.truncate(depth);
     }
 
-    /// Computes squarified treemap layout rectangles for the active drilled [`DiskTreeNode`].
+    /// Computes squarified treemap layout rectangles for the active drilled [`DiskTreeNode`],
+    /// memoized on `(active_node_path, child_count, total_bytes, width_px, height_px, max_items)`.
     ///
     /// Returns an empty `Vec` when no disk tree has been scanned yet.
     pub fn disk_treemap_rects(
@@ -175,9 +217,38 @@ impl GuiState {
         height: f32,
         max_items: usize,
     ) -> Vec<TreemapRect> {
-        self.active_disk_node()
-            .map(|tree| compute_squarified_treemap(tree, width, height, max_items))
-            .unwrap_or_default()
+        let Some(tree) = self.active_disk_node() else {
+            return Vec::new();
+        };
+        let key: TreemapCacheKey = (
+            tree.path.clone(),
+            tree.children.len(),
+            tree.size_bytes,
+            width.to_bits(),
+            height.to_bits(),
+            max_items,
+        );
+        if let Ok(guard) = self.treemap_cache.inner.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.key == key
+        {
+            self.treemap_cache.hits.fetch_add(1, Ordering::Relaxed);
+            return cached.rects.clone();
+        }
+        self.treemap_cache.misses.fetch_add(1, Ordering::Relaxed);
+        let rects = compute_squarified_treemap(tree, width, height, max_items);
+        if let Ok(mut guard) = self.treemap_cache.inner.lock() {
+            *guard = Some(CachedTreemap {
+                key,
+                rects: rects.clone(),
+            });
+        }
+        rects
+    }
+
+    /// Returns `(hits, misses)` for squarified treemap layout memoization.
+    pub fn treemap_cache_stats(&self) -> (u64, u64) {
+        self.treemap_cache.stats()
     }
 
     /// Toggles selection of an exact BLAKE3 duplicate path while enforcing >=1 unselected copy per group.

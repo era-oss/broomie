@@ -55,6 +55,21 @@ pub use recovery::{
 pub use tools::{AppsSubView, OptimizeSubView, RemnantConfidenceFilter};
 
 const MAX_ACTIVE_TOASTS: usize = 6;
+/// Maximum rows rendered per page in large GUI lists before pagination controls appear.
+pub const GUI_LIST_PAGE_SIZE: usize = 50;
+
+/// Identifiers for paginated large lists across GUI views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GuiListKind {
+    Cleaner,
+    DevCaches,
+    AppsInstalled,
+    AppsOrphans,
+    AppsOutdated,
+    AppsStartup,
+    Logs,
+    Agents,
+}
 
 /// Five sidebar navigation groups organizing the 13 GUI sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -286,6 +301,8 @@ pub struct GuiState {
 
     // Coding Agents
     pub agents: Option<AgentTreeSnapshot>,
+    pub cached_flattened_agents: Vec<FlatAgentRow>,
+    pub cached_filtered_agent_indices: Vec<usize>,
     pub last_reap: Option<ReapReport>,
     pub agents_anomalies_only: bool,
     pub selected_agent_pid: Option<u32>,
@@ -296,6 +313,7 @@ pub struct GuiState {
     pub disk_breadcrumb: Vec<String>,
     pub treemap_hovered_path: Option<PathBuf>,
     pub disk_tree: Option<DiskTreeNode>,
+    pub treemap_cache: disk::TreemapCache,
     pub large_files: Vec<LargeFileEntry>,
     pub hidden_space_insights: Vec<HiddenSpaceInsight>,
     pub large_min_size_mb: u64,
@@ -384,6 +402,7 @@ pub struct GuiState {
     pub status_message: String,
     pub busy: bool,
     pub active_slot_count: usize,
+    pub list_pages: BTreeMap<GuiListKind, usize>,
 
     // Stateful rune-kit widget models (only compiled when `rune-ui` feature is enabled)
     #[cfg(feature = "rune-ui")]
@@ -443,6 +462,8 @@ impl GuiState {
             monitor_live: true,
             process_sort: ProcessSort::Cpu,
             agents: None,
+            cached_flattened_agents: Vec::new(),
+            cached_filtered_agent_indices: Vec::new(),
             last_reap: None,
             agents_anomalies_only: false,
             selected_agent_pid: None,
@@ -451,6 +472,7 @@ impl GuiState {
             disk_breadcrumb: Vec::new(),
             treemap_hovered_path: None,
             disk_tree: None,
+            treemap_cache: disk::TreemapCache::default(),
             large_files: Vec::new(),
             hidden_space_insights: Vec::new(),
             large_min_size_mb: 50,
@@ -525,6 +547,7 @@ impl GuiState {
             status_message: "Ready".to_string(),
             busy: false,
             active_slot_count: 0,
+            list_pages: BTreeMap::new(),
             #[cfg(feature = "rune-ui")]
             widgets: crate::widgets::GuiWidgets::default(),
         }
@@ -642,9 +665,8 @@ impl GuiState {
                     "Agents: {} total ({} active, {anomalies} anomalies)",
                     snapshot.total_agents, snapshot.active_count
                 );
-                #[cfg(feature = "rune-ui")]
-                self.widgets.sync_agents_tree(&snapshot);
                 self.agents = Some(snapshot);
+                self.rebuild_agent_cache();
                 self.busy = false;
             }
             CoreEvent::AgentsReaped(report) => {
@@ -748,6 +770,7 @@ impl GuiState {
                 self.disk_root = tree.path.clone();
                 self.disk_breadcrumb.clear();
                 self.treemap_hovered_path = None;
+                self.treemap_cache.invalidate();
                 #[cfg(feature = "rune-ui")]
                 self.widgets.sync_disk_tree(&tree);
                 self.disk_tree = Some(tree);
@@ -1416,30 +1439,22 @@ impl GuiState {
                 candidate,
             } => {
                 self.recovery.active_session_id = Some(session_id);
-                if let Some(existing) = self
-                    .recovery
-                    .candidates
-                    .iter_mut()
-                    .find(|c| c.id == candidate.id)
-                {
-                    *existing = candidate;
-                } else {
-                    self.recovery.candidates.push(candidate);
-                }
+                self.recovery.upsert_candidate(candidate);
             }
             CoreEvent::RecoveryScanCompleted {
                 session_id,
-                summary,
+                mut summary,
                 virtual_tree,
             } => {
                 self.recovery.scanning = false;
                 self.recovery.active_session_id = Some(session_id);
                 if !summary.candidates.is_empty() {
-                    self.recovery.candidates = summary.candidates.clone();
+                    self.recovery
+                        .set_candidates(std::mem::take(&mut summary.candidates));
                 }
                 self.recovery.virtual_tree = virtual_tree;
                 if let Some(focused) = self.recovery.focused_candidate_id
-                    && !self.recovery.candidates.iter().any(|c| c.id == focused)
+                    && !self.recovery.candidate_index.contains_key(&focused)
                 {
                     self.recovery.focused_candidate_id = None;
                     self.recovery.preview = None;
@@ -1546,7 +1561,7 @@ impl GuiState {
                     self.recovery.sector_hex_offset = 0;
                     self.recovery.sector_hex_bytes.clear();
                 }
-                self.recovery.candidates = candidates;
+                self.recovery.set_candidates(candidates);
                 self.recovery.virtual_tree = virtual_tree;
                 #[cfg(feature = "rune-ui")]
                 {
@@ -1576,7 +1591,7 @@ impl GuiState {
                     self.recovery.sessions.retain(|s| s.id != session_id);
                     if self.recovery.active_session_id.as_deref() == Some(session_id.as_str()) {
                         self.recovery.active_session_id = None;
-                        self.recovery.candidates.clear();
+                        self.recovery.clear_candidates();
                         self.recovery.virtual_tree.clear();
                         #[cfg(feature = "rune-ui")]
                         {
@@ -1615,6 +1630,40 @@ impl GuiState {
                 self.status_message = format!("Error: {msg}");
                 self.busy = false;
             }
+        }
+    }
+
+    /// Returns `(page, total_pages, start_idx, end_idx)` clamped to `total_items`.
+    pub fn list_page_window(
+        &self,
+        kind: GuiListKind,
+        total_items: usize,
+        page_size: usize,
+    ) -> (usize, usize, usize, usize) {
+        if total_items == 0 || page_size == 0 {
+            return (0, 1, 0, 0);
+        }
+        let total_pages = total_items.div_ceil(page_size);
+        let raw = self.list_pages.get(&kind).copied().unwrap_or(0);
+        let page = raw.min(total_pages.saturating_sub(1));
+        let start = page * page_size;
+        let end = (start + page_size).min(total_items);
+        (page, total_pages, start, end)
+    }
+
+    /// Resets the pagination cursor for `kind` back to page 0.
+    pub fn reset_list_page(&mut self, kind: GuiListKind) {
+        self.list_pages.remove(&kind);
+    }
+
+    /// Applies a coalesced batch of streamed recovery candidates in `O(1)` per item.
+    pub fn apply_recovery_candidate_batch(
+        &mut self,
+        batch: Vec<(String, broomie_core::recovery::RecoveryCandidate)>,
+    ) {
+        for (session_id, candidate) in batch {
+            self.recovery.active_session_id = Some(session_id);
+            self.recovery.upsert_candidate(candidate);
         }
     }
 

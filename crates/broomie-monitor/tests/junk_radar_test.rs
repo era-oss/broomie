@@ -289,3 +289,55 @@ fn radar_timer_escapes_systemd_and_rejects_invalid_paths() {
     let win_st = install_radar_timer(5000, &profile, &paths, &pct_exe, &runner).unwrap();
     assert_eq!(win_st.interval_minutes, Some(1439));
 }
+
+#[test]
+fn snapshotter_omits_capped_dirs_and_respects_exclusions_without_symlinks() {
+    use broomie_monitor::junk_radar::snapshotter::capture_hot_dir_snapshots_with_entry_limit;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let cache_root = paths.home.join(".cache");
+    let pip_cache = cache_root.join("pip");
+    let sub_cache = cache_root.join("sub");
+    std::fs::create_dir_all(&pip_cache).unwrap();
+    std::fs::create_dir_all(&sub_cache).unwrap();
+
+    for i in 0..20 {
+        std::fs::write(sub_cache.join(format!("file_{i:02}.bin")), vec![1u8; 256]).unwrap();
+    }
+    std::fs::write(pip_cache.join("wheel.whl"), vec![2u8; 4096]).unwrap();
+
+    // Symlink inside ~/.cache pointing outside must never be followed.
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("giant.bin"), vec![9u8; 65_536]).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, cache_root.join("sym_outside")).unwrap();
+
+    let profile = PlatformProfile::detect();
+
+    // With entry cap 10, `cache_root` (>20 entries) hits the cap and must be omitted cleanly,
+    // while `pip_cache` (1 entry) is still recorded.
+    let capped_snaps = capture_hot_dir_snapshots_with_entry_limit(&paths, &profile, 10);
+    assert!(
+        !capped_snaps
+            .iter()
+            .any(|s| s.dir_path == cache_root.to_string_lossy()),
+        "capped directory snapshot must be omitted to avoid bogus growth deltas: {capped_snaps:?}"
+    );
+    let pip_snap = capped_snaps
+        .iter()
+        .find(|s| s.dir_path == pip_cache.to_string_lossy())
+        .expect("pip snap within cap");
+    assert_eq!(pip_snap.size_bytes, 4096);
+
+    // With entry cap 100, `cache_root` succeeds with exact byte total (20 * 256 = 5120),
+    // excluding `pip_cache` (via canonical root + relative join) and `sym_outside`.
+    let full_snaps = capture_hot_dir_snapshots_with_entry_limit(&paths, &profile, 100);
+    let root_snap = full_snaps
+        .iter()
+        .find(|s| s.dir_path == cache_root.to_string_lossy())
+        .expect("uncapped cache root snap");
+    assert_eq!(root_snap.size_bytes, 20 * 256);
+    assert_eq!(root_snap.file_count, 20);
+}

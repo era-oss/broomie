@@ -1,6 +1,6 @@
 //! UI-framework-agnostic state model for the 4-tier Data Recovery & Disk Imaging view.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use broomie_core::RecoverySessionSummary;
@@ -96,6 +96,7 @@ pub struct RecoveryState {
     pub scan_progress: Option<RecoveryScanProgress>,
     pub scan_summary: Option<RecoveryScanSummary>,
     pub candidates: Vec<RecoveryCandidate>,
+    pub candidate_index: HashMap<u64, usize>,
     pub virtual_tree: Vec<VirtualTreeNode>,
     pub selected_candidate_ids: BTreeSet<u64>,
     pub focused_candidate_id: Option<u64>,
@@ -150,6 +151,7 @@ impl Default for RecoveryState {
             scan_progress: None,
             scan_summary: None,
             candidates: Vec::new(),
+            candidate_index: HashMap::new(),
             virtual_tree: Vec::new(),
             selected_candidate_ids: BTreeSet::new(),
             focused_candidate_id: None,
@@ -256,10 +258,43 @@ impl RecoveryState {
         })
     }
 
+    /// Clears all discovered recovery candidates and their `O(1)` lookup index.
+    pub fn clear_candidates(&mut self) {
+        self.candidates.clear();
+        self.candidate_index.clear();
+    }
+
+    /// Replaces all recovery candidates and rebuilds [`Self::candidate_index`] in `O(N)`.
+    pub fn set_candidates(&mut self, candidates: Vec<RecoveryCandidate>) {
+        self.candidates = candidates;
+        self.candidate_index.clear();
+        self.candidate_index.reserve(self.candidates.len());
+        for (idx, candidate) in self.candidates.iter().enumerate() {
+            self.candidate_index.insert(candidate.id, idx);
+        }
+    }
+
+    /// Inserts or updates a single recovery candidate in `O(1)` amortized time.
+    pub fn upsert_candidate(&mut self, candidate: RecoveryCandidate) {
+        if let Some(&idx) = self.candidate_index.get(&candidate.id)
+            && let Some(slot) = self.candidates.get_mut(idx)
+        {
+            *slot = candidate;
+            return;
+        }
+        let idx = self.candidates.len();
+        self.candidate_index.insert(candidate.id, idx);
+        self.candidates.push(candidate);
+    }
+
     /// Returns the currently focused [`RecoveryCandidate`].
     pub fn focused_candidate(&self) -> Option<&RecoveryCandidate> {
         let id = self.focused_candidate_id?;
-        self.candidates.iter().find(|c| c.id == id)
+        self.candidate_index
+            .get(&id)
+            .and_then(|&idx| self.candidates.get(idx))
+            .filter(|c| c.id == id)
+            .or_else(|| self.candidates.iter().find(|c| c.id == id))
     }
 
     /// Returns the destination check verdict matching the current `(selected_source_path, export_dest_dir)`.

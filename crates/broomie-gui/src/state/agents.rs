@@ -19,9 +19,35 @@ pub struct FlatAgentRow {
 }
 
 impl GuiState {
+    /// Rebuilds cached flattened and filtered agent rows from [`Self::agents`].
+    pub fn rebuild_agent_cache(&mut self) {
+        self.cached_flattened_agents.clear();
+        if let Some(snapshot) = &self.agents {
+            for root in &snapshot.roots {
+                push_agent_rows(root, 0, &mut self.cached_flattened_agents);
+            }
+        }
+        self.rebuild_filtered_agent_cache();
+    }
+
+    /// Rebuilds [`Self::cached_filtered_agent_indices`] from [`Self::cached_flattened_agents`]
+    /// using [`Self::agents_anomalies_only`] and [`Self::search_query`].
+    pub fn rebuild_filtered_agent_cache(&mut self) {
+        self.cached_filtered_agent_indices.clear();
+        let query = self.search_query.trim().to_ascii_lowercase();
+        for (idx, row) in self.cached_flattened_agents.iter().enumerate() {
+            if matches_agent_filter(row, self.agents_anomalies_only, &query) {
+                self.cached_filtered_agent_indices.push(idx);
+            }
+        }
+    }
+
     /// Flattens the current [`broomie_core::monitor::AgentTreeSnapshot`] into display rows
     /// preserving tree depth.
     pub fn flattened_agents(&self) -> Vec<FlatAgentRow> {
+        if !self.cached_flattened_agents.is_empty() || self.agents.is_none() {
+            return self.cached_flattened_agents.clone();
+        }
         let mut rows = Vec::new();
         if let Some(snapshot) = &self.agents {
             for root in &snapshot.roots {
@@ -31,25 +57,25 @@ impl GuiState {
         rows
     }
 
+    /// Returns cached references to flattened agent rows filtered by
+    /// [`Self::agents_anomalies_only`] and [`Self::search_query`] without cloning rows.
+    pub fn filtered_agent_rows(&self) -> Vec<&FlatAgentRow> {
+        self.cached_filtered_agent_indices
+            .iter()
+            .filter_map(|&idx| self.cached_flattened_agents.get(idx))
+            .collect()
+    }
+
     /// Returns flattened agent rows filtered by [`Self::agents_anomalies_only`] and
     /// [`Self::search_query`].
     pub fn filtered_flattened_agents(&self) -> Vec<FlatAgentRow> {
+        if !self.cached_flattened_agents.is_empty() || self.agents.is_none() {
+            return self.filtered_agent_rows().into_iter().cloned().collect();
+        }
         let query = self.search_query.trim().to_ascii_lowercase();
         self.flattened_agents()
             .into_iter()
-            .filter(|row| {
-                if self.agents_anomalies_only && row.state == AgentState::Active {
-                    return false;
-                }
-                if !query.is_empty() {
-                    let hay = format!("{} {} {} {}", row.name, row.harness_id, row.pid, row.reason)
-                        .to_ascii_lowercase();
-                    if !hay.contains(&query) {
-                        return false;
-                    }
-                }
-                true
-            })
+            .filter(|row| matches_agent_filter(row, self.agents_anomalies_only, &query))
             .collect()
     }
 
@@ -63,6 +89,20 @@ impl GuiState {
         }
         snapshot.roots.first()
     }
+}
+
+fn matches_agent_filter(row: &FlatAgentRow, anomalies_only: bool, query: &str) -> bool {
+    if anomalies_only && row.state == AgentState::Active {
+        return false;
+    }
+    if !query.is_empty() {
+        let hay = format!("{} {} {} {}", row.name, row.harness_id, row.pid, row.reason)
+            .to_ascii_lowercase();
+        if !hay.contains(query) {
+            return false;
+        }
+    }
+    true
 }
 
 fn push_agent_rows(node: &AgentNode, depth: usize, out: &mut Vec<FlatAgentRow>) {

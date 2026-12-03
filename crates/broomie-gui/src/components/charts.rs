@@ -10,6 +10,7 @@ use rune_kit::LineChart;
 
 use crate::state::{GuiAction, format_bytes};
 use crate::theme::BroomieTheme;
+use crate::widgets::GuiHost;
 
 fn grade_text(grade: HealthGrade) -> &'static str {
     match grade {
@@ -139,7 +140,7 @@ pub fn sparkline_chart(
 }
 
 /// Renders a responsive, hover-highlighted, clickable squarified treemap.
-pub fn interactive_treemap<S: 'static>(
+pub fn interactive_treemap<S: GuiHost>(
     theme: &BroomieTheme,
     rects: &[TreemapRect],
     width: f32,
@@ -209,12 +210,17 @@ pub fn interactive_treemap<S: 'static>(
             .h(r.h.max(4.0))
             .padding(6.0)
             .on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
-                let next = if inside {
-                    Some(path_hover.clone())
-                } else {
-                    None
-                };
-                dispatch(s, tx, GuiAction::SetDiskTreemapHover(next));
+                if inside {
+                    if s.gui().treemap_hovered_path.as_ref() != Some(&path_hover) {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::SetDiskTreemapHover(Some(path_hover.clone())),
+                        );
+                    }
+                } else if s.gui().treemap_hovered_path.as_ref() == Some(&path_hover) {
+                    dispatch(s, tx, GuiAction::SetDiskTreemapHover(None));
+                }
             })
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::DrillIntoDiskPath(path_click.clone()));

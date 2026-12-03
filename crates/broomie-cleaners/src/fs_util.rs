@@ -1,9 +1,11 @@
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use broomie_platform::ProcessInfo;
-use globset::{Glob, GlobBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use jwalk::WalkDir;
 use tokio::runtime::RuntimeFlavor;
 use tokio_util::sync::CancellationToken;
@@ -481,58 +483,161 @@ fn has_segment_chain(segs: &[&str], chain: &[&str]) -> bool {
     segs.windows(chain.len()).any(|w| w == chain)
 }
 
+const MAX_EXCLUDE_CACHE_ENTRIES: usize = 64;
+
+struct PlainExclude {
+    raw_path: PathBuf,
+    cmp_norm: String,
+}
+
+struct CompiledExcludes {
+    all_globs: GlobSet,
+    has_all_globs: bool,
+    segment_globs: GlobSet,
+    has_segment_globs: bool,
+    plain: Vec<PlainExclude>,
+}
+
+impl CompiledExcludes {
+    fn compile(excludes: &[String]) -> Self {
+        let case_insensitive = cfg!(any(target_os = "windows", target_os = "macos"));
+        let mut all_builder = GlobSetBuilder::new();
+        let mut has_all_globs = false;
+        let mut seg_builder = GlobSetBuilder::new();
+        let mut has_segment_globs = false;
+        let mut plain = Vec::new();
+
+        for raw in excludes {
+            let pat = raw.trim();
+            if pat.is_empty() {
+                continue;
+            }
+            let pat_norm = pat.replace('\\', "/");
+            if has_glob_meta(&pat_norm) {
+                if let Ok(glob) = GlobBuilder::new(&pat_norm)
+                    .case_insensitive(case_insensitive)
+                    .build()
+                {
+                    all_builder.add(glob.clone());
+                    has_all_globs = true;
+                    if !pat_norm.contains('/') {
+                        seg_builder.add(glob);
+                        has_segment_globs = true;
+                    }
+                }
+            } else {
+                let cmp_norm = if case_insensitive {
+                    pat_norm.to_ascii_lowercase()
+                } else {
+                    pat_norm
+                };
+                plain.push(PlainExclude {
+                    raw_path: PathBuf::from(pat),
+                    cmp_norm,
+                });
+            }
+        }
+
+        let all_globs = if has_all_globs {
+            all_builder.build().unwrap_or_else(|_| GlobSet::empty())
+        } else {
+            GlobSet::empty()
+        };
+        let segment_globs = if has_segment_globs {
+            seg_builder.build().unwrap_or_else(|_| GlobSet::empty())
+        } else {
+            GlobSet::empty()
+        };
+
+        Self {
+            all_globs,
+            has_all_globs,
+            segment_globs,
+            has_segment_globs,
+            plain,
+        }
+    }
+}
+
+static EXCLUDE_CACHE: OnceLock<Mutex<HashMap<Vec<String>, Arc<CompiledExcludes>>>> =
+    OnceLock::new();
+
+fn compiled_excludes_for(excludes: &[String]) -> Arc<CompiledExcludes> {
+    let cache = EXCLUDE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(excludes)
+        .cloned()
+    {
+        return hit;
+    }
+
+    let compiled = Arc::new(CompiledExcludes::compile(excludes));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_EXCLUDE_CACHE_ENTRIES {
+        guard.clear();
+    }
+    guard.insert(excludes.to_vec(), Arc::clone(&compiled));
+    compiled
+}
+
 /// Returns `true` if `path` matches any user-configured exclude pattern or path prefix.
 pub fn is_excluded(path: &Path, excludes: &[String]) -> bool {
-    let case_insensitive = cfg!(any(target_os = "windows", target_os = "macos"));
-    let path_norm = path.to_string_lossy().replace('\\', "/");
-    let path_cmp = if case_insensitive {
-        path_norm.to_ascii_lowercase()
-    } else {
-        path_norm.clone()
-    };
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    if excludes.is_empty() {
+        return false;
+    }
+    let compiled = compiled_excludes_for(excludes);
+    if !compiled.has_all_globs && !compiled.has_segment_globs && compiled.plain.is_empty() {
+        return false;
+    }
 
-    for raw in excludes {
-        let pat = raw.trim();
-        if pat.is_empty() {
-            continue;
+    let case_insensitive = cfg!(any(target_os = "windows", target_os = "macos"));
+    let path_lossy = path.to_string_lossy();
+    let path_norm: Cow<'_, str> = if path_lossy.contains('\\') {
+        Cow::Owned(path_lossy.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(path_lossy.as_ref())
+    };
+
+    if compiled.has_all_globs {
+        if compiled.all_globs.is_match(path_norm.as_ref()) {
+            return true;
         }
-        let pat_norm = pat.replace('\\', "/");
-        if has_glob_meta(&pat_norm) {
-            if let Ok(glob) = GlobBuilder::new(&pat_norm)
-                .case_insensitive(case_insensitive)
-                .build()
-            {
-                let matcher = glob.compile_matcher();
-                if matcher.is_match(path_norm.as_str()) || matcher.is_match(file_name.as_str()) {
-                    return true;
-                }
-                if !pat_norm.contains('/')
-                    && path.components().any(|c| {
-                        matches!(c, Component::Normal(seg) if matcher.is_match(seg.to_string_lossy().as_ref()))
-                    })
-                {
-                    return true;
-                }
-            }
+        if let Some(name) = path.file_name()
+            && compiled.all_globs.is_match(name.to_string_lossy().as_ref())
+        {
+            return true;
+        }
+    }
+
+    if compiled.has_segment_globs
+        && path.components().any(|c| {
+            matches!(
+                c,
+                Component::Normal(seg) if compiled.segment_globs.is_match(seg.to_string_lossy().as_ref())
+            )
+        })
+    {
+        return true;
+    }
+
+    if !compiled.plain.is_empty() {
+        let path_cmp: Cow<'_, str> = if case_insensitive {
+            Cow::Owned(path_norm.to_ascii_lowercase())
         } else {
-            let pat_path = Path::new(pat);
-            if path == pat_path || path.starts_with(pat_path) {
-                return true;
-            }
-            let pat_cmp = if case_insensitive {
-                pat_norm.to_ascii_lowercase()
-            } else {
-                pat_norm
-            };
-            if path_cmp.contains(pat_cmp.as_str()) {
+            Cow::Borrowed(path_norm.as_ref())
+        };
+        for ex in &compiled.plain {
+            if path == ex.raw_path
+                || path.starts_with(&ex.raw_path)
+                || path_cmp.contains(ex.cmp_norm.as_str())
+            {
                 return true;
             }
         }
     }
+
     false
 }
 
@@ -706,6 +811,13 @@ mod tests {
         assert!(is_excluded(
             Path::new("/home/u/secret-proj/target"),
             &["secret-*".to_string()]
+        ));
+        assert!(!is_excluded(Path::new("/home/u/anything"), &[]));
+        // Repeated calls with same and updated exclude lists hit and refresh cache cleanly.
+        assert!(is_excluded(Path::new("/var/data/file.bak"), &excludes));
+        assert!(!is_excluded(
+            Path::new("/var/data/file.bak"),
+            &["*.tmp".to_string()]
         ));
     }
 

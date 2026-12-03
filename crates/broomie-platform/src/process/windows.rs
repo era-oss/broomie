@@ -68,8 +68,26 @@ mod native {
         list_processes_with_system(&mut sys)
     }
 
+    pub fn list_processes_light() -> Result<Vec<ProcessInfo>, PlatformError> {
+        let mut sys = Some(System::new().map_err(|e| PlatformError::System(e.to_string()))?);
+        list_processes_light_with_system(&mut sys)
+    }
+
     pub fn list_processes_with_system(
         sys_slot: &mut Option<System>,
+    ) -> Result<Vec<ProcessInfo>, PlatformError> {
+        list_processes_inner(sys_slot, true)
+    }
+
+    pub fn list_processes_light_with_system(
+        sys_slot: &mut Option<System>,
+    ) -> Result<Vec<ProcessInfo>, PlatformError> {
+        list_processes_inner(sys_slot, false)
+    }
+
+    fn list_processes_inner(
+        sys_slot: &mut Option<System>,
+        include_ports: bool,
     ) -> Result<Vec<ProcessInfo>, PlatformError> {
         let sys = match sys_slot {
             Some(s) => s,
@@ -91,7 +109,11 @@ mod native {
         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
 
         let ppid_snapshot = snapshot_ppid_map();
-        let ports_by_pid = collect_listening_ports_tcp();
+        let ports_by_pid = if include_ports {
+            collect_listening_ports_tcp()
+        } else {
+            HashMap::new()
+        };
         let mut out = Vec::with_capacity(sys.processes().len());
 
         for (sys_pid, proc_entry) in sys.processes() {
@@ -317,5 +339,6 @@ mod native {
 
 #[cfg(target_os = "windows")]
 pub use native::{
-    is_process_alive, list_processes, list_processes_with_system, send_signal, send_signal_pgid,
+    is_process_alive, list_processes, list_processes_light, list_processes_light_with_system,
+    list_processes_with_system, send_signal, send_signal_pgid,
 };

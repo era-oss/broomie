@@ -155,22 +155,35 @@ pub fn parse_proc_net_table(raw: &str, is_ipv6: bool, is_udp: bool) -> Vec<ProcS
     let mut out = Vec::new();
 
     for line in raw.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        // Format: sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode ...
-        if fields.len() < 10 {
-            continue;
-        }
-        let Some((local_addr, local_port)) = decode_proc_ip_port(fields[1], is_ipv6) else {
+        let mut cols = line.split_whitespace();
+        let Some(_sl) = cols.next() else {
             continue;
         };
-        let Some((remote_addr, remote_port)) = decode_proc_ip_port(fields[2], is_ipv6) else {
+        let Some(local_field) = cols.next() else {
             continue;
         };
-        let Ok(inode) = fields[9].parse::<u64>() else {
+        let Some(remote_field) = cols.next() else {
+            continue;
+        };
+        let Some(state_field) = cols.next() else {
+            continue;
+        };
+        // Skip tx_queue:rx_queue (4), tr:tm->when (5), retrnsmt (6), uid (7), timeout (8) -> inode (9).
+        let Some(inode_field) = cols.nth(5) else {
             continue;
         };
 
-        let state_hex = fields[3].to_ascii_uppercase();
+        let Some((local_addr, local_port)) = decode_proc_ip_port(local_field, is_ipv6) else {
+            continue;
+        };
+        let Some((remote_addr, remote_port)) = decode_proc_ip_port(remote_field, is_ipv6) else {
+            continue;
+        };
+        let Ok(inode) = inode_field.parse::<u64>() else {
+            continue;
+        };
+
+        let state_hex = state_field.to_ascii_uppercase();
         let state = match state_hex.as_str() {
             "01" => SocketState::Established,
             "0A" => SocketState::Listen,
@@ -351,46 +364,54 @@ pub fn parse_windows_netstat_ano(raw: &str) -> Vec<ProcessSocketSummary> {
     let mut acc_map: HashMap<u32, ProcessAcc> = HashMap::new();
 
     for line in raw.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 4 {
+        let mut cols = line.split_whitespace();
+        let Some(proto) = cols.next() else {
             continue;
-        }
-        let proto = fields[0];
+        };
+        let Some(local_ep) = cols.next() else {
+            continue;
+        };
+        let Some(remote_ep) = cols.next() else {
+            continue;
+        };
+        let Some(fourth) = cols.next() else {
+            continue;
+        };
 
         if proto.eq_ignore_ascii_case("TCP") || proto.eq_ignore_ascii_case("TCPv6") {
-            if fields.len() < 5 {
+            let Some(pid_col) = cols.next() else {
                 continue;
-            }
-            let Ok(pid) = fields[4].parse::<u32>() else {
+            };
+            let Ok(pid) = pid_col.parse::<u32>() else {
                 continue;
             };
             let acc = acc_map.entry(pid).or_default();
-            if fields[3].eq_ignore_ascii_case("LISTENING") {
+            if fourth.eq_ignore_ascii_case("LISTENING") {
                 acc.tcp_listen += 1;
-            } else if fields[3].eq_ignore_ascii_case("ESTABLISHED") {
+            } else if fourth.eq_ignore_ascii_case("ESTABLISHED") {
                 acc.tcp_established += 1;
             }
-            if let Some(port) = extract_port_from_endpoint(fields[1])
+            if let Some(port) = extract_port_from_endpoint(local_ep)
                 && port > 0
             {
                 acc.local_ports.insert(port);
             }
-            if !is_unspecified_endpoint(fields[2]) {
-                acc.remote_endpoints.insert(fields[2].to_string());
+            if !is_unspecified_endpoint(remote_ep) {
+                acc.remote_endpoints.insert(remote_ep.to_string());
             }
         } else if proto.eq_ignore_ascii_case("UDP") || proto.eq_ignore_ascii_case("UDPv6") {
-            let Ok(pid) = fields[3].parse::<u32>() else {
+            let Ok(pid) = fourth.parse::<u32>() else {
                 continue;
             };
             let acc = acc_map.entry(pid).or_default();
             acc.udp_sockets += 1;
-            if let Some(port) = extract_port_from_endpoint(fields[1])
+            if let Some(port) = extract_port_from_endpoint(local_ep)
                 && port > 0
             {
                 acc.local_ports.insert(port);
             }
-            if !is_unspecified_endpoint(fields[2]) {
-                acc.remote_endpoints.insert(fields[2].to_string());
+            if !is_unspecified_endpoint(remote_ep) {
+                acc.remote_endpoints.insert(remote_ep.to_string());
             }
         }
     }
@@ -452,12 +473,88 @@ pub fn sample_process_network_connections(
 }
 
 #[cfg(target_os = "linux")]
+struct CompactProcSocket {
+    protocol: SocketProtocol,
+    is_ipv6: bool,
+    local_port: u16,
+    remote_addr: Option<(String, u16)>,
+    state: SocketState,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_net_inodes(
+    raw: &str,
+    is_ipv6: bool,
+    is_udp: bool,
+    inode_map: &mut HashMap<u64, CompactProcSocket>,
+) {
+    let protocol = if is_udp {
+        SocketProtocol::Udp
+    } else {
+        SocketProtocol::Tcp
+    };
+    for line in raw.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(_sl) = cols.next() else {
+            continue;
+        };
+        let Some(local_field) = cols.next() else {
+            continue;
+        };
+        let Some(remote_field) = cols.next() else {
+            continue;
+        };
+        let Some(state_field) = cols.next() else {
+            continue;
+        };
+        let Some(inode_field) = cols.nth(5) else {
+            continue;
+        };
+        let Ok(inode) = inode_field.parse::<u64>() else {
+            continue;
+        };
+        if inode == 0 || inode_map.contains_key(&inode) {
+            continue;
+        }
+        let Some(local_port) = local_field
+            .rsplit_once(':')
+            .and_then(|(_, p)| u16::from_str_radix(p, 16).ok())
+        else {
+            continue;
+        };
+        let remote_addr = decode_proc_ip_port(remote_field, is_ipv6)
+            .filter(|(addr, port)| *port > 0 && addr != "0.0.0.0" && addr != "::" && addr != "*");
+        let state = if state_field.eq_ignore_ascii_case("01") {
+            SocketState::Established
+        } else if state_field.eq_ignore_ascii_case("0A") {
+            SocketState::Listen
+        } else {
+            SocketState::Other
+        };
+        inode_map.insert(
+            inode,
+            CompactProcSocket {
+                protocol,
+                is_ipv6,
+                local_port,
+                remote_addr,
+                state,
+            },
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn sample_linux_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocketSummary> {
     use std::collections::HashSet;
+    use std::fmt::Write as _;
     use std::fs;
-    use std::path::PathBuf;
 
-    let mut inode_map: HashMap<u64, ProcSocketEntry> = HashMap::new();
+    if pid_to_name.is_empty() {
+        return Vec::new();
+    }
+
+    let mut inode_map: HashMap<u64, CompactProcSocket> = HashMap::new();
     let tables = [
         ("/proc/net/tcp", false, false),
         ("/proc/net/tcp6", true, false),
@@ -467,11 +564,7 @@ fn sample_linux_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocket
 
     for (path, is_ipv6, is_udp) in tables {
         if let Ok(raw) = fs::read_to_string(path) {
-            for entry in parse_proc_net_table(&raw, is_ipv6, is_udp) {
-                if entry.inode > 0 {
-                    inode_map.insert(entry.inode, entry);
-                }
-            }
+            parse_proc_net_inodes(&raw, is_ipv6, is_udp, &mut inode_map);
         }
     }
 
@@ -480,13 +573,19 @@ fn sample_linux_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocket
     }
 
     let mut summaries = Vec::new();
+    let mut seen_inodes = HashSet::new();
+    let mut fd_dir = String::with_capacity(32);
+
     for (&pid, proc_name) in pid_to_name {
-        let fd_dir = PathBuf::from(format!("/proc/{pid}/fd"));
+        fd_dir.clear();
+        if write!(&mut fd_dir, "/proc/{pid}/fd").is_err() {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(&fd_dir) else {
             continue;
         };
 
-        let mut seen_inodes = HashSet::new();
+        seen_inodes.clear();
         let mut acc = ProcessAcc {
             process_name: proc_name.clone(),
             ..Default::default()
@@ -525,15 +624,11 @@ fn sample_linux_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocket
             if sock.local_port > 0 {
                 acc.local_ports.insert(sock.local_port);
             }
-            if sock.remote_port > 0
-                && sock.remote_addr != "0.0.0.0"
-                && sock.remote_addr != "::"
-                && sock.remote_addr != "*"
-            {
+            if let Some((ref remote_ip, remote_port)) = sock.remote_addr {
                 let endpoint = if sock.is_ipv6 {
-                    format!("[{}]:{}", sock.remote_addr, sock.remote_port)
+                    format!("[{remote_ip}]:{remote_port}")
                 } else {
-                    format!("{}:{}", sock.remote_addr, sock.remote_port)
+                    format!("{remote_ip}:{remote_port}")
                 };
                 acc.remote_endpoints.insert(endpoint);
             }

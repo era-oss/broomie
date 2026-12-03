@@ -9,8 +9,9 @@ use rune_kit::{Button, ButtonVariant, ControlSize, SplitPane, glyphs};
 use crate::components::inspector::{
     copyable_command_box, empty_state, kv_row, neutral_badge, section_card, status_pill,
 };
-use crate::state::{GuiAction, GuiLogFilter, GuiState};
+use crate::state::{GuiAction, GuiListKind, GuiLogFilter, GuiState};
 use crate::theme::BroomieTheme;
+use crate::views::pagination_bar;
 use crate::widgets::GuiHost;
 
 pub fn render<S: GuiHost>(
@@ -121,6 +122,14 @@ pub fn render<S: GuiHost>(
         .and_then(|id| entries.iter().copied().find(|e| e.id == id))
         .or_else(|| entries.first().copied());
 
+    let (start, end, page_bar) = pagination_bar(
+        theme,
+        "logs",
+        GuiListKind::Logs,
+        entries.len(),
+        state,
+        dispatch,
+    );
     let mut list_inner = col().w_full().gap(6.0);
     if entries.is_empty() {
         list_inner = list_inner.child(empty_state(
@@ -130,7 +139,8 @@ pub fn render<S: GuiHost>(
             "No diagnostic logs match the current filter.",
         ));
     } else {
-        for (i, entry) in entries.iter().enumerate() {
+        for (offset, entry) in entries[start..end].iter().enumerate() {
+            let i = start + offset;
             let id = entry.id;
             let selected = selected_entry.is_some_and(|sel| sel.id == id);
             let lvl_color = theme.diagnostic_color(entry.level);
@@ -200,6 +210,12 @@ pub fn render<S: GuiHost>(
             stick_bottom: false,
         })
         .child(list_inner);
+
+    let mut list_pane = col().w_full().min_h(0.0).gap(6.0);
+    if let Some(bar) = page_bar {
+        list_pane = list_pane.child(bar);
+    }
+    list_pane = list_pane.child(list_col);
 
     let detail_inner = if let Some(entry) = selected_entry {
         let report_md = format_bug_report(entry, &state.profile);
@@ -282,7 +298,7 @@ pub fn render<S: GuiHost>(
         })
         .child(detail_inner);
 
-    let split = SplitPane::horizontal(state.widgets.split_logs_ratio, list_col, detail_panel)
+    let split = SplitPane::horizontal(state.widgets.split_logs_ratio, list_pane, detail_panel)
         .key("logs-split")
         .min_sizes(320.0, 280.0)
         .on_change(|s: &mut S, r: f32| {

@@ -1132,3 +1132,147 @@ Exec=/usr/bin/myapp --settings
         Some(false)
     );
 }
+
+#[test]
+fn disk_tree_arena_reconstructs_paths_deep_rollups_and_mft_max_depth() {
+    use broomie_analyzer::disk_tree::build_disk_tree_from_mft_records_with_max_depth;
+    use broomie_analyzer::{MftRecordEntry, build_disk_tree_from_mft_records};
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    write_bytes(&root.join("a/b/c/deep1.bin"), &vec![1u8; 4096]);
+    write_bytes(&root.join("a/b/other.bin"), &vec![2u8; 2048]);
+    write_bytes(&root.join("a/mid.bin"), &vec![3u8; 1024]);
+    write_bytes(&root.join("top.bin"), &vec![4u8; 512]);
+
+    let cancel = CancellationToken::new();
+    let full = scan_disk_tree(root, None, &cancel).unwrap();
+    assert_eq!(full.path, root);
+    assert_eq!(full.apparent_bytes, 7680);
+    assert_eq!(full.file_count, 4);
+    assert_eq!(full.dir_count, 3); // a, a/b, a/b/c
+
+    let node_a = full.children.iter().find(|c| c.name == "a").unwrap();
+    assert_eq!(node_a.path, root.join("a"));
+    let node_b = node_a.children.iter().find(|c| c.name == "b").unwrap();
+    assert_eq!(node_b.path, root.join("a/b"));
+    let node_c = node_b.children.iter().find(|c| c.name == "c").unwrap();
+    assert_eq!(node_c.path, root.join("a/b/c"));
+    assert_eq!(node_c.children[0].path, root.join("a/b/c/deep1.bin"));
+
+    for depth_limit in [0, 1, 2] {
+        let capped = scan_disk_tree(root, Some(depth_limit), &cancel).unwrap();
+        assert_eq!(capped.apparent_bytes, full.apparent_bytes);
+        assert_eq!(capped.size_bytes, full.size_bytes);
+        assert_eq!(capped.file_count, full.file_count);
+        assert_eq!(capped.dir_count, full.dir_count);
+    }
+
+    let records = vec![
+        MftRecordEntry {
+            file_ref_number: 5,
+            parent_file_ref_number: 5,
+            name: "C:\\".to_string(),
+            size_bytes: 0,
+            is_dir: true,
+        },
+        MftRecordEntry {
+            file_ref_number: 10,
+            parent_file_ref_number: 5,
+            name: "a".to_string(),
+            size_bytes: 0,
+            is_dir: true,
+        },
+        MftRecordEntry {
+            file_ref_number: 11,
+            parent_file_ref_number: 10,
+            name: "b".to_string(),
+            size_bytes: 0,
+            is_dir: true,
+        },
+        MftRecordEntry {
+            file_ref_number: 12,
+            parent_file_ref_number: 11,
+            name: "deep.bin".to_string(),
+            size_bytes: 3000,
+            is_dir: false,
+        },
+        MftRecordEntry {
+            file_ref_number: 13,
+            parent_file_ref_number: 5,
+            name: "top.bin".to_string(),
+            size_bytes: 500,
+            is_dir: false,
+        },
+    ];
+    let mft_full =
+        build_disk_tree_from_mft_records(PathBuf::from("/mnt/c").as_path(), 5, &records).unwrap();
+    let mft_d1 = build_disk_tree_from_mft_records_with_max_depth(
+        PathBuf::from("/mnt/c").as_path(),
+        5,
+        &records,
+        Some(1),
+    )
+    .unwrap();
+    assert_eq!(mft_d1.size_bytes, mft_full.size_bytes);
+    assert_eq!(mft_d1.file_count, mft_full.file_count);
+    assert_eq!(mft_d1.dir_count, mft_full.dir_count);
+    assert_eq!(mft_d1.children[0].name, "a");
+    assert_eq!(mft_d1.children[0].size_bytes, 3000);
+    assert!(mft_d1.children[0].children.is_empty());
+
+    let mft_d0 = build_disk_tree_from_mft_records_with_max_depth(
+        PathBuf::from("/mnt/c").as_path(),
+        5,
+        &records,
+        Some(0),
+    )
+    .unwrap();
+    assert_eq!(mft_d0.size_bytes, 3500);
+    assert_eq!(mft_d0.file_count, 2);
+    assert_eq!(mft_d0.dir_count, 2);
+    assert!(mft_d0.children.is_empty());
+}
+
+#[test]
+fn find_large_old_files_bounded_heap_returns_exact_top_n_with_tie_breaks() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    for i in 1..=15usize {
+        write_bytes(&root.join(format!("f_{i:02}.bin")), &vec![0u8; i * 1000]);
+    }
+    // Same size tie-break: path ascending (`tie_a.bin` before `tie_b.bin`).
+    write_bytes(&root.join("tie_b.bin"), &vec![0u8; 20_000]);
+    write_bytes(&root.join("tie_a.bin"), &vec![0u8; 20_000]);
+
+    let cancel = CancellationToken::new();
+    let zero = find_large_old_files(
+        root,
+        &LargeOldFilter {
+            min_size_bytes: 1000,
+            min_age_days: None,
+            top: 0,
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert!(zero.is_empty());
+
+    let top4 = find_large_old_files(
+        root,
+        &LargeOldFilter {
+            min_size_bytes: 1000,
+            min_age_days: None,
+            top: 4,
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(top4.len(), 4);
+    assert_eq!(top4[0].path, root.join("tie_a.bin"));
+    assert_eq!(top4[1].path, root.join("tie_b.bin"));
+    assert_eq!(top4[2].path, root.join("f_15.bin"));
+    assert_eq!(top4[3].path, root.join("f_14.bin"));
+}

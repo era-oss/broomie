@@ -29,6 +29,8 @@ const MAX_RETAINED_FINISHED_JOBS: usize = 32;
 const RESOURCE_WARM_TTL: Duration = Duration::from_secs(2);
 const RESOURCE_TICK_INTERVAL: Duration = Duration::from_secs(1);
 const HARDWARE_HEALTH_TTL: Duration = Duration::from_secs(30);
+const DB_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const DB_RETENTION_DAYS: i64 = 30;
 
 /// Configuration for [`DaemonServer`].
 #[derive(Debug, Clone)]
@@ -476,7 +478,13 @@ impl DaemonServer {
 
     /// Convenience entrypoint constructing a default [`RealCoreBackend`] and serving until exit.
     pub async fn run(config: DaemonServerConfig) -> Result<(), BroomieError> {
-        let backend = Arc::new(RealCoreBackend::new()?);
+        let backend = Arc::new(
+            tokio::task::spawn_blocking(RealCoreBackend::new)
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("daemon backend init join error: {e}"))
+                })??,
+        );
         let server = Self::bind(config, backend).await?;
         server.serve().await
     }
@@ -486,6 +494,8 @@ impl DaemonServer {
         let state = Arc::clone(&self.state);
         let mut clients = tokio::task::JoinSet::new();
         let warm_task = tokio::spawn(run_warm_telemetry_loop(Arc::clone(&state)));
+        let maintenance_task =
+            spawn_db_maintenance_loop(Arc::clone(&state), DB_MAINTENANCE_INTERVAL);
 
         let sentinel_task = if state.config.embed_sentinel {
             Some(spawn_embedded_sentinel(Arc::clone(&state)))
@@ -575,6 +585,7 @@ impl DaemonServer {
             while clients.join_next().await.is_some() {}
         }
         warm_task.abort();
+        maintenance_task.abort();
         signal_task.abort();
         if let Some(handle) = sentinel_task {
             drop(handle.await);
@@ -629,6 +640,53 @@ async fn run_warm_telemetry_loop(state: Arc<ServerState>) {
             }
         }
     }
+}
+
+/// Runs one pass of SQLite retention pruning + passive WAL checkpointing on a blocking thread.
+pub async fn run_db_maintenance_once(
+    backend: &RealCoreBackend,
+    retention_days: i64,
+) -> Result<usize, BroomieError> {
+    let Some(db) = backend.storage_arc() else {
+        return Ok(0);
+    };
+    let clamped_days = retention_days.max(1);
+    tokio::task::spawn_blocking(move || -> Result<usize, BroomieError> {
+        let cutoff = Utc::now() - chrono::Duration::days(clamped_days);
+        let pruned = db.prune_retention_all(cutoff)?;
+        db.wal_checkpoint_passive()?;
+        Ok(pruned)
+    })
+    .await
+    .map_err(|e| BroomieError::Other(format!("daemon db maintenance join error: {e}")))?
+}
+
+fn spawn_db_maintenance_loop(
+    state: Arc<ServerState>,
+    interval_dur: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(interval_dur);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // First tick fires immediately; skip it because StorageDb::open already pruned on startup.
+        interval.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = state.shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    match run_db_maintenance_once(&state.backend, DB_RETENTION_DAYS).await {
+                        Ok(pruned) => {
+                            tracing::debug!(pruned, "periodic daemon SQLite maintenance completed");
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "periodic daemon SQLite maintenance failed");
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 fn spawn_embedded_sentinel(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
@@ -757,6 +815,12 @@ async fn handle_client_connection(
         ));
     };
 
+    let backend_for_elev = Arc::clone(&state.backend);
+    let passwordless_elevation =
+        tokio::task::spawn_blocking(move || backend_for_elev.has_passwordless_elevation())
+            .await
+            .unwrap_or(false);
+
     let welcome = ServerFrame::Welcome {
         protocol_version: DAEMON_PROTOCOL_VERSION,
         binary_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -771,7 +835,7 @@ async fn handle_client_connection(
         profile: state.backend.profile(),
         config: state.backend.config(),
         paths: state.backend.paths(),
-        passwordless_elevation: state.backend.has_passwordless_elevation(),
+        passwordless_elevation,
     };
     write_frame(&mut write_half, &welcome).await?;
 

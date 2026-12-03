@@ -343,6 +343,13 @@ fn scan_jbd2_journal(
     let mut dir_names: HashMap<u32, String> = HashMap::new();
     let inode_blocks_per_group =
         (sb.inodes_per_group * sb.inode_size as u64).div_ceil(sb.block_size);
+    let mut sorted_inode_tables: Vec<(u64, usize)> = sb
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(g_idx, g)| (g.inode_table, g_idx))
+        .collect();
+    sorted_inode_tables.sort_by_key(|&(it, _)| it);
 
     let mut j_idx = 1usize;
     while j_idx < total_j_blocks && !cancel.is_cancelled() {
@@ -391,9 +398,9 @@ fn scan_jbd2_journal(
             };
 
             let data_blk = &journal_blocks[data_idx * j_bs..(data_idx + 1) * j_bs];
-            let is_inode_tbl = sb.groups.iter().any(|g| {
-                fs_blk >= g.inode_table && fs_blk < g.inode_table + inode_blocks_per_group
-            });
+            let is_inode_tbl =
+                find_inode_table_group(&sorted_inode_tables, fs_blk, inode_blocks_per_group)
+                    .is_some();
 
             if is_inode_tbl {
                 inode_table_blocks
@@ -437,12 +444,13 @@ fn scan_jbd2_journal(
         // Order newest transaction first so we pick the most recent intact inode snapshot.
         snapshots.sort_by_key(|a| std::cmp::Reverse(a.0));
 
-        // Find matching block group to compute inode numbers.
-        let Some((g_idx, grp)) = sb.groups.iter().enumerate().find(|(_, g)| {
-            blk_num >= g.inode_table && blk_num < g.inode_table + inode_blocks_per_group
-        }) else {
+        // Find matching block group via binary search to compute inode numbers.
+        let Some(g_idx) =
+            find_inode_table_group(&sorted_inode_tables, blk_num, inode_blocks_per_group)
+        else {
             continue;
         };
+        let grp = &sb.groups[g_idx];
         let rel_blk = blk_num - grp.inode_table;
 
         for slot in 0..inodes_per_block {
@@ -560,6 +568,23 @@ fn scan_jbd2_journal(
     }
 
     Ok(candidates)
+}
+
+fn find_inode_table_group(
+    sorted_inode_tables: &[(u64, usize)],
+    blk_num: u64,
+    inode_blocks_per_group: u64,
+) -> Option<usize> {
+    let pos = sorted_inode_tables.partition_point(|&(it, _)| it <= blk_num);
+    if pos == 0 {
+        return None;
+    }
+    let (it, g_idx) = sorted_inode_tables[pos - 1];
+    if blk_num < it.saturating_add(inode_blocks_per_group) {
+        Some(g_idx)
+    } else {
+        None
+    }
 }
 
 fn parse_ext_dir_block(blk: &[u8], out: &mut HashMap<u32, String>) {

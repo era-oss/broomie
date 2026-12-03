@@ -4754,3 +4754,175 @@ fn headless_command_palette_renders_all_entries_without_clipping_and_settings_re
         assert!(s.widgets.recovery_preview_pixels.is_none());
     });
 }
+
+#[test]
+fn recovery_batch_upsert_o1_and_non_duplication_and_single_copy_completed() {
+    use broomie_core::recovery::{
+        Extent, MediaCategory, Recoverability, RecoveryCandidate, RecoveryScanSummary,
+        RecoverySourceKind, RecoveryTier, RecoveryTimestamps, ScanMode, ValidationLevel,
+    };
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    let make = |id: u64, name: &str| RecoveryCandidate {
+        id,
+        tier: RecoveryTier::RawCarving,
+        category: MediaCategory::Document,
+        kind: "pdf".to_string(),
+        extension: "pdf".to_string(),
+        original_name: Some(name.to_string()),
+        virtual_path: Some(format!("/{name}")),
+        offset: id * 4096,
+        extents: vec![Extent {
+            offset: id * 4096,
+            length: 2048,
+        }],
+        size_bytes: 2048,
+        validation: ValidationLevel::Validated,
+        recoverability: Recoverability::High,
+        timestamps: RecoveryTimestamps::default(),
+        resident_data: None,
+    };
+
+    state.apply_recovery_candidate_batch(vec![
+        ("sess-1".to_string(), make(10, "a.pdf")),
+        ("sess-1".to_string(), make(20, "b.pdf")),
+        ("sess-1".to_string(), make(10, "a_v2.pdf")),
+    ]);
+    assert_eq!(state.recovery.candidates.len(), 2);
+    assert_eq!(state.recovery.candidate_index.get(&10).copied(), Some(0));
+    assert_eq!(state.recovery.candidate_index.get(&20).copied(), Some(1));
+    assert_eq!(
+        state.recovery.candidates[0].original_name.as_deref(),
+        Some("a_v2.pdf")
+    );
+
+    state.recovery.focused_candidate_id = Some(20);
+    assert_eq!(
+        state
+            .recovery
+            .focused_candidate()
+            .and_then(|c| c.original_name.as_deref()),
+        Some("b.pdf")
+    );
+
+    state.apply_event(CoreEvent::RecoveryScanCompleted {
+        session_id: "sess-1".to_string(),
+        summary: RecoveryScanSummary {
+            source_path: PathBuf::from("/dev/loop1"),
+            source_kind: RecoverySourceKind::Volume,
+            filesystem: "NTFS".to_string(),
+            mode: ScanMode::UnusedOnly,
+            total_bytes: 16384,
+            bytes_scanned: 16384,
+            candidates: vec![make(10, "a_final.pdf"), make(20, "b_final.pdf")],
+            virtual_tree: None,
+            bad_ranges: Vec::new(),
+            warnings: Vec::new(),
+            cancelled: false,
+        },
+        virtual_tree: Vec::new(),
+    });
+
+    assert_eq!(state.recovery.candidates.len(), 2);
+    assert!(
+        state
+            .recovery
+            .scan_summary
+            .as_ref()
+            .is_some_and(|s| s.candidates.is_empty()),
+        "RecoveryScanCompleted must move candidates without keeping a second copy"
+    );
+}
+
+#[test]
+fn agent_cache_and_treemap_memoization_work_across_repeated_queries() {
+    use broomie_core::monitor::{AgentNode, AgentRole, AgentState, AgentTreeSnapshot};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    state.apply_event(CoreEvent::AgentTick(AgentTreeSnapshot {
+        captured_at: chrono::Utc::now(),
+        total_agents: 2,
+        active_count: 1,
+        zombie_count: 1,
+        orphan_count: 0,
+        runaway_count: 0,
+        roots: vec![AgentNode {
+            pid: 101,
+            ppid: Some(1),
+            pgid: Some(101),
+            name: "claude".to_string(),
+            harness_id: "claude".to_string(),
+            role: AgentRole::Harness,
+            state: AgentState::Active,
+            cpu_percent: 2.5,
+            memory_bytes: 1024,
+            age_secs: 60,
+            start_time_secs: 1000,
+            cwd: None,
+            git_branch: None,
+            is_git_worktree: false,
+            listening_ports: Vec::new(),
+            reason: "running".to_string(),
+            children: vec![AgentNode {
+                pid: 102,
+                ppid: Some(101),
+                pgid: Some(101),
+                name: "helper".to_string(),
+                harness_id: "helper".to_string(),
+                role: AgentRole::Helper,
+                state: AgentState::TrueZombie,
+                cpu_percent: 0.0,
+                memory_bytes: 512,
+                age_secs: 30,
+                start_time_secs: 1030,
+                cwd: None,
+                git_branch: None,
+                is_git_worktree: false,
+                listening_ports: Vec::new(),
+                reason: "defunct".to_string(),
+                children: Vec::new(),
+            }],
+        }],
+    }));
+    assert_eq!(state.cached_flattened_agents.len(), 2);
+    assert_eq!(state.filtered_agent_rows().len(), 2);
+
+    state.agents_anomalies_only = true;
+    state.rebuild_filtered_agent_cache();
+    let filtered = state.filtered_agent_rows();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].pid, 102);
+
+    state.apply_event(CoreEvent::DiskTreeReady(DiskTreeNode {
+        name: "root".to_string(),
+        path: PathBuf::from("/tmp/memo"),
+        size_bytes: 1000,
+        apparent_bytes: 1000,
+        file_count: 5,
+        dir_count: 1,
+        is_dir: true,
+        modified_at: None,
+        children: vec![DiskTreeNode {
+            name: "sub".to_string(),
+            path: PathBuf::from("/tmp/memo/sub"),
+            size_bytes: 1000,
+            apparent_bytes: 1000,
+            file_count: 5,
+            dir_count: 0,
+            is_dir: true,
+            modified_at: None,
+            children: Vec::new(),
+        }],
+    }));
+
+    let r1 = state.disk_treemap_rects(640.0, 220.0, 14);
+    let r2 = state.disk_treemap_rects(640.0, 220.0, 14);
+    assert_eq!(r1.len(), r2.len());
+    assert_eq!(state.treemap_cache_stats(), (1, 1));
+
+    // Different dimensions trigger cache miss
+    let _r3 = state.disk_treemap_rects(800.0, 220.0, 14);
+    assert_eq!(state.treemap_cache_stats(), (1, 2));
+}

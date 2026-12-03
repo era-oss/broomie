@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 use broomie_core::analyzer::LargeOldFilter;
 use broomie_core::cleaners::CleanItem;
 use broomie_core::platform::{ElevationCredential, ElevationPassword, PrivilegeLevel};
-use broomie_core::recovery::MediaCategory;
+use broomie_core::recovery::{MediaCategory, RecoveryCandidate};
 use broomie_core::{
     BackendMode, BroomieError, CoreBackend, CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO,
-    DeletionMode, DiagnosticEntry, DiagnosticLevel, InstallPackaging, RealCoreBackend, ScanProfile,
-    ThemeKind, UpdatePackage, format_bug_report, global_diagnostics, read_recent_log_file,
-    write_clean_report_ledger,
+    DeletionMode, DiagnosticEntry, DiagnosticLevel, InstallPackaging, Language, RealCoreBackend,
+    ScanProfile, ThemeKind, UpdatePackage, format_bug_report, global_diagnostics,
+    read_recent_log_file, write_clean_report_ledger,
 };
 use broomie_i18n::{next_language, tr};
 use rune::{
@@ -37,7 +37,7 @@ use crate::components::sidebar::render_sidebar;
 use crate::components::toasts::render_toast_region;
 use crate::state::{
     ALL_MEDIA_CATEGORIES, CommandPaletteAction, ElevationTarget, FilePickTarget, FolderPickTarget,
-    GuiAction, GuiCleanAction, GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt,
+    GuiAction, GuiCleanAction, GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt, GuiListKind,
     GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToastLevel,
     RecoverySubTab, format_bytes, format_deletion_mode, next_autostart_toggle_target, now_epoch_ms,
 };
@@ -167,62 +167,34 @@ impl GuiTaskManager {
                 if cancel.is_cancelled() {
                     break;
                 }
-                let (ev_tx, mut ev_rx) = mpsc::channel::<CoreEvent>(128);
+                let (ev_tx, ev_rx) = mpsc::channel::<CoreEvent>(128);
                 let backend_exec = Arc::clone(&backend);
                 let cancel_exec = cancel.clone();
                 let exec_fut = tokio::spawn(async move {
                     backend_exec.execute(cmd, ev_tx, cancel_exec).await
                 });
 
-                let mut pending_progress: Option<CoreEvent> = None;
-                let mut flush_tick = tokio::time::interval(PROGRESS_BATCH_INTERVAL);
-                flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-                loop {
-                    tokio::select! {
-                        maybe_ev = ev_rx.recv() => {
-                            match maybe_ev {
-                                Some(ev @ (CoreEvent::ScanProgress { .. } | CoreEvent::CleanProgress { .. })) => {
-                                    pending_progress = Some(ev);
-                                }
-                                Some(ev) => {
-                                    let prog = pending_progress.take();
-                                    let handle_ref = handle.clone();
-                                    handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
-                                        if s.tasks.is_current(slot, gen_id) {
-                                            if let Some(p) = prog {
-                                                s.gui.apply_event(p);
-                                            }
-                                            s.gui.apply_event(ev);
-                                            schedule_toast_prune(&s.gui, tx);
-                                        }
-                                    });
-                                }
-                                None => {
-                                    if let Some(p) = pending_progress.take() {
-                                        let handle_ref = handle.clone();
-                                        handle_ref.update(move |s: &mut RuneAppState, _tx: &mut Tx| {
-                                            if s.tasks.is_current(slot, gen_id) {
-                                                s.gui.apply_event(p);
-                                            }
-                                        });
-                                    }
-                                    break;
-                                }
+                let handle_ref = handle.clone();
+                drain_batched_events(ev_rx, move |prog, candidates, ev| {
+                    let has_ev = ev.is_some();
+                    handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
+                        if s.tasks.is_current(slot, gen_id) {
+                            if let Some(p) = prog {
+                                s.gui.apply_event(p);
+                            }
+                            if !candidates.is_empty() {
+                                s.gui.apply_recovery_candidate_batch(candidates);
+                            }
+                            if let Some(ev) = ev {
+                                s.gui.apply_event(ev);
+                            }
+                            if has_ev {
+                                schedule_toast_prune(&s.gui, tx);
                             }
                         }
-                        _ = flush_tick.tick(), if pending_progress.is_some() => {
-                            if let Some(p) = pending_progress.take() {
-                                let handle_ref = handle.clone();
-                                handle_ref.update(move |s: &mut RuneAppState, _tx: &mut Tx| {
-                                    if s.tasks.is_current(slot, gen_id) {
-                                        s.gui.apply_event(p);
-                                    }
-                                });
-                            }
-                        }
-                    }
-                }
+                    });
+                })
+                .await;
 
                 match exec_fut.await {
                     Ok(Ok(())) => {}
@@ -322,6 +294,57 @@ impl GuiTaskManager {
     fn finish_slot(&mut self, slot: TaskSlot, gen_id: u64) {
         if self.slots.get(&slot).is_some_and(|a| a.gen_id == gen_id) {
             self.slots.remove(&slot);
+        }
+    }
+}
+
+async fn drain_batched_events<F>(mut ev_rx: mpsc::Receiver<CoreEvent>, mut on_flush: F)
+where
+    F: FnMut(Option<CoreEvent>, Vec<(String, RecoveryCandidate)>, Option<CoreEvent>),
+{
+    let mut pending_progress: Option<CoreEvent> = None;
+    let mut pending_candidates: Vec<(String, RecoveryCandidate)> = Vec::new();
+    let mut flush_tick = tokio::time::interval(PROGRESS_BATCH_INTERVAL);
+    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            maybe_ev = ev_rx.recv() => {
+                match maybe_ev {
+                    Some(
+                        ev @ (CoreEvent::ScanProgress { .. }
+                        | CoreEvent::CleanProgress { .. }
+                        | CoreEvent::RecoveryScanProgress { .. }
+                        | CoreEvent::DiskImageProgress(_)),
+                    ) => {
+                        pending_progress = Some(ev);
+                    }
+                    Some(CoreEvent::RecoveryCandidateFound {
+                        session_id,
+                        candidate,
+                    }) => {
+                        pending_candidates.push((session_id, candidate));
+                    }
+                    Some(ev) => {
+                        let prog = pending_progress.take();
+                        let candidates = std::mem::take(&mut pending_candidates);
+                        on_flush(prog, candidates, Some(ev));
+                    }
+                    None => {
+                        if pending_progress.is_some() || !pending_candidates.is_empty() {
+                            let prog = pending_progress.take();
+                            let candidates = std::mem::take(&mut pending_candidates);
+                            on_flush(prog, candidates, None);
+                        }
+                        break;
+                    }
+                }
+            }
+            _ = flush_tick.tick(), if pending_progress.is_some() || !pending_candidates.is_empty() => {
+                let prog = pending_progress.take();
+                let candidates = std::mem::take(&mut pending_candidates);
+                on_flush(prog, candidates, None);
+            }
         }
     }
 }
@@ -428,6 +451,47 @@ fn schedule_toast_prune(gui: &GuiState, tx: &mut Tx) {
     }
 }
 
+/// Compact fingerprint of tray-visible state used to skip redundant OS tray IPC calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrayFingerprint {
+    pub lang: Language,
+    pub health_score: Option<u8>,
+    pub is_daemon: bool,
+    pub sentinel_installed: bool,
+    pub window_visible: bool,
+    pub update_available: bool,
+}
+
+impl TrayFingerprint {
+    pub(crate) fn from_gui(gui: &GuiState, window_visible: bool) -> Self {
+        Self {
+            lang: gui.active_lang(),
+            health_score: gui.health_score().map(|h| h.score),
+            is_daemon: matches!(gui.runtime_info.mode, BackendMode::Daemon { .. }),
+            sentinel_installed: gui
+                .sentinel_status
+                .as_ref()
+                .is_some_and(|s| s.service_installed),
+            window_visible,
+            update_available: gui
+                .update_check
+                .as_ref()
+                .is_some_and(|u| u.update_available),
+        }
+    }
+}
+
+pub(crate) fn should_sync_tray(
+    last_fingerprint: &mut Option<TrayFingerprint>,
+    next: TrayFingerprint,
+) -> bool {
+    if *last_fingerprint == Some(next) {
+        return false;
+    }
+    *last_fingerprint = Some(next);
+    true
+}
+
 /// Live Rune application state integrating [`GuiState`], [`GuiTaskManager`], system tray,
 /// and Linux in-window menus.
 pub struct RuneAppState {
@@ -438,6 +502,7 @@ pub struct RuneAppState {
     home_dir: PathBuf,
     tray: Option<Tray>,
     tray_rx: Option<mpsc::UnboundedReceiver<TrayEvent>>,
+    last_tray_fingerprint: Option<TrayFingerprint>,
     window_visible: bool,
     popup_menu: Option<PopupMenuRequest>,
     field_menu: Option<FieldMenuRequest>,
@@ -563,6 +628,7 @@ impl RuneAppState {
         if !self.gui.active_minimize_to_tray() {
             self.tray = None;
             self.tray_rx = None;
+            self.last_tray_fingerprint = None;
             return;
         }
         if self.tray.is_some() {
@@ -572,9 +638,9 @@ impl RuneAppState {
 
         let icon = load_tray_icon();
         let menu = build_tray_menu(&self.gui);
-        let lang = self.gui.active_lang();
+        let tooltip = build_tray_tooltip(&self.gui);
         let spec = TraySpec::new("dev.broomie.app", "Broomie", icon)
-            .tooltip(tr(lang, "tray.tooltip"))
+            .tooltip(tooltip)
             .icon_name("broomie")
             .menu(menu);
 
@@ -589,6 +655,8 @@ impl RuneAppState {
             Ok(tray) => {
                 self.tray = Some(tray);
                 self.tray_rx = Some(rx);
+                self.last_tray_fingerprint =
+                    Some(TrayFingerprint::from_gui(&self.gui, self.window_visible));
             }
             Err(err) => {
                 tracing::warn!(%err, "failed to create system tray icon");
@@ -597,16 +665,16 @@ impl RuneAppState {
     }
 
     fn sync_tray_menu(&mut self) {
-        if let Some(tray) = &self.tray {
-            tray.set_menu(build_tray_menu(&self.gui));
-            let lang = self.gui.active_lang();
-            let health = self
-                .gui
-                .health_score()
-                .map(|h| format!(" • {}: {}/100", tr(lang, "tray.health_label"), h.score))
-                .unwrap_or_default();
-            tray.set_tooltip(format!("{}{health}", tr(lang, "tray.tooltip")));
+        let Some(tray) = &self.tray else {
+            self.last_tray_fingerprint = None;
+            return;
+        };
+        let next = TrayFingerprint::from_gui(&self.gui, self.window_visible);
+        if !should_sync_tray(&mut self.last_tray_fingerprint, next) {
+            return;
         }
+        tray.set_menu(build_tray_menu(&self.gui));
+        tray.set_tooltip(build_tray_tooltip(&self.gui));
     }
 
     fn drain_tray_events(&mut self, tx: &mut Tx) {
@@ -637,6 +705,7 @@ impl RuneAppState {
                     }
                     "quit" => {
                         self.tray = None;
+                        self.last_tray_fingerprint = None;
                         tx.quit();
                     }
                     _ => {}
@@ -687,6 +756,15 @@ fn load_tray_icon() -> TrayIcon {
         }
         Err(_) => TrayIcon::rgba(0, 0, Vec::new()),
     }
+}
+
+fn build_tray_tooltip(gui: &GuiState) -> String {
+    let lang = gui.active_lang();
+    let health = gui
+        .health_score()
+        .map(|h| format!(" • {}: {}/100", tr(lang, "tray.health_label"), h.score))
+        .unwrap_or_default();
+    format!("{}{health}", tr(lang, "tray.tooltip"))
 }
 
 fn build_tray_menu(gui: &GuiState) -> Vec<TrayItem> {
@@ -1115,6 +1193,8 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::SetSearchQuery(q) => {
             gui.search_query = q.clone();
+            gui.list_pages.clear();
+            gui.rebuild_filtered_agent_cache();
         }
         GuiAction::ToggleCommandPalette => {
             gui.command_palette.open = !gui.command_palette.open;
@@ -1138,6 +1218,9 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::CloseJobsDrawer => {
             gui.jobs_drawer_open = false;
+        }
+        GuiAction::SetListPage { kind, page } => {
+            gui.list_pages.insert(*kind, *page);
         }
         GuiAction::SetDeletionMode(mode) => {
             gui.deletion_mode = *mode;
@@ -1176,12 +1259,15 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::SetCleanerCategoryFilter(cat) => {
             gui.cleaner_category_filter = *cat;
+            gui.reset_list_page(GuiListKind::Cleaner);
         }
         GuiAction::SetCleanerRiskFilter(rf) => {
             gui.cleaner_risk_filter = *rf;
+            gui.reset_list_page(GuiListKind::Cleaner);
         }
         GuiAction::ToggleCleanerAdminOnly => {
             gui.cleaner_admin_only = !gui.cleaner_admin_only;
+            gui.reset_list_page(GuiListKind::Cleaner);
         }
         GuiAction::ToggleCleanItem(id) => {
             gui.toggle_item_selection(id);
@@ -1285,6 +1371,8 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::ToggleAgentsAnomaliesOnly => {
             gui.agents_anomalies_only = !gui.agents_anomalies_only;
+            gui.reset_list_page(GuiListKind::Agents);
+            gui.rebuild_filtered_agent_cache();
         }
         GuiAction::SelectAgentPid(pid) => {
             gui.selected_agent_pid = *pid;
@@ -1313,6 +1401,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::SetAppsSourceFilter(src) => {
             gui.apps_source_filter = src.clone();
+            gui.reset_list_page(GuiListKind::AppsInstalled);
         }
         GuiAction::ToggleUninstallKeepData => {
             gui.uninstall_keep_data = !gui.uninstall_keep_data;
@@ -1322,12 +1411,14 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::SetOrphanConfidenceFilter(f) => {
             gui.orphan_confidence_filter = *f;
+            gui.reset_list_page(GuiListKind::AppsOrphans);
         }
         GuiAction::ToggleOrphanEntry(id) => {
             gui.toggle_orphan_selection(id);
         }
         GuiAction::SetOutdatedManagerFilter(mgr) => {
             gui.outdated_manager_filter = mgr.clone();
+            gui.reset_list_page(GuiListKind::AppsOutdated);
         }
         GuiAction::SetOptimizeSubView(sv) => {
             gui.optimize_subview = *sv;
@@ -1461,6 +1552,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::SetLogFilter(filter) => {
             gui.set_log_filter(*filter);
+            gui.reset_list_page(GuiListKind::Logs);
         }
         GuiAction::SelectLog(id) => {
             gui.select_log(*id);
@@ -2660,6 +2752,8 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
             s.gui.section = GuiSection::AppsStartup;
             s.gui.apps_subview = crate::state::AppsSubView::Uninstaller;
             s.gui.search_query = app_name.clone();
+            s.gui.list_pages.clear();
+            s.gui.rebuild_filtered_agent_cache();
             s.gui.widgets.search_edit.text = app_name;
             let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, GuiSection::AppsStartup);
             s.tasks.spawn_commands(slot, cmds);
@@ -2925,16 +3019,28 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
             let handle = s.app_handle.clone();
             let cancel = CancellationToken::new();
             s.rt_handle.spawn(async move {
-                let (ev_tx, mut ev_rx) = mpsc::channel(64);
+                let (ev_tx, ev_rx) = mpsc::channel(64);
                 let attach_fut = ctrl.attach_background_job(job_id, ev_tx, cancel);
                 let drain_fut = async {
-                    while let Some(ev) = ev_rx.recv().await {
-                        let h = handle.clone();
+                    let h = handle.clone();
+                    drain_batched_events(ev_rx, move |prog, candidates, ev| {
+                        let has_ev = ev.is_some();
                         h.update(move |app: &mut RuneAppState, tx: &mut Tx| {
-                            app.gui.apply_event(ev);
-                            schedule_toast_prune(&app.gui, tx);
+                            if let Some(p) = prog {
+                                app.gui.apply_event(p);
+                            }
+                            if !candidates.is_empty() {
+                                app.gui.apply_recovery_candidate_batch(candidates);
+                            }
+                            if let Some(ev) = ev {
+                                app.gui.apply_event(ev);
+                            }
+                            if has_ev {
+                                schedule_toast_prune(&app.gui, tx);
+                            }
                         });
-                    }
+                    })
+                    .await;
                 };
                 let (res, ()) = tokio::join!(attach_fut, drain_fut);
                 if let Err(err) = res {
@@ -3091,7 +3197,7 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
             if !s.gui.recovery.is_source_locked_encrypted()
                 && let Some(source_path) = s.gui.recovery.selected_source_path.clone()
             {
-                s.gui.recovery.candidates.clear();
+                s.gui.recovery.clear_candidates();
                 s.gui.recovery.virtual_tree.clear();
                 #[cfg(feature = "rune-ui")]
                 {
@@ -3629,6 +3735,27 @@ fn dispatch_elevation_command(s: &mut RuneAppState, credential: ElevationCredent
     }
 }
 
+type ThemeCacheEntry = ((ThemeKind, bool), Arc<BroomieTheme>);
+
+fn resolve_cached_theme(kind: ThemeKind, system_dark: bool) -> Arc<BroomieTheme> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<ThemeCacheEntry>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, theme)) = cache.iter().find(|(key, _)| *key == (kind, system_dark)) {
+            return Arc::clone(theme);
+        }
+        let theme = Arc::new(BroomieTheme::resolve(kind, system_dark));
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.push(((kind, system_dark), Arc::clone(&theme)));
+        theme
+    })
+}
+
 fn render_shell<S: GuiHost>(
     host: &S,
     cx: &mut Cx<S>,
@@ -3649,13 +3776,14 @@ fn render_shell<S: GuiHost>(
     } else {
         gui.config.lang
     };
-    let theme = BroomieTheme::resolve(active_theme_kind, cx.system_dark());
+    let theme_arc = resolve_cached_theme(active_theme_kind, cx.system_dark());
+    let theme = &*theme_arc;
     let k = &theme.kit;
 
     let mut layer = Vec::new();
-    let sidebar_el = render_sidebar(gui, &theme, active_lang, dispatch);
-    let header_el = render_header(gui, &theme, active_lang, cx, dispatch);
-    let content_el = views::render_active_section(host, gui, &theme, cx, &mut layer, dispatch);
+    let sidebar_el = render_sidebar(gui, theme, active_lang, dispatch);
+    let header_el = render_header(gui, theme, active_lang, cx, dispatch);
+    let content_el = views::render_active_section(host, gui, theme, cx, &mut layer, dispatch);
 
     let mut main_pane = col()
         .key("main-pane")
@@ -3745,7 +3873,7 @@ fn render_shell<S: GuiHost>(
 
     mount_global_overlays(
         gui,
-        &theme,
+        theme,
         active_lang,
         OverlayMenuState {
             popup_menu,
@@ -3757,7 +3885,7 @@ fn render_shell<S: GuiHost>(
         dispatch,
     );
 
-    if let Some(toast_overlay) = render_toast_region(gui, &theme, active_lang, dispatch) {
+    if let Some(toast_overlay) = render_toast_region(gui, theme, active_lang, dispatch) {
         layer.push(toast_overlay);
     }
 
@@ -3962,6 +4090,7 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
         })
         .on_visibility(|s: &mut RuneAppState, visible: bool, tx: &mut Tx| {
             s.window_visible = visible;
+            s.sync_tray_menu();
             if visible {
                 tx.wake_after(LIVE_POLL_INTERVAL);
             }
@@ -3971,6 +4100,7 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
                 s.ensure_tray();
                 if should_hide_to_tray(s.gui.active_minimize_to_tray(), s.tray.is_some()) {
                     s.window_visible = false;
+                    s.sync_tray_menu();
                     tx.wake_after(TRAY_POLL_INTERVAL);
                     return CloseResponse::Close;
                 }
@@ -3979,6 +4109,7 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
                 );
             }
             s.tray = None;
+            s.last_tray_fingerprint = None;
             tx.quit();
             CloseResponse::Close
         });
@@ -4004,6 +4135,7 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
             home_dir: init_home,
             tray: None,
             tray_rx: None,
+            last_tray_fingerprint: None,
             window_visible: true,
             popup_menu: None,
             field_menu: None,
@@ -4453,5 +4585,324 @@ mod tests {
         );
         assert!(!second);
         assert_eq!(gui.toasts.len(), 1);
+    }
+
+    #[test]
+    fn tray_fingerprint_skips_unchanged_and_syncs_on_change() {
+        let backend = MockCoreBackend::new();
+        let mut gui = GuiState::from_backend(&backend);
+        let mut cached: Option<TrayFingerprint> = None;
+
+        let fp0 = TrayFingerprint::from_gui(&gui, true);
+        assert!(should_sync_tray(&mut cached, fp0));
+        // Repeated sync with identical state (e.g. hover or search keystroke) must be skipped
+        assert!(!should_sync_tray(
+            &mut cached,
+            TrayFingerprint::from_gui(&gui, true)
+        ));
+
+        // Visibility change triggers sync
+        assert!(should_sync_tray(
+            &mut cached,
+            TrayFingerprint::from_gui(&gui, false)
+        ));
+        assert!(!should_sync_tray(
+            &mut cached,
+            TrayFingerprint::from_gui(&gui, false)
+        ));
+
+        // Update availability change triggers sync
+        gui.apply_event(CoreEvent::UpdateCheckReady(
+            broomie_core::UpdateCheckResult {
+                current_version: "0.2.0".to_string(),
+                latest_version: "0.3.0".to_string(),
+                update_available: true,
+                release_url: "https://example.invalid".to_string(),
+                asset_name: None,
+                asset_url: None,
+                sha256_url: None,
+                notes_excerpt: None,
+                from_cache: false,
+                checked_at: Some(chrono::Utc::now()),
+                next_check_at: Some(chrono::Utc::now()),
+            },
+        ));
+        assert!(should_sync_tray(
+            &mut cached,
+            TrayFingerprint::from_gui(&gui, false)
+        ));
+        assert!(!should_sync_tray(
+            &mut cached,
+            TrayFingerprint::from_gui(&gui, false)
+        ));
+    }
+
+    #[tokio::test]
+    async fn drain_batched_events_coalesces_recovery_progress_and_candidates() {
+        use broomie_core::recovery::{
+            DiskImageProgress, Extent, Recoverability, RecoveryScanProgress, RecoveryScanSummary,
+            RecoverySourceKind, RecoveryTier, RecoveryTimestamps, ScanMode, ValidationLevel,
+        };
+
+        let (tx, rx) = mpsc::channel::<CoreEvent>(32);
+        let make_cand = |id: u64, name: &str| RecoveryCandidate {
+            id,
+            tier: RecoveryTier::RawCarving,
+            category: MediaCategory::Image,
+            kind: "png".to_string(),
+            extension: "png".to_string(),
+            original_name: Some(name.to_string()),
+            virtual_path: Some(format!("/{name}")),
+            offset: id * 1024,
+            extents: vec![Extent {
+                offset: id * 1024,
+                length: 512,
+            }],
+            size_bytes: 512,
+            validation: ValidationLevel::Validated,
+            recoverability: Recoverability::High,
+            timestamps: RecoveryTimestamps::default(),
+            resident_data: None,
+        };
+
+        tx.send(CoreEvent::RecoveryScanProgress {
+            session_id: "s1".to_string(),
+            progress: RecoveryScanProgress {
+                phase: "carving-1".to_string(),
+                bytes_scanned: 100,
+                total_bytes: 1000,
+                candidates_found: 1,
+                bad_sector_ranges: 0,
+            },
+        })
+        .await
+        .unwrap();
+        tx.send(CoreEvent::RecoveryScanProgress {
+            session_id: "s1".to_string(),
+            progress: RecoveryScanProgress {
+                phase: "carving-2".to_string(),
+                bytes_scanned: 500,
+                total_bytes: 1000,
+                candidates_found: 2,
+                bad_sector_ranges: 0,
+            },
+        })
+        .await
+        .unwrap();
+        tx.send(CoreEvent::RecoveryCandidateFound {
+            session_id: "s1".to_string(),
+            candidate: make_cand(1, "first.png"),
+        })
+        .await
+        .unwrap();
+        tx.send(CoreEvent::RecoveryCandidateFound {
+            session_id: "s1".to_string(),
+            candidate: make_cand(1, "first_updated.png"),
+        })
+        .await
+        .unwrap();
+        tx.send(CoreEvent::RecoveryCandidateFound {
+            session_id: "s1".to_string(),
+            candidate: make_cand(2, "second.png"),
+        })
+        .await
+        .unwrap();
+        tx.send(CoreEvent::DiskImageProgress(DiskImageProgress {
+            bytes_done: 2048,
+            total_bytes: 4096,
+            bytes_unreadable: 0,
+            current_offset: 2048,
+        }))
+        .await
+        .unwrap();
+        drop(tx);
+
+        let backend = MockCoreBackend::new();
+        let mut gui = GuiState::from_backend(&backend);
+        let mut flush_calls = 0usize;
+        drain_batched_events(rx, |prog, candidates, ev| {
+            flush_calls += 1;
+            if let Some(p) = prog {
+                gui.apply_event(p);
+            }
+            if !candidates.is_empty() {
+                gui.apply_recovery_candidate_batch(candidates);
+            }
+            if let Some(e) = ev {
+                gui.apply_event(e);
+            }
+        })
+        .await;
+
+        assert_eq!(
+            flush_calls, 1,
+            "all rapid progress/candidates flush in one batch"
+        );
+        assert_eq!(gui.recovery.candidates.len(), 2);
+        assert_eq!(
+            gui.recovery.candidates[0].original_name.as_deref(),
+            Some("first_updated.png")
+        );
+        assert_eq!(
+            gui.recovery.image_progress.as_ref().map(|p| p.bytes_done),
+            Some(2048)
+        );
+
+        // Completion moves candidates out of summary without retaining a second copy
+        gui.apply_event(CoreEvent::RecoveryScanCompleted {
+            session_id: "s1".to_string(),
+            summary: RecoveryScanSummary {
+                source_path: PathBuf::from("/dev/loop0"),
+                source_kind: RecoverySourceKind::Volume,
+                filesystem: "ext4".to_string(),
+                mode: ScanMode::UnusedOnly,
+                total_bytes: 1000,
+                bytes_scanned: 1000,
+                candidates: vec![make_cand(1, "first_final.png"), make_cand(2, "second.png")],
+                virtual_tree: None,
+                bad_ranges: Vec::new(),
+                warnings: Vec::new(),
+                cancelled: false,
+            },
+            virtual_tree: Vec::new(),
+        });
+        assert_eq!(gui.recovery.candidates.len(), 2);
+        assert!(
+            gui.recovery
+                .scan_summary
+                .as_ref()
+                .is_some_and(|s| s.candidates.is_empty()),
+            "scan_summary must not store a duplicate copy of candidates"
+        );
+    }
+
+    #[test]
+    fn treemap_hover_leave_guard_and_memoization() {
+        let backend = MockCoreBackend::new();
+        let mut state = GuiState::from_backend(&backend);
+        state.section = GuiSection::Disk;
+        state.disk_subview = DiskSubView::SpaceLens;
+        state.apply_event(CoreEvent::DiskTreeReady(
+            broomie_core::analyzer::DiskTreeNode {
+                name: "root".to_string(),
+                path: PathBuf::from("/tmp/root"),
+                size_bytes: 1000,
+                apparent_bytes: 1000,
+                file_count: 10,
+                dir_count: 2,
+                is_dir: true,
+                modified_at: None,
+                children: vec![
+                    broomie_core::analyzer::DiskTreeNode {
+                        name: "alpha".to_string(),
+                        path: PathBuf::from("/tmp/root/alpha"),
+                        size_bytes: 600,
+                        apparent_bytes: 600,
+                        file_count: 6,
+                        dir_count: 0,
+                        is_dir: true,
+                        modified_at: None,
+                        children: Vec::new(),
+                    },
+                    broomie_core::analyzer::DiskTreeNode {
+                        name: "beta".to_string(),
+                        path: PathBuf::from("/tmp/root/beta"),
+                        size_bytes: 400,
+                        apparent_bytes: 400,
+                        file_count: 4,
+                        dir_count: 0,
+                        is_dir: true,
+                        modified_at: None,
+                        children: Vec::new(),
+                    },
+                ],
+            },
+        ));
+
+        let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+        rt.frame(0.0);
+        let (hits0, misses0) = rt.state.treemap_cache_stats();
+        assert_eq!(misses0, 1);
+        assert_eq!(hits0, 0);
+
+        let (ax, ay) = rt.find("disk-treemap-tile-0").expect("tile 0");
+        let (bx, by) = rt.find("disk-treemap-tile-1").expect("tile 1");
+
+        // Hover tile 0 -> tile 1 -> check out-of-order leave guard and treemap cache hits
+        rt.pointer_move(ax, ay);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.treemap_hovered_path,
+            Some(PathBuf::from("/tmp/root/alpha"))
+        );
+
+        rt.pointer_move(bx, by);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.treemap_hovered_path,
+            Some(PathBuf::from("/tmp/root/beta"))
+        );
+
+        let (hits1, misses1) = rt.state.treemap_cache_stats();
+        assert_eq!(misses1, 1, "hover frames must reuse memoized treemap rects");
+        assert!(hits1 >= 2);
+    }
+
+    #[test]
+    fn large_cleaner_list_pagination_caps_dom_and_pages() {
+        use broomie_core::ScanSummary;
+        use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+
+        let backend = MockCoreBackend::new();
+        let mut state = GuiState::from_backend(&backend);
+        state.section = GuiSection::Cleaner;
+
+        let items: Vec<CleanItem> = (0..65)
+            .map(|i| CleanItem {
+                id: format!("item.{i:03}"),
+                cleaner_id: "test".to_string(),
+                category: CleanerCategory::System,
+                label: format!("Cache Item {i}"),
+                path: PathBuf::from(format!("/tmp/cache/{i}")),
+                allowed_root: Some(PathBuf::from("/tmp/cache")),
+                size_bytes: 1024,
+                file_count: 1,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            })
+            .collect();
+        state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Quick,
+            items,
+            total_bytes: 65 * 1024,
+            selected_bytes: 0,
+            duration_ms: 5,
+        }));
+
+        let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+        rt.frame(0.0);
+        assert!(rt.find("cleaner-item-0").is_some());
+        assert!(rt.find("cleaner-item-49").is_some());
+        assert!(rt.find("cleaner-item-50").is_none());
+        assert!(rt.find("cleaner-pagination").is_some());
+
+        let (nx, ny) = rt.find("cleaner-next-page").expect("next page button");
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(0.0);
+        assert!(rt.find("cleaner-item-50").is_some());
+        assert!(rt.find("cleaner-item-64").is_some());
+        assert!(rt.find("cleaner-item-0").is_none());
+
+        let (px, py) = rt.find("cleaner-prev-page").expect("prev page button");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        assert!(rt.find("cleaner-item-0").is_some());
     }
 }

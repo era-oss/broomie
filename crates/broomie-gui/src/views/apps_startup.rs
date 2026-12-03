@@ -14,10 +14,11 @@ use crate::components::inspector::{
     status_pill,
 };
 use crate::state::{
-    AppsSubView, GuiAction, GuiState, RemnantConfidenceFilter, format_bytes,
+    AppsSubView, GuiAction, GuiListKind, GuiState, RemnantConfidenceFilter, format_bytes,
     format_remnant_confidence, format_remnant_kind,
 };
 use crate::theme::BroomieTheme;
+use crate::views::pagination_bar;
 use crate::widgets::GuiHost;
 
 fn format_startup_backend(backend: StartupBackend) -> &'static str {
@@ -168,6 +169,14 @@ fn render_uninstaller<S: GuiHost>(
         );
     }
 
+    let (start, end, page_bar) = pagination_bar(
+        theme,
+        "apps-installed",
+        GuiListKind::AppsInstalled,
+        apps.len(),
+        state,
+        dispatch,
+    );
     let mut list_inner = col().w_full().gap(6.0);
     if apps.is_empty() {
         list_inner = list_inner.child(empty_state(
@@ -177,11 +186,13 @@ fn render_uninstaller<S: GuiHost>(
             "Refresh Apps & Startup to list installed applications and remnants.",
         ));
     } else {
-        for (i, app) in apps.iter().enumerate() {
+        let selected_app_id = state
+            .selected_installed_app()
+            .map(|cur| cur.identifier.as_str());
+        for (offset, app) in apps[start..end].iter().enumerate() {
+            let i = start + offset;
             let id = app.identifier.clone();
-            let selected = state
-                .selected_installed_app()
-                .is_some_and(|cur| cur.identifier == app.identifier);
+            let selected = selected_app_id == Some(app.identifier.as_str());
             let source_label = format!("{:?}", app.source);
             let ver_label = app.version.as_deref().unwrap_or("—");
             let size_label = app
@@ -247,6 +258,12 @@ fn render_uninstaller<S: GuiHost>(
             stick_bottom: false,
         })
         .child(list_inner);
+
+    let mut list_pane = col().w_full().min_h(0.0).gap(6.0);
+    if let Some(bar) = page_bar {
+        list_pane = list_pane.child(bar);
+    }
+    list_pane = list_pane.child(list_col);
 
     let inspector_inner = if let Some(app) = state.selected_installed_app() {
         let remnants = state.remnants_for_app(app);
@@ -478,7 +495,7 @@ fn render_uninstaller<S: GuiHost>(
         })
         .child(inspector_inner);
 
-    let split = SplitPane::horizontal(state.widgets.split_apps_ratio, list_col, inspector)
+    let split = SplitPane::horizontal(state.widgets.split_apps_ratio, list_pane, inspector)
         .key("apps-split")
         .min_sizes(300.0, 280.0)
         .on_change(|s: &mut S, r: f32| {
@@ -578,7 +595,18 @@ fn render_orphans<S: GuiHost>(
                 .key("orphans-clean-btn"),
         );
 
+    let (start, end, page_bar) = pagination_bar(
+        theme,
+        "orphans",
+        GuiListKind::AppsOrphans,
+        orphans.len(),
+        state,
+        dispatch,
+    );
     let mut list_col = col().w_full().min_h(0.0).gap(6.0);
+    if let Some(bar) = page_bar {
+        list_col = list_col.child(bar);
+    }
     if orphans.is_empty() {
         list_col = list_col.child(empty_state(
             theme,
@@ -587,7 +615,8 @@ fn render_orphans<S: GuiHost>(
             "No orphaned application remnants match the current filter.",
         ));
     } else {
-        for (i, entry) in orphans.iter().enumerate() {
+        for (offset, entry) in orphans[start..end].iter().enumerate() {
+            let i = start + offset;
             let id = entry.id.clone();
             let checked = state.selected_orphan_ids.contains(&id);
             let conf_role = match entry.confidence {
@@ -788,8 +817,20 @@ fn render_outdated<S: GuiHost>(
                 .key("outdated-copy-all-btn"),
         );
 
+    let (start, end, page_bar) = pagination_bar(
+        theme,
+        "outdated",
+        GuiListKind::AppsOutdated,
+        pkgs.len(),
+        state,
+        dispatch,
+    );
     let mut list_col = col().w_full().min_h(0.0).gap(8.0);
-    for (i, pkg) in pkgs.iter().enumerate() {
+    if let Some(bar) = page_bar {
+        list_col = list_col.child(bar);
+    }
+    for (offset, pkg) in pkgs[start..end].iter().enumerate() {
+        let i = start + offset;
         let cmd = pkg.update_command.clone();
         let pkg_label = format!(
             "[{}] {} ({} -> {})",
@@ -888,8 +929,20 @@ fn render_startup<S: GuiHost>(
         );
     }
 
+    let (start, end, page_bar) = pagination_bar(
+        theme,
+        "startup",
+        GuiListKind::AppsStartup,
+        entries.len(),
+        state,
+        dispatch,
+    );
     let mut out = col().w_full().min_h(0.0).gap(6.0);
-    for (i, entry) in entries.iter().enumerate() {
+    if let Some(bar) = page_bar {
+        out = out.child(bar);
+    }
+    for (offset, entry) in entries[start..end].iter().enumerate() {
+        let i = start + offset;
         let id = entry.id.clone();
         let next_enabled = !entry.enabled;
         let backend_label = format_startup_backend(entry.backend);
