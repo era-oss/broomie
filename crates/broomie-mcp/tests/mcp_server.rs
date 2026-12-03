@@ -329,6 +329,26 @@ async fn tool_system_health_returns_platform_resources_and_alerts() {
     assert_eq!(sentinel_events.len(), 1);
     assert_eq!(sentinel_events[0]["app_name"], "Slack");
     assert_eq!(sentinel_events[0]["event_kind"], "app_trashed");
+
+    let auto_start = &payload["auto_start"];
+    assert!(
+        auto_start.is_object(),
+        "expected auto_start object in {payload}"
+    );
+    assert_eq!(auto_start["enabled"], false);
+    assert_eq!(auto_start["mode"], "Gui");
+    assert!(
+        auto_start["backend"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(auto_start["command"].is_null());
+    assert!(
+        auto_start["location"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(auto_start["detail"].as_str().is_some_and(|s| !s.is_empty()));
 }
 
 #[tokio::test]
@@ -1105,6 +1125,16 @@ async fn tool_system_health_real_read_only_backend_reports_hidden_space_insights
         "process_network should respect top=10 limit, got {}",
         proc_net.len()
     );
+    assert!(
+        payload["auto_start"].is_object(),
+        "expected auto_start object in {payload}"
+    );
+    assert!(payload["auto_start"]["enabled"].is_boolean());
+    assert!(
+        payload["auto_start"]["location"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
 
     let after_snapshot = collect_tree_snapshot(tmp.path()).expect("snapshot after");
     assert_eq!(
@@ -1123,6 +1153,7 @@ struct SystemHealthOverrideBackend {
     hw_mode: HardwareOverride,
     fail_network: bool,
     fail_sentinel: bool,
+    fail_auto_start: bool,
 }
 
 impl CoreBackend for SystemHealthOverrideBackend {
@@ -1171,6 +1202,9 @@ impl CoreBackend for SystemHealthOverrideBackend {
                 CoreCommand::ListSentinelEvents { .. } if self.fail_sentinel => Err(
                     BroomieError::Other("sentinel events unavailable".to_string()),
                 ),
+                CoreCommand::GetAutoStartStatus if self.fail_auto_start => Err(
+                    BroomieError::Other("auto-start status unavailable".to_string()),
+                ),
                 other => self.inner.execute(other, events, cancel).await,
             }
         })
@@ -1196,6 +1230,7 @@ async fn tool_system_health_applies_hardware_health_score_and_degrades_gracefull
         hw_mode: HardwareOverride::FailingSmart,
         fail_network: false,
         fail_sentinel: false,
+        fail_auto_start: false,
     });
 
     let resp = rpc(
@@ -1237,6 +1272,7 @@ async fn tool_system_health_applies_hardware_health_score_and_degrades_gracefull
         hw_mode: HardwareOverride::ErrorOut,
         fail_network: true,
         fail_sentinel: true,
+        fail_auto_start: true,
     });
 
     let degraded_resp = rpc(
@@ -1265,6 +1301,8 @@ async fn tool_system_health_applies_hardware_health_score_and_degrades_gracefull
     assert!(degraded_payload.get("sentinel_status").is_some());
     assert!(degraded_payload["sentinel_status"].is_null());
     assert_eq!(degraded_payload["recent_sentinel_events"], json!([]));
+    assert!(degraded_payload.get("auto_start").is_some());
+    assert!(degraded_payload["auto_start"].is_null());
     assert!(degraded_payload["health_score"]["score"].as_u64().is_some());
 }
 
@@ -1639,14 +1677,8 @@ async fn m3_read_only_tools_and_system_health_isolated_disk_zero_touch() {
     assert!(!paths.state_dir.exists());
 
     let isolated_backend: Arc<dyn CoreBackend> = Arc::new(
-        RealCoreBackend::with_context(
-            broomie_core::platform::PlatformProfile::detect(),
-            paths.clone(),
-            BroomieConfig::default(),
-            None,
-        )
-        .expect("construct isolated RealCoreBackend")
-        .with_read_only(true),
+        RealCoreBackend::new_read_only_with_paths(paths.clone())
+            .expect("construct isolated read-only RealCoreBackend"),
     );
 
     // 1. scan_media_duplicates
@@ -1736,6 +1768,8 @@ async fn m3_read_only_tools_and_system_health_isolated_disk_zero_touch() {
     assert!(health_payload["process_network"].is_array());
     assert!(health_payload["sentinel_status"].is_object());
     assert_eq!(health_payload["recent_sentinel_events"], json!([]));
+    assert!(health_payload["auto_start"].is_object());
+    assert_eq!(health_payload["auto_start"]["enabled"], false);
 
     // Verify ZERO files/dirs created in config_dir / data_dir / cache_dir / state_dir or anywhere in tmp
     assert!(!paths.config_dir.exists());

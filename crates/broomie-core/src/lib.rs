@@ -1,5 +1,6 @@
 //! UI-agnostic async engine, [`SafetyGuard`], configuration, and `CoreCommand`/`CoreEvent` bus.
 
+pub mod autostart;
 pub mod config;
 pub mod diagnostics;
 pub mod engine;
@@ -15,6 +16,14 @@ pub mod smart_care;
 pub mod touchid;
 pub mod update;
 
+#[cfg(target_os = "windows")]
+pub use autostart::NativeWindowsRunKeyStore;
+pub use autostart::{
+    AutoStartBackend, AutoStartMode, AutoStartStatus, WindowsRunKeyStore, autostart_status,
+    autostart_status_for_os, build_linux_xdg_desktop_entry, build_macos_launch_agent_plist,
+    build_windows_run_command, parse_linux_xdg_desktop_entry, parse_macos_launch_agent_plist,
+    parse_windows_run_command, resolve_autostart_command, set_autostart, set_autostart_for_os,
+};
 pub use broomie_analyzer as analyzer;
 pub use broomie_cleaners as cleaners;
 pub use broomie_monitor as monitor;

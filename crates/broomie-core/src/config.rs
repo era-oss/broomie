@@ -140,6 +140,8 @@ pub struct BroomieConfig {
     /// Opt-in scheduled auto-hygiene profiles (all disabled by default).
     #[serde(default = "default_hygiene_profiles")]
     pub hygiene_profiles: Vec<HygieneProfile>,
+    /// Whether Broomie is configured to start automatically with the OS user session.
+    pub start_with_system: bool,
 }
 
 impl Default for BroomieConfig {
@@ -156,6 +158,7 @@ impl Default for BroomieConfig {
             runaway_rss_mb: 2048,
             radar_interval_minutes: 60,
             hygiene_profiles: default_hygiene_profiles(),
+            start_with_system: false,
         }
     }
 }

@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::autostart::{AutoStartMode, AutoStartStatus};
 use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 use crate::diagnostics::DiagnosticEntry;
 use crate::error::BroomieError;
@@ -137,6 +138,11 @@ pub enum CoreCommand {
         entry: StartupEntry,
         enabled: bool,
     },
+    GetAutoStartStatus,
+    SetAutoStart {
+        enabled: bool,
+        mode: AutoStartMode,
+    },
     ListInstalledApps,
     FindAppRemnants {
         app_filter: Option<String>,
@@ -217,6 +223,7 @@ pub enum CoreEvent {
         id: String,
         enabled: bool,
     },
+    AutoStartStatusReady(AutoStartStatus),
     UninstallerReady {
         apps: Vec<InstalledApp>,
         remnants: Vec<AppRemnant>,

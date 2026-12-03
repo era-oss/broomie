@@ -3649,4 +3649,163 @@ mod tests {
             "must not print started banner when watcher cannot start: {output}"
         );
     }
+
+    #[tokio::test]
+    async fn autostart_status_enable_disable_json_roundtrip() {
+        let backend = mock_backend();
+
+        // 1. Initial status is disabled.
+        let cli_status =
+            Cli::try_parse_from(["broomie", "autostart", "status", "--json"]).expect("parse");
+        let mut out_status = Vec::new();
+        execute_cli(cli_status, backend.clone(), &mut out_status)
+            .await
+            .expect("autostart status --json");
+        let status_val: serde_json::Value =
+            serde_json::from_slice(&out_status).expect("valid status json");
+        assert_eq!(status_val["enabled"], false);
+        assert_eq!(status_val["mode"], "Gui");
+        assert_eq!(status_val["backend"], "LinuxXdgAutostart");
+        assert!(status_val["command"].is_null());
+        assert!(
+            status_val["location"]
+                .as_str()
+                .is_some_and(|s| s.contains("broomie.desktop"))
+        );
+        assert!(!backend.config().start_with_system);
+
+        // 2. Enable in sentinel mode.
+        let cli_enable = Cli::try_parse_from([
+            "broomie",
+            "autostart",
+            "enable",
+            "--mode",
+            "sentinel",
+            "--json",
+        ])
+        .expect("parse");
+        let mut out_enable = Vec::new();
+        execute_cli(cli_enable, backend.clone(), &mut out_enable)
+            .await
+            .expect("autostart enable --mode sentinel --json");
+        let enable_val: serde_json::Value =
+            serde_json::from_slice(&out_enable).expect("valid enable json");
+        assert_eq!(enable_val["enabled"], true);
+        assert_eq!(enable_val["mode"], "Sentinel");
+        assert!(
+            enable_val["command"]
+                .as_str()
+                .is_some_and(|c| c.contains("sentinel run"))
+        );
+        assert!(backend.config().start_with_system);
+
+        // 3. Disable resets to disabled.
+        let cli_disable =
+            Cli::try_parse_from(["broomie", "autostart", "disable", "--json"]).expect("parse");
+        let mut out_disable = Vec::new();
+        execute_cli(cli_disable, backend.clone(), &mut out_disable)
+            .await
+            .expect("autostart disable --json");
+        let disable_val: serde_json::Value =
+            serde_json::from_slice(&out_disable).expect("valid disable json");
+        assert_eq!(disable_val["enabled"], false);
+        assert_eq!(disable_val["mode"], "Gui");
+        assert!(disable_val["command"].is_null());
+        assert!(!backend.config().start_with_system);
+    }
+
+    #[tokio::test]
+    async fn autostart_enable_defaults_to_gui_mode() {
+        let backend = mock_backend();
+
+        let cli_enable =
+            Cli::try_parse_from(["broomie", "autostart", "enable", "--json"]).expect("parse");
+        let mut out = Vec::new();
+        execute_cli(cli_enable, backend.clone(), &mut out)
+            .await
+            .expect("autostart enable --json");
+
+        let val: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+        assert_eq!(val["enabled"], true);
+        assert_eq!(val["mode"], "Gui");
+        assert_eq!(val["command"], "/usr/bin/broomie-gui");
+        assert!(backend.config().start_with_system);
+    }
+
+    #[tokio::test]
+    async fn autostart_human_output_formatting_for_status_enable_disable() {
+        let backend = mock_backend();
+
+        // 1. Status (disabled)
+        let cli_status = Cli::try_parse_from(["broomie", "autostart", "status"]).expect("parse");
+        let mut out_status = Vec::new();
+        execute_cli(cli_status, backend.clone(), &mut out_status)
+            .await
+            .expect("autostart status");
+        let status_text = String::from_utf8(out_status).expect("utf8");
+        assert!(status_text.contains("Broomie Auto-Start Status"));
+        assert!(status_text.contains("Status:   Disabled"));
+        assert!(status_text.contains("Backend:  Linux XDG Autostart"));
+        assert!(status_text.contains("Mode:     GUI"));
+        assert!(status_text.contains("Location:"));
+        assert!(status_text.contains("Command:  (none)"));
+        assert!(status_text.contains("Detail:   Mock autostart disabled"));
+
+        // 2. Enable (sentinel)
+        let cli_enable =
+            Cli::try_parse_from(["broomie", "autostart", "enable", "--mode", "sentinel"])
+                .expect("parse");
+        let mut out_enable = Vec::new();
+        execute_cli(cli_enable, backend.clone(), &mut out_enable)
+            .await
+            .expect("autostart enable");
+        let enable_text = String::from_utf8(out_enable).expect("utf8");
+        assert!(enable_text.contains("Status:   Enabled"));
+        assert!(enable_text.contains("Backend:  Linux XDG Autostart"));
+        assert!(enable_text.contains("Mode:     Sentinel"));
+        assert!(enable_text.contains("sentinel run"));
+        assert!(enable_text.contains("Detail:"));
+
+        // 3. Disable
+        let cli_disable = Cli::try_parse_from(["broomie", "autostart", "disable"]).expect("parse");
+        let mut out_disable = Vec::new();
+        execute_cli(cli_disable, backend, &mut out_disable)
+            .await
+            .expect("autostart disable");
+        let disable_text = String::from_utf8(out_disable).expect("utf8");
+        assert!(disable_text.contains("Status:   Disabled"));
+        assert!(disable_text.contains("Mode:     GUI"));
+        assert!(disable_text.contains("Command:  (none)"));
+
+        // 4. Verify macOS and Windows backend human labels
+        let mac_status = broomie_core::AutoStartStatus {
+            enabled: true,
+            mode: broomie_core::AutoStartMode::Gui,
+            backend: broomie_core::AutoStartBackend::MacOsLaunchAgent,
+            command: Some("/Applications/Broomie.app/Contents/MacOS/broomie".to_string()),
+            location: "/Users/test/Library/LaunchAgents/com.broomie.autostart.plist".to_string(),
+            detail: "Configured".to_string(),
+        };
+        let mut out_mac = Vec::new();
+        crate::commands::autostart::write_autostart_status(&mut out_mac, &mac_status, false)
+            .expect("mac output");
+        let mac_text = String::from_utf8(out_mac).expect("utf8");
+        assert!(mac_text.contains("Backend:  macOS LaunchAgent"));
+        assert!(mac_text.contains("Mode:     GUI"));
+
+        let win_status = broomie_core::AutoStartStatus {
+            enabled: false,
+            mode: broomie_core::AutoStartMode::Sentinel,
+            backend: broomie_core::AutoStartBackend::WindowsRegistryRun,
+            command: None,
+            location: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Broomie".to_string(),
+            detail: "Not configured".to_string(),
+        };
+        let mut out_win = Vec::new();
+        crate::commands::autostart::write_autostart_status(&mut out_win, &win_status, false)
+            .expect("win output");
+        let win_text = String::from_utf8(out_win).expect("utf8");
+        assert!(win_text.contains("Backend:  Windows Registry Run"));
+        assert!(win_text.contains("Mode:     Sentinel"));
+    }
 }

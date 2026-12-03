@@ -3,8 +3,8 @@ use broomie_core::cleaners::{CleanMethod, CleanerCategory, ProjectActivityStatus
 use broomie_core::monitor::{AgentRole, AgentState, HealthGrade};
 use broomie_core::platform::{ElevationTool, LinuxDistro, OsKind, PrivilegeLevel};
 use broomie_core::{
-    DeletionMode, IconSet, Language, OptimizationCategory, OptimizationRisk, OptimizationSeverity,
-    ScanProfile,
+    AutoStartBackend, AutoStartMode, DeletionMode, IconSet, Language, OptimizationCategory,
+    OptimizationRisk, OptimizationSeverity, ScanProfile,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -794,6 +794,32 @@ pub fn format_startup_backend_label(backend: StartupBackend, lang: Language) -> 
         (StartupBackend::WindowsRunKey, Language::Vi) => "Khóa Run Windows",
         (StartupBackend::WindowsStartupFolder, Language::En) => "Startup Folder",
         (StartupBackend::WindowsStartupFolder, Language::Vi) => "Thư mục Startup",
+    }
+}
+
+/// Human-readable OS-native label for [`AutoStartBackend`] (zero `{:?}` leaks).
+pub fn format_autostart_backend_label(backend: AutoStartBackend) -> &'static str {
+    match backend {
+        AutoStartBackend::LinuxXdgAutostart => "Linux XDG Autostart",
+        AutoStartBackend::MacOsLaunchAgent => "macOS LaunchAgent",
+        AutoStartBackend::WindowsRegistryRun => "Windows Registry Run",
+    }
+}
+
+/// Human-readable label for [`AutoStartMode`] (zero `{:?}` leaks).
+pub fn format_autostart_mode_label(mode: AutoStartMode) -> &'static str {
+    match mode {
+        AutoStartMode::Gui => "GUI",
+        AutoStartMode::Sentinel => "Sentinel",
+    }
+}
+
+/// Fallback OS-native auto-start backend label derived from [`OsKind`] before status loads.
+pub fn format_default_autostart_backend_label(os: &OsKind) -> &'static str {
+    match os {
+        OsKind::Linux(_) => "Linux XDG Autostart",
+        OsKind::MacOs { .. } => "macOS LaunchAgent",
+        OsKind::Windows { .. } => "Windows Registry Run",
     }
 }
 

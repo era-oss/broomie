@@ -42,6 +42,12 @@ const FORBIDDEN_DEBUG_STRINGS: &[&str] = &[
     "BrokenFilesReport",
     "SentinelStatus",
     "SentinelEventRecord",
+    "AutoStartBackend::",
+    "AutoStartMode::",
+    "AutoStartStatus",
+    "LinuxXdgAutostart",
+    "MacOsLaunchAgent",
+    "WindowsRegistryRun",
 ];
 
 fn buffer_to_string(buf: &Buffer) -> String {
@@ -149,6 +155,7 @@ async fn populated_state_with(backend: Arc<dyn CoreBackend>) -> (Arc<dyn CoreBac
         CoreCommand::ListStartup,
         CoreCommand::SentinelStatus,
         CoreCommand::ListSentinelEvents { limit: 20 },
+        CoreCommand::GetAutoStartStatus,
         CoreCommand::ScanOptimizations,
         CoreCommand::ListDiagnosticLogs { limit: 50 },
     ];

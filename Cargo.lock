@@ -651,6 +651,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "trash",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

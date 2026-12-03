@@ -4266,3 +4266,141 @@ async fn wave3_clean_completed_prunes_smart_care_and_sentinel_toggle_and_scroll_
     state.apply_action(Action::MoveUp);
     assert_eq!(state.inspector_scroll, max_insp.saturating_sub(1));
 }
+
+#[tokio::test]
+async fn tools_settings_start_with_system_render_and_toggle() {
+    use broomie_core::AutoStartMode;
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+
+    // Entering TabId::Tools and refreshing (`s`/`r`) dispatch GetAutoStartStatus
+    let enter_eff = state.apply_action(Action::SelectTab(TabId::Tools));
+    assert!(
+        enter_eff
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::GetAutoStartStatus)))
+    );
+    let refresh_eff = state.apply_action(Action::TriggerScan);
+    assert!(
+        refresh_eff
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::GetAutoStartStatus)))
+    );
+
+    for eff in enter_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    let initial_status = state
+        .auto_start_status
+        .as_ref()
+        .expect("auto_start_status populated on entering Tools");
+    assert!(!initial_status.enabled);
+    assert_eq!(initial_status.mode, AutoStartMode::Gui);
+
+    state.tools_subview = ToolsSubView::Settings;
+    state.settings_selected = 8; // Start with System
+
+    // Verify EN & VI rendering across compact (80x24) and wide (130x38) viewports
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        for (w, h) in [(80, 24), (130, 38)] {
+            let (_buf, txt) = draw_to_string(&mut state, w, h);
+            match lang {
+                Language::En => {
+                    assert!(
+                        txt.contains("Start with System"),
+                        "missing EN label at {w}x{h}:\n{txt}"
+                    );
+                    assert!(
+                        txt.contains("Disabled"),
+                        "missing EN Disabled badge at {w}x{h}:\n{txt}"
+                    );
+                }
+                Language::Vi => {
+                    assert!(
+                        txt.contains("Khởi động cùng hệ thống"),
+                        "missing VI label at {w}x{h}:\n{txt}"
+                    );
+                    assert!(
+                        txt.contains("Đang tắt"),
+                        "missing VI Đang tắt badge at {w}x{h}:\n{txt}"
+                    );
+                }
+            }
+            assert!(
+                txt.contains("Linux XDG Autostart"),
+                "missing backend label at {w}x{h}:\n{txt}"
+            );
+            assert!(txt.contains("GUI"), "missing GUI mode at {w}x{h}:\n{txt}");
+            assert!(
+                txt.contains("broomie.desktop"),
+                "missing backing location at {w}x{h}:\n{txt}"
+            );
+            assert!(!txt.contains("LinuxXdgAutostart"));
+            assert!(!txt.contains("AutoStartMode"));
+        }
+    }
+
+    // Pressing Enter in Settings toggles Start with System ON and emits toast
+    state.language = Language::En;
+    state.dismiss_toasts();
+    let toggle_on_eff = state.apply_action(Action::EnterItem);
+    assert!(toggle_on_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SetAutoStart {
+            enabled: true,
+            mode: AutoStartMode::Gui
+        })
+    )));
+    for eff in toggle_on_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.auto_start_status.as_ref().unwrap().enabled);
+    assert!(state.config.start_with_system);
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.message.contains("Start with System: Enabled"))
+    );
+
+    let (_buf_en_on, txt_en_on) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_en_on.contains("Enabled"));
+
+    // Command Palette "Toggle Start with System" dispatches SetAutoStart { enabled: false, .. }
+    state.language = Language::Vi;
+    state.dismiss_toasts();
+    state.apply_action(Action::OpenCommandPalette);
+    for ch in "Khởi động cùng hệ thống".chars() {
+        state.apply_action(Action::InputEvent(KeyEvent::new(
+            KeyCode::Char(ch),
+            KeyModifiers::NONE,
+        )));
+    }
+    let palette_eff = state.apply_action(Action::Confirm);
+    assert!(palette_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SetAutoStart {
+            enabled: false,
+            mode: AutoStartMode::Gui
+        })
+    )));
+    for eff in palette_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(!state.auto_start_status.as_ref().unwrap().enabled);
+    assert!(!state.config.start_with_system);
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.message.contains("Khởi động cùng hệ thống: Đang tắt"))
+    );
+}

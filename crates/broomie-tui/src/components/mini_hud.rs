@@ -964,7 +964,7 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                     ("/", "key.filter"),
                 ],
                 ToolsSubView::Settings => vec![
-                    ("Enter", "key.change"),
+                    ("Space/Enter", "key.toggle"),
                     ("S", "key.save"),
                     ("t", "key.theme"),
                     ("L", "key.lang"),

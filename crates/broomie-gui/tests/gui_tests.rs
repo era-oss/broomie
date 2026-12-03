@@ -17,9 +17,10 @@ use broomie_core::platform::{
     PrivilegeLevel, StandardPaths,
 };
 use broomie_core::{
-    BroomieConfig, BroomieError, CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand,
-    CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, MockCoreBackend,
-    OptimizationApplyResult, OptimizationOutcome, ScanProfile, ScanSummary,
+    AutoStartBackend, AutoStartMode, AutoStartStatus, BroomieConfig, BroomieError,
+    CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
+    DiagnosticEntry, DiagnosticLevel, MockCoreBackend, OptimizationApplyResult,
+    OptimizationOutcome, ScanProfile, ScanSummary,
 };
 use broomie_gui::{
     GUI_LARGE_FILE_THRESHOLDS_MB, GuiAdapter, GuiCleanAction, GuiError, GuiLogFilter,
@@ -43,6 +44,7 @@ async fn adapter_refreshes_all_gui_sections_with_mock_backend() {
     assert!(state.scan_summary.is_some());
     assert!(state.resources.is_some());
     assert!(state.hardware_health.is_some());
+    assert!(state.auto_start_status.is_some());
     assert!(state.agents.is_some());
 
     adapter
@@ -2407,6 +2409,197 @@ mod rune_headless_tests {
             "Scanning orphaned app data and outdated packages..."
         );
     }
+
+    #[tokio::test]
+    async fn headless_rune_runtime_renders_dashboard_autostart_card() {
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend);
+        let mut state = adapter.initial_state();
+
+        adapter
+            .refresh_section(&mut state, GuiSection::Dashboard)
+            .await
+            .expect("refresh dashboard");
+        let initial_status = state
+            .auto_start_status
+            .as_ref()
+            .expect("dashboard refresh populates auto_start_status")
+            .clone();
+        assert!(!initial_status.enabled);
+        let expected_mechanism =
+            broomie_gui::state::format_autostart_backend(initial_status.backend);
+
+        let mut rt = new_headless_runtime(state, (1280.0, 960.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("dashboard-autostart-card").is_some());
+        assert!(rt.find("dashboard-autostart-pill").is_some());
+        assert!(rt.find("dashboard-autostart-toggle").is_some());
+
+        let labels_disabled = collect_a11y_labels(&rt);
+        assert!(
+            labels_disabled.iter().any(|l| {
+                l.contains("Start with System")
+                    && l.contains("Disabled")
+                    && l.contains(expected_mechanism)
+                    && l.contains(&initial_status.location)
+            }),
+            "expected Start with System disabled details in dashboard labels: {labels_disabled:?}"
+        );
+        assert!(
+            labels_disabled.iter().any(|l| l == "Enable"),
+            "expected Enable toggle label when autostart is disabled: {labels_disabled:?}"
+        );
+
+        // Clicking Enable updates status message for headless test handler.
+        let (tx, ty) = rt
+            .find("dashboard-autostart-toggle")
+            .expect("dashboard-autostart-toggle");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(0.0);
+        assert_eq!(rt.state.status_message, "Enabling Start with System...");
+
+        // Enabling via adapter updates the card pill to Enabled and button to Disable.
+        let mut enabled_state = rt.state.clone();
+        adapter
+            .set_auto_start(&mut enabled_state, true, AutoStartMode::Gui)
+            .await
+            .expect("set auto start enabled");
+        rt.update(move |s, _tx| {
+            *s = enabled_state;
+        });
+        rt.frame(0.0);
+
+        let labels_enabled = collect_a11y_labels(&rt);
+        assert!(
+            labels_enabled.iter().any(|l| {
+                l.contains("Start with System")
+                    && l.contains("Enabled")
+                    && l.contains(expected_mechanism)
+                    && l.contains(&initial_status.location)
+            }),
+            "expected Start with System enabled details in dashboard labels: {labels_enabled:?}"
+        );
+        assert!(
+            labels_enabled.iter().any(|l| l == "Disable"),
+            "expected Disable toggle label when autostart is enabled: {labels_enabled:?}"
+        );
+
+        let (dx, dy) = rt
+            .find("dashboard-autostart-toggle")
+            .expect("dashboard-autostart-toggle");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.status_message, "Disabling Start with System...");
+    }
+}
+
+#[test]
+fn apply_event_auto_start_status_ready_syncs_config_and_formats_cleanly() {
+    assert_eq!(
+        broomie_gui::state::format_autostart_backend(AutoStartBackend::LinuxXdgAutostart),
+        "Linux XDG Autostart"
+    );
+    assert_eq!(
+        broomie_gui::state::format_autostart_backend(AutoStartBackend::MacOsLaunchAgent),
+        "macOS LaunchAgent"
+    );
+    assert_eq!(
+        broomie_gui::state::format_autostart_backend(AutoStartBackend::WindowsRegistryRun),
+        "Windows Registry Run"
+    );
+    assert_eq!(
+        broomie_gui::state::format_autostart_mode(AutoStartMode::Gui),
+        "Desktop App"
+    );
+    assert_eq!(
+        broomie_gui::state::format_autostart_mode(AutoStartMode::Sentinel),
+        "Sentinel Watcher"
+    );
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    state.busy = true;
+    assert!(!state.config.start_with_system);
+    assert!(state.auto_start_status.is_none());
+
+    let enabled = AutoStartStatus {
+        enabled: true,
+        mode: AutoStartMode::Gui,
+        backend: AutoStartBackend::MacOsLaunchAgent,
+        command: Some("/Applications/Broomie.app/Contents/MacOS/broomie".to_string()),
+        location: "~/Library/LaunchAgents/com.broomie.autostart.plist".to_string(),
+        detail: "LaunchAgent installed".to_string(),
+    };
+    state.apply_event(CoreEvent::AutoStartStatusReady(enabled.clone()));
+    assert!(!state.busy);
+    assert!(state.config.start_with_system);
+    assert_eq!(state.auto_start_status.as_ref(), Some(&enabled));
+    assert!(state.status_message.contains("enabled"));
+    assert!(state.status_message.contains("macOS LaunchAgent"));
+    assert!(!state.status_message.contains("MacOsLaunchAgent"));
+
+    let disabled = AutoStartStatus {
+        enabled: false,
+        mode: AutoStartMode::Sentinel,
+        backend: AutoStartBackend::WindowsRegistryRun,
+        command: None,
+        location: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Broomie".to_string(),
+        detail: "Registry entry removed".to_string(),
+    };
+    state.apply_event(CoreEvent::AutoStartStatusReady(disabled.clone()));
+    assert!(!state.config.start_with_system);
+    assert_eq!(state.auto_start_status.as_ref(), Some(&disabled));
+    assert!(state.status_message.contains("disabled"));
+    assert!(state.status_message.contains("Windows Registry Run"));
+    assert!(!state.status_message.contains("WindowsRegistryRun"));
+}
+
+#[tokio::test]
+async fn adapter_refreshes_and_toggles_auto_start() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+
+    adapter
+        .refresh_auto_start(&mut state)
+        .await
+        .expect("refresh auto start");
+    assert!(
+        state
+            .auto_start_status
+            .as_ref()
+            .is_some_and(|st| !st.enabled)
+    );
+    assert!(!state.config.start_with_system);
+
+    adapter
+        .set_auto_start(&mut state, true, AutoStartMode::Gui)
+        .await
+        .expect("enable auto start");
+    let enabled_status = state
+        .auto_start_status
+        .as_ref()
+        .expect("enabled auto start status");
+    assert!(enabled_status.enabled);
+    assert_eq!(enabled_status.mode, AutoStartMode::Gui);
+    assert!(enabled_status.command.is_some());
+    assert!(!enabled_status.location.is_empty());
+    assert!(state.config.start_with_system);
+
+    adapter
+        .set_auto_start(&mut state, false, AutoStartMode::Gui)
+        .await
+        .expect("disable auto start");
+    let disabled_status = state
+        .auto_start_status
+        .as_ref()
+        .expect("disabled auto start status");
+    assert!(!disabled_status.enabled);
+    assert!(disabled_status.command.is_none());
+    assert!(!state.config.start_with_system);
 }
 
 #[tokio::test]

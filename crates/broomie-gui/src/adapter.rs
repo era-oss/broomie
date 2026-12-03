@@ -5,8 +5,8 @@ use broomie_core::analyzer::LargeOldFilter;
 use broomie_core::cleaners::CleanItem;
 use broomie_core::platform::ElevationCredential;
 use broomie_core::{
-    BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode, OptimizationRecommendation,
-    ScanProfile,
+    AutoStartMode, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
+    OptimizationRecommendation, ScanProfile,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -68,6 +68,7 @@ impl GuiAdapter {
                     CoreCommand::SampleResources,
                     CoreCommand::SampleHardwareHealth,
                     CoreCommand::ScanAgents,
+                    CoreCommand::GetAutoStartStatus,
                 ];
                 self.dispatch_section_commands(state, "Dashboard", cmds, cancel)
                     .await?;
@@ -463,6 +464,49 @@ impl GuiAdapter {
     ) -> Result<(), GuiError> {
         self.dispatch_command_cancellable(state, CoreCommand::UninstallSentinelService, cancel)
             .await
+    }
+
+    /// Refreshes the OS login auto-start status.
+    pub async fn refresh_auto_start(&self, state: &mut GuiState) -> Result<(), GuiError> {
+        self.refresh_auto_start_cancellable(state, CancellationToken::new())
+            .await
+    }
+
+    /// Refreshes the OS login auto-start status respecting `cancel`.
+    pub async fn refresh_auto_start_cancellable(
+        &self,
+        state: &mut GuiState,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(state, CoreCommand::GetAutoStartStatus, cancel)
+            .await
+    }
+
+    /// Enables or disables OS login auto-start for `mode`.
+    pub async fn set_auto_start(
+        &self,
+        state: &mut GuiState,
+        enabled: bool,
+        mode: AutoStartMode,
+    ) -> Result<(), GuiError> {
+        self.set_auto_start_cancellable(state, enabled, mode, CancellationToken::new())
+            .await
+    }
+
+    /// Enables or disables OS login auto-start for `mode`, respecting `cancel`.
+    pub async fn set_auto_start_cancellable(
+        &self,
+        state: &mut GuiState,
+        enabled: bool,
+        mode: AutoStartMode,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command_cancellable(
+            state,
+            CoreCommand::SetAutoStart { enabled, mode },
+            cancel,
+        )
+        .await
     }
 
     /// Refreshes all read-only sections (including Sentinel status and recent events) while

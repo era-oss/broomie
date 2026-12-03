@@ -536,13 +536,17 @@ fn render_command_palette(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     let items: Vec<ListItem<'_>> = filtered
         .iter()
         .map(|cmd| {
-            ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!("{:<w$}", cmd.label, w = label_w),
-                    Style::default().fg(palette.surface_fg()),
-                ),
-                Span::styled(format!(" [{}] ", cmd.hint), palette.pill_secondary_style()),
-            ]))
+            let mut spans = vec![Span::styled(
+                format!("{:<w$}", cmd.label, w = label_w),
+                Style::default().fg(palette.surface_fg()),
+            )];
+            if !cmd.hint.is_empty() {
+                spans.push(Span::styled(
+                    format!(" [{}] ", cmd.hint),
+                    palette.pill_secondary_style(),
+                ));
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
 

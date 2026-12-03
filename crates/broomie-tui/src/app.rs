@@ -32,11 +32,12 @@ use broomie_core::storage::{
     AuditRecord, DirGrowthRecord, ProcessWriteSummary, SentinelEventRecord,
 };
 use broomie_core::{
-    BroomieConfig, BroomieError, CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
-    DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, IconSet, Language, OptimizationAction,
-    OptimizationOutcome, OptimizationRecommendation, OptimizationReport, ScanProfile, ScanSummary,
-    SmartCareApplyResult, SmartCareReport, ThemeKind, clean_item_from_duplicate_path,
-    clean_item_from_hygiene_path, format_bug_report, global_diagnostics,
+    AutoStartMode, AutoStartStatus, BroomieConfig, BroomieError, CleanSummary, CoreBackend,
+    CoreCommand, CoreEvent, DeletionMode, DiagnosticCounts, DiagnosticEntry, DiagnosticLevel,
+    IconSet, Language, OptimizationAction, OptimizationOutcome, OptimizationRecommendation,
+    OptimizationReport, ScanProfile, ScanSummary, SmartCareApplyResult, SmartCareReport, ThemeKind,
+    clean_item_from_duplicate_path, clean_item_from_hygiene_path, format_bug_report,
+    global_diagnostics,
 };
 use chrono::Utc;
 use crossterm::cursor::{Hide, Show};
@@ -65,8 +66,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::action::{Action, map_key_event, map_mouse_event};
 use crate::components::toasts::{MAX_QUEUED_TOASTS, ToastNotification, toast_ttl};
 use crate::components::widgets::{
-    LayoutTier, format_bytes, format_optimization_category_label, format_pids_label, icon_set_name,
-    next_icon_set,
+    LayoutTier, format_autostart_backend_label, format_autostart_mode_label, format_bytes,
+    format_optimization_category_label, format_pids_label, icon_set_name, next_icon_set,
 };
 use crate::components::{mini_hud, modals, toasts};
 use crate::error::TuiError;
@@ -84,7 +85,7 @@ pub const LARGE_FILE_THRESHOLDS_MB: [u64; 4] = [50, 100, 500, 1024];
 const MAX_DIAGNOSTIC_LOGS: usize = 500;
 
 /// Number of settings entries in `8: Tools -> Settings`.
-pub const SETTINGS_COUNT: usize = 10;
+pub const SETTINGS_COUNT: usize = 11;
 
 /// Number of interactive Quick Actions on `1: Dashboard`.
 pub const DASHBOARD_ACTIONS_COUNT: usize = 5;
@@ -607,6 +608,12 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             hint: "W",
             action: Action::ToggleSentinelService,
         },
+        PaletteCommand {
+            id: "tools.autostart_toggle",
+            label: tr(lang, "palette.autostart_toggle"),
+            hint: "",
+            action: Action::ToggleAutoStart,
+        },
     ]
 }
 
@@ -670,6 +677,7 @@ enum BusyOp {
     ToolsStartup,
     SentinelStatus,
     SentinelEvents,
+    AutoStartStatus,
     Optimizations,
     ApplyOptimization,
     Uninstall,
@@ -768,6 +776,7 @@ pub struct AppState {
     pub outdated_report: Option<OutdatedReport>,
     pub sentinel_status: Option<SentinelStatus>,
     pub sentinel_events: Vec<SentinelEventRecord>,
+    pub auto_start_status: Option<AutoStartStatus>,
     pub last_uninstall_refs: Option<(String, Vec<ConfigReference>, Option<String>)>,
     pub startup_entries: Vec<StartupEntry>,
     pub optimizations: Option<OptimizationReport>,
@@ -813,6 +822,7 @@ pub struct AppState {
     dev_scanned: bool,
     logs_loaded: bool,
     sentinel_toggle_pending: bool,
+    auto_start_toggle_pending: bool,
     next_toast_id: u64,
 }
 
@@ -908,6 +918,7 @@ impl AppState {
             outdated_report: None,
             sentinel_status: None,
             sentinel_events: Vec::new(),
+            auto_start_status: None,
             last_uninstall_refs: None,
             startup_entries: Vec::new(),
             optimizations: None,
@@ -949,6 +960,7 @@ impl AppState {
             dev_scanned: false,
             logs_loaded: false,
             sentinel_toggle_pending: false,
+            auto_start_toggle_pending: false,
             next_toast_id: 1,
         }
     }
@@ -2729,11 +2741,36 @@ impl AppState {
                     tr(self.language, "status.config_saved"),
                 );
             }
+            CoreEvent::AutoStartStatusReady(status) => {
+                self.finish_busy(BusyOp::AutoStartStatus);
+                self.config.start_with_system = status.enabled;
+                let was_toggle = std::mem::take(&mut self.auto_start_toggle_pending);
+                if was_toggle {
+                    let state_lbl = if status.enabled {
+                        tr(self.language, "tools.autostart_enabled")
+                    } else {
+                        tr(self.language, "tools.autostart_disabled")
+                    };
+                    let backend_lbl = format_autostart_backend_label(status.backend);
+                    let mode_lbl = format_autostart_mode_label(status.mode);
+                    let msg = format!(
+                        "{}: {} ({} · {})",
+                        tr(self.language, "tools.start_with_system"),
+                        state_lbl,
+                        backend_lbl,
+                        mode_lbl,
+                    );
+                    self.set_banner_only(StatusLevel::Success, msg.clone());
+                    self.push_toast(StatusLevel::Success, "autostart", msg);
+                }
+                self.auto_start_status = Some(status);
+            }
             CoreEvent::Error(msg) => {
                 self.busy_ops.clear();
                 self.is_busy = false;
                 self.busy_label = None;
                 self.sentinel_toggle_pending = false;
+                self.auto_start_toggle_pending = false;
                 self.handle_elevation_submit_error(&msg);
                 self.record_core_error(msg);
             }
@@ -3461,6 +3498,9 @@ impl AppState {
                     effects.push(TuiEffect::DispatchCore(CoreCommand::InstallSentinelService));
                 }
             }
+            Action::ToggleAutoStart => {
+                return self.toggle_auto_start();
+            }
             Action::CycleLogFilter => {
                 self.log_filter = match self.log_filter {
                     LogFilter::All => LogFilter::Errors,
@@ -3781,6 +3821,7 @@ impl AppState {
                 self.start_busy(BusyOp::ToolsStartup, None);
                 self.start_busy(BusyOp::SentinelStatus, None);
                 self.start_busy(BusyOp::SentinelEvents, None);
+                self.start_busy(BusyOp::AutoStartStatus, None);
                 self.start_busy(BusyOp::Optimizations, None);
                 vec![
                     TuiEffect::DispatchCore(CoreCommand::FindAppRemnants { app_filter: None }),
@@ -3789,6 +3830,7 @@ impl AppState {
                     TuiEffect::DispatchCore(CoreCommand::ListStartup),
                     TuiEffect::DispatchCore(CoreCommand::SentinelStatus),
                     TuiEffect::DispatchCore(CoreCommand::ListSentinelEvents { limit: 20 }),
+                    TuiEffect::DispatchCore(CoreCommand::GetAutoStartStatus),
                     TuiEffect::DispatchCore(CoreCommand::ScanOptimizations),
                 ]
             }
@@ -3920,6 +3962,7 @@ impl AppState {
                     self.start_busy(BusyOp::ToolsStartup, Some(scan_label.clone()));
                     self.start_busy(BusyOp::SentinelStatus, Some(scan_label.clone()));
                     self.start_busy(BusyOp::SentinelEvents, Some(scan_label.clone()));
+                    self.start_busy(BusyOp::AutoStartStatus, Some(scan_label.clone()));
                     self.start_busy(BusyOp::Optimizations, Some(scan_label));
                     vec![
                         TuiEffect::DispatchCore(CoreCommand::FindAppRemnants { app_filter: None }),
@@ -3928,6 +3971,7 @@ impl AppState {
                         TuiEffect::DispatchCore(CoreCommand::ListStartup),
                         TuiEffect::DispatchCore(CoreCommand::SentinelStatus),
                         TuiEffect::DispatchCore(CoreCommand::ListSentinelEvents { limit: 20 }),
+                        TuiEffect::DispatchCore(CoreCommand::GetAutoStartStatus),
                         TuiEffect::DispatchCore(CoreCommand::ScanOptimizations),
                     ]
                 }
@@ -4853,7 +4897,8 @@ impl AppState {
                 };
                 self.config_dirty = true;
             }
-            8 | 9 => {
+            8 => return self.toggle_auto_start(),
+            9 | 10 => {
                 self.set_banner(
                     StatusLevel::Info,
                     tr(self.language, "status.settings_readonly"),
@@ -4862,6 +4907,24 @@ impl AppState {
             _ => {}
         }
         Vec::new()
+    }
+
+    fn toggle_auto_start(&mut self) -> Vec<TuiEffect> {
+        let currently_enabled = self
+            .auto_start_status
+            .as_ref()
+            .map_or(self.config.start_with_system, |s| s.enabled);
+        let current_mode = self
+            .auto_start_status
+            .as_ref()
+            .map_or(AutoStartMode::Gui, |s| s.mode);
+        self.auto_start_toggle_pending = true;
+        let label = tr(self.language, "status.autostart_updating").to_string();
+        self.start_busy(BusyOp::AutoStartStatus, Some(label));
+        vec![TuiEffect::DispatchCore(CoreCommand::SetAutoStart {
+            enabled: !currently_enabled,
+            mode: current_mode,
+        })]
     }
 
     fn select_safe_items(&mut self) {
@@ -5669,6 +5732,8 @@ enum TaskKind {
     SentinelStatus,
     SentinelEvents,
     SentinelService,
+    AutoStartStatus,
+    AutoStartSet,
     Uninstall,
     StartupToggle,
     ScanOptimizations,
@@ -5712,6 +5777,8 @@ impl TaskKind {
             CoreCommand::ListStartup => Self::ToolsStartup,
             CoreCommand::UninstallApp { .. } => Self::Uninstall,
             CoreCommand::SetStartupEnabled { .. } => Self::StartupToggle,
+            CoreCommand::GetAutoStartStatus => Self::AutoStartStatus,
+            CoreCommand::SetAutoStart { .. } => Self::AutoStartSet,
             CoreCommand::ScanOptimizations => Self::ScanOptimizations,
             CoreCommand::ApplyOptimization { .. } => Self::ApplyOptimization,
             CoreCommand::RunSmartCareScan => Self::CleanerScan,
@@ -5743,6 +5810,7 @@ impl TaskKind {
                 | Self::ToolsStartup
                 | Self::SentinelStatus
                 | Self::SentinelEvents
+                | Self::AutoStartStatus
                 | Self::ScanOptimizations
         )
     }
@@ -5769,6 +5837,7 @@ impl TaskKind {
             Self::ToolsStartup => Some(BusyOp::ToolsStartup),
             Self::SentinelStatus | Self::SentinelService => Some(BusyOp::SentinelStatus),
             Self::SentinelEvents => Some(BusyOp::SentinelEvents),
+            Self::AutoStartStatus | Self::AutoStartSet => Some(BusyOp::AutoStartStatus),
             Self::Uninstall => Some(BusyOp::Uninstall),
             Self::ScanOptimizations => Some(BusyOp::Optimizations),
             Self::ApplyOptimization => Some(BusyOp::ApplyOptimization),

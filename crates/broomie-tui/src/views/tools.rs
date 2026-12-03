@@ -1,6 +1,6 @@
 use broomie_core::analyzer::{RemnantConfidence, official_uninstaller_warning};
 use broomie_core::platform::PrivilegeLevel;
-use broomie_core::{OptimizationAction, OptimizationSeverity};
+use broomie_core::{AutoStartMode, OptimizationAction, OptimizationSeverity};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -11,7 +11,8 @@ use ratatui::widgets::{
 
 use crate::app::{AppState, FocusPane, SETTINGS_COUNT, ToolsSubView};
 use crate::components::widgets::{
-    format_app_source_label, format_bytes, format_optimization_category_label,
+    format_app_source_label, format_autostart_backend_label, format_autostart_mode_label,
+    format_bytes, format_default_autostart_backend_label, format_optimization_category_label,
     format_optimization_risk_label, format_optimization_severity_tag, format_profile_label,
     format_remnant_kind_label, format_startup_backend_label, glyphs, icon_set_name,
     render_inline_search_bar, render_scrollable_paragraph, render_subview_strip,
@@ -793,17 +794,88 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         inner
     };
 
-    state.list_body_area = list_area;
-    let settings_items = [
+    let (list_rect, detail_rect) = if list_area.height >= SETTINGS_COUNT as u16 + 3 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(SETTINGS_COUNT as u16),
+                Constraint::Min(3),
+            ])
+            .split(list_area);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (list_area, None)
+    };
+
+    state.list_body_area = list_rect;
+    let key_w = if list_rect.width < 58 { 24 } else { 34 };
+    let simple_row = |k: &str, v: String| -> ListItem<'_> {
+        ListItem::new(Line::from(vec![
+            Span::styled(format!("{k:<key_w$}: "), palette.muted_style()),
+            Span::styled(
+                v,
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]))
+    };
+
+    let (as_enabled, as_backend, as_mode, as_location) = match &state.auto_start_status {
+        Some(status) => (
+            status.enabled,
+            format_autostart_backend_label(status.backend),
+            format_autostart_mode_label(status.mode),
+            Some(status.location.as_str()),
+        ),
+        None => (
+            state.config.start_with_system,
+            format_default_autostart_backend_label(&state.profile.os),
+            format_autostart_mode_label(AutoStartMode::Gui),
+            None,
+        ),
+    };
+    let (as_badge_lbl, as_badge_style) = if as_enabled {
         (
+            tr(state.language, "tools.autostart_enabled"),
+            palette.pill_success_style(),
+        )
+    } else {
+        (
+            tr(state.language, "tools.autostart_disabled"),
+            palette.pill_secondary_style(),
+        )
+    };
+    let mut autostart_spans = vec![
+        Span::styled(
+            format!(
+                "{:<key_w$}: ",
+                tr(state.language, "tools.start_with_system")
+            ),
+            palette.muted_style(),
+        ),
+        Span::styled(format!(" {as_badge_lbl} "), as_badge_style),
+        Span::styled(
+            format!("  {as_backend} · {as_mode}"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(loc) = as_location {
+        autostart_spans.push(Span::styled(format!(" — {loc}"), palette.muted_style()));
+    }
+
+    let items: Vec<ListItem<'_>> = vec![
+        simple_row(
             tr(state.language, "tools.theme"),
             theme_name(state.theme_kind).to_string(),
         ),
-        (
+        simple_row(
             tr(state.language, "tools.lang"),
             language_name(state.language).to_string(),
         ),
-        (
+        simple_row(
             tr(state.language, "tools.idle_days"),
             format!(
                 "{} {}",
@@ -811,23 +883,23 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 tr(state.language, "tools.days_unit")
             ),
         ),
-        (
+        simple_row(
             tr(state.language, "tools.icon_set"),
             icon_set_name(state.icon_set).to_string(),
         ),
-        (
+        simple_row(
             tr(state.language, "tools.default_profile"),
             format_profile_label(state.config.default_profile, state.language).to_string(),
         ),
-        (
+        simple_row(
             tr(state.language, "tools.runaway_cpu"),
             format!("{:.0}%", state.config.runaway_cpu_percent),
         ),
-        (
+        simple_row(
             tr(state.language, "tools.runaway_ram"),
             format!("{} MiB", state.config.runaway_rss_mb),
         ),
-        (
+        simple_row(
             tr(state.language, "tools.radar_interval"),
             format!(
                 "{} {}",
@@ -835,7 +907,8 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 tr(state.language, "tools.min_unit")
             ),
         ),
-        (
+        ListItem::new(Line::from(autostart_spans)),
+        simple_row(
             tr(state.language, "tools.excludes"),
             if state.config.excludes.is_empty() {
                 tr(state.language, "tools.none_config").to_string()
@@ -843,7 +916,7 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 format!("{} (config.toml)", state.config.excludes.join(", "))
             },
         ),
-        (
+        simple_row(
             tr(state.language, "tools.whitelist"),
             if state.config.whitelist_domains.is_empty() {
                 tr(state.language, "tools.none_config").to_string()
@@ -855,23 +928,7 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             },
         ),
     ];
-    debug_assert_eq!(settings_items.len(), SETTINGS_COUNT);
-
-    let key_w = if list_area.width < 58 { 24 } else { 34 };
-    let items: Vec<ListItem<'_>> = settings_items
-        .iter()
-        .map(|(k, v)| {
-            ListItem::new(Line::from(vec![
-                Span::styled(format!("{k:<key_w$}: "), palette.muted_style()),
-                Span::styled(
-                    v.clone(),
-                    Style::default()
-                        .fg(palette.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]))
-        })
-        .collect();
+    debug_assert_eq!(items.len(), SETTINGS_COUNT);
 
     let selected_idx = state.settings_selected.min(items.len() - 1);
     let mut list_state = std::mem::take(&mut state.tools_settings_list_state);
@@ -879,8 +936,46 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let list = List::new(items)
         .highlight_style(palette.highlight_style())
         .highlight_symbol("▶ ");
-    frame.render_stateful_widget(list, list_area, &mut list_state);
+    frame.render_stateful_widget(list, list_rect, &mut list_state);
     state.tools_settings_list_state = list_state;
+
+    if let Some(detail_area) = detail_rect {
+        let sep = "─".repeat(detail_area.width as usize);
+        let mut detail_lines = vec![
+            Line::from(Span::styled(sep, palette.subtle_border_style())),
+            Line::from(vec![
+                Span::styled(
+                    format!("{} ", tr(state.language, "tools.start_with_system")),
+                    palette.title_style(),
+                ),
+                Span::styled(format!(" {as_badge_lbl} "), as_badge_style),
+                Span::styled(
+                    format!("  {as_backend} · {as_mode}"),
+                    Style::default().fg(palette.info),
+                ),
+            ]),
+        ];
+        if let Some(loc) = as_location {
+            detail_lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "tools.autostart_location_label")),
+                    palette.muted_style(),
+                ),
+                Span::styled(loc.to_string(), Style::default().fg(palette.fg)),
+            ]));
+        } else {
+            detail_lines.push(Line::from(Span::styled(
+                tr(state.language, "tools.autostart_checking"),
+                palette.muted_style(),
+            )));
+        }
+        frame.render_widget(
+            Paragraph::new(detail_lines)
+                .wrap(Wrap { trim: false })
+                .style(palette.base_style()),
+            detail_area,
+        );
+    }
 }
 
 fn render_optimize(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {

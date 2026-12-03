@@ -34,6 +34,7 @@ pub enum Action {
     InstallRadarTimer,
     UninstallRadarTimer,
     ToggleSentinelService,
+    ToggleAutoStart,
     SaveConfig,
     Confirm,
     Cancel,

@@ -44,6 +44,10 @@ use chrono::{Duration as ChronoDuration, Utc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::autostart::{
+    AutoStartBackend, AutoStartMode, AutoStartStatus, autostart_status, resolve_autostart_command,
+    set_autostart,
+};
 use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 use crate::diagnostics::{
     DiagnosticEntry, DiagnosticLevel, DiagnosticLogStore, global_diagnostics, read_recent_log_file,
@@ -1031,6 +1035,59 @@ impl CoreBackend for RealCoreBackend {
                 Ok(())
             }
 
+            CoreCommand::GetAutoStartStatus => {
+                let profile = self.profile.clone();
+                let paths = self.paths.clone();
+                let status =
+                    tokio::task::spawn_blocking(move || autostart_status(&profile, &paths))
+                        .await
+                        .map_err(|e| {
+                            BroomieError::Other(format!("get autostart status join error: {e}"))
+                        })??;
+                Self::emit(&events, CoreEvent::AutoStartStatusReady(status)).await;
+                Ok(())
+            }
+
+            CoreCommand::SetAutoStart { enabled, mode } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                let profile = self.profile.clone();
+                let paths = self.paths.clone();
+                let status = tokio::task::spawn_blocking(move || {
+                    let current_exe =
+                        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("broomie"));
+                    set_autostart(&profile, &paths, &current_exe, enabled, mode)
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("set autostart join error: {e}")))??;
+
+                {
+                    let _save_guard = self.config_save_lock.lock().await;
+                    let mut cfg = self.read_config();
+                    if cfg.start_with_system != status.enabled {
+                        cfg.start_with_system = status.enabled;
+                        self.write_config(cfg.clone());
+                        let paths = self.paths.clone();
+                        let save_res = tokio::task::spawn_blocking(move || cfg.save(&paths))
+                            .await
+                            .map_err(|e| {
+                                BroomieError::Other(format!("save config join error: {e}"))
+                            })
+                            .and_then(|res| res);
+                        if let Err(err) = save_res {
+                            tracing::warn!(
+                                %err,
+                                "failed to persist start_with_system config after autostart update"
+                            );
+                        }
+                    }
+                }
+
+                Self::emit(&events, CoreEvent::AutoStartStatusReady(status)).await;
+                Ok(())
+            }
+
             CoreCommand::ListInstalledApps => {
                 let profile = self.profile.clone();
                 let paths = self.paths.clone();
@@ -1889,6 +1946,7 @@ pub struct MockCoreBackend {
     timer_status: RwLock<TimerStatus>,
     sentinel_status: RwLock<SentinelStatus>,
     sentinel_events: RwLock<Vec<SentinelEventRecord>>,
+    auto_start: RwLock<(bool, AutoStartMode)>,
     expected_elevation_password: Option<String>,
     passwordless_elevation: bool,
 }
@@ -2073,6 +2131,7 @@ impl MockCoreBackend {
             timer_status: RwLock::new(timer_status),
             sentinel_status: RwLock::new(sentinel_status),
             sentinel_events: RwLock::new(sentinel_events),
+            auto_start: RwLock::new((false, AutoStartMode::Gui)),
             expected_elevation_password: None,
             passwordless_elevation: false,
         }
@@ -2670,6 +2729,60 @@ impl MockCoreBackend {
             failed_count: 0,
             skipped_count,
             outcomes,
+        }
+    }
+
+    fn mock_autostart_status(&self) -> AutoStartStatus {
+        let (enabled, mode) = self
+            .auto_start
+            .read()
+            .map(|g| *g)
+            .unwrap_or((false, AutoStartMode::Gui));
+        let (backend, location) = match &self.profile.os {
+            OsKind::Linux(_) => (
+                AutoStartBackend::LinuxXdgAutostart,
+                self.paths
+                    .home
+                    .join(".config/autostart/broomie.desktop")
+                    .display()
+                    .to_string(),
+            ),
+            OsKind::MacOs { .. } => (
+                AutoStartBackend::MacOsLaunchAgent,
+                self.paths
+                    .home
+                    .join("Library/LaunchAgents/com.broomie.autostart.plist")
+                    .display()
+                    .to_string(),
+            ),
+            OsKind::Windows { .. } => (
+                AutoStartBackend::WindowsRegistryRun,
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Broomie".to_string(),
+            ),
+        };
+        let command = if enabled {
+            let (exe, args) =
+                resolve_autostart_command(std::path::Path::new("/usr/bin/broomie"), mode);
+            if args.is_empty() {
+                Some(exe.display().to_string())
+            } else {
+                Some(format!("{} {}", exe.display(), args.join(" ")))
+            }
+        } else {
+            None
+        };
+        let detail = if enabled {
+            format!("Mock autostart enabled ({mode:?})")
+        } else {
+            "Mock autostart disabled".to_string()
+        };
+        AutoStartStatus {
+            enabled,
+            mode,
+            backend,
+            command,
+            location,
+            detail,
         }
     }
 }
@@ -3281,6 +3394,22 @@ impl CoreBackend for MockCoreBackend {
                     },
                 )
                 .await;
+                Ok(())
+            }
+            CoreCommand::GetAutoStartStatus => {
+                let status = self.mock_autostart_status();
+                RealCoreBackend::emit(&events, CoreEvent::AutoStartStatusReady(status)).await;
+                Ok(())
+            }
+            CoreCommand::SetAutoStart { enabled, mode } => {
+                if let Ok(mut guard) = self.auto_start.write() {
+                    *guard = (enabled, mode);
+                }
+                if let Ok(mut cfg) = self.config.write() {
+                    cfg.start_with_system = enabled;
+                }
+                let status = self.mock_autostart_status();
+                RealCoreBackend::emit(&events, CoreEvent::AutoStartStatusReady(status)).await;
                 Ok(())
             }
             CoreCommand::ListInstalledApps => {

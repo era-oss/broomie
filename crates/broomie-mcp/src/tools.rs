@@ -12,8 +12,8 @@ use broomie_core::monitor::{
 use broomie_core::platform::PlatformProfile;
 use broomie_core::storage::SentinelEventRecord;
 use broomie_core::{
-    BroomieError, CoreBackend, CoreCommand, CoreEvent, OptimizationReport, ScanProfile,
-    ScanSummary, SmartCareReport,
+    AutoStartStatus, BroomieError, CoreBackend, CoreCommand, CoreEvent, OptimizationReport,
+    ScanProfile, ScanSummary, SmartCareReport,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -47,7 +47,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: TOOL_SYSTEM_HEALTH.to_string(),
-            description: "Inspect detected platform profile, live CPU/RAM/swap/disk/network/temperature telemetry, threshold-based health alerts, hidden disk-space insights, hardware health, process network telemetry, and uninstall sentinel status/events (read-only).".to_string(),
+            description: "Inspect detected platform profile, live CPU/RAM/swap/disk/network/temperature telemetry, threshold-based health alerts, hidden disk-space insights, hardware health, process network telemetry, uninstall sentinel status/events, and OS login auto-start status (read-only).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -288,6 +288,7 @@ struct SystemHealthOutput {
     process_network: Vec<ProcessSocketSummary>,
     sentinel_status: Option<SentinelStatus>,
     recent_sentinel_events: Vec<SentinelEventRecord>,
+    auto_start: Option<AutoStartStatus>,
 }
 
 async fn run_optional_command<T, F>(
@@ -412,7 +413,7 @@ async fn handle_system_health(
         CoreCommand::ListSentinelEvents {
             limit: DEFAULT_SENTINEL_EVENTS_LIMIT,
         },
-        cancel,
+        cancel.clone(),
         "sentinel events",
         |ev| match ev {
             CoreEvent::SentinelEventsReady(events) => Some(events),
@@ -421,6 +422,18 @@ async fn handle_system_health(
     )
     .await?
     .unwrap_or_default();
+
+    let auto_start = run_optional_command(
+        backend,
+        CoreCommand::GetAutoStartStatus,
+        cancel,
+        "auto-start status",
+        |ev| match ev {
+            CoreEvent::AutoStartStatusReady(status) => Some(status),
+            _ => None,
+        },
+    )
+    .await?;
 
     let alerts = compute_health_alerts(&resources);
     let health_score =
@@ -435,6 +448,7 @@ async fn handle_system_health(
         process_network,
         sentinel_status,
         recent_sentinel_events,
+        auto_start,
     };
     Ok(CallToolResult::ok_json(&output)?)
 }

@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod analyze;
+pub mod autostart;
 pub mod care;
 pub mod doctor;
 pub mod history;
@@ -451,6 +452,7 @@ pub async fn execute_cli_with_policies(
         Some(Commands::Radar(args)) => radar::run_radar(args, &backend, out).await,
         Some(Commands::Sentinel(args)) => sentinel::run_sentinel(args, &backend, out).await,
         Some(Commands::Startup(args)) => tools::run_startup(args, &backend, out).await,
+        Some(Commands::Autostart(args)) => autostart::run_autostart(args, &backend, out).await,
         Some(Commands::Uninstall(args)) => tools::run_uninstall(args, &backend, confirm, out).await,
         Some(Commands::Status(args)) => status::run_status(args, &backend, out).await,
         Some(Commands::Update(args)) => status::run_update(args, &backend, confirm, out).await,

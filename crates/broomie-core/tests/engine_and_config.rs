@@ -10,9 +10,9 @@ use broomie_core::platform::{
 };
 use broomie_core::storage::StorageDb;
 use broomie_core::{
-    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
-    DiagnosticLevel, IconSet, Language, MockCoreBackend, RealCoreBackend, ScanProfile, ThemeKind,
-    record_diagnostic,
+    AutoStartBackend, AutoStartMode, BroomieConfig, BroomieError, CoreBackend, CoreCommand,
+    CoreEvent, DeletionMode, DiagnosticLevel, IconSet, Language, MockCoreBackend, RealCoreBackend,
+    ScanProfile, ThemeKind, record_diagnostic,
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -1496,4 +1496,151 @@ async fn hidden_space_insights_and_uninstaller_edr_guard_and_config_refs() {
         e,
         CoreEvent::UninstallConfigRefsReady { official_warning: Some(w), .. } if w.contains("CrowdStrike")
     )));
+}
+
+#[tokio::test]
+async fn autostart_read_only_real_and_mock_backend_roundtrips() {
+    // 1. RealCoreBackend::new_read_only_with_paths: GetAutoStartStatus is zero-mutation;
+    //    SetAutoStart fails closed and creates zero files or directories.
+    let ro_tmp = TempDir::new().expect("ro tempdir");
+    let ro_home = ro_tmp.path().join("home");
+    let ro_paths = StandardPaths::for_home(ro_home.clone());
+    let ro_backend =
+        RealCoreBackend::new_read_only_with_paths(ro_paths.clone()).expect("read-only backend");
+
+    let status_evs = dispatch(&ro_backend, CoreCommand::GetAutoStartStatus).await;
+    assert!(matches!(
+        status_evs.as_slice(),
+        [CoreEvent::AutoStartStatusReady(s)] if !s.enabled
+    ));
+    assert!(!ro_home.exists());
+
+    let (tx, mut rx) = mpsc::channel(8);
+    let err = ro_backend
+        .execute(
+            CoreCommand::SetAutoStart {
+                enabled: true,
+                mode: AutoStartMode::Gui,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("SetAutoStart must fail closed on read-only backend");
+    assert!(err.to_string().contains("read-only"));
+    assert!(rx.try_recv().is_err());
+    assert!(!ro_home.exists());
+
+    // 2. RealCoreBackend::with_context enables, syncs config.start_with_system, and disables cleanly.
+    let rw_tmp = TempDir::new().expect("rw tempdir");
+    let rw_home = rw_tmp.path().join("home");
+    let rw_paths = StandardPaths::for_home(rw_home.clone());
+    let linux_profile = PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "autostart-test".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: Some("Hyprland".to_string()),
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: Vec::new(),
+    };
+    let db = StorageDb::open_in_memory().expect("in-memory db");
+    let rw_backend = RealCoreBackend::with_context(
+        linux_profile,
+        rw_paths.clone(),
+        BroomieConfig::default(),
+        Some(db),
+    )
+    .expect("rw backend");
+
+    assert!(!rw_backend.config().start_with_system);
+    let en_evs = dispatch(
+        &rw_backend,
+        CoreCommand::SetAutoStart {
+            enabled: true,
+            mode: AutoStartMode::Sentinel,
+        },
+    )
+    .await;
+    assert!(matches!(
+        en_evs.as_slice(),
+        [CoreEvent::AutoStartStatusReady(s)]
+            if s.enabled
+                && s.mode == AutoStartMode::Sentinel
+                && s.backend == AutoStartBackend::LinuxXdgAutostart
+    ));
+    assert!(rw_backend.config().start_with_system);
+    assert!(
+        BroomieConfig::load_or_default(&rw_paths)
+            .expect("reload config")
+            .start_with_system
+    );
+    assert!(rw_home.join(".config/autostart/broomie.desktop").is_file());
+
+    let dis_evs = dispatch(
+        &rw_backend,
+        CoreCommand::SetAutoStart {
+            enabled: false,
+            mode: AutoStartMode::Gui,
+        },
+    )
+    .await;
+    assert!(matches!(
+        dis_evs.as_slice(),
+        [CoreEvent::AutoStartStatusReady(s)] if !s.enabled
+    ));
+    assert!(!rw_backend.config().start_with_system);
+    assert!(
+        !BroomieConfig::load_or_default(&rw_paths)
+            .expect("reload config")
+            .start_with_system
+    );
+    assert!(!rw_home.join(".config/autostart/broomie.desktop").exists());
+
+    // 3. MockCoreBackend toggle roundtrip.
+    let mock = MockCoreBackend::new();
+    let m0 = dispatch(&mock, CoreCommand::GetAutoStartStatus).await;
+    assert!(matches!(
+        m0.as_slice(),
+        [CoreEvent::AutoStartStatusReady(s)] if !s.enabled && s.mode == AutoStartMode::Gui
+    ));
+    assert!(!mock.config().start_with_system);
+
+    let m1 = dispatch(
+        &mock,
+        CoreCommand::SetAutoStart {
+            enabled: true,
+            mode: AutoStartMode::Sentinel,
+        },
+    )
+    .await;
+    assert!(matches!(
+        m1.as_slice(),
+        [CoreEvent::AutoStartStatusReady(s)]
+            if s.enabled && s.mode == AutoStartMode::Sentinel && s.command.is_some()
+    ));
+    assert!(mock.config().start_with_system);
+
+    let m2 = dispatch(&mock, CoreCommand::GetAutoStartStatus).await;
+    assert!(matches!(
+        m2.as_slice(),
+        [CoreEvent::AutoStartStatusReady(s)] if s.enabled && s.mode == AutoStartMode::Sentinel
+    ));
+
+    let m3 = dispatch(
+        &mock,
+        CoreCommand::SetAutoStart {
+            enabled: false,
+            mode: AutoStartMode::Gui,
+        },
+    )
+    .await;
+    assert!(matches!(
+        m3.as_slice(),
+        [CoreEvent::AutoStartStatusReady(s)] if !s.enabled && s.command.is_none()
+    ));
+    assert!(!mock.config().start_with_system);
 }

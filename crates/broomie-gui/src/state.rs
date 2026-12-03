@@ -20,10 +20,11 @@ use broomie_core::monitor::{
 use broomie_core::platform::{ElevationPlan, LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel};
 use broomie_core::storage::SentinelEventRecord;
 use broomie_core::{
-    BroomieConfig, CleanSummary, CoreBackend, CoreEvent, DeletionMode, DiagnosticCounts,
-    DiagnosticEntry, DiagnosticLevel, OptimizationAction, OptimizationApplyResult,
-    OptimizationCategory, OptimizationOutcome, OptimizationRecommendation, OptimizationReport,
-    OptimizationRisk, ScanProfile, ScanSummary, SmartCareApplyResult, SmartCareReport,
+    AutoStartBackend, AutoStartMode, AutoStartStatus, BroomieConfig, CleanSummary, CoreBackend,
+    CoreEvent, DeletionMode, DiagnosticCounts, DiagnosticEntry, DiagnosticLevel,
+    OptimizationAction, OptimizationApplyResult, OptimizationCategory, OptimizationOutcome,
+    OptimizationRecommendation, OptimizationReport, OptimizationRisk, ScanProfile, ScanSummary,
+    SmartCareApplyResult, SmartCareReport,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -210,6 +211,7 @@ pub struct GuiState {
     pub broken_files: Option<BrokenFilesReport>,
     pub sentinel_status: Option<SentinelStatus>,
     pub sentinel_events: Vec<SentinelEventRecord>,
+    pub auto_start_status: Option<AutoStartStatus>,
     pub optimizations: Option<OptimizationReport>,
     pub selected_opt_id: Option<String>,
     pub pending_opt_confirm: Option<OptimizationRecommendation>,
@@ -257,6 +259,7 @@ impl GuiState {
             broken_files: None,
             sentinel_status: None,
             sentinel_events: Vec::new(),
+            auto_start_status: None,
             optimizations: None,
             selected_opt_id: None,
             pending_opt_confirm: None,
@@ -463,6 +466,21 @@ impl GuiState {
                     format_scan_profile(config.default_profile)
                 );
                 self.config = config;
+                self.busy = false;
+            }
+            CoreEvent::AutoStartStatusReady(status) => {
+                self.config.start_with_system = status.enabled;
+                let state_label = if status.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                };
+                self.status_message = format!(
+                    "Start with System {state_label} ({} • {})",
+                    format_autostart_backend(status.backend),
+                    format_autostart_mode(status.mode),
+                );
+                self.auto_start_status = Some(status);
                 self.busy = false;
             }
             CoreEvent::DiskTreeReady(tree) => {
@@ -2023,5 +2041,22 @@ pub fn format_agent_state(state: AgentState) -> &'static str {
         AgentState::TrueZombie => "TrueZombie",
         AgentState::OrphanedHelper => "OrphanedHelper",
         AgentState::Runaway => "Runaway",
+    }
+}
+
+/// Formats an [`AutoStartBackend`] into an OS-native human-readable mechanism label.
+pub fn format_autostart_backend(backend: AutoStartBackend) -> &'static str {
+    match backend {
+        AutoStartBackend::LinuxXdgAutostart => "Linux XDG Autostart",
+        AutoStartBackend::MacOsLaunchAgent => "macOS LaunchAgent",
+        AutoStartBackend::WindowsRegistryRun => "Windows Registry Run",
+    }
+}
+
+/// Formats an [`AutoStartMode`] into a human-readable launch mode label.
+pub fn format_autostart_mode(mode: AutoStartMode) -> &'static str {
+    match mode {
+        AutoStartMode::Gui => "Desktop App",
+        AutoStartMode::Sentinel => "Sentinel Watcher",
     }
 }

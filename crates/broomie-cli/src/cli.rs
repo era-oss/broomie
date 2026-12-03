@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use broomie_core::ScanProfile;
+use broomie_core::{AutoStartMode, ScanProfile};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
@@ -55,6 +55,8 @@ pub enum Commands {
     Sentinel(SentinelArgs),
     /// List, enable, or disable OS startup apps and user services
     Startup(StartupArgs),
+    /// Configure or inspect Broomie launch on OS login (Start with System)
+    Autostart(AutostartArgs),
     /// List installed apps/remnants or uninstall an application and its leftovers
     Uninstall(UninstallArgs),
     /// Show live system health, resource telemetry, hardware status, and top networked processes
@@ -515,6 +517,52 @@ pub enum StartupSubcommand {
     Disable {
         /// Startup entry ID
         id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AutostartModeArg {
+    Gui,
+    Sentinel,
+}
+
+impl From<AutostartModeArg> for AutoStartMode {
+    fn from(value: AutostartModeArg) -> Self {
+        match value {
+            AutostartModeArg::Gui => AutoStartMode::Gui,
+            AutostartModeArg::Sentinel => AutoStartMode::Sentinel,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct AutostartArgs {
+    #[command(subcommand)]
+    pub command: AutostartSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AutostartSubcommand {
+    /// Inspect current OS login auto-start configuration
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable Broomie to start automatically on OS login
+    Enable {
+        /// Launch target mode
+        #[arg(long, value_enum, default_value_t = AutostartModeArg::Gui)]
+        mode: AutostartModeArg,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable Broomie OS login auto-start
+    Disable {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,

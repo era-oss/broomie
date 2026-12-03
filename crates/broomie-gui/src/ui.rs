@@ -8,11 +8,11 @@ use broomie_core::cleaners::CleanItem;
 use broomie_core::monitor::{
     AgentState, HardwareHealthSnapshot, HealthGrade, ProcessSocketSummary, SystemHealthScore,
 };
-use broomie_core::platform::{ElevationCredential, ElevationPassword};
+use broomie_core::platform::{ElevationCredential, ElevationPassword, OsKind};
 use broomie_core::{
-    CoreBackend, CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, OptimizationAction,
-    OptimizationOutcome, OptimizationRecommendation, OptimizationSeverity, format_bug_report,
-    global_diagnostics,
+    AutoStartBackend, AutoStartMode, CoreBackend, CoreEvent, DeletionMode, DiagnosticEntry,
+    DiagnosticLevel, OptimizationAction, OptimizationOutcome, OptimizationRecommendation,
+    OptimizationSeverity, format_bug_report, global_diagnostics,
 };
 use rune::tok::{self, Theme, radius, type_};
 use rune::{
@@ -28,11 +28,11 @@ use crate::error::GuiError;
 use crate::state::{
     GUI_LARGE_FILE_THRESHOLDS_MB, GuiCleanAction, GuiElevationPrompt, GuiLogFilter,
     GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToastLevel,
-    format_activity, format_agent_state, format_bytes, format_cleaner_category,
-    format_deletion_mode, format_optimization_category, format_optimization_outcome,
-    format_optimization_risk, format_os, format_privilege_level, format_rate,
-    format_remnant_confidence, format_remnant_kind, format_risk_level, format_scan_profile,
-    format_signed_bytes, now_epoch_ms,
+    format_activity, format_agent_state, format_autostart_backend, format_autostart_mode,
+    format_bytes, format_cleaner_category, format_deletion_mode, format_optimization_category,
+    format_optimization_outcome, format_optimization_risk, format_os, format_privilege_level,
+    format_rate, format_remnant_confidence, format_remnant_kind, format_risk_level,
+    format_scan_profile, format_signed_bytes, now_epoch_ms,
 };
 
 enum GuiWorkerRequest {
@@ -69,6 +69,10 @@ enum GuiWorkerRequest {
     InstallSentinel,
     UninstallSentinel,
     ScanOrphansAndOutdated,
+    SetAutoStart {
+        enabled: bool,
+        mode: AutoStartMode,
+    },
 }
 
 struct WorkerCommand {
@@ -185,6 +189,12 @@ fn apply_refresh_snapshot(gui: &mut GuiState, snapshot: GuiState, is_latest: boo
     if !snapshot.sentinel_events.is_empty() || has_fresh_sentinel {
         gui.sentinel_events = snapshot.sentinel_events;
     }
+    if let Some(auto_start) = snapshot.auto_start_status {
+        gui.config.start_with_system = auto_start.enabled;
+        gui.auto_start_status = Some(auto_start);
+    } else if let Some(existing) = &gui.auto_start_status {
+        gui.config.start_with_system = existing.enabled;
+    }
     let present_large: std::collections::BTreeSet<PathBuf> =
         gui.large_files.iter().map(|e| e.path.clone()).collect();
     gui.selected_large_paths
@@ -260,6 +270,7 @@ struct GuiViewHandlers<S: 'static> {
     on_scan_broken_files: fn(&mut S),
     on_toggle_sentinel_service: fn(&mut S),
     on_scan_orphans_and_outdated: fn(&mut S),
+    on_toggle_autostart: fn(&mut S),
 }
 
 /// Pure Rune view function rendering [`GuiState`] directly (usable in headless [`Runtime`] tests).
@@ -447,6 +458,18 @@ pub fn view_gui(state: &GuiState, _cx: &mut Cx<GuiState>) -> El {
             on_scan_orphans_and_outdated: |s: &mut GuiState| {
                 s.status_message =
                     "Scanning orphaned app data and outdated packages...".to_string();
+            },
+            on_toggle_autostart: |s: &mut GuiState| {
+                let enabled = s
+                    .auto_start_status
+                    .as_ref()
+                    .map(|st| st.enabled)
+                    .unwrap_or(s.config.start_with_system);
+                s.status_message = if enabled {
+                    "Disabling Start with System...".to_string()
+                } else {
+                    "Enabling Start with System...".to_string()
+                };
             },
         },
     )
@@ -904,6 +927,37 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
                                     evs.push(CoreEvent::OutdatedPackagesReady(report));
                                 }
                                 evs
+                            } else {
+                                Vec::new()
+                            };
+                            apply_events_outcome_to_ui(
+                                res,
+                                events,
+                                live_entries,
+                                &worker_handle,
+                                &worker_toasts_active,
+                            );
+                        }
+                        GuiWorkerRequest::SetAutoStart { enabled, mode } => {
+                            let mut next_state = shadow_state.clone();
+                            next_state.auto_start_status = None;
+                            let res = adapter
+                                .set_auto_start_cancellable(
+                                    &mut next_state,
+                                    enabled,
+                                    mode,
+                                    req.cancel.clone(),
+                                )
+                                .await;
+                            let live_entries = drain_live_diagnostics(&mut last_diag_id);
+                            let events = if res.is_ok() {
+                                shadow_state = next_state;
+                                shadow_state
+                                    .auto_start_status
+                                    .clone()
+                                    .into_iter()
+                                    .map(CoreEvent::AutoStartStatusReady)
+                                    .collect()
                             } else {
                                 Vec::new()
                             };
@@ -1553,6 +1607,29 @@ fn view_app_state(state: &RuneAppState, _cx: &mut Cx<RuneAppState>) -> El {
                     s.gui.status_message = format!("Error: {msg}");
                 }
             },
+            on_toggle_autostart: |s: &mut RuneAppState| {
+                let enabled = s
+                    .gui
+                    .auto_start_status
+                    .as_ref()
+                    .map(|st| st.enabled)
+                    .unwrap_or(s.gui.config.start_with_system);
+                let next_enabled = !enabled;
+                s.gui.busy = true;
+                s.gui.status_message = if next_enabled {
+                    "Enabling Start with System...".to_string()
+                } else {
+                    "Disabling Start with System...".to_string()
+                };
+                if let Err(msg) = s.coordinator.enqueue(GuiWorkerRequest::SetAutoStart {
+                    enabled: next_enabled,
+                    mode: AutoStartMode::Gui,
+                }) {
+                    tracing::debug!(%msg, "gui command worker channel closed");
+                    s.gui.busy = false;
+                    s.gui.status_message = format!("Error: {msg}");
+                }
+            },
         },
     )
 }
@@ -2187,13 +2264,154 @@ fn render_dashboard<S: 'static>(
         );
 
     let smart_care_card = render_smart_care_card(state, t, accent, handlers);
+    let autostart_card = render_autostart_card(state, t, accent, handlers);
 
     col()
         .gap(12.0)
         .child(smart_care_card)
         .child(metrics_row_1)
         .child(metrics_row_2)
+        .child(autostart_card)
         .child(platform_card)
+}
+
+fn format_default_autostart_backend(os: &OsKind) -> &'static str {
+    match os {
+        OsKind::Linux(_) => format_autostart_backend(AutoStartBackend::LinuxXdgAutostart),
+        OsKind::MacOs { .. } => format_autostart_backend(AutoStartBackend::MacOsLaunchAgent),
+        OsKind::Windows { .. } => format_autostart_backend(AutoStartBackend::WindowsRegistryRun),
+    }
+}
+
+fn render_autostart_card<S: 'static>(
+    state: &GuiState,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> El {
+    let on_toggle = handlers.on_toggle_autostart;
+    let green = tok::accent(1, true);
+    let (enabled, mechanism, mode_label, location) = match &state.auto_start_status {
+        Some(status) => (
+            status.enabled,
+            format_autostart_backend(status.backend),
+            Some(format_autostart_mode(status.mode)),
+            status.location.clone(),
+        ),
+        None => (
+            state.config.start_with_system,
+            format_default_autostart_backend(&state.profile.os),
+            None,
+            "Pending status inspection".to_string(),
+        ),
+    };
+
+    let pill_label = if enabled { "Enabled" } else { "Disabled" };
+    let btn_label = if enabled { "Disable" } else { "Enable" };
+
+    let status_pill = row()
+        .key("dashboard-autostart-pill")
+        .role("status")
+        .label(pill_label)
+        .h(22.0)
+        .px(10.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(if enabled {
+            green.alpha(0.20)
+        } else {
+            t.control_track
+        })
+        .border(1.0, if enabled { green } else { t.card_border })
+        .child(
+            text(pill_label)
+                .key("dashboard-autostart-pill-label")
+                .font(type_::LABEL)
+                .color(if enabled { green } else { t.text_secondary }),
+        );
+
+    let toggle_btn = row()
+        .key("dashboard-autostart-toggle")
+        .role("button")
+        .label(btn_label)
+        .focusable(true)
+        .h(30.0)
+        .px(12.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(if enabled {
+            t.control_track
+        } else {
+            accent.alpha(0.22)
+        })
+        .border(1.0, if enabled { t.card_border } else { accent })
+        .hover_fill(if enabled { t.hover } else { accent.alpha(0.32) })
+        .on_press(move |s: &mut S| on_toggle(s))
+        .child(
+            text(btn_label)
+                .key("dashboard-autostart-toggle-label")
+                .font(type_::LABEL)
+                .color(t.text),
+        );
+
+    let summary_line = match mode_label {
+        Some(mode) => format!("Mechanism: {mechanism} ({mode})"),
+        None => format!("Mechanism: {mechanism}"),
+    };
+    let location_line = format!("Location: {location}");
+    let a11y_label = format!("Start with System: {pill_label} | {summary_line} | {location_line}");
+
+    col()
+        .key("dashboard-autostart-card")
+        .role("region")
+        .label(a11y_label)
+        .w_full()
+        .padding(12.0)
+        .gap(6.0)
+        .radius(radius::MD)
+        .fill(t.card)
+        .border(
+            1.0,
+            if enabled {
+                green.alpha(0.65)
+            } else {
+                t.card_border
+            },
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    row()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            text("Start with System")
+                                .key("dashboard-autostart-title")
+                                .font(type_::SECTION)
+                                .color(t.text),
+                        )
+                        .child(status_pill),
+                )
+                .child(toggle_btn),
+        )
+        .child(
+            text(summary_line)
+                .key("dashboard-autostart-mechanism")
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            text(location_line)
+                .key("dashboard-autostart-location")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        )
 }
 
 fn render_cleaner<S: 'static>(
@@ -5979,5 +6197,44 @@ mod tests {
         assert!(gui.sentinel_events.is_empty());
         assert!(gui.media_duplicates.is_some());
         assert!(gui.broken_files.is_some());
+    }
+
+    #[test]
+    fn refresh_snapshot_preserves_auto_start_status() {
+        let backend = broomie_core::MockCoreBackend::new();
+        let mut gui = GuiState::from_backend(&backend);
+        let enabled_status = broomie_core::AutoStartStatus {
+            enabled: true,
+            mode: AutoStartMode::Gui,
+            backend: AutoStartBackend::LinuxXdgAutostart,
+            command: Some("/usr/bin/broomie".to_string()),
+            location: "/home/tester/.config/autostart/broomie.desktop".to_string(),
+            detail: "Enabled".to_string(),
+        };
+        gui.apply_event(CoreEvent::AutoStartStatusReady(enabled_status.clone()));
+        assert!(gui.config.start_with_system);
+
+        // An unrelated section refresh without auto_start_status must preserve existing state.
+        let mut unrelated_snapshot = GuiState::from_backend(&backend);
+        unrelated_snapshot.section = GuiSection::Disk;
+        apply_refresh_snapshot(&mut gui, unrelated_snapshot, true);
+        assert_eq!(gui.auto_start_status.as_ref(), Some(&enabled_status));
+        assert!(gui.config.start_with_system);
+
+        // A Dashboard refresh carrying a newer auto_start_status updates both status and config.
+        let mut dashboard_snapshot = GuiState::from_backend(&backend);
+        dashboard_snapshot.section = GuiSection::Dashboard;
+        let disabled_status = broomie_core::AutoStartStatus {
+            enabled: false,
+            mode: AutoStartMode::Gui,
+            backend: AutoStartBackend::LinuxXdgAutostart,
+            command: None,
+            location: "/home/tester/.config/autostart/broomie.desktop".to_string(),
+            detail: "Disabled".to_string(),
+        };
+        dashboard_snapshot.auto_start_status = Some(disabled_status.clone());
+        apply_refresh_snapshot(&mut gui, dashboard_snapshot, true);
+        assert_eq!(gui.auto_start_status.as_ref(), Some(&disabled_status));
+        assert!(!gui.config.start_with_system);
     }
 }
