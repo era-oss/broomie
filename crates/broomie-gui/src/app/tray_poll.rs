@@ -631,6 +631,10 @@ pub(super) fn handle_pick_file(s: &mut RuneAppState, tx: &mut Tx, target: FilePi
         FilePickTarget::RecoveryDiskImageResumeMap => {
             opts = opts.filter("Recovery Map", &["map", "json"]);
         }
+        FilePickTarget::MetadataInspect => {
+            opts.title = tr(s.gui.active_lang(), "privacy.scrub_metadata").to_string();
+            opts = opts.filter("Images & PDF", &["jpg", "jpeg", "png", "webp", "pdf"]);
+        }
     }
     tx.open_file(
         opts,
@@ -645,6 +649,9 @@ pub(super) fn handle_pick_file(s: &mut RuneAppState, tx: &mut Tx, target: FilePi
                         inner_tx,
                         GuiAction::SetRecoveryImageMapPath(Some(path)),
                     );
+                }
+                FilePickTarget::MetadataInspect => {
+                    dispatch_live(app, inner_tx, GuiAction::InspectFileMetadata(path));
                 }
             },
             Ok(None) => {}

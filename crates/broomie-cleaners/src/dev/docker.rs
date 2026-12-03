@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use broomie_platform::{DevToolchain, PlatformProfile, SupportStatus};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -43,13 +43,65 @@ pub const PODMAN_VOLUME_PRUNE_ID: &str = "dev.docker:podman_volume_prune";
 pub struct DockerDevCleaner;
 
 /// Per-category reclaimable byte breakdown parsed from `docker/podman system df`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DockerDfBreakdown {
     pub images_bytes: u64,
     pub containers_bytes: u64,
     pub volumes_bytes: u64,
     pub build_cache_bytes: u64,
     pub other_bytes: u64,
+}
+
+/// Container runtime kind for [`ContainerInventory`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ContainerRuntimeKind {
+    Docker,
+    Podman,
+}
+
+/// Structured container image summary parsed from `docker image ls` / `podman images`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerImageInfo {
+    pub repository: String,
+    pub tag: String,
+    pub image_id: String,
+    pub size_bytes: u64,
+    pub dangling: bool,
+}
+
+/// Structured container volume summary parsed from `docker/podman` volume listings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerVolumeInfo {
+    pub name: String,
+    pub driver: String,
+    pub size_bytes: u64,
+    pub links: u64,
+    pub dangling: bool,
+}
+
+/// Structured `docker buildx ls` builder instance summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildxBuilderInfo {
+    pub name: String,
+    pub driver: String,
+    pub status: String,
+    pub is_active: bool,
+}
+
+/// Structured container runtime storage inventory with per-category reclaimable breakdown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerInventory {
+    pub runtime: Option<ContainerRuntimeKind>,
+    pub breakdown: DockerDfBreakdown,
+    pub images_reclaimable_bytes: u64,
+    pub containers_reclaimable_bytes: u64,
+    pub volumes_reclaimable_bytes: u64,
+    pub buildx_reclaimable_bytes: u64,
+    pub total_reclaimable_bytes: u64,
+    pub inactive_buildx_builders: Vec<String>,
+    pub buildx_builders: Vec<BuildxBuilderInfo>,
+    pub images: Vec<ContainerImageInfo>,
+    pub volumes: Vec<ContainerVolumeInfo>,
 }
 
 impl DockerDfBreakdown {
@@ -251,6 +303,283 @@ pub fn parse_inactive_buildx_builders(output: &str) -> Vec<String> {
     builders.sort();
     builders.dedup();
     builders
+}
+
+/// Parses `docker buildx ls` tabular output into structured [`BuildxBuilderInfo`] records.
+pub fn parse_buildx_builders(output: &str) -> Vec<BuildxBuilderInfo> {
+    let mut builders = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for line in output.lines() {
+        if line.trim().is_empty() || line.chars().next().is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        if raw_name.eq_ignore_ascii_case("NAME/NODE") || raw_name.eq_ignore_ascii_case("NAME") {
+            continue;
+        }
+        let Some(second_col) = parts.next() else {
+            continue;
+        };
+        let (is_active, driver, status) = if raw_name.ends_with('*') {
+            (
+                true,
+                second_col.to_string(),
+                parts.collect::<Vec<_>>().join(" "),
+            )
+        } else if second_col == "*" {
+            let drv = parts.next().unwrap_or("").to_string();
+            (true, drv, parts.collect::<Vec<_>>().join(" "))
+        } else {
+            (
+                false,
+                second_col.to_string(),
+                parts.collect::<Vec<_>>().join(" "),
+            )
+        };
+        let name = raw_name.trim_end_matches('*').to_string();
+        if is_valid_buildx_builder_name(&name) && seen.insert(name.clone()) {
+            builders.push(BuildxBuilderInfo {
+                name,
+                driver,
+                status,
+                is_active,
+            });
+        }
+    }
+
+    builders
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DockerImageJsonRow {
+    #[serde(default)]
+    repository: String,
+    #[serde(default)]
+    tag: String,
+    #[serde(rename = "ID", alias = "Id", default)]
+    id: String,
+    #[serde(default)]
+    size: serde_json::Value,
+}
+
+/// Parses `docker image ls --format '{{json .}}'` NDJSON or JSON array output into [`ContainerImageInfo`].
+pub fn parse_docker_images_json(output: &str) -> Vec<ContainerImageInfo> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    if let Ok(arr) = serde_json::from_str::<Vec<DockerImageJsonRow>>(trimmed) {
+        rows = arr;
+    } else {
+        for line in trimmed.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(row) = serde_json::from_str::<DockerImageJsonRow>(line) {
+                rows.push(row);
+            }
+        }
+    }
+    rows.into_iter()
+        .map(|row| {
+            let size_bytes = match row.size {
+                serde_json::Value::Number(n) => n.as_u64().unwrap_or(0),
+                serde_json::Value::String(s) => parse_human_size(&s),
+                _ => 0,
+            };
+            let dangling = row.repository == "<none>" || row.tag == "<none>";
+            ContainerImageInfo {
+                repository: row.repository,
+                tag: row.tag,
+                image_id: row.id,
+                size_bytes,
+                dangling,
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DockerVolumeJsonRow {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    driver: String,
+    #[serde(default)]
+    size: serde_json::Value,
+    #[serde(default)]
+    links: serde_json::Value,
+}
+
+/// Parses `docker system df -v` / `docker volume ls --format '{{json .}}'` volume rows into [`ContainerVolumeInfo`].
+pub fn parse_docker_volumes_json(output: &str) -> Vec<ContainerVolumeInfo> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    if let Ok(arr) = serde_json::from_str::<Vec<DockerVolumeJsonRow>>(trimmed) {
+        rows = arr;
+    } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(vols) = val.get("Volumes").and_then(|v| v.as_array())
+    {
+        for v in vols {
+            if let Ok(row) = serde_json::from_value::<DockerVolumeJsonRow>(v.clone()) {
+                rows.push(row);
+            }
+        }
+    } else {
+        for line in trimmed.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(row) = serde_json::from_str::<DockerVolumeJsonRow>(line) {
+                rows.push(row);
+            }
+        }
+    }
+    rows.into_iter()
+        .filter(|r| !r.name.is_empty())
+        .map(|row| {
+            let size_bytes = match row.size {
+                serde_json::Value::Number(n) => n.as_u64().unwrap_or(0),
+                serde_json::Value::String(s) => parse_human_size(&s),
+                _ => 0,
+            };
+            let links = match row.links {
+                serde_json::Value::Number(n) => n.as_u64().unwrap_or(0),
+                serde_json::Value::String(s) => s.trim().parse::<u64>().unwrap_or(0),
+                _ => 0,
+            };
+            ContainerVolumeInfo {
+                name: row.name,
+                driver: row.driver,
+                size_bytes,
+                links,
+                dangling: links == 0,
+            }
+        })
+        .collect()
+}
+
+/// Assembles a structured [`ContainerInventory`] from raw CLI command outputs.
+pub fn build_container_inventory_from_outputs(
+    runtime: ContainerRuntimeKind,
+    df_output: &str,
+    buildx_ls_output: Option<&str>,
+    images_json_output: Option<&str>,
+    volumes_json_output: Option<&str>,
+) -> ContainerInventory {
+    let breakdown = parse_docker_system_df_breakdown(df_output);
+    let inactive_buildx_builders = buildx_ls_output
+        .map(parse_inactive_buildx_builders)
+        .unwrap_or_default();
+    let buildx_builders = buildx_ls_output
+        .map(parse_buildx_builders)
+        .unwrap_or_default();
+    let images = images_json_output
+        .map(parse_docker_images_json)
+        .unwrap_or_default();
+    let volumes = volumes_json_output
+        .map(parse_docker_volumes_json)
+        .unwrap_or_default();
+
+    ContainerInventory {
+        runtime: Some(runtime),
+        images_reclaimable_bytes: breakdown.images_bytes,
+        containers_reclaimable_bytes: breakdown.containers_bytes,
+        volumes_reclaimable_bytes: breakdown.volumes_bytes,
+        buildx_reclaimable_bytes: breakdown.build_cache_bytes,
+        total_reclaimable_bytes: breakdown.total_bytes(),
+        breakdown,
+        inactive_buildx_builders,
+        buildx_builders,
+        images,
+        volumes,
+    }
+}
+
+async fn run_probe_stdout(
+    program: &str,
+    args: &[&str],
+    cancel: &CancellationToken,
+) -> Result<Option<String>, CleanerError> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).kill_on_drop(true);
+    let fut = cmd.output();
+    tokio::select! {
+        () = cancel.cancelled() => Err(CleanerError::Cancelled),
+        res = tokio::time::timeout(Duration::from_secs(3), fut) => match res {
+            Ok(Ok(out)) if out.status.success() => {
+                Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+/// Probes the active container runtime (`docker` or `podman`) and returns a structured [`ContainerInventory`].
+pub async fn probe_container_inventory(
+    profile: &PlatformProfile,
+    cancel: &CancellationToken,
+) -> Result<ContainerInventory, CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+
+    if profile.has_toolchain(DevToolchain::Docker)
+        && let Some(df_out) = run_probe_stdout(
+            "docker",
+            &["system", "df", "--format", "{{json .}}"],
+            cancel,
+        )
+        .await?
+    {
+        let buildx_out = run_probe_stdout("docker", &["buildx", "ls"], cancel).await?;
+        let images_out =
+            run_probe_stdout("docker", &["image", "ls", "--format", "{{json .}}"], cancel).await?;
+        let volumes_out = run_probe_stdout(
+            "docker",
+            &["system", "df", "-v", "--format", "{{json .}}"],
+            cancel,
+        )
+        .await?;
+        return Ok(build_container_inventory_from_outputs(
+            ContainerRuntimeKind::Docker,
+            &df_out,
+            buildx_out.as_deref(),
+            images_out.as_deref(),
+            volumes_out.as_deref(),
+        ));
+    }
+
+    if profile.has_toolchain(DevToolchain::Podman)
+        && let Some(df_out) =
+            run_probe_stdout("podman", &["system", "df", "--format", "json"], cancel).await?
+    {
+        let images_out =
+            run_probe_stdout("podman", &["images", "--format", "json"], cancel).await?;
+        let volumes_out =
+            run_probe_stdout("podman", &["volume", "ls", "--format", "json"], cancel).await?;
+        return Ok(build_container_inventory_from_outputs(
+            ContainerRuntimeKind::Podman,
+            &df_out,
+            None,
+            images_out.as_deref(),
+            volumes_out.as_deref(),
+        ));
+    }
+
+    Ok(ContainerInventory::default())
 }
 
 /// Returns item IDs that are mutually exclusive with `selected_id` so UI selection never

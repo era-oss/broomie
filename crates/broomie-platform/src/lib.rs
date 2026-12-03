@@ -10,6 +10,7 @@ pub mod elevation;
 pub mod error;
 pub mod paths;
 pub mod process;
+pub mod trust;
 
 pub use cloud::{
     CloudHydrationState, CloudProvider, DehydrateOutcome, dehydrate_cloud_file,
@@ -28,6 +29,11 @@ pub use paths::StandardPaths;
 pub use process::mock::{MockProcessBackend, RecordedSignal};
 pub use process::{
     ProcessInfo, ProcessInspector, ProcessSignaler, ProcessStatus, SignalKind, SysProcessBackend,
+};
+pub use trust::{
+    BinaryTrustInfo, TrustStatus, VolumeSanitizationProfile, parse_macos_codesign_info,
+    parse_windows_authenticode_json, probe_volume_sanitization_profile, sha256_file_hex,
+    sha256_hex, verify_binary_trust_local,
 };
 
 #[cfg(test)]

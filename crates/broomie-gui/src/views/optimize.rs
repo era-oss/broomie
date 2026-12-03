@@ -1178,5 +1178,9 @@ fn render_utilities<S: GuiHost>(
         ));
     }
 
+    out = out.child(crate::views::cleaner::render_privacy_hygiene_section(
+        state, theme, dispatch,
+    ));
+
     out
 }

@@ -17,15 +17,16 @@ use crate::events::{CoreBackend, CoreCommand, CoreEvent};
 use crate::recovery_bridge::execute_real_recovery_command;
 use crate::safety::SafetyGuard;
 
-mod disk;
+pub mod disk;
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;
 mod monitor_agents;
-mod scan_clean;
-mod tools_optimize;
+pub(crate) mod scan_clean;
+pub(crate) mod tools_optimize;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use mock::MockCoreBackend;
+pub use tools_optimize::parse_virustotal_file_json;
 
 pub(super) type MonitorReq = tokio::sync::oneshot::Sender<Result<ResourceSnapshot, BroomieError>>;
 
@@ -482,6 +483,51 @@ impl CoreBackend for RealCoreBackend {
             }
             CoreCommand::SamplePredictiveSmart => {
                 self.cmd_sample_predictive_smart(events, cancel).await
+            }
+            CoreCommand::GenerateCleanupPlan {
+                profile,
+                deletion_mode,
+                filter,
+            } => {
+                self.cmd_generate_cleanup_plan(profile, deletion_mode, filter, events, cancel)
+                    .await
+            }
+            CoreCommand::ScanAiModels => self.cmd_scan_ai_models(events, cancel).await,
+            CoreCommand::ScanAgentStorage => self.cmd_scan_agent_storage(events, cancel).await,
+            CoreCommand::ScanGitHygiene { roots } => {
+                self.cmd_scan_git_hygiene(roots, events, cancel).await
+            }
+            CoreCommand::ScanDevInfra => self.cmd_scan_dev_infra(events, cancel).await,
+            CoreCommand::AuditPersistence { hide_verified_os } => {
+                self.cmd_audit_persistence(hide_verified_os, events, cancel)
+                    .await
+            }
+            CoreCommand::LookupVirusTotalHash { sha256 } => {
+                self.cmd_lookup_virustotal_hash(sha256, events, cancel)
+                    .await
+            }
+            CoreCommand::InspectFileMetadata { path } => {
+                self.cmd_inspect_file_metadata(path, events, cancel).await
+            }
+            CoreCommand::ScrubFileMetadata { paths, dry_run } => {
+                self.cmd_scrub_file_metadata(paths, dry_run, events, cancel)
+                    .await
+            }
+            CoreCommand::ScanOsTraces => self.cmd_scan_os_traces(events, cancel).await,
+            CoreCommand::AuditSecretHygiene { max_files } => {
+                self.cmd_audit_secret_hygiene(max_files, events, cancel)
+                    .await
+            }
+            CoreCommand::FixSshKeyPermissions { path, dry_run } => {
+                self.cmd_fix_ssh_key_permissions(path, dry_run, events, cancel)
+                    .await
+            }
+            CoreCommand::AuditPrivacyPermissions => {
+                self.cmd_audit_privacy_permissions(events, cancel).await
+            }
+            CoreCommand::ProbeVolumeSanitization { path } => {
+                self.cmd_probe_volume_sanitization(path, events, cancel)
+                    .await
             }
 
             cmd @ (CoreCommand::ScanTrashAndAuditUndo

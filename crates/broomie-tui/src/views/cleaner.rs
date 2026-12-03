@@ -1,36 +1,80 @@
-use broomie_core::Language;
+use broomie_core::cleaners::privacy::OsTraceKind;
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory};
 use broomie_core::platform::CloudProvider;
+use broomie_core::{DeletionMode, Language, verify_cleanup_plan};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wrap};
 
-use crate::app::{AppState, FocusPane};
+use crate::app::{AppState, CleanerSubView, FocusPane};
 use crate::components::widgets::{
     checkbox_span_with, display_width, format_bytes, format_category_label,
     format_elevation_tool_label, format_method_label, fractional_bar, glyphs,
-    render_inline_search_bar, render_scrollable_paragraph, risk_badge, truncate_display,
+    render_inline_search_bar, render_scrollable_paragraph, render_subview_strip, risk_badge,
+    truncate_display,
 };
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
 
-/// Renders `[2] Cleaner`: grouped category list with subtotals, inline `/search`,
-/// fixed-width columns + 8-level size bars, and responsive scrollable Inspector.
+/// Renders `[2] Cleaner`: 1-row subview strip (`Items` / `OS Traces`), grouped category list
+/// with subtotals, NIST SP 800-88 Rev. 2 shred warning when Shred mode is active, Verified Plan
+/// preview, and responsive scrollable Inspector.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     if area.width < 4 || area.height < 4 {
         state.list_body_area = Rect::default();
         return;
     }
 
+    let palette = state.palette();
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(3)])
+        .split(area);
+
+    let sub_labels = [
+        tr(state.language, "cleaner.items_title"),
+        tr(state.language, "privacy.os_traces"),
+    ];
+    let active_idx = match state.cleaner_subview {
+        CleanerSubView::Items => 0,
+        CleanerSubView::OsTraces => 1,
+    };
+    let right_badge = if state.cleaner_deletion_mode == DeletionMode::Shred {
+        Some(Span::styled(
+            format!(" [m] {} ", tr(state.language, "delete_mode.shred")),
+            palette.pill_danger_style(),
+        ))
+    } else if state.last_cleanup_plan.is_some() {
+        Some(Span::styled(
+            format!(" {} ", tr(state.language, "plan.verify_sha256")),
+            palette.pill_success_style(),
+        ))
+    } else {
+        None
+    };
+
+    let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
+    render_subview_strip(
+        frame,
+        rows[0],
+        &sub_labels,
+        active_idx,
+        right_badge,
+        &palette,
+        &mut subview_areas,
+    );
+    state.subview_bar_areas = subview_areas;
+
+    let body = rows[1];
     let show_split_inspector = state.last_layout_tier.shows_inspector();
     if !show_split_inspector {
         if state.focus_pane == FocusPane::Inspector {
             state.list_body_area = Rect::default();
-            render_inspector_pane(frame, area, state, true);
+            render_cleaner_inspector(frame, body, state, true);
         } else {
-            render_list_pane(frame, area, state);
+            render_cleaner_master(frame, body, state);
         }
         return;
     }
@@ -38,10 +82,31 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-        .split(area);
+        .split(body);
 
-    render_list_pane(frame, cols[0], state);
-    render_inspector_pane(frame, cols[1], state, false);
+    render_cleaner_master(frame, cols[0], state);
+    render_cleaner_inspector(frame, cols[1], state, false);
+}
+
+fn render_cleaner_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    match state.cleaner_subview {
+        CleanerSubView::Items => render_list_pane(frame, area, state),
+        CleanerSubView::OsTraces => render_os_traces_master(frame, area, state),
+    }
+}
+
+fn render_cleaner_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_fullscreen: bool,
+) {
+    match state.cleaner_subview {
+        CleanerSubView::Items => render_inspector_pane(frame, area, state, compact_fullscreen),
+        CleanerSubView::OsTraces => {
+            render_os_traces_inspector(frame, area, state, compact_fullscreen)
+        }
+    }
 }
 
 fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -177,7 +242,7 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         inner
     };
 
-    let list_area = if let Some(cs) = &state.cloud_storage
+    let mut list_area = if let Some(cs) = &state.cloud_storage
         && (cs.total_hydrated_bytes > 0 || cs.total_dataless_placeholders > 0)
         && body_area.height >= 3
     {
@@ -210,6 +275,30 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     } else {
         body_area
     };
+
+    if state.cleaner_deletion_mode == DeletionMode::Shred && list_area.height >= 4 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(2), Constraint::Min(1)])
+            .split(list_area);
+        let nist_msg = format!(
+            "{} — {}",
+            tr(state.language, "delete_mode.shred"),
+            tr(state.language, "privacy.nist_ssd_note")
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                nist_msg,
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .wrap(Wrap { trim: false })
+            .style(palette.surface_style()),
+            chunks[0],
+        );
+        list_area = chunks[1];
+    }
 
     if items_len == 0 {
         state.list_body_area = Rect::default();
@@ -436,7 +525,11 @@ fn render_inspector_pane(
                 Span::raw(notes.clone()),
             ]));
         }
-    } else if state.cloud_storage.is_none() && state.browser_domains.is_empty() {
+    } else if state.cloud_storage.is_none()
+        && state.browser_domains.is_empty()
+        && state.last_cleanup_plan.is_none()
+        && state.cleaner_deletion_mode != DeletionMode::Shred
+    {
         frame.render_widget(
             Paragraph::new(tr(state.language, "cleaner.no_scan"))
                 .style(palette.muted_style())
@@ -446,6 +539,8 @@ fn render_inspector_pane(
         return;
     }
 
+    append_shred_sanitization_inspector(&mut lines, state, &palette);
+    append_cleanup_plan_inspector(&mut lines, state, &palette);
     append_cloud_storage_inspector(&mut lines, state, &palette);
     append_browser_domains_inspector(&mut lines, state, &palette);
 
@@ -456,6 +551,224 @@ fn render_inspector_pane(
         &mut state.inspector_scroll,
         None,
     );
+    state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn append_shred_sanitization_inspector(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    if state.cleaner_deletion_mode != DeletionMode::Shred {
+        return;
+    }
+    if !lines.is_empty() {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} — NIST SP 800-88 Rev. 2",
+            tr(state.language, "delete_mode.shred")
+        ),
+        Style::default()
+            .fg(palette.warning)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::styled(
+        tr(state.language, "privacy.nist_ssd_note"),
+        Style::default().fg(palette.warning),
+    )));
+    if let Some(vol) = &state.last_volume_sanitization {
+        let fs = vol.filesystem.as_deref().unwrap_or("unknown");
+        let media = match vol.is_ssd {
+            Some(true) => "SSD/NVMe",
+            Some(false) => "HDD",
+            None => "unknown",
+        };
+        lines.push(Line::from(format!(
+            "Volume: fs={fs}, media={media}, CoW={}",
+            vol.is_cow_fs
+        )));
+        lines.push(Line::from(vol.nist_guidance.clone()));
+    }
+}
+
+fn append_cleanup_plan_inspector(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let Some(plan) = &state.last_cleanup_plan else {
+        return;
+    };
+    if !lines.is_empty() {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        tr(state.language, "plan.title"),
+        palette.title_style(),
+    )));
+    let verified = verify_cleanup_plan(plan, None).is_ok();
+    let short_sha: String = plan.plan_sha256.chars().take(16).collect();
+    if verified {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{}: sha256:{short_sha}",
+                tr(state.language, "plan.verify_sha256")
+            ),
+            Style::default()
+                .fg(palette.success)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::from(format!(
+        "{}: {} ({})",
+        tr(state.language, "plan.apply_dry_run"),
+        plan.items.len(),
+        format_bytes(plan.selected_bytes),
+    )));
+}
+
+fn format_os_trace_kind(kind: OsTraceKind) -> &'static str {
+    match kind {
+        OsTraceKind::RecentFilesXbel => "Recent Files (XBEL)",
+        OsTraceKind::MacOsRecentItems => "macOS Recent Items",
+        OsTraceKind::WindowsJumpLists => "Windows Jump Lists",
+        OsTraceKind::WindowsRecentDocs => "Windows Recent Docs",
+        OsTraceKind::ShellHistoryAuditNote => "Shell History (Audit Only)",
+    }
+}
+
+fn render_os_traces_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let traces = state.filtered_os_traces();
+    let total_bytes: u64 = traces
+        .iter()
+        .fold(0u64, |acc, t| acc.saturating_add(t.size_bytes));
+    let title = format!(
+        " {} ({}) · {} ",
+        tr(state.language, "privacy.os_traces"),
+        traces.len(),
+        format_bytes(total_bytes),
+    );
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    if traces.is_empty() {
+        state.list_body_area = Rect::default();
+        state.cleaner_os_traces_list_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "cleaner.no_scan"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+
+    let items: Vec<ListItem<'_>> = traces
+        .iter()
+        .map(|t| {
+            let is_sel = state.selected_os_trace_ids.contains(&t.id);
+            let check = checkbox_span_with(is_sel, !t.safe_to_clean, state.icon_set, &palette);
+            let tag = if t.safe_to_clean {
+                Span::styled("[Safe] ", Style::default().fg(palette.success))
+            } else {
+                Span::styled("[Audit] ", Style::default().fg(palette.warning))
+            };
+            ListItem::new(Line::from(vec![
+                check,
+                tag,
+                Span::styled(format!("{} ", t.name), Style::default().fg(palette.fg)),
+                Span::styled(format_bytes(t.size_bytes), palette.muted_style()),
+            ]))
+        })
+        .collect();
+
+    state.list_body_area = inner;
+    let sel = state.os_trace_selected.min(items.len() - 1);
+    let mut list_state = std::mem::take(&mut state.cleaner_os_traces_list_state);
+    list_state.select(Some(sel));
+    let list = List::new(items)
+        .highlight_style(palette.highlight_style())
+        .highlight_symbol("▶ ");
+    frame.render_stateful_widget(list, inner, &mut list_state);
+    state.cleaner_os_traces_list_state = list_state;
+}
+
+fn render_os_traces_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_fullscreen: bool,
+) {
+    let palette = state.palette();
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let title = if compact_fullscreen {
+        format!(
+            " {} · {} ",
+            tr(state.language, "privacy.os_traces"),
+            tr(state.language, "cleaner.back_list_hint")
+        )
+    } else {
+        format!(" {} ", tr(state.language, "privacy.os_traces"))
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let traces = state.filtered_os_traces();
+    let Some(t) = traces
+        .get(state.os_trace_selected.min(traces.len().saturating_sub(1)))
+        .copied()
+    else {
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "cleaner.no_scan"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    };
+
+    let lines = vec![
+        Line::from(Span::styled(t.name.clone(), palette.title_style())),
+        Line::from(format!("Kind: {}", format_os_trace_kind(t.kind))),
+        Line::from(format!("Path: {}", t.path.display())),
+        Line::from(format!("Size: {}", format_bytes(t.size_bytes))),
+        Line::from(format!("Safe to clean: {}", t.safe_to_clean)),
+        Line::from(format!("Note: {}", t.note)),
+    ];
+
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
     state.inspector_max_scroll = Some(max_scroll);
 }
 

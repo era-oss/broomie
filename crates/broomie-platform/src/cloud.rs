@@ -205,11 +205,11 @@ pub fn dehydrate_cloud_file(path: &Path) -> Result<DehydrateOutcome, PlatformErr
                 "NSFileManager.evictUbiquitousItemAtURL failed with exit status {status}"
             )));
         }
-        return Ok(DehydrateOutcome {
+        Ok(DehydrateOutcome {
             freed_bytes: pre_bytes,
             already_dataless: false,
             method: "macos-nsfilemanager-evict".to_string(),
-        });
+        })
     }
 
     #[cfg(target_os = "windows")]
@@ -224,11 +224,11 @@ pub fn dehydrate_cloud_file(path: &Path) -> Result<DehydrateOutcome, PlatformErr
                 "attrib.exe +U -P failed with exit status {status}"
             )));
         }
-        return Ok(DehydrateOutcome {
+        Ok(DehydrateOutcome {
             freed_bytes: pre_bytes,
             already_dataless: false,
             method: "windows-attrib-dehydrate".to_string(),
-        });
+        })
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

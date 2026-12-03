@@ -4,11 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use broomie_core::daemon::client::connect_or_spawn_with_spawner;
+#[cfg(unix)]
+use broomie_core::daemon::ensure_secure_socket_dir;
 use broomie_core::daemon::{
     BROOMIE_NO_DAEMON_ENV, BackgroundJobInfo, BackgroundJobState, ClientKind, DaemonClientConfig,
     DaemonCoreBackend, DaemonEndpoint, DaemonServer, DaemonServerConfig, DaemonStatusInfo,
-    build_id, connect_existing, connect_or_spawn, daemon_protocol_schema, ensure_secure_socket_dir,
-    resolve_daemon_endpoint, spawn_detached_daemon, startup_exe,
+    build_id, connect_existing, connect_or_spawn, daemon_protocol_schema, resolve_daemon_endpoint,
+    spawn_detached_daemon, startup_exe,
 };
 use broomie_core::platform::StandardPaths;
 use broomie_core::{BroomieConfig, BroomieError, CoreCommand, CoreEvent};

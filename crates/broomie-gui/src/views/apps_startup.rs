@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use broomie_core::analyzer::{BrowserExtensionInfo, RemnantConfidence, StartupBackend};
+use broomie_core::platform::TrustStatus;
 use broomie_i18n::tr;
 use rune::{Cx, El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{
@@ -100,6 +101,7 @@ pub fn render<S: GuiHost>(
         AppsSubView::Outdated => render_outdated(state, theme, dispatch),
         AppsSubView::Startup => render_startup(state, theme, dispatch),
         AppsSubView::Extensions => render_extensions(state, theme, dispatch),
+        AppsSubView::Persistence => render_persistence(state, theme, dispatch),
     };
 
     col()
@@ -1352,4 +1354,245 @@ fn render_extensions<S: GuiHost>(
         .gap(8.0)
         .child(bar)
         .child(list_col)
+}
+
+fn trust_badge(theme: &BroomieTheme, lang: broomie_core::Language, status: TrustStatus) -> El {
+    let k = &theme.kit;
+    match status {
+        TrustStatus::VerifiedOs => status_pill(
+            theme,
+            tr(lang, "persistence.verified_os"),
+            k.c.success.fg,
+            k.c.success.bg,
+            k.c.success.border,
+        ),
+        TrustStatus::VerifiedThirdParty => status_pill(
+            theme,
+            tr(lang, "persistence.verified_3p"),
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+        ),
+        TrustStatus::Unsigned => status_pill(
+            theme,
+            tr(lang, "persistence.unsigned"),
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+        ),
+        TrustStatus::InvalidSignature => status_pill(
+            theme,
+            tr(lang, "persistence.invalid_sig"),
+            k.c.danger.fg,
+            k.c.danger.bg,
+            k.c.danger.border,
+        ),
+        TrustStatus::MissingBinary => status_pill(
+            theme,
+            tr(lang, "persistence.missing"),
+            k.c.danger.fg,
+            k.c.danger.bg,
+            k.c.danger.border,
+        ),
+        TrustStatus::Unknown => neutral_badge(theme, "Unknown"),
+    }
+}
+
+fn render_persistence<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let vt_configured = state
+        .config
+        .virustotal_api_key
+        .as_deref()
+        .is_some_and(|key| !key.trim().is_empty());
+
+    let mut bar = row()
+        .key("persistence-toolbar")
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            Switch::new(state.persistence_hide_verified_os)
+                .label(tr(lang, "persistence.hide_verified_os"))
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::TogglePersistenceHideVerifiedOs);
+                })
+                .build(k)
+                .key("persistence-hide-verified-os-switch"),
+        )
+        .child(spacer())
+        .child(
+            Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::AuditPersistence);
+                })
+                .build(k)
+                .key("persistence-refresh-btn"),
+        );
+
+    if let Some(report) = &state.persistence_audit {
+        bar = bar
+            .child(neutral_badge(
+                theme,
+                format!("{} total", report.total_count),
+            ))
+            .child(neutral_badge(
+                theme,
+                format!(
+                    "{}: {}",
+                    tr(lang, "persistence.unsigned"),
+                    report.unsigned_count
+                ),
+            ))
+            .child(neutral_badge(
+                theme,
+                format!(
+                    "{}: {}",
+                    tr(lang, "persistence.invalid_sig"),
+                    report.invalid_sig_count
+                ),
+            ))
+            .child(neutral_badge(
+                theme,
+                format!(
+                    "{}: {}",
+                    tr(lang, "persistence.missing"),
+                    report.missing_binary_count
+                ),
+            ));
+    }
+
+    let mut out = col()
+        .key("view-persistence")
+        .w_full()
+        .min_h(0.0)
+        .gap(10.0)
+        .child(bar);
+
+    if let Some(verdict) = &state.last_vt_verdict {
+        let flagged = verdict.malicious + verdict.suspicious;
+        let role = if flagged > 0 { k.c.danger } else { k.c.info };
+        out = out.child(
+            row()
+                .key("persistence-vt-verdict")
+                .w_full()
+                .padding(8.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .radius(k.radius.sm)
+                .fill(role.bg)
+                .border(1.0, role.border)
+                .child(text(&verdict.detail).font(k.ty.small_medium).color(role.fg))
+                .child(spacer())
+                .child(
+                    Button::new("Copy Permalink")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx({
+                            let link = verdict.permalink.clone();
+                            move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::CopyText {
+                                        text: link.clone(),
+                                        toast_message: "VirusTotal link copied".to_string(),
+                                    },
+                                );
+                            }
+                        })
+                        .build(k),
+                ),
+        );
+    }
+
+    let entries = state.filtered_persistence_entries();
+    if entries.is_empty() {
+        return out.child(empty_state(
+            theme,
+            "persistence-empty",
+            tr(lang, "persistence.title"),
+            "Run Refresh to audit launch agents, systemd units, cron jobs, and startup items.",
+        ));
+    }
+
+    let mut list_col = col().w_full().min_h(0.0).gap(6.0);
+    for (idx, entry) in entries.iter().take(80).enumerate() {
+        let mut badge_row = row()
+            .w_full()
+            .gap(6.0)
+            .flex_wrap()
+            .center_y()
+            .child(text(&entry.name).font(k.ty.ui_medium).color(k.c.text_base))
+            .child(trust_badge(theme, lang, entry.trust.status))
+            .child(neutral_badge(theme, format!("{:?}", entry.category)))
+            .child(neutral_badge(theme, format!("{:?}", entry.scope)));
+
+        if let Some(pub_name) = &entry.trust.publisher {
+            badge_row = badge_row.child(neutral_badge(theme, pub_name));
+        }
+        for note in &entry.risk_notes {
+            badge_row = badge_row.child(status_pill(
+                theme,
+                note,
+                k.c.warning.fg,
+                k.c.warning.bg,
+                k.c.warning.border,
+            ));
+        }
+
+        let exe_text = entry
+            .executable_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .or_else(|| entry.command_line.clone())
+            .unwrap_or_else(|| entry.id.clone());
+
+        let mut row_el = row()
+            .key(format!("persistence-row-{idx}"))
+            .role("group")
+            .label(format!("{} ({:?})", entry.name, entry.trust.status))
+            .w_full()
+            .padding(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_muted)
+            .child(
+                col().grow(1.0).shrink().gap(4.0).child(badge_row).child(
+                    text(format!("{exe_text} • {}", entry.trust.detail))
+                        .font(k.ty.mono)
+                        .color(k.c.text_muted)
+                        .truncate(),
+                ),
+            );
+
+        if vt_configured && let Some(sha) = &entry.trust.sha256 {
+            let sha_owned = sha.clone();
+            row_el = row_el.child(
+                Button::new(tr(lang, "persistence.vt_lookup"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::LookupVirusTotalHash(sha_owned.clone()));
+                    })
+                    .build(k)
+                    .key(format!("persistence-vt-lookup-btn-{idx}")),
+            );
+        }
+
+        list_col = list_col.child(row_el);
+    }
+
+    out.child(list_col)
 }

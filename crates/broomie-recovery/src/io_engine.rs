@@ -216,6 +216,7 @@ fn detect_windows_sector_size(file: &File) -> Option<u32> {
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{DISK_GEOMETRY, IOCTL_DISK_GET_DRIVE_GEOMETRY};
 
+    // SAFETY: `DISK_GEOMETRY` is a plain-old-data Win32 C struct where all-zero bytes are valid.
     let mut geom: DISK_GEOMETRY = unsafe { std::mem::zeroed() };
     let mut bytes_ret = 0u32;
     // SAFETY: `file` is a valid open handle and `geom` is a properly sized `DISK_GEOMETRY` out struct.

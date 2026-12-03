@@ -18,15 +18,49 @@ pub use cloud::{
     scan_cloud_storage_summary, scan_hydratable_cloud_files_in,
 };
 pub use dev::HomeProjectScanner;
+pub use dev::agent_storage::{
+    AgentStorageEntry, AgentStorageKind, AgentStorageReport, CLAUDE_TRANSCRIPT_STALE_DAYS,
+    CURSOR_STATE_DB_VACUUM_THRESHOLD_BYTES, agent_storage_to_clean_items,
+    agent_storage_to_clean_items_with_inspector, scan_agent_storage,
+    scan_agent_storage_with_inspector, scan_agent_storage_with_root,
+};
+pub use dev::ai_models::{
+    AiModelDuplicateCluster, AiModelEntry, AiModelInventory, AiModelRoots, AiModelRuntime,
+    extract_quant_hint, is_weight_filename, scan_ai_models, scan_ai_models_with_roots,
+};
+pub use dev::android_gradle::{
+    AndroidGradleEntry, AndroidGradleInventory, AndroidGradleKind, android_gradle_to_clean_items,
+    scan_android_gradle_inventory,
+};
+pub use dev::docker::{
+    BuildxBuilderInfo, ContainerImageInfo, ContainerInventory, ContainerRuntimeKind,
+    ContainerVolumeInfo, DockerDfBreakdown, build_container_inventory_from_outputs,
+    parse_buildx_builders, parse_docker_images_json, parse_docker_volumes_json,
+    probe_container_inventory,
+};
+pub use dev::git_hygiene::{
+    GitHygieneReport, GitRepoBloatInfo, GitWorktreeInfo, git_worktrees_to_clean_items,
+    scan_git_hygiene,
+};
 pub use dev::jvm_mobile::{SimulatorDeviceInfo, parse_simulator_device_plist};
 pub use dev::rust::{
     CargoSweepCandidate, DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS, cargo_sweep_items_for_target,
     cargo_sweep_items_for_target_with_cancel, scan_cargo_sweep_candidates,
 };
+pub use dev::toolchains::{
+    ToolchainInventory, ToolchainStoreEntry, ToolchainStoreKind, scan_toolchains_inventory,
+    scan_toolchains_inventory_with_extra_nix,
+};
 pub use dev::vm_compact::{
-    VmDiskImage, VmDiskKind, discover_vm_disk_images, parse_wslconfig_sparse_vhd,
+    VmCompactionPlan, VmDiskEntry, VmDiskImage, VmDiskInventory, VmDiskKind, VmDiskRuntime,
+    discover_vm_disk_images, parse_wslconfig_sparse_vhd, scan_vm_disk_inventory,
+};
+pub use dev::xcode::{
+    XcodeArtifactEntry, XcodeArtifactKind, XcodeInventory, scan_xcode_inventory,
+    xcode_inventory_to_clean_items,
 };
 pub use error::CleanerError;
+pub use fs_util::measure_path_dedup_inodes;
 pub use privacy::{
     BrowserPrivacyCleaner, DomainStorageEntry, SUGGESTED_LOGIN_DOMAINS, SqliteVacuumCleaner,
     execute_sqlite_domain_prune, execute_sqlite_vacuum, inspect_browser_domain_storage,

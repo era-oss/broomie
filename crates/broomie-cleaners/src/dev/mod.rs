@@ -1,5 +1,9 @@
+pub mod agent_storage;
 pub mod ai_dev;
+pub mod ai_models;
+pub mod android_gradle;
 pub mod docker;
+pub mod git_hygiene;
 pub mod go;
 pub mod jvm_mobile;
 pub mod mise;
@@ -8,7 +12,9 @@ pub mod other_langs;
 pub mod project_scan;
 pub mod python;
 pub mod rust;
+pub mod toolchains;
 pub mod vm_compact;
+pub mod xcode;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -23,8 +29,31 @@ use crate::fs_util::{
 };
 use crate::traits::{CleanItem, CleanMethod, CleanerCategory, RiskLevel, ScanContext};
 
+pub use agent_storage::{
+    AgentStorageEntry, AgentStorageKind, AgentStorageReport, CLAUDE_TRANSCRIPT_STALE_DAYS,
+    CURSOR_STATE_DB_VACUUM_THRESHOLD_BYTES, agent_storage_to_clean_items,
+    agent_storage_to_clean_items_with_inspector, scan_agent_storage,
+    scan_agent_storage_with_inspector, scan_agent_storage_with_root,
+};
 pub use ai_dev::AiDevCleaner;
-pub use docker::DockerDevCleaner;
+pub use ai_models::{
+    AiModelDuplicateCluster, AiModelEntry, AiModelInventory, AiModelRoots, AiModelRuntime,
+    extract_quant_hint, is_weight_filename, scan_ai_models, scan_ai_models_with_roots,
+};
+pub use android_gradle::{
+    AndroidGradleEntry, AndroidGradleInventory, AndroidGradleKind, android_gradle_to_clean_items,
+    scan_android_gradle_inventory,
+};
+pub use docker::{
+    BuildxBuilderInfo, ContainerImageInfo, ContainerInventory, ContainerRuntimeKind,
+    ContainerVolumeInfo, DockerDevCleaner, DockerDfBreakdown,
+    build_container_inventory_from_outputs, parse_buildx_builders, parse_docker_images_json,
+    parse_docker_volumes_json, probe_container_inventory,
+};
+pub use git_hygiene::{
+    GitHygieneReport, GitRepoBloatInfo, GitWorktreeInfo, git_worktrees_to_clean_items,
+    scan_git_hygiene,
+};
 pub use go::GoDevCleaner;
 pub use jvm_mobile::JvmMobileDevCleaner;
 pub use mise::MiseDevCleaner;
@@ -37,8 +66,17 @@ pub use rust::{
     cargo_sweep_items_for_target, cargo_sweep_items_for_target_with_cancel,
     scan_cargo_sweep_candidates,
 };
+pub use toolchains::{
+    ToolchainInventory, ToolchainStoreEntry, ToolchainStoreKind, scan_toolchains_inventory,
+    scan_toolchains_inventory_with_extra_nix,
+};
 pub use vm_compact::{
-    VmDiskImage, VmDiskKind, discover_vm_disk_images, parse_wslconfig_sparse_vhd,
+    VmCompactionPlan, VmDiskEntry, VmDiskImage, VmDiskInventory, VmDiskKind, VmDiskRuntime,
+    discover_vm_disk_images, parse_wslconfig_sparse_vhd, scan_vm_disk_inventory,
+};
+pub use xcode::{
+    XcodeArtifactEntry, XcodeArtifactKind, XcodeInventory, scan_xcode_inventory,
+    xcode_inventory_to_clean_items,
 };
 
 pub(crate) struct DevTargetSpec<'a> {

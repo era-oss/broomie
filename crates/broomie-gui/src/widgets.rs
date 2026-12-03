@@ -60,6 +60,7 @@ pub struct GuiWidgets {
     pub search_edit: TextEdit,
     pub palette_edit: TextEdit,
     pub password_edit: TextEdit,
+    pub vt_api_key_edit: TextEdit,
     pub exclude_edit: TextEdit,
     pub whitelist_edit: TextEdit,
     pub recovery_trash_search_edit: TextEdit,
@@ -91,6 +92,7 @@ impl Default for GuiWidgets {
             search_edit: TextEdit::default(),
             palette_edit: TextEdit::default(),
             password_edit: TextEdit::default(),
+            vt_api_key_edit: TextEdit::default(),
             exclude_edit: TextEdit::default(),
             whitelist_edit: TextEdit::default(),
             recovery_trash_search_edit: TextEdit::default(),
@@ -120,6 +122,7 @@ impl Clone for GuiWidgets {
             search_edit: self.search_edit.clone(),
             palette_edit: self.palette_edit.clone(),
             password_edit: self.password_edit.clone(),
+            vt_api_key_edit: self.vt_api_key_edit.clone(),
             exclude_edit: self.exclude_edit.clone(),
             whitelist_edit: self.whitelist_edit.clone(),
             recovery_trash_search_edit: self.recovery_trash_search_edit.clone(),
@@ -153,6 +156,7 @@ impl std::fmt::Debug for GuiWidgets {
 impl Drop for GuiWidgets {
     fn drop(&mut self) {
         self.password_edit.text.zeroize();
+        self.vt_api_key_edit.text.zeroize();
     }
 }
 
@@ -161,6 +165,12 @@ impl GuiWidgets {
     pub fn clear_password(&mut self) {
         self.password_edit.text.zeroize();
         self.password_edit.clear();
+    }
+
+    /// Zeroizes and clears the VirusTotal API key editor buffer.
+    pub fn clear_vt_api_key(&mut self) {
+        self.vt_api_key_edit.text.zeroize();
+        self.vt_api_key_edit.clear();
     }
 
     /// Rebuilds [`Self::disk_tree_model`] from a [`DiskTreeNode`].

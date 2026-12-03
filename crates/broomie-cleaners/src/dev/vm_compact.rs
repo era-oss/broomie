@@ -17,6 +17,50 @@ pub enum VmDiskKind {
     LimaDisk,
 }
 
+/// Extended VM / container disk runtime classification for [`VmDiskInventory`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VmDiskRuntime {
+    Wsl2,
+    DockerDesktop,
+    OrbStack,
+    Colima,
+    Lima,
+}
+
+/// Guided, non-destructive disk compaction plan for a VM virtual disk image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmCompactionPlan {
+    pub tool: String,
+    pub commands: Vec<String>,
+    pub requires_shutdown: bool,
+    pub note: String,
+}
+
+/// Structured VM virtual disk entry with apparent/physical sizes and compaction guidance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmDiskEntry {
+    pub id: String,
+    pub runtime: VmDiskRuntime,
+    pub legacy_kind: Option<VmDiskKind>,
+    pub label: String,
+    pub path: PathBuf,
+    pub apparent_bytes: u64,
+    pub physical_bytes: u64,
+    pub reclaimable_estimate_bytes: u64,
+    pub sparse_vhd_enabled: Option<bool>,
+    pub compaction_plan: VmCompactionPlan,
+}
+
+/// Structured VM virtual disk inventory with guided compaction commands and advisories.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmDiskInventory {
+    pub disks: Vec<VmDiskEntry>,
+    pub total_apparent_bytes: u64,
+    pub total_physical_bytes: u64,
+    pub wsl_sparse_vhd_enabled: Option<bool>,
+    pub advisories: Vec<String>,
+}
+
 /// Discovered virtual machine disk image with apparent vs physical allocation sizes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmDiskImage {
@@ -219,6 +263,195 @@ fn build_vm_disk_label(kind: VmDiskKind, path: &Path) -> String {
         VmDiskKind::LimaDisk => {
             let instance = parent_name.unwrap_or_else(|| "default".to_string());
             format!("Lima VM Disk ({instance})")
+        }
+    }
+}
+
+/// Discovers WSL2, Docker Desktop, OrbStack, Colima, and Lima virtual disk images under `paths`
+/// and produces guided compaction plans (`Optimize-VHD`, `diskpart`, `qemu-img`, `colima`).
+pub fn scan_vm_disk_inventory(paths: &StandardPaths) -> VmDiskInventory {
+    let wslconfig_path = paths.home.join(".wslconfig");
+    let wsl_sparse_vhd_enabled = std::fs::read_to_string(&wslconfig_path)
+        .ok()
+        .map(|content| parse_wslconfig_sparse_vhd(&content));
+
+    let mut disks = Vec::new();
+    let mut seen = HashSet::new();
+
+    for img in discover_vm_disk_images(paths) {
+        if !seen.insert(img.path.clone()) {
+            continue;
+        }
+        let runtime = match img.kind {
+            VmDiskKind::Wsl2Vhdx => VmDiskRuntime::Wsl2,
+            VmDiskKind::DockerDesktopVhdx | VmDiskKind::DockerDesktopRaw => {
+                VmDiskRuntime::DockerDesktop
+            }
+            VmDiskKind::OrbStackDisk => VmDiskRuntime::OrbStack,
+            VmDiskKind::LimaDisk => VmDiskRuntime::Lima,
+        };
+        let compaction_plan = build_compaction_plan(runtime, Some(img.kind), &img.path);
+        let reclaimable_estimate_bytes = img.apparent_bytes.saturating_sub(img.physical_bytes);
+        disks.push(VmDiskEntry {
+            id: img.id,
+            runtime,
+            legacy_kind: Some(img.kind),
+            label: img.label,
+            path: img.path,
+            apparent_bytes: img.apparent_bytes,
+            physical_bytes: img.physical_bytes,
+            reclaimable_estimate_bytes,
+            sparse_vhd_enabled: img.sparse_vhd_enabled,
+            compaction_plan,
+        });
+    }
+
+    // Discover Colima disks (~/.colima/_lima/*/diffdisk and ~/.colima/*/diffdisk)
+    let cancel = CancellationToken::new();
+    for tmpl in ["~/.colima/_lima/*/diffdisk", "~/.colima/*/diffdisk"] {
+        let Some(expanded) = paths.expand_template(tmpl) else {
+            continue;
+        };
+        let Ok(matches) = expand_glob_path_with_cancel(&expanded, &cancel) else {
+            continue;
+        };
+        for path in matches {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let apparent_bytes = meta.len();
+            let physical_bytes = physical_file_bytes(&path, &meta);
+            let instance = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "default".to_string());
+            let compaction_plan = build_compaction_plan(VmDiskRuntime::Colima, None, &path);
+            disks.push(VmDiskEntry {
+                id: make_item_id("dev.vm_compact", &path.to_string_lossy()),
+                runtime: VmDiskRuntime::Colima,
+                legacy_kind: None,
+                label: format!("Colima VM Disk ({instance})"),
+                path,
+                apparent_bytes,
+                physical_bytes,
+                reclaimable_estimate_bytes: apparent_bytes.saturating_sub(physical_bytes),
+                sparse_vhd_enabled: None,
+                compaction_plan,
+            });
+        }
+    }
+
+    disks.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let total_apparent_bytes = disks
+        .iter()
+        .fold(0u64, |acc, d| acc.saturating_add(d.apparent_bytes));
+    let total_physical_bytes = disks
+        .iter()
+        .fold(0u64, |acc, d| acc.saturating_add(d.physical_bytes));
+
+    let mut advisories = Vec::new();
+    if disks.iter().any(|d| {
+        matches!(
+            d.runtime,
+            VmDiskRuntime::Wsl2 | VmDiskRuntime::DockerDesktop
+        ) && d
+            .path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("vhdx"))
+    }) && wsl_sparse_vhd_enabled != Some(true)
+    {
+        advisories.push(
+            "WSL2 `sparseVhd=true` is not enabled in ~/.wslconfig; enabling it lets WSL2 reclaim deleted blocks automatically."
+                .to_string(),
+        );
+    }
+
+    VmDiskInventory {
+        disks,
+        total_apparent_bytes,
+        total_physical_bytes,
+        wsl_sparse_vhd_enabled,
+        advisories,
+    }
+}
+
+fn build_compaction_plan(
+    runtime: VmDiskRuntime,
+    legacy_kind: Option<VmDiskKind>,
+    path: &Path,
+) -> VmCompactionPlan {
+    let p = path.display();
+    match (runtime, legacy_kind) {
+        (VmDiskRuntime::Wsl2, _)
+        | (VmDiskRuntime::DockerDesktop, Some(VmDiskKind::DockerDesktopVhdx)) => VmCompactionPlan {
+            tool: "Optimize-VHD / diskpart".to_string(),
+            commands: vec![
+                "wsl --shutdown".to_string(),
+                format!("Optimize-VHD -Path \"{p}\" -Mode Full"),
+                format!("diskpart (script: select vdisk file=\"{p}\" / attach vdisk readonly / compact vdisk / detach vdisk)"),
+            ],
+            requires_shutdown: true,
+            note: "Shut down WSL2 before compacting VHDX with Hyper-V Optimize-VHD (or diskpart on Windows Home).".to_string(),
+        },
+        (VmDiskRuntime::DockerDesktop, _) => VmCompactionPlan {
+            tool: "Docker Desktop / qemu-img".to_string(),
+            commands: vec![
+                "osascript -e 'quit app \"Docker\"'".to_string(),
+                format!("qemu-img convert -O raw \"{p}\" \"{p}.compacted\" && mv \"{p}.compacted\" \"{p}\""),
+            ],
+            requires_shutdown: true,
+            note: "Quit Docker Desktop before compacting Docker.raw or pruning unused images/volumes first.".to_string(),
+        },
+        (VmDiskRuntime::OrbStack, _) => VmCompactionPlan {
+            tool: "orb / fstrim".to_string(),
+            commands: vec![
+                "orb stop".to_string(),
+                "docker system prune -af".to_string(),
+            ],
+            requires_shutdown: true,
+            note: "OrbStack dynamically shrinks its APFS sparse disk; prune unused container layers and stop OrbStack to settle extents.".to_string(),
+        },
+        (VmDiskRuntime::Colima, _) => {
+            let instance = path
+                .parent()
+                .and_then(|d| d.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "default".to_string());
+            VmCompactionPlan {
+                tool: "colima / qemu-img".to_string(),
+                commands: vec![
+                    format!("colima ssh --profile {instance} -- sudo fstrim -av"),
+                    format!("colima stop --profile {instance}"),
+                    format!("qemu-img convert -O qcow2 \"{p}\" \"{p}.compacted\" && mv \"{p}.compacted\" \"{p}\""),
+                ],
+                requires_shutdown: true,
+                note: "Run fstrim inside the Colima VM, stop the profile, and compact the disk image with qemu-img.".to_string(),
+            }
+        }
+        (VmDiskRuntime::Lima, _) => {
+            let instance = path
+                .parent()
+                .and_then(|d| d.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "default".to_string());
+            VmCompactionPlan {
+                tool: "limactl / qemu-img".to_string(),
+                commands: vec![
+                    format!("limactl shell {instance} sudo fstrim -av"),
+                    format!("limactl stop {instance}"),
+                    format!("qemu-img convert -O qcow2 \"{p}\" \"{p}.compacted\" && mv \"{p}.compacted\" \"{p}\""),
+                ],
+                requires_shutdown: true,
+                note: "Trim free blocks inside the Lima instance, stop it, and compact diffdisk with qemu-img.".to_string(),
+            }
         }
     }
 }

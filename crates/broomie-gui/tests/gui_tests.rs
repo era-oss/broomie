@@ -5192,3 +5192,165 @@ async fn v0_3_0_adapter_commands_and_events_headless_integration() {
             .is_some_and(|s| !s.items.iter().any(|i| i.id == "cloud:big_iso"))
     );
 }
+
+#[tokio::test]
+async fn v0_4_0_adapter_exercises_all_14_commands_and_events() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let home = backend.paths().home;
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+    assert!(state.persistence_hide_verified_os);
+
+    // Refreshing sections populates v0.4.0 state automatically
+    adapter
+        .refresh_section(&mut state, GuiSection::Cleaner)
+        .await
+        .expect("refresh cleaner v0.4.0");
+    assert!(!state.os_traces.is_empty());
+    assert!(state.secret_hygiene.is_some());
+    assert!(state.privacy_permissions.is_some());
+    assert!(state.volume_sanitization.is_some());
+
+    adapter
+        .refresh_section(&mut state, GuiSection::DevCaches)
+        .await
+        .expect("refresh dev caches v0.4.0");
+    assert!(state.ai_models.is_some());
+    assert!(state.agent_storage.is_some());
+    assert!(state.git_hygiene.is_some());
+    assert!(state.dev_infra.is_some());
+    assert!(!state.ai_model_orphan_clean_items().is_empty());
+    assert!(!state.selected_agent_storage_clean_items().is_empty());
+    assert!(!state.orphaned_worktree_clean_items().is_empty());
+
+    adapter
+        .refresh_section(&mut state, GuiSection::AppsStartup)
+        .await
+        .expect("refresh apps startup v0.4.0");
+    let pers_hidden = state
+        .persistence_audit
+        .as_ref()
+        .expect("persistence audit hidden");
+    assert_eq!(pers_hidden.total_count, 2);
+    assert_eq!(pers_hidden.entries.len(), 1);
+
+    // Explicit PersistenceAudit with hide_verified_os = false reveals VerifiedOs entry
+    adapter
+        .audit_persistence(&mut state, false)
+        .await
+        .expect("audit persistence all");
+    assert_eq!(
+        state
+            .persistence_audit
+            .as_ref()
+            .expect("persistence audit all")
+            .entries
+            .len(),
+        2
+    );
+    state.persistence_hide_verified_os = true;
+    assert_eq!(state.filtered_persistence_entries().len(), 1);
+
+    // CleanupPlan SHA-256 verification
+    adapter
+        .generate_cleanup_plan(&mut state, ScanProfile::Quick, DeletionMode::Trash, None)
+        .await
+        .expect("generate cleanup plan");
+    let plan = state.last_cleanup_plan.as_ref().expect("cleanup plan");
+    assert_eq!(plan.plan_sha256.len(), 64);
+    broomie_core::verify_cleanup_plan(plan, None).expect("verify cleanup plan sha256");
+
+    // VirusTotal hash lookup fails closed without API key, succeeds when opted in
+    let vt_err = adapter
+        .lookup_virustotal_hash(&mut state, "e".repeat(64))
+        .await;
+    assert!(vt_err.is_err());
+
+    let raw_key = "vt-opt-in-secret-key-0001";
+    let mut cfg = state.config.clone();
+    cfg.virustotal_api_key = Some(raw_key.to_string());
+    adapter
+        .save_config(&mut state, cfg)
+        .await
+        .expect("save vt config");
+    adapter
+        .lookup_virustotal_hash(&mut state, "e".repeat(64))
+        .await
+        .expect("lookup virustotal hash");
+    assert!(state.last_vt_verdict.is_some());
+    assert!(!state.status_message.contains(raw_key));
+    assert!(!format!("{:?}", state.config).contains(raw_key));
+
+    // Metadata inspect + scrub
+    let photo = home.join("Pictures/vacation.jpg");
+    adapter
+        .inspect_file_metadata(&mut state, photo.clone())
+        .await
+        .expect("inspect metadata");
+    assert!(state.metadata_report.as_ref().is_some_and(|r| r.has_gps));
+
+    adapter
+        .scrub_file_metadata(&mut state, vec![photo], true)
+        .await
+        .expect("scrub metadata dry run");
+    assert_eq!(state.last_scrub_results.len(), 1);
+    assert!(state.last_scrub_results[0].dry_run);
+
+    // Secret hygiene redacted preview & SSH key permission fix
+    adapter
+        .audit_secret_hygiene(&mut state, 32)
+        .await
+        .expect("audit secret hygiene");
+    let sec = state.secret_hygiene.as_ref().expect("secret hygiene");
+    assert!(
+        sec.findings
+            .iter()
+            .any(|f| f.redacted_preview == "ghp_****9z")
+    );
+    assert!(sec.findings.iter().any(|f| f.can_fix_permissions));
+
+    let ssh_key = home.join(".ssh/id_ed25519");
+    adapter
+        .fix_ssh_key_permissions(&mut state, ssh_key.clone(), false)
+        .await
+        .expect("fix ssh permissions");
+    let ssh_finding = state
+        .secret_hygiene
+        .as_ref()
+        .expect("secret hygiene")
+        .findings
+        .iter()
+        .find(|f| f.path == ssh_key)
+        .expect("ssh finding");
+    assert!(!ssh_finding.can_fix_permissions);
+
+    // Explicit wrappers for remaining read-only v0.4.0 commands
+    adapter
+        .scan_ai_models(&mut state)
+        .await
+        .expect("scan ai models");
+    adapter
+        .scan_agent_storage(&mut state)
+        .await
+        .expect("scan agent storage");
+    adapter
+        .scan_git_hygiene(&mut state, Vec::new())
+        .await
+        .expect("scan git hygiene");
+    adapter
+        .scan_dev_infra(&mut state)
+        .await
+        .expect("scan dev infra");
+    adapter
+        .scan_os_traces(&mut state)
+        .await
+        .expect("scan os traces");
+    adapter
+        .audit_privacy_permissions(&mut state)
+        .await
+        .expect("audit privacy permissions");
+    adapter
+        .probe_volume_sanitization(&mut state, home)
+        .await
+        .expect("probe volume sanitization");
+}

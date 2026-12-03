@@ -667,7 +667,6 @@ pub fn spawn_detached_daemon(
 #[cfg(target_os = "windows")]
 mod windows_platform {
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
     use std::time::Duration;

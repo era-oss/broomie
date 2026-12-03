@@ -1,6 +1,9 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 
-use crate::app::{AppState, DiskSubView, RadarSubView, RecoverySubView, TabId, ToolsSubView};
+use crate::app::{
+    AppState, CleanerSubView, DevSubView, DiskSubView, RadarSubView, RecoverySubView, TabId,
+    ToolsSubView,
+};
 
 /// Semantic actions driving the Elm/TEA update loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +73,22 @@ pub enum Action {
     AppFactoryReset,
     ForcedUninstall,
     CleanSentinelLeftovers,
+    GenerateCleanupPlan,
+    ToggleShredMode,
+    ScanOsTraces,
+    ScanAiModels,
+    DedupeAiModelsReflink,
+    ScanAgentStorage,
+    ScanGitHygiene,
+    ScanDevInfra,
+    AuditPersistence,
+    TogglePersistenceHideVerifiedOs,
+    LookupVirusTotalHash,
+    AuditSecretHygiene,
+    FixSshKeyPermissions,
+    AuditPrivacyPermissions,
+    InspectFileMetadata,
+    ScrubFileMetadata,
     MouseClick(u16, u16),
     MouseScroll(i16),
     InputEvent(KeyEvent),
@@ -277,6 +296,49 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Apps =>
         {
             Action::ForcedUninstall
+        }
+        KeyCode::Char('p') | KeyCode::Char('P') if state.active_tab == TabId::Cleaner => {
+            Action::GenerateCleanupPlan
+        }
+        KeyCode::Char('m') if state.active_tab == TabId::Cleaner => Action::ToggleShredMode,
+        KeyCode::Char('f')
+            if state.active_tab == TabId::DevCaches
+                && state.dev_subview == DevSubView::AiModels =>
+        {
+            Action::DedupeAiModelsReflink
+        }
+        KeyCode::Char('M')
+            if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::LargeOld =>
+        {
+            Action::InspectFileMetadata
+        }
+        KeyCode::Char('v')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Persistence =>
+        {
+            Action::TogglePersistenceHideVerifiedOs
+        }
+        KeyCode::Char('V')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Persistence =>
+        {
+            Action::LookupVirusTotalHash
+        }
+        KeyCode::Char('f')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Secrets =>
+        {
+            Action::FixSshKeyPermissions
+        }
+        KeyCode::Char('x')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Privacy =>
+        {
+            Action::ScrubFileMetadata
+        }
+        KeyCode::Char('x')
+            if state.active_tab == TabId::Cleaner
+                && state.cleaner_subview == CleanerSubView::OsTraces =>
+        {
+            Action::ScanOsTraces
         }
         KeyCode::Char('S') => Action::SaveConfig,
         KeyCode::Char('o') if state.active_tab == TabId::Monitor => Action::SortProcesses,

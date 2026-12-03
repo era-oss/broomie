@@ -123,6 +123,14 @@ pub enum GuiConfirmAction {
         id: String,
     },
     EnableAllowFailingDriveOverride,
+    ScrubFileMetadata {
+        paths: Vec<PathBuf>,
+        dry_run: bool,
+    },
+    FixSshKeyPermissions {
+        path: PathBuf,
+        dry_run: bool,
+    },
     ApplyUpdate,
     StopDaemon,
 }

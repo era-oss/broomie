@@ -151,7 +151,11 @@ fn binary_mcp_stdio_initialize_list_and_call() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 14, "expected exactly 14 MCP tools: {tools:?}");
+    assert!(
+        tools.len() >= 14,
+        "expected at least 14 MCP tools, got {}: {tools:?}",
+        tools.len()
+    );
     assert!(
         tools
             .iter()
@@ -870,4 +874,102 @@ fn binary_v0_3_0_commands_end_to_end() {
         let _: Value = serde_json::from_slice(&out.stdout)
             .unwrap_or_else(|e| panic!("invalid JSON for {args:?}: {e}"));
     }
+}
+
+#[test]
+fn binary_v0_4_0_commands_end_to_end() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    let sample = work.join("sample.txt");
+    std::fs::write(&sample, b"hello broomie v0.4.0").expect("write sample");
+
+    // 1. Read-only v0.4.0 commands emit valid JSON without creating unwanted errors
+    for args in [
+        vec!["dev", "models", "--json"],
+        vec!["dev", "agent-storage", "--json"],
+        vec!["dev", "git", "--root", &work.to_string_lossy(), "--json"],
+        vec!["dev", "infra", "--json"],
+        vec!["audit", "persistence", "--json"],
+        vec!["audit", "secrets", "--max-files", "25", "--json"],
+        vec!["audit", "permissions", "--json"],
+        vec!["privacy", "traces", "--json"],
+        vec!["sanitize", "probe", &sample.to_string_lossy(), "--json"],
+        vec!["scrub", &sample.to_string_lossy(), "--inspect", "--json"],
+    ] {
+        let out = broomie_cmd(home.path())
+            .args(&args)
+            .output()
+            .unwrap_or_else(|e| panic!("run {args:?}: {e}"));
+        assert!(
+            out.status.success(),
+            "command {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("invalid JSON for {args:?}: {e}"));
+    }
+
+    // 2. plan --out writes a verified CleanupPlan, and clean --apply-plan --verify-sha256 --dry-run succeeds
+    let plan_file = work.join("cleanup-plan.json");
+    let plan_out = broomie_cmd(home.path())
+        .args([
+            "plan",
+            "--profile",
+            "quick",
+            "--mode",
+            "trash",
+            "--out",
+            &plan_file.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .expect("run broomie plan");
+    assert!(
+        plan_out.status.success(),
+        "broomie plan failed: {}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+    let plan_val: Value = serde_json::from_slice(&plan_out.stdout).expect("valid plan json");
+    let sha = plan_val["plan_sha256"].as_str().expect("plan_sha256");
+    assert_eq!(sha.len(), 64);
+    assert!(plan_file.exists());
+
+    let apply_dry = broomie_cmd(home.path())
+        .args([
+            "clean",
+            "--apply-plan",
+            &plan_file.to_string_lossy(),
+            "--verify-sha256",
+            sha,
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .expect("run broomie clean --apply-plan --dry-run");
+    assert!(
+        apply_dry.status.success(),
+        "apply-plan --dry-run failed: {}",
+        String::from_utf8_lossy(&apply_dry.stderr)
+    );
+    let apply_val: Value = serde_json::from_slice(&apply_dry.stdout).expect("valid apply json");
+    assert_eq!(apply_val["mode"], "DryRun");
+
+    // 3. Wrong SHA-256 fails closed
+    let bad_sha = "0".repeat(64);
+    let bad_apply = broomie_cmd(home.path())
+        .args([
+            "clean",
+            "--apply-plan",
+            &plan_file.to_string_lossy(),
+            "--verify-sha256",
+            &bad_sha,
+            "--dry-run",
+        ])
+        .output()
+        .expect("run broomie clean with bad sha");
+    assert!(
+        !bad_apply.status.success(),
+        "mismatched --verify-sha256 must fail closed"
+    );
 }

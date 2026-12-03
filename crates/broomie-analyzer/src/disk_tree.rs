@@ -346,20 +346,26 @@ pub(crate) fn configure_walk(
                     return true;
                 }
                 let entry_path = entry.path();
-                if is_virtual_pseudo_fs_root(&entry_path) {
-                    return false;
-                }
                 #[cfg(unix)]
-                if let Some(expected_dev) = root_dev {
-                    use std::os::unix::fs::MetadataExt;
-                    if let Ok(meta) = entry.metadata()
-                        && meta.dev() != expected_dev
-                    {
-                        entry.read_children = None;
+                {
+                    if is_virtual_pseudo_fs_root(&entry_path) {
                         return false;
                     }
+                    if let Some(expected_dev) = root_dev {
+                        use std::os::unix::fs::MetadataExt;
+                        if let Ok(meta) = entry.metadata()
+                            && meta.dev() != expected_dev
+                        {
+                            entry.read_children = None;
+                            return false;
+                        }
+                    }
+                    true
                 }
-                true
+                #[cfg(not(unix))]
+                {
+                    !is_virtual_pseudo_fs_root(&entry_path)
+                }
             });
         })
 }
@@ -836,12 +842,14 @@ mod windows_mft {
                     let name_bytes = usn_rec.FileNameLength as usize;
                     if let Some(name_end) = name_offset.checked_add(name_bytes)
                         && name_end <= rec_len
-                        && name_bytes % 2 == 0
+                        && name_bytes.is_multiple_of(2)
                     {
                         let name_slice = &buf[offset + name_offset..offset + name_end];
                         let utf16: Vec<u16> = name_slice
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&c| u16::from_le_bytes(c))
                             .collect();
                         let name = String::from_utf16_lossy(&utf16);
                         let frn = usn_rec.FileReferenceNumber & FRN_MASK;
@@ -1407,6 +1415,7 @@ pub fn find_large_old_files(
         return Err(AnalyzerError::Cancelled);
     }
 
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let root_meta = std::fs::metadata(root).map_err(|e| AnalyzerError::InvalidRoot {
         path: root.to_path_buf(),
         reason: e.to_string(),

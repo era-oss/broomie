@@ -3,9 +3,12 @@ use std::sync::Arc;
 
 use broomie_core::analyzer::{
     BrokenFilesReport, BrowserExtensionInfo, DiskSnapshotDiff, HiddenSpaceInsight, LargeFileEntry,
-    LargeOldFilter, MediaDuplicateReport,
+    LargeOldFilter, MediaDuplicateReport, PersistenceAuditReport, SecretHygieneReport,
 };
-use broomie_core::cleaners::{CleanItem, CloudStorageSummary, DomainStorageEntry};
+use broomie_core::cleaners::{
+    CleanItem, CleanerCategory, CloudStorageSummary, DomainStorageEntry, GitHygieneReport,
+    ScanFilter,
+};
 use broomie_core::monitor::{
     AgentNode, AgentState, HardwareHealthSnapshot, JunkReport, ProcessSocketSummary,
     ResourceSnapshot, SentinelStatus, SmartPredictiveReport, SmartTrendDelta, SystemHealthScore,
@@ -15,8 +18,8 @@ use broomie_core::platform::PlatformProfile;
 use broomie_core::recovery::{AuditUndoSession, SnapshotInfo, TrashItem};
 use broomie_core::storage::{DiskSnapshotSummary, SentinelEventRecord};
 use broomie_core::{
-    AutoStartStatus, BroomieError, CoreBackend, CoreCommand, CoreEvent, OptimizationReport,
-    ScanProfile, ScanSummary, SmartCareReport,
+    AutoStartStatus, BroomieError, CleanupPlan, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
+    OptimizationReport, ScanProfile, ScanSummary, SmartCareReport,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -40,6 +43,14 @@ pub const TOOL_LIST_SNAPSHOTS: &str = "broomie_list_snapshots";
 pub const TOOL_CLOUD_STORAGE_SUMMARY: &str = "broomie_cloud_storage_summary";
 pub const TOOL_DIFF_DISK_SNAPSHOTS: &str = "broomie_diff_disk_snapshots";
 pub const TOOL_LIST_BROWSER_EXTENSIONS: &str = "broomie_list_browser_extensions";
+pub const TOOL_LIST_AI_MODELS: &str = "broomie_list_ai_models";
+pub const TOOL_SCAN_AGENT_STORAGE: &str = "broomie_scan_agent_storage";
+pub const TOOL_LIST_GIT_WORKTREES: &str = "broomie_list_git_worktrees";
+pub const TOOL_DEV_INFRA_SUMMARY: &str = "broomie_dev_infra_summary";
+pub const TOOL_AUDIT_PERSISTENCE: &str = "broomie_audit_persistence";
+pub const TOOL_AUDIT_SECRET_HYGIENE: &str = "broomie_audit_secret_hygiene";
+pub const TOOL_AUDIT_PERMISSIONS: &str = "broomie_audit_permissions";
+pub const TOOL_PLAN_CLEANUP: &str = "broomie_plan_cleanup";
 
 const DEFAULT_MIN_SIZE_MB: u64 = 100;
 const DEFAULT_TOP_FILES: usize = 25;
@@ -50,8 +61,10 @@ const BYTES_PER_MIB: u64 = 1024 * 1024;
 const DEFAULT_MAX_HAMMING_DISTANCE: u32 = 6;
 const MAX_HAMMING_DISTANCE: i64 = 16;
 const DEFAULT_SENTINEL_EVENTS_LIMIT: usize = 10;
+const DEFAULT_SECRET_AUDIT_MAX_FILES: usize = 200;
+const MAX_SECRET_AUDIT_MAX_FILES: u64 = 2000;
 
-/// Returns the 14 strictly read-only MCP tool descriptors for `tools/list`.
+/// Returns the 22 strictly read-only MCP tool descriptors for `tools/list`.
 pub fn list_tools() -> Vec<ToolDefinition> {
     let ro = ToolAnnotations::read_only();
     vec![
@@ -285,6 +298,115 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_LIST_AI_MODELS.to_string(),
+            description: "Strictly read-only inventory of local AI/LLM model weights (Ollama, HuggingFace, LM Studio, llama.cpp, vLLM), unreferenced orphan blobs, and cross-runtime duplicate clusters. Never deletes or deduplicates files.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_SCAN_AGENT_STORAGE.to_string(),
+            description: "Strictly read-only scan of coding-agent storage footprints (Cursor state.vscdb, Claude Code transcripts, Cline/Roo checkpoints) and cleanup advisories. Never deletes or vacuums files.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_LIST_GIT_WORKTREES.to_string(),
+            description: "Strictly read-only scan for orphaned Git worktrees and bloated .git/objects directories under target root directories (defaults to user home directory). Never prunes or mutates repositories.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "roots": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional root directories to scan for Git repositories and orphaned worktrees (defaults to user home directory)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_DEV_INFRA_SUMMARY.to_string(),
+            description: "Strictly read-only summary of developer infrastructure disk usage across Xcode/simulators, Android/Gradle caches, language toolchain stores, containers, and VM disk images. Never deletes artifacts or compacts disks.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_AUDIT_PERSISTENCE.to_string(),
+            description: "Strictly read-only, 100% local OS persistence and binary trust audit (systemd, launchd, XDG autostart, cron, services, scheduled tasks) using local code-signature and package-owner verification. Never calls VirusTotal or modifies persistence entries.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "hide_verified_os": {
+                        "type": "boolean",
+                        "description": "When true, omit entries verified as owned by OS packages or platform signatures from the returned entry list (summary counts still reflect all items). Defaults to true."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_AUDIT_SECRET_HYGIENE.to_string(),
+            description: "Strictly read-only, redacted audit for exposed API tokens/secrets in shell history and stale .env backups plus weak private SSH key permissions. Never emits raw secret values and never modifies files or permissions.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "max_files": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 2000,
+                        "description": "Maximum number of candidate files to inspect (default: 200)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_AUDIT_PERMISSIONS.to_string(),
+            description: "Strictly read-only audit of OS application privacy permissions (macOS TCC, Windows ConsentStore, Linux Flatpak overrides). Never modifies or revokes permissions.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_PLAN_CLEANUP.to_string(),
+            description: "Strictly read-only dry cleanup planner that builds a deterministic, SHA-256-verified CleanupPlan without modifying disk or executing deletions. Only non-destructive 'trash' and 'dry_run' deletion_mode values are permitted; use the returned apply_command_hint with `broomie clean --apply-plan` to execute.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "profile": {
+                        "type": "string",
+                        "enum": ["quick", "deep", "dev", "privacy"],
+                        "description": "Scan profile scope: 'quick' (system/browser/app/privacy), 'dev' (toolchains/AI/stale projects), 'deep' (all categories), or 'privacy' (privacy cleaners only). Defaults to 'quick'."
+                    },
+                    "deletion_mode": {
+                        "type": "string",
+                        "enum": ["trash", "dry_run"],
+                        "description": "Planned deletion mode ('trash' or 'dry_run'). Defaults to 'trash'. Destructive modes ('shred', 'permanent') are strictly rejected."
+                    }
+                },
+                "additionalProperties": false
+            }),
             annotations: ro,
         },
     ]
@@ -344,8 +466,16 @@ pub(crate) async fn call_tool_rpc_cancellable(
         TOOL_LIST_BROWSER_EXTENSIONS => {
             handle_list_browser_extensions(arguments, backend, cancel).await
         }
+        TOOL_LIST_AI_MODELS => handle_list_ai_models(arguments, backend, cancel).await,
+        TOOL_SCAN_AGENT_STORAGE => handle_scan_agent_storage(arguments, backend, cancel).await,
+        TOOL_LIST_GIT_WORKTREES => handle_list_git_worktrees(arguments, backend, cancel).await,
+        TOOL_DEV_INFRA_SUMMARY => handle_dev_infra_summary(arguments, backend, cancel).await,
+        TOOL_AUDIT_PERSISTENCE => handle_audit_persistence(arguments, backend, cancel).await,
+        TOOL_AUDIT_SECRET_HYGIENE => handle_audit_secret_hygiene(arguments, backend, cancel).await,
+        TOOL_AUDIT_PERMISSIONS => handle_audit_permissions(arguments, backend, cancel).await,
+        TOOL_PLAN_CLEANUP => handle_plan_cleanup(arguments, backend, cancel).await,
         other => Ok(CallToolResult::err_message(format!(
-            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}, {TOOL_SMART_CARE}, {TOOL_SCAN_MEDIA_DUPLICATES}, {TOOL_SCAN_BROKEN_FILES}, {TOOL_LIST_TRASH}, {TOOL_LIST_SNAPSHOTS}, {TOOL_CLOUD_STORAGE_SUMMARY}, {TOOL_DIFF_DISK_SNAPSHOTS}, {TOOL_LIST_BROWSER_EXTENSIONS}."
+            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}, {TOOL_SMART_CARE}, {TOOL_SCAN_MEDIA_DUPLICATES}, {TOOL_SCAN_BROKEN_FILES}, {TOOL_LIST_TRASH}, {TOOL_LIST_SNAPSHOTS}, {TOOL_CLOUD_STORAGE_SUMMARY}, {TOOL_DIFF_DISK_SNAPSHOTS}, {TOOL_LIST_BROWSER_EXTENSIONS}, {TOOL_LIST_AI_MODELS}, {TOOL_SCAN_AGENT_STORAGE}, {TOOL_LIST_GIT_WORKTREES}, {TOOL_DEV_INFRA_SUMMARY}, {TOOL_AUDIT_PERSISTENCE}, {TOOL_AUDIT_SECRET_HYGIENE}, {TOOL_AUDIT_PERMISSIONS}, {TOOL_PLAN_CLEANUP}."
         ))),
     }
 }
@@ -1504,6 +1634,305 @@ async fn handle_list_browser_extensions(
         include_domains,
         extensions,
         domain_storage,
+    };
+    Ok(CallToolResult::ok_json(&output)?)
+}
+
+fn parse_args<T: serde::de::DeserializeOwned>(
+    arguments: Map<String, Value>,
+    tool_name: &str,
+) -> Result<T, McpError> {
+    serde_json::from_value(Value::Object(arguments))
+        .map_err(|err| McpError::InvalidParams(format!("Invalid arguments for {tool_name}: {err}")))
+}
+
+async fn run_empty_command_json<T, F>(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+    tool_name: &str,
+    cmd: CoreCommand,
+    expected_event: &'static str,
+    extract: F,
+) -> Result<CallToolResult, McpError>
+where
+    T: Serialize,
+    F: FnMut(CoreEvent) -> Option<T>,
+{
+    let _: EmptyArgs = parse_args(arguments, tool_name)?;
+    let events = run_command(backend, cmd, cancel).await?;
+    let payload = events
+        .into_iter()
+        .find_map(extract)
+        .ok_or(McpError::MissingEvent(expected_event))?;
+    Ok(CallToolResult::ok_json(&payload)?)
+}
+
+async fn handle_list_ai_models(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    run_empty_command_json(
+        arguments,
+        backend,
+        cancel,
+        TOOL_LIST_AI_MODELS,
+        CoreCommand::ScanAiModels,
+        "AiModelsReady",
+        |ev| match ev {
+            CoreEvent::AiModelsReady(inventory) => Some(*inventory),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn handle_scan_agent_storage(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    run_empty_command_json(
+        arguments,
+        backend,
+        cancel,
+        TOOL_SCAN_AGENT_STORAGE,
+        CoreCommand::ScanAgentStorage,
+        "AgentStorageReady",
+        |ev| match ev {
+            CoreEvent::AgentStorageReady(report) => Some(*report),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListGitWorktreesArgs {
+    #[serde(default)]
+    roots: Option<Vec<String>>,
+}
+
+async fn handle_list_git_worktrees(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: ListGitWorktreesArgs = parse_args(arguments, TOOL_LIST_GIT_WORKTREES)?;
+    let mut roots = Vec::new();
+    if let Some(raw_roots) = args.roots {
+        for raw in raw_roots {
+            if raw.trim().is_empty() {
+                return Err(McpError::InvalidParams(format!(
+                    "Invalid arguments for {TOOL_LIST_GIT_WORKTREES}: 'roots' entries must not be empty"
+                )));
+            }
+            roots.push(PathBuf::from(raw));
+        }
+    }
+
+    let events = run_command(backend, CoreCommand::ScanGitHygiene { roots }, cancel).await?;
+    let report: GitHygieneReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::GitHygieneReady(report) => Some(*report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("GitHygieneReady"))?;
+
+    Ok(CallToolResult::ok_json(&report)?)
+}
+
+async fn handle_dev_infra_summary(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    run_empty_command_json(
+        arguments,
+        backend,
+        cancel,
+        TOOL_DEV_INFRA_SUMMARY,
+        CoreCommand::ScanDevInfra,
+        "DevInfraReady",
+        |ev| match ev {
+            CoreEvent::DevInfraReady(inventory) => Some(*inventory),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditPersistenceArgs {
+    #[serde(default)]
+    hide_verified_os: Option<bool>,
+}
+
+async fn handle_audit_persistence(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: AuditPersistenceArgs = parse_args(arguments, TOOL_AUDIT_PERSISTENCE)?;
+    let hide_verified_os = args.hide_verified_os.unwrap_or(true);
+
+    // Strictly local audit only: NEVER dispatches LookupVirusTotalHash.
+    let events = run_command(
+        backend,
+        CoreCommand::AuditPersistence { hide_verified_os },
+        cancel,
+    )
+    .await?;
+    let report: PersistenceAuditReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::PersistenceAuditReady(report) => Some(*report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("PersistenceAuditReady"))?;
+
+    Ok(CallToolResult::ok_json(&report)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditSecretHygieneArgs {
+    #[serde(default)]
+    max_files: Option<i64>,
+}
+
+async fn handle_audit_secret_hygiene(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: AuditSecretHygieneArgs = parse_args(arguments, TOOL_AUDIT_SECRET_HYGIENE)?;
+    let max_files = parse_positive_bounded_usize(
+        args.max_files,
+        "max_files",
+        TOOL_AUDIT_SECRET_HYGIENE,
+        MAX_SECRET_AUDIT_MAX_FILES,
+    )?
+    .unwrap_or(DEFAULT_SECRET_AUDIT_MAX_FILES);
+
+    let events = run_command(
+        backend,
+        CoreCommand::AuditSecretHygiene { max_files },
+        cancel,
+    )
+    .await?;
+    let report: SecretHygieneReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SecretHygieneReady(report) => Some(*report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("SecretHygieneReady"))?;
+
+    Ok(CallToolResult::ok_json(&report)?)
+}
+
+async fn handle_audit_permissions(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    run_empty_command_json(
+        arguments,
+        backend,
+        cancel,
+        TOOL_AUDIT_PERMISSIONS,
+        CoreCommand::AuditPrivacyPermissions,
+        "PrivacyPermissionsReady",
+        |ev| match ev {
+            CoreEvent::PrivacyPermissionsReady(report) => Some(*report),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanCleanupArgs {
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    deletion_mode: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PlanCleanupOutput {
+    #[serde(flatten)]
+    plan: CleanupPlan,
+    apply_command_hint: String,
+}
+
+async fn handle_plan_cleanup(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: PlanCleanupArgs = parse_args(arguments, TOOL_PLAN_CLEANUP)?;
+
+    let (profile, filter) = match args.profile.as_deref() {
+        None | Some("quick") => (ScanProfile::Quick, None),
+        Some("dev") => (ScanProfile::Dev, None),
+        Some("deep") => (ScanProfile::Deep, None),
+        Some("privacy") => (
+            ScanProfile::Quick,
+            Some(ScanFilter {
+                categories: Some(vec![CleanerCategory::Privacy]),
+                only_ids: None,
+                include_elevation_locked: true,
+            }),
+        ),
+        Some(other) => {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_PLAN_CLEANUP}: invalid profile '{other}'; expected 'quick', 'deep', 'dev', or 'privacy'"
+            )));
+        }
+    };
+
+    let deletion_mode = match args.deletion_mode.as_deref() {
+        None | Some("trash") => DeletionMode::Trash,
+        Some("dry_run") => DeletionMode::DryRun,
+        Some(other) => {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_PLAN_CLEANUP}: disallowed deletion_mode '{other}'; only 'trash' and 'dry_run' are permitted from MCP"
+            )));
+        }
+    };
+
+    let events = run_command(
+        backend,
+        CoreCommand::GenerateCleanupPlan {
+            profile,
+            deletion_mode,
+            filter,
+        },
+        cancel,
+    )
+    .await?;
+    let plan: CleanupPlan = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::CleanupPlanReady(plan) => Some(*plan),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("CleanupPlanReady"))?;
+
+    let apply_command_hint = format!(
+        "broomie clean --apply-plan <plan.json> --verify-sha256 {}",
+        plan.plan_sha256
+    );
+    let output = PlanCleanupOutput {
+        plan,
+        apply_command_hint,
     };
     Ok(CallToolResult::ok_json(&output)?)
 }

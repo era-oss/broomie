@@ -1,6 +1,7 @@
 //! Deep file hygiene scanner: magic-byte extension mismatch detection (`infer`) and
 //! structural integrity checks for PNG, JPEG, ZIP, and PDF files.
 
+#[cfg(unix)]
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};

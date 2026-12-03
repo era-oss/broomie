@@ -27,6 +27,10 @@ pub enum TaskSlot {
     MonitorTick,
     CleanerScan,
     DevScan,
+    DevAiModels,
+    DevAgentStorage,
+    DevGitHygiene,
+    DevInfra,
     DiskTree,
     LargeFiles,
     Dupes,
@@ -42,8 +46,12 @@ pub enum TaskSlot {
     Radar,
     Apps,
     Startup,
+    Persistence,
+    VirusTotal,
     Optimize,
     Hygiene,
+    Privacy,
+    Plan,
     Update,
     DaemonJobs,
     Mutation,
@@ -386,17 +394,29 @@ pub(super) fn build_section_commands(
                 },
                 CoreCommand::ScanCloudStorage,
                 CoreCommand::InspectBrowserDomainStorage,
+                CoreCommand::ScanOsTraces,
+                CoreCommand::AuditSecretHygiene { max_files: 64 },
+                CoreCommand::AuditPrivacyPermissions,
+                CoreCommand::ProbeVolumeSanitization {
+                    path: home_dir.to_path_buf(),
+                },
             ],
         ),
         GuiSection::DevCaches => (
             TaskSlot::DevScan,
-            vec![CoreCommand::ScanCleaners {
-                profile: ScanProfile::Dev,
-                filter: None,
-                idle_days_override: Some(gui.dev_idle_days),
-                include_recent_projects: gui.dev_include_recent,
-                sweep_days: gui.dev_sweep_days.days(),
-            }],
+            vec![
+                CoreCommand::ScanCleaners {
+                    profile: ScanProfile::Dev,
+                    filter: None,
+                    idle_days_override: Some(gui.dev_idle_days),
+                    include_recent_projects: gui.dev_include_recent,
+                    sweep_days: gui.dev_sweep_days.days(),
+                },
+                CoreCommand::ScanAiModels,
+                CoreCommand::ScanAgentStorage,
+                CoreCommand::ScanGitHygiene { roots: Vec::new() },
+                CoreCommand::ScanDevInfra,
+            ],
         ),
         GuiSection::Disk => {
             let root = if gui.disk_root.as_os_str().is_empty() {
@@ -469,12 +489,18 @@ pub(super) fn build_section_commands(
                 CoreCommand::ScanOutdatedPackages,
                 CoreCommand::ListStartup,
                 CoreCommand::ListBrowserExtensions,
+                CoreCommand::AuditPersistence {
+                    hide_verified_os: gui.persistence_hide_verified_os,
+                },
             ],
         ),
         GuiSection::Optimize => {
             let mut cmds = vec![
                 CoreCommand::ScanOptimizations,
                 CoreCommand::GetTouchIdStatus,
+                CoreCommand::ScanOsTraces,
+                CoreCommand::AuditSecretHygiene { max_files: 64 },
+                CoreCommand::AuditPrivacyPermissions,
             ];
             for profile in &gui.config.hygiene_profiles {
                 cmds.push(CoreCommand::HygieneTimerStatus {

@@ -7,6 +7,7 @@ use broomie_core::recovery::MediaCategory;
 use broomie_core::{
     CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, DeletionMode, InstallPackaging, Language,
     ScanProfile, ThemeKind, UpdatePackage, format_bug_report, read_recent_log_file,
+    verify_cleanup_plan,
 };
 use broomie_i18n::{next_language, tr};
 use rune::{FileDialogOptions, Tx};
@@ -395,6 +396,46 @@ fn build_clean_forced_uninstall_modal(gui: &GuiState) -> Option<GuiConfirmModal>
     ))
 }
 
+fn build_scrub_metadata_modal(lang: Language, paths: Vec<PathBuf>) -> GuiConfirmModal {
+    GuiConfirmModal {
+        title: tr(lang, "privacy.scrub_metadata").to_string(),
+        message: format!(
+            "Losslessly strip EXIF, XMP, and PDF metadata tags from {} file(s)?",
+            paths.len()
+        ),
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: paths.len(),
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::ScrubFileMetadata {
+            paths,
+            dry_run: false,
+        },
+    }
+}
+
+fn build_fix_ssh_perms_modal(lang: Language, path: PathBuf) -> GuiConfirmModal {
+    GuiConfirmModal {
+        title: tr(lang, "privacy.fix_ssh_perms").to_string(),
+        message: format!(
+            "Restrict SSH private key permissions to 0600 on {}?",
+            path.display()
+        ),
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::FixSshKeyPermissions {
+            path,
+            dry_run: false,
+        },
+    }
+}
+
 fn effective_disk_root(gui: &GuiState, home_dir: &Path) -> PathBuf {
     if gui.disk_root.as_os_str().is_empty() {
         home_dir.to_path_buf()
@@ -525,6 +566,18 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::SetDevIdleDays(days) => {
             gui.dev_idle_days = (*days).max(1);
+        }
+        GuiAction::SetDevCachesSubView(sv) => {
+            gui.dev_caches_subview = *sv;
+        }
+        GuiAction::ToggleAgentStorageEntry(id) => {
+            gui.toggle_agent_storage_selection(id);
+        }
+        GuiAction::TogglePersistenceHideVerifiedOs => {
+            gui.persistence_hide_verified_os = !gui.persistence_hide_verified_os;
+        }
+        GuiAction::TogglePrivacyHygieneDrawer => {
+            gui.privacy_hygiene_drawer_open = !gui.privacy_hygiene_drawer_open;
         }
         GuiAction::ToggleDevIncludeRecent => {
             gui.dev_include_recent = !gui.dev_include_recent;
@@ -822,9 +875,24 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.settings_draft.minimize_to_tray = !gui.settings_draft.minimize_to_tray;
             gui.settings_dirty = true;
         }
+        GuiAction::SetVirusTotalApiKey(raw) => {
+            let trimmed = raw.trim();
+            gui.settings_draft.virustotal_api_key = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+            gui.settings_dirty = true;
+        }
+        GuiAction::ClearVirusTotalApiKey => {
+            gui.settings_draft.virustotal_api_key = None;
+            gui.settings_dirty = true;
+            gui.widgets.clear_vt_api_key();
+        }
         GuiAction::ResetSettingsDraft => {
             gui.settings_draft = gui.config.clone();
             gui.settings_dirty = false;
+            gui.widgets.clear_vt_api_key();
         }
         GuiAction::SetAutoStartMode(mode) => {
             gui.selected_autostart_mode = *mode;
@@ -1201,6 +1269,20 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
                         gui.status_message =
                             tr(gui.config.lang, "smart.override_failing").to_string();
                     }
+                    GuiConfirmAction::ScrubFileMetadata { paths, dry_run } => {
+                        gui.status_message = format!(
+                            "Scrubbing metadata on {} file(s){}...",
+                            paths.len(),
+                            if dry_run { " (dry-run)" } else { "" }
+                        );
+                    }
+                    GuiConfirmAction::FixSshKeyPermissions { path, dry_run } => {
+                        gui.status_message = format!(
+                            "Fixing SSH permissions on {}{}...",
+                            path.display(),
+                            if dry_run { " (dry-run)" } else { "" }
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -1284,6 +1366,138 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
         GuiAction::CancelRecoveryDiskImage => {
             gui.recovery.imaging = false;
             gui.status_message = "Disk imaging cancelled".to_string();
+        }
+        GuiAction::RequestCleanAiOrphans => {
+            let items = gui.ai_model_orphan_clean_items();
+            let mode = gui.deletion_mode;
+            if items.is_empty() {
+                gui.status_message = "No orphaned AI model blobs to clean".to_string();
+            } else {
+                gui.confirm_modal = Some(confirm_modal_for_clean(
+                    gui,
+                    items.clone(),
+                    mode,
+                    GuiConfirmAction::CleanItems {
+                        section: GuiSection::DevCaches,
+                        items,
+                        mode,
+                    },
+                ));
+            }
+        }
+        GuiAction::RequestCleanAgentStorage => {
+            let items = gui.selected_agent_storage_clean_items();
+            let mode = gui.deletion_mode;
+            if items.is_empty() {
+                gui.status_message = "No agent storage entries selected".to_string();
+            } else {
+                gui.confirm_modal = Some(confirm_modal_for_clean(
+                    gui,
+                    items.clone(),
+                    mode,
+                    GuiConfirmAction::CleanItems {
+                        section: GuiSection::DevCaches,
+                        items,
+                        mode,
+                    },
+                ));
+            }
+        }
+        GuiAction::RequestCleanOrphanedWorktrees => {
+            let items = gui.orphaned_worktree_clean_items();
+            let mode = gui.deletion_mode;
+            if items.is_empty() {
+                gui.status_message = "No orphaned Git worktrees to clean".to_string();
+            } else {
+                gui.confirm_modal = Some(confirm_modal_for_clean(
+                    gui,
+                    items.clone(),
+                    mode,
+                    GuiConfirmAction::CleanItems {
+                        section: GuiSection::DevCaches,
+                        items,
+                        mode,
+                    },
+                ));
+            }
+        }
+        GuiAction::RequestCleanOsTraces => {
+            let items = gui.os_trace_clean_items();
+            let mode = gui.deletion_mode;
+            if items.is_empty() {
+                gui.status_message = "No cleanable OS activity traces found".to_string();
+            } else {
+                gui.confirm_modal = Some(confirm_modal_for_clean(
+                    gui,
+                    items.clone(),
+                    mode,
+                    GuiConfirmAction::CleanItems {
+                        section: GuiSection::Cleaner,
+                        items,
+                        mode,
+                    },
+                ));
+            }
+        }
+        GuiAction::RequestFixSshKeyPermissions { path, dry_run } => {
+            if dry_run {
+                gui.status_message =
+                    format!("Dry-run SSH permission check on {}...", path.display());
+            } else {
+                gui.confirm_modal = Some(build_fix_ssh_perms_modal(gui.active_lang(), path));
+            }
+        }
+        GuiAction::RequestScrubFileMetadata { paths, dry_run } => {
+            if paths.is_empty() {
+                gui.status_message = "No files selected for metadata scrub".to_string();
+            } else if dry_run {
+                gui.status_message =
+                    format!("Dry-run metadata scrub on {} file(s)...", paths.len());
+            } else {
+                gui.confirm_modal = Some(build_scrub_metadata_modal(gui.active_lang(), paths));
+            }
+        }
+        GuiAction::GenerateCleanupPlan => {
+            gui.status_message = tr(gui.active_lang(), "plan.title").to_string();
+        }
+        GuiAction::DryRunCleanupPlan => {
+            gui.status_message = tr(gui.active_lang(), "plan.apply_dry_run").to_string();
+        }
+        GuiAction::ScanAiModels => {
+            gui.status_message = "Scanning local AI/LLM models...".to_string();
+        }
+        GuiAction::DedupeAiClusterReflink { .. } => {
+            gui.status_message = tr(gui.active_lang(), "ai_models.dedupe_reflink").to_string();
+        }
+        GuiAction::ScanAgentStorage => {
+            gui.status_message = "Scanning coding agent storage...".to_string();
+        }
+        GuiAction::ScanGitHygiene => {
+            gui.status_message = "Scanning Git worktree & repository hygiene...".to_string();
+        }
+        GuiAction::ScanDevInfra => {
+            gui.status_message = "Scanning Mobile SDKs, containers, and VM disks...".to_string();
+        }
+        GuiAction::AuditPersistence | GuiAction::TogglePersistenceHideVerifiedOs => {
+            gui.status_message = "Auditing persistence & code signatures...".to_string();
+        }
+        GuiAction::LookupVirusTotalHash(_) => {
+            gui.status_message = tr(gui.active_lang(), "persistence.vt_lookup").to_string();
+        }
+        GuiAction::ScanOsTraces => {
+            gui.status_message = "Scanning OS activity traces...".to_string();
+        }
+        GuiAction::AuditSecretHygiene => {
+            gui.status_message = "Auditing secret hygiene (redacted)...".to_string();
+        }
+        GuiAction::AuditPrivacyPermissions => {
+            gui.status_message = "Auditing application privacy permissions...".to_string();
+        }
+        GuiAction::ProbeVolumeSanitization => {
+            gui.status_message = "Probing volume sanitization profile...".to_string();
+        }
+        GuiAction::InspectFileMetadata(path) => {
+            gui.status_message = format!("Inspecting metadata for {}...", path.display());
         }
         _ => {}
     }
@@ -2197,8 +2411,240 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::SaveSettings => {
             let cfg = s.gui.settings_draft.clone();
+            s.gui.widgets.clear_vt_api_key();
             s.tasks
                 .spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+        }
+        GuiAction::SetDeletionMode(DeletionMode::Shred) => {
+            if s.gui.volume_sanitization.is_none() {
+                s.tasks.spawn_command(
+                    TaskSlot::Privacy,
+                    CoreCommand::ProbeVolumeSanitization {
+                        path: s.home_dir.clone(),
+                    },
+                );
+            }
+        }
+        GuiAction::ScanAiModels => {
+            s.tasks
+                .spawn_command(TaskSlot::DevAiModels, CoreCommand::ScanAiModels);
+        }
+        GuiAction::DedupeAiClusterReflink { keep, targets } => {
+            if !targets.is_empty() {
+                let dry_run = s.gui.deletion_mode == DeletionMode::DryRun;
+                s.tasks.spawn_command(
+                    TaskSlot::Mutation,
+                    CoreCommand::DeduplicateGroupZeroLoss {
+                        keep,
+                        targets,
+                        action: DedupeAction::Reflink,
+                        dry_run,
+                    },
+                );
+            }
+        }
+        GuiAction::RequestCleanAiOrphans => {
+            let items = s.gui.ai_model_orphan_clean_items();
+            let mode = s.gui.deletion_mode;
+            if items.is_empty() {
+                s.gui.status_message = "No orphaned AI model blobs to clean".to_string();
+            } else {
+                s.gui.confirm_modal = Some(confirm_modal_for_clean(
+                    &s.gui,
+                    items.clone(),
+                    mode,
+                    GuiConfirmAction::CleanItems {
+                        section: GuiSection::DevCaches,
+                        items,
+                        mode,
+                    },
+                ));
+            }
+        }
+        GuiAction::ScanAgentStorage => {
+            s.tasks
+                .spawn_command(TaskSlot::DevAgentStorage, CoreCommand::ScanAgentStorage);
+        }
+        GuiAction::RequestCleanAgentStorage => {
+            let items = s.gui.selected_agent_storage_clean_items();
+            let mode = s.gui.deletion_mode;
+            if items.is_empty() {
+                s.gui.status_message = "No agent storage entries selected".to_string();
+            } else {
+                s.gui.confirm_modal = Some(confirm_modal_for_clean(
+                    &s.gui,
+                    items.clone(),
+                    mode,
+                    GuiConfirmAction::CleanItems {
+                        section: GuiSection::DevCaches,
+                        items,
+                        mode,
+                    },
+                ));
+            }
+        }
+        GuiAction::ScanGitHygiene => {
+            s.tasks.spawn_command(
+                TaskSlot::DevGitHygiene,
+                CoreCommand::ScanGitHygiene { roots: Vec::new() },
+            );
+        }
+        GuiAction::RequestCleanOrphanedWorktrees => {
+            let items = s.gui.orphaned_worktree_clean_items();
+            let mode = s.gui.deletion_mode;
+            if items.is_empty() {
+                s.gui.status_message = "No orphaned Git worktrees to clean".to_string();
+            } else {
+                s.gui.confirm_modal = Some(confirm_modal_for_clean(
+                    &s.gui,
+                    items.clone(),
+                    mode,
+                    GuiConfirmAction::CleanItems {
+                        section: GuiSection::DevCaches,
+                        items,
+                        mode,
+                    },
+                ));
+            }
+        }
+        GuiAction::ScanDevInfra => {
+            s.tasks
+                .spawn_command(TaskSlot::DevInfra, CoreCommand::ScanDevInfra);
+        }
+        GuiAction::AuditPersistence | GuiAction::TogglePersistenceHideVerifiedOs => {
+            s.tasks.spawn_command(
+                TaskSlot::Persistence,
+                CoreCommand::AuditPersistence {
+                    hide_verified_os: s.gui.persistence_hide_verified_os,
+                },
+            );
+        }
+        GuiAction::LookupVirusTotalHash(sha256) => {
+            let has_key = s
+                .gui
+                .config
+                .virustotal_api_key
+                .as_deref()
+                .is_some_and(|k| !k.trim().is_empty());
+            if !has_key {
+                s.gui.push_toast(
+                    GuiToastLevel::Warn,
+                    "VirusTotal",
+                    "Configure and save a VirusTotal API Key in Settings first.",
+                    None,
+                );
+            } else {
+                s.tasks.spawn_command(
+                    TaskSlot::VirusTotal,
+                    CoreCommand::LookupVirusTotalHash { sha256 },
+                );
+            }
+        }
+        GuiAction::GenerateCleanupPlan => {
+            let profile = if s.gui.section == GuiSection::DevCaches {
+                ScanProfile::Dev
+            } else {
+                ScanProfile::Quick
+            };
+            s.tasks.spawn_command(
+                TaskSlot::Plan,
+                CoreCommand::GenerateCleanupPlan {
+                    profile,
+                    deletion_mode: s.gui.deletion_mode,
+                    filter: None,
+                },
+            );
+        }
+        GuiAction::DryRunCleanupPlan => {
+            if let Some(plan) = s.gui.last_cleanup_plan.clone() {
+                match verify_cleanup_plan(&plan, None) {
+                    Ok(()) => {
+                        s.tasks.spawn_command(
+                            TaskSlot::Plan,
+                            CoreCommand::CleanItems {
+                                items: plan.items,
+                                mode: DeletionMode::DryRun,
+                                allow_active: false,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        s.gui.apply_event(CoreEvent::Error(err.to_string()));
+                    }
+                }
+            }
+        }
+        GuiAction::ProbeVolumeSanitization => {
+            s.tasks.spawn_command(
+                TaskSlot::Privacy,
+                CoreCommand::ProbeVolumeSanitization {
+                    path: s.home_dir.clone(),
+                },
+            );
+        }
+        GuiAction::ScanOsTraces => {
+            s.tasks
+                .spawn_command(TaskSlot::Privacy, CoreCommand::ScanOsTraces);
+        }
+        GuiAction::RequestCleanOsTraces => {
+            let items = s.gui.os_trace_clean_items();
+            let mode = s.gui.deletion_mode;
+            if items.is_empty() {
+                s.gui.status_message = "No cleanable OS activity traces found".to_string();
+            } else {
+                s.gui.confirm_modal = Some(confirm_modal_for_clean(
+                    &s.gui,
+                    items.clone(),
+                    mode,
+                    GuiConfirmAction::CleanItems {
+                        section: GuiSection::Cleaner,
+                        items,
+                        mode,
+                    },
+                ));
+            }
+        }
+        GuiAction::AuditSecretHygiene => {
+            s.tasks.spawn_command(
+                TaskSlot::Privacy,
+                CoreCommand::AuditSecretHygiene { max_files: 64 },
+            );
+        }
+        GuiAction::RequestFixSshKeyPermissions { path, dry_run } => {
+            if dry_run {
+                s.tasks.spawn_command(
+                    TaskSlot::Mutation,
+                    CoreCommand::FixSshKeyPermissions {
+                        path,
+                        dry_run: true,
+                    },
+                );
+            } else {
+                s.gui.confirm_modal = Some(build_fix_ssh_perms_modal(s.gui.active_lang(), path));
+            }
+        }
+        GuiAction::AuditPrivacyPermissions => {
+            s.tasks
+                .spawn_command(TaskSlot::Privacy, CoreCommand::AuditPrivacyPermissions);
+        }
+        GuiAction::InspectFileMetadata(path) => {
+            s.tasks
+                .spawn_command(TaskSlot::Privacy, CoreCommand::InspectFileMetadata { path });
+        }
+        GuiAction::RequestScrubFileMetadata { paths, dry_run } => {
+            if paths.is_empty() {
+                s.gui.status_message = "No files selected for metadata scrub".to_string();
+            } else if dry_run {
+                s.tasks.spawn_command(
+                    TaskSlot::Mutation,
+                    CoreCommand::ScrubFileMetadata {
+                        paths,
+                        dry_run: true,
+                    },
+                );
+            } else {
+                s.gui.confirm_modal = Some(build_scrub_metadata_modal(s.gui.active_lang(), paths));
+            }
         }
         GuiAction::CheckForUpdates => {
             s.spawn_command(
@@ -2868,6 +3314,18 @@ fn execute_confirmed_action(s: &mut RuneAppState, action: GuiConfirmAction) {
         GuiConfirmAction::EnableAllowFailingDriveOverride => {
             s.gui.recovery.allow_failing_drive = true;
             s.gui.status_message = tr(s.gui.active_lang(), "smart.override_failing").to_string();
+        }
+        GuiConfirmAction::ScrubFileMetadata { paths, dry_run } => {
+            s.tasks.spawn_command(
+                TaskSlot::Mutation,
+                CoreCommand::ScrubFileMetadata { paths, dry_run },
+            );
+        }
+        GuiConfirmAction::FixSshKeyPermissions { path, dry_run } => {
+            s.tasks.spawn_command(
+                TaskSlot::Mutation,
+                CoreCommand::FixSshKeyPermissions { path, dry_run },
+            );
         }
         GuiConfirmAction::ApplyUpdate => {
             s.gui.busy = true;

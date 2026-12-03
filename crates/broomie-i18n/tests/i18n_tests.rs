@@ -103,3 +103,56 @@ fn v0_3_0_feature_keys_present_in_both_languages() {
         assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
     }
 }
+
+#[test]
+fn v0_4_0_feature_keys_present_in_both_languages() {
+    let required_keys = [
+        "ai_models.title",
+        "ai_models.orphans",
+        "ai_models.duplicates",
+        "ai_models.dedupe_reflink",
+        "ai_models.empty",
+        "agent_storage.title",
+        "agent_storage.vacuum_db",
+        "agent_storage.clean_stale",
+        "agent_storage.empty",
+        "git_hygiene.title",
+        "git_hygiene.orphaned_worktrees",
+        "git_hygiene.dirty_guard",
+        "git_hygiene.repo_bloat",
+        "git_hygiene.empty",
+        "dev_infra.mobile_sdk",
+        "dev_infra.containers",
+        "dev_infra.vm_disks",
+        "dev_infra.compact_guide",
+        "persistence.title",
+        "persistence.hide_verified_os",
+        "persistence.verified_os",
+        "persistence.verified_3p",
+        "persistence.unsigned",
+        "persistence.invalid_sig",
+        "persistence.missing",
+        "persistence.vt_lookup",
+        "privacy.scrub_metadata",
+        "privacy.scrub_gps_found",
+        "privacy.os_traces",
+        "privacy.secret_audit",
+        "privacy.secret_redacted_note",
+        "privacy.fix_ssh_perms",
+        "privacy.permissions_audit",
+        "privacy.nist_ssd_note",
+        "plan.title",
+        "plan.verify_sha256",
+        "plan.apply_dry_run",
+    ];
+
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    for key in required_keys {
+        assert!(all.contains(key), "missing v0.4.0 key in ALL_KEYS: {key}");
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        assert_ne!(en, "Unknown", "missing EN string for {key}");
+        assert_ne!(vi, "Không rõ", "missing VI string for {key}");
+        assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
+    }
+}

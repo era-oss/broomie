@@ -11,14 +11,14 @@ use broomie_core::recovery::{
     RecoveryScanProgress, RecoveryTier, ScanMode, ValidationLevel,
 };
 use broomie_core::{
-    CoreBackend, CoreCommand, CoreEvent, DiagnosticLevel, Language, MockCoreBackend, ScanProfile,
-    ThemeKind,
+    CoreBackend, CoreCommand, CoreEvent, DeletionMode, DiagnosticLevel, Language, MockCoreBackend,
+    ScanProfile, ThemeKind, verify_cleanup_plan,
 };
 use broomie_tui::{
-    Action, AppState, ConfirmAction, ConfirmModal, DiskSubView, ElevationModal,
-    LARGE_FILE_THRESHOLDS_MB, LogFilter, RadarSubView, RecoverySubView, StatusLevel, TabId,
-    TerminalGuard, TerminalOps, ToolsSubView, TuiEffect, TuiError, map_key_event, map_mouse_event,
-    render_app, suspend_for_elevation_with_runner,
+    Action, AppState, CleanerSubView, ConfirmAction, ConfirmModal, DevSubView, DiskSubView,
+    ElevationModal, LARGE_FILE_THRESHOLDS_MB, LogFilter, RadarSubView, RecoverySubView,
+    StatusLevel, TabId, TerminalGuard, TerminalOps, ToolsSubView, TuiEffect, TuiError,
+    map_key_event, map_mouse_event, render_app, suspend_for_elevation_with_runner,
 };
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -6081,4 +6081,341 @@ async fn v0_3_0_browser_domain_storage_and_extensions_rendering() {
         }
         assert!(!txt.contains("BrowserExtensionInfo"));
     }
+}
+
+#[tokio::test]
+async fn v0_4_0_dev_caches_ai_models_agent_storage_git_hygiene_and_dev_infra() {
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.apply_action(Action::SelectTab(TabId::DevCaches));
+    assert_eq!(state.dev_subview, DevSubView::Caches);
+
+    // 1. Cycle to AiModels -> auto-dispatches ScanAiModels
+    let eff_ai = state.apply_action(Action::MoveRight);
+    assert_eq!(state.dev_subview, DevSubView::AiModels);
+    assert!(
+        eff_ai
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ScanAiModels)))
+    );
+    for e in eff_ai {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    let (_buf, ai_txt) = draw_to_string(&mut state, 145, 42);
+    assert!(ai_txt.contains("Local AI & LLM Models"));
+    assert!(ai_txt.contains("Deduplicate via CoW Reflink"));
+    assert!(ai_txt.contains("llama3.2:3b"));
+
+    // Press `f` on duplicate cluster -> ConfirmModal -> DeduplicateGroupZeroLoss(Reflink)
+    let dedupe_eff = state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &state,
+    ));
+    assert!(dedupe_eff.is_empty());
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::DedupeAiModelsReflink { .. })
+    ));
+    let confirmed_dedupe = state.apply_action(Action::Confirm);
+    assert!(confirmed_dedupe.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::DeduplicateGroupZeroLoss {
+            action: broomie_core::analyzer::DedupeAction::Reflink,
+            dry_run: false,
+            ..
+        })
+    )));
+
+    // 2. Cycle to AgentStorage -> dispatches ScanAgentStorage, toggle, clean confirm
+    let eff_ag = state.apply_action(Action::MoveRight);
+    assert_eq!(state.dev_subview, DevSubView::AgentStorage);
+    for e in eff_ag {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    let (_buf, ag_txt) = draw_to_string(&mut state, 145, 42);
+    assert!(ag_txt.contains("Coding Agent Data & Storage"));
+    assert!(ag_txt.contains("Cursor"));
+    assert!(ag_txt.contains("Claude Code"));
+    state.apply_action(Action::SelectSafe);
+    state.apply_action(Action::TriggerClean);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::CleanAgentStorage { .. })
+    ));
+    state.apply_action(Action::Cancel);
+
+    // 3. Cycle to GitHygiene -> dispatches ScanGitHygiene, dirty guard & orphan clean
+    let eff_git = state.apply_action(Action::MoveRight);
+    assert_eq!(state.dev_subview, DevSubView::GitHygiene);
+    for e in eff_git {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    let (_buf, git_txt) = draw_to_string(&mut state, 145, 42);
+    assert!(git_txt.contains("Git Worktrees & Repository Hygiene"));
+    assert!(git_txt.contains("agent-wt-1"));
+    assert!(git_txt.contains("[DIRTY]"));
+    // Row 0 is orphaned prunable worktree -> opens CleanGitWorktrees modal
+    state.apply_action(Action::TriggerClean);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::CleanGitWorktrees { .. })
+    ));
+    state.apply_action(Action::Cancel);
+    // Row 1 is dirty repo -> blocked by dirty guard
+    state.apply_action(Action::MoveDown);
+    state.apply_action(Action::TriggerClean);
+    assert!(state.confirm_modal.is_none());
+    assert!(
+        state
+            .status_banner
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("dirty worktree")
+    );
+
+    // 4. Cycle to DevInfra -> dispatches ScanDevInfra & renders Xcode/Android/CAS/Docker/VM
+    let eff_inf = state.apply_action(Action::MoveRight);
+    assert_eq!(state.dev_subview, DevSubView::DevInfra);
+    for e in eff_inf {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    let (_buf, inf_txt) = draw_to_string(&mut state, 145, 42);
+    assert!(inf_txt.contains("Xcode DerivedData"));
+    assert!(inf_txt.contains("Gradle Build & Dependency Caches"));
+    assert!(inf_txt.contains("pnpm Content-Addressable Store"));
+    assert!(inf_txt.contains("Docker Desktop VM Disk"));
+}
+
+#[tokio::test]
+async fn v0_4_0_tools_persistence_toggle_vt_secrets_and_privacy() {
+    let mock = MockCoreBackend::new();
+    let mut cfg = mock.config();
+    cfg.virustotal_api_key = None;
+    let backend: Arc<dyn CoreBackend> = Arc::new(mock);
+    let backend_no_vt = backend.clone();
+    let mut state = AppState::new(
+        backend_no_vt.profile(),
+        backend_no_vt.config(),
+        backend_no_vt.paths(),
+        Some(TabId::Tools),
+    );
+    assert!(state.persistence_hide_verified_os);
+
+    // Enter Persistence subview -> dispatches AuditPersistence { hide_verified_os: true }
+    state.tools_subview = ToolsSubView::Optimize;
+    let eff_p = state.apply_action(Action::MoveRight);
+    assert_eq!(state.tools_subview, ToolsSubView::Persistence);
+    assert!(eff_p.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::AuditPersistence {
+            hide_verified_os: true
+        })
+    )));
+    for e in eff_p {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend_no_vt, &mut state, cmd).await;
+        }
+    }
+    let (_buf, p_hidden_txt) = draw_to_string(&mut state, 145, 42);
+    assert!(p_hidden_txt.contains("custom-helper"));
+    assert!(!p_hidden_txt.contains("ssh-agent.service"));
+
+    // Toggle `v` -> hide_verified_os becomes false -> ssh-agent.service appears
+    let toggle_action = map_key_event(
+        KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(toggle_action, Action::TogglePersistenceHideVerifiedOs);
+    let eff_toggle = state.apply_action(toggle_action);
+    assert!(!state.persistence_hide_verified_os);
+    for e in eff_toggle {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend_no_vt, &mut state, cmd).await;
+        }
+    }
+    let (_buf, p_all_txt) = draw_to_string(&mut state, 145, 42);
+    assert!(p_all_txt.contains("ssh-agent.service"));
+    assert!(p_all_txt.contains("custom-helper"));
+
+    // VT lookup (`V`) without virustotal_api_key must NOT dispatch
+    let vt_action = map_key_event(
+        KeyEvent::new(KeyCode::Char('V'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(vt_action, Action::LookupVirusTotalHash);
+    let eff_vt_blocked = state.apply_action(vt_action.clone());
+    assert!(eff_vt_blocked.is_empty());
+
+    // With opt-in key configured -> dispatches LookupVirusTotalHash and renders verdict
+    cfg.virustotal_api_key = Some("vt-key-present".to_string());
+    let backend_vt = backend;
+    dispatch_into_state(
+        &backend_vt,
+        &mut state,
+        CoreCommand::SaveConfig(cfg.clone()),
+    )
+    .await;
+    state.config = cfg;
+    let eff_vt = state.apply_action(vt_action);
+    for e in eff_vt {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend_vt, &mut state, cmd).await;
+        }
+    }
+    let (_buf, vt_txt) = draw_to_string(&mut state, 145, 42);
+    assert!(vt_txt.contains("harmless=12"));
+
+    // Secrets subview: strictly redacted display + FixSshKeyPermissions ConfirmModal
+    let eff_sec = state.apply_action(Action::MoveRight);
+    assert_eq!(state.tools_subview, ToolsSubView::Secrets);
+    for e in eff_sec {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend_vt, &mut state, cmd).await;
+        }
+    }
+    let (_buf, sec_txt) = draw_to_string(&mut state, 145, 42);
+    assert!(sec_txt.contains("Secrets are never printed"));
+    assert!(sec_txt.contains("ghp_"));
+    assert!(sec_txt.contains("****"));
+
+    // Pressing `f` opens ConfirmModal for SSH key permissions without immediate dispatch
+    let eff_ssh = state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &state,
+    ));
+    assert!(eff_ssh.is_empty());
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::FixSshKeyPermissions { .. })
+    ));
+    let eff_ssh_confirmed = state.apply_action(Action::Confirm);
+    assert!(eff_ssh_confirmed.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::FixSshKeyPermissions { dry_run: false, .. })
+    )));
+    for e in eff_ssh_confirmed {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend_vt, &mut state, cmd).await;
+        }
+    }
+    assert!(state.last_ssh_perm_fix.is_some());
+
+    // Privacy Permissions subview + File Metadata Inspect/Scrub
+    let eff_priv = state.apply_action(Action::MoveRight);
+    assert_eq!(state.tools_subview, ToolsSubView::Privacy);
+    for e in eff_priv {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend_vt, &mut state, cmd).await;
+        }
+    }
+    dispatch_into_state(
+        &backend_vt,
+        &mut state,
+        CoreCommand::InspectFileMetadata {
+            path: backend_vt.paths().home.join("photo.jpg"),
+        },
+    )
+    .await;
+    let (_buf, priv_txt) = draw_to_string(&mut state, 145, 42);
+    assert!(priv_txt.contains("Privacy Permissions Audit"));
+    assert!(priv_txt.contains("GPS & Author Tags Detected"));
+
+    let eff_scrub = state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &state,
+    ));
+    assert!(eff_scrub.is_empty());
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::ScrubFileMetadata { .. })
+    ));
+    let eff_scrub_confirmed = state.apply_action(Action::Confirm);
+    assert!(eff_scrub_confirmed.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ScrubFileMetadata { dry_run: false, .. })
+    )));
+}
+
+#[tokio::test]
+async fn v0_4_0_cleaner_os_traces_cleanup_plan_and_shred_nist_note() {
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.apply_action(Action::SelectTab(TabId::Cleaner));
+    assert_eq!(state.cleaner_subview, CleanerSubView::Items);
+
+    // 1. Generate verified CleanupPlan via `p`
+    let plan_action = map_key_event(
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(plan_action, Action::GenerateCleanupPlan);
+    let eff_plan = state.apply_action(plan_action);
+    for e in eff_plan {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    let plan = state
+        .last_cleanup_plan
+        .as_ref()
+        .expect("CleanupPlan must be stored");
+    assert!(verify_cleanup_plan(plan, None).is_ok());
+
+    state.focus_pane = broomie_tui::FocusPane::Inspector;
+    let (_buf, plan_txt) = draw_to_string(&mut state, 145, 42);
+    assert!(plan_txt.contains("Maintenance Plan Preview"));
+    assert!(plan_txt.contains("Plan Integrity Verified (SHA-256)"));
+
+    // 2. Toggle Shred Mode via `m` -> probes volume sanitization + displays NIST SP 800-88 note
+    state.focus_pane = broomie_tui::FocusPane::Master;
+    let shred_action = map_key_event(
+        KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(shred_action, Action::ToggleShredMode);
+    let eff_shred = state.apply_action(shred_action);
+    assert_eq!(state.cleaner_deletion_mode, DeletionMode::Shred);
+    assert!(eff_shred.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ProbeVolumeSanitization { .. })
+    )));
+    for e in eff_shred {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.last_volume_sanitization.is_some());
+    let (_buf, shred_txt) = draw_to_string(&mut state, 145, 42);
+    assert!(shred_txt.contains("on SSDs/APFS/CoW volumes, single-file shred"));
+
+    // 3. Switch to OS Traces subview -> dispatches ScanOsTraces, protects audit-only shell history
+    let eff_traces = state.apply_action(Action::MoveRight);
+    assert_eq!(state.cleaner_subview, CleanerSubView::OsTraces);
+    for e in eff_traces {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    let (_buf, traces_txt) = draw_to_string(&mut state, 145, 42);
+    assert!(traces_txt.contains("recently-used.xbel"));
+    assert!(traces_txt.contains(".zsh_history"));
+    let tmp_trace = tempfile::NamedTempFile::new().unwrap();
+    state.os_traces[0].path = tmp_trace.path().to_path_buf();
+    state.apply_action(Action::SelectSafe);
+    assert!(state.selected_os_trace_ids.contains("os-trace:xbel"));
+    assert!(!state.selected_os_trace_ids.contains("os-trace:zsh-history"));
+    state.apply_action(Action::TriggerClean);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::CleanOsTraces { .. })
+    ));
 }

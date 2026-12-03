@@ -4,13 +4,15 @@
 //! process disk-write telemetry ([`ProcessWriteSample`]), media hash cache entries
 //! ([`MediaHashRecord`]), sentinel events ([`SentinelEventRecord`]), file recovery
 //! sessions/candidates ([`RecoverySessionRecord`], [`RecoveryCandidateRecord`]),
-//! exportable disk tree snapshots ([`DiskSnapshotRecord`]), and predictive S.M.A.R.T.
-//! health samples ([`SmartSampleRecord`]) in `telemetry.db`.
+//! exportable disk tree snapshots ([`DiskSnapshotRecord`]), predictive S.M.A.R.T.
+//! health samples ([`SmartSampleRecord`]), and privacy hardening rollback entries
+//! ([`PrivacyRollbackRecord`]) in `telemetry.db`.
 
 pub mod audit;
 pub mod disk_snapshots;
 pub mod error;
 pub mod media_cache;
+pub mod privacy_rollback;
 pub mod recovery;
 pub mod sentinel;
 pub mod smart_samples;
@@ -30,6 +32,7 @@ pub type AuditEntry = AuditRecord;
 pub use disk_snapshots::{DiskSnapshotRecord, DiskSnapshotSummary};
 pub use error::StorageError;
 pub use media_cache::MediaHashRecord;
+pub use privacy_rollback::PrivacyRollbackRecord;
 pub use recovery::{RecoveryCandidateFilter, RecoveryCandidateRecord, RecoverySessionRecord};
 pub use sentinel::SentinelEventRecord;
 pub use smart_samples::SmartSampleRecord;
@@ -201,8 +204,22 @@ CREATE INDEX IF NOT EXISTS idx_smart_samples_device_time
     ON smart_samples (device_id, sampled_at_ms DESC);
 "#;
 
+const SCHEMA_V6: &str = r#"
+CREATE TABLE IF NOT EXISTS privacy_rollback_entries (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_id        TEXT NOT NULL,
+    target_key     TEXT NOT NULL,
+    previous_value TEXT NOT NULL,
+    applied_value  TEXT NOT NULL,
+    applied_at_ms  INTEGER NOT NULL,
+    reverted_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_privacy_rollback_rule_time
+    ON privacy_rollback_entries (rule_id, applied_at_ms DESC);
+"#;
+
 /// Current SQLite schema version supported by this build.
-pub const LATEST_SCHEMA_VERSION: i64 = 5;
+pub const LATEST_SCHEMA_VERSION: i64 = 6;
 
 const DEFAULT_TELEMETRY_RETENTION_DAYS: i64 = 30;
 const DISK_SNAPSHOT_RETENTION_DAYS: i64 = 90;
@@ -712,6 +729,49 @@ impl StorageDb {
             .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
         smart_samples::prune_smart_samples_older_than(&guard, cutoff_ms)
     }
+
+    /// Inserts a [`PrivacyRollbackRecord`] and returns its assigned row ID.
+    pub fn record_privacy_rollback(
+        &self,
+        rec: &PrivacyRollbackRecord,
+    ) -> Result<i64, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        privacy_rollback::insert_privacy_rollback(&guard, rec)
+    }
+
+    /// Lists up to `limit` [`PrivacyRollbackRecord`] entries ordered newest first, optionally
+    /// filtered by `rule_id`.
+    ///
+    /// Returns `Ok(Vec::new())` if `privacy_rollback_entries` is absent in a legacy read-only DB.
+    pub fn list_privacy_rollbacks(
+        &self,
+        rule_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<PrivacyRollbackRecord>, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        privacy_rollback::list_privacy_rollbacks(&guard, rule_id, limit)
+    }
+
+    /// Marks the privacy rollback entry with `id` as reverted at `reverted_at_ms`.
+    ///
+    /// Returns `Ok(true)` if a matching row was updated, or `Ok(false)` if `id` was not found.
+    pub fn mark_privacy_rollback_reverted(
+        &self,
+        id: i64,
+        reverted_at_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        privacy_rollback::mark_privacy_rollback_reverted(&guard, id, reverted_at_ms)
+    }
 }
 
 pub(crate) fn is_missing_table_error(err: &rusqlite::Error) -> bool {
@@ -897,6 +957,10 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
     if current_version < 5 {
         tx.execute_batch(SCHEMA_V5)?;
         tx.execute("INSERT INTO schema_migrations (version) VALUES (5)", [])?;
+    }
+    if current_version < 6 {
+        tx.execute_batch(SCHEMA_V6)?;
+        tx.execute("INSERT INTO schema_migrations (version) VALUES (6)", [])?;
     }
     tx.commit()?;
     Ok(())
@@ -2597,5 +2661,224 @@ mod tests {
         assert!(ro.insert_disk_snapshot(&snap_old_95d).is_err());
         assert!(ro.delete_disk_snapshot("snap-60d").is_err());
         assert!(ro.insert_smart_sample(&smart_old_185d).is_err());
+    }
+
+    fn make_privacy_rollback(
+        rule_id: &str,
+        target_key: &str,
+        previous_value: &str,
+        applied_value: &str,
+        applied_at_ms: i64,
+    ) -> PrivacyRollbackRecord {
+        PrivacyRollbackRecord {
+            id: None,
+            rule_id: rule_id.to_string(),
+            target_key: target_key.to_string(),
+            previous_value: previous_value.to_string(),
+            applied_value: applied_value.to_string(),
+            applied_at_ms,
+            reverted_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn schema_v5_to_v6_upgrade_is_idempotent_and_readonly_v5_degrades_gracefully() {
+        let tmp = TempDir::new().expect("tempdir");
+        let v5_path = tmp.path().join("legacy_v5.db");
+
+        {
+            let conn = Connection::open(&v5_path).expect("create raw v5");
+            conn.execute_batch(SCHEMA_V1).expect("v1");
+            conn.execute_batch(SCHEMA_V2).expect("v2");
+            conn.execute_batch(SCHEMA_V3).expect("v3");
+            conn.execute(
+                "ALTER TABLE recovery_sessions ADD COLUMN last_scanned_offset INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .expect("v4 col 1");
+            conn.execute(
+                "ALTER TABLE media_hashes ADD COLUMN is_lossless INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .expect("v4 col 2");
+            conn.execute_batch(SCHEMA_V4_INDEXES).expect("v4 indexes");
+            conn.execute_batch(SCHEMA_V5).expect("v5");
+            for v in 1..=5 {
+                conn.execute("INSERT INTO schema_migrations (version) VALUES (?1)", [v])
+                    .expect("record migration");
+            }
+            conn.execute(
+                "INSERT INTO disk_snapshots (
+                    id, root_path, label, captured_at_ms, total_bytes, file_count, dir_count, payload_json
+                ) VALUES ('v5-snap', '/tmp', 'v5', 2000, 1024, 10, 2, '{}')",
+                [],
+            )
+            .expect("seed v5 snapshot");
+        }
+
+        // Read-only V5 database opens cleanly and V6 queries degrade gracefully.
+        let ro_v5 = StorageDb::open_read_only(&v5_path)
+            .expect("open v5 ro")
+            .expect("v5 exists");
+        assert!(
+            ro_v5
+                .list_privacy_rollbacks(None, 10)
+                .expect("v5 ro list privacy rollbacks all")
+                .is_empty()
+        );
+        assert!(
+            ro_v5
+                .list_privacy_rollbacks(Some("privacy.telemetry"), 10)
+                .expect("v5 ro list privacy rollbacks by rule")
+                .is_empty()
+        );
+        let sample_rec = make_privacy_rollback(
+            "privacy.telemetry",
+            "com.apple.AdLib allowApplePersonalizedAdvertising",
+            "true",
+            "false",
+            1_000,
+        );
+        assert!(ro_v5.record_privacy_rollback(&sample_rec).is_err());
+        assert!(ro_v5.mark_privacy_rollback_reverted(1, 2_000).is_err());
+        drop(ro_v5);
+
+        // RW open upgrades V5 -> V6 and preserves existing V5 rows.
+        let db1 = StorageDb::open(&v5_path).expect("upgrade v5 -> v6");
+        assert!(
+            db1.load_disk_snapshot("v5-snap")
+                .expect("v5 snap preserved")
+                .is_some()
+        );
+        let inserted_id = db1
+            .record_privacy_rollback(&sample_rec)
+            .expect("insert after v6 upgrade");
+        drop(db1);
+
+        // Reopening is idempotent and registers schema v6 + new index once.
+        let db2 = StorageDb::open(&v5_path).expect("reopen v6");
+        {
+            let guard = db2.conn.lock().expect("lock");
+            let max_ver: i64 = guard
+                .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })
+                .expect("max version");
+            assert_eq!(max_ver, LATEST_SCHEMA_VERSION);
+            let v6_count: i64 = guard
+                .query_row(
+                    "SELECT COUNT(*) FROM schema_migrations WHERE version = 6",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("v6 count");
+            assert_eq!(v6_count, 1);
+
+            let idx_exists: i64 = guard
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_privacy_rollback_rule_time'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("check v6 index");
+            assert_eq!(idx_exists, 1);
+        }
+        drop(db2);
+
+        // Read-only V6 database reads entries cleanly and rejects writes.
+        let ro_v6 = StorageDb::open_read_only(&v5_path)
+            .expect("open v6 ro")
+            .expect("v6 exists");
+        let ro_entries = ro_v6
+            .list_privacy_rollbacks(None, 10)
+            .expect("v6 ro list rollbacks");
+        assert_eq!(ro_entries.len(), 1);
+        assert_eq!(ro_entries[0].id, Some(inserted_id));
+        assert!(ro_v6.record_privacy_rollback(&sample_rec).is_err());
+        assert!(
+            ro_v6
+                .mark_privacy_rollback_reverted(inserted_id, 9_999)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn privacy_rollbacks_crud_filtering_ordering_and_revert() {
+        let db = StorageDb::open_in_memory().expect("in-memory db");
+
+        let r1 = make_privacy_rollback(
+            "privacy.telemetry",
+            "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection\\AllowTelemetry",
+            "3",
+            "0",
+            1_000,
+        );
+        let r2 = make_privacy_rollback(
+            "privacy.ssh_perms",
+            "/home/alice/.ssh/id_ed25519",
+            "0644",
+            "0600",
+            3_000,
+        );
+        // Same timestamp as r2: tie-break by id DESC puts r3 first.
+        let r3 = make_privacy_rollback(
+            "privacy.telemetry",
+            "com.apple.assistant.support Assistant Enabled",
+            "1",
+            "0",
+            3_000,
+        );
+
+        let id1 = db.record_privacy_rollback(&r1).expect("insert r1");
+        let id2 = db.record_privacy_rollback(&r2).expect("insert r2");
+        let id3 = db.record_privacy_rollback(&r3).expect("insert r3");
+
+        let all = db.list_privacy_rollbacks(None, 10).expect("list all");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].id, Some(id3));
+        assert_eq!(all[1].id, Some(id2));
+        assert_eq!(all[2].id, Some(id1));
+        assert!(all.iter().all(|r| r.reverted_at_ms.is_none()));
+
+        let top1 = db.list_privacy_rollbacks(None, 1).expect("list top 1");
+        assert_eq!(top1.len(), 1);
+        assert_eq!(top1[0].id, Some(id3));
+        assert!(
+            db.list_privacy_rollbacks(None, 0)
+                .expect("limit 0")
+                .is_empty()
+        );
+
+        let tele = db
+            .list_privacy_rollbacks(Some("privacy.telemetry"), 10)
+            .expect("filter by rule_id");
+        assert_eq!(tele.len(), 2);
+        assert_eq!(tele[0].id, Some(id3));
+        assert_eq!(tele[1].id, Some(id1));
+
+        assert!(
+            db.mark_privacy_rollback_reverted(id2, 9_500)
+                .expect("mark id2 reverted")
+        );
+        assert!(
+            !db.mark_privacy_rollback_reverted(999_999, 9_500)
+                .expect("mark missing id")
+        );
+
+        let ssh_after = db
+            .list_privacy_rollbacks(Some("privacy.ssh_perms"), 10)
+            .expect("list ssh");
+        assert_eq!(ssh_after.len(), 1);
+        assert_eq!(ssh_after[0].reverted_at_ms, Some(9_500));
+
+        let tele_after = db
+            .list_privacy_rollbacks(Some("privacy.telemetry"), 10)
+            .expect("list tele");
+        assert!(tele_after.iter().all(|r| r.reverted_at_ms.is_none()));
+
+        let json = serde_json::to_string(&ssh_after[0]).expect("serialize PrivacyRollbackRecord");
+        let decoded: PrivacyRollbackRecord =
+            serde_json::from_str(&json).expect("deserialize PrivacyRollbackRecord");
+        assert_eq!(decoded, ssh_after[0]);
     }
 }

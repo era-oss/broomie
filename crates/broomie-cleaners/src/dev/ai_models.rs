@@ -1,0 +1,1133 @@
+//! Unified Local AI/LLM Model Inspector, Orphan-Blob GC & Cross-Runtime Deduplicator (`F05`).
+//!
+//! Inspects Ollama manifests & blobs, HuggingFace Hub snapshots & blobs, LM Studio, MLX, and
+//! ComfyUI weight directories without mutating filesystem state, detects orphaned blobs, and
+//! clusters byte-identical weights across runtimes via fast prefiltering + SHA-256.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
+
+use broomie_platform::{StandardPaths, sha256_file_hex, sha256_hex};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::dev::resolve_env_override_paths;
+use crate::fs_util::{expand_glob_path_with_cancel, is_real_dir, make_item_id, serial_walk_dir};
+
+const PREFILTER_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Supported local AI/LLM model runtimes and registries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum AiModelRuntime {
+    Ollama,
+    HuggingFace,
+    LmStudio,
+    Mlx,
+    ComfyUi,
+}
+
+impl AiModelRuntime {
+    /// Human-readable display label for the runtime.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Ollama => "Ollama",
+            Self::HuggingFace => "HuggingFace Hub",
+            Self::LmStudio => "LM Studio",
+            Self::Mlx => "MLX",
+            Self::ComfyUi => "ComfyUI",
+        }
+    }
+}
+
+/// Discovered AI model or orphaned blob entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiModelEntry {
+    pub id: String,
+    pub runtime: AiModelRuntime,
+    pub model_name: String,
+    pub quant: Option<String>,
+    pub size_bytes: u64,
+    pub last_used: Option<DateTime<Utc>>,
+    pub path: PathBuf,
+    pub blob_paths: Vec<PathBuf>,
+    pub sha256: Option<String>,
+    pub is_orphan: bool,
+}
+
+/// Group of byte-identical model weight files/blobs across one or more runtimes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiModelDuplicateCluster {
+    pub sha256_or_key: String,
+    pub size_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub entries: Vec<AiModelEntry>,
+}
+
+/// Aggregated inventory of local AI models, orphan blobs, and deduplication clusters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiModelInventory {
+    pub models: Vec<AiModelEntry>,
+    pub orphan_blobs: Vec<AiModelEntry>,
+    pub duplicate_clusters: Vec<AiModelDuplicateCluster>,
+    pub total_bytes: u64,
+    pub orphan_bytes: u64,
+    pub duplicate_reclaimable_bytes: u64,
+}
+
+/// Explicit root directories used by [`scan_ai_models_with_roots`] for deterministic testing.
+#[derive(Debug, Clone, Default)]
+pub struct AiModelRoots {
+    pub ollama_models_dirs: Vec<PathBuf>,
+    pub huggingface_hub_dirs: Vec<PathBuf>,
+    pub lm_studio_dirs: Vec<PathBuf>,
+    pub mlx_dirs: Vec<PathBuf>,
+    pub comfyui_dirs: Vec<PathBuf>,
+}
+
+impl AiModelRoots {
+    /// Resolves default runtime model directories from [`StandardPaths`] and environment overrides.
+    pub fn from_standard_paths(paths: &StandardPaths) -> Self {
+        let cancel = CancellationToken::new();
+
+        let mut ollama_models_dirs = resolve_env_override_paths("OLLAMA_MODELS", "", &paths.home);
+        if let Some(p) = paths.expand_template("~/.ollama/models") {
+            ollama_models_dirs.push(p);
+        }
+
+        let mut huggingface_hub_dirs =
+            resolve_env_override_paths("HUGGINGFACE_HUB_CACHE", "", &paths.home);
+        huggingface_hub_dirs.extend(resolve_env_override_paths("HF_HOME", "hub", &paths.home));
+        for tmpl in [
+            "$XDG_CACHE_HOME/huggingface/hub",
+            "~/.cache/huggingface/hub",
+        ] {
+            if let Some(p) = paths.expand_template(tmpl) {
+                huggingface_hub_dirs.push(p);
+            }
+        }
+
+        let mut lm_studio_dirs = Vec::new();
+        for tmpl in ["~/.cache/lm-studio/models", "~/.lmstudio/models"] {
+            if let Some(p) = paths.expand_template(tmpl) {
+                lm_studio_dirs.push(p);
+            }
+        }
+
+        let mut mlx_dirs = Vec::new();
+        for tmpl in [
+            "$XDG_CACHE_HOME/mlx",
+            "~/.cache/mlx",
+            "~/Library/Caches/mlx",
+        ] {
+            if let Some(p) = paths.expand_template(tmpl) {
+                mlx_dirs.push(p);
+            }
+        }
+
+        let mut comfyui_dirs = Vec::new();
+        for tmpl in [
+            "~/ComfyUI/models/checkpoints",
+            "~/ComfyUI/models/loras",
+            "~/ComfyUI/models",
+        ] {
+            if let Some(expanded) = paths.expand_template(tmpl)
+                && let Ok(found) = expand_glob_path_with_cancel(&expanded, &cancel)
+            {
+                comfyui_dirs.extend(found);
+            }
+        }
+
+        Self {
+            ollama_models_dirs: dedup_existing_dirs(ollama_models_dirs),
+            huggingface_hub_dirs: dedup_existing_dirs(huggingface_hub_dirs),
+            lm_studio_dirs: dedup_existing_dirs(lm_studio_dirs),
+            mlx_dirs: dedup_existing_dirs(mlx_dirs),
+            comfyui_dirs: dedup_existing_dirs(comfyui_dirs),
+        }
+    }
+}
+
+fn dedup_existing_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for dir in dirs {
+        if is_real_dir(&dir) && seen.insert(dir.clone()) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct DedupCandidate {
+    entry: AiModelEntry,
+    file_path: PathBuf,
+    inode_key: Option<(u64, u64)>,
+}
+
+/// Scans standard local AI/LLM runtime directories under `paths` for models, orphan blobs,
+/// and cross-runtime duplicate weights.
+pub fn scan_ai_models(paths: &StandardPaths, cancel: &CancellationToken) -> AiModelInventory {
+    if cancel.is_cancelled() {
+        return AiModelInventory::default();
+    }
+    let roots = AiModelRoots::from_standard_paths(paths);
+    scan_ai_models_with_roots(&roots, cancel)
+}
+
+/// Scans explicit runtime root directories for models, orphan blobs, and cross-runtime
+/// duplicate weights.
+pub fn scan_ai_models_with_roots(
+    roots: &AiModelRoots,
+    cancel: &CancellationToken,
+) -> AiModelInventory {
+    if cancel.is_cancelled() {
+        return AiModelInventory::default();
+    }
+
+    let mut models = Vec::new();
+    let mut orphan_blobs = Vec::new();
+    let mut dedup_candidates = Vec::new();
+
+    for ollama_dir in &roots.ollama_models_dirs {
+        if cancel.is_cancelled() {
+            return AiModelInventory::default();
+        }
+        scan_ollama_root(
+            ollama_dir,
+            cancel,
+            &mut models,
+            &mut orphan_blobs,
+            &mut dedup_candidates,
+        );
+    }
+
+    for hf_dir in &roots.huggingface_hub_dirs {
+        if cancel.is_cancelled() {
+            return AiModelInventory::default();
+        }
+        scan_huggingface_root(
+            hf_dir,
+            cancel,
+            &mut models,
+            &mut orphan_blobs,
+            &mut dedup_candidates,
+        );
+    }
+
+    for dir in &roots.lm_studio_dirs {
+        if cancel.is_cancelled() {
+            return AiModelInventory::default();
+        }
+        scan_weight_tree(
+            dir,
+            AiModelRuntime::LmStudio,
+            cancel,
+            &mut models,
+            &mut dedup_candidates,
+        );
+    }
+
+    for dir in &roots.mlx_dirs {
+        if cancel.is_cancelled() {
+            return AiModelInventory::default();
+        }
+        scan_weight_tree(
+            dir,
+            AiModelRuntime::Mlx,
+            cancel,
+            &mut models,
+            &mut dedup_candidates,
+        );
+    }
+
+    let comfy_dirs = normalize_comfy_roots(&roots.comfyui_dirs);
+    for dir in &comfy_dirs {
+        if cancel.is_cancelled() {
+            return AiModelInventory::default();
+        }
+        scan_weight_tree(
+            dir,
+            AiModelRuntime::ComfyUi,
+            cancel,
+            &mut models,
+            &mut dedup_candidates,
+        );
+    }
+
+    if cancel.is_cancelled() {
+        return AiModelInventory::default();
+    }
+
+    let (duplicate_clusters, hash_by_path) = compute_duplicate_clusters(dedup_candidates, cancel);
+    if cancel.is_cancelled() {
+        return AiModelInventory::default();
+    }
+
+    for model in &mut models {
+        if model.sha256.is_none()
+            && let Some(hash) = hash_by_path.get(&model.path)
+        {
+            model.sha256 = Some(hash.clone());
+        } else if model.sha256.is_none()
+            && model.blob_paths.len() == 1
+            && let Some(hash) = hash_by_path.get(&model.blob_paths[0])
+        {
+            model.sha256 = Some(hash.clone());
+        }
+    }
+
+    models.sort_by(|a, b| a.path.cmp(&b.path));
+    orphan_blobs.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let orphan_bytes = orphan_blobs
+        .iter()
+        .fold(0u64, |acc, b| acc.saturating_add(b.size_bytes));
+    let duplicate_reclaimable_bytes = duplicate_clusters
+        .iter()
+        .fold(0u64, |acc, c| acc.saturating_add(c.reclaimable_bytes));
+    let total_bytes = compute_dedup_inventory_bytes(&models, &orphan_blobs);
+
+    AiModelInventory {
+        models,
+        orphan_blobs,
+        duplicate_clusters,
+        total_bytes,
+        orphan_bytes,
+        duplicate_reclaimable_bytes,
+    }
+}
+
+fn normalize_comfy_roots(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for dir in dirs {
+        if !is_real_dir(dir) {
+            continue;
+        }
+        let dir_name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase());
+        if matches!(dir_name.as_deref(), Some("checkpoints" | "loras")) {
+            if seen.insert(dir.clone()) {
+                out.push(dir.clone());
+            }
+            continue;
+        }
+        let checkpoints = dir.join("checkpoints");
+        let loras = dir.join("loras");
+        let mut found_subdir = false;
+        for sub in [checkpoints, loras] {
+            if is_real_dir(&sub) {
+                found_subdir = true;
+                if seen.insert(sub.clone()) {
+                    out.push(sub);
+                }
+            }
+        }
+        if !found_subdir && seen.insert(dir.clone()) {
+            out.push(dir.clone());
+        }
+    }
+
+    out
+}
+
+fn compute_dedup_inventory_bytes(models: &[AiModelEntry], orphans: &[AiModelEntry]) -> u64 {
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    #[cfg(unix)]
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut total = 0u64;
+
+    let mut add_file = |path: &Path| {
+        if !seen_paths.insert(path.to_path_buf()) {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 && !seen_inodes.insert((meta.dev(), meta.ino())) {
+                return;
+            }
+        }
+        total = total.saturating_add(meta.len());
+    };
+
+    for entry in models.iter().chain(orphans.iter()) {
+        if entry.blob_paths.is_empty() {
+            add_file(&entry.path);
+        } else {
+            for blob in &entry.blob_paths {
+                add_file(blob);
+            }
+        }
+    }
+
+    total
+}
+
+#[derive(Debug, Deserialize)]
+struct OciManifest {
+    config: Option<OciDescriptor>,
+    #[serde(default)]
+    layers: Vec<OciDescriptor>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OciDescriptor {
+    #[serde(rename = "mediaType", default)]
+    media_type: String,
+    #[serde(default)]
+    digest: String,
+    #[serde(default)]
+    size: u64,
+}
+
+fn digest_to_ollama_blob_name(digest: &str) -> Option<(String, Option<String>)> {
+    let trimmed = digest.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = trimmed.strip_prefix("sha256:") {
+        if hex.is_empty() {
+            return None;
+        }
+        return Some((format!("sha256-{hex}"), Some(hex.to_ascii_lowercase())));
+    }
+    if let Some(hex) = trimmed.strip_prefix("sha256-") {
+        if hex.is_empty() {
+            return None;
+        }
+        return Some((trimmed.to_string(), Some(hex.to_ascii_lowercase())));
+    }
+    Some((trimmed.replace(':', "-"), None))
+}
+
+fn scan_ollama_root(
+    ollama_dir: &Path,
+    cancel: &CancellationToken,
+    models: &mut Vec<AiModelEntry>,
+    orphan_blobs: &mut Vec<AiModelEntry>,
+    dedup_candidates: &mut Vec<DedupCandidate>,
+) {
+    let manifests_dir = ollama_dir.join("manifests");
+    let blobs_dir = ollama_dir.join("blobs");
+    let mut referenced_blob_names: HashSet<String> = HashSet::new();
+
+    if is_real_dir(&manifests_dir) {
+        let mut manifest_files = Vec::new();
+        for entry_res in serial_walk_dir(&manifests_dir) {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            if entry.file_type().is_symlink() || !entry.file_type().is_file() {
+                continue;
+            }
+            manifest_files.push(entry.path());
+        }
+        manifest_files.sort();
+
+        for manifest_path in manifest_files {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_str::<OciManifest>(&raw) else {
+                continue;
+            };
+
+            let model_name = derive_ollama_model_name(&manifests_dir, &manifest_path);
+            let mut quant = extract_quant_hint(&model_name);
+            let mut blob_paths = Vec::new();
+            let mut size_bytes = 0u64;
+            let mut latest_mtime = std::fs::symlink_metadata(&manifest_path)
+                .ok()
+                .and_then(|m| m.modified().ok());
+
+            let mut primary_blob: Option<(PathBuf, Option<String>, u64)> = None;
+            let mut seen_layer_blobs = HashSet::new();
+
+            if let Some(cfg) = &parsed.config
+                && let Some((blob_name, _hex)) = digest_to_ollama_blob_name(&cfg.digest)
+            {
+                referenced_blob_names.insert(blob_name.clone());
+                let cfg_path = blobs_dir.join(&blob_name);
+                if let Some((actual_len, mtime)) = regular_file_meta(&cfg_path) {
+                    if seen_layer_blobs.insert(cfg_path.clone()) {
+                        blob_paths.push(cfg_path.clone());
+                        size_bytes = size_bytes.saturating_add(actual_len);
+                    }
+                    latest_mtime = max_system_time(latest_mtime, mtime);
+                    if quant.is_none() && actual_len <= 1024 * 1024 {
+                        quant = extract_ollama_config_quant(&cfg_path);
+                    }
+                }
+            }
+
+            for layer in &parsed.layers {
+                let Some((blob_name, hex_opt)) = digest_to_ollama_blob_name(&layer.digest) else {
+                    continue;
+                };
+                referenced_blob_names.insert(blob_name.clone());
+                let blob_path = blobs_dir.join(&blob_name);
+                let disk_meta = regular_file_meta(&blob_path);
+                let disk_len = disk_meta.map(|(l, _)| l).unwrap_or(0);
+                if let Some((actual_len, mtime)) = disk_meta {
+                    if seen_layer_blobs.insert(blob_path.clone()) {
+                        blob_paths.push(blob_path.clone());
+                        size_bytes = size_bytes.saturating_add(actual_len);
+                    }
+                    latest_mtime = max_system_time(latest_mtime, mtime);
+                }
+
+                let is_model_layer = layer.media_type == "application/vnd.ollama.image.model"
+                    || layer.media_type.ends_with(".model");
+                let effective_len = if disk_len > 0 { disk_len } else { layer.size };
+                let is_larger_than_prev = primary_blob
+                    .as_ref()
+                    .is_none_or(|(_, _, prev)| *prev == 0 || effective_len > *prev);
+                if is_model_layer || is_larger_than_prev {
+                    primary_blob = Some((blob_path, hex_opt, effective_len));
+                }
+            }
+
+            let primary_sha256 = primary_blob.as_ref().and_then(|(_, hex, _)| hex.clone());
+            let entry = AiModelEntry {
+                id: make_item_id("ai.ollama", &manifest_path.to_string_lossy()),
+                runtime: AiModelRuntime::Ollama,
+                model_name,
+                quant,
+                size_bytes,
+                last_used: latest_mtime.map(DateTime::<Utc>::from),
+                path: manifest_path,
+                blob_paths,
+                sha256: primary_sha256,
+                is_orphan: false,
+            };
+
+            if let Some((weight_path, _, weight_size)) = primary_blob
+                && weight_size > 0
+                && regular_file_meta(&weight_path).is_some()
+            {
+                let mut cand_entry = entry.clone();
+                cand_entry.size_bytes = weight_size;
+                cand_entry.path = weight_path.clone();
+                dedup_candidates.push(DedupCandidate {
+                    entry: cand_entry,
+                    inode_key: file_inode_key(&weight_path),
+                    file_path: weight_path,
+                });
+            }
+
+            models.push(entry);
+        }
+    }
+
+    if is_real_dir(&blobs_dir) {
+        let Ok(entries) = std::fs::read_dir(&blobs_dir) else {
+            return;
+        };
+        let mut blob_files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        blob_files.sort();
+
+        for blob_path in blob_files {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&blob_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let Some(file_name) = blob_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if referenced_blob_names.contains(file_name) {
+                continue;
+            }
+
+            let sha256 = file_name
+                .strip_prefix("sha256-")
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_ascii_lowercase);
+            let last_used = meta.modified().ok().map(DateTime::<Utc>::from);
+
+            orphan_blobs.push(AiModelEntry {
+                id: make_item_id("ai.ollama.orphan", &blob_path.to_string_lossy()),
+                runtime: AiModelRuntime::Ollama,
+                model_name: format!("orphan:{file_name}"),
+                quant: None,
+                size_bytes: meta.len(),
+                last_used,
+                path: blob_path.clone(),
+                blob_paths: vec![blob_path],
+                sha256,
+                is_orphan: true,
+            });
+        }
+    }
+}
+
+fn derive_ollama_model_name(manifests_dir: &Path, manifest_path: &Path) -> String {
+    let rel = manifest_path
+        .strip_prefix(manifests_dir)
+        .unwrap_or(manifest_path);
+    let parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+
+    match parts.as_slice() {
+        [_registry, namespace, model, tag] if namespace == "library" => format!("{model}:{tag}"),
+        [_registry, namespace, model, tag] => format!("{namespace}/{model}:{tag}"),
+        [namespace, model, tag] if namespace == "library" => format!("{model}:{tag}"),
+        [namespace, model, tag] => format!("{namespace}/{model}:{tag}"),
+        [model, tag] => format!("{model}:{tag}"),
+        _ => rel.to_string_lossy().into_owned(),
+    }
+}
+
+fn extract_ollama_config_quant(cfg_path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(cfg_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    for key in ["model_quantization", "file_type", "quantization"] {
+        if let Some(s) = val.get(key).and_then(|v| v.as_str())
+            && let Some(q) = extract_quant_hint(s)
+        {
+            return Some(q);
+        }
+    }
+    None
+}
+
+fn scan_huggingface_root(
+    hf_hub_dir: &Path,
+    cancel: &CancellationToken,
+    models: &mut Vec<AiModelEntry>,
+    orphan_blobs: &mut Vec<AiModelEntry>,
+    dedup_candidates: &mut Vec<DedupCandidate>,
+) {
+    let Ok(entries) = std::fs::read_dir(hf_hub_dir) else {
+        return;
+    };
+    let mut model_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    model_dirs.sort();
+
+    for model_dir in model_dirs {
+        if cancel.is_cancelled() {
+            return;
+        }
+        if !is_real_dir(&model_dir) {
+            continue;
+        }
+        let Some(dir_name) = model_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !dir_name.starts_with("models--") {
+            continue;
+        }
+
+        let model_name = dir_name
+            .strip_prefix("models--")
+            .unwrap_or(dir_name)
+            .replace("--", "/");
+        let blobs_dir = model_dir.join("blobs");
+        let snapshots_dir = model_dir.join("snapshots");
+
+        let mut referenced_blob_names: HashSet<String> = HashSet::new();
+        let mut unique_files: HashMap<PathBuf, u64> = HashMap::new();
+        let mut weight_hints: Vec<(PathBuf, String, u64)> = Vec::new();
+        let mut quant: Option<String> = extract_quant_hint(&model_name);
+        let mut latest_mtime: Option<SystemTime> = std::fs::symlink_metadata(&model_dir)
+            .ok()
+            .and_then(|m| m.modified().ok());
+
+        if is_real_dir(&snapshots_dir) {
+            for entry_res in serial_walk_dir(&snapshots_dir) {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                let entry_path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+                    continue;
+                };
+                let file_name = entry_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+
+                if meta.file_type().is_symlink() {
+                    let Some(target) = resolve_hf_blob_target(&entry_path, &blobs_dir) else {
+                        continue;
+                    };
+                    if let Some(blob_name) = target.file_name().and_then(|n| n.to_str()) {
+                        referenced_blob_names.insert(blob_name.to_string());
+                    }
+                    if let Some((len, mtime)) = regular_file_meta(&target) {
+                        unique_files.entry(target.clone()).or_insert(len);
+                        latest_mtime = max_system_time(latest_mtime, mtime);
+                        if quant.is_none() {
+                            quant = extract_quant_hint(&file_name);
+                        }
+                        if is_weight_filename(&file_name) {
+                            weight_hints.push((target, file_name, len));
+                        }
+                    }
+                } else if meta.is_file() {
+                    let len = meta.len();
+                    unique_files.entry(entry_path.clone()).or_insert(len);
+                    latest_mtime = max_system_time(latest_mtime, meta.modified().ok());
+                    if quant.is_none() {
+                        quant = extract_quant_hint(&file_name);
+                    }
+                    if is_weight_filename(&file_name) {
+                        weight_hints.push((entry_path, file_name, len));
+                    }
+                }
+            }
+        }
+
+        // Deduplicate size by inode on Unix so hardlinked snapshot copies aren't double-counted.
+        let (blob_paths, size_bytes) = dedup_file_map(&unique_files);
+        let entry = AiModelEntry {
+            id: make_item_id("ai.huggingface", &model_dir.to_string_lossy()),
+            runtime: AiModelRuntime::HuggingFace,
+            model_name: model_name.clone(),
+            quant,
+            size_bytes,
+            last_used: latest_mtime.map(DateTime::<Utc>::from),
+            path: model_dir.clone(),
+            blob_paths,
+            sha256: None,
+            is_orphan: false,
+        };
+
+        let mut seen_weight_paths = HashSet::new();
+        for (weight_path, weight_file_name, weight_len) in weight_hints {
+            if weight_len == 0 || !seen_weight_paths.insert(weight_path.clone()) {
+                continue;
+            }
+            let mut cand_entry = entry.clone();
+            cand_entry.model_name = format!("{model_name}/{weight_file_name}");
+            cand_entry.quant = extract_quant_hint(&weight_file_name).or(entry.quant.clone());
+            cand_entry.size_bytes = weight_len;
+            cand_entry.path = weight_path.clone();
+            cand_entry.blob_paths = vec![weight_path.clone()];
+            dedup_candidates.push(DedupCandidate {
+                entry: cand_entry,
+                inode_key: file_inode_key(&weight_path),
+                file_path: weight_path,
+            });
+        }
+
+        if !unique_files.is_empty() || is_real_dir(&snapshots_dir) {
+            models.push(entry);
+        }
+
+        if is_real_dir(&blobs_dir) {
+            let Ok(blob_entries) = std::fs::read_dir(&blobs_dir) else {
+                continue;
+            };
+            let mut blob_files: Vec<PathBuf> = blob_entries.flatten().map(|e| e.path()).collect();
+            blob_files.sort();
+            for blob_path in blob_files {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&blob_path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let Some(blob_name) = blob_path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if referenced_blob_names.contains(blob_name) {
+                    continue;
+                }
+                let sha256 = (blob_name.len() == 64
+                    && blob_name.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| blob_name.to_ascii_lowercase());
+                let last_used = meta.modified().ok().map(DateTime::<Utc>::from);
+                orphan_blobs.push(AiModelEntry {
+                    id: make_item_id("ai.huggingface.orphan", &blob_path.to_string_lossy()),
+                    runtime: AiModelRuntime::HuggingFace,
+                    model_name: format!("{model_name}/orphan:{blob_name}"),
+                    quant: None,
+                    size_bytes: meta.len(),
+                    last_used,
+                    path: blob_path.clone(),
+                    blob_paths: vec![blob_path],
+                    sha256,
+                    is_orphan: true,
+                });
+            }
+        }
+    }
+}
+
+fn resolve_hf_blob_target(snapshot_file: &Path, blobs_dir: &Path) -> Option<PathBuf> {
+    let target = std::fs::read_link(snapshot_file).ok()?;
+    let joined = if target.is_absolute() {
+        target
+    } else {
+        snapshot_file.parent()?.join(target)
+    };
+    let normalized = normalize_lexical(&joined)?;
+    if normalized.parent() != Some(blobs_dir) {
+        return None;
+    }
+    regular_file_meta(&normalized).map(|_| normalized)
+}
+
+fn normalize_lexical(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    Some(out)
+}
+
+fn dedup_file_map(files: &HashMap<PathBuf, u64>) -> (Vec<PathBuf>, u64) {
+    let mut paths: Vec<PathBuf> = files.keys().cloned().collect();
+    paths.sort();
+
+    #[cfg(unix)]
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut total = 0u64;
+
+    for p in &paths {
+        let len = files.get(p).copied().unwrap_or(0);
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::symlink_metadata(p) {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 && !seen_inodes.insert((meta.dev(), meta.ino())) {
+                continue;
+            }
+        }
+        total = total.saturating_add(len);
+    }
+
+    (paths, total)
+}
+
+fn scan_weight_tree(
+    root: &Path,
+    runtime: AiModelRuntime,
+    cancel: &CancellationToken,
+    models: &mut Vec<AiModelEntry>,
+    dedup_candidates: &mut Vec<DedupCandidate>,
+) {
+    if !is_real_dir(root) {
+        return;
+    }
+
+    let mut weight_files = Vec::new();
+    for entry_res in serial_walk_dir(root) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        if entry.file_type().is_symlink() || !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if is_weight_filename(&file_name) {
+            weight_files.push(path);
+        }
+    }
+    weight_files.sort();
+
+    let runtime_prefix = match runtime {
+        AiModelRuntime::LmStudio => "ai.lmstudio",
+        AiModelRuntime::Mlx => "ai.mlx",
+        AiModelRuntime::ComfyUi => "ai.comfyui",
+        AiModelRuntime::Ollama => "ai.ollama",
+        AiModelRuntime::HuggingFace => "ai.huggingface",
+    };
+
+    for path in weight_files {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let Some((size_bytes, mtime)) = regular_file_meta(&path) else {
+            continue;
+        };
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        let model_name = rel.to_string_lossy().replace('\\', "/");
+        let quant = extract_quant_hint(&model_name);
+
+        let entry = AiModelEntry {
+            id: make_item_id(runtime_prefix, &path.to_string_lossy()),
+            runtime,
+            model_name,
+            quant,
+            size_bytes,
+            last_used: mtime.map(DateTime::<Utc>::from),
+            path: path.clone(),
+            blob_paths: vec![path.clone()],
+            sha256: None,
+            is_orphan: false,
+        };
+
+        if size_bytes > 0 {
+            dedup_candidates.push(DedupCandidate {
+                entry: entry.clone(),
+                inode_key: file_inode_key(&path),
+                file_path: path,
+            });
+        }
+        models.push(entry);
+    }
+}
+
+fn compute_duplicate_clusters(
+    candidates: Vec<DedupCandidate>,
+    cancel: &CancellationToken,
+) -> (Vec<AiModelDuplicateCluster>, HashMap<PathBuf, String>) {
+    let mut by_size: BTreeMap<u64, Vec<DedupCandidate>> = BTreeMap::new();
+    let mut seen_candidate_keys = HashSet::new();
+
+    for cand in candidates {
+        if cand.entry.size_bytes == 0 {
+            continue;
+        }
+        // Keep one candidate per (runtime, file_path) so we don't duplicate within the same path.
+        if !seen_candidate_keys.insert((cand.entry.runtime, cand.file_path.clone())) {
+            continue;
+        }
+        by_size.entry(cand.entry.size_bytes).or_default().push(cand);
+    }
+
+    let mut clusters = Vec::new();
+    let mut hash_by_path: HashMap<PathBuf, String> = HashMap::new();
+
+    for (size_bytes, bucket) in by_size {
+        if cancel.is_cancelled() {
+            return (Vec::new(), HashMap::new());
+        }
+        if bucket.len() < 2 || !has_multiple_physical_copies(&bucket) {
+            continue;
+        }
+
+        let mut by_prefilter: BTreeMap<String, Vec<DedupCandidate>> = BTreeMap::new();
+        for cand in bucket {
+            if cancel.is_cancelled() {
+                return (Vec::new(), HashMap::new());
+            }
+            if let Some(fp) = prefilter_fingerprint(&cand.file_path, size_bytes) {
+                by_prefilter.entry(fp).or_default().push(cand);
+            }
+        }
+
+        for (_fp, pre_group) in by_prefilter {
+            if pre_group.len() < 2 || !has_multiple_physical_copies(&pre_group) {
+                continue;
+            }
+
+            let mut by_sha: BTreeMap<String, Vec<DedupCandidate>> = BTreeMap::new();
+            for mut cand in pre_group {
+                if cancel.is_cancelled() {
+                    return (Vec::new(), HashMap::new());
+                }
+                let sha = if let Some(cached) = hash_by_path.get(&cand.file_path) {
+                    Some(cached.clone())
+                } else if let Some(existing) = cand.entry.sha256.clone() {
+                    // Verify existing hash matches or compute directly if small/unknown.
+                    let computed = sha256_file_hex(&cand.file_path, u64::MAX);
+                    computed.or(Some(existing))
+                } else {
+                    sha256_file_hex(&cand.file_path, u64::MAX)
+                };
+                if let Some(digest) = sha {
+                    hash_by_path
+                        .entry(cand.file_path.clone())
+                        .or_insert_with(|| digest.clone());
+                    cand.entry.sha256 = Some(digest.clone());
+                    by_sha.entry(digest).or_default().push(cand);
+                }
+            }
+
+            for (sha256, mut group) in by_sha {
+                if group.len() < 2 || !has_multiple_physical_copies(&group) {
+                    continue;
+                }
+                group.sort_by(|a, b| a.entry.path.cmp(&b.entry.path));
+                let physical_copies = count_physical_copies(&group);
+                let reclaimable_bytes =
+                    size_bytes.saturating_mul((physical_copies as u64).saturating_sub(1));
+                let entries = group.into_iter().map(|c| c.entry).collect();
+
+                clusters.push(AiModelDuplicateCluster {
+                    sha256_or_key: sha256,
+                    size_bytes,
+                    reclaimable_bytes,
+                    entries,
+                });
+            }
+        }
+    }
+
+    clusters.sort_by(|a, b| {
+        b.reclaimable_bytes
+            .cmp(&a.reclaimable_bytes)
+            .then_with(|| a.sha256_or_key.cmp(&b.sha256_or_key))
+    });
+
+    (clusters, hash_by_path)
+}
+
+fn has_multiple_physical_copies(group: &[DedupCandidate]) -> bool {
+    count_physical_copies(group) >= 2
+}
+
+fn count_physical_copies(group: &[DedupCandidate]) -> usize {
+    let mut distinct_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut unkeyed_paths: HashSet<&Path> = HashSet::new();
+    for cand in group {
+        if let Some(ino) = cand.inode_key {
+            distinct_inodes.insert(ino);
+        } else {
+            unkeyed_paths.insert(&cand.file_path);
+        }
+    }
+    distinct_inodes.len().saturating_add(unkeyed_paths.len())
+}
+
+fn prefilter_fingerprint(path: &Path, size_bytes: u64) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut sample = Vec::with_capacity(PREFILTER_CHUNK_BYTES * 2);
+
+    let head_len = (size_bytes as usize).min(PREFILTER_CHUNK_BYTES);
+    let mut head = vec![0u8; head_len];
+    file.read_exact(&mut head).ok()?;
+    sample.extend_from_slice(&head);
+
+    if size_bytes > PREFILTER_CHUNK_BYTES as u64 {
+        let tail_start = size_bytes.saturating_sub(PREFILTER_CHUNK_BYTES as u64);
+        let tail_len = (size_bytes - tail_start) as usize;
+        file.seek(SeekFrom::Start(tail_start)).ok()?;
+        let mut tail = vec![0u8; tail_len];
+        file.read_exact(&mut tail).ok()?;
+        sample.extend_from_slice(&tail);
+    }
+
+    Some(sha256_hex(&sample))
+}
+
+fn file_inode_key(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.is_file())
+            .map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn regular_file_meta(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    Some((meta.len(), meta.modified().ok()))
+}
+
+fn max_system_time(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<SystemTime> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// Returns `true` if `filename` has a recognized local LLM/diffusion weight extension.
+pub fn is_weight_filename(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    lower.ends_with(".gguf")
+        || lower.ends_with(".safetensors")
+        || lower.ends_with(".bin")
+        || lower.ends_with(".ckpt")
+}
+
+/// Extracts a normalized quantization token (such as `q4_k_m`, `q8_0`, `fp16`) from a model
+/// tag, filename, or path string.
+pub fn extract_quant_hint(raw: &str) -> Option<String> {
+    const QUANT_TOKENS: &[&str] = &[
+        "iq2_xxs", "iq3_xxs", "iq1_s", "iq1_m", "iq2_xs", "iq2_s", "iq2_m", "iq3_xs", "iq3_s",
+        "iq3_m", "iq4_nl", "iq4_xs", "q2_k_l", "q2_k", "q3_k_s", "q3_k_m", "q3_k_l", "q4_k_s",
+        "q4_k_m", "q4_k_l", "q4_k", "q5_k_s", "q5_k_m", "q5_k_l", "q5_k", "q6_k", "q4_0", "q4_1",
+        "q5_0", "q5_1", "q8_0", "q8_1", "mxfp4", "bf16", "fp16", "f16", "fp32", "f32", "fp8",
+        "int4", "int8", "4bit", "8bit",
+    ];
+
+    let lower = raw.to_ascii_lowercase().replace('-', "_");
+    for token in QUANT_TOKENS {
+        if contains_token(&lower, token) {
+            return Some((*token).to_string());
+        }
+    }
+    None
+}
+
+fn contains_token(haystack: &str, token: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + token.len();
+        let before_ok = idx == 0 || !haystack[..idx].ends_with(|c: char| c.is_ascii_alphanumeric());
+        let after_ok = end == haystack.len()
+            || !haystack[end..].starts_with(|c: char| c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}

@@ -1765,6 +1765,17 @@ pub(crate) fn run_bounded_cli_command(
     error_path: Option<&Path>,
     cancel: &CancellationToken,
 ) -> Result<String, BroomieError> {
+    run_bounded_cli_command_with_stdin(program, args, None, timeout, error_path, cancel)
+}
+
+pub(crate) fn run_bounded_cli_command_with_stdin(
+    program: &str,
+    args: &[String],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    error_path: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Result<String, BroomieError> {
     if cancel.is_cancelled() {
         return Err(BroomieError::Cancelled);
     }
@@ -1794,7 +1805,11 @@ pub(crate) fn run_bounded_cli_command(
 
     let mut cmd = Command::new(program);
     cmd.args(args)
-        .stdin(Stdio::null())
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
@@ -1804,6 +1819,16 @@ pub(crate) fn run_bounded_cli_command(
     }
 
     let mut child = cmd.spawn().map_err(io_err)?;
+    if let (Some(bytes), Some(mut stdin_pipe)) = (stdin_bytes, child.stdin.take()) {
+        let payload = bytes.to_vec();
+        std::thread::spawn(move || {
+            if let Err(err) = stdin_pipe.write_all(&payload) {
+                tracing::debug!(%err, "failed writing child stdin");
+            } else if let Err(err) = stdin_pipe.flush() {
+                tracing::debug!(%err, "failed flushing child stdin");
+            }
+        });
+    }
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let started = Instant::now();
@@ -2587,12 +2612,11 @@ mod tests {
         // Attempt elevated FileDelete against symlink escaping allowed_root.
         let outside_file = tmp.path().join("outside.txt");
         std::fs::write(&outside_file, b"keep-me").expect("write outside");
-        let escape_link = cache_dir.join("escape_link");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside_file, &escape_link).expect("symlink");
 
         #[cfg(unix)]
         {
+            let escape_link = cache_dir.join("escape_link");
+            std::os::unix::fs::symlink(&outside_file, &escape_link).expect("symlink");
             let escape_item = CleanItem {
                 id: "elev.escape".to_string(),
                 cleaner_id: "test".to_string(),

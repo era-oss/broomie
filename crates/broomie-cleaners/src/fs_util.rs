@@ -139,6 +139,113 @@ pub fn measure_path(path: &Path, cancel: &CancellationToken) -> Result<(u64, u64
     Ok((total_bytes, file_count))
 }
 
+/// Hardlink-aware size measurement summary: `(apparent_bytes, dedup_bytes, unique_file_count)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct HardlinkPathStats {
+    pub apparent_bytes: u64,
+    pub dedup_bytes: u64,
+    pub file_count: u64,
+}
+
+/// Measures `(apparent_bytes, dedup_bytes, unique_file_count)` in a single traversal,
+/// deduplicating hardlinked regular files by `(st_dev, st_ino)` on Unix.
+pub(crate) fn measure_path_hardlink_stats(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<HardlinkPathStats, CleanerError> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(HardlinkPathStats::default());
+    };
+
+    if meta.file_type().is_symlink() {
+        return Ok(HardlinkPathStats::default());
+    }
+
+    if !meta.is_dir() {
+        let len = meta.len();
+        return Ok(HardlinkPathStats {
+            apparent_bytes: len,
+            dedup_bytes: len,
+            file_count: 1,
+        });
+    }
+
+    let mut stats = HardlinkPathStats::default();
+    #[cfg(unix)]
+    let mut seen_inodes: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+
+    for entry_res in serial_walk_dir(path) {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                if err.is_busy() {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "jwalk busy timeout during hardlink-aware directory measurement"
+                    );
+                    return Err(CleanerError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        err.to_string(),
+                    )));
+                }
+                tracing::debug!(
+                    path = %path.display(),
+                    error = %err,
+                    "skipping unreadable entry during measure_path_dedup_inodes"
+                );
+                continue;
+            }
+        };
+        let ft = entry.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_file() {
+            let Ok(m) = entry.metadata() else {
+                continue;
+            };
+            let len = m.len();
+            stats.apparent_bytes = stats.apparent_bytes.saturating_add(len);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if m.nlink() > 1 && !seen_inodes.insert((m.dev(), m.ino())) {
+                    continue;
+                }
+            }
+
+            stats.file_count += 1;
+            stats.dedup_bytes = stats.dedup_bytes.saturating_add(len);
+        }
+    }
+
+    Ok(stats)
+}
+
+/// Measures `(deduplicated_bytes, unique_file_count)` for `path`, deduplicating Unix hardlinks
+/// by `(st_dev, st_ino)` so content-addressable stores (`pnpm`, `uv`, Nix) are not over-counted.
+///
+/// Symlinks are never followed. On non-Unix platforms this falls back to [`measure_path`].
+pub fn measure_path_dedup_inodes(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<(u64, u64), CleanerError> {
+    #[cfg(unix)]
+    {
+        let stats = measure_path_hardlink_stats(path, cancel)?;
+        Ok((stats.dedup_bytes, stats.file_count))
+    }
+    #[cfg(not(unix))]
+    {
+        measure_path(path, cancel)
+    }
+}
+
 fn is_allowed_step_non_symlink(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -398,17 +505,14 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 

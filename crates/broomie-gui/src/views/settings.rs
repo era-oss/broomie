@@ -837,6 +837,83 @@ pub fn render<S: GuiHost>(
         daemon_ctrl_col,
     );
 
+    let vt_configured = draft
+        .virustotal_api_key
+        .as_deref()
+        .is_some_and(|val| !val.trim().is_empty());
+    let vt_status_badge = if vt_configured {
+        status_pill(
+            theme,
+            "Configured (••••••••)",
+            k.c.success.fg,
+            k.c.success.bg,
+            k.c.success.border,
+        )
+        .key("settings-vt-status-pill")
+    } else {
+        neutral_badge(theme, "Not configured (Opt-In)").key("settings-vt-status-pill")
+    };
+    let security_card = section_card(
+        theme,
+        "settings-virustotal",
+        "VirusTotal API Key (Opt-In)",
+        Some(tr(lang, "persistence.vt_lookup").to_string()),
+        None,
+        Some(&glyphs::LOCK),
+        vec![vt_status_badge],
+        col()
+            .gap(8.0)
+            .child(
+                text("Optional VirusTotal v3 API key used only when you explicitly click SHA-256 lookup in Persistence Audit. Raw keys are masked and never written to logs or diagnostics.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&state.widgets.vt_api_key_edit)
+                            .placeholder("•••••••• (enter new API key)")
+                            .secure()
+                            .width(None)
+                            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.vt_api_key_edit)
+                            .on_submit(move |s: &mut S, tx: &mut Tx| {
+                                let val = s.gui().widgets.vt_api_key_edit.text.clone();
+                                s.gui_mut().widgets.clear_vt_api_key();
+                                dispatch(s, tx, GuiAction::SetVirusTotalApiKey(val));
+                            })
+                            .build(k)
+                            .key("settings-vt-api-key-input"),
+                    )
+                    .child(
+                        Button::new(tr(lang, "settings.add_item"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                let val = s.gui().widgets.vt_api_key_edit.text.clone();
+                                s.gui_mut().widgets.clear_vt_api_key();
+                                dispatch(s, tx, GuiAction::SetVirusTotalApiKey(val));
+                            })
+                            .build(k)
+                            .key("settings-vt-api-key-apply-btn"),
+                    )
+                    .child(
+                        Button::new(tr(lang, "settings.remove_item"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(!vt_configured)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ClearVirusTotalApiKey);
+                            })
+                            .build(k)
+                            .key("settings-vt-api-key-clear-btn"),
+                    ),
+            ),
+    );
+
     // 5. About
     let open_update_actions = vec![
         Button::new(tr(lang, "update.banner_action"))
@@ -930,5 +1007,6 @@ pub fn render<S: GuiHost>(
         .child(agents_radar_card)
         .child(daemon_tray_card)
         .child(daemon_control_card)
+        .child(security_card)
         .child(about_card)
 }

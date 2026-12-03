@@ -2,10 +2,12 @@
 //! and video (optional external `ffmpeg` CLI in `PATH` with zero GPL linking).
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(unix)]
+use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs::{File, Metadata};
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -34,6 +36,13 @@ const MAX_CONCURRENT_MEDIA_WORKERS: usize = 4;
 const MIN_FRAME_LUMA_RANGE: u8 = 12;
 const MIN_FRAME_H_GRAD_SUM: u32 = 64;
 const MIN_FRAME_V_GRAD_SUM: u32 = 63;
+const AUDIO_FP_WINDOWS: usize = 65;
+const AUDIO_FP_MIN_PAYLOAD_BYTES: u64 = 256;
+const AUDIO_FP_MAX_WINDOW_BYTES: usize = 4096;
+const MIN_AUDIO_ACTIVITY_RANGE: f64 = 4.0;
+const MIN_AUDIO_GRAD_SUM: f64 = 20.0;
+const MIN_AUDIO_PEAK_ACTIVITY: f64 = 25.0;
+const MIN_AUDIO_NONZERO_RATIO: f64 = 0.15;
 
 /// Media category for perceptual deduplication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -450,7 +459,7 @@ pub fn find_media_duplicates(
         max_hamming_distance,
         cancel,
     )?);
-    groups.extend(cluster_audio_items(audios, cancel)?);
+    groups.extend(cluster_audio_items(audios, max_hamming_distance, cancel)?);
     groups.extend(cluster_dhash_items(
         videos,
         MediaKind::Video,
@@ -477,6 +486,7 @@ struct DecodedAudioMetadata {
     bitrate: Option<u32>,
     duration_ms: Option<u64>,
     is_lossless: bool,
+    dhash: Option<u64>,
 }
 
 fn process_candidate(
@@ -565,7 +575,7 @@ fn process_candidate(
                     mtime_secs: cand.mtime_secs,
                     size_bytes: cand.size_bytes,
                     kind: MediaKind::Audio,
-                    dhash: None,
+                    dhash: meta.dhash,
                     audio_key: meta.audio_key.clone(),
                     width: None,
                     height: None,
@@ -583,7 +593,7 @@ fn process_candidate(
                         bitrate: meta.bitrate,
                         duration_ms: meta.duration_ms,
                         is_lossless: meta.is_lossless,
-                        dhash: None,
+                        dhash: meta.dhash,
                         audio_key: meta.audio_key,
                         is_recommended_keep: false,
                     },
@@ -762,12 +772,305 @@ fn decode_audio_metadata(path: &Path, default_is_lossless: bool) -> Option<Decod
         None
     };
 
+    let dhash = compute_audio_fingerprint(path);
+
     Some(DecodedAudioMetadata {
         audio_key,
         bitrate,
         duration_ms,
         is_lossless,
+        dhash,
     })
+}
+
+/// Computes a pure-Rust deterministic 64-bit audio perceptual fingerprint from `path`
+/// by skipping ID3/container metadata headers and comparing normalized window energy &
+/// byte-flux across 65 evenly spaced payload windows.
+#[must_use]
+pub fn compute_audio_fingerprint(path: &Path) -> Option<u64> {
+    if broomie_platform::is_cloud_placeholder(path) {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    compute_audio_fingerprint_from_reader(&mut file, len)
+}
+
+/// Computes a 64-bit audio perceptual fingerprint from an in-memory audio byte buffer,
+/// skipping ID3v1/ID3v2/APE/RIFF/AIFF/MP4/FLAC/OGG metadata headers.
+#[must_use]
+pub fn compute_audio_fingerprint_from_bytes(data: &[u8]) -> Option<u64> {
+    let len = u64::try_from(data.len()).ok()?;
+    let mut cursor = Cursor::new(data);
+    compute_audio_fingerprint_from_reader(&mut cursor, len)
+}
+
+fn compute_audio_fingerprint_from_reader<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+) -> Option<u64> {
+    let (payload_start, payload_end) = locate_audio_payload_range(reader, file_len);
+    let payload_len = payload_end.checked_sub(payload_start)?;
+    if payload_len < AUDIO_FP_MIN_PAYLOAD_BYTES {
+        return None;
+    }
+
+    let win_len =
+        (payload_len / AUDIO_FP_WINDOWS as u64).clamp(4, AUDIO_FP_MAX_WINDOW_BYTES as u64) as usize;
+    let span = payload_len.saturating_sub(win_len as u64);
+    let mut buf = vec![0u8; win_len];
+    let mut activity = [0.0_f64; AUDIO_FP_WINDOWS];
+    let mut min_act = f64::INFINITY;
+    let mut max_act = f64::NEG_INFINITY;
+    let mut nonzero_bytes = 0usize;
+    let mut total_sampled_bytes = 0usize;
+
+    for (w, act_slot) in activity.iter_mut().enumerate() {
+        let offset = payload_start + (w as u64 * span) / (AUDIO_FP_WINDOWS as u64 - 1);
+        reader.seek(SeekFrom::Start(offset)).ok()?;
+        reader.read_exact(&mut buf).ok()?;
+        nonzero_bytes += buf.iter().filter(|&&b| b != 0).count();
+        total_sampled_bytes += buf.len();
+        let act = window_audio_activity(&buf);
+        *act_slot = act;
+        min_act = min_act.min(act);
+        max_act = max_act.max(act);
+    }
+
+    let nonzero_ratio = (nonzero_bytes as f64) / (total_sampled_bytes.max(1) as f64);
+    if nonzero_ratio < MIN_AUDIO_NONZERO_RATIO
+        || max_act < MIN_AUDIO_PEAK_ACTIVITY
+        || (max_act - min_act) < MIN_AUDIO_ACTIVITY_RANGE
+    {
+        return None;
+    }
+
+    let mut grad_sum = 0.0_f64;
+    let mut hash = 0u64;
+    for w in 0..(AUDIO_FP_WINDOWS - 1) {
+        grad_sum += (activity[w] - activity[w + 1]).abs();
+        if activity[w] > activity[w + 1] {
+            hash |= 1u64 << w;
+        }
+    }
+
+    if grad_sum < MIN_AUDIO_GRAD_SUM || hash == 0 || hash == u64::MAX {
+        return None;
+    }
+    Some(hash)
+}
+
+fn window_audio_activity(buf: &[u8]) -> f64 {
+    if buf.len() < 2 {
+        return 0.0;
+    }
+    let sum: f64 = buf.iter().map(|&b| f64::from(b)).sum();
+    let mean = sum / (buf.len() as f64);
+    let mad: f64 = buf
+        .iter()
+        .map(|&b| (f64::from(b) - mean).abs())
+        .sum::<f64>()
+        / (buf.len() as f64);
+    let flux: f64 = buf
+        .windows(2)
+        .map(|w| f64::from(w[0].abs_diff(w[1])))
+        .sum::<f64>()
+        / ((buf.len() - 1) as f64);
+    mad * 1.5 + flux
+}
+
+fn locate_audio_payload_range<R: Read + Seek>(reader: &mut R, file_len: u64) -> (u64, u64) {
+    let mut start = 0u64;
+    let mut end = file_len;
+
+    // Strip trailing ID3v1 tag (`TAG` + 125 bytes).
+    if end >= 128 && reader.seek(SeekFrom::Start(end - 128)).is_ok() {
+        let mut tag = [0u8; 3];
+        if reader.read_exact(&mut tag).is_ok() && &tag == b"TAG" {
+            end -= 128;
+        }
+    }
+
+    // Strip trailing APEv2 footer (`APETAGEX` 32 bytes).
+    if end.saturating_sub(start) >= 32 && reader.seek(SeekFrom::Start(end - 32)).is_ok() {
+        let mut ape = [0u8; 32];
+        if reader.read_exact(&mut ape).is_ok() && &ape[..8] == b"APETAGEX" {
+            let tag_size = u64::from(u32::from_le_bytes([ape[12], ape[13], ape[14], ape[15]]));
+            let flags = u32::from_le_bytes([ape[20], ape[21], ape[22], ape[23]]);
+            let has_header = (flags & 0x8000_0000) != 0;
+            let total_ape = tag_size.saturating_add(if has_header { 32 } else { 0 });
+            if tag_size >= 32 && total_ape < end.saturating_sub(start) {
+                end -= total_ape;
+            }
+        }
+    }
+
+    // Strip leading ID3v2 header.
+    if end.saturating_sub(start) >= 10 && reader.seek(SeekFrom::Start(start)).is_ok() {
+        let mut id3 = [0u8; 10];
+        if reader.read_exact(&mut id3).is_ok() && &id3[..3] == b"ID3" {
+            let syncsafe = (u64::from(id3[6] & 0x7F) << 21)
+                | (u64::from(id3[7] & 0x7F) << 14)
+                | (u64::from(id3[8] & 0x7F) << 7)
+                | u64::from(id3[9] & 0x7F);
+            let footer = if (id3[5] & 0x10) != 0 { 10 } else { 0 };
+            let total = 10 + syncsafe + footer;
+            if start + total < end {
+                start += total;
+            }
+        }
+    }
+
+    // Inspect container magic at `start` to isolate raw audio payload chunks.
+    if end.saturating_sub(start) >= 12 && reader.seek(SeekFrom::Start(start)).is_ok() {
+        let mut head = [0u8; 12];
+        if reader.read_exact(&mut head).is_ok() {
+            if &head[..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+                if let Some(range) =
+                    find_iff_chunk_payload(reader, start + 12, end, *b"data", true, 0)
+                {
+                    return range;
+                }
+            } else if &head[..4] == b"FORM" && (&head[8..12] == b"AIFF" || &head[8..12] == b"AIFC")
+            {
+                if let Some(range) =
+                    find_iff_chunk_payload(reader, start + 12, end, *b"SSND", false, 8)
+                {
+                    return range;
+                }
+            } else if &head[4..8] == b"ftyp" {
+                if let Some(range) = find_mp4_mdat_payload(reader, start, end) {
+                    return range;
+                }
+            } else if &head[..4] == b"fLaC" {
+                if let Some(audio_start) = skip_flac_metadata_blocks(reader, start + 4, end) {
+                    return (audio_start, end);
+                }
+            } else if &head[..4] == b"OggS"
+                && let Some(audio_start) = skip_ogg_header_pages(reader, start, end, 2)
+            {
+                return (audio_start, end);
+            }
+        }
+    }
+
+    (start, end)
+}
+
+fn find_iff_chunk_payload<R: Read + Seek>(
+    reader: &mut R,
+    mut pos: u64,
+    end: u64,
+    target: [u8; 4],
+    little_endian: bool,
+    extra_skip: u64,
+) -> Option<(u64, u64)> {
+    for _ in 0..128 {
+        if pos.saturating_add(8) > end {
+            break;
+        }
+        reader.seek(SeekFrom::Start(pos)).ok()?;
+        let mut hdr = [0u8; 8];
+        reader.read_exact(&mut hdr).ok()?;
+        let size = if little_endian {
+            u64::from(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]))
+        } else {
+            u64::from(u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]))
+        };
+        let payload_start = pos + 8 + extra_skip;
+        let chunk_end = (pos + 8 + size).min(end);
+        if hdr[..4] == target && chunk_end > payload_start {
+            return Some((payload_start, chunk_end));
+        }
+        let padded = size.saturating_add(size & 1);
+        pos = pos.saturating_add(8).saturating_add(padded);
+    }
+    None
+}
+
+fn find_mp4_mdat_payload<R: Read + Seek>(
+    reader: &mut R,
+    mut pos: u64,
+    end: u64,
+) -> Option<(u64, u64)> {
+    for _ in 0..128 {
+        if pos.saturating_add(8) > end {
+            break;
+        }
+        reader.seek(SeekFrom::Start(pos)).ok()?;
+        let mut hdr = [0u8; 8];
+        reader.read_exact(&mut hdr).ok()?;
+        let size32 = u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
+        let (hdr_len, box_size) = if size32 == 1 {
+            let mut ext = [0u8; 8];
+            reader.read_exact(&mut ext).ok()?;
+            (16u64, u64::from_be_bytes(ext))
+        } else if size32 == 0 {
+            (8u64, end.saturating_sub(pos))
+        } else {
+            (8u64, size32)
+        };
+        if box_size < hdr_len {
+            break;
+        }
+        let payload_start = pos.saturating_add(hdr_len);
+        let box_end = pos.saturating_add(box_size).min(end);
+        if &hdr[4..8] == b"mdat" && box_end > payload_start {
+            return Some((payload_start, box_end));
+        }
+        pos = box_end;
+    }
+    None
+}
+
+fn skip_flac_metadata_blocks<R: Read + Seek>(
+    reader: &mut R,
+    mut pos: u64,
+    end: u64,
+) -> Option<u64> {
+    for _ in 0..64 {
+        if pos.saturating_add(4) > end {
+            return None;
+        }
+        reader.seek(SeekFrom::Start(pos)).ok()?;
+        let mut hdr = [0u8; 4];
+        reader.read_exact(&mut hdr).ok()?;
+        let is_last = (hdr[0] & 0x80) != 0;
+        let len = u64::from(u32::from_be_bytes([0, hdr[1], hdr[2], hdr[3]]));
+        pos = pos.saturating_add(4).saturating_add(len);
+        if is_last {
+            return (pos < end).then_some(pos);
+        }
+    }
+    None
+}
+
+fn skip_ogg_header_pages<R: Read + Seek>(
+    reader: &mut R,
+    mut pos: u64,
+    end: u64,
+    pages: usize,
+) -> Option<u64> {
+    for _ in 0..pages {
+        if pos.saturating_add(27) > end {
+            return None;
+        }
+        reader.seek(SeekFrom::Start(pos)).ok()?;
+        let mut hdr = [0u8; 27];
+        reader.read_exact(&mut hdr).ok()?;
+        if &hdr[..4] != b"OggS" {
+            return None;
+        }
+        let n_seg = usize::from(hdr[26]);
+        let mut seg_table = vec![0u8; n_seg];
+        reader.read_exact(&mut seg_table).ok()?;
+        let body_len: u64 = seg_table.iter().map(|&b| u64::from(b)).sum();
+        pos = pos
+            .saturating_add(27)
+            .saturating_add(n_seg as u64)
+            .saturating_add(body_len);
+    }
+    (pos < end).then_some(pos)
 }
 
 fn run_command_bounded(
@@ -1201,14 +1504,18 @@ fn finalize_dhash_group(
 
 fn cluster_audio_items(
     items: Vec<MediaItem>,
+    max_hamming_distance: u32,
     cancel: &CancellationToken,
 ) -> Result<Vec<MediaDuplicateGroup>, AnalyzerError> {
     let mut by_key: BTreeMap<String, Vec<MediaItem>> = BTreeMap::new();
+    let mut leftovers: Vec<MediaItem> = Vec::new();
     for item in items {
         if item.duration_ms.is_some()
             && let Some(ref key) = item.audio_key
         {
             by_key.entry(key.clone()).or_default().push(item);
+        } else {
+            leftovers.push(item);
         }
     }
 
@@ -1218,6 +1525,7 @@ fn cluster_audio_items(
             return Err(AnalyzerError::Cancelled);
         }
         if bucket.len() < 2 {
+            leftovers.append(&mut bucket);
             continue;
         }
 
@@ -1278,6 +1586,135 @@ fn cluster_audio_items(
                 kind: MediaKind::Audio,
                 group_key: format!("audio:{key}"),
                 max_hamming_distance: 0,
+                items: members,
+                wasted_bytes,
+            });
+        }
+
+        leftovers.append(&mut bucket);
+    }
+
+    // Perceptual audio fingerprint fallback for stripped-tag or re-tagged tracks.
+    let fp_items: Vec<MediaItem> = leftovers
+        .into_iter()
+        .filter(|i| i.dhash.is_some())
+        .collect();
+    if fp_items.len() >= 2 {
+        let n = fp_items.len();
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for i in 0..n {
+            if cancel.is_cancelled() {
+                return Err(AnalyzerError::Cancelled);
+            }
+            let Some(ha) = fp_items[i].dhash else {
+                continue;
+            };
+            for j in (i + 1)..n {
+                let Some(hb) = fp_items[j].dhash else {
+                    continue;
+                };
+                if hamming_distance(ha, hb) > max_hamming_distance {
+                    continue;
+                }
+                if let (Some(da), Some(db)) = (fp_items[i].duration_ms, fp_items[j].duration_ms)
+                    && da.abs_diff(db) > AUDIO_DURATION_TOLERANCE_MS
+                {
+                    continue;
+                }
+                adj[i].push(j);
+                adj[j].push(i);
+            }
+        }
+
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| {
+            adj[b]
+                .len()
+                .cmp(&adj[a].len())
+                .then_with(|| fp_items[a].path.cmp(&fp_items[b].path))
+        });
+
+        let mut assigned = vec![false; n];
+        let mut slots: Vec<Option<MediaItem>> = fp_items.into_iter().map(Some).collect();
+
+        for seed in order {
+            if cancel.is_cancelled() {
+                return Err(AnalyzerError::Cancelled);
+            }
+            if assigned[seed] || adj[seed].is_empty() {
+                continue;
+            }
+            assigned[seed] = true;
+            let mut cluster = vec![seed];
+            let mut neighbors: Vec<usize> = adj[seed]
+                .iter()
+                .copied()
+                .filter(|&v| !assigned[v])
+                .collect();
+            let seed_hash = slots[seed].as_ref().and_then(|m| m.dhash).unwrap_or(0);
+            neighbors.sort_by(|&a, &b| {
+                let ha = slots[a].as_ref().and_then(|m| m.dhash).unwrap_or(0);
+                let hb = slots[b].as_ref().and_then(|m| m.dhash).unwrap_or(0);
+                hamming_distance(seed_hash, ha).cmp(&hamming_distance(seed_hash, hb))
+            });
+
+            for cand in neighbors {
+                let cand_hash = slots[cand].as_ref().and_then(|m| m.dhash).unwrap_or(0);
+                let cand_dur = slots[cand].as_ref().and_then(|m| m.duration_ms);
+                let all_compatible = cluster.iter().all(|&m| {
+                    let Some(m_item) = slots[m].as_ref() else {
+                        return false;
+                    };
+                    let Some(m_hash) = m_item.dhash else {
+                        return false;
+                    };
+                    if hamming_distance(m_hash, cand_hash) > max_hamming_distance {
+                        return false;
+                    }
+                    if let (Some(da), Some(db)) = (m_item.duration_ms, cand_dur)
+                        && da.abs_diff(db) > AUDIO_DURATION_TOLERANCE_MS
+                    {
+                        return false;
+                    }
+                    true
+                });
+                if all_compatible {
+                    assigned[cand] = true;
+                    cluster.push(cand);
+                }
+            }
+
+            if cluster.len() < 2 {
+                continue;
+            }
+
+            let mut observed_max = 0u32;
+            for (i, &u) in cluster.iter().enumerate() {
+                let hu = slots[u].as_ref().and_then(|m| m.dhash).unwrap_or(0);
+                for &v in &cluster[(i + 1)..] {
+                    let hv = slots[v].as_ref().and_then(|m| m.dhash).unwrap_or(0);
+                    observed_max = observed_max.max(hamming_distance(hu, hv));
+                }
+            }
+
+            let mut members = Vec::with_capacity(cluster.len());
+            for idx in cluster {
+                if let Some(item) = slots[idx].take() {
+                    members.push(item);
+                }
+            }
+            rank_audio_items(&mut members);
+            if let Some(first) = members.first_mut() {
+                first.is_recommended_keep = true;
+            }
+            let wasted_bytes = members[1..]
+                .iter()
+                .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+            let rep_fp = members[0].dhash.unwrap_or(0);
+            groups.push(MediaDuplicateGroup {
+                kind: MediaKind::Audio,
+                group_key: format!("audio:fp:{rep_fp:016x}"),
+                max_hamming_distance: observed_max,
                 items: members,
                 wasted_bytes,
             });
@@ -1599,6 +2036,7 @@ mod tests {
         // None durations must NEVER match each other.
         let none_groups = cluster_audio_items(
             vec![mk_audio("n1.mp3", None), mk_audio("n2.mp3", None)],
+            6,
             &cancel,
         )
         .unwrap();
@@ -1612,6 +2050,7 @@ mod tests {
                 mk_audio("t3.mp3", Some(13_600)),
                 mk_audio("t4.mp3", Some(15_400)),
             ],
+            6,
             &cancel,
         )
         .unwrap();

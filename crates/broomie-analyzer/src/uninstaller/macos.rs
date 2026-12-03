@@ -563,10 +563,12 @@ fn run_lsbom_bounded(bom_path: &Path) -> Option<String> {
         .spawn()
         .ok()?;
 
-    let mut stdout = child.stdout.take()?;
+    let stdout = child.stdout.take()?;
     let reader_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout.take(MAX_BOM_BYTES).read_to_end(&mut buf);
+        if let Err(err) = stdout.take(MAX_BOM_BYTES).read_to_end(&mut buf) {
+            tracing::debug!(error = %err, "failed reading lsbom stdout");
+        }
         buf
     });
 
@@ -576,22 +578,32 @@ fn run_lsbom_bounded(bom_path: &Path) -> Option<String> {
             Ok(Some(_status)) => break true,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    if let Err(err) = child.kill() {
+                        tracing::debug!(error = %err, "failed killing timed-out lsbom process");
+                    }
+                    if let Err(err) = child.wait() {
+                        tracing::debug!(error = %err, "failed reaping timed-out lsbom process");
+                    }
                     break false;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                if let Err(err) = child.kill() {
+                    tracing::debug!(error = %err, "failed killing errored lsbom process");
+                }
+                if let Err(err) = child.wait() {
+                    tracing::debug!(error = %err, "failed reaping errored lsbom process");
+                }
                 break false;
             }
         }
     };
 
     if !exited {
-        let _ = reader_handle.join();
+        if reader_handle.join().is_err() {
+            tracing::debug!("lsbom reader thread panicked after cancellation");
+        }
         return None;
     }
 

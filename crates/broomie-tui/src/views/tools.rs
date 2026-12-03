@@ -1,6 +1,12 @@
-use broomie_core::analyzer::{RemnantConfidence, official_uninstaller_warning};
-use broomie_core::platform::PrivilegeLevel;
-use broomie_core::{AutoStartMode, BackendMode, OptimizationAction, OptimizationSeverity};
+use broomie_core::analyzer::{
+    PermissionCategory, PersistenceCategory, PersistenceScope, RemnantConfidence,
+    SecretFindingKind, SecretSeverity, official_uninstaller_warning,
+};
+use broomie_core::cleaners::privacy::MetadataFormat;
+use broomie_core::platform::{PrivilegeLevel, TrustStatus};
+use broomie_core::{
+    AutoStartMode, BackendMode, Language, OptimizationAction, OptimizationSeverity,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -41,20 +47,47 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     } else {
         tr(state.language, "tools.sub_optimize").to_string()
     };
+    let (lbl_persist, lbl_secrets, lbl_privacy) = match state.language {
+        Language::En => ("Persistence", "Secrets", "Privacy"),
+        Language::Vi => ("Tiến trình nền", "Bí mật", "Riêng tư"),
+    };
     let sub_labels = [
         tr(state.language, "tools.sub_apps"),
         tr(state.language, "tools.sub_startup"),
         opt_label.as_str(),
+        lbl_persist,
+        lbl_secrets,
+        lbl_privacy,
         tr(state.language, "tools.sub_settings"),
     ];
     let active_idx = match state.tools_subview {
         ToolsSubView::Apps => 0,
         ToolsSubView::Startup => 1,
         ToolsSubView::Optimize => 2,
-        ToolsSubView::Settings => 3,
+        ToolsSubView::Persistence => 3,
+        ToolsSubView::Secrets => 4,
+        ToolsSubView::Privacy => 5,
+        ToolsSubView::Settings => 6,
     };
 
-    let right_badge = if state.config_dirty {
+    let right_badge = if state.tools_subview == ToolsSubView::Persistence {
+        let on_off = if state.persistence_hide_verified_os {
+            "ON"
+        } else {
+            "OFF"
+        };
+        Some(Span::styled(
+            format!(
+                " [v] {}: {on_off} ",
+                tr(state.language, "persistence.hide_verified_os")
+            ),
+            if state.persistence_hide_verified_os {
+                palette.pill_success_style()
+            } else {
+                palette.pill_secondary_style()
+            },
+        ))
+    } else if state.config_dirty {
         Some(Span::styled(
             format!(" {} ", tr(state.language, "tools.unsaved_short")),
             palette.pill_warning_style(),
@@ -79,6 +112,9 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         ToolsSubView::Apps => render_apps_and_remnants(frame, rows[1], state),
         ToolsSubView::Startup => render_startup(frame, rows[1], state),
         ToolsSubView::Optimize => render_optimize(frame, rows[1], state),
+        ToolsSubView::Persistence => render_persistence(frame, rows[1], state),
+        ToolsSubView::Secrets => render_secrets(frame, rows[1], state),
+        ToolsSubView::Privacy => render_privacy(frame, rows[1], state),
         ToolsSubView::Settings => render_settings(frame, rows[1], state),
     }
 }
@@ -1557,6 +1593,808 @@ fn render_optimize_inspector(
             lines.push(Line::from(Span::styled(
                 tr(state.language, "opt.advisory_note"),
                 Style::default().fg(palette.info),
+            )));
+        }
+    }
+
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn format_trust_status(status: TrustStatus, lang: Language) -> &'static str {
+    match status {
+        TrustStatus::VerifiedOs => tr(lang, "persistence.verified_os"),
+        TrustStatus::VerifiedThirdParty => tr(lang, "persistence.verified_3p"),
+        TrustStatus::Unsigned => tr(lang, "persistence.unsigned"),
+        TrustStatus::InvalidSignature => tr(lang, "persistence.invalid_sig"),
+        TrustStatus::MissingBinary => tr(lang, "persistence.missing"),
+        TrustStatus::Unknown => "Unknown",
+    }
+}
+
+fn format_persistence_category(cat: PersistenceCategory) -> &'static str {
+    match cat {
+        PersistenceCategory::LoginItem => "Login Item",
+        PersistenceCategory::LaunchAgent => "LaunchAgent",
+        PersistenceCategory::LaunchDaemon => "LaunchDaemon",
+        PersistenceCategory::SystemExtension => "System Extension",
+        PersistenceCategory::BackgroundTaskBtm => "Background Task",
+        PersistenceCategory::WindowsRunKey => "Run Key",
+        PersistenceCategory::WindowsScheduledTask => "Scheduled Task",
+        PersistenceCategory::WindowsService => "Windows Service",
+        PersistenceCategory::WindowsShellContextMenu => "Shell Context Menu",
+        PersistenceCategory::SystemdUserUnit => "systemd --user",
+        PersistenceCategory::SystemdSystemUnit => "systemd",
+        PersistenceCategory::SystemdTimer => "systemd timer",
+        PersistenceCategory::XdgAutostart => "XDG Autostart",
+        PersistenceCategory::CronJob => "Cron Job",
+    }
+}
+
+fn format_persistence_scope(scope: PersistenceScope) -> &'static str {
+    match scope {
+        PersistenceScope::User => "User",
+        PersistenceScope::System => "System",
+    }
+}
+
+fn render_persistence(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let show_split = state.last_layout_tier.shows_inspector();
+    if !show_split {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_persistence_inspector(frame, area, state, true);
+        } else {
+            render_persistence_master(frame, area, state);
+        }
+        return;
+    }
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+        .split(area);
+
+    render_persistence_master(frame, cols[0], state);
+    render_persistence_inspector(frame, cols[1], state, false);
+}
+
+fn render_persistence_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let entries = state.filtered_persistence_entries();
+    let row_count = entries.len();
+    let rows: Vec<Row<'_>> = entries
+        .iter()
+        .map(|entry| {
+            let trust_lbl = format_trust_status(entry.trust.status, state.language);
+            let trust_style = match entry.trust.status {
+                TrustStatus::VerifiedOs | TrustStatus::VerifiedThirdParty => {
+                    Style::default().fg(palette.success)
+                }
+                TrustStatus::Unsigned => Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+                TrustStatus::InvalidSignature | TrustStatus::MissingBinary => Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+                TrustStatus::Unknown => palette.muted_style(),
+            };
+            Row::new(vec![
+                Cell::from(Span::styled(trust_lbl, trust_style)),
+                Cell::from(format_persistence_scope(entry.scope)),
+                Cell::from(entry.name.clone()),
+                Cell::from(format_persistence_category(entry.category)),
+            ])
+        })
+        .collect();
+    drop(entries);
+
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(
+                " {} ({row_count}) ",
+                tr(state.language, "persistence.title")
+            ),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let Some(report) = &state.persistence_audit else {
+        state.list_body_area = Rect::default();
+        state.tools_persistence_table_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "cleaner.no_scan"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            inner,
+        );
+        return;
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(inner);
+
+    let summary_line = Line::from(vec![Span::styled(
+        format!(
+            "{}: {}  {}: {}  {}: {}  {}: {}",
+            tr(state.language, "persistence.verified_os"),
+            report.verified_os_count,
+            tr(state.language, "persistence.verified_3p"),
+            report.verified_third_party_count,
+            tr(state.language, "persistence.unsigned"),
+            report.unsigned_count,
+            tr(state.language, "persistence.invalid_sig"),
+            report.invalid_sig_count,
+        ),
+        palette.muted_style(),
+    )]);
+    frame.render_widget(Paragraph::new(summary_line), chunks[0]);
+
+    if row_count == 0 {
+        state.list_body_area = Rect::default();
+        state.tools_persistence_table_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "tools.startup_empty"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            chunks[1],
+        );
+        return;
+    }
+
+    state.list_body_area = Rect::new(
+        chunks[1].x,
+        chunks[1].y.saturating_add(1),
+        chunks[1].width,
+        chunks[1].height.saturating_sub(1),
+    );
+    let sel = state.persistence_selected.min(row_count - 1);
+    let mut table_state = std::mem::take(&mut state.tools_persistence_table_state);
+    table_state.select(Some(sel));
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(22),
+            Constraint::Length(8),
+            Constraint::Min(14),
+            Constraint::Length(16),
+        ],
+    )
+    .header(
+        Row::new(vec![
+            tr(state.language, "tools.col_state"),
+            "Scope",
+            tr(state.language, "tools.col_service"),
+            tr(state.language, "tools.col_source"),
+        ])
+        .style(palette.title_style()),
+    )
+    .row_highlight_style(palette.highlight_style())
+    .highlight_symbol("▶ ");
+    frame.render_stateful_widget(table, chunks[1], &mut table_state);
+    state.tools_persistence_table_state = table_state;
+}
+
+fn render_persistence_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(state.language, "persistence.title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    let entries = state.filtered_persistence_entries();
+    let Some(entry) = entries
+        .get(
+            state
+                .persistence_selected
+                .min(entries.len().saturating_sub(1)),
+        )
+        .copied()
+    else {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "cleaner.no_selection"),
+            palette.muted_style(),
+        )));
+        let max_scroll =
+            render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+        state.inspector_max_scroll = Some(max_scroll);
+        return;
+    };
+
+    lines.push(Line::from(Span::styled(
+        entry.name.clone(),
+        palette.title_style(),
+    )));
+    lines.push(Line::from(format!(
+        "{}: {} · {} · {}",
+        tr(state.language, "tools.col_state"),
+        format_trust_status(entry.trust.status, state.language),
+        format_persistence_scope(entry.scope),
+        format_persistence_category(entry.category)
+    )));
+    if let Some(exe) = &entry.executable_path {
+        lines.push(Line::from(format!("Exe: {}", exe.display())));
+    }
+    if let Some(def) = &entry.definition_path {
+        lines.push(Line::from(format!("Unit: {}", def.display())));
+    }
+    if let Some(cmd) = &entry.command_line {
+        lines.push(Line::from(format!("Cmd: {cmd}")));
+    }
+    if let Some(pub_name) = &entry.trust.publisher {
+        lines.push(Line::from(format!("Publisher: {pub_name}")));
+    }
+    if let Some(sha) = &entry.trust.sha256 {
+        lines.push(Line::from(format!("SHA-256: {sha}")));
+    }
+    lines.push(Line::from(format!("Trust: {}", entry.trust.detail)));
+    for note in &entry.risk_notes {
+        lines.push(Line::from(Span::styled(
+            format!("• {note}"),
+            Style::default().fg(palette.warning),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("[V] {}", tr(state.language, "persistence.vt_lookup")),
+        Style::default().fg(palette.info),
+    )));
+    if let Some(vt) = &state.last_vt_verdict {
+        lines.push(Line::from(format!(
+            "VT ({}): malicious={}, suspicious={}, harmless={}, undetected={}",
+            vt.sha256.chars().take(12).collect::<String>(),
+            vt.malicious,
+            vt.suspicious,
+            vt.harmless,
+            vt.undetected
+        )));
+        lines.push(Line::from(vt.detail.clone()));
+    }
+
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn format_secret_severity(sev: SecretSeverity) -> &'static str {
+    match sev {
+        SecretSeverity::High => "HIGH",
+        SecretSeverity::Medium => "MEDIUM",
+        SecretSeverity::Low => "LOW",
+    }
+}
+
+fn format_secret_kind(kind: SecretFindingKind) -> &'static str {
+    match kind {
+        SecretFindingKind::ShellHistoryToken => "Shell History Token",
+        SecretFindingKind::WeakSshKeyPermissions => "Weak SSH Key Permissions",
+        SecretFindingKind::StaleEnvBackup => "Stale .env Backup",
+        SecretFindingKind::PlaintextCloudCredentialCache => "Plaintext Cloud Credential",
+    }
+}
+
+fn render_secrets(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let show_split = state.last_layout_tier.shows_inspector();
+    if !show_split {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_secrets_inspector(frame, area, state, true);
+        } else {
+            render_secrets_master(frame, area, state);
+        }
+        return;
+    }
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+        .split(area);
+
+    render_secrets_master(frame, cols[0], state);
+    render_secrets_inspector(frame, cols[1], state, false);
+}
+
+fn render_secrets_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let findings = state.filtered_secret_findings();
+    let row_count = findings.len();
+    let rows: Vec<Row<'_>> = findings
+        .iter()
+        .map(|f| {
+            let sev_style = match f.severity {
+                SecretSeverity::High => Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+                SecretSeverity::Medium => Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+                SecretSeverity::Low => Style::default().fg(palette.info),
+            };
+            Row::new(vec![
+                Cell::from(Span::styled(format_secret_severity(f.severity), sev_style)),
+                Cell::from(f.rule_id.clone()),
+                Cell::from(f.redacted_preview.clone()),
+                Cell::from(f.path.display().to_string()),
+            ])
+        })
+        .collect();
+    drop(findings);
+
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(
+                " {} ({row_count}) ",
+                tr(state.language, "privacy.secret_audit")
+            ),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(inner);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            tr(state.language, "privacy.secret_redacted_note"),
+            Style::default().fg(palette.info),
+        ))),
+        chunks[0],
+    );
+
+    if state.secret_hygiene.is_none() {
+        state.list_body_area = Rect::default();
+        state.tools_secrets_table_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "cleaner.no_scan"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            chunks[1],
+        );
+        return;
+    }
+    if row_count == 0 {
+        state.list_body_area = Rect::default();
+        state.tools_secrets_table_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "cleaner.no_selection"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            chunks[1],
+        );
+        return;
+    }
+
+    state.list_body_area = Rect::new(
+        chunks[1].x,
+        chunks[1].y.saturating_add(1),
+        chunks[1].width,
+        chunks[1].height.saturating_sub(1),
+    );
+    let sel = state.secret_selected.min(row_count - 1);
+    let mut table_state = std::mem::take(&mut state.tools_secrets_table_state);
+    table_state.select(Some(sel));
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(8),
+            Constraint::Length(22),
+            Constraint::Length(18),
+            Constraint::Min(16),
+        ],
+    )
+    .header(
+        Row::new(vec!["Severity", "Rule", "Redacted Preview", "Path"]).style(palette.title_style()),
+    )
+    .row_highlight_style(palette.highlight_style())
+    .highlight_symbol("▶ ");
+    frame.render_stateful_widget(table, chunks[1], &mut table_state);
+    state.tools_secrets_table_state = table_state;
+}
+
+fn render_secrets_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(state.language, "privacy.secret_audit")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        tr(state.language, "privacy.secret_redacted_note"),
+        Style::default().fg(palette.info),
+    )));
+    lines.push(Line::from(""));
+
+    let findings = state.filtered_secret_findings();
+    let Some(f) = findings
+        .get(state.secret_selected.min(findings.len().saturating_sub(1)))
+        .copied()
+    else {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "cleaner.no_selection"),
+            palette.muted_style(),
+        )));
+        let max_scroll =
+            render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+        state.inspector_max_scroll = Some(max_scroll);
+        return;
+    };
+
+    lines.push(Line::from(Span::styled(
+        format!("{} [{}]", f.rule_id, format_secret_severity(f.severity)),
+        palette.title_style(),
+    )));
+    lines.push(Line::from(format!("Kind: {}", format_secret_kind(f.kind))));
+    lines.push(Line::from(format!("Path: {}", f.path.display())));
+    if let Some(ln) = f.line_number {
+        lines.push(Line::from(format!("Line: {ln}")));
+    }
+    lines.push(Line::from(format!("Preview: {}", f.redacted_preview)));
+    lines.push(Line::from(format!("Remediation: {}", f.remediation)));
+    if f.can_fix_permissions {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("[f] {}", tr(state.language, "privacy.fix_ssh_perms")),
+            Style::default()
+                .fg(palette.success)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    if let Some(fix) = &state.last_ssh_perm_fix {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("SSH Fix ({}): {}", fix.path.display(), fix.detail),
+            Style::default().fg(palette.success),
+        )));
+    }
+
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn format_permission_category(cat: PermissionCategory) -> &'static str {
+    match cat {
+        PermissionCategory::FullDiskAccess => "Full Disk Access",
+        PermissionCategory::Camera => "Camera",
+        PermissionCategory::Microphone => "Microphone",
+        PermissionCategory::ScreenRecording => "Screen Recording",
+        PermissionCategory::Accessibility => "Accessibility",
+        PermissionCategory::Location => "Location",
+        PermissionCategory::FilesAndFolders => "Files & Folders",
+        PermissionCategory::Network => "Network",
+        PermissionCategory::Background => "Background",
+    }
+}
+
+fn format_metadata_format(fmt: MetadataFormat) -> &'static str {
+    match fmt {
+        MetadataFormat::Jpeg => "JPEG",
+        MetadataFormat::Png => "PNG",
+        MetadataFormat::WebP => "WebP",
+        MetadataFormat::Pdf => "PDF",
+        MetadataFormat::Unknown => "Unknown",
+    }
+}
+
+fn render_privacy(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let show_split = state.last_layout_tier.shows_inspector();
+    if !show_split {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_privacy_inspector(frame, area, state, true);
+        } else {
+            render_privacy_master(frame, area, state);
+        }
+        return;
+    }
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+        .split(area);
+
+    render_privacy_master(frame, cols[0], state);
+    render_privacy_inspector(frame, cols[1], state, false);
+}
+
+fn render_privacy_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let entries = state.filtered_privacy_permissions();
+    let row_count = entries.len();
+    let rows: Vec<Row<'_>> = entries
+        .iter()
+        .map(|e| {
+            let status_span = if e.granted {
+                Span::styled(
+                    "Granted",
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled("Denied", Style::default().fg(palette.success))
+            };
+            Row::new(vec![
+                Cell::from(e.app_name.clone()),
+                Cell::from(format_permission_category(e.category)),
+                Cell::from(status_span),
+                Cell::from(e.detail.clone()),
+            ])
+        })
+        .collect();
+    drop(entries);
+
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(
+                " {} ({row_count}) ",
+                tr(state.language, "privacy.permissions_audit")
+            ),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    if state.privacy_permissions.is_none() {
+        state.list_body_area = Rect::default();
+        state.tools_privacy_table_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "cleaner.no_scan"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            inner,
+        );
+        return;
+    }
+    if row_count == 0 {
+        state.list_body_area = Rect::default();
+        state.tools_privacy_table_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "cleaner.no_selection"))
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            inner,
+        );
+        return;
+    }
+
+    state.list_body_area = Rect::new(
+        inner.x,
+        inner.y.saturating_add(1),
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+    let sel = state.privacy_selected.min(row_count - 1);
+    let mut table_state = std::mem::take(&mut state.tools_privacy_table_state);
+    table_state.select(Some(sel));
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(18),
+            Constraint::Length(18),
+            Constraint::Length(9),
+            Constraint::Min(14),
+        ],
+    )
+    .header(
+        Row::new(vec![
+            tr(state.language, "tools.col_app"),
+            "Permission",
+            tr(state.language, "tools.col_state"),
+            "Detail",
+        ])
+        .style(palette.title_style()),
+    )
+    .row_highlight_style(palette.highlight_style())
+    .highlight_symbol("▶ ");
+    frame.render_stateful_widget(table, inner, &mut table_state);
+    state.tools_privacy_table_state = table_state;
+}
+
+fn render_privacy_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(state.language, "privacy.permissions_audit")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    let entries = state.filtered_privacy_permissions();
+    if let Some(e) = entries
+        .get(state.privacy_selected.min(entries.len().saturating_sub(1)))
+        .copied()
+    {
+        lines.push(Line::from(Span::styled(
+            e.app_name.clone(),
+            palette.title_style(),
+        )));
+        lines.push(Line::from(format!("App ID: {}", e.app_id)));
+        lines.push(Line::from(format!(
+            "Category: {}",
+            format_permission_category(e.category)
+        )));
+        lines.push(Line::from(format!("Source: {}", e.source)));
+        lines.push(Line::from(format!("Detail: {}", e.detail)));
+    }
+    if let Some(rep) = &state.privacy_permissions
+        && !rep.source_notes.is_empty()
+    {
+        lines.push(Line::from(""));
+        for note in &rep.source_notes {
+            lines.push(Line::from(Span::styled(
+                format!("• {note}"),
+                palette.muted_style(),
+            )));
+        }
+    }
+
+    if let Some(meta) = &state.last_metadata_report {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "privacy.scrub_metadata"),
+            palette.title_style(),
+        )));
+        lines.push(Line::from(format!(
+            "{} ({}) · {}",
+            meta.path.display(),
+            format_metadata_format(meta.format),
+            format_bytes(meta.removable_bytes)
+        )));
+        if meta.has_gps {
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "privacy.scrub_gps_found"),
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        for finding in &meta.findings {
+            lines.push(Line::from(format!(
+                "  • {}: {}",
+                finding.key, finding.summary
+            )));
+        }
+        if meta.supported_for_scrub {
+            lines.push(Line::from(Span::styled(
+                format!("[x] {}", tr(state.language, "privacy.scrub_metadata")),
+                Style::default().fg(palette.success),
             )));
         }
     }

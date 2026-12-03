@@ -5810,3 +5810,845 @@ async fn v0_3_0_privacy_domains_and_extensions_list() {
     assert!(ext_text.contains("<all_urls>"));
     assert!(ext_text.contains("Bitwarden Password Manager"));
 }
+
+struct V040ProbeBackend {
+    inner: MockCoreBackend,
+    commands: Mutex<Vec<CoreCommand>>,
+    vt_enabled: bool,
+    os_traces: Vec<broomie_core::cleaners::privacy::OsTraceEntry>,
+}
+
+impl V040ProbeBackend {
+    fn new(
+        vt_enabled: bool,
+        os_traces: Vec<broomie_core::cleaners::privacy::OsTraceEntry>,
+    ) -> Self {
+        Self {
+            inner: MockCoreBackend::new(),
+            commands: Mutex::new(Vec::new()),
+            vt_enabled,
+            os_traces,
+        }
+    }
+
+    fn take_commands(&self) -> Vec<CoreCommand> {
+        std::mem::take(&mut self.commands.lock().expect("lock"))
+    }
+}
+
+impl CoreBackend for V040ProbeBackend {
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.commands.lock().expect("lock").push(cmd.clone());
+            match cmd {
+                CoreCommand::LookupVirusTotalHash { sha256 } if self.vt_enabled => {
+                    let verdict = broomie_core::VirusTotalHashVerdict {
+                        sha256: sha256.clone(),
+                        malicious: 2,
+                        suspicious: 1,
+                        harmless: 10,
+                        undetected: 50,
+                        permalink: format!("https://www.virustotal.com/gui/file/{sha256}"),
+                        detail: "probe: malicious=2, suspicious=1".to_string(),
+                    };
+                    events
+                        .send(CoreEvent::VirusTotalHashReady(verdict))
+                        .await
+                        .expect("send vt verdict");
+                    Ok(())
+                }
+                CoreCommand::ScanOsTraces if !self.os_traces.is_empty() => {
+                    events
+                        .send(CoreEvent::OsTracesReady(self.os_traces.clone()))
+                        .await
+                        .expect("send os traces");
+                    Ok(())
+                }
+                other => self.inner.execute(other, events, cancel).await,
+            }
+        })
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.inner.profile()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.inner.config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.inner.paths()
+    }
+
+    fn has_passwordless_elevation(&self) -> bool {
+        self.inner.has_passwordless_elevation()
+    }
+}
+
+#[tokio::test]
+async fn v0_4_0_dev_subcommands_models_agent_storage_git_infra() {
+    let backend = mock_backend();
+
+    // Backward-compatible legacy `broomie dev --sweep-days 7 --json` still works
+    let cli_legacy =
+        Cli::try_parse_from(["broomie", "dev", "--sweep-days", "7", "--json"]).expect("parse");
+    let mut out_legacy = Vec::new();
+    execute_cli(cli_legacy, backend.clone(), &mut out_legacy)
+        .await
+        .expect("legacy dev");
+    let legacy_val: serde_json::Value = serde_json::from_slice(&out_legacy).expect("json");
+    assert!(legacy_val["items"].is_array());
+
+    // Conflicting parent flag + subcommand is rejected
+    assert!(Cli::try_parse_from(["broomie", "dev", "--clean", "models"]).is_err());
+
+    // 1. dev models (--json + human)
+    let cli_models_json =
+        Cli::try_parse_from(["broomie", "dev", "models", "--json"]).expect("parse");
+    let mut out_models_json = Vec::new();
+    execute_cli(cli_models_json, backend.clone(), &mut out_models_json)
+        .await
+        .expect("dev models json");
+    let models_val: serde_json::Value = serde_json::from_slice(&out_models_json).expect("json");
+    assert_eq!(models_val["models"].as_array().map(Vec::len), Some(3));
+    assert_eq!(models_val["orphan_blobs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        models_val["duplicate_clusters"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    let cli_models_human = Cli::try_parse_from(["broomie", "dev", "models"]).expect("parse");
+    let mut out_models_human = Vec::new();
+    execute_cli(cli_models_human, backend.clone(), &mut out_models_human)
+        .await
+        .expect("dev models human");
+    let models_text = String::from_utf8(out_models_human).expect("utf8");
+    assert!(models_text.contains("Local AI/LLM Models"));
+    assert!(models_text.contains("llama3.2:3b"));
+    assert!(models_text.contains("Orphaned Model Blobs"));
+    assert!(models_text.contains("Cross-Runtime Duplicate Clusters"));
+
+    // 2. dev agent-storage (scan, --clean --dry-run, refusal without -y, --clean -y)
+    let cli_agent_json =
+        Cli::try_parse_from(["broomie", "dev", "agent-storage", "--json"]).expect("parse");
+    let mut out_agent_json = Vec::new();
+    execute_cli(cli_agent_json, backend.clone(), &mut out_agent_json)
+        .await
+        .expect("dev agent-storage json");
+    let agent_val: serde_json::Value = serde_json::from_slice(&out_agent_json).expect("json");
+    assert_eq!(agent_val["entries"].as_array().map(Vec::len), Some(2));
+    assert!(
+        !agent_val["advisories"]
+            .as_array()
+            .expect("advisories")
+            .is_empty()
+    );
+
+    let cli_agent_human = Cli::try_parse_from(["broomie", "dev", "agent-storage"]).expect("parse");
+    let mut out_agent_human = Vec::new();
+    execute_cli(cli_agent_human, backend.clone(), &mut out_agent_human)
+        .await
+        .expect("dev agent-storage human");
+    let agent_text = String::from_utf8(out_agent_human).expect("utf8");
+    assert!(agent_text.contains("AI Coding Agent Storage"));
+    assert!(agent_text.contains("Cursor"));
+    assert!(agent_text.contains("Claude Code"));
+
+    let cli_agent_dry = Cli::try_parse_from([
+        "broomie",
+        "dev",
+        "agent-storage",
+        "--clean",
+        "--dry-run",
+        "--json",
+    ])
+    .expect("parse");
+    let mut out_agent_dry = Vec::new();
+    execute_cli_with_confirm(
+        cli_agent_dry,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_agent_dry,
+    )
+    .await
+    .expect("agent-storage dry-run");
+    let agent_dry_val: serde_json::Value = serde_json::from_slice(&out_agent_dry).expect("json");
+    assert_eq!(agent_dry_val["mode"], "DryRun");
+    assert_eq!(agent_dry_val["succeeded_count"], 2);
+
+    let cli_agent_no_y =
+        Cli::try_parse_from(["broomie", "dev", "agent-storage", "--clean"]).expect("parse");
+    let mut out_agent_refuse = Vec::new();
+    let err_agent = execute_cli_with_confirm(
+        cli_agent_no_y,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_agent_refuse,
+    )
+    .await
+    .expect_err("must refuse non-interactive agent-storage clean without -y");
+    assert!(err_agent.to_string().contains("refusing non-interactive"));
+
+    let probe = Arc::new(V040ProbeBackend::new(false, Vec::new()));
+    let probe_dyn: Arc<dyn CoreBackend> = probe.clone();
+    let cli_agent_yes =
+        Cli::try_parse_from(["broomie", "dev", "agent-storage", "--clean", "-y", "--json"])
+            .expect("parse");
+    let mut out_agent_yes = Vec::new();
+    execute_cli_with_confirm(
+        cli_agent_yes,
+        probe_dyn,
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_agent_yes,
+    )
+    .await
+    .expect("agent-storage clean -y");
+    let agent_yes_val: serde_json::Value = serde_json::from_slice(&out_agent_yes).expect("json");
+    assert_eq!(agent_yes_val["mode"], "Trash");
+    let cmds = probe.take_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, CoreCommand::CleanItems { items, .. } if items.len() == 2))
+    );
+
+    // 3. dev git (--root + --json + human)
+    let cli_git_json =
+        Cli::try_parse_from(["broomie", "dev", "git", "--root", ".", "--json"]).expect("parse");
+    let mut out_git_json = Vec::new();
+    execute_cli(cli_git_json, backend.clone(), &mut out_git_json)
+        .await
+        .expect("dev git json");
+    let git_val: serde_json::Value = serde_json::from_slice(&out_git_json).expect("json");
+    assert_eq!(git_val["repos"].as_array().map(Vec::len), Some(1));
+    assert_eq!(git_val["worktrees"].as_array().map(Vec::len), Some(1));
+
+    let cli_git_human = Cli::try_parse_from(["broomie", "dev", "git"]).expect("parse");
+    let mut out_git_human = Vec::new();
+    execute_cli(cli_git_human, backend.clone(), &mut out_git_human)
+        .await
+        .expect("dev git human");
+    let git_text = String::from_utf8(out_git_human).expect("utf8");
+    assert!(git_text.contains("Git Repository & Worktree Hygiene"));
+    assert!(git_text.contains("ORPHANED"));
+    assert!(git_text.contains("agent-wt-1"));
+
+    // 4. dev infra (--json + human)
+    let cli_infra_json = Cli::try_parse_from(["broomie", "dev", "infra", "--json"]).expect("parse");
+    let mut out_infra_json = Vec::new();
+    execute_cli(cli_infra_json, backend.clone(), &mut out_infra_json)
+        .await
+        .expect("dev infra json");
+    let infra_val: serde_json::Value = serde_json::from_slice(&out_infra_json).expect("json");
+    assert!(infra_val["xcode"]["entries"].is_array());
+    assert!(infra_val["android_gradle"]["entries"].is_array());
+    assert!(infra_val["toolchains"]["entries"].is_array());
+    assert!(infra_val["containers"]["total_reclaimable_bytes"].is_u64());
+    assert!(infra_val["vm_disks"]["disks"].is_array());
+
+    let cli_infra_human = Cli::try_parse_from(["broomie", "dev", "infra"]).expect("parse");
+    let mut out_infra_human = Vec::new();
+    execute_cli(cli_infra_human, backend, &mut out_infra_human)
+        .await
+        .expect("dev infra human");
+    let infra_text = String::from_utf8(out_infra_human).expect("utf8");
+    assert!(infra_text.contains("Developer Infrastructure Inventory"));
+    assert!(infra_text.contains("Xcode DerivedData"));
+    assert!(infra_text.contains("pnpm Content-Addressable Store"));
+    assert!(infra_text.contains("Docker Desktop VM Disk"));
+    assert!(infra_text.contains("docker system df"));
+}
+
+#[tokio::test]
+async fn v0_4_0_audit_persistence_secrets_permissions() {
+    let backend = mock_backend();
+
+    // 1. audit persistence (default hides VerifiedOs, --all shows all)
+    let cli_pers =
+        Cli::try_parse_from(["broomie", "audit", "persistence", "--json"]).expect("parse");
+    let mut out_pers = Vec::new();
+    execute_cli(cli_pers, backend.clone(), &mut out_pers)
+        .await
+        .expect("audit persistence");
+    let pers_val: serde_json::Value = serde_json::from_slice(&out_pers).expect("json");
+    assert_eq!(pers_val["total_count"], 2);
+    assert_eq!(pers_val["entries"].as_array().map(Vec::len), Some(1));
+    assert!(pers_val.get("virustotal").is_none());
+
+    let cli_pers_all =
+        Cli::try_parse_from(["broomie", "audit", "persistence", "--all", "--json"]).expect("parse");
+    let mut out_pers_all = Vec::new();
+    execute_cli(cli_pers_all, backend.clone(), &mut out_pers_all)
+        .await
+        .expect("audit persistence --all");
+    let pers_all_val: serde_json::Value = serde_json::from_slice(&out_pers_all).expect("json");
+    assert_eq!(pers_all_val["entries"].as_array().map(Vec::len), Some(2));
+
+    // --vt-lookup fails closed when virustotal_api_key is unset
+    let sha = "a".repeat(64);
+    let cli_vt_fail = Cli::try_parse_from([
+        "broomie",
+        "audit",
+        "persistence",
+        "--vt-lookup",
+        &sha,
+        "--json",
+    ])
+    .expect("parse");
+    let mut out_vt_fail = Vec::new();
+    assert!(
+        execute_cli(cli_vt_fail, backend.clone(), &mut out_vt_fail)
+            .await
+            .is_err()
+    );
+
+    // --vt-lookup succeeds when enabled on backend, emitting both persistence + virustotal
+    let vt_probe: Arc<dyn CoreBackend> = Arc::new(V040ProbeBackend::new(true, Vec::new()));
+    let cli_vt_ok = Cli::try_parse_from([
+        "broomie",
+        "audit",
+        "persistence",
+        "--vt-lookup",
+        &sha,
+        "--json",
+    ])
+    .expect("parse");
+    let mut out_vt_ok = Vec::new();
+    execute_cli(cli_vt_ok, vt_probe.clone(), &mut out_vt_ok)
+        .await
+        .expect("audit persistence vt ok");
+    let vt_val: serde_json::Value = serde_json::from_slice(&out_vt_ok).expect("json");
+    assert_eq!(vt_val["virustotal"]["malicious"], 2);
+    assert_eq!(vt_val["virustotal"]["sha256"], sha);
+
+    let cli_vt_human =
+        Cli::try_parse_from(["broomie", "audit", "persistence", "--vt-lookup", &sha])
+            .expect("parse");
+    let mut out_vt_human = Vec::new();
+    execute_cli(cli_vt_human, vt_probe, &mut out_vt_human)
+        .await
+        .expect("audit persistence vt human");
+    let vt_text = String::from_utf8(out_vt_human).expect("utf8");
+    assert!(vt_text.contains("Persistence & Signature Audit"));
+    assert!(vt_text.contains("VirusTotal SHA-256 Lookup"));
+    assert!(vt_text.contains("custom-helper"));
+
+    // 2. audit secrets (read-only redacted audit + --fix-ssh confirm/dry-run/yes)
+    let cli_sec_json = Cli::try_parse_from([
+        "broomie",
+        "audit",
+        "secrets",
+        "--max-files",
+        "100",
+        "--json",
+    ])
+    .expect("parse");
+    let mut out_sec_json = Vec::new();
+    execute_cli(cli_sec_json, backend.clone(), &mut out_sec_json)
+        .await
+        .expect("audit secrets json");
+    let sec_val: serde_json::Value = serde_json::from_slice(&out_sec_json).expect("json");
+    assert_eq!(sec_val["findings"].as_array().map(Vec::len), Some(2));
+    assert_eq!(sec_val["findings"][0]["redacted_preview"], "ghp_****9z");
+
+    let cli_sec_human = Cli::try_parse_from(["broomie", "audit", "secrets"]).expect("parse");
+    let mut out_sec_human = Vec::new();
+    execute_cli(cli_sec_human, backend.clone(), &mut out_sec_human)
+        .await
+        .expect("audit secrets human");
+    let sec_text = String::from_utf8(out_sec_human).expect("utf8");
+    assert!(sec_text.contains("Secret & Credential Hygiene Audit"));
+    assert!(sec_text.contains("ghp_****9z"));
+
+    let ssh_key = "/home/mock-user/.ssh/id_ed25519";
+    let cli_ssh_no_y =
+        Cli::try_parse_from(["broomie", "audit", "secrets", "--fix-ssh", ssh_key]).expect("parse");
+    let mut out_ssh_refuse = Vec::new();
+    let err_ssh = execute_cli_with_confirm(
+        cli_ssh_no_y,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_ssh_refuse,
+    )
+    .await
+    .expect_err("must refuse non-interactive --fix-ssh without -y");
+    assert!(err_ssh.to_string().contains("refusing non-interactive"));
+
+    let cli_ssh_dry = Cli::try_parse_from([
+        "broomie",
+        "audit",
+        "secrets",
+        "--fix-ssh",
+        ssh_key,
+        "--dry-run",
+        "--json",
+    ])
+    .expect("parse");
+    let mut out_ssh_dry = Vec::new();
+    execute_cli_with_confirm(
+        cli_ssh_dry,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_ssh_dry,
+    )
+    .await
+    .expect("fix-ssh dry-run");
+    let ssh_dry_val: serde_json::Value = serde_json::from_slice(&out_ssh_dry).expect("json");
+    assert_eq!(ssh_dry_val["dry_run"], true);
+    assert_eq!(ssh_dry_val["new_mode"], 0o600);
+
+    let cli_ssh_yes = Cli::try_parse_from([
+        "broomie",
+        "audit",
+        "secrets",
+        "--fix-ssh",
+        ssh_key,
+        "-y",
+        "--json",
+    ])
+    .expect("parse");
+    let mut out_ssh_yes = Vec::new();
+    execute_cli_with_confirm(
+        cli_ssh_yes,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_ssh_yes,
+    )
+    .await
+    .expect("fix-ssh -y");
+    let ssh_yes_val: serde_json::Value = serde_json::from_slice(&out_ssh_yes).expect("json");
+    assert_eq!(ssh_yes_val["dry_run"], false);
+    assert_eq!(ssh_yes_val["new_mode"], 0o600);
+
+    // 3. audit permissions (--json + human)
+    let cli_perm_json =
+        Cli::try_parse_from(["broomie", "audit", "permissions", "--json"]).expect("parse");
+    let mut out_perm_json = Vec::new();
+    execute_cli(cli_perm_json, backend.clone(), &mut out_perm_json)
+        .await
+        .expect("audit permissions json");
+    let perm_val: serde_json::Value = serde_json::from_slice(&out_perm_json).expect("json");
+    assert_eq!(perm_val["entries"].as_array().map(Vec::len), Some(1));
+    assert_eq!(perm_val["entries"][0]["app_name"], "OBS Studio");
+
+    let cli_perm_human = Cli::try_parse_from(["broomie", "audit", "permissions"]).expect("parse");
+    let mut out_perm_human = Vec::new();
+    execute_cli(cli_perm_human, backend, &mut out_perm_human)
+        .await
+        .expect("audit permissions human");
+    let perm_text = String::from_utf8(out_perm_human).expect("utf8");
+    assert!(perm_text.contains("Application Privacy Permissions"));
+    assert!(perm_text.contains("OBS Studio"));
+}
+
+#[tokio::test]
+async fn v0_4_0_scrub_privacy_traces_and_sanitize_probe() {
+    let backend = mock_backend();
+
+    // 1. scrub --inspect / --dry-run / refusal / -y
+    let cli_inspect =
+        Cli::try_parse_from(["broomie", "scrub", "./photo.jpg", "--inspect", "--json"])
+            .expect("parse");
+    let mut out_inspect = Vec::new();
+    execute_cli(cli_inspect, backend.clone(), &mut out_inspect)
+        .await
+        .expect("scrub inspect");
+    let inspect_val: serde_json::Value = serde_json::from_slice(&out_inspect).expect("json");
+    assert_eq!(inspect_val.as_array().map(Vec::len), Some(1));
+    assert_eq!(inspect_val[0]["has_gps"], true);
+    assert!(
+        std::path::Path::new(inspect_val[0]["path"].as_str().expect("path")).is_absolute(),
+        "relative path must be resolved against CWD"
+    );
+
+    let cli_scrub_no_y = Cli::try_parse_from(["broomie", "scrub", "photo.jpg"]).expect("parse");
+    let mut out_scrub_refuse = Vec::new();
+    let err_scrub = execute_cli_with_confirm(
+        cli_scrub_no_y,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_scrub_refuse,
+    )
+    .await
+    .expect_err("must refuse non-interactive scrub without -y");
+    assert!(err_scrub.to_string().contains("refusing non-interactive"));
+
+    let cli_scrub_dry =
+        Cli::try_parse_from(["broomie", "scrub", "photo.jpg", "--dry-run", "--json"])
+            .expect("parse");
+    let mut out_scrub_dry = Vec::new();
+    execute_cli_with_confirm(
+        cli_scrub_dry,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_scrub_dry,
+    )
+    .await
+    .expect("scrub dry-run");
+    let scrub_dry_val: serde_json::Value = serde_json::from_slice(&out_scrub_dry).expect("json");
+    assert_eq!(scrub_dry_val[0]["dry_run"], true);
+    assert_eq!(scrub_dry_val[0]["scrubbed"], false);
+
+    let cli_scrub_yes =
+        Cli::try_parse_from(["broomie", "scrub", "photo.jpg", "-y"]).expect("parse");
+    let mut out_scrub_yes = Vec::new();
+    execute_cli_with_confirm(
+        cli_scrub_yes,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_scrub_yes,
+    )
+    .await
+    .expect("scrub -y human");
+    let scrub_text = String::from_utf8(out_scrub_yes).expect("utf8");
+    assert!(scrub_text.contains("File Metadata Scrub"));
+    assert!(scrub_text.contains("Scrubbed"));
+
+    // 2. privacy traces (scan + --clean confirm/dry-run/symlink exclusion)
+    let cli_traces =
+        Cli::try_parse_from(["broomie", "privacy", "traces", "--json"]).expect("parse");
+    let mut out_traces = Vec::new();
+    execute_cli(cli_traces, backend.clone(), &mut out_traces)
+        .await
+        .expect("privacy traces");
+    let traces_val: serde_json::Value = serde_json::from_slice(&out_traces).expect("json");
+    assert_eq!(traces_val.as_array().map(Vec::len), Some(2));
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let real_trace = tmp.path().join("recently-used.xbel");
+    std::fs::write(&real_trace, b"<xbel/>").expect("write trace");
+    let audit_note_file = tmp.path().join(".zsh_history");
+    std::fs::write(&audit_note_file, b"echo hi\n").expect("write zsh_history");
+
+    let custom_traces = vec![
+        broomie_core::cleaners::privacy::OsTraceEntry {
+            id: "os-trace:xbel".to_string(),
+            kind: broomie_core::cleaners::privacy::OsTraceKind::RecentFilesXbel,
+            name: "GTK Recently Used".to_string(),
+            path: real_trace.clone(),
+            size_bytes: 7,
+            safe_to_clean: true,
+            note: "safe".to_string(),
+        },
+        broomie_core::cleaners::privacy::OsTraceEntry {
+            id: "os-trace:zsh".to_string(),
+            kind: broomie_core::cleaners::privacy::OsTraceKind::ShellHistoryAuditNote,
+            name: "Zsh History".to_string(),
+            path: audit_note_file.clone(),
+            size_bytes: 8,
+            safe_to_clean: false,
+            note: "never auto-deleted".to_string(),
+        },
+    ];
+    let trace_probe = Arc::new(V040ProbeBackend::new(false, custom_traces));
+    let trace_dyn: Arc<dyn CoreBackend> = trace_probe.clone();
+
+    let cli_traces_no_y =
+        Cli::try_parse_from(["broomie", "privacy", "traces", "--clean"]).expect("parse");
+    let mut out_traces_refuse = Vec::new();
+    let err_traces = execute_cli_with_confirm(
+        cli_traces_no_y,
+        trace_dyn.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_traces_refuse,
+    )
+    .await
+    .expect_err("must refuse non-interactive traces --clean without -y");
+    assert!(err_traces.to_string().contains("refusing non-interactive"));
+
+    let cli_traces_dry = Cli::try_parse_from([
+        "broomie",
+        "privacy",
+        "traces",
+        "--clean",
+        "--dry-run",
+        "--json",
+    ])
+    .expect("parse");
+    let mut out_traces_dry = Vec::new();
+    execute_cli_with_confirm(
+        cli_traces_dry,
+        trace_dyn.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_traces_dry,
+    )
+    .await
+    .expect("traces dry-run");
+    let traces_dry_val: serde_json::Value = serde_json::from_slice(&out_traces_dry).expect("json");
+    assert_eq!(traces_dry_val["mode"], "DryRun");
+    assert_eq!(traces_dry_val["succeeded_count"], 1);
+
+    let cli_traces_yes =
+        Cli::try_parse_from(["broomie", "privacy", "traces", "--clean", "-y", "--json"])
+            .expect("parse");
+    let mut out_traces_yes = Vec::new();
+    execute_cli_with_confirm(
+        cli_traces_yes,
+        trace_dyn,
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_traces_yes,
+    )
+    .await
+    .expect("traces -y");
+    let cmds = trace_probe.take_commands();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        CoreCommand::CleanItems { items, mode: broomie_core::DeletionMode::Trash, .. }
+            if items.len() == 1 && items[0].path == real_trace
+    )));
+
+    // 3. sanitize probe (--json + human)
+    let cli_san_json =
+        Cli::try_parse_from(["broomie", "sanitize", "probe", ".", "--json"]).expect("parse");
+    let mut out_san_json = Vec::new();
+    execute_cli(cli_san_json, backend.clone(), &mut out_san_json)
+        .await
+        .expect("sanitize probe json");
+    let san_val: serde_json::Value = serde_json::from_slice(&out_san_json).expect("json");
+    assert_eq!(san_val["is_ssd"], true);
+    assert_eq!(san_val["is_cow_fs"], true);
+    assert!(
+        san_val["nist_guidance"]
+            .as_str()
+            .expect("nist_guidance")
+            .contains("NIST SP 800-88 Rev. 2")
+    );
+
+    let cli_san_human = Cli::try_parse_from(["broomie", "sanitize", "probe", "."]).expect("parse");
+    let mut out_san_human = Vec::new();
+    execute_cli(cli_san_human, backend, &mut out_san_human)
+        .await
+        .expect("sanitize probe human");
+    let san_text = String::from_utf8(out_san_human).expect("utf8");
+    assert!(san_text.contains("Volume Sanitization Probe"));
+    assert!(san_text.contains("NIST SP 800-88 Rev. 2"));
+}
+
+#[tokio::test]
+async fn v0_4_0_plan_and_clean_apply_plan_fail_closed() {
+    let probe = Arc::new(V040ProbeBackend::new(false, Vec::new()));
+    let backend: Arc<dyn CoreBackend> = probe.clone();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plan_path = dir.path().join("verified-plan.json");
+
+    // 1. broomie plan --out <FILE> writes verified plan + prints sha256 & apply command
+    let cli_plan_human = Cli::try_parse_from([
+        "broomie",
+        "plan",
+        "--profile",
+        "quick",
+        "--mode",
+        "trash",
+        "--out",
+        &plan_path.to_string_lossy(),
+    ])
+    .expect("parse plan");
+    let mut out_plan_human = Vec::new();
+    execute_cli(cli_plan_human, backend.clone(), &mut out_plan_human)
+        .await
+        .expect("plan human");
+    let plan_text = String::from_utf8(out_plan_human).expect("utf8");
+    assert!(plan_text.contains("Verified Cleanup Plan"));
+    assert!(plan_text.contains("plan_sha256:"));
+    assert!(plan_text.contains("broomie clean --apply-plan"));
+    assert!(plan_text.contains("--verify-sha256"));
+    assert!(plan_path.exists());
+
+    let raw_plan = std::fs::read(&plan_path).expect("read plan");
+    let plan: broomie_core::CleanupPlan =
+        serde_json::from_slice(&raw_plan).expect("deserialize plan");
+    let expected_sha = plan.plan_sha256.clone();
+    assert_eq!(expected_sha.len(), 64);
+
+    // 2. broomie clean --apply-plan --verify-sha256 --dry-run works without -y
+    let cli_apply_dry = Cli::try_parse_from([
+        "broomie",
+        "clean",
+        "--apply-plan",
+        &plan_path.to_string_lossy(),
+        "--verify-sha256",
+        &expected_sha,
+        "--dry-run",
+        "--json",
+    ])
+    .expect("parse apply dry");
+    let mut out_apply_dry = Vec::new();
+    execute_cli_with_confirm(
+        cli_apply_dry,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_apply_dry,
+    )
+    .await
+    .expect("apply plan dry-run");
+    let dry_val: serde_json::Value = serde_json::from_slice(&out_apply_dry).expect("json");
+    assert_eq!(dry_val["mode"], "DryRun");
+
+    // 3. broomie clean --apply-plan without -y refuses non-interactive
+    let cli_apply_no_y = Cli::try_parse_from([
+        "broomie",
+        "clean",
+        "--apply-plan",
+        &plan_path.to_string_lossy(),
+        "--verify-sha256",
+        &expected_sha,
+    ])
+    .expect("parse apply no-y");
+    let mut out_apply_refuse = Vec::new();
+    let err_refuse = execute_cli_with_confirm(
+        cli_apply_no_y,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_apply_refuse,
+    )
+    .await
+    .expect_err("must refuse non-interactive apply-plan without -y");
+    assert!(err_refuse.to_string().contains("refusing non-interactive"));
+
+    // 4. broomie clean --apply-plan --verify-sha256 -y executes CleanItems
+    let _ = probe.take_commands();
+    let cli_apply_yes = Cli::try_parse_from([
+        "broomie",
+        "clean",
+        "--apply-plan",
+        &plan_path.to_string_lossy(),
+        "--verify-sha256",
+        &expected_sha,
+        "-y",
+        "--json",
+    ])
+    .expect("parse apply yes");
+    let mut out_apply_yes = Vec::new();
+    execute_cli_with_confirm(
+        cli_apply_yes,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_apply_yes,
+    )
+    .await
+    .expect("apply plan -y");
+    let yes_val: serde_json::Value = serde_json::from_slice(&out_apply_yes).expect("json");
+    assert_eq!(yes_val["mode"], "Trash");
+    assert!(
+        probe
+            .take_commands()
+            .iter()
+            .any(|c| matches!(c, CoreCommand::CleanItems { .. }))
+    );
+
+    // 5. Fail-closed on mismatched --verify-sha256
+    let wrong_sha = "f".repeat(64);
+    let cli_wrong_sha = Cli::try_parse_from([
+        "broomie",
+        "clean",
+        "--apply-plan",
+        &plan_path.to_string_lossy(),
+        "--verify-sha256",
+        &wrong_sha,
+        "-y",
+    ])
+    .expect("parse wrong sha");
+    let mut out_wrong = Vec::new();
+    let err_wrong = execute_cli_with_confirm(
+        cli_wrong_sha,
+        backend.clone(),
+        &ConfirmPolicy::AlwaysYes,
+        &mut out_wrong,
+    )
+    .await
+    .expect_err("wrong sha must fail closed");
+    assert!(err_wrong.to_string().contains("SHA-256 mismatch"));
+    assert!(
+        probe.take_commands().is_empty(),
+        "must not dispatch CleanItems on SHA-256 mismatch"
+    );
+
+    // 6. Fail-closed on tampered CleanupPlan JSON (even without --verify-sha256)
+    let mut tampered = plan.clone();
+    if let Some(first) = tampered.items.first_mut() {
+        first.size_bytes = first.size_bytes.saturating_add(1234);
+    }
+    let tampered_path = dir.path().join("tampered-plan.json");
+    std::fs::write(
+        &tampered_path,
+        serde_json::to_vec_pretty(&tampered).expect("serialize tampered"),
+    )
+    .expect("write tampered");
+
+    let cli_tampered = Cli::try_parse_from([
+        "broomie",
+        "clean",
+        "--apply-plan",
+        &tampered_path.to_string_lossy(),
+        "-y",
+    ])
+    .expect("parse tampered");
+    let mut out_tampered = Vec::new();
+    let err_tampered = execute_cli_with_confirm(
+        cli_tampered,
+        backend,
+        &ConfirmPolicy::AlwaysYes,
+        &mut out_tampered,
+    )
+    .await
+    .expect_err("tampered plan must fail closed");
+    assert!(err_tampered.to_string().contains("integrity check failed"));
+    assert!(
+        probe.take_commands().is_empty(),
+        "must not dispatch CleanItems on tampered plan"
+    );
+}
+
+#[test]
+fn command_supports_update_notice_handles_v0_4_0_json_flags() {
+    for args in [
+        vec!["broomie", "dev", "models", "--json"],
+        vec!["broomie", "dev", "agent-storage", "--json"],
+        vec!["broomie", "dev", "git", "--json"],
+        vec!["broomie", "dev", "infra", "--json"],
+        vec!["broomie", "audit", "persistence", "--json"],
+        vec!["broomie", "audit", "secrets", "--json"],
+        vec!["broomie", "audit", "permissions", "--json"],
+        vec!["broomie", "scrub", "photo.jpg", "--json"],
+        vec!["broomie", "privacy", "traces", "--json"],
+        vec!["broomie", "sanitize", "probe", ".", "--json"],
+        vec!["broomie", "plan", "--json"],
+    ] {
+        let cli = Cli::try_parse_from(&args).expect("parse");
+        assert!(
+            !crate::commands::command_supports_update_notice(&cli.command),
+            "expected update notice disabled for {args:?}"
+        );
+    }
+
+    for args in [
+        vec!["broomie", "dev", "models"],
+        vec!["broomie", "dev", "agent-storage"],
+        vec!["broomie", "dev", "git"],
+        vec!["broomie", "dev", "infra"],
+        vec!["broomie", "audit", "persistence"],
+        vec!["broomie", "audit", "secrets"],
+        vec!["broomie", "audit", "permissions"],
+        vec!["broomie", "scrub", "photo.jpg"],
+        vec!["broomie", "privacy", "traces"],
+        vec!["broomie", "sanitize", "probe", "."],
+        vec!["broomie", "plan"],
+    ] {
+        let cli = Cli::try_parse_from(&args).expect("parse");
+        assert!(
+            crate::commands::command_supports_update_notice(&cli.command),
+            "expected update notice enabled for {args:?}"
+        );
+    }
+}

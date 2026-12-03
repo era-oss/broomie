@@ -6,14 +6,16 @@ use std::time::Duration;
 
 use broomie_core::platform::{PlatformProfile, StandardPaths};
 use broomie_core::{
-    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, MockCoreBackend,
+    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode, MockCoreBackend,
 };
 use broomie_mcp::{
-    MAX_JSON_RPC_LINE_BYTES, MCP_PROTOCOL_VERSION, TOOL_CLOUD_STORAGE_SUMMARY,
+    MAX_JSON_RPC_LINE_BYTES, MCP_PROTOCOL_VERSION, TOOL_AUDIT_PERMISSIONS, TOOL_AUDIT_PERSISTENCE,
+    TOOL_AUDIT_SECRET_HYGIENE, TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DEV_INFRA_SUMMARY,
     TOOL_DIFF_DISK_SNAPSHOTS, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS,
-    TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_SCAN_BROKEN_FILES,
-    TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS, TOOL_SMART_CARE,
-    TOOL_SYSTEM_HEALTH, error_codes, handle_json_rpc_line, run_reader_writer,
+    TOOL_LIST_AI_MODELS, TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES,
+    TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_PLAN_CLEANUP, TOOL_SCAN_AGENT_STORAGE,
+    TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS,
+    TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH, error_codes, handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -138,6 +140,14 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
         "broomie_export_disk_snapshot",
         "broomie_forced_uninstall",
         "broomie_factory_reset_app",
+        "broomie_scrub_metadata",
+        "broomie_fix_ssh_permissions",
+        "broomie_virustotal_lookup",
+        "broomie_apply_cleanup_plan",
+        "broomie_clean_agent_storage",
+        "broomie_prune_git_worktrees",
+        "broomie_compact_vm_disk",
+        "broomie_sanitize_volume",
         "",
     ] {
         let req = json!({
@@ -282,6 +292,20 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
             TOOL_LIST_BROWSER_EXTENSIONS,
             json!({ "uninstall": true }),
         ),
+        (48, TOOL_LIST_AI_MODELS, json!({ "dedupe": true })),
+        (49, TOOL_SCAN_AGENT_STORAGE, json!({ "clean": true })),
+        (50, TOOL_LIST_GIT_WORKTREES, json!({ "prune": true })),
+        (51, TOOL_DEV_INFRA_SUMMARY, json!({ "compact": true })),
+        (52, TOOL_AUDIT_PERSISTENCE, json!({ "vt_lookup": true })),
+        (53, TOOL_AUDIT_SECRET_HYGIENE, json!({ "fix_ssh": true })),
+        (54, TOOL_AUDIT_PERMISSIONS, json!({ "revoke": true })),
+        (55, TOOL_PLAN_CLEANUP, json!({ "deletion_mode": "shred" })),
+        (
+            56,
+            TOOL_PLAN_CLEANUP,
+            json!({ "deletion_mode": "permanent" }),
+        ),
+        (57, TOOL_PLAN_CLEANUP, json!({ "apply": true })),
     ] {
         let extra_arg_v3 = json!({
             "jsonrpc": "2.0",
@@ -338,7 +362,7 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
 }
 
 #[tokio::test]
-async fn sequential_multi_message_session_full_handshake_and_all_fourteen_tools() {
+async fn sequential_multi_message_session_full_handshake_and_all_twenty_two_tools() {
     let backend = mock_backend();
 
     let session = [
@@ -462,6 +486,62 @@ async fn sequential_multi_message_session_full_handshake_and_all_fourteen_tools(
             "params": { "name": TOOL_LIST_BROWSER_EXTENSIONS, "arguments": { "include_domains": true } }
         })
         .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "tools/call",
+            "params": { "name": TOOL_LIST_AI_MODELS, "arguments": {} }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 18,
+            "method": "tools/call",
+            "params": { "name": TOOL_SCAN_AGENT_STORAGE, "arguments": {} }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 19,
+            "method": "tools/call",
+            "params": { "name": TOOL_LIST_GIT_WORKTREES, "arguments": {} }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": { "name": TOOL_DEV_INFRA_SUMMARY, "arguments": {} }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": { "name": TOOL_AUDIT_PERSISTENCE, "arguments": { "hide_verified_os": true } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": { "name": TOOL_AUDIT_SECRET_HYGIENE, "arguments": { "max_files": 200 } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": { "name": TOOL_AUDIT_PERMISSIONS, "arguments": {} }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "tools/call",
+            "params": { "name": TOOL_PLAN_CLEANUP, "arguments": { "profile": "quick", "deletion_mode": "trash" } }
+        })
+        .to_string(),
     ];
 
     let input = format!("{}\n", session.join("\n"));
@@ -476,8 +556,8 @@ async fn sequential_multi_message_session_full_handshake_and_all_fourteen_tools(
         .map(|l| serde_json::from_str(l).expect("valid response JSON line"))
         .collect();
 
-    // 17 messages sent, 1 notification -> 16 responses expected
-    assert_eq!(responses.len(), 16);
+    // 25 messages sent, 1 notification -> 24 responses expected
+    assert_eq!(responses.len(), 24);
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(
         responses[0]["result"]["protocolVersion"],
@@ -487,25 +567,10 @@ async fn sequential_multi_message_session_full_handshake_and_all_fourteen_tools(
     assert_eq!(responses[1]["id"], 2);
     assert_eq!(
         responses[1]["result"]["tools"].as_array().map(Vec::len),
-        Some(14)
+        Some(22)
     );
 
-    for (idx, expected_id) in [
-        (2, 3),
-        (3, 4),
-        (4, 5),
-        (5, 6),
-        (6, 7),
-        (7, 8),
-        (8, 9),
-        (9, 10),
-        (10, 11),
-        (11, 12),
-        (12, 13),
-        (13, 14),
-        (14, 15),
-        (15, 16),
-    ] {
+    for (idx, expected_id) in (2..24).zip(3_i64..=24) {
         assert_eq!(responses[idx]["id"], expected_id);
         assert_eq!(responses[idx]["result"]["isError"], false);
         let payload_text = responses[idx]["result"]["content"][0]["text"]
@@ -1551,6 +1616,17 @@ impl CoreBackend for RecordingReadOnlyAuditBackend {
             CoreCommand::DiffDiskSnapshots { .. } => "DiffDiskSnapshots",
             CoreCommand::ListBrowserExtensions => "ListBrowserExtensions",
             CoreCommand::InspectBrowserDomainStorage => "InspectBrowserDomainStorage",
+            CoreCommand::ScanAiModels => "ScanAiModels",
+            CoreCommand::ScanAgentStorage => "ScanAgentStorage",
+            CoreCommand::ScanGitHygiene { .. } => "ScanGitHygiene",
+            CoreCommand::ScanDevInfra => "ScanDevInfra",
+            CoreCommand::AuditPersistence { .. } => "AuditPersistence",
+            CoreCommand::AuditSecretHygiene { .. } => "AuditSecretHygiene",
+            CoreCommand::AuditPrivacyPermissions => "AuditPrivacyPermissions",
+            CoreCommand::GenerateCleanupPlan {
+                deletion_mode: DeletionMode::Trash | DeletionMode::DryRun,
+                ..
+            } => "GenerateCleanupPlan",
             other => {
                 let msg = format!("mutating or disallowed CoreCommand in MCP: {other:?}");
                 if let Ok(mut guard) = self.recorded_commands.lock() {
@@ -1579,7 +1655,7 @@ impl CoreBackend for RecordingReadOnlyAuditBackend {
 }
 
 #[tokio::test]
-async fn all_fourteen_mcp_tools_dispatch_only_strictly_read_only_core_commands() {
+async fn all_twenty_two_mcp_tools_dispatch_only_strictly_read_only_core_commands() {
     let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
     let backend: Arc<dyn CoreBackend> = Arc::new(RecordingReadOnlyAuditBackend {
         inner: MockCoreBackend::new(),
@@ -1608,6 +1684,21 @@ async fn all_fourteen_mcp_tools_dispatch_only_strictly_read_only_core_commands()
             TOOL_LIST_BROWSER_EXTENSIONS,
             json!({ "include_domains": true }),
         ),
+        (TOOL_LIST_AI_MODELS, json!({})),
+        (TOOL_SCAN_AGENT_STORAGE, json!({})),
+        (TOOL_LIST_GIT_WORKTREES, json!({})),
+        (TOOL_DEV_INFRA_SUMMARY, json!({})),
+        (TOOL_AUDIT_PERSISTENCE, json!({ "hide_verified_os": true })),
+        (TOOL_AUDIT_SECRET_HYGIENE, json!({ "max_files": 200 })),
+        (TOOL_AUDIT_PERMISSIONS, json!({})),
+        (
+            TOOL_PLAN_CLEANUP,
+            json!({ "profile": "quick", "deletion_mode": "trash" }),
+        ),
+        (
+            TOOL_PLAN_CLEANUP,
+            json!({ "profile": "privacy", "deletion_mode": "dry_run" }),
+        ),
     ];
 
     for (idx, (name, args)) in calls.into_iter().enumerate() {
@@ -1628,10 +1719,29 @@ async fn all_fourteen_mcp_tools_dispatch_only_strictly_read_only_core_commands()
         );
     }
 
+    // Disallowed destructive modes on broomie_plan_cleanup must reject before reaching backend
+    for (idx, mode) in [(2000, "shred"), (2001, "permanent")] {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": idx,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_PLAN_CLEANUP,
+                "arguments": { "deletion_mode": mode }
+            }
+        })
+        .to_string();
+        let resp_str = handle_json_rpc_line(&req, &backend)
+            .await
+            .expect("rejected plan response");
+        let resp: Value = serde_json::from_str(&resp_str).expect("valid JSON");
+        assert_eq!(resp["error"]["code"], error_codes::INVALID_PARAMS);
+    }
+
     let commands = recorded.lock().expect("lock recorded").clone();
     assert!(
         !commands.is_empty(),
-        "expected recorded CoreCommands across 14 tools"
+        "expected recorded CoreCommands across 22 tools"
     );
     for cmd in &commands {
         assert!(
@@ -1646,11 +1756,96 @@ async fn all_fourteen_mcp_tools_dispatch_only_strictly_read_only_core_commands()
         "DiffDiskSnapshots",
         "ListBrowserExtensions",
         "InspectBrowserDomainStorage",
+        "ScanAiModels",
+        "ScanAgentStorage",
+        "ScanGitHygiene",
+        "ScanDevInfra",
+        "AuditPersistence",
+        "AuditSecretHygiene",
+        "AuditPrivacyPermissions",
+        "GenerateCleanupPlan",
     ] {
         assert!(
             commands.iter().any(|c| c == expected),
             "expected {expected} to be dispatched; saw {commands:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn v0_4_0_tools_support_cancellation_notification() {
+    for (case_id, tool_name, args) in [
+        (40_u64, TOOL_LIST_AI_MODELS, json!({})),
+        (41_u64, TOOL_SCAN_AGENT_STORAGE, json!({})),
+        (42_u64, TOOL_LIST_GIT_WORKTREES, json!({})),
+        (43_u64, TOOL_DEV_INFRA_SUMMARY, json!({})),
+        (
+            44_u64,
+            TOOL_AUDIT_PERSISTENCE,
+            json!({ "hide_verified_os": true }),
+        ),
+        (
+            45_u64,
+            TOOL_AUDIT_SECRET_HYGIENE,
+            json!({ "max_files": 200 }),
+        ),
+        (46_u64, TOOL_AUDIT_PERMISSIONS, json!({})),
+        (
+            47_u64,
+            TOOL_PLAN_CLEANUP,
+            json!({ "profile": "quick", "deletion_mode": "trash" }),
+        ),
+    ] {
+        let backend: Arc<dyn CoreBackend> = Arc::new(SlowCancellableBackend {
+            inner: MockCoreBackend::new(),
+        });
+
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(4096);
+
+        let server_handle =
+            tokio::spawn(async move { run_reader_writer(server_in, server_out, backend).await });
+
+        let mut writer = client_in;
+        let mut reader = BufReader::new(client_out);
+
+        let call_line = json!({
+            "jsonrpc": "2.0",
+            "id": case_id,
+            "method": "tools/call",
+            "params": { "name": tool_name, "arguments": args }
+        })
+        .to_string();
+        writer.write_all(call_line.as_bytes()).await.expect("write");
+        writer.write_all(b"\n").await.expect("nl");
+
+        let cancel_line = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": case_id }
+        })
+        .to_string();
+        writer
+            .write_all(cancel_line.as_bytes())
+            .await
+            .expect("write cancel");
+        writer.write_all(b"\n").await.expect("nl");
+        writer.flush().await.expect("flush");
+
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+            .await
+            .expect("cancelled v0.4.0 tool must finish promptly")
+            .expect("read cancelled response");
+        let resp: Value = serde_json::from_str(&line).expect("cancel json");
+        assert_eq!(resp["id"], case_id);
+        assert_eq!(resp["result"]["isError"], true);
+
+        drop(writer);
+        server_handle
+            .await
+            .expect("join server")
+            .expect("server ok");
     }
 }
 

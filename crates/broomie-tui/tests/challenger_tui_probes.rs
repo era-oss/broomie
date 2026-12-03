@@ -115,6 +115,9 @@ fn render_every_tab_subview_and_modal(state: &mut AppState, sizes: &[(u16, u16)]
                         ToolsSubView::Apps,
                         ToolsSubView::Startup,
                         ToolsSubView::Optimize,
+                        ToolsSubView::Persistence,
+                        ToolsSubView::Secrets,
+                        ToolsSubView::Privacy,
                         ToolsSubView::Settings,
                     ] {
                         state.tools_subview = sub;

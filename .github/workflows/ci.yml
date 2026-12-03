@@ -26,6 +26,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
+      - name: Preserve LF line endings on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
@@ -65,16 +69,24 @@ jobs:
       - name: Run headless GUI tests (--no-default-features)
         run: cargo test -p broomie-gui --no-default-features --locked
 
+      - name: Install cargo-deny (Linux)
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
       - name: Check cargo-deny (Linux)
         if: runner.os == 'Linux'
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          arguments: check
+        run: cargo deny check
 
   dist-plan:
     name: Validate cargo-dist Plan
     runs-on: ubuntu-latest
     steps:
+      - name: Preserve LF line endings on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain

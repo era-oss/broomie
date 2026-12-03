@@ -3,17 +3,21 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use broomie_core::analyzer::{
-    AppRemnant, BadExtensionEntry, BrokenFileEntry, BrokenFilesReport, BrowserExtensionInfo,
-    ConfigReference, DedupeAction, DiskSnapshotDiff, DiskTreeNode, DuplicateGroup, DuplicateReport,
-    HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry, MediaDuplicateGroup,
-    MediaDuplicateReport, MediaItem, MediaKind, NestedBarRow, OrphanedAppEntry, OutdatedReport,
-    StartupEntry, ZeroLossDedupeReport, build_nested_bar_rows,
+    AppPermissionEntry, AppRemnant, BadExtensionEntry, BrokenFileEntry, BrokenFilesReport,
+    BrowserExtensionInfo, ConfigReference, DedupeAction, DiskSnapshotDiff, DiskTreeNode,
+    DuplicateGroup, DuplicateReport, HiddenSpaceInsight, HygieneScanReport, InstalledApp,
+    LargeFileEntry, MediaDuplicateGroup, MediaDuplicateReport, MediaItem, MediaKind, NestedBarRow,
+    OrphanedAppEntry, OutdatedReport, PersistenceAuditReport, PersistenceEntry,
+    PrivacyPermissionsReport, SecretHygieneFinding, SecretHygieneReport, StartupEntry,
+    ZeroLossDedupeReport, build_nested_bar_rows,
 };
 use broomie_core::cleaners::dev::docker::{
     DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
 };
+use broomie_core::cleaners::privacy::{FileMetadataReport, MetadataScrubResult, OsTraceEntry};
 use broomie_core::cleaners::{
-    CleanItem, CleanMethod, CleanerCategory, CloudStorageSummary, DomainStorageEntry, RiskLevel,
+    AgentStorageEntry, AgentStorageReport, AiModelInventory, CleanItem, CleanMethod,
+    CleanerCategory, CloudStorageSummary, DomainStorageEntry, GitHygieneReport, RiskLevel,
 };
 use broomie_core::monitor::{
     AgentNode, AgentTreeSnapshot, HardwareHealthSnapshot, JunkReport, ProcessSocketSummary,
@@ -21,7 +25,10 @@ use broomie_core::monitor::{
     SmartTrendDelta, SystemHealthScore, TimerStatus, TopProcessEntry,
     compute_health_score_with_hardware,
 };
-use broomie_core::platform::{ElevationPlan, ElevationTool, PlatformProfile, StandardPaths};
+use broomie_core::platform::{
+    ElevationPlan, ElevationTool, PlatformProfile, StandardPaths, TrustStatus,
+    VolumeSanitizationProfile,
+};
 use broomie_core::recovery::{
     AuditUndoSession, DestinationCheck, DiskImageProgress, DiskImageSummary, DriveEntry,
     DriveInspection, PreviewPayload, RecoveryCandidate, RecoveryExportSummary,
@@ -32,10 +39,11 @@ use broomie_core::storage::{
     AuditRecord, DirGrowthRecord, DiskSnapshotSummary, ProcessWriteSummary, SentinelEventRecord,
 };
 use broomie_core::{
-    AutoStartStatus, BackendMode, BackendRuntimeInfo, BroomieConfig, CleanSummary, CoreCommand,
-    DeletionMode, DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, IconSet, Language,
-    OptimizationRecommendation, OptimizationReport, RecoverySessionSummary, ScanSummary,
-    SmartCareApplyResult, SmartCareReport, ThemeKind, UpdateApplyResult, UpdateCheckResult,
+    AutoStartStatus, BackendMode, BackendRuntimeInfo, BroomieConfig, CleanSummary, CleanupPlan,
+    CoreCommand, DeletionMode, DevInfraInventory, DiagnosticCounts, DiagnosticEntry,
+    DiagnosticLevel, IconSet, Language, OptimizationRecommendation, OptimizationReport,
+    RecoverySessionSummary, ScanSummary, SmartCareApplyResult, SmartCareReport, ThemeKind,
+    UpdateApplyResult, UpdateCheckResult, VirusTotalHashVerdict,
 };
 use chrono::Utc;
 use ratatui::layout::Rect;
@@ -237,6 +245,28 @@ pub enum ConfirmAction {
         event_id: i64,
         items: Vec<CleanItem>,
     },
+    DedupeAiModelsReflink {
+        keep: PathBuf,
+        targets: Vec<PathBuf>,
+    },
+    CleanAiOrphans {
+        items: Vec<CleanItem>,
+    },
+    CleanAgentStorage {
+        items: Vec<CleanItem>,
+    },
+    CleanGitWorktrees {
+        items: Vec<CleanItem>,
+    },
+    CleanOsTraces {
+        items: Vec<CleanItem>,
+    },
+    FixSshKeyPermissions {
+        path: PathBuf,
+    },
+    ScrubFileMetadata {
+        paths: Vec<PathBuf>,
+    },
 }
 
 fn clean_items_eq(a: &[CleanItem], b: &[CleanItem]) -> bool {
@@ -372,6 +402,28 @@ impl PartialEq for ConfirmAction {
                     items: ib,
                 },
             ) => ea == eb && clean_items_eq(ia, ib),
+            (
+                Self::DedupeAiModelsReflink {
+                    keep: ka,
+                    targets: ta,
+                },
+                Self::DedupeAiModelsReflink {
+                    keep: kb,
+                    targets: tb,
+                },
+            ) => ka == kb && ta == tb,
+            (Self::CleanAiOrphans { items: ia }, Self::CleanAiOrphans { items: ib })
+            | (Self::CleanAgentStorage { items: ia }, Self::CleanAgentStorage { items: ib })
+            | (Self::CleanGitWorktrees { items: ia }, Self::CleanGitWorktrees { items: ib })
+            | (Self::CleanOsTraces { items: ia }, Self::CleanOsTraces { items: ib }) => {
+                clean_items_eq(ia, ib)
+            }
+            (Self::FixSshKeyPermissions { path: pa }, Self::FixSshKeyPermissions { path: pb }) => {
+                pa == pb
+            }
+            (Self::ScrubFileMetadata { paths: pa }, Self::ScrubFileMetadata { paths: pb }) => {
+                pa == pb
+            }
             _ => false,
         }
     }
@@ -818,7 +870,137 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             hint: "E",
             action: Action::ExportDiskSnapshotNcdu,
         },
+        PaletteCommand {
+            id: "plan.generate",
+            label: tr(lang, "plan.title"),
+            hint: "P",
+            action: Action::GenerateCleanupPlan,
+        },
+        PaletteCommand {
+            id: "cleaner.os_traces",
+            label: tr(lang, "privacy.os_traces"),
+            hint: "x",
+            action: Action::ScanOsTraces,
+        },
+        PaletteCommand {
+            id: "ai.models",
+            label: tr(lang, "ai_models.title"),
+            hint: "",
+            action: Action::ScanAiModels,
+        },
+        PaletteCommand {
+            id: "ai.dedupe",
+            label: tr(lang, "ai_models.dedupe_reflink"),
+            hint: "f",
+            action: Action::DedupeAiModelsReflink,
+        },
+        PaletteCommand {
+            id: "agent_store.scan",
+            label: tr(lang, "agent_storage.title"),
+            hint: "",
+            action: Action::ScanAgentStorage,
+        },
+        PaletteCommand {
+            id: "git.hygiene",
+            label: tr(lang, "git_hygiene.title"),
+            hint: "",
+            action: Action::ScanGitHygiene,
+        },
+        PaletteCommand {
+            id: "infra.mobile_sdk",
+            label: tr(lang, "dev_infra.mobile_sdk"),
+            hint: "",
+            action: Action::ScanDevInfra,
+        },
+        PaletteCommand {
+            id: "tools.persistence",
+            label: tr(lang, "persistence.title"),
+            hint: "",
+            action: Action::AuditPersistence,
+        },
+        PaletteCommand {
+            id: "tools.persistence_hide_os",
+            label: tr(lang, "persistence.hide_verified_os"),
+            hint: "v",
+            action: Action::TogglePersistenceHideVerifiedOs,
+        },
+        PaletteCommand {
+            id: "tools.persistence_vt",
+            label: tr(lang, "persistence.vt_lookup"),
+            hint: "V",
+            action: Action::LookupVirusTotalHash,
+        },
+        PaletteCommand {
+            id: "tools.secret_audit",
+            label: tr(lang, "privacy.secret_audit"),
+            hint: "",
+            action: Action::AuditSecretHygiene,
+        },
+        PaletteCommand {
+            id: "tools.fix_ssh_perms",
+            label: tr(lang, "privacy.fix_ssh_perms"),
+            hint: "f",
+            action: Action::FixSshKeyPermissions,
+        },
+        PaletteCommand {
+            id: "tools.privacy_permissions",
+            label: tr(lang, "privacy.permissions_audit"),
+            hint: "",
+            action: Action::AuditPrivacyPermissions,
+        },
+        PaletteCommand {
+            id: "tools.scrub_metadata",
+            label: tr(lang, "privacy.scrub_metadata"),
+            hint: "x",
+            action: Action::ScrubFileMetadata,
+        },
     ]
+}
+
+/// Active subview within Tab `[2] Cleaner`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CleanerSubView {
+    #[default]
+    Items,
+    OsTraces,
+}
+
+/// Active subview within Tab `[3] Dev Caches`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DevSubView {
+    #[default]
+    Caches,
+    AiModels,
+    AgentStorage,
+    GitHygiene,
+    DevInfra,
+}
+
+/// Flattened row inside `DevSubView::AiModels`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiModelListRow {
+    DuplicateCluster(usize),
+    Orphan(usize),
+    Model(usize),
+}
+
+/// Flattened row inside `DevSubView::GitHygiene`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHygieneRow {
+    Worktree(usize),
+    Repo(usize),
+}
+
+/// Flattened row inside `DevSubView::DevInfra`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevInfraRow {
+    Xcode(usize),
+    AndroidGradle(usize),
+    Toolchain(usize),
+    ContainerSummary,
+    ContainerImage(usize),
+    ContainerVolume(usize),
+    VmDisk(usize),
 }
 
 /// Active subview within Tab `[4] Disk`.
@@ -844,6 +1026,9 @@ pub enum ToolsSubView {
     Apps,
     Startup,
     Optimize,
+    Persistence,
+    Secrets,
+    Privacy,
     Settings,
 }
 
@@ -924,6 +1109,29 @@ pub(super) enum BusyOp {
     RecoverySessions,
     RecoverySessionLoad,
     RecoverySessionDelete,
+    CleanupPlan,
+    AiModels,
+    AgentStorage,
+    GitHygiene,
+    DevInfra,
+    PersistenceAudit,
+    VirusTotalLookup,
+    FileMetadataInspect,
+    FileMetadataScrub,
+    OsTraces,
+    SecretHygiene,
+    FixSshPermissions,
+    PrivacyPermissions,
+}
+
+/// Summary of the most recent SSH key permission fix operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshPermFixSummary {
+    pub path: PathBuf,
+    pub previous_mode: Option<u32>,
+    pub new_mode: Option<u32>,
+    pub dry_run: bool,
+    pub detail: String,
 }
 
 /// Complete Elm/TEA state for the 10-tab `broomie` terminal UI.
@@ -978,6 +1186,24 @@ pub struct AppState {
     pub last_reap_report: Option<ReapReport>,
 
     pub scan_summary: Option<ScanSummary>,
+    pub cleaner_subview: CleanerSubView,
+    pub cleaner_deletion_mode: DeletionMode,
+    pub dev_subview: DevSubView,
+    pub ai_models: Option<AiModelInventory>,
+    pub agent_storage: Option<AgentStorageReport>,
+    pub git_hygiene: Option<GitHygieneReport>,
+    pub dev_infra: Option<DevInfraInventory>,
+    pub persistence_audit: Option<PersistenceAuditReport>,
+    pub persistence_hide_verified_os: bool,
+    pub last_vt_verdict: Option<VirusTotalHashVerdict>,
+    pub secret_hygiene: Option<SecretHygieneReport>,
+    pub privacy_permissions: Option<PrivacyPermissionsReport>,
+    pub os_traces: Vec<OsTraceEntry>,
+    pub last_metadata_report: Option<FileMetadataReport>,
+    pub last_metadata_scrub_results: Vec<MetadataScrubResult>,
+    pub last_cleanup_plan: Option<CleanupPlan>,
+    pub last_volume_sanitization: Option<VolumeSanitizationProfile>,
+    pub last_ssh_perm_fix: Option<SshPermFixSummary>,
     pub cloud_storage: Option<CloudStorageSummary>,
     pub browser_domains: Vec<DomainStorageEntry>,
     pub browser_extensions: Vec<BrowserExtensionInfo>,
@@ -986,8 +1212,18 @@ pub struct AppState {
     pub selected_item_ids: HashSet<String>,
     pub cleaner_selected: usize,
     pub cleaner_row_map: Vec<Option<usize>>,
+    pub os_trace_selected: usize,
+    pub selected_os_trace_ids: HashSet<String>,
     pub dev_selected: usize,
     pub dev_row_map: Vec<Option<usize>>,
+    pub ai_model_selected: usize,
+    pub agent_storage_selected: usize,
+    pub selected_agent_storage_ids: HashSet<String>,
+    pub git_hygiene_selected: usize,
+    pub dev_infra_selected: usize,
+    pub persistence_selected: usize,
+    pub secret_selected: usize,
+    pub privacy_selected: usize,
     pub last_clean_summary: Option<CleanSummary>,
 
     pub disk_tree: Option<DiskTreeNode>,
@@ -1055,8 +1291,13 @@ pub struct AppState {
     pub content_area: Rect,
 
     pub cleaner_list_state: ListState,
+    pub cleaner_os_traces_list_state: ListState,
     pub dev_table_state: TableState,
     pub dev_list_state: ListState,
+    pub dev_ai_models_list_state: ListState,
+    pub dev_agent_storage_list_state: ListState,
+    pub dev_git_hygiene_list_state: ListState,
+    pub dev_infra_list_state: ListState,
     pub disk_tree_table_state: TableState,
     pub disk_bar_list_state: ListState,
     pub disk_large_table_state: TableState,
@@ -1072,6 +1313,9 @@ pub struct AppState {
     pub tools_apps_table_state: TableState,
     pub tools_startup_table_state: TableState,
     pub tools_optimize_list_state: ListState,
+    pub tools_persistence_table_state: TableState,
+    pub tools_secrets_table_state: TableState,
+    pub tools_privacy_table_state: TableState,
     pub tools_settings_list_state: ListState,
     pub logs_table_state: TableState,
     pub palette_list_state: ListState,
@@ -1189,6 +1433,24 @@ impl AppState {
             seen_agent_paths: HashSet::new(),
             last_reap_report: None,
             scan_summary: None,
+            cleaner_subview: CleanerSubView::Items,
+            cleaner_deletion_mode: DeletionMode::Trash,
+            dev_subview: DevSubView::Caches,
+            ai_models: None,
+            agent_storage: None,
+            git_hygiene: None,
+            dev_infra: None,
+            persistence_audit: None,
+            persistence_hide_verified_os: true,
+            last_vt_verdict: None,
+            secret_hygiene: None,
+            privacy_permissions: None,
+            os_traces: Vec::new(),
+            last_metadata_report: None,
+            last_metadata_scrub_results: Vec::new(),
+            last_cleanup_plan: None,
+            last_volume_sanitization: None,
+            last_ssh_perm_fix: None,
             cloud_storage: None,
             browser_domains: Vec::new(),
             browser_extensions: Vec::new(),
@@ -1197,8 +1459,18 @@ impl AppState {
             selected_item_ids: HashSet::new(),
             cleaner_selected: 0,
             cleaner_row_map: Vec::new(),
+            os_trace_selected: 0,
+            selected_os_trace_ids: HashSet::new(),
             dev_selected: 0,
             dev_row_map: Vec::new(),
+            ai_model_selected: 0,
+            agent_storage_selected: 0,
+            selected_agent_storage_ids: HashSet::new(),
+            git_hygiene_selected: 0,
+            dev_infra_selected: 0,
+            persistence_selected: 0,
+            secret_selected: 0,
+            privacy_selected: 0,
             last_clean_summary: None,
             disk_tree: None,
             hidden_space_insights: Vec::new(),
@@ -1260,8 +1532,13 @@ impl AppState {
             list_body_area: Rect::default(),
             content_area: Rect::default(),
             cleaner_list_state: ListState::default(),
+            cleaner_os_traces_list_state: ListState::default(),
             dev_table_state: TableState::default(),
             dev_list_state: ListState::default(),
+            dev_ai_models_list_state: ListState::default(),
+            dev_agent_storage_list_state: ListState::default(),
+            dev_git_hygiene_list_state: ListState::default(),
+            dev_infra_list_state: ListState::default(),
             disk_tree_table_state: TableState::default(),
             disk_bar_list_state: ListState::default(),
             disk_large_table_state: TableState::default(),
@@ -1277,6 +1554,9 @@ impl AppState {
             tools_apps_table_state: TableState::default(),
             tools_startup_table_state: TableState::default(),
             tools_optimize_list_state: ListState::default(),
+            tools_persistence_table_state: TableState::default(),
+            tools_secrets_table_state: TableState::default(),
+            tools_privacy_table_state: TableState::default(),
             tools_settings_list_state: ListState::default(),
             logs_table_state: TableState::default(),
             palette_list_state: ListState::default(),
@@ -1356,7 +1636,11 @@ impl AppState {
             TabId::Monitor => self.last_layout_tier == LayoutTier::Compact,
             TabId::Tools => matches!(
                 self.tools_subview,
-                ToolsSubView::Apps | ToolsSubView::Optimize
+                ToolsSubView::Apps
+                    | ToolsSubView::Optimize
+                    | ToolsSubView::Persistence
+                    | ToolsSubView::Secrets
+                    | ToolsSubView::Privacy
             ),
         }
     }
@@ -1547,6 +1831,270 @@ impl AppState {
     }
 
     /// Returns diagnostic entries matching the active [`LogFilter`] and `/` search query (newest-first).
+    /// Returns OS traces matching the active inline search query.
+    pub fn filtered_os_traces(&self) -> Vec<&OsTraceEntry> {
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        self.os_traces
+            .iter()
+            .filter(|e| {
+                needle.is_empty()
+                    || e.name.to_ascii_lowercase().contains(&needle)
+                    || e.path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                    || e.note.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
+    /// Returns flattened selectable rows for `DevSubView::AiModels` matching search query.
+    pub fn ai_model_rows(&self) -> Vec<AiModelListRow> {
+        let Some(inv) = &self.ai_models else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let mut rows = Vec::new();
+        for (idx, c) in inv.duplicate_clusters.iter().enumerate() {
+            if needle.is_empty()
+                || c.sha256_or_key.to_ascii_lowercase().contains(&needle)
+                || c.entries.iter().any(|e| {
+                    e.model_name.to_ascii_lowercase().contains(&needle)
+                        || e.runtime
+                            .display_name()
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                })
+            {
+                rows.push(AiModelListRow::DuplicateCluster(idx));
+            }
+        }
+        for (idx, o) in inv.orphan_blobs.iter().enumerate() {
+            if needle.is_empty()
+                || o.model_name.to_ascii_lowercase().contains(&needle)
+                || o.path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+            {
+                rows.push(AiModelListRow::Orphan(idx));
+            }
+        }
+        for (idx, m) in inv.models.iter().enumerate() {
+            if needle.is_empty()
+                || m.model_name.to_ascii_lowercase().contains(&needle)
+                || m.runtime
+                    .display_name()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+                || m.path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+            {
+                rows.push(AiModelListRow::Model(idx));
+            }
+        }
+        rows
+    }
+
+    /// Returns coding agent storage entries matching the active search query.
+    pub fn filtered_agent_storage_entries(&self) -> Vec<&AgentStorageEntry> {
+        let Some(report) = &self.agent_storage else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        report
+            .entries
+            .iter()
+            .filter(|e| {
+                needle.is_empty()
+                    || e.agent_name.to_ascii_lowercase().contains(&needle)
+                    || e.path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                    || e.safe_action_hint.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
+    /// Returns flattened selectable rows for `DevSubView::GitHygiene` matching search query.
+    pub fn git_hygiene_rows(&self) -> Vec<GitHygieneRow> {
+        let Some(report) = &self.git_hygiene else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let mut rows = Vec::new();
+        for (idx, wt) in report.worktrees.iter().enumerate() {
+            if needle.is_empty()
+                || wt.worktree_name.to_ascii_lowercase().contains(&needle)
+                || wt
+                    .worktree_path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+                || wt
+                    .branch
+                    .as_deref()
+                    .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
+            {
+                rows.push(GitHygieneRow::Worktree(idx));
+            }
+        }
+        for (idx, repo) in report.repos.iter().enumerate() {
+            if needle.is_empty()
+                || repo
+                    .repo_root
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+                || repo
+                    .branch
+                    .as_deref()
+                    .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
+            {
+                rows.push(GitHygieneRow::Repo(idx));
+            }
+        }
+        rows
+    }
+
+    /// Returns flattened selectable rows for `DevSubView::DevInfra` matching search query.
+    pub fn dev_infra_rows(&self) -> Vec<DevInfraRow> {
+        let Some(inv) = &self.dev_infra else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let mut rows = Vec::new();
+        for (idx, e) in inv.xcode.entries.iter().enumerate() {
+            if needle.is_empty()
+                || e.name.to_ascii_lowercase().contains(&needle)
+                || e.path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+            {
+                rows.push(DevInfraRow::Xcode(idx));
+            }
+        }
+        for (idx, e) in inv.android_gradle.entries.iter().enumerate() {
+            if needle.is_empty()
+                || e.name.to_ascii_lowercase().contains(&needle)
+                || e.path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+            {
+                rows.push(DevInfraRow::AndroidGradle(idx));
+            }
+        }
+        for (idx, e) in inv.toolchains.entries.iter().enumerate() {
+            if needle.is_empty()
+                || e.name.to_ascii_lowercase().contains(&needle)
+                || e.path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+            {
+                rows.push(DevInfraRow::Toolchain(idx));
+            }
+        }
+        if inv.containers.runtime.is_some()
+            && (needle.is_empty() || "docker podman container".contains(&needle))
+        {
+            rows.push(DevInfraRow::ContainerSummary);
+        }
+        for (idx, img) in inv.containers.images.iter().enumerate() {
+            if needle.is_empty()
+                || img.repository.to_ascii_lowercase().contains(&needle)
+                || img.tag.to_ascii_lowercase().contains(&needle)
+            {
+                rows.push(DevInfraRow::ContainerImage(idx));
+            }
+        }
+        for (idx, vol) in inv.containers.volumes.iter().enumerate() {
+            if needle.is_empty() || vol.name.to_ascii_lowercase().contains(&needle) {
+                rows.push(DevInfraRow::ContainerVolume(idx));
+            }
+        }
+        for (idx, disk) in inv.vm_disks.disks.iter().enumerate() {
+            if needle.is_empty()
+                || disk.label.to_ascii_lowercase().contains(&needle)
+                || disk
+                    .path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+            {
+                rows.push(DevInfraRow::VmDisk(idx));
+            }
+        }
+        rows
+    }
+
+    /// Returns audited persistence entries matching `persistence_hide_verified_os` and search filter.
+    pub fn filtered_persistence_entries(&self) -> Vec<&PersistenceEntry> {
+        let Some(report) = &self.persistence_audit else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        report
+            .entries
+            .iter()
+            .filter(|e| {
+                !self.persistence_hide_verified_os || e.trust.status != TrustStatus::VerifiedOs
+            })
+            .filter(|e| {
+                needle.is_empty()
+                    || e.name.to_ascii_lowercase().contains(&needle)
+                    || e.id.to_ascii_lowercase().contains(&needle)
+                    || e.executable_path
+                        .as_ref()
+                        .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase().contains(&needle))
+            })
+            .collect()
+    }
+
+    /// Returns redacted secret hygiene findings matching the active search query.
+    pub fn filtered_secret_findings(&self) -> Vec<&SecretHygieneFinding> {
+        let Some(report) = &self.secret_hygiene else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        report
+            .findings
+            .iter()
+            .filter(|f| {
+                needle.is_empty()
+                    || f.rule_id.to_ascii_lowercase().contains(&needle)
+                    || f.path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                    || f.redacted_preview.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
+    /// Returns application privacy permission entries matching the active search query.
+    pub fn filtered_privacy_permissions(&self) -> Vec<&AppPermissionEntry> {
+        let Some(report) = &self.privacy_permissions else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        report
+            .entries
+            .iter()
+            .filter(|e| {
+                needle.is_empty()
+                    || e.app_name.to_ascii_lowercase().contains(&needle)
+                    || e.app_id.to_ascii_lowercase().contains(&needle)
+                    || e.detail.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
     pub fn filtered_diagnostic_logs(&self) -> Vec<&DiagnosticEntry> {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
         self.diagnostic_logs
@@ -2330,10 +2878,37 @@ impl AppState {
         }
         self.selection_dirty = false;
         self.selection_clamp_runs = self.selection_clamp_runs.saturating_add(1);
-        let cleaner_len = self.cleaner_items().len();
-        self.cleaner_selected = clamp_index(self.cleaner_selected, cleaner_len);
-        let dev_len = self.dev_items().len();
-        self.dev_selected = clamp_index(self.dev_selected, dev_len);
+        let cleaner_len = match self.cleaner_subview {
+            CleanerSubView::Items => self.cleaner_items().len(),
+            CleanerSubView::OsTraces => self.filtered_os_traces().len(),
+        };
+        if self.cleaner_subview == CleanerSubView::Items {
+            self.cleaner_selected = clamp_index(self.cleaner_selected, cleaner_len);
+        } else {
+            self.os_trace_selected = clamp_index(self.os_trace_selected, cleaner_len);
+        }
+        match self.dev_subview {
+            DevSubView::Caches => {
+                let dev_len = self.dev_items().len();
+                self.dev_selected = clamp_index(self.dev_selected, dev_len);
+            }
+            DevSubView::AiModels => {
+                let len = self.ai_model_rows().len();
+                self.ai_model_selected = clamp_index(self.ai_model_selected, len);
+            }
+            DevSubView::AgentStorage => {
+                let len = self.filtered_agent_storage_entries().len();
+                self.agent_storage_selected = clamp_index(self.agent_storage_selected, len);
+            }
+            DevSubView::GitHygiene => {
+                let len = self.git_hygiene_rows().len();
+                self.git_hygiene_selected = clamp_index(self.git_hygiene_selected, len);
+            }
+            DevSubView::DevInfra => {
+                let len = self.dev_infra_rows().len();
+                self.dev_infra_selected = clamp_index(self.dev_infra_selected, len);
+            }
+        }
         let monitor_len = self.filtered_top_processes().len();
         self.monitor_selected = clamp_index(self.monitor_selected, monitor_len);
         let agents_len = self.flattened_agents().len();
@@ -2369,12 +2944,27 @@ impl AppState {
             ToolsSubView::Apps => self.filtered_installed_apps().len(),
             ToolsSubView::Startup => self.filtered_startup_entries().len(),
             ToolsSubView::Optimize => self.filtered_optimizations().len(),
+            ToolsSubView::Persistence => self.filtered_persistence_entries().len(),
+            ToolsSubView::Secrets => self.filtered_secret_findings().len(),
+            ToolsSubView::Privacy => self.filtered_privacy_permissions().len(),
             ToolsSubView::Settings => SETTINGS_COUNT,
         };
-        if self.tools_subview != ToolsSubView::Settings {
-            self.tools_selected = clamp_index(self.tools_selected, tools_len);
-        } else {
-            self.settings_selected = clamp_index(self.settings_selected, SETTINGS_COUNT);
+        match self.tools_subview {
+            ToolsSubView::Persistence => {
+                self.persistence_selected = clamp_index(self.persistence_selected, tools_len);
+            }
+            ToolsSubView::Secrets => {
+                self.secret_selected = clamp_index(self.secret_selected, tools_len);
+            }
+            ToolsSubView::Privacy => {
+                self.privacy_selected = clamp_index(self.privacy_selected, tools_len);
+            }
+            ToolsSubView::Settings => {
+                self.settings_selected = clamp_index(self.settings_selected, SETTINGS_COUNT);
+            }
+            _ => {
+                self.tools_selected = clamp_index(self.tools_selected, tools_len);
+            }
         }
         let logs_len = self.filtered_diagnostic_logs().len();
         self.logs_selected = clamp_index(self.logs_selected, logs_len);

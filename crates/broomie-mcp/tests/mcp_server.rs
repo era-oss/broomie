@@ -4,18 +4,21 @@ use std::io::Cursor;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use broomie_core::cleaners::CleanerCategory;
 use broomie_core::monitor::{DiskSmartHealth, HardwareHealthSnapshot};
 use broomie_core::platform::{LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths};
 use broomie_core::{
-    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, MockCoreBackend,
-    RealCoreBackend,
+    BroomieConfig, BroomieError, CleanupPlan, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
+    MockCoreBackend, RealCoreBackend, ScanProfile, verify_cleanup_plan,
 };
 use broomie_mcp::{
-    MCP_PROTOCOL_VERSION, TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DIFF_DISK_SNAPSHOTS,
-    TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS, TOOL_LIST_BROWSER_EXTENSIONS,
-    TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK,
-    TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH,
-    error_codes, handle_json_rpc_line, run_reader_writer,
+    MCP_PROTOCOL_VERSION, TOOL_AUDIT_PERMISSIONS, TOOL_AUDIT_PERSISTENCE,
+    TOOL_AUDIT_SECRET_HYGIENE, TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DEV_INFRA_SUMMARY,
+    TOOL_DIFF_DISK_SNAPSHOTS, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS,
+    TOOL_LIST_AI_MODELS, TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES,
+    TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_PLAN_CLEANUP, TOOL_SCAN_AGENT_STORAGE,
+    TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS,
+    TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH, error_codes, handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -100,7 +103,7 @@ async fn initialize_ping_and_notifications() {
 }
 
 #[tokio::test]
-async fn tools_list_exposes_only_fourteen_read_only_tools() {
+async fn tools_list_exposes_only_twenty_two_read_only_tools() {
     let backend = mock_backend();
 
     let resp = rpc(
@@ -116,7 +119,7 @@ async fn tools_list_exposes_only_fourteen_read_only_tools() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools should be an array");
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 22);
 
     let names: HashSet<&str> = tools
         .iter()
@@ -139,6 +142,14 @@ async fn tools_list_exposes_only_fourteen_read_only_tools() {
             TOOL_CLOUD_STORAGE_SUMMARY,
             TOOL_DIFF_DISK_SNAPSHOTS,
             TOOL_LIST_BROWSER_EXTENSIONS,
+            TOOL_LIST_AI_MODELS,
+            TOOL_SCAN_AGENT_STORAGE,
+            TOOL_LIST_GIT_WORKTREES,
+            TOOL_DEV_INFRA_SUMMARY,
+            TOOL_AUDIT_PERSISTENCE,
+            TOOL_AUDIT_SECRET_HYGIENE,
+            TOOL_AUDIT_PERMISSIONS,
+            TOOL_PLAN_CLEANUP,
         ])
     );
 
@@ -146,7 +157,7 @@ async fn tools_list_exposes_only_fourteen_read_only_tools() {
         let lower = name.to_ascii_lowercase();
         assert!(
             !lower.contains("apply")
-                && !lower.contains("clean")
+                && (!lower.contains("clean") || *name == TOOL_PLAN_CLEANUP)
                 && !lower.contains("reap")
                 && !lower.contains("delete")
                 && !lower.contains("shred")
@@ -157,7 +168,11 @@ async fn tools_list_exposes_only_fourteen_read_only_tools() {
                 && !lower.contains("carve")
                 && !lower.contains("undo")
                 && !lower.contains("raw")
-                && !lower.contains("block"),
+                && !lower.contains("block")
+                && !lower.contains("scrub")
+                && !lower.contains("fix")
+                && !lower.contains("virustotal")
+                && !lower.contains("sanitize"),
             "read-only tools/list must never expose destructive/restore/raw-device tool `{name}`"
         );
     }
@@ -255,6 +270,68 @@ async fn tools_list_exposes_only_fourteen_read_only_tools() {
         .expect("broomie_list_browser_extensions descriptor");
     let ext_props = &browser_exts["inputSchema"]["properties"];
     assert_eq!(ext_props["include_domains"]["type"], "boolean");
+
+    for no_arg_tool in [
+        TOOL_LIST_AI_MODELS,
+        TOOL_SCAN_AGENT_STORAGE,
+        TOOL_DEV_INFRA_SUMMARY,
+        TOOL_AUDIT_PERMISSIONS,
+    ] {
+        let desc = tools
+            .iter()
+            .find(|t| t["name"] == no_arg_tool)
+            .unwrap_or_else(|| panic!("{no_arg_tool} descriptor"));
+        assert_eq!(desc["inputSchema"]["properties"], json!({}));
+    }
+
+    let git_worktrees = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_LIST_GIT_WORKTREES)
+        .expect("broomie_list_git_worktrees descriptor");
+    assert_eq!(
+        git_worktrees["inputSchema"]["properties"]["roots"]["type"],
+        "array"
+    );
+    assert_eq!(
+        git_worktrees["inputSchema"]["properties"]["roots"]["items"]["type"],
+        "string"
+    );
+
+    let audit_pers = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_AUDIT_PERSISTENCE)
+        .expect("broomie_audit_persistence descriptor");
+    assert_eq!(
+        audit_pers["inputSchema"]["properties"]["hide_verified_os"]["type"],
+        "boolean"
+    );
+
+    let audit_sec = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_AUDIT_SECRET_HYGIENE)
+        .expect("broomie_audit_secret_hygiene descriptor");
+    assert_eq!(
+        audit_sec["inputSchema"]["properties"]["max_files"]["type"],
+        "integer"
+    );
+    assert_eq!(
+        audit_sec["inputSchema"]["properties"]["max_files"]["minimum"],
+        1
+    );
+
+    let plan_cleanup = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_PLAN_CLEANUP)
+        .expect("broomie_plan_cleanup descriptor");
+    let plan_props = &plan_cleanup["inputSchema"]["properties"];
+    assert_eq!(
+        plan_props["profile"]["enum"],
+        json!(["quick", "deep", "dev", "privacy"])
+    );
+    assert_eq!(
+        plan_props["deletion_mode"]["enum"],
+        json!(["trash", "dry_run"])
+    );
 }
 
 #[tokio::test]
@@ -729,7 +806,7 @@ async fn run_reader_writer_streams_newline_delimited_json_rpc() {
     assert_eq!(r2["id"], 2);
     assert_eq!(r2["result"], json!({}));
     assert_eq!(r3["id"], 3);
-    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(14));
+    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(22));
 }
 
 fn collect_tree_snapshot(
@@ -2279,4 +2356,582 @@ async fn tool_list_browser_extensions_returns_risk_flags_and_optional_domains() 
         .await;
         assert_eq!(bad["error"]["code"], error_codes::INVALID_PARAMS);
     }
+}
+
+#[tokio::test]
+async fn tool_v0_4_0_ai_models_agent_storage_git_worktrees_and_dev_infra() {
+    let backend = mock_backend();
+
+    // 1. broomie_list_ai_models (F05)
+    let ai_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 300,
+            "method": "tools/call",
+            "params": { "name": TOOL_LIST_AI_MODELS, "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(ai_resp["result"]["isError"], false);
+    let ai_payload: Value = serde_json::from_str(
+        ai_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("ai models text"),
+    )
+    .expect("ai models json");
+    assert_eq!(ai_payload["models"].as_array().map(Vec::len), Some(3));
+    assert_eq!(ai_payload["orphan_blobs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        ai_payload["duplicate_clusters"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert!(ai_payload["total_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(ai_payload["orphan_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(
+        ai_payload["duplicate_reclaimable_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+
+    // 2. broomie_scan_agent_storage (F06)
+    let agent_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 301,
+            "method": "tools/call",
+            "params": { "name": TOOL_SCAN_AGENT_STORAGE, "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(agent_resp["result"]["isError"], false);
+    let agent_payload: Value = serde_json::from_str(
+        agent_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("agent storage text"),
+    )
+    .expect("agent storage json");
+    assert_eq!(agent_payload["entries"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        agent_payload["advisories"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert!(agent_payload["total_bytes"].as_u64().unwrap_or(0) > 0);
+
+    // 3. broomie_list_git_worktrees (F07) - default and explicit roots
+    let git_default = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "tools/call",
+            "params": { "name": TOOL_LIST_GIT_WORKTREES, "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(git_default["result"]["isError"], false);
+    let git_payload: Value = serde_json::from_str(
+        git_default["result"]["content"][0]["text"]
+            .as_str()
+            .expect("git text"),
+    )
+    .expect("git json");
+    assert_eq!(git_payload["repos"].as_array().map(Vec::len), Some(1));
+    assert_eq!(git_payload["worktrees"].as_array().map(Vec::len), Some(1));
+    assert_eq!(git_payload["worktrees"][0]["is_orphaned"], true);
+    assert!(
+        git_payload["total_orphaned_worktree_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(git_payload["total_bloated_git_bytes"].as_u64().unwrap_or(0) > 0);
+
+    let git_custom = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 303,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_LIST_GIT_WORKTREES,
+                "arguments": { "roots": ["/tmp/custom-workspace"] }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(git_custom["result"]["isError"], false);
+    let git_custom_payload: Value = serde_json::from_str(
+        git_custom["result"]["content"][0]["text"]
+            .as_str()
+            .expect("git custom text"),
+    )
+    .expect("git custom json");
+    assert!(
+        git_custom_payload["repos"][0]["repo_root"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("/tmp/custom-workspace"))
+    );
+
+    // 4. broomie_dev_infra_summary (F08)
+    let infra_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 304,
+            "method": "tools/call",
+            "params": { "name": TOOL_DEV_INFRA_SUMMARY, "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(infra_resp["result"]["isError"], false);
+    let infra_payload: Value = serde_json::from_str(
+        infra_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("dev infra text"),
+    )
+    .expect("dev infra json");
+    assert!(infra_payload["xcode"]["entries"].is_array());
+    assert!(infra_payload["android_gradle"]["entries"].is_array());
+    assert!(infra_payload["toolchains"]["entries"].is_array());
+    assert!(infra_payload["containers"]["images"].is_array());
+    assert!(infra_payload["vm_disks"]["disks"].is_array());
+
+    // 5. Invalid argument rejections
+    for (case_id, tool_name, bad_args) in [
+        (305, TOOL_LIST_AI_MODELS, json!({ "delete_orphans": true })),
+        (306, TOOL_SCAN_AGENT_STORAGE, json!({ "vacuum": true })),
+        (307, TOOL_LIST_GIT_WORKTREES, json!({ "roots": ["  "] })),
+        (308, TOOL_LIST_GIT_WORKTREES, json!({ "prune": true })),
+        (309, TOOL_DEV_INFRA_SUMMARY, json!({ "compact": true })),
+    ] {
+        let bad = rpc(
+            &backend,
+            json!({
+                "jsonrpc": "2.0",
+                "id": case_id,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": bad_args }
+            }),
+        )
+        .await;
+        assert_eq!(bad["error"]["code"], error_codes::INVALID_PARAMS);
+    }
+}
+
+#[tokio::test]
+async fn tool_v0_4_0_persistence_secret_hygiene_and_permissions_audits() {
+    let backend = mock_backend();
+
+    // 1. broomie_audit_persistence (F13) - default hide_verified_os=true vs false
+    let pers_default = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 320,
+            "method": "tools/call",
+            "params": { "name": TOOL_AUDIT_PERSISTENCE, "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(pers_default["result"]["isError"], false);
+    let pers_default_payload: Value = serde_json::from_str(
+        pers_default["result"]["content"][0]["text"]
+            .as_str()
+            .expect("persistence text"),
+    )
+    .expect("persistence json");
+    assert_eq!(pers_default_payload["total_count"], 2);
+    assert_eq!(pers_default_payload["verified_os_count"], 1);
+    assert_eq!(pers_default_payload["unsigned_count"], 1);
+    assert_eq!(
+        pers_default_payload["entries"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        pers_default_payload["entries"][0]["trust"]["status"],
+        "Unsigned"
+    );
+
+    let pers_all = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 321,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_AUDIT_PERSISTENCE,
+                "arguments": { "hide_verified_os": false }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(pers_all["result"]["isError"], false);
+    let pers_all_payload: Value = serde_json::from_str(
+        pers_all["result"]["content"][0]["text"]
+            .as_str()
+            .expect("persistence all text"),
+    )
+    .expect("persistence all json");
+    assert_eq!(
+        pers_all_payload["entries"].as_array().map(Vec::len),
+        Some(2)
+    );
+
+    // 2. broomie_audit_secret_hygiene (F15)
+    let sec_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 322,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_AUDIT_SECRET_HYGIENE,
+                "arguments": { "max_files": 50 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(sec_resp["result"]["isError"], false);
+    let sec_payload: Value = serde_json::from_str(
+        sec_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("secret hygiene text"),
+    )
+    .expect("secret hygiene json");
+    assert_eq!(sec_payload["high_count"], 2);
+    assert_eq!(sec_payload["findings"].as_array().map(Vec::len), Some(2));
+    assert_eq!(sec_payload["findings"][0]["redacted_preview"], "ghp_****9z");
+
+    // 3. broomie_audit_permissions (F15)
+    let perm_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 323,
+            "method": "tools/call",
+            "params": { "name": TOOL_AUDIT_PERMISSIONS, "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(perm_resp["result"]["isError"], false);
+    let perm_payload: Value = serde_json::from_str(
+        perm_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("permissions text"),
+    )
+    .expect("permissions json");
+    assert_eq!(perm_payload["entries"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        perm_payload["entries"][0]["app_id"],
+        "com.obsproject.Studio"
+    );
+
+    // 4. Invalid argument rejections
+    for (case_id, tool_name, bad_args) in [
+        (324, TOOL_AUDIT_PERSISTENCE, json!({ "vt_lookup": true })),
+        (325, TOOL_AUDIT_SECRET_HYGIENE, json!({ "max_files": 0 })),
+        (326, TOOL_AUDIT_SECRET_HYGIENE, json!({ "max_files": -5 })),
+        (327, TOOL_AUDIT_SECRET_HYGIENE, json!({ "fix_ssh": true })),
+        (328, TOOL_AUDIT_PERMISSIONS, json!({ "revoke": true })),
+    ] {
+        let bad = rpc(
+            &backend,
+            json!({
+                "jsonrpc": "2.0",
+                "id": case_id,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": bad_args }
+            }),
+        )
+        .await;
+        assert_eq!(bad["error"]["code"], error_codes::INVALID_PARAMS);
+    }
+}
+
+#[tokio::test]
+async fn tool_v0_4_0_secret_hygiene_real_backend_emits_zero_raw_secrets_and_zero_mutations() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(home.join(".ssh")).expect("mkdir .ssh");
+    std::fs::create_dir_all(home.join("Projects/demo")).expect("mkdir project");
+
+    let raw_gh = concat!("ghp", "_1234567890abcdefghijklmnopqrstuvwxyzABCD");
+    let raw_openai = concat!("sk-proj", "-abcdefghijklmnopqrstuvwxyz1234567890ABCD");
+    let zsh_history = home.join(".zsh_history");
+    std::fs::write(&zsh_history, format!("export GH_TOKEN={raw_gh}\n")).expect("write zsh history");
+    let env_bak = home.join("Projects/demo/.env.bak");
+    std::fs::write(&env_bak, format!("OPENAI_API_KEY={raw_openai}\n")).expect("write .env.bak");
+    let ssh_key = home.join(".ssh/id_ed25519");
+    std::fs::write(&ssh_key, "-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n").expect("write ssh key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ssh_key, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+    }
+
+    let before = collect_tree_snapshot(tmp.path()).expect("before snapshot");
+
+    let profile = PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "broomie-mcp-secret-test".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: Vec::new(),
+    };
+    let paths = StandardPaths::for_home(home);
+    let backend: Arc<dyn CoreBackend> = Arc::new(
+        RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), None)
+            .expect("real backend")
+            .with_read_only(true),
+    );
+
+    let resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 340,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_AUDIT_SECRET_HYGIENE,
+                "arguments": { "max_files": 200 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resp["result"]["isError"], false);
+
+    let text = resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("secret hygiene text");
+    assert!(
+        !text.contains(raw_gh),
+        "raw GitHub PAT leaked into MCP response: {text}"
+    );
+    assert!(
+        !text.contains(raw_openai),
+        "raw OpenAI key leaked into MCP response: {text}"
+    );
+
+    let payload: Value = serde_json::from_str(text).expect("valid JSON");
+    assert!(
+        payload["findings"]
+            .as_array()
+            .is_some_and(|f| !f.is_empty()),
+        "expected redacted secret findings in {payload}"
+    );
+
+    let after = collect_tree_snapshot(tmp.path()).expect("after snapshot");
+    assert_eq!(
+        before, after,
+        "secret hygiene MCP call must not mutate disk"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&ssh_key)
+            .expect("ssh key meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644, "MCP audit must never chmod ~/.ssh keys");
+    }
+}
+
+#[tokio::test]
+async fn tool_v0_4_0_plan_cleanup_deterministic_and_rejects_destructive_modes() {
+    let backend = mock_backend();
+
+    // 1. Default (profile=quick, deletion_mode=trash) + determinism across repeated runs
+    let resp1 = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 360,
+            "method": "tools/call",
+            "params": { "name": TOOL_PLAN_CLEANUP, "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(resp1["result"]["isError"], false);
+    let text1 = resp1["result"]["content"][0]["text"]
+        .as_str()
+        .expect("plan text 1");
+    let plan1: CleanupPlan = serde_json::from_str(text1).expect("CleanupPlan 1");
+    verify_cleanup_plan(&plan1, Some(&plan1.plan_sha256)).expect("plan1 verifies");
+    assert_eq!(plan1.profile, ScanProfile::Quick);
+    assert_eq!(plan1.deletion_mode, DeletionMode::Trash);
+    assert!(!plan1.items.is_empty());
+
+    let val1: Value = serde_json::from_str(text1).expect("val1");
+    assert_eq!(
+        val1["apply_command_hint"],
+        format!(
+            "broomie clean --apply-plan <plan.json> --verify-sha256 {}",
+            plan1.plan_sha256
+        )
+    );
+
+    let resp2 = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 361,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_PLAN_CLEANUP,
+                "arguments": { "profile": "quick", "deletion_mode": "trash" }
+            }
+        }),
+    )
+    .await;
+    let text2 = resp2["result"]["content"][0]["text"]
+        .as_str()
+        .expect("plan text 2");
+    let plan2: CleanupPlan = serde_json::from_str(text2).expect("CleanupPlan 2");
+    assert_eq!(plan1.plan_sha256, plan2.plan_sha256);
+    assert_eq!(plan1.total_bytes, plan2.total_bytes);
+    assert_eq!(plan1.items.len(), plan2.items.len());
+
+    // 2. Supports dev, deep, and privacy profiles + dry_run mode
+    let privacy_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 362,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_PLAN_CLEANUP,
+                "arguments": { "profile": "privacy", "deletion_mode": "dry_run" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(privacy_resp["result"]["isError"], false);
+    let privacy_plan: CleanupPlan = serde_json::from_str(
+        privacy_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("privacy plan text"),
+    )
+    .expect("privacy CleanupPlan");
+    verify_cleanup_plan(&privacy_plan, Some(&privacy_plan.plan_sha256))
+        .expect("privacy plan verifies");
+    assert_eq!(privacy_plan.deletion_mode, DeletionMode::DryRun);
+    assert!(!privacy_plan.items.is_empty());
+    assert!(
+        privacy_plan
+            .items
+            .iter()
+            .all(|i| i.category == CleanerCategory::Privacy),
+        "privacy profile must only include Privacy items"
+    );
+
+    for prof in ["dev", "deep"] {
+        let p_resp = rpc(
+            &backend,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 363,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL_PLAN_CLEANUP,
+                    "arguments": { "profile": prof, "deletion_mode": "dry_run" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(p_resp["result"]["isError"], false);
+        let p_plan: CleanupPlan = serde_json::from_str(
+            p_resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("plan text"),
+        )
+        .expect("CleanupPlan");
+        verify_cleanup_plan(&p_plan, Some(&p_plan.plan_sha256)).expect("plan verifies");
+    }
+
+    // 3. Rejects destructive deletion modes and invalid profiles/fields
+    for (case_id, args) in [
+        (370, json!({ "deletion_mode": "shred" })),
+        (371, json!({ "deletion_mode": "permanent" })),
+        (372, json!({ "deletion_mode": "Shred" })),
+        (373, json!({ "deletion_mode": "Permanent" })),
+        (374, json!({ "deletion_mode": "unlink" })),
+        (375, json!({ "profile": "nuclear" })),
+        (376, json!({ "apply": true })),
+    ] {
+        let bad = rpc(
+            &backend,
+            json!({
+                "jsonrpc": "2.0",
+                "id": case_id,
+                "method": "tools/call",
+                "params": { "name": TOOL_PLAN_CLEANUP, "arguments": args }
+            }),
+        )
+        .await;
+        assert_eq!(
+            bad["error"]["code"],
+            error_codes::INVALID_PARAMS,
+            "expected INVALID_PARAMS for id {case_id}, got {bad}"
+        );
+    }
+
+    // 4. Real read-only backend leaves isolated disk untouched
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let thumb_file = home.join(".cache/thumbnails/normal/plan_target.png");
+    std::fs::create_dir_all(thumb_file.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&thumb_file, vec![7u8; 4096]).expect("write thumb");
+    let before = collect_tree_snapshot(tmp.path()).expect("before snapshot");
+
+    let profile = PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "broomie-mcp-plan-test".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: Vec::new(),
+    };
+    let paths = StandardPaths::for_home(home);
+    let ro_backend: Arc<dyn CoreBackend> = Arc::new(
+        RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), None)
+            .expect("real backend")
+            .with_read_only(true),
+    );
+    let real_resp = rpc(
+        &ro_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 380,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_PLAN_CLEANUP,
+                "arguments": { "profile": "quick", "deletion_mode": "trash" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(real_resp["result"]["isError"], false);
+    let real_plan: CleanupPlan = serde_json::from_str(
+        real_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("real plan text"),
+    )
+    .expect("real CleanupPlan");
+    verify_cleanup_plan(&real_plan, Some(&real_plan.plan_sha256)).expect("real plan verifies");
+    let after = collect_tree_snapshot(tmp.path()).expect("after snapshot");
+    assert_eq!(before, after, "broomie_plan_cleanup must never mutate disk");
 }

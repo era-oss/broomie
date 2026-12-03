@@ -11,7 +11,11 @@ use broomie_core::daemon::protocol::{read_frame, write_frame};
 use broomie_core::daemon::server::{
     is_background_job_allowed, is_mutating_command, run_db_maintenance_once,
 };
-use broomie_core::daemon::transport::{DaemonListener, connect_stream};
+#[cfg(unix)]
+use broomie_core::daemon::transport::DaemonListener;
+use broomie_core::daemon::transport::connect_stream;
+#[cfg(unix)]
+use broomie_core::ensure_secure_socket_dir;
 use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, LinuxDistro,
     MockElevationRunner, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
@@ -25,8 +29,7 @@ use broomie_core::{
     DeletionMode, MAX_DAEMON_FRAME_BYTES, MockCoreBackend, OptimizationAction,
     OptimizationCategory, OptimizationRecommendation, OptimizationRisk, OptimizationSeverity,
     OptimizationSummary, RealCoreBackend, ServerFrame, UpdatePackage, build_id, connect_existing,
-    daemon_protocol_schema, ensure_secure_socket_dir, init_startup_exe,
-    resolve_daemon_spawn_exe_with,
+    daemon_protocol_schema, init_startup_exe, resolve_daemon_spawn_exe_with,
 };
 use chrono::Utc;
 use tempfile::TempDir;

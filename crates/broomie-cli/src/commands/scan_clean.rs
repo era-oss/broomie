@@ -11,15 +11,17 @@ use broomie_core::platform::{
     ElevationCredential, ElevationPassword, PlatformProfile, PrivilegeLevel,
 };
 use broomie_core::{
-    BroomieError, CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent,
-    DeletionMode, ScanProfile, ScanSummary, write_clean_report_ledger,
+    BroomieError, CleanItemOutcome, CleanSummary, CleanupPlan, CoreBackend, CoreCommand, CoreEvent,
+    DeletionMode, ScanProfile, ScanSummary, verify_cleanup_plan, write_clean_report_ledger,
 };
 use miette::{IntoDiagnostic, miette};
 use tokio_util::sync::CancellationToken;
 
-use crate::cli::{CleanArgs, DevArgs, InstallersArgs, ScanArgs};
+use crate::cli::{CleanArgs, DevArgs, InstallersArgs, PlanArgs, ScanArgs};
 use crate::commands::daemon::submit_detached_job;
-use crate::commands::{ConfirmPolicy, CtrlCGuard, PasswordPolicy, run_command, run_command_core};
+use crate::commands::{
+    ConfirmPolicy, CtrlCGuard, PasswordPolicy, resolve_cwd_path, run_command, run_command_core,
+};
 use crate::output::{format_bytes, pad_display, truncate, write_json};
 
 const MAX_AUTH_ATTEMPTS: usize = 3;
@@ -86,6 +88,155 @@ pub async fn run_scan(
     write_scan_human(out, &summary, "Scan Summary")
 }
 
+pub async fn run_plan(
+    args: PlanArgs,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let profile: ScanProfile = args.profile.into();
+    let deletion_mode: DeletionMode = args.mode.into();
+    let events = run_command(
+        backend,
+        CoreCommand::GenerateCleanupPlan {
+            profile,
+            deletion_mode,
+            filter: None,
+        },
+    )
+    .await?;
+
+    let plan = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::CleanupPlanReady(plan) => Some(*plan),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit CleanupPlanReady event"))?;
+
+    verify_cleanup_plan(&plan, None).map_err(miette::Report::new)?;
+
+    let saved_path = if let Some(raw_out) = args.out {
+        let resolved = resolve_cwd_path(raw_out)?;
+        let json_bytes = serde_json::to_vec_pretty(&plan).into_diagnostic()?;
+        write_file_atomic(&resolved, &json_bytes)?;
+        Some(resolved)
+    } else {
+        None
+    };
+
+    if args.json {
+        return write_json(out, &plan);
+    }
+
+    write_plan_human(out, &plan, saved_path.as_deref())
+}
+
+fn write_file_atomic(target: &std::path::Path, bytes: &[u8]) -> miette::Result<()> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).into_diagnostic()?;
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cleanup-plan.json");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .into_diagnostic()?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        if std::fs::remove_file(&tmp_path).is_err() {
+            // Best-effort cleanup of temp file.
+        }
+        return Err(err).into_diagnostic();
+    }
+    drop(file);
+    if let Err(err) = std::fs::rename(&tmp_path, target) {
+        if std::fs::remove_file(&tmp_path).is_err() {
+            // Best-effort cleanup of temp file.
+        }
+        return Err(err).into_diagnostic();
+    }
+    Ok(())
+}
+
+fn write_plan_human(
+    out: &mut dyn Write,
+    plan: &CleanupPlan,
+    saved_path: Option<&std::path::Path>,
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Verified Cleanup Plan (v{}, profile: {:?}, mode: {:?}, items: {}, total: {}, selected: {})",
+        plan.version,
+        plan.profile,
+        plan.deletion_mode,
+        plan.items.len(),
+        format_bytes(plan.total_bytes),
+        format_bytes(plan.selected_bytes)
+    )
+    .into_diagnostic()?;
+    writeln!(out, "  plan_sha256: {}", plan.plan_sha256).into_diagnostic()?;
+    if let Some(path) = saved_path {
+        writeln!(out, "  written_to:  {}", path.display()).into_diagnostic()?;
+    }
+
+    let file_arg = saved_path
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<plan.json>".to_string());
+    writeln!(
+        out,
+        "  apply_cmd:   broomie clean --apply-plan {} --verify-sha256 {}",
+        file_arg, plan.plan_sha256
+    )
+    .into_diagnostic()?;
+
+    if plan.items.is_empty() {
+        writeln!(out, "(no reclaimable items in plan)").into_diagnostic()?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "{:<3} {:<30} {:<11} {:<8} {:>10}  PATH",
+        "SEL", "ID", "CATEGORY", "RISK", "SIZE"
+    )
+    .into_diagnostic()?;
+    for item in &plan.items {
+        let sel = if item.selected_by_default {
+            "[x]"
+        } else {
+            "[ ]"
+        };
+        writeln!(
+            out,
+            "{:<3} {} {:<11} {:<8} {:>10}  {}",
+            sel,
+            pad_display(&item.id, 30),
+            format!("{:?}", item.category),
+            format!("{:?}", item.risk),
+            format_bytes(item.size_bytes),
+            item.path.display()
+        )
+        .into_diagnostic()?;
+    }
+
+    Ok(())
+}
+
 pub async fn run_clean(
     args: CleanArgs,
     backend: &Arc<dyn CoreBackend>,
@@ -93,7 +244,7 @@ pub async fn run_clean(
     password_policy: &PasswordPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let mode = if args.dry_run {
+    let mut mode = if args.dry_run {
         DeletionMode::DryRun
     } else if args.shred {
         DeletionMode::Shred
@@ -103,7 +254,8 @@ pub async fn run_clean(
         DeletionMode::Trash
     };
 
-    if args.password_stdin && !args.yes && mode != DeletionMode::DryRun {
+    if args.apply_plan.is_none() && args.password_stdin && !args.yes && mode != DeletionMode::DryRun
+    {
         return Err(miette!(
             "--password-stdin requires -y/--yes because stdin is consumed for the password"
         ));
@@ -122,7 +274,32 @@ pub async fn run_clean(
     }
 
     let has_only = !only_ids.is_empty();
-    let mut selected_items: Vec<CleanItem> = if let Some(ref ext_root) = args.external {
+    let mut selected_items: Vec<CleanItem> = if let Some(ref raw_plan_path) = args.apply_plan {
+        let plan_path = resolve_cwd_path(raw_plan_path.clone())?;
+        let raw_bytes = std::fs::read(&plan_path).into_diagnostic()?;
+        let plan: CleanupPlan = serde_json::from_slice(&raw_bytes).into_diagnostic()?;
+        verify_cleanup_plan(&plan, args.verify_sha256.as_deref()).map_err(miette::Report::new)?;
+
+        if !args.dry_run && !args.shred && !args.permanent {
+            mode = plan.deletion_mode;
+        }
+
+        if args.elevate {
+            plan.items
+                .into_iter()
+                .filter(|i| {
+                    i.selected_by_default
+                        || (i.requires_elevation.is_some()
+                            && matches!(i.risk, RiskLevel::Safe | RiskLevel::Moderate))
+                })
+                .collect()
+        } else {
+            plan.items
+                .into_iter()
+                .filter(|i| i.selected_by_default)
+                .collect()
+        }
+    } else if let Some(ref ext_root) = args.external {
         let root_owned = ext_root.clone();
         let cancel = CancellationToken::new();
         let _ctrl_c = CtrlCGuard::spawn(&cancel);
@@ -211,6 +388,12 @@ pub async fn run_clean(
         }
     };
     deduplicate_overlapping_prune_items(&mut selected_items);
+
+    if args.password_stdin && !args.yes && mode != DeletionMode::DryRun {
+        return Err(miette!(
+            "--password-stdin requires -y/--yes because stdin is consumed for the password"
+        ));
+    }
 
     let items_for_report = args.report_file.as_ref().map(|_| selected_items.clone());
 

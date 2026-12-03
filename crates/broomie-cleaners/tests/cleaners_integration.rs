@@ -138,8 +138,8 @@ async fn embedded_rules_load_and_user_overrides_work() {
     let builtin_rules = load_rules(&paths).expect("load builtin rules");
     assert_eq!(
         builtin_rules.len(),
-        26,
-        "expected 10 browsers + 9 apps + 7 agent rules"
+        28,
+        "expected 10 browsers + 9 apps + 9 agent rules"
     );
 
     let ids: Vec<&str> = builtin_rules.iter().map(|r| r.id.as_str()).collect();
@@ -163,11 +163,13 @@ async fn embedded_rules_load_and_user_overrides_work() {
         "app.cloud_office",
         "app.virtualization",
         "app.editors_gaming",
+        "agent.aider",
         "agent.caches",
         "agent.claude",
         "agent.codex",
         "agent.opencode",
         "agent.copilot",
+        "agent.gemini",
         "agent.orca",
         "agent.devin",
     ] {
@@ -219,7 +221,7 @@ paths = ["~/.cache/my-custom-app"]
     write_bytes(&paths.home.join(".cache/my-custom-app/data.bin"), b"abcdef");
 
     let merged = load_rules(&paths).expect("load merged rules");
-    assert_eq!(merged.len(), 27);
+    assert_eq!(merged.len(), 29);
     let ff = merged
         .iter()
         .find(|r| r.id == "browser.firefox")

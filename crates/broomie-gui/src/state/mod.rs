@@ -15,35 +15,39 @@ use std::path::PathBuf;
 use broomie_core::analyzer::{
     AppRemnant, BrokenFilesReport, BrowserExtensionInfo, ConfigReference, DiskSnapshotDiff,
     DiskTreeNode, DuplicateReport, HiddenSpaceInsight, HygieneScanReport, InstalledApp,
-    LargeFileEntry, MediaDuplicateReport, OrphanedAppEntry, OutdatedReport, StartupEntry,
-    ZeroLossDedupeReport,
+    LargeFileEntry, MediaDuplicateReport, OrphanedAppEntry, OutdatedReport, PersistenceAuditReport,
+    PrivacyPermissionsReport, SecretHygieneReport, StartupEntry, ZeroLossDedupeReport,
 };
+use broomie_core::cleaners::privacy::{FileMetadataReport, MetadataScrubResult, OsTraceEntry};
 use broomie_core::cleaners::{
-    CleanItem, CleanerCategory, CloudStorageSummary, DomainStorageEntry, ProjectActivityStatus,
-    RiskLevel,
+    AgentStorageReport, AiModelInventory, CleanItem, CleanerCategory, CloudStorageSummary,
+    DomainStorageEntry, GitHygieneReport, ProjectActivityStatus, RiskLevel,
 };
 use broomie_core::monitor::{
     AgentRole, AgentState, AgentTreeSnapshot, HardwareHealthSnapshot, JunkReport,
     ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus, SmartHealthGrade,
     SmartPredictiveReport, SmartTrendDelta, TimerStatus,
 };
-use broomie_core::platform::{LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel};
+use broomie_core::platform::{
+    LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel, VolumeSanitizationProfile,
+};
 use broomie_core::storage::{AuditRecord, DiskSnapshotSummary, SentinelEventRecord};
 use broomie_core::{
     AutoStartBackend, AutoStartMode, AutoStartStatus, BackendMode, BackendRuntimeInfo,
-    BackgroundJobInfo, BroomieConfig, CleanSummary, CoreBackend, CoreEvent, DaemonStatusInfo,
-    DeletionMode, DiagnosticEntry, DiagnosticLevel, InstallPackaging, Language,
-    OptimizationApplyResult, OptimizationCategory, OptimizationOutcome, OptimizationRecommendation,
-    OptimizationReport, OptimizationRisk, OptimizationSeverity, ScanProfile, ScanSummary,
-    SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult, SmartCareReport, ThemeKind,
-    TouchIdStatus, UpdateApplyResult, UpdateCheckResult, detect_install_packaging,
+    BackgroundJobInfo, BroomieConfig, CleanSummary, CleanupPlan, CoreBackend, CoreEvent,
+    DaemonStatusInfo, DeletionMode, DevInfraInventory, DiagnosticEntry, DiagnosticLevel,
+    InstallPackaging, Language, OptimizationApplyResult, OptimizationCategory, OptimizationOutcome,
+    OptimizationRecommendation, OptimizationReport, OptimizationRisk, OptimizationSeverity,
+    ScanProfile, ScanSummary, SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult,
+    SmartCareReport, ThemeKind, TouchIdStatus, UpdateApplyResult, UpdateCheckResult,
+    VirusTotalHashVerdict, detect_install_packaging,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub use actions::{FilePickTarget, FolderPickTarget, GuiAction};
 pub use agents::FlatAgentRow;
-pub use cleaner::{CargoSweepOption, CleanerCategoryFilter, RiskFilter};
+pub use cleaner::{CargoSweepOption, CleanerCategoryFilter, DevCachesSubView, RiskFilter};
 pub use disk::{AgeThresholdFilter, DiskSubView, DupesMode, GUI_LARGE_FILE_THRESHOLDS_MB};
 pub use logs::GuiLogFilter;
 pub use modals::{
@@ -291,6 +295,25 @@ pub struct GuiState {
     pub cloud_storage: Option<CloudStorageSummary>,
     pub browser_domains: Vec<DomainStorageEntry>,
 
+    // v0.4.0 Dev, Persistence, Privacy & Plan State
+    pub dev_caches_subview: DevCachesSubView,
+    pub ai_models: Option<AiModelInventory>,
+    pub agent_storage: Option<AgentStorageReport>,
+    pub selected_agent_storage_ids: BTreeSet<String>,
+    pub git_hygiene: Option<GitHygieneReport>,
+    pub dev_infra: Option<DevInfraInventory>,
+    pub persistence_audit: Option<PersistenceAuditReport>,
+    pub persistence_hide_verified_os: bool,
+    pub last_vt_verdict: Option<VirusTotalHashVerdict>,
+    pub secret_hygiene: Option<SecretHygieneReport>,
+    pub privacy_permissions: Option<PrivacyPermissionsReport>,
+    pub os_traces: Vec<OsTraceEntry>,
+    pub metadata_report: Option<FileMetadataReport>,
+    pub last_scrub_results: Vec<MetadataScrubResult>,
+    pub last_cleanup_plan: Option<CleanupPlan>,
+    pub volume_sanitization: Option<VolumeSanitizationProfile>,
+    pub privacy_hygiene_drawer_open: bool,
+
     // Dashboard & Smart Care
     pub smart_care_report: Option<SmartCareReport>,
     pub last_smart_care_result: Option<SmartCareApplyResult>,
@@ -470,6 +493,23 @@ impl GuiState {
             external_scan_duration_ms: None,
             cloud_storage: None,
             browser_domains: Vec::new(),
+            dev_caches_subview: DevCachesSubView::DevCaches,
+            ai_models: None,
+            agent_storage: None,
+            selected_agent_storage_ids: BTreeSet::new(),
+            git_hygiene: None,
+            dev_infra: None,
+            persistence_audit: None,
+            persistence_hide_verified_os: true,
+            last_vt_verdict: None,
+            secret_hygiene: None,
+            privacy_permissions: None,
+            os_traces: Vec::new(),
+            metadata_report: None,
+            last_scrub_results: Vec::new(),
+            last_cleanup_plan: None,
+            volume_sanitization: None,
+            privacy_hygiene_drawer_open: false,
             smart_care_report: None,
             last_smart_care_result: None,
             auto_start_status: None,
@@ -1868,6 +1908,187 @@ impl GuiState {
                 );
                 self.predictive_smart_reports = reports;
                 self.predictive_smart_trends = trends;
+                self.busy = false;
+            }
+            CoreEvent::CleanupPlanReady(plan) => {
+                let sha_short: String = plan.plan_sha256.chars().take(12).collect();
+                self.status_message = format!(
+                    "Cleanup plan ready: {} item(s) ({}) • sha256:{sha_short}...",
+                    plan.items.len(),
+                    format_bytes(plan.total_bytes)
+                );
+                self.last_cleanup_plan = Some(*plan);
+                self.busy = false;
+            }
+            CoreEvent::AiModelsReady(inventory) => {
+                self.status_message = format!(
+                    "AI models: {} model(s), {} orphan(s), {} duplicate cluster(s) ({})",
+                    inventory.models.len(),
+                    inventory.orphan_blobs.len(),
+                    inventory.duplicate_clusters.len(),
+                    format_bytes(inventory.total_bytes)
+                );
+                self.ai_models = Some(*inventory);
+                self.busy = false;
+            }
+            CoreEvent::AgentStorageReady(report) => {
+                let present: BTreeSet<String> =
+                    report.entries.iter().map(|e| e.id.clone()).collect();
+                self.selected_agent_storage_ids
+                    .retain(|id| present.contains(id));
+                for entry in &report.entries {
+                    if entry.is_selected_by_default {
+                        self.selected_agent_storage_ids.insert(entry.id.clone());
+                    }
+                }
+                self.status_message = format!(
+                    "Agent storage: {} store(s) ({})",
+                    report.entries.len(),
+                    format_bytes(report.total_bytes)
+                );
+                self.agent_storage = Some(*report);
+                self.busy = false;
+            }
+            CoreEvent::GitHygieneReady(report) => {
+                let orphaned = report.worktrees.iter().filter(|w| w.is_orphaned).count();
+                self.status_message = format!(
+                    "Git hygiene: {} repo(s), {orphaned} orphaned worktree(s) ({})",
+                    report.repos.len(),
+                    format_bytes(report.total_orphaned_worktree_bytes)
+                );
+                self.git_hygiene = Some(*report);
+                self.busy = false;
+            }
+            CoreEvent::DevInfraReady(inventory) => {
+                let total_entries = inventory.xcode.entries.len()
+                    + inventory.android_gradle.entries.len()
+                    + inventory.toolchains.entries.len()
+                    + inventory.containers.images.len()
+                    + inventory.vm_disks.disks.len();
+                self.status_message = format!(
+                    "Dev infra: {total_entries} entry(s), containers {} reclaimable",
+                    format_bytes(inventory.containers.total_reclaimable_bytes)
+                );
+                self.dev_infra = Some(*inventory);
+                self.busy = false;
+            }
+            CoreEvent::PersistenceAuditReady(report) => {
+                self.status_message = format!(
+                    "Persistence audit: {} total ({} unsigned, {} invalid, {} missing)",
+                    report.total_count,
+                    report.unsigned_count,
+                    report.invalid_sig_count,
+                    report.missing_binary_count
+                );
+                self.persistence_audit = Some(*report);
+                self.busy = false;
+            }
+            CoreEvent::VirusTotalHashReady(verdict) => {
+                let flagged = verdict.malicious + verdict.suspicious;
+                let level = if flagged > 0 {
+                    GuiToastLevel::Warn
+                } else {
+                    GuiToastLevel::Info
+                };
+                self.status_message = format!("VirusTotal: {}", verdict.detail);
+                self.push_toast(level, "VirusTotal", verdict.detail.clone(), None);
+                self.last_vt_verdict = Some(verdict);
+                self.busy = false;
+            }
+            CoreEvent::FileMetadataReady(report) => {
+                self.status_message = format!(
+                    "Metadata inspection: {} finding(s){} ({} removable)",
+                    report.findings.len(),
+                    if report.has_gps { " [GPS]" } else { "" },
+                    format_bytes(report.removable_bytes)
+                );
+                self.metadata_report = Some(*report);
+                self.busy = false;
+            }
+            CoreEvent::MetadataScrubCompleted(results) => {
+                let scrubbed_count = results.iter().filter(|r| r.scrubbed).count();
+                let dry_run = results.iter().any(|r| r.dry_run);
+                let tag = if dry_run { " (dry-run)" } else { "" };
+                self.status_message = format!(
+                    "Metadata scrub{tag}: {} file(s) processed ({scrubbed_count} scrubbed)",
+                    results.len()
+                );
+                self.push_toast(
+                    if dry_run {
+                        GuiToastLevel::Info
+                    } else {
+                        GuiToastLevel::Success
+                    },
+                    "Metadata Scrubber",
+                    self.status_message.clone(),
+                    None,
+                );
+                self.last_scrub_results = results;
+                self.busy = false;
+            }
+            CoreEvent::OsTracesReady(entries) => {
+                self.status_message = format!("OS activity traces: {} entry(s)", entries.len());
+                self.os_traces = entries;
+                self.busy = false;
+            }
+            CoreEvent::SecretHygieneReady(report) => {
+                self.status_message = format!(
+                    "Secret hygiene: {} finding(s) across {} scanned file(s) ({} high)",
+                    report.findings.len(),
+                    report.scanned_files,
+                    report.high_count
+                );
+                self.secret_hygiene = Some(*report);
+                self.busy = false;
+            }
+            CoreEvent::SshKeyPermissionsFixed {
+                path,
+                previous_mode: _,
+                new_mode,
+                dry_run,
+                detail,
+            } => {
+                if !dry_run
+                    && new_mode == Some(0o600)
+                    && let Some(report) = &mut self.secret_hygiene
+                {
+                    for f in &mut report.findings {
+                        if f.path == path {
+                            f.can_fix_permissions = false;
+                            f.redacted_preview = "mode=0600 (fixed)".to_string();
+                        }
+                    }
+                }
+                self.status_message = detail.clone();
+                self.push_toast(
+                    if dry_run {
+                        GuiToastLevel::Info
+                    } else {
+                        GuiToastLevel::Success
+                    },
+                    "SSH Permissions",
+                    detail,
+                    None,
+                );
+                self.busy = false;
+            }
+            CoreEvent::PrivacyPermissionsReady(report) => {
+                self.status_message =
+                    format!("Privacy permissions: {} entry(s)", report.entries.len());
+                self.privacy_permissions = Some(*report);
+                self.busy = false;
+            }
+            CoreEvent::VolumeSanitizationReady(profile) => {
+                self.status_message = format!(
+                    "Volume sanitization: {} (SSD={}, CoW={})",
+                    profile.filesystem.as_deref().unwrap_or("unknown"),
+                    profile
+                        .is_ssd
+                        .map(|b| if b { "yes" } else { "no" })
+                        .unwrap_or("unknown"),
+                    if profile.is_cow_fs { "yes" } else { "no" }
+                );
+                self.volume_sanitization = Some(profile);
                 self.busy = false;
             }
             CoreEvent::Error(msg) => {

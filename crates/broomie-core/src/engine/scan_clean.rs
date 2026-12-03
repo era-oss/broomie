@@ -6,10 +6,15 @@ use broomie_analyzer::find_empty_and_broken;
 use broomie_cleaners::dev::docker::{
     DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
 };
+use broomie_cleaners::privacy::{
+    inspect_file_metadata, scan_os_activity_traces, scrub_file_metadata,
+};
 use broomie_cleaners::{
     CleanItem, CleanerCategory, CleanerProgress, ProjectActivityStatus, ScanContext, ScanFilter,
     cargo_sweep_items_for_target, inspect_browser_domain_storage_with_cancel,
-    scan_cloud_storage_summary, scan_external_volume,
+    probe_container_inventory, scan_agent_storage_with_inspector, scan_ai_models,
+    scan_android_gradle_inventory, scan_cloud_storage_summary, scan_external_volume,
+    scan_git_hygiene, scan_toolchains_inventory, scan_vm_disk_inventory, scan_xcode_inventory,
 };
 use broomie_monitor::OsTimerCommandRunner;
 use broomie_platform::ElevationCredential;
@@ -19,13 +24,14 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{DeletionMode, ScanProfile};
-use crate::error::BroomieError;
-use crate::events::{CleanSummary, CoreEvent, ScanSummary};
+use crate::error::{BroomieError, SafetyError};
+use crate::events::{CleanSummary, CoreEvent, DevInfraInventory, ScanSummary};
 use crate::hygiene::{
     hygiene_timer_status, install_hygiene_timer_with_runner, select_hygiene_items,
     uninstall_hygiene_timer, validate_hygiene_profile_name,
 };
 use crate::optimizer::{OptimizationRegistry, OptimizeContext};
+use crate::plan::build_cleanup_plan;
 use crate::smart_care::{SmartCareApplyResult, SmartCareReport, filter_smart_care_safe_items};
 
 use super::RealCoreBackend;
@@ -710,6 +716,282 @@ impl RealCoreBackend {
         Self::emit(&events, CoreEvent::BrowserDomainStorageReady(entries)).await;
         Ok(())
     }
+
+    pub(super) async fn cmd_generate_cleanup_plan(
+        &self,
+        profile: ScanProfile,
+        deletion_mode: DeletionMode,
+        filter: Option<ScanFilter>,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let cfg = self.read_config();
+        let (effective_filter, scan_home_projects) = Self::scan_params(profile, filter);
+        let items = {
+            let ctx = ScanContext {
+                profile: &self.profile,
+                paths: &self.paths,
+                inspector: self.inspector.as_ref(),
+                idle_days_threshold: cfg.idle_days,
+                excludes: &cfg.excludes,
+                whitelist_domains: &cfg.whitelist_domains,
+                scan_home_projects,
+                include_recent_projects: false,
+                progress_tx: None,
+            };
+            self.registry
+                .scan_all(&ctx, &effective_filter, &cancel)
+                .await?
+        };
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let plan = build_cleanup_plan(profile, deletion_mode, items)?;
+        Self::emit(&events, CoreEvent::CleanupPlanReady(Box::new(plan))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_scan_ai_models(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let paths = self.paths.clone();
+        let cancel_bg = cancel.clone();
+        let inventory = tokio::task::spawn_blocking(move || scan_ai_models(&paths, &cancel_bg))
+            .await
+            .map_err(|e| BroomieError::Other(format!("scan AI models join error: {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::AiModelsReady(Box::new(inventory))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_scan_agent_storage(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let paths = self.paths.clone();
+        let inspector = self.inspector.clone();
+        let cancel_bg = cancel.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            scan_agent_storage_with_inspector(&paths, inspector.as_ref(), &cancel_bg)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("scan agent storage join error: {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::AgentStorageReady(Box::new(report))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_scan_git_hygiene(
+        &self,
+        roots: Vec<PathBuf>,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let effective_roots = if roots.is_empty() {
+            vec![self.paths.home.clone()]
+        } else {
+            roots
+        };
+        let cancel_bg = cancel.clone();
+        let report =
+            tokio::task::spawn_blocking(move || scan_git_hygiene(&effective_roots, &cancel_bg))
+                .await
+                .map_err(|e| BroomieError::Other(format!("scan git hygiene join error: {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::GitHygieneReady(Box::new(report))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_scan_dev_infra(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let paths = self.paths.clone();
+        let cancel_bg = cancel.clone();
+        let blocking_fut = async move {
+            tokio::task::spawn_blocking(move || {
+                let xcode = scan_xcode_inventory(&paths, &cancel_bg);
+                let android_gradle = scan_android_gradle_inventory(&paths, &cancel_bg);
+                let toolchains = scan_toolchains_inventory(&paths, &cancel_bg);
+                let vm_disks = scan_vm_disk_inventory(&paths);
+                (xcode, android_gradle, toolchains, vm_disks)
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("scan dev infra join error: {e}")))
+        };
+        let containers_fut = async {
+            probe_container_inventory(&self.profile, &cancel)
+                .await
+                .map_err(BroomieError::from)
+        };
+        let ((xcode, android_gradle, toolchains, vm_disks), containers) =
+            tokio::try_join!(blocking_fut, containers_fut)?;
+
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let inventory = DevInfraInventory {
+            xcode,
+            android_gradle,
+            toolchains,
+            containers,
+            vm_disks,
+        };
+        Self::emit(&events, CoreEvent::DevInfraReady(Box::new(inventory))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_inspect_file_metadata(
+        &self,
+        path: PathBuf,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let report = tokio::task::spawn_blocking(move || -> Result<_, BroomieError> {
+            Ok(inspect_file_metadata(&path)?)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("inspect file metadata join error: {e}")))??;
+        Self::emit(&events, CoreEvent::FileMetadataReady(Box::new(report))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_scrub_file_metadata(
+        &self,
+        paths: Vec<PathBuf>,
+        dry_run: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only && !dry_run {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        let guard = self.guard.clone();
+        let storage = self.storage_arc();
+        let cancel_bg = cancel.clone();
+        let results = tokio::task::spawn_blocking(move || -> Result<Vec<_>, BroomieError> {
+            // Fail-closed pre-validation of all targets before scrubbing any file.
+            for path in &paths {
+                if cancel_bg.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                guard.validate_path(path, None)?;
+                let meta = std::fs::symlink_metadata(path).map_err(|source| SafetyError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+                        path: path.clone(),
+                        reason: "symlinks cannot be metadata-scrubbed".to_string(),
+                    }));
+                }
+                if !meta.is_file() {
+                    return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+                        path: path.clone(),
+                        reason: "metadata scrub target must be a regular file".to_string(),
+                    }));
+                }
+            }
+
+            let mut out = Vec::with_capacity(paths.len());
+            for path in &paths {
+                if cancel_bg.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                out.push(scrub_file_metadata(path, dry_run)?);
+            }
+
+            if !dry_run
+                && let Some(db) = storage.as_deref()
+                && !out.is_empty()
+            {
+                let session_id = format!("metadata-scrub-{}", Utc::now().timestamp_millis());
+                let audits: Vec<AuditRecord> = out
+                    .iter()
+                    .map(|r| AuditRecord {
+                        id: None,
+                        session_id: session_id.clone(),
+                        timestamp: Utc::now(),
+                        cleaner_id: "privacy.metadata_scrub".to_string(),
+                        path: r.path.to_string_lossy().into_owned(),
+                        size_bytes: r.bytes_before.saturating_sub(r.bytes_after),
+                        deletion_mode: "MetadataScrub".to_string(),
+                        risk_level: "Safe".to_string(),
+                        outcome: if r.scrubbed {
+                            "Scrubbed".to_string()
+                        } else {
+                            "Skipped".to_string()
+                        },
+                        error_msg: if r.scrubbed {
+                            None
+                        } else {
+                            Some(r.note.clone())
+                        },
+                    })
+                    .collect();
+                db.record_audits_batch(&audits)?;
+            }
+
+            Ok(out)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("scrub file metadata join error: {e}")))??;
+
+        Self::emit(&events, CoreEvent::MetadataScrubCompleted(results)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_scan_os_traces(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let paths = self.paths.clone();
+        let entries = tokio::task::spawn_blocking(move || scan_os_activity_traces(&paths))
+            .await
+            .map_err(|e| BroomieError::Other(format!("scan OS traces join error: {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::OsTracesReady(entries)).await;
+        Ok(())
+    }
 }
 
 fn resolve_cli_exe_or_current() -> PathBuf {
@@ -782,7 +1064,7 @@ fn is_path_excluded(path: &Path, excludes: &[String]) -> bool {
     })
 }
 
-pub(super) fn compute_scan_totals(items: &[CleanItem]) -> (u64, u64) {
+pub(crate) fn compute_scan_totals(items: &[CleanItem]) -> (u64, u64) {
     let mut covered_ids: HashSet<&str> = HashSet::new();
     for full_id in [DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID] {
         if items.iter().any(|i| i.id == full_id) {

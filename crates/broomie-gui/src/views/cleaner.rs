@@ -3,8 +3,10 @@
 
 use std::collections::BTreeMap;
 
+use broomie_core::analyzer::SecretSeverity;
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory};
 use broomie_core::platform::CloudProvider;
+use broomie_core::{DeletionMode, verify_cleanup_plan};
 use broomie_i18n::tr;
 use rune::{Cx, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
@@ -16,8 +18,8 @@ use crate::components::inspector::{
     section_card, status_pill,
 };
 use crate::state::{
-    CleanerCategoryFilter, FolderPickTarget, GuiAction, GuiListKind, GuiState, RiskFilter,
-    format_bytes, format_cleaner_category, format_deletion_mode,
+    CleanerCategoryFilter, FilePickTarget, FolderPickTarget, GuiAction, GuiListKind, GuiState,
+    RiskFilter, format_bytes, format_cleaner_category, format_deletion_mode, format_scan_profile,
 };
 use crate::theme::BroomieTheme;
 use crate::views::pagination_bar;
@@ -171,6 +173,30 @@ pub fn render<S: GuiHost>(
                         })
                         .build(k)
                         .key("cleaner-export-report-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "plan.title"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::GenerateCleanupPlan);
+                        })
+                        .build(k)
+                        .key("cleaner-generate-plan-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "gui.cleaner.cat_privacy"))
+                        .variant(if state.privacy_hygiene_drawer_open {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::TogglePrivacyHygieneDrawer);
+                        })
+                        .build(k)
+                        .key("cleaner-privacy-drawer-btn"),
                 )
                 .child(
                     Button::new(tr(lang, "gui.cleaner.run_clean"))
@@ -456,15 +482,627 @@ pub fn render<S: GuiHost>(
         })
         .build(k);
 
-    col()
+    let mut root_col = col()
         .key("view-cleaner")
         .w_full()
         .min_h(0.0)
         .gap(12.0)
-        .child(toolbar)
+        .child(toolbar);
+
+    if state.deletion_mode == DeletionMode::Shred {
+        root_col = root_col.child(render_nist_guidance_banner(state, theme, dispatch));
+    }
+
+    root_col = root_col
         .child(split)
         .child(render_cloud_storage_card(state, theme, dispatch))
-        .child(render_browser_domains_card(state, theme, dispatch))
+        .child(render_browser_domains_card(state, theme, dispatch));
+
+    if state.last_cleanup_plan.is_some() || state.privacy_hygiene_drawer_open {
+        root_col = root_col.child(render_cleanup_plan_card(state, theme, dispatch));
+    }
+
+    if state.privacy_hygiene_drawer_open {
+        root_col = root_col.child(render_privacy_hygiene_section(state, theme, dispatch));
+    }
+
+    root_col
+}
+
+fn render_nist_guidance_banner<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let mut c = col()
+        .key("cleaner-nist-guidance")
+        .w_full()
+        .padding(10.0)
+        .gap(6.0)
+        .radius(k.radius.sm)
+        .fill(k.c.warning.bg)
+        .border(1.0, k.c.warning.border)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(tr(lang, "privacy.nist_ssd_note"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.warning.fg)
+                        .wrap()
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new(tr(lang, "jobs.refresh"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ProbeVolumeSanitization);
+                        })
+                        .build(k)
+                        .key("nist-probe-btn"),
+                ),
+        );
+
+    if let Some(prof) = &state.volume_sanitization {
+        c = c.child(
+            text(format!(
+                "Volume: {} • SSD: {} • CoW: {} — {}",
+                prof.filesystem.as_deref().unwrap_or("unknown"),
+                prof.is_ssd
+                    .map(|b| if b { "yes" } else { "no" })
+                    .unwrap_or("unknown"),
+                if prof.is_cow_fs { "yes" } else { "no" },
+                prof.nist_guidance
+            ))
+            .font(k.ty.mono)
+            .color(k.c.text_base)
+            .wrap(),
+        );
+    }
+    c
+}
+
+fn render_cleanup_plan_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+
+    let gen_btn = Button::new(tr(lang, "plan.title"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::GenerateCleanupPlan);
+        })
+        .build(k)
+        .key("plan-generate-btn");
+
+    let mut actions = vec![gen_btn];
+    if state.last_cleanup_plan.is_some() {
+        actions.push(
+            Button::new(tr(lang, "plan.apply_dry_run"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::DryRunCleanupPlan);
+                })
+                .build(k)
+                .key("plan-dry-run-btn"),
+        );
+    }
+
+    let body = if let Some(plan) = &state.last_cleanup_plan {
+        let verified = verify_cleanup_plan(plan, None).is_ok();
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(if verified {
+                        status_pill(
+                            theme,
+                            tr(lang, "plan.verify_sha256"),
+                            k.c.success.fg,
+                            k.c.success.bg,
+                            k.c.success.border,
+                        )
+                    } else {
+                        status_pill(
+                            theme,
+                            "Integrity Mismatch",
+                            k.c.danger.fg,
+                            k.c.danger.bg,
+                            k.c.danger.border,
+                        )
+                    })
+                    .child(neutral_badge(
+                        theme,
+                        format!(
+                            "{} • {} • {} items • {} ({} selected)",
+                            format_scan_profile(plan.profile),
+                            format_deletion_mode(plan.deletion_mode),
+                            plan.items.len(),
+                            format_bytes(plan.total_bytes),
+                            format_bytes(plan.selected_bytes),
+                        ),
+                    )),
+            )
+            .child(copyable_command_box(
+                theme,
+                "plan-sha256-copy",
+                &plan.plan_sha256,
+                "Cleanup plan SHA-256 copied",
+                dispatch,
+            ))
+    } else {
+        empty_state(
+            theme,
+            "plan-empty",
+            tr(lang, "plan.title"),
+            "Generate a deterministic, SHA-256-verified cleanup plan before applying maintenance.",
+        )
+    };
+
+    section_card(
+        theme,
+        "cleaner-cleanup-plan-card",
+        tr(lang, "plan.title"),
+        Some(tr(lang, "plan.verify_sha256").to_string()),
+        Some(k.c.info.fg),
+        None,
+        actions,
+        body,
+    )
+}
+
+/// Shared v0.4.0 Privacy & Hygiene section surfaced in both Cleaner and Optimize views.
+pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+
+    // 1. OS Activity Traces
+    let traces_body = if state.os_traces.is_empty() {
+        empty_state(
+            theme,
+            "privacy-os-traces-empty",
+            tr(lang, "privacy.os_traces"),
+            "Scan OS activity traces (XBEL recent files, macOS SharedFileList, Windows Jump Lists).",
+        )
+    } else {
+        let mut tcol = col().w_full().gap(6.0);
+        for (idx, trace) in state.os_traces.iter().enumerate() {
+            tcol = tcol.child(
+                row()
+                    .key(format!("os-trace-row-{idx}"))
+                    .w_full()
+                    .padding(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .child(text(&trace.name).font(k.ty.ui_medium).color(k.c.text_base))
+                    .child(if trace.safe_to_clean {
+                        status_pill(
+                            theme,
+                            "Safe",
+                            k.c.success.fg,
+                            k.c.success.bg,
+                            k.c.success.border,
+                        )
+                    } else {
+                        status_pill(
+                            theme,
+                            "Audit Only",
+                            k.c.info.fg,
+                            k.c.info.bg,
+                            k.c.info.border,
+                        )
+                    })
+                    .child(spacer())
+                    .child(
+                        text(format_bytes(trace.size_bytes))
+                            .font(k.ty.mono)
+                            .color(k.c.text_accent),
+                    )
+                    .child(
+                        text(format!("{} — {}", trace.path.display(), trace.note))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .truncate(),
+                    ),
+            );
+        }
+        tcol
+    };
+    let os_traces_card = section_card(
+        theme,
+        "privacy-os-traces-card",
+        tr(lang, "privacy.os_traces"),
+        None,
+        None,
+        None,
+        vec![
+            Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ScanOsTraces);
+                })
+                .build(k)
+                .key("privacy-os-traces-scan-btn"),
+            Button::new(tr(lang, "gui.cleaner.run_clean"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(state.os_trace_clean_items().is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestCleanOsTraces);
+                })
+                .build(k)
+                .key("privacy-os-traces-clean-btn"),
+        ],
+        traces_body,
+    );
+
+    // 2. Plaintext Secret Hygiene Audit (strictly redacted)
+    let mut secret_col = col().w_full().gap(6.0).child(
+        row()
+            .w_full()
+            .padding(8.0)
+            .radius(k.radius.sm)
+            .fill(k.c.info.bg)
+            .border(1.0, k.c.info.border)
+            .child(
+                text(tr(lang, "privacy.secret_redacted_note"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.info.fg)
+                    .wrap(),
+            ),
+    );
+    if let Some(report) = &state.secret_hygiene {
+        if report.findings.is_empty() {
+            secret_col = secret_col.child(
+                text(format!(
+                    "No plaintext secret findings ({} file(s) scanned).",
+                    report.scanned_files
+                ))
+                .font(k.ty.small)
+                .color(k.c.success.fg),
+            );
+        } else {
+            for (idx, finding) in report.findings.iter().enumerate() {
+                let sev_role = match finding.severity {
+                    SecretSeverity::High => k.c.danger,
+                    SecretSeverity::Medium => k.c.warning,
+                    SecretSeverity::Low => k.c.info,
+                };
+                let loc = match finding.line_number {
+                    Some(line) => format!("{}:{}", finding.path.display(), line),
+                    None => finding.path.display().to_string(),
+                };
+                let mut frow = row()
+                    .key(format!("secret-finding-row-{idx}"))
+                    .w_full()
+                    .padding(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .child(status_pill(
+                        theme,
+                        format!("{:?}", finding.severity),
+                        sev_role.fg,
+                        sev_role.bg,
+                        sev_role.border,
+                    ))
+                    .child(neutral_badge(theme, &finding.rule_id))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .gap(2.0)
+                            .child(
+                                text(format!("{loc} • {}", finding.redacted_preview))
+                                    .font(k.ty.mono)
+                                    .color(k.c.text_base)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(&finding.remediation)
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .wrap(),
+                            ),
+                    );
+                if finding.can_fix_permissions {
+                    let fix_path = finding.path.clone();
+                    frow = frow.child(
+                        Button::new(tr(lang, "privacy.fix_ssh_perms"))
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::RequestFixSshKeyPermissions {
+                                        path: fix_path.clone(),
+                                        dry_run: false,
+                                    },
+                                );
+                            })
+                            .build(k)
+                            .key(format!("privacy-fix-ssh-perms-btn-{idx}")),
+                    );
+                }
+                secret_col = secret_col.child(frow);
+            }
+        }
+    }
+    let secret_card = section_card(
+        theme,
+        "privacy-secret-hygiene-card",
+        tr(lang, "privacy.secret_audit"),
+        None,
+        Some(k.c.warning.fg),
+        None,
+        vec![
+            Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::AuditSecretHygiene);
+                })
+                .build(k)
+                .key("privacy-secret-audit-btn"),
+        ],
+        secret_col,
+    );
+
+    // 3. Privacy Permissions Audit
+    let perms_body = if let Some(report) = &state.privacy_permissions {
+        let mut pcol = col().w_full().gap(6.0);
+        for note in &report.source_notes {
+            pcol = pcol.child(text(note).font(k.ty.small).color(k.c.text_muted).wrap());
+        }
+        if report.entries.is_empty() {
+            pcol = pcol.child(
+                text("No application privacy permissions recorded.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            );
+        } else {
+            for (idx, entry) in report.entries.iter().take(40).enumerate() {
+                pcol = pcol.child(
+                    row()
+                        .key(format!("privacy-perm-row-{idx}"))
+                        .w_full()
+                        .padding(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .flex_wrap()
+                        .radius(k.radius.sm)
+                        .fill(k.c.layer_02)
+                        .child(
+                            text(&entry.app_name)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(neutral_badge(theme, format!("{:?}", entry.category)))
+                        .child(if entry.granted {
+                            status_pill(
+                                theme,
+                                "Granted",
+                                k.c.warning.fg,
+                                k.c.warning.bg,
+                                k.c.warning.border,
+                            )
+                        } else {
+                            status_pill(
+                                theme,
+                                "Denied",
+                                k.c.success.fg,
+                                k.c.success.bg,
+                                k.c.success.border,
+                            )
+                        })
+                        .child(neutral_badge(theme, &entry.source))
+                        .child(spacer())
+                        .child(
+                            text(&entry.detail)
+                                .font(k.ty.mono)
+                                .color(k.c.text_muted)
+                                .truncate(),
+                        ),
+                );
+            }
+        }
+        pcol
+    } else {
+        empty_state(
+            theme,
+            "privacy-perms-empty",
+            tr(lang, "privacy.permissions_audit"),
+            "Inspect TCC, Flatpak overrides, and Windows ConsentStore permissions.",
+        )
+    };
+    let perms_card = section_card(
+        theme,
+        "privacy-permissions-card",
+        tr(lang, "privacy.permissions_audit"),
+        None,
+        None,
+        None,
+        vec![
+            Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::AuditPrivacyPermissions);
+                })
+                .build(k)
+                .key("privacy-permissions-audit-btn"),
+        ],
+        perms_body,
+    );
+
+    // 4. EXIF / Document Metadata Scrubber
+    let mut scrub_actions = vec![
+        Button::new(tr(lang, "picker.choose_file"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::PickFile(FilePickTarget::MetadataInspect));
+            })
+            .build(k)
+            .key("privacy-metadata-pick-btn"),
+    ];
+    if let Some(rep) = &state.metadata_report
+        && rep.supported_for_scrub
+    {
+        let p_dry = rep.path.clone();
+        let p_scrub = rep.path.clone();
+        scrub_actions.push(
+            Button::new(tr(lang, "delete_mode.dry_run"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestScrubFileMetadata {
+                            paths: vec![p_dry.clone()],
+                            dry_run: true,
+                        },
+                    );
+                })
+                .build(k)
+                .key("privacy-metadata-dry-run-btn"),
+        );
+        scrub_actions.push(
+            Button::new(tr(lang, "privacy.scrub_metadata"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestScrubFileMetadata {
+                            paths: vec![p_scrub.clone()],
+                            dry_run: false,
+                        },
+                    );
+                })
+                .build(k)
+                .key("privacy-metadata-scrub-btn"),
+        );
+    }
+
+    let mut meta_col = col().w_full().gap(6.0);
+    if let Some(rep) = &state.metadata_report {
+        let mut head_row = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(rep.path.display().to_string())
+                    .font(k.ty.mono)
+                    .color(k.c.text_base),
+            )
+            .child(neutral_badge(theme, format!("{:?}", rep.format)))
+            .child(neutral_badge(
+                theme,
+                format!("{} removable", format_bytes(rep.removable_bytes)),
+            ));
+        if rep.has_gps {
+            head_row = head_row.child(status_pill(
+                theme,
+                tr(lang, "privacy.scrub_gps_found"),
+                k.c.danger.fg,
+                k.c.danger.bg,
+                k.c.danger.border,
+            ));
+        }
+        meta_col = meta_col.child(head_row);
+        for (idx, f) in rep.findings.iter().enumerate() {
+            meta_col = meta_col.child(
+                row()
+                    .key(format!("metadata-finding-{idx}"))
+                    .w_full()
+                    .padding(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_02)
+                    .child(neutral_badge(theme, &f.key))
+                    .child(
+                        text(&f.summary)
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .wrap(),
+                    ),
+            );
+        }
+    } else {
+        meta_col = meta_col.child(
+            text("Choose a JPEG, PNG, WebP, or PDF file to inspect and losslessly scrub EXIF/XMP/author metadata.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    }
+    for (idx, res) in state.last_scrub_results.iter().enumerate() {
+        meta_col = meta_col.child(kv_row(
+            theme,
+            &format!("Scrub Result #{}", idx + 1),
+            format!(
+                "{} ({:?}): {} -> {} ({} chunks) — {}",
+                res.path.display(),
+                res.format,
+                format_bytes(res.bytes_before),
+                format_bytes(res.bytes_after),
+                res.chunks_removed,
+                res.note
+            ),
+            true,
+        ));
+    }
+
+    let scrub_card = section_card(
+        theme,
+        "privacy-metadata-scrub-card",
+        tr(lang, "privacy.scrub_metadata"),
+        None,
+        None,
+        None,
+        scrub_actions,
+        meta_col,
+    );
+
+    col()
+        .key("privacy-hygiene-section")
+        .w_full()
+        .gap(12.0)
+        .child(os_traces_card)
+        .child(secret_card)
+        .child(perms_card)
+        .child(scrub_card)
 }
 
 fn format_cloud_provider(provider: CloudProvider) -> &'static str {

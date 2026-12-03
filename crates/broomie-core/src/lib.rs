@@ -10,6 +10,7 @@ pub mod events;
 pub mod hygiene;
 pub mod media_cache;
 pub mod optimizer;
+pub mod plan;
 mod recovery_bridge;
 pub mod safety;
 pub mod sentinel;
@@ -53,11 +54,12 @@ pub use diagnostics::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use engine::MockCoreBackend;
-pub use engine::RealCoreBackend;
+pub use engine::{RealCoreBackend, parse_virustotal_file_json};
 pub use error::{BroomieError, SafetyError};
 pub use events::{
     BackendMode, BackendRuntimeInfo, CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand,
-    CoreEvent, DaemonControl, RecoverySessionSummary, ScanSummary,
+    CoreEvent, DaemonControl, DevInfraInventory, RecoverySessionSummary, ScanSummary,
+    VirusTotalHashVerdict,
 };
 pub use hygiene::{
     hygiene_timer_status, hygiene_timer_status_with_runner, install_hygiene_timer,
@@ -75,6 +77,7 @@ pub use optimizer::{
     evaluate_btrfs_snapshot_advisory, evaluate_hardware_health_recommendation,
     parse_wslconfig_sparse_vhd,
 };
+pub use plan::{CLEANUP_PLAN_VERSION, CleanupPlan, build_cleanup_plan, verify_cleanup_plan};
 pub use safety::{
     SafetyGuard, clean_item_from_duplicate_path, clean_item_from_hygiene_path,
     clean_item_from_large_file, clean_item_from_remnant, write_clean_report_ledger,

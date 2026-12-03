@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use broomie_core::platform::{PlatformProfile, StandardPaths};
-use broomie_core::{BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, ScanProfile};
+use broomie_core::{
+    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode, ScanProfile,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -289,6 +291,40 @@ async fn task_kind_does_not_alias_distinct_commands_or_cancel_siblings() {
         CoreCommand::InspectBrowserDomainStorage,
         CoreCommand::ListBrowserExtensions,
         CoreCommand::SamplePredictiveSmart,
+        CoreCommand::GenerateCleanupPlan {
+            profile: ScanProfile::Deep,
+            deletion_mode: DeletionMode::Trash,
+            filter: None,
+        },
+        CoreCommand::ScanAiModels,
+        CoreCommand::ScanAgentStorage,
+        CoreCommand::ScanGitHygiene {
+            roots: vec![PathBuf::from("/tmp")],
+        },
+        CoreCommand::ScanDevInfra,
+        CoreCommand::AuditPersistence {
+            hide_verified_os: true,
+        },
+        CoreCommand::LookupVirusTotalHash {
+            sha256: "a".repeat(64),
+        },
+        CoreCommand::InspectFileMetadata {
+            path: PathBuf::from("/tmp/photo.jpg"),
+        },
+        CoreCommand::ScrubFileMetadata {
+            paths: vec![PathBuf::from("/tmp/photo.jpg")],
+            dry_run: true,
+        },
+        CoreCommand::ScanOsTraces,
+        CoreCommand::AuditSecretHygiene { max_files: 100 },
+        CoreCommand::FixSshKeyPermissions {
+            path: PathBuf::from("/tmp/.ssh/id_ed25519"),
+            dry_run: true,
+        },
+        CoreCommand::AuditPrivacyPermissions,
+        CoreCommand::ProbeVolumeSanitization {
+            path: PathBuf::from("/tmp"),
+        },
     ];
 
     // Verify pairwise distinct TaskKinds for all of the above
@@ -461,4 +497,90 @@ fn panic_hook_only_claims_restore_on_owner_thread() {
 
     drop(guard);
     assert!(!GUARD_PANIC_ACTIVE.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn v0_4_0_all_14_core_event_handlers_populate_state_and_clear_busy() {
+    let mock = MockCoreBackend::new();
+    let mut cfg = mock.config();
+    cfg.virustotal_api_key = Some("vt-test-key".to_string());
+
+    let mut state = AppState::new(mock.profile(), cfg.clone(), mock.paths(), None);
+    let root_cancel = CancellationToken::new();
+    let mut tracker = TaskTracker::new(root_cancel.clone());
+    let backend: Arc<dyn CoreBackend> = Arc::new(mock);
+
+    let (cfg_tx, mut cfg_rx) = mpsc::channel(4);
+    backend
+        .execute(
+            CoreCommand::SaveConfig(cfg),
+            cfg_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("save config on mock");
+    while cfg_rx.try_recv().is_ok() {}
+
+    let cmds = vec![
+        CoreCommand::GenerateCleanupPlan {
+            profile: ScanProfile::Deep,
+            deletion_mode: DeletionMode::Trash,
+            filter: None,
+        },
+        CoreCommand::ScanAiModels,
+        CoreCommand::ScanAgentStorage,
+        CoreCommand::ScanGitHygiene {
+            roots: vec![backend.paths().home],
+        },
+        CoreCommand::ScanDevInfra,
+        CoreCommand::AuditPersistence {
+            hide_verified_os: true,
+        },
+        CoreCommand::LookupVirusTotalHash {
+            sha256: "b".repeat(64),
+        },
+        CoreCommand::InspectFileMetadata {
+            path: backend.paths().home.join("photo.jpg"),
+        },
+        CoreCommand::ScrubFileMetadata {
+            paths: vec![backend.paths().home.join("photo.jpg")],
+            dry_run: true,
+        },
+        CoreCommand::ScanOsTraces,
+        CoreCommand::AuditSecretHygiene { max_files: 200 },
+        CoreCommand::FixSshKeyPermissions {
+            path: backend.paths().home.join(".ssh/id_ed25519"),
+            dry_run: true,
+        },
+        CoreCommand::AuditPrivacyPermissions,
+        CoreCommand::ProbeVolumeSanitization {
+            path: backend.paths().home,
+        },
+    ];
+
+    let (tx, mut rx) = mpsc::channel(128);
+    for cmd in cmds {
+        tracker.spawn(backend.clone(), cmd, tx.clone());
+    }
+    drop(tx);
+    while let Some(msg) = rx.recv().await {
+        apply_tagged_core_msg(msg, &mut tracker, &mut state);
+    }
+
+    assert!(!state.is_busy);
+    assert!(state.last_cleanup_plan.is_some());
+    assert!(state.ai_models.is_some());
+    assert!(state.agent_storage.is_some());
+    assert!(state.git_hygiene.is_some());
+    assert!(state.dev_infra.is_some());
+    assert!(state.persistence_audit.is_some());
+    assert!(state.last_vt_verdict.is_some());
+    assert!(state.last_metadata_report.is_some());
+    assert_eq!(state.last_metadata_scrub_results.len(), 1);
+    assert!(!state.os_traces.is_empty());
+    assert!(state.secret_hygiene.is_some());
+    assert!(state.last_ssh_perm_fix.is_some());
+    assert!(state.privacy_permissions.is_some());
+    assert!(state.last_volume_sanitization.is_some());
+    root_cancel.cancel();
 }

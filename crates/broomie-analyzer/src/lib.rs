@@ -9,7 +9,10 @@ pub mod error;
 pub mod hygiene_deep;
 pub mod media_dedupe;
 pub mod outdated;
+pub mod persistence;
+pub mod privacy_audit;
 pub mod reflink;
+pub mod secret_hygiene;
 pub mod startup;
 pub mod treemap;
 pub mod uninstaller;
@@ -36,15 +39,33 @@ pub use hygiene_deep::{
 };
 pub use media_dedupe::{
     CachedMediaHash, MediaDuplicateGroup, MediaDuplicateReport, MediaHashCache, MediaItem,
-    MediaKind, compute_image_dhash, find_media_duplicates, hamming_distance,
+    MediaKind, compute_audio_fingerprint, compute_audio_fingerprint_from_bytes,
+    compute_image_dhash, find_media_duplicates, hamming_distance,
 };
 pub use outdated::{
     OutdatedPackage, OutdatedReport, collect_outdated_packages, parse_brew_outdated_json,
     parse_flatpak_updates, parse_mise_outdated_json, parse_pacman_qu, parse_winget_upgrade,
 };
+pub use persistence::{
+    PersistenceAuditReport, PersistenceCategory, PersistenceEntry, PersistenceScope,
+    audit_persistence, build_persistence_report, evaluate_persistence_risk_notes,
+    extract_executable_path, parse_cron_entries, parse_launch_plist_persistence,
+    parse_macos_system_extensions_plist, parse_sfltool_dumpbtm, parse_systemd_unit_persistence,
+    parse_windows_schtasks_csv, parse_windows_services_text, parse_windows_shell_context_menu_text,
+};
+pub use privacy_audit::{
+    AppPermissionEntry, PermissionCategory, PrivacyPermissionsReport, audit_privacy_permissions,
+    map_tcc_service_to_category, parse_flatpak_override, parse_tcc_access_lines,
+    parse_windows_consent_store,
+};
 pub use reflink::{
     DedupeAction, ZeroLossDedupeItemResult, ZeroLossDedupeReport, deduplicate_group_zero_loss,
     query_file_physical_offset,
+};
+pub use secret_hygiene::{
+    SecretFindingKind, SecretHygieneFinding, SecretHygieneReport, SecretSeverity,
+    audit_secret_hygiene, audit_secret_hygiene_with_roots, redact_secret,
+    scan_text_redacted_tokens,
 };
 pub use startup::{StartupBackend, StartupEntry, list_startup_entries, set_startup_enabled};
 pub use treemap::{NestedBarRow, TreemapRect, build_nested_bar_rows, compute_squarified_treemap};

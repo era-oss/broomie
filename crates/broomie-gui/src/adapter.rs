@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use broomie_core::analyzer::LargeOldFilter;
-use broomie_core::cleaners::CleanItem;
+use broomie_core::cleaners::{CleanItem, ScanFilter};
 use broomie_core::monitor::ReapAction;
 use broomie_core::platform::ElevationCredential;
 use broomie_core::{
@@ -97,13 +97,18 @@ impl GuiAdapter {
                     },
                     CoreCommand::ScanCloudStorage,
                     CoreCommand::InspectBrowserDomainStorage,
+                    CoreCommand::ScanOsTraces,
+                    CoreCommand::AuditSecretHygiene { max_files: 64 },
+                    CoreCommand::AuditPrivacyPermissions,
+                    CoreCommand::ProbeVolumeSanitization {
+                        path: self.backend.paths().home,
+                    },
                 ];
                 self.dispatch_section_commands(state, "Cleaner", cmds, cancel)
                     .await?;
             }
             GuiSection::DevCaches => {
-                self.dispatch_command_cancellable(
-                    state,
+                let cmds = [
                     CoreCommand::ScanCleaners {
                         profile: ScanProfile::Dev,
                         filter: None,
@@ -111,9 +116,13 @@ impl GuiAdapter {
                         include_recent_projects: state.dev_include_recent,
                         sweep_days: state.dev_sweep_days.days(),
                     },
-                    cancel,
-                )
-                .await?;
+                    CoreCommand::ScanAiModels,
+                    CoreCommand::ScanAgentStorage,
+                    CoreCommand::ScanGitHygiene { roots: Vec::new() },
+                    CoreCommand::ScanDevInfra,
+                ];
+                self.dispatch_section_commands(state, "Dev Caches", cmds, cancel)
+                    .await?;
             }
             GuiSection::Disk => {
                 let root = if state.disk_root.as_os_str().is_empty() {
@@ -228,6 +237,9 @@ impl GuiAdapter {
                     CoreCommand::ScanOutdatedPackages,
                     CoreCommand::ListStartup,
                     CoreCommand::ListBrowserExtensions,
+                    CoreCommand::AuditPersistence {
+                        hide_verified_os: state.persistence_hide_verified_os,
+                    },
                 ];
                 self.dispatch_section_commands(state, "Apps & Startup", cmds, cancel)
                     .await?;
@@ -236,6 +248,9 @@ impl GuiAdapter {
                 let mut cmds = vec![
                     CoreCommand::ScanOptimizations,
                     CoreCommand::GetTouchIdStatus,
+                    CoreCommand::ScanOsTraces,
+                    CoreCommand::AuditSecretHygiene { max_files: 64 },
+                    CoreCommand::AuditPrivacyPermissions,
                 ];
                 for profile in &state.config.hygiene_profiles {
                     cmds.push(CoreCommand::HygieneTimerStatus {
@@ -749,6 +764,137 @@ impl GuiAdapter {
             CancellationToken::new(),
         )
         .await
+    }
+
+    /// Generates a deterministic, SHA-256-verified [`broomie_core::CleanupPlan`].
+    pub async fn generate_cleanup_plan(
+        &self,
+        state: &mut GuiState,
+        profile: ScanProfile,
+        deletion_mode: DeletionMode,
+        filter: Option<ScanFilter>,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command(
+            state,
+            CoreCommand::GenerateCleanupPlan {
+                profile,
+                deletion_mode,
+                filter,
+            },
+        )
+        .await
+    }
+
+    /// Scans local AI/LLM model runtimes, orphan blobs, and duplicate weights.
+    pub async fn scan_ai_models(&self, state: &mut GuiState) -> Result<(), GuiError> {
+        self.dispatch_command(state, CoreCommand::ScanAiModels)
+            .await
+    }
+
+    /// Scans AI coding agent storage (Cursor, Claude Code, Cline, etc.).
+    pub async fn scan_agent_storage(&self, state: &mut GuiState) -> Result<(), GuiError> {
+        self.dispatch_command(state, CoreCommand::ScanAgentStorage)
+            .await
+    }
+
+    /// Scans Git repositories under `roots` for bloat and orphaned worktrees.
+    pub async fn scan_git_hygiene(
+        &self,
+        state: &mut GuiState,
+        roots: Vec<PathBuf>,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command(state, CoreCommand::ScanGitHygiene { roots })
+            .await
+    }
+
+    /// Scans Mobile SDKs, toolchains, containers, and VM virtual disks.
+    pub async fn scan_dev_infra(&self, state: &mut GuiState) -> Result<(), GuiError> {
+        self.dispatch_command(state, CoreCommand::ScanDevInfra)
+            .await
+    }
+
+    /// Audits OS persistence items with local signature/package trust verification.
+    pub async fn audit_persistence(
+        &self,
+        state: &mut GuiState,
+        hide_verified_os: bool,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command(state, CoreCommand::AuditPersistence { hide_verified_os })
+            .await
+    }
+
+    /// Performs an opt-in VirusTotal SHA-256 reputation lookup.
+    pub async fn lookup_virustotal_hash(
+        &self,
+        state: &mut GuiState,
+        sha256: String,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command(state, CoreCommand::LookupVirusTotalHash { sha256 })
+            .await
+    }
+
+    /// Inspects embedded metadata (EXIF/XMP/PDF) on `path`.
+    pub async fn inspect_file_metadata(
+        &self,
+        state: &mut GuiState,
+        path: PathBuf,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command(state, CoreCommand::InspectFileMetadata { path })
+            .await
+    }
+
+    /// Losslessly scrubs embedded metadata from `paths`.
+    pub async fn scrub_file_metadata(
+        &self,
+        state: &mut GuiState,
+        paths: Vec<PathBuf>,
+        dry_run: bool,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command(state, CoreCommand::ScrubFileMetadata { paths, dry_run })
+            .await
+    }
+
+    /// Discovers OS activity traces (XBEL, macOS SharedFileList, Windows Jump Lists).
+    pub async fn scan_os_traces(&self, state: &mut GuiState) -> Result<(), GuiError> {
+        self.dispatch_command(state, CoreCommand::ScanOsTraces)
+            .await
+    }
+
+    /// Runs a strictly-redacted developer secret hygiene audit.
+    pub async fn audit_secret_hygiene(
+        &self,
+        state: &mut GuiState,
+        max_files: usize,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command(state, CoreCommand::AuditSecretHygiene { max_files })
+            .await
+    }
+
+    /// Fixes weak SSH private key permissions inside `~/.ssh` to `0600`.
+    pub async fn fix_ssh_key_permissions(
+        &self,
+        state: &mut GuiState,
+        path: PathBuf,
+        dry_run: bool,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command(state, CoreCommand::FixSshKeyPermissions { path, dry_run })
+            .await
+    }
+
+    /// Audits cross-platform application privacy permissions (Flatpak / TCC / ConsentStore).
+    pub async fn audit_privacy_permissions(&self, state: &mut GuiState) -> Result<(), GuiError> {
+        self.dispatch_command(state, CoreCommand::AuditPrivacyPermissions)
+            .await
+    }
+
+    /// Probes storage media characteristics for NIST SP 800-88 Rev. 2 sanitization guidance.
+    pub async fn probe_volume_sanitization(
+        &self,
+        state: &mut GuiState,
+        path: PathBuf,
+    ) -> Result<(), GuiError> {
+        self.dispatch_command(state, CoreCommand::ProbeVolumeSanitization { path })
+            .await
     }
 
     /// Queries live daemon status and background jobs when connected to a shared daemon.

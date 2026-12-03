@@ -7,8 +7,8 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use throbber_widgets_tui::{BRAILLE_SIX, Throbber, WhichUse};
 
 use crate::app::{
-    AppState, DiskSubView, FocusPane, RadarSubView, RecoverySubView, StatusLevel, TabId,
-    ToolsSubView,
+    AppState, CleanerSubView, DevSubView, DiskSubView, FocusPane, RadarSubView, RecoverySubView,
+    StatusLevel, TabId, ToolsSubView,
 };
 use crate::components::widgets::{
     Glyphs, LayoutTier, format_bytes, format_compact_bytes, format_os_label, glyphs,
@@ -1090,15 +1090,64 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                 ("c", "key.clean"),
                 ("Ctrl+P", "key.palette"),
             ],
-            TabId::Cleaner | TabId::DevCaches => vec![
-                ("Space", "key.select"),
-                ("a", "key.safe"),
-                ("c", "key.clean"),
-                ("e", "key.admin"),
-                ("s", "key.scan"),
-                ("w", "key.inspector"),
-                ("/", "key.filter"),
-            ],
+            TabId::Cleaner => match state.cleaner_subview {
+                CleanerSubView::Items => vec![
+                    ("Space", "key.select"),
+                    ("a", "key.safe"),
+                    ("c", "key.clean"),
+                    ("e", "key.admin"),
+                    ("p", "plan.title"),
+                    ("m", "delete_mode.shred"),
+                    ("h/l", "key.subview"),
+                    ("s", "key.scan"),
+                    ("w", "key.inspector"),
+                ],
+                CleanerSubView::OsTraces => vec![
+                    ("Space", "key.select"),
+                    ("a", "key.safe"),
+                    ("c", "key.clean"),
+                    ("h/l", "key.subview"),
+                    ("s", "key.scan"),
+                    ("w", "key.inspector"),
+                ],
+            },
+            TabId::DevCaches => match state.dev_subview {
+                DevSubView::Caches => vec![
+                    ("Space", "key.select"),
+                    ("a", "key.safe"),
+                    ("c", "key.clean"),
+                    ("e", "key.admin"),
+                    ("h/l", "key.subview"),
+                    ("s", "key.scan"),
+                    ("w", "key.inspector"),
+                ],
+                DevSubView::AiModels => vec![
+                    ("f", "ai_models.dedupe_reflink"),
+                    ("c", "key.trash"),
+                    ("h/l", "key.subview"),
+                    ("s", "key.scan"),
+                    ("w", "key.inspector"),
+                ],
+                DevSubView::AgentStorage => vec![
+                    ("Space", "key.select"),
+                    ("a", "key.safe"),
+                    ("c", "key.clean"),
+                    ("h/l", "key.subview"),
+                    ("s", "key.scan"),
+                    ("w", "key.inspector"),
+                ],
+                DevSubView::GitHygiene => vec![
+                    ("c", "key.trash"),
+                    ("h/l", "key.subview"),
+                    ("s", "key.scan"),
+                    ("w", "key.inspector"),
+                ],
+                DevSubView::DevInfra => vec![
+                    ("h/l", "key.subview"),
+                    ("s", "key.scan"),
+                    ("w", "key.inspector"),
+                ],
+            },
             TabId::Disk => match state.disk_subview {
                 DiskSubView::Tree => vec![
                     ("Enter", "key.open"),
@@ -1197,6 +1246,25 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                     ("s", "key.scan"),
                     ("h/l", "key.subview"),
                     ("/", "key.filter"),
+                ],
+                ToolsSubView::Persistence => vec![
+                    ("v", "persistence.hide_verified_os"),
+                    ("V", "persistence.vt_lookup"),
+                    ("w", "key.inspector"),
+                    ("s", "key.scan"),
+                    ("h/l", "key.subview"),
+                ],
+                ToolsSubView::Secrets => vec![
+                    ("f", "privacy.fix_ssh_perms"),
+                    ("w", "key.inspector"),
+                    ("s", "key.scan"),
+                    ("h/l", "key.subview"),
+                ],
+                ToolsSubView::Privacy => vec![
+                    ("x", "privacy.scrub_metadata"),
+                    ("w", "key.inspector"),
+                    ("s", "key.scan"),
+                    ("h/l", "key.subview"),
                 ],
                 ToolsSubView::Settings => vec![
                     ("Space/Enter", "key.toggle"),

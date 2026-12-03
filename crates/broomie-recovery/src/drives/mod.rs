@@ -522,7 +522,7 @@ pub fn evaluate_smartctl_json_status(json_str: &str) -> DriveSmartStatus {
     )
 }
 
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(target_os = "linux")]
 fn evaluate_nvme_cli_json_status(json_str: &str) -> DriveSmartStatus {
     let Ok(root) = serde_json::from_str::<Value>(json_str) else {
         return DriveSmartStatus::Unavailable;

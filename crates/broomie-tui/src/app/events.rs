@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use broomie_core::cleaners::{CleanItem, CleanerCategory};
 use broomie_core::{
     CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, Language, OptimizationOutcome,
-    ScanProfile, clean_item_from_remnant,
+    ScanProfile, clean_item_from_remnant, verify_cleanup_plan,
 };
 use chrono::Utc;
 use zeroize::Zeroize;
@@ -15,8 +15,8 @@ use crate::components::widgets::{
 use crate::i18n::tr;
 
 use super::state::{
-    AppState, BusyOp, ConfirmAction, ConfirmModal, RecoverySubView, StatusLevel, TabId,
-    clamp_index, compute_dedup_scan_totals, push_bounded, sync_agent_tree_open_state,
+    AppState, BusyOp, ConfirmAction, ConfirmModal, RecoverySubView, SshPermFixSummary, StatusLevel,
+    TabId, clamp_index, compute_dedup_scan_totals, push_bounded, sync_agent_tree_open_state,
 };
 
 impl AppState {
@@ -172,9 +172,45 @@ impl AppState {
                         }
                     }
                     self.prune_cleaned_item_ids(&cleaned_ids);
+                    if !cleaned_ids.is_empty() {
+                        let cleaned_id_set: HashSet<&str> =
+                            cleaned_ids.iter().map(String::as_str).collect();
+                        self.selected_os_trace_ids
+                            .retain(|id| !cleaned_id_set.contains(id.as_str()));
+                        self.os_traces
+                            .retain(|t| !cleaned_id_set.contains(t.id.as_str()));
+                        self.selected_agent_storage_ids
+                            .retain(|id| !cleaned_id_set.contains(id.as_str()));
+                        if let Some(report) = &mut self.agent_storage {
+                            report
+                                .entries
+                                .retain(|e| !cleaned_id_set.contains(e.id.as_str()));
+                            report.total_bytes = report
+                                .entries
+                                .iter()
+                                .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
+                        }
+                    }
                     if !cleaned_paths.is_empty() {
                         self.app_remnants
                             .retain(|r| !cleaned_paths.contains(&r.path));
+                        if let Some(inv) = &mut self.ai_models {
+                            inv.orphan_blobs
+                                .retain(|o| !cleaned_paths.contains(&o.path));
+                            inv.orphan_bytes = inv
+                                .orphan_blobs
+                                .iter()
+                                .fold(0u64, |acc, o| acc.saturating_add(o.size_bytes));
+                        }
+                        if let Some(git) = &mut self.git_hygiene {
+                            git.worktrees
+                                .retain(|w| !cleaned_paths.contains(&w.gitdir_admin_path));
+                            git.total_orphaned_worktree_bytes = git
+                                .worktrees
+                                .iter()
+                                .filter(|w| w.is_orphaned)
+                                .fold(0u64, |acc, w| acc.saturating_add(w.size_bytes));
+                        }
                     }
                     if !trashed_or_deleted_paths.is_empty() {
                         self.large_files
@@ -1369,6 +1405,229 @@ impl AppState {
             CoreEvent::PredictiveSmartReady { reports, trends } => {
                 self.predictive_smart_reports = reports;
                 self.predictive_smart_trends = trends;
+            }
+            CoreEvent::CleanupPlanReady(plan) => {
+                self.finish_busy(BusyOp::CleanupPlan);
+                let verified = verify_cleanup_plan(&plan, None).is_ok();
+                let count = plan.items.len();
+                let selected_str = format_bytes(plan.selected_bytes);
+                let short_sha: String = plan.plan_sha256.chars().take(12).collect();
+                let msg = if verified {
+                    format!(
+                        "{}: {count} items ({selected_str}) · sha256:{short_sha}",
+                        tr(self.language, "plan.verify_sha256")
+                    )
+                } else {
+                    match self.language {
+                        Language::En => {
+                            format!("Cleanup plan SHA-256 verification failed ({short_sha})")
+                        }
+                        Language::Vi => {
+                            format!("Xác minh SHA-256 kế hoạch dọn thất bại ({short_sha})")
+                        }
+                    }
+                };
+                let level = if verified {
+                    StatusLevel::Success
+                } else {
+                    StatusLevel::Error
+                };
+                self.last_cleanup_plan = Some(*plan);
+                self.set_banner_only(level, msg.clone());
+                self.push_toast(level, "plan", msg);
+            }
+            CoreEvent::AiModelsReady(inventory) => {
+                self.finish_busy(BusyOp::AiModels);
+                let msg = format!(
+                    "{}: {} models · {} orphans · {} dup clusters",
+                    tr(self.language, "ai_models.title"),
+                    inventory.models.len(),
+                    inventory.orphan_blobs.len(),
+                    inventory.duplicate_clusters.len(),
+                );
+                self.ai_models = Some(*inventory);
+                self.mark_dirty_and_clamp_selections();
+                self.set_banner_only(StatusLevel::Info, msg);
+            }
+            CoreEvent::AgentStorageReady(report) => {
+                self.finish_busy(BusyOp::AgentStorage);
+                self.selected_agent_storage_ids.clear();
+                for entry in &report.entries {
+                    if entry.is_selected_by_default {
+                        self.selected_agent_storage_ids.insert(entry.id.clone());
+                    }
+                }
+                let msg = format!(
+                    "{}: {} ({})",
+                    tr(self.language, "agent_storage.title"),
+                    report.entries.len(),
+                    format_bytes(report.total_bytes),
+                );
+                self.agent_storage = Some(*report);
+                self.mark_dirty_and_clamp_selections();
+                self.set_banner_only(StatusLevel::Info, msg);
+            }
+            CoreEvent::GitHygieneReady(report) => {
+                self.finish_busy(BusyOp::GitHygiene);
+                let orphaned = report.worktrees.iter().filter(|w| w.is_orphaned).count();
+                let msg = format!(
+                    "{}: {} repos · {} orphaned worktrees",
+                    tr(self.language, "git_hygiene.title"),
+                    report.repos.len(),
+                    orphaned,
+                );
+                self.git_hygiene = Some(*report);
+                self.mark_dirty_and_clamp_selections();
+                self.set_banner_only(StatusLevel::Info, msg);
+            }
+            CoreEvent::DevInfraReady(inventory) => {
+                self.finish_busy(BusyOp::DevInfra);
+                let msg = format!(
+                    "Dev Infra: {} Xcode · {} Android/Gradle · {} Toolchains · {} VMs",
+                    inventory.xcode.entries.len(),
+                    inventory.android_gradle.entries.len(),
+                    inventory.toolchains.entries.len(),
+                    inventory.vm_disks.disks.len(),
+                );
+                self.dev_infra = Some(*inventory);
+                self.mark_dirty_and_clamp_selections();
+                self.set_banner_only(StatusLevel::Info, msg);
+            }
+            CoreEvent::PersistenceAuditReady(report) => {
+                self.finish_busy(BusyOp::PersistenceAudit);
+                let msg = format!(
+                    "{}: {} shown / {} total ({} unsigned, {} invalid)",
+                    tr(self.language, "persistence.title"),
+                    report.entries.len(),
+                    report.total_count,
+                    report.unsigned_count,
+                    report.invalid_sig_count,
+                );
+                self.persistence_audit = Some(*report);
+                self.mark_dirty_and_clamp_selections();
+                self.set_banner_only(StatusLevel::Info, msg);
+            }
+            CoreEvent::VirusTotalHashReady(verdict) => {
+                self.finish_busy(BusyOp::VirusTotalLookup);
+                let level = if verdict.malicious > 0 {
+                    StatusLevel::Error
+                } else if verdict.suspicious > 0 {
+                    StatusLevel::Warning
+                } else {
+                    StatusLevel::Success
+                };
+                let msg = format!("VirusTotal: {}", verdict.detail);
+                self.last_vt_verdict = Some(verdict);
+                self.set_banner_only(level, msg.clone());
+                self.push_toast(level, "virustotal", msg);
+            }
+            CoreEvent::FileMetadataReady(report) => {
+                self.finish_busy(BusyOp::FileMetadataInspect);
+                let (level, msg) = if report.has_gps {
+                    (
+                        StatusLevel::Warning,
+                        format!(
+                            "{}: {} ({})",
+                            tr(self.language, "privacy.scrub_gps_found"),
+                            report.path.display(),
+                            format_bytes(report.removable_bytes)
+                        ),
+                    )
+                } else {
+                    (
+                        StatusLevel::Info,
+                        format!(
+                            "{}: {} ({} findings)",
+                            tr(self.language, "privacy.scrub_metadata"),
+                            report.path.display(),
+                            report.findings.len()
+                        ),
+                    )
+                };
+                self.last_metadata_report = Some(*report);
+                self.set_banner_only(level, msg.clone());
+                self.push_toast(level, "metadata", msg);
+            }
+            CoreEvent::MetadataScrubCompleted(results) => {
+                self.finish_busy(BusyOp::FileMetadataScrub);
+                let scrubbed = results.iter().filter(|r| r.scrubbed).count();
+                let chunks: usize = results.iter().map(|r| r.chunks_removed).sum();
+                let msg = match self.language {
+                    Language::En => {
+                        format!("Metadata scrub: {scrubbed} file(s), {chunks} chunk(s) removed")
+                    }
+                    Language::Vi => {
+                        format!("Xóa siêu dữ liệu: {scrubbed} tệp, đã gỡ {chunks} khối")
+                    }
+                };
+                self.last_metadata_scrub_results = results;
+                self.set_banner_only(StatusLevel::Success, msg.clone());
+                self.push_toast(StatusLevel::Success, "metadata", msg);
+            }
+            CoreEvent::OsTracesReady(entries) => {
+                self.finish_busy(BusyOp::OsTraces);
+                let valid_ids: HashSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+                self.selected_os_trace_ids
+                    .retain(|id| valid_ids.contains(id.as_str()));
+                let msg = format!(
+                    "{}: {} entries",
+                    tr(self.language, "privacy.os_traces"),
+                    entries.len()
+                );
+                self.os_traces = entries;
+                self.mark_dirty_and_clamp_selections();
+                self.set_banner_only(StatusLevel::Info, msg);
+            }
+            CoreEvent::SecretHygieneReady(report) => {
+                self.finish_busy(BusyOp::SecretHygiene);
+                let level = if report.high_count > 0 {
+                    StatusLevel::Warning
+                } else {
+                    StatusLevel::Info
+                };
+                let msg = format!(
+                    "{}: {} findings ({} high, {} med) — {}",
+                    tr(self.language, "privacy.secret_audit"),
+                    report.findings.len(),
+                    report.high_count,
+                    report.medium_count,
+                    tr(self.language, "privacy.secret_redacted_note"),
+                );
+                self.secret_hygiene = Some(*report);
+                self.mark_dirty_and_clamp_selections();
+                self.set_banner_only(level, msg);
+            }
+            CoreEvent::SshKeyPermissionsFixed {
+                path,
+                previous_mode,
+                new_mode,
+                dry_run,
+                detail,
+            } => {
+                self.finish_busy(BusyOp::FixSshPermissions);
+                self.last_ssh_perm_fix = Some(SshPermFixSummary {
+                    path,
+                    previous_mode,
+                    new_mode,
+                    dry_run,
+                    detail: detail.clone(),
+                });
+                self.set_banner_only(StatusLevel::Success, detail.clone());
+                self.push_toast(StatusLevel::Success, "ssh_perms", detail);
+            }
+            CoreEvent::PrivacyPermissionsReady(report) => {
+                self.finish_busy(BusyOp::PrivacyPermissions);
+                let msg = format!(
+                    "{}: {} entries",
+                    tr(self.language, "privacy.permissions_audit"),
+                    report.entries.len(),
+                );
+                self.privacy_permissions = Some(*report);
+                self.mark_dirty_and_clamp_selections();
+                self.set_banner_only(StatusLevel::Info, msg);
+            }
+            CoreEvent::VolumeSanitizationReady(profile) => {
+                self.last_volume_sanitization = Some(profile);
             }
             CoreEvent::Error(msg) => {
                 self.clear_busy();

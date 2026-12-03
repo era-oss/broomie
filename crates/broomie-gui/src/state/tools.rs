@@ -2,10 +2,10 @@ use std::path::Path;
 
 use broomie_core::analyzer::{
     AppRemnant, BrowserExtensionInfo, InstalledApp, OrphanedAppEntry, OutdatedPackage,
-    RemnantConfidence,
+    PersistenceEntry, RemnantConfidence,
 };
 use broomie_core::cleaners::CleanItem;
-use broomie_core::platform::PrivilegeLevel;
+use broomie_core::platform::{PrivilegeLevel, TrustStatus};
 use broomie_core::{OptimizationAction, OptimizationRecommendation, clean_item_from_remnant};
 
 use super::GuiState;
@@ -22,15 +22,17 @@ pub enum AppsSubView {
     Outdated,
     Startup,
     Extensions,
+    Persistence,
 }
 
 impl AppsSubView {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Uninstaller,
         Self::Orphans,
         Self::Outdated,
         Self::Startup,
         Self::Extensions,
+        Self::Persistence,
     ];
 
     pub const fn i18n_key(self) -> &'static str {
@@ -40,6 +42,7 @@ impl AppsSubView {
             Self::Outdated => "gui.apps.tab_outdated",
             Self::Startup => "gui.apps.tab_startup",
             Self::Extensions => "privacy.extensions",
+            Self::Persistence => "persistence.title",
         }
     }
 }
@@ -355,5 +358,37 @@ impl GuiState {
             .as_ref()
             .map(|(_, remnants)| remnants.iter().map(clean_item_from_remnant).collect())
             .unwrap_or_default()
+    }
+
+    /// Returns persistence entries filtered by [`Self::persistence_hide_verified_os`] and [`Self::search_query`].
+    pub fn filtered_persistence_entries(&self) -> Vec<&PersistenceEntry> {
+        let Some(report) = &self.persistence_audit else {
+            return Vec::new();
+        };
+        let query = self.search_query.trim().to_ascii_lowercase();
+        report
+            .entries
+            .iter()
+            .filter(|entry| {
+                if self.persistence_hide_verified_os
+                    && entry.trust.status == TrustStatus::VerifiedOs
+                {
+                    return false;
+                }
+                if !query.is_empty() {
+                    let exe = entry
+                        .executable_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    let hay = format!("{} {} {} {}", entry.name, entry.id, exe, entry.trust.detail)
+                        .to_ascii_lowercase();
+                    if !hay.contains(&query) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect()
     }
 }

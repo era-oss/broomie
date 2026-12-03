@@ -4,8 +4,10 @@ use std::path::PathBuf;
 use broomie_core::cleaners::dev::docker::{
     conflicting_prune_item_ids, deduplicate_overlapping_prune_items,
 };
+use broomie_core::cleaners::privacy::os_traces_to_clean_items;
 use broomie_core::cleaners::{
-    CleanItem, CleanerCategory, DomainStorageEntry, ProjectActivityStatus, RiskLevel,
+    CleanItem, CleanMethod, CleanerCategory, DomainStorageEntry, ProjectActivityStatus, RiskLevel,
+    agent_storage_to_clean_items, git_worktrees_to_clean_items,
 };
 use broomie_core::platform::ElevationPlan;
 use broomie_core::{CleanSummary, DeletionMode, DiagnosticLevel, ScanProfile, ScanSummary};
@@ -110,6 +112,37 @@ impl CargoSweepOption {
             Self::Days14 => "dev.cargo_sweep_14d",
             Self::Days30 => "dev.cargo_sweep_30d",
             Self::Days60 => "dev.cargo_sweep_60d",
+        }
+    }
+}
+
+/// Sub-tabs within the Dev Caches view (`F05` / `F06` / `F07` / `F08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DevCachesSubView {
+    #[default]
+    DevCaches,
+    AiModels,
+    AgentStorage,
+    GitHygiene,
+    DevInfra,
+}
+
+impl DevCachesSubView {
+    pub const ALL: [Self; 5] = [
+        Self::DevCaches,
+        Self::AiModels,
+        Self::AgentStorage,
+        Self::GitHygiene,
+        Self::DevInfra,
+    ];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::DevCaches => "nav.section.dev_caches",
+            Self::AiModels => "ai_models.title",
+            Self::AgentStorage => "agent_storage.title",
+            Self::GitHygiene => "git_hygiene.title",
+            Self::DevInfra => "dev_infra.mobile_sdk",
         }
     }
 }
@@ -691,6 +724,70 @@ impl GuiState {
             );
             self.push_diagnostic(entry, false);
         }
+    }
+
+    /// Converts orphaned AI/LLM model blobs into Trash-safe [`CleanItem`]s.
+    pub fn ai_model_orphan_clean_items(&self) -> Vec<CleanItem> {
+        let Some(inv) = &self.ai_models else {
+            return Vec::new();
+        };
+        inv.orphan_blobs
+            .iter()
+            .map(|entry| CleanItem {
+                id: entry.id.clone(),
+                cleaner_id: "dev.ai_models.orphan".to_string(),
+                label: format!(
+                    "{} orphan: {}",
+                    entry.runtime.display_name(),
+                    entry.model_name
+                ),
+                path: entry.path.clone(),
+                allowed_root: entry.path.parent().map(std::path::Path::to_path_buf),
+                size_bytes: entry.size_bytes,
+                file_count: 1,
+                category: CleanerCategory::AiAgent,
+                risk: RiskLevel::Moderate,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: Some("Unreferenced AI model blob / partial download".to_string()),
+            })
+            .collect()
+    }
+
+    /// Toggles selection of an Agent Storage entry ID.
+    pub fn toggle_agent_storage_selection(&mut self, id: &str) {
+        if !self.selected_agent_storage_ids.remove(id) {
+            self.selected_agent_storage_ids.insert(id.to_string());
+        }
+    }
+
+    /// Converts selected Agent Storage entries into [`CleanItem`]s via `agent_storage_to_clean_items`.
+    pub fn selected_agent_storage_clean_items(&self) -> Vec<CleanItem> {
+        let Some(report) = &self.agent_storage else {
+            return Vec::new();
+        };
+        agent_storage_to_clean_items(report)
+            .into_iter()
+            .filter(|item| self.selected_agent_storage_ids.contains(&item.id))
+            .collect()
+    }
+
+    /// Converts orphaned Git worktree admin directories into Trash-safe [`CleanItem`]s.
+    ///
+    /// Dirty worktrees are never included (`git_worktrees_to_clean_items` emits only orphaned ones).
+    pub fn orphaned_worktree_clean_items(&self) -> Vec<CleanItem> {
+        let Some(report) = &self.git_hygiene else {
+            return Vec::new();
+        };
+        git_worktrees_to_clean_items(report)
+    }
+
+    /// Converts safe-to-clean OS activity trace entries into [`CleanItem`]s.
+    pub fn os_trace_clean_items(&self) -> Vec<CleanItem> {
+        os_traces_to_clean_items(&self.os_traces)
     }
 }
 

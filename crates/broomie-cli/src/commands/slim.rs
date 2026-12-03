@@ -110,28 +110,21 @@ fn format_cmd(program: &str, args: &[String]) -> String {
     }
 }
 
+#[cfg(unix)]
 fn current_uid_hint(paths: &StandardPaths) -> Option<u32> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(m) = std::fs::metadata("/proc/self") {
-            return Some(m.uid());
-        }
-        if let Ok(m) = std::fs::metadata(&paths.home) {
-            return Some(m.uid());
-        }
-        if let Some(home) = std::env::var_os("HOME")
-            && let Ok(m) = std::fs::metadata(home)
-        {
-            return Some(m.uid());
-        }
-        None
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(m) = std::fs::metadata("/proc/self") {
+        return Some(m.uid());
     }
-    #[cfg(not(unix))]
-    {
-        let _ = paths;
-        None
+    if let Ok(m) = std::fs::metadata(&paths.home) {
+        return Some(m.uid());
     }
+    if let Some(home) = std::env::var_os("HOME")
+        && let Ok(m) = std::fs::metadata(home)
+    {
+        return Some(m.uid());
+    }
+    None
 }
 
 pub(crate) fn is_bundle_owned_by_current_user(bundle_path: &Path, paths: &StandardPaths) -> bool {

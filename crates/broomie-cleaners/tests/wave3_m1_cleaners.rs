@@ -860,16 +860,16 @@ fn macos_skip_list_includes_llama_cpp_and_mlx() {
 
 #[tokio::test]
 async fn data03_and_bug04_symlink_sqlite_temp_macos_logs_and_rayon_rust_sweep() {
+    #[cfg(unix)]
     use broomie_cleaners::fs_util::{expand_glob_path, measure_path};
     use broomie_cleaners::system::CommonSystemCleaner;
     use broomie_cleaners::system::macos::{
         collect_macos_candidates, should_skip_macos_library_log,
     };
     use broomie_cleaners::system::windows::collect_windows_candidates;
-    use broomie_cleaners::{
-        cargo_sweep_items_for_target_with_cancel, execute_sqlite_domain_prune,
-        execute_sqlite_vacuum, load_rules,
-    };
+    use broomie_cleaners::{cargo_sweep_items_for_target_with_cancel, execute_sqlite_domain_prune};
+    #[cfg(unix)]
+    use broomie_cleaners::{execute_sqlite_vacuum, load_rules};
     use rusqlite::Connection;
 
     let tmp = TempDir::new().expect("tempdir");

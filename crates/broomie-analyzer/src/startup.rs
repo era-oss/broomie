@@ -713,8 +713,10 @@ fn collect_windows_run_keys(out: &mut Vec<StartupEntry>) {
             let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
             let u16_count = (data_bytes as usize) / std::mem::size_of::<u16>();
             let wide_slice: Vec<u16> = data_buf[..u16_count * 2]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
                 .take_while(|&ch| ch != 0)
                 .collect();
             let cmd = String::from_utf16_lossy(&wide_slice);

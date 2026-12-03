@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +12,7 @@ use jwalk::WalkDirGeneric;
 use rayon::prelude::*;
 use tokio_util::sync::CancellationToken;
 
+use crate::dev::git_hygiene::{GitDirtyContext, inspect_project_git_dirty};
 use crate::dev::go::has_go_cache_readme_signature;
 use crate::dev::rust::{
     DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS, cargo_sweep_items_for_target_with_cancel,
@@ -244,6 +245,22 @@ impl CleanerModule for HomeProjectScanner {
                 return Err(CleanerError::Cancelled);
             }
 
+            let unique_project_dirs: Vec<PathBuf> = artifacts
+                .iter()
+                .map(|a| a.project_dir.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let git_dirty_by_project: HashMap<PathBuf, GitDirtyContext> = unique_project_dirs
+                .into_par_iter()
+                .filter_map(|dir| {
+                    if cancel_bg.is_cancelled() {
+                        return None;
+                    }
+                    inspect_project_git_dirty(&dir, &scan_root).map(|ctx| (dir, ctx))
+                })
+                .collect();
+
             let scanned_files_counter = Arc::new(AtomicU64::new(0));
             let found_bytes_counter = Arc::new(AtomicU64::new(0));
             let now = Utc::now();
@@ -285,6 +302,7 @@ impl CleanerModule for HomeProjectScanner {
                         &art.artifact_path,
                         &art.manifest_paths,
                     );
+                    let git_dirty = git_dirty_by_project.get(&art.project_dir);
 
                     let (activity, mut selected_by_default, mut notes) = if !active_pids.is_empty() {
                         (
@@ -314,6 +332,27 @@ impl CleanerModule for HomeProjectScanner {
                             )),
                         )
                     };
+
+                    let mut git_dirty_note: Option<String> = None;
+                    if let Some(dirty_ctx) = git_dirty
+                        && dirty_ctx.is_dirty
+                    {
+                        selected_by_default = false;
+                        let branch_str = dirty_ctx
+                            .branch
+                            .as_deref()
+                            .map(|b| format!(" on branch '{b}'"))
+                            .unwrap_or_default();
+                        let badge = format!(
+                            "Git dirty ({} uncommitted change(s), {} untracked{branch_str}); protected from auto-selection",
+                            dirty_ctx.dirty_count, dirty_ctx.untracked_count
+                        );
+                        notes = Some(match notes {
+                            Some(existing) => format!("{existing}; {badge}"),
+                            None => badge.clone(),
+                        });
+                        git_dirty_note = Some(badge);
+                    }
 
                     if art.risk == RiskLevel::Caution {
                         selected_by_default = false;
@@ -378,6 +417,13 @@ impl CleanerModule for HomeProjectScanner {
                                 sweep_item.notes = Some(match sweep_item.notes {
                                     Some(existing) => format!("{existing}; {guard}"),
                                     None => guard,
+                                });
+                            }
+                            if let Some(badge) = &git_dirty_note {
+                                sweep_item.selected_by_default = false;
+                                sweep_item.notes = Some(match sweep_item.notes {
+                                    Some(existing) => format!("{existing}; {badge}"),
+                                    None => badge.clone(),
                                 });
                             }
                             emitted.push(sweep_item);

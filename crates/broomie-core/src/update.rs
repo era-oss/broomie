@@ -1407,7 +1407,9 @@ where
     }
     #[cfg(not(unix))]
     {
-        let _ = std::fs::set_permissions(&staged_path, orig_meta.permissions());
+        if let Err(err) = std::fs::set_permissions(&staged_path, orig_meta.permissions()) {
+            tracing::debug!(%err, path = %staged_path.display(), "failed preserving staged binary permissions");
+        }
     }
 
     if std::fs::symlink_metadata(&backup_path).is_ok()

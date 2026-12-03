@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use broomie_core::analyzer::DedupeAction;
 use broomie_core::recovery::{ConflictPolicy, MediaCategory, ScanMode};
-use broomie_core::{AutoStartMode, ScanProfile};
+use broomie_core::{AutoStartMode, DeletionMode, ScanProfile};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
@@ -39,6 +39,14 @@ pub enum Commands {
     Clean(CleanArgs),
     /// Scan and optionally clean developer toolchains and $HOME project build artifacts
     Dev(DevArgs),
+    /// Run security and privacy audits (persistence, secret hygiene, app permissions)
+    Audit(AuditArgs),
+    /// Inspect or losslessly scrub embedded metadata (EXIF/XMP/PDF) from files
+    Scrub(ScrubArgs),
+    /// Probe storage media for NIST SP 800-88 Rev. 2 sanitization guidance
+    Sanitize(SanitizeArgs),
+    /// Generate a deterministic SHA-256-verified cleanup plan
+    Plan(PlanArgs),
     /// Scan or clean downloaded OS installer packages (.dmg, .pkg, .deb, .AppImage, .msi, etc.)
     Installers(InstallersArgs),
     /// Inspect or configure macOS Touch ID (pam_tid.so) support for sudo
@@ -233,6 +241,47 @@ pub struct CleanArgs {
     /// Write a deduplicated human-readable clean/dry-run preview ledger to PATH
     #[arg(long)]
     pub report_file: Option<PathBuf>,
+    /// Load and verify a signed CleanupPlan JSON file instead of running a fresh scan
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["only", "profile", "external"])]
+    pub apply_plan: Option<PathBuf>,
+    /// Expected 64-hex SHA-256 digest to verify against the loaded CleanupPlan
+    #[arg(long, value_name = "HEX", requires = "apply_plan")]
+    pub verify_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PlanModeArg {
+    DryRun,
+    Trash,
+    Permanent,
+    Shred,
+}
+
+impl From<PlanModeArg> for DeletionMode {
+    fn from(value: PlanModeArg) -> Self {
+        match value {
+            PlanModeArg::DryRun => DeletionMode::DryRun,
+            PlanModeArg::Trash => DeletionMode::Trash,
+            PlanModeArg::Permanent => DeletionMode::Permanent,
+            PlanModeArg::Shred => DeletionMode::Shred,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct PlanArgs {
+    /// Scan profile scope for the generated plan
+    #[arg(long, value_enum, default_value_t = ProfileArg::Quick)]
+    pub profile: ProfileArg,
+    /// Intended deletion mode recorded in the signed cleanup plan
+    #[arg(long, value_enum, default_value_t = PlanModeArg::Trash)]
+    pub mode: PlanModeArg,
+    /// Atomically write the verified CleanupPlan JSON to FILE
+    #[arg(long, value_name = "FILE")]
+    pub out: Option<PathBuf>,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -304,7 +353,10 @@ pub struct SlimArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct DevArgs {
+    #[command(subcommand)]
+    pub subcommand: Option<DevSubcommand>,
     /// Idle days threshold before a project artifact is marked [Stale]
     #[arg(long)]
     pub idle_days: Option<u64>,
@@ -326,6 +378,46 @@ pub struct DevArgs {
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DevSubcommand {
+    /// Inspect local AI/LLM models, orphan blobs, and cross-runtime duplicates
+    Models {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or safely clean AI coding agent storage bloat (Cursor, Claude, Cline, Roo, Codex, Aider)
+    AgentStorage {
+        /// Clean or vacuum safe AI coding agent storage items (moves to Trash or vacuums SQLite)
+        #[arg(long)]
+        clean: bool,
+        /// Simulate cleaning without modifying files or databases
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt when --clean is used
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect Git repositories for .git/objects bloat and orphaned worktrees
+    Git {
+        /// Root directory(ies) to scan for Git repositories (defaults to $HOME)
+        #[arg(long, value_name = "DIR")]
+        root: Vec<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect developer infrastructure (Xcode, Android/Gradle, toolchains, containers, VM disks)
+    Infra {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -753,6 +845,104 @@ pub struct PrivacyArgs {
 pub enum PrivacySubcommand {
     /// Inspect per-domain cookies, history, and local/IndexedDB/ServiceWorker storage across browsers
     Domains {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scan and optionally clean OS activity traces (recently-used.xbel, MRUs, jump lists)
+    Traces {
+        /// Move safe cleanable OS activity traces to Trash (never deletes shell history)
+        #[arg(long)]
+        clean: bool,
+        /// Simulate cleaning without moving files to Trash
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt when --clean is used
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct AuditArgs {
+    #[command(subcommand)]
+    pub command: AuditSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuditSubcommand {
+    /// Audit OS persistence mechanisms and verify local code signatures / package ownership
+    Persistence {
+        /// Include VerifiedOs system binaries in the output (hidden by default)
+        #[arg(long)]
+        all: bool,
+        /// Opt-in VirusTotal v3 SHA-256 reputation lookup (requires virustotal_api_key in config)
+        #[arg(long, value_name = "SHA256")]
+        vt_lookup: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit developer secret and credential hygiene (strictly redacted; never prints raw secrets)
+    Secrets {
+        /// Maximum number of files to inspect
+        #[arg(long, default_value_t = 500, value_name = "N")]
+        max_files: usize,
+        /// Remediate weak private SSH key permissions to 0600 inside ~/.ssh
+        #[arg(long, value_name = "PATH")]
+        fix_ssh: Option<PathBuf>,
+        /// Simulate SSH permission fix without modifying file mode
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt when --fix-ssh is used
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit cross-platform application privacy permissions (Flatpak, TCC, ConsentStore)
+    Permissions {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ScrubArgs {
+    /// File path(s) to inspect or scrub embedded metadata from (JPEG, PNG, WebP, PDF)
+    #[arg(required = true, num_args = 1..)]
+    pub paths: Vec<PathBuf>,
+    /// Inspect embedded metadata only without modifying files
+    #[arg(long)]
+    pub inspect: bool,
+    /// Simulate metadata scrubbing without modifying files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt when scrubbing files
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SanitizeArgs {
+    #[command(subcommand)]
+    pub command: SanitizeSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SanitizeSubcommand {
+    /// Probe backing volume/device for SSD wear-leveling, CoW filesystem, and NIST SP 800-88 Rev. 2 guidance
+    Probe {
+        /// Target file or directory path on the volume to probe
+        path: PathBuf,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,

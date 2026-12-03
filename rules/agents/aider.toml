@@ -1,0 +1,13 @@
+id = "agent.aider"
+name = "Aider Caches"
+description = "Aider repository ctags and cache directories (preserves .aider.chat.history.md and .aider.input.history)"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["aider"]
+
+[[targets]]
+label = "Aider Ctags & Cache"
+paths = ["~/.aider.tags.cache.v*", "$XDG_CACHE_HOME/aider", "~/.cache/aider"]
+risk = "Safe"
+notes = "Preserves .aider.chat.history.md and .aider.input.history"

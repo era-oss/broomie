@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -83,20 +85,26 @@ fn configure_walk(
                     return true;
                 }
                 let entry_path = entry.path();
-                if is_virtual_pseudo_fs_root(&entry_path) {
-                    return false;
-                }
                 #[cfg(unix)]
-                if let Some(expected_dev) = root_dev {
-                    use std::os::unix::fs::MetadataExt;
-                    if let Ok(meta) = entry.metadata()
-                        && meta.dev() != expected_dev
-                    {
-                        entry.read_children = None;
+                {
+                    if is_virtual_pseudo_fs_root(&entry_path) {
                         return false;
                     }
+                    if let Some(expected_dev) = root_dev {
+                        use std::os::unix::fs::MetadataExt;
+                        if let Ok(meta) = entry.metadata()
+                            && meta.dev() != expected_dev
+                        {
+                            entry.read_children = None;
+                            return false;
+                        }
+                    }
+                    true
                 }
-                true
+                #[cfg(not(unix))]
+                {
+                    !is_virtual_pseudo_fs_root(&entry_path)
+                }
             });
         })
 }
@@ -174,6 +182,7 @@ pub fn find_duplicates(
         return Err(AnalyzerError::Cancelled);
     }
 
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let root_meta = std::fs::metadata(root).map_err(|e| AnalyzerError::InvalidRoot {
         path: root.to_path_buf(),
         reason: e.to_string(),
@@ -383,6 +392,7 @@ pub fn find_empty_and_broken(
         return Err(AnalyzerError::Cancelled);
     }
 
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let root_meta = std::fs::metadata(root).map_err(|e| AnalyzerError::InvalidRoot {
         path: root.to_path_buf(),
         reason: e.to_string(),

@@ -10,9 +10,9 @@ use broomie_core::{
     OptimizationOutcome, ScanProfile, ThemeKind,
 };
 use broomie_tui::{
-    Action, AppState, ConfirmAction, ConfirmModal, DiskSubView, ElevationModal, ElevationTarget,
-    FocusPane, LayoutTier, RadarSubView, RecoverySubView, StatusLevel, TabId, ThemePalette,
-    ToolsSubView, TuiEffect, map_key_event, render_app,
+    Action, AppState, CleanerSubView, ConfirmAction, ConfirmModal, DevSubView, DiskSubView,
+    ElevationModal, ElevationTarget, FocusPane, LayoutTier, RadarSubView, RecoverySubView,
+    StatusLevel, TabId, ThemePalette, ToolsSubView, TuiEffect, map_key_event, render_app,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
@@ -169,6 +169,23 @@ async fn populated_state_with(backend: Arc<dyn CoreBackend>) -> (Arc<dyn CoreBac
             target_package: broomie_core::UpdatePackage::Cli,
             force: false,
         },
+        CoreCommand::GenerateCleanupPlan {
+            profile: ScanProfile::Deep,
+            deletion_mode: broomie_core::DeletionMode::Trash,
+            filter: None,
+        },
+        CoreCommand::ScanAiModels,
+        CoreCommand::ScanAgentStorage,
+        CoreCommand::ScanGitHygiene {
+            roots: vec![backend.paths().home],
+        },
+        CoreCommand::ScanDevInfra,
+        CoreCommand::AuditPersistence {
+            hide_verified_os: false,
+        },
+        CoreCommand::ScanOsTraces,
+        CoreCommand::AuditSecretHygiene { max_files: 200 },
+        CoreCommand::AuditPrivacyPermissions,
     ];
     for cmd in cmds {
         dispatch_into_state(&backend, &mut state, cmd)
@@ -311,11 +328,42 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             );
                         }
                     }
+                    TabId::Cleaner => {
+                        for sub in [CleanerSubView::Items, CleanerSubView::OsTraces] {
+                            empty_state.cleaner_subview = sub;
+                            let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
+                            assert_chrome_geometry(&empty_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("empty {tab:?}/{sub:?} {lang:?} {w}x{h}"),
+                            );
+                        }
+                    }
+                    TabId::DevCaches => {
+                        for sub in [
+                            DevSubView::Caches,
+                            DevSubView::AiModels,
+                            DevSubView::AgentStorage,
+                            DevSubView::GitHygiene,
+                            DevSubView::DevInfra,
+                        ] {
+                            empty_state.dev_subview = sub;
+                            let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
+                            assert_chrome_geometry(&empty_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("empty {tab:?}/{sub:?} {lang:?} {w}x{h}"),
+                            );
+                        }
+                    }
                     TabId::Tools => {
                         for sub in [
                             ToolsSubView::Apps,
                             ToolsSubView::Startup,
                             ToolsSubView::Optimize,
+                            ToolsSubView::Persistence,
+                            ToolsSubView::Secrets,
+                            ToolsSubView::Privacy,
                             ToolsSubView::Settings,
                         ] {
                             empty_state.tools_subview = sub;
@@ -410,11 +458,42 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             );
                         }
                     }
+                    TabId::Cleaner => {
+                        for sub in [CleanerSubView::Items, CleanerSubView::OsTraces] {
+                            pop_state.cleaner_subview = sub;
+                            let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
+                            assert_chrome_geometry(&pop_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("pop {tab:?}/{sub:?} {lang:?} {w}x{h}"),
+                            );
+                        }
+                    }
+                    TabId::DevCaches => {
+                        for sub in [
+                            DevSubView::Caches,
+                            DevSubView::AiModels,
+                            DevSubView::AgentStorage,
+                            DevSubView::GitHygiene,
+                            DevSubView::DevInfra,
+                        ] {
+                            pop_state.dev_subview = sub;
+                            let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
+                            assert_chrome_geometry(&pop_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("pop {tab:?}/{sub:?} {lang:?} {w}x{h}"),
+                            );
+                        }
+                    }
                     TabId::Tools => {
                         for sub in [
                             ToolsSubView::Apps,
                             ToolsSubView::Startup,
                             ToolsSubView::Optimize,
+                            ToolsSubView::Persistence,
+                            ToolsSubView::Secrets,
+                            ToolsSubView::Privacy,
                             ToolsSubView::Settings,
                         ] {
                             pop_state.tools_subview = sub;

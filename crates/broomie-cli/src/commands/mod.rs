@@ -1,9 +1,11 @@
 pub mod agents;
 pub mod analyze;
+pub mod audit;
 pub mod autostart;
 pub mod care;
 pub mod cloud;
 pub mod daemon;
+pub mod dev_v04;
 pub mod doctor;
 pub mod history;
 pub mod optimize;
@@ -34,10 +36,10 @@ use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::cli::{
-    AgentsSubcommand, AutostartSubcommand, Cli, CloudSubcommand, Commands, DaemonSubcommand,
-    ExtensionsSubcommand, HygieneSubcommand, OptimizeSubcommand, PrivacySubcommand,
-    RadarSubcommand, RecoverSessionsSubcommand, RecoverSnapshotsSubcommand, RecoverSubcommand,
-    ReportFormatArg, SentinelSubcommand, StartupSubcommand,
+    AgentsSubcommand, AuditSubcommand, AutostartSubcommand, Cli, CloudSubcommand, Commands,
+    DaemonSubcommand, DevSubcommand, ExtensionsSubcommand, HygieneSubcommand, OptimizeSubcommand,
+    PrivacySubcommand, RadarSubcommand, RecoverSessionsSubcommand, RecoverSnapshotsSubcommand,
+    RecoverSubcommand, ReportFormatArg, SanitizeSubcommand, SentinelSubcommand, StartupSubcommand,
 };
 
 /// Policy governing interactive confirmation prompts for destructive operations.
@@ -402,7 +404,23 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
         Some(Commands::Doctor(a)) => !a.json,
         Some(Commands::Scan(a)) => !a.json,
         Some(Commands::Clean(a)) => !a.json,
-        Some(Commands::Dev(a)) => !a.json,
+        Some(Commands::Dev(a)) => match &a.subcommand {
+            None => !a.json,
+            Some(DevSubcommand::Models { json })
+            | Some(DevSubcommand::AgentStorage { json, .. })
+            | Some(DevSubcommand::Git { json, .. })
+            | Some(DevSubcommand::Infra { json }) => !*json,
+        },
+        Some(Commands::Audit(a)) => match &a.command {
+            AuditSubcommand::Persistence { json, .. }
+            | AuditSubcommand::Secrets { json, .. }
+            | AuditSubcommand::Permissions { json } => !*json,
+        },
+        Some(Commands::Scrub(a)) => !a.json,
+        Some(Commands::Sanitize(a)) => match &a.command {
+            SanitizeSubcommand::Probe { json, .. } => !*json,
+        },
+        Some(Commands::Plan(a)) => !a.json,
         Some(Commands::Installers(a)) => !a.json,
         Some(Commands::Touchid(a)) => !a.json,
         Some(Commands::Slim(a)) => !a.json,
@@ -442,7 +460,7 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
             CloudSubcommand::Summary { json } | CloudSubcommand::Dehydrate { json, .. } => !*json,
         },
         Some(Commands::Privacy(a)) => match &a.command {
-            PrivacySubcommand::Domains { json } => !*json,
+            PrivacySubcommand::Domains { json } | PrivacySubcommand::Traces { json, .. } => !*json,
         },
         Some(Commands::Extensions(a)) => match &a.command {
             ExtensionsSubcommand::List { json } => !*json,
@@ -553,7 +571,14 @@ pub async fn execute_cli_with_policies(
         Some(Commands::Clean(args)) => {
             scan_clean::run_clean(args, &backend, confirm, password, out).await
         }
-        Some(Commands::Dev(args)) => scan_clean::run_dev(args, &backend, confirm, out).await,
+        Some(Commands::Dev(args)) => match args.subcommand {
+            None => scan_clean::run_dev(args, &backend, confirm, out).await,
+            Some(sub) => dev_v04::run_dev_subcommand(sub, &backend, confirm, out).await,
+        },
+        Some(Commands::Audit(args)) => audit::run_audit(args, &backend, confirm, out).await,
+        Some(Commands::Scrub(args)) => tools::run_scrub(args, &backend, confirm, out).await,
+        Some(Commands::Sanitize(args)) => tools::run_sanitize(args, &backend, out).await,
+        Some(Commands::Plan(args)) => scan_clean::run_plan(args, &backend, out).await,
         Some(Commands::Installers(args)) => {
             scan_clean::run_installers(args, &backend, confirm, out).await
         }
@@ -585,7 +610,7 @@ pub async fn execute_cli_with_policies(
         Some(Commands::Status(args)) => status::run_status(args, &backend, out).await,
         Some(Commands::Smart(args)) => status::run_smart(args, &backend, out).await,
         Some(Commands::Cloud(args)) => cloud::run_cloud(args, &backend, confirm, out).await,
-        Some(Commands::Privacy(args)) => tools::run_privacy(args, &backend, out).await,
+        Some(Commands::Privacy(args)) => tools::run_privacy(args, &backend, confirm, out).await,
         Some(Commands::Extensions(args)) => tools::run_extensions(args, &backend, out).await,
         Some(Commands::Update(args)) => status::run_update(args, &backend, confirm, out).await,
         Some(Commands::Outdated(args)) => status::run_outdated(args, &backend, out).await,

@@ -4,17 +4,31 @@ use std::sync::RwLock;
 
 use async_trait::async_trait;
 use broomie_analyzer::{
-    AppRemnant, AppSource, BadExtensionEntry, BrokenFileEntry, BrokenFilesReport,
-    BrowserExtensionInfo, ConfigReference, DiskTreeNode, DuplicateGroup, DuplicateReport,
-    HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry, MediaDuplicateGroup,
-    MediaDuplicateReport, MediaItem, MediaKind, OrphanedAppEntry, OutdatedPackage, OutdatedReport,
-    RemnantConfidence, RemnantKind, StartupBackend, StartupEntry, ZeroLossDedupeItemResult,
-    ZeroLossDedupeReport, diff_disk_snapshots, export_ncdu_json, is_personal_user_data_remnant,
+    AppPermissionEntry, AppRemnant, AppSource, BadExtensionEntry, BrokenFileEntry,
+    BrokenFilesReport, BrowserExtensionInfo, ConfigReference, DiskTreeNode, DuplicateGroup,
+    DuplicateReport, HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry,
+    MediaDuplicateGroup, MediaDuplicateReport, MediaItem, MediaKind, OrphanedAppEntry,
+    OutdatedPackage, OutdatedReport, PermissionCategory, PersistenceAuditReport,
+    PersistenceCategory, PersistenceEntry, PersistenceScope, PrivacyPermissionsReport,
+    RemnantConfidence, RemnantKind, SecretFindingKind, SecretHygieneFinding, SecretHygieneReport,
+    SecretSeverity, StartupBackend, StartupEntry, ZeroLossDedupeItemResult, ZeroLossDedupeReport,
+    diff_disk_snapshots, export_ncdu_json, is_personal_user_data_remnant,
     official_uninstaller_warning,
 };
+use broomie_cleaners::privacy::{
+    FileMetadataReport, MetadataFinding, MetadataFormat, MetadataScrubResult, OsTraceEntry,
+    OsTraceKind,
+};
 use broomie_cleaners::{
-    CleanItem, CleanMethod, CleanerCategory, CloudProviderSummary, CloudStorageSummary,
-    DomainStorageEntry, ProjectActivityStatus, RiskLevel,
+    AgentStorageEntry, AgentStorageKind, AgentStorageReport, AiModelDuplicateCluster, AiModelEntry,
+    AiModelInventory, AiModelRuntime, AndroidGradleEntry, AndroidGradleInventory,
+    AndroidGradleKind, BuildxBuilderInfo, CleanItem, CleanMethod, CleanerCategory,
+    CloudProviderSummary, CloudStorageSummary, ContainerImageInfo, ContainerInventory,
+    ContainerRuntimeKind, ContainerVolumeInfo, DockerDfBreakdown, DomainStorageEntry,
+    GitHygieneReport, GitRepoBloatInfo, GitWorktreeInfo, ProjectActivityStatus, RiskLevel,
+    ScanFilter, ToolchainInventory, ToolchainStoreEntry, ToolchainStoreKind, VmCompactionPlan,
+    VmDiskEntry, VmDiskInventory, VmDiskKind, VmDiskRuntime, XcodeArtifactEntry, XcodeArtifactKind,
+    XcodeInventory,
 };
 use broomie_monitor::{
     AgentNode, AgentRole, AgentState, AgentTreeSnapshot, BatteryHealth, DiskSmartHealth, DiskStats,
@@ -23,8 +37,9 @@ use broomie_monitor::{
     SmartTrendDelta, TimerStatus, TopProcessEntry,
 };
 use broomie_platform::{
-    CloudProvider, DevToolchain, ElevationCredential, ElevationPlan, ElevationTool, LinuxDistro,
-    OsKind, PackageManager, PlatformProfile, PrivilegeLevel, StandardPaths,
+    BinaryTrustInfo, CloudProvider, DevToolchain, ElevationCredential, ElevationPlan,
+    ElevationTool, LinuxDistro, OsKind, PackageManager, PlatformProfile, PrivilegeLevel,
+    StandardPaths, TrustStatus, VolumeSanitizationProfile,
 };
 use broomie_storage::{
     AuditRecord, DirGrowthRecord, DiskSnapshotSummary, ProcessWriteSummary, SentinelEventRecord,
@@ -36,11 +51,12 @@ use tokio_util::sync::CancellationToken;
 use crate::autostart::{
     AutoStartBackend, AutoStartMode, AutoStartStatus, resolve_autostart_command,
 };
-use crate::config::{BroomieConfig, DeletionMode};
+use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 use crate::diagnostics::{DiagnosticLevel, DiagnosticLogStore};
-use crate::error::BroomieError;
+use crate::error::{BroomieError, SafetyError};
 use crate::events::{
-    CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent, ScanSummary,
+    CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent, DevInfraInventory,
+    ScanSummary, VirusTotalHashVerdict,
 };
 use crate::hygiene::{select_hygiene_items, validate_hygiene_profile_name};
 use crate::optimizer::{
@@ -48,6 +64,7 @@ use crate::optimizer::{
     OptimizationRecommendation, OptimizationReport, OptimizationRisk, OptimizationSeverity,
     OptimizationSummary,
 };
+use crate::plan::build_cleanup_plan;
 use crate::recovery_bridge::execute_mock_recovery_command;
 use crate::slim::SlimExecutionOutcome;
 use crate::smart_care::{SmartCareApplyResult, SmartCareReport, filter_smart_care_safe_items};
@@ -57,7 +74,10 @@ use crate::update::{UPDATE_CHECK_INTERVAL_SECS, UpdateApplyResult, UpdateCheckRe
 use super::RealCoreBackend;
 use super::monitor_agents::safe_since_timestamp;
 use super::scan_clean::compute_scan_totals;
-use super::tools_optimize::{format_optimization_command, optimization_risk_str};
+use super::tools_optimize::{
+    format_optimization_command, normalize_virustotal_sha256, optimization_risk_str,
+    validate_virustotal_opt_in,
+};
 
 /// Deterministic offline [`CoreBackend`] populated with realistic fixtures for testing TUI, MCP,
 /// CLI, and Rune GUI without touching real host files.
@@ -297,6 +317,38 @@ impl MockCoreBackend {
     pub fn with_remnants(mut self, remnants: Vec<AppRemnant>) -> Self {
         self.remnants = remnants;
         self
+    }
+
+    fn filter_mock_items(
+        &self,
+        profile: ScanProfile,
+        filter: Option<ScanFilter>,
+        include_recent_projects: bool,
+    ) -> Vec<CleanItem> {
+        let (effective_filter, _) = RealCoreBackend::scan_params(profile, filter);
+        self.items
+            .iter()
+            .filter(|item| {
+                if let Some(cats) = &effective_filter.categories
+                    && !cats.contains(&item.category)
+                {
+                    return false;
+                }
+                if !effective_filter.include_elevation_locked && item.requires_elevation.is_some() {
+                    return false;
+                }
+                if let Some(ids) = &effective_filter.only_ids
+                    && !ids
+                        .iter()
+                        .any(|id| id == &item.cleaner_id || id == &item.id)
+                {
+                    return false;
+                }
+                include_recent_projects
+                    || !matches!(item.activity, Some(ProjectActivityStatus::Recent { .. }))
+            })
+            .cloned()
+            .collect()
     }
 
     fn fixture_items(home: &Path, profile: &PlatformProfile) -> Vec<CleanItem> {
@@ -966,34 +1018,7 @@ impl CoreBackend for MockCoreBackend {
                 include_recent_projects,
                 ..
             } => {
-                let (effective_filter, _) = RealCoreBackend::scan_params(profile, filter);
-                let items: Vec<CleanItem> = self
-                    .items
-                    .iter()
-                    .filter(|item| {
-                        if let Some(cats) = &effective_filter.categories
-                            && !cats.contains(&item.category)
-                        {
-                            return false;
-                        }
-                        if !effective_filter.include_elevation_locked
-                            && item.requires_elevation.is_some()
-                        {
-                            return false;
-                        }
-                        if let Some(ids) = &effective_filter.only_ids
-                            && !ids
-                                .iter()
-                                .any(|id| id == &item.cleaner_id || id == &item.id)
-                        {
-                            return false;
-                        }
-                        include_recent_projects
-                            || !matches!(item.activity, Some(ProjectActivityStatus::Recent { .. }))
-                    })
-                    .cloned()
-                    .collect();
-
+                let items = self.filter_mock_items(profile, filter, include_recent_projects);
                 let (total_bytes, selected_bytes) = compute_scan_totals(&items);
 
                 RealCoreBackend::emit(
@@ -2700,6 +2725,579 @@ impl CoreBackend for MockCoreBackend {
                 ];
                 RealCoreBackend::emit(&events, CoreEvent::PredictiveSmartReady { reports, trends })
                     .await;
+                Ok(())
+            }
+            CoreCommand::GenerateCleanupPlan {
+                profile,
+                deletion_mode,
+                filter,
+            } => {
+                let items = self.filter_mock_items(profile, filter, false);
+                let plan = build_cleanup_plan(profile, deletion_mode, items)?;
+                RealCoreBackend::emit(&events, CoreEvent::CleanupPlanReady(Box::new(plan))).await;
+                Ok(())
+            }
+            CoreCommand::ScanAiModels => {
+                let ollama_entry = AiModelEntry {
+                    id: "ai.ollama:llama3.2:3b".to_string(),
+                    runtime: AiModelRuntime::Ollama,
+                    model_name: "llama3.2:3b".to_string(),
+                    quant: Some("Q4_K_M".to_string()),
+                    size_bytes: 2_019 * 1024 * 1024,
+                    last_used: Some(Utc::now() - ChronoDuration::days(12)),
+                    path: self
+                        .paths
+                        .home
+                        .join(".ollama/models/manifests/registry.ollama.ai/library/llama3.2/3b"),
+                    blob_paths: vec![self.paths.home.join(".ollama/models/blobs/sha256-aaaa1111")],
+                    sha256: Some("a".repeat(64)),
+                    is_orphan: false,
+                };
+                let hf_entry = AiModelEntry {
+                    id: "ai.hf:Qwen2.5-Coder-7B-GGUF".to_string(),
+                    runtime: AiModelRuntime::HuggingFace,
+                    model_name: "Qwen/Qwen2.5-Coder-7B-GGUF".to_string(),
+                    quant: Some("Q4_K_M".to_string()),
+                    size_bytes: 4_680 * 1024 * 1024,
+                    last_used: Some(Utc::now() - ChronoDuration::days(5)),
+                    path: self
+                        .paths
+                        .home
+                        .join(".cache/huggingface/hub/models--Qwen--Qwen2.5-Coder-7B-GGUF"),
+                    blob_paths: vec![self.paths.home.join(
+                        ".cache/huggingface/hub/models--Qwen--Qwen2.5-Coder-7B-GGUF/blobs/bbbb2222",
+                    )],
+                    sha256: Some("b".repeat(64)),
+                    is_orphan: false,
+                };
+                let lms_dup = AiModelEntry {
+                    id: "ai.lmstudio:qwen2.5-coder-7b-q4_k_m.gguf".to_string(),
+                    runtime: AiModelRuntime::LmStudio,
+                    model_name: "qwen2.5-coder-7b-instruct-q4_k_m.gguf".to_string(),
+                    quant: Some("Q4_K_M".to_string()),
+                    size_bytes: 4_680 * 1024 * 1024,
+                    last_used: Some(Utc::now() - ChronoDuration::days(30)),
+                    path: self
+                        .paths
+                        .home
+                        .join(".lmstudio/models/Qwen/qwen2.5-coder-7b-instruct-q4_k_m.gguf"),
+                    blob_paths: Vec::new(),
+                    sha256: Some("b".repeat(64)),
+                    is_orphan: false,
+                };
+                let orphan_blob = AiModelEntry {
+                    id: "ai.ollama:orphan:cccc3333".to_string(),
+                    runtime: AiModelRuntime::Ollama,
+                    model_name: "unreferenced blob sha256-cccc3333".to_string(),
+                    quant: None,
+                    size_bytes: 1_240 * 1024 * 1024,
+                    last_used: Some(Utc::now() - ChronoDuration::days(45)),
+                    path: self.paths.home.join(".ollama/models/blobs/sha256-cccc3333"),
+                    blob_paths: Vec::new(),
+                    sha256: Some("c".repeat(64)),
+                    is_orphan: true,
+                };
+                let cluster = AiModelDuplicateCluster {
+                    sha256_or_key: "b".repeat(64),
+                    size_bytes: 4_680 * 1024 * 1024,
+                    reclaimable_bytes: 4_680 * 1024 * 1024,
+                    entries: vec![hf_entry.clone(), lms_dup.clone()],
+                };
+                let inventory = AiModelInventory {
+                    models: vec![ollama_entry, hf_entry, lms_dup],
+                    orphan_blobs: vec![orphan_blob],
+                    duplicate_clusters: vec![cluster],
+                    total_bytes: (2_019 + 4_680 + 4_680 + 1_240) * 1024 * 1024,
+                    orphan_bytes: 1_240 * 1024 * 1024,
+                    duplicate_reclaimable_bytes: 4_680 * 1024 * 1024,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::AiModelsReady(Box::new(inventory))).await;
+                Ok(())
+            }
+            CoreCommand::ScanAgentStorage => {
+                let entries = vec![
+                    AgentStorageEntry {
+                        id: "agent.cursor:state.vscdb".to_string(),
+                        agent_name: "Cursor".to_string(),
+                        kind: AgentStorageKind::CursorStateDb,
+                        path: self
+                            .paths
+                            .home
+                            .join(".config/Cursor/User/globalStorage/state.vscdb"),
+                        size_bytes: 245 * 1024 * 1024,
+                        item_count: 1,
+                        age_days: 0,
+                        safe_action_hint: "SQLite VACUUM when Cursor is closed".to_string(),
+                        can_vacuum: true,
+                        is_selected_by_default: false,
+                    },
+                    AgentStorageEntry {
+                        id: "agent.claude:transcripts".to_string(),
+                        agent_name: "Claude Code".to_string(),
+                        kind: AgentStorageKind::ClaudeTranscripts,
+                        path: self.paths.home.join(".claude/projects"),
+                        size_bytes: 84 * 1024 * 1024,
+                        item_count: 42,
+                        age_days: 45,
+                        safe_action_hint: "Trash stale >30d .jsonl transcripts".to_string(),
+                        can_vacuum: false,
+                        is_selected_by_default: true,
+                    },
+                ];
+                let report = AgentStorageReport {
+                    total_bytes: entries.iter().map(|e| e.size_bytes).sum(),
+                    entries,
+                    advisories: vec![
+                        "Claude Code cleanupPeriodDays is unset; transcripts older than 30 days accumulate on disk"
+                            .to_string(),
+                    ],
+                };
+                RealCoreBackend::emit(&events, CoreEvent::AgentStorageReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ScanGitHygiene { roots } => {
+                let base_root = roots
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| self.paths.home.clone());
+                let repo_root = base_root.join("Work/sample-repo");
+                let report = GitHygieneReport {
+                    repos: vec![GitRepoBloatInfo {
+                        repo_root: repo_root.clone(),
+                        git_dir_bytes: 320 * 1024 * 1024,
+                        objects_bytes: 290 * 1024 * 1024,
+                        lfs_bytes: 0,
+                        loose_objects_estimate: 640,
+                        is_dirty: true,
+                        untracked_count: 3,
+                        stash_count: 1,
+                        branch: Some("main".to_string()),
+                        recommendations: vec![
+                            "Run `git gc --auto` (640 loose objects in .git/objects)".to_string(),
+                        ],
+                    }],
+                    worktrees: vec![GitWorktreeInfo {
+                        repo_root: repo_root.clone(),
+                        worktree_name: "agent-wt-1".to_string(),
+                        worktree_path: base_root.join(".worktrees/agent-wt-1"),
+                        gitdir_admin_path: repo_root.join(".git/worktrees/agent-wt-1"),
+                        is_orphaned: true,
+                        is_prunable: true,
+                        size_bytes: 18 * 1024 * 1024,
+                        branch: Some("feat/mock-agent".to_string()),
+                    }],
+                    total_orphaned_worktree_bytes: 18 * 1024 * 1024,
+                    total_bloated_git_bytes: 320 * 1024 * 1024,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::GitHygieneReady(Box::new(report))).await;
+                Ok(())
+            }
+            CoreCommand::ScanDevInfra => {
+                let inventory = DevInfraInventory {
+                    xcode: XcodeInventory {
+                        entries: vec![XcodeArtifactEntry {
+                            id: "dev.xcode:derived_data".to_string(),
+                            kind: XcodeArtifactKind::DerivedData,
+                            name: "Xcode DerivedData".to_string(),
+                            path: self.paths.home.join("Library/Developer/Xcode/DerivedData"),
+                            size_bytes: 1_536 * 1024 * 1024,
+                            file_count: 4_200,
+                            is_unavailable: false,
+                            risk: RiskLevel::Safe,
+                            note: "Safe to rebuild from source".to_string(),
+                        }],
+                        total_bytes: 1_536 * 1024 * 1024,
+                        reclaimable_bytes: 1_536 * 1024 * 1024,
+                        unavailable_simulator_count: 0,
+                        runtime_dmg_count: 0,
+                    },
+                    android_gradle: AndroidGradleInventory {
+                        entries: vec![AndroidGradleEntry {
+                            id: "dev.gradle:caches".to_string(),
+                            kind: AndroidGradleKind::GradleCaches,
+                            name: "Gradle Build & Dependency Caches".to_string(),
+                            version: Some("8.10".to_string()),
+                            path: self.paths.home.join(".gradle/caches"),
+                            size_bytes: 820 * 1024 * 1024,
+                            file_count: 18_500,
+                            is_superseded: false,
+                            risk: RiskLevel::Safe,
+                            note: "Re-downloaded automatically on next Gradle build".to_string(),
+                        }],
+                        total_bytes: 820 * 1024 * 1024,
+                        ndk_versions: vec!["27.1.12297006".to_string()],
+                        avd_names: vec!["Pixel_8_API_35".to_string()],
+                        gradle_dist_count: 2,
+                    },
+                    toolchains: ToolchainInventory {
+                        entries: vec![ToolchainStoreEntry {
+                            id: "dev.toolchain:pnpm".to_string(),
+                            kind: ToolchainStoreKind::Pnpm,
+                            name: "pnpm Content-Addressable Store".to_string(),
+                            path: self.paths.home.join(".local/share/pnpm/store"),
+                            apparent_bytes: 1_400 * 1024 * 1024,
+                            dedup_bytes: 620 * 1024 * 1024,
+                            hardlink_saved_bytes: 780 * 1024 * 1024,
+                            file_count: 24_000,
+                            uses_hardlink_cas: true,
+                            note: "Hardlink-deduplicated CAS store".to_string(),
+                        }],
+                        total_apparent_bytes: 1_400 * 1024 * 1024,
+                        total_dedup_bytes: 620 * 1024 * 1024,
+                        total_hardlink_saved_bytes: 780 * 1024 * 1024,
+                    },
+                    containers: ContainerInventory {
+                        runtime: Some(ContainerRuntimeKind::Docker),
+                        breakdown: DockerDfBreakdown {
+                            images_bytes: 2_400 * 1024 * 1024,
+                            containers_bytes: 120 * 1024 * 1024,
+                            volumes_bytes: 512 * 1024 * 1024,
+                            build_cache_bytes: 960 * 1024 * 1024,
+                            other_bytes: 0,
+                        },
+                        images_reclaimable_bytes: 2_400 * 1024 * 1024,
+                        containers_reclaimable_bytes: 120 * 1024 * 1024,
+                        volumes_reclaimable_bytes: 512 * 1024 * 1024,
+                        buildx_reclaimable_bytes: 960 * 1024 * 1024,
+                        total_reclaimable_bytes: 3_992 * 1024 * 1024,
+                        inactive_buildx_builders: vec!["old-builder".to_string()],
+                        buildx_builders: vec![BuildxBuilderInfo {
+                            name: "default".to_string(),
+                            driver: "docker".to_string(),
+                            status: "running".to_string(),
+                            is_active: true,
+                        }],
+                        images: vec![ContainerImageInfo {
+                            repository: "rust".to_string(),
+                            tag: "1.85-slim".to_string(),
+                            image_id: "sha256:112233445566".to_string(),
+                            size_bytes: 920 * 1024 * 1024,
+                            dangling: false,
+                        }],
+                        volumes: vec![ContainerVolumeInfo {
+                            name: "unused_build_vol".to_string(),
+                            driver: "local".to_string(),
+                            size_bytes: 512 * 1024 * 1024,
+                            links: 0,
+                            dangling: true,
+                        }],
+                    },
+                    vm_disks: VmDiskInventory {
+                        disks: vec![VmDiskEntry {
+                            id: "vm.docker_desktop".to_string(),
+                            runtime: VmDiskRuntime::DockerDesktop,
+                            legacy_kind: Some(VmDiskKind::DockerDesktopRaw),
+                            label: "Docker Desktop VM Disk".to_string(),
+                            path: self.paths.home.join(".docker/desktop/Docker.raw"),
+                            apparent_bytes: 64 * 1024 * 1024 * 1024,
+                            physical_bytes: 18 * 1024 * 1024 * 1024,
+                            reclaimable_estimate_bytes: 4 * 1024 * 1024 * 1024,
+                            sparse_vhd_enabled: None,
+                            compaction_plan: VmCompactionPlan {
+                                tool: "docker".to_string(),
+                                commands: vec!["docker system df".to_string()],
+                                requires_shutdown: true,
+                                note: "Prune unused images/build cache then compact Docker.raw"
+                                    .to_string(),
+                            },
+                        }],
+                        total_apparent_bytes: 64 * 1024 * 1024 * 1024,
+                        total_physical_bytes: 18 * 1024 * 1024 * 1024,
+                        wsl_sparse_vhd_enabled: None,
+                        advisories: Vec::new(),
+                    },
+                };
+                RealCoreBackend::emit(&events, CoreEvent::DevInfraReady(Box::new(inventory))).await;
+                Ok(())
+            }
+            CoreCommand::AuditPersistence { hide_verified_os } => {
+                let verified_entry = PersistenceEntry {
+                    id: "systemd:ssh-agent.service".to_string(),
+                    name: "ssh-agent.service".to_string(),
+                    category: PersistenceCategory::SystemdUserUnit,
+                    scope: PersistenceScope::User,
+                    enabled: true,
+                    definition_path: Some(
+                        self.paths
+                            .home
+                            .join(".config/systemd/user/ssh-agent.service"),
+                    ),
+                    executable_path: Some(PathBuf::from("/usr/bin/ssh-agent")),
+                    command_line: Some("/usr/bin/ssh-agent -D".to_string()),
+                    trust: BinaryTrustInfo {
+                        status: TrustStatus::VerifiedOs,
+                        publisher: Some("openssh".to_string()),
+                        authority: Some("pacman".to_string()),
+                        sha256: Some("d".repeat(64)),
+                        detail: "Owned by OS package openssh".to_string(),
+                    },
+                    risk_notes: Vec::new(),
+                };
+                let unsigned_entry = PersistenceEntry {
+                    id: "autostart:custom-helper".to_string(),
+                    name: "custom-helper".to_string(),
+                    category: PersistenceCategory::XdgAutostart,
+                    scope: PersistenceScope::User,
+                    enabled: true,
+                    definition_path: Some(
+                        self.paths
+                            .home
+                            .join(".config/autostart/custom-helper.desktop"),
+                    ),
+                    executable_path: Some(self.paths.home.join(".local/bin/custom-helper")),
+                    command_line: Some("~/.local/bin/custom-helper --bg".to_string()),
+                    trust: BinaryTrustInfo {
+                        status: TrustStatus::Unsigned,
+                        publisher: None,
+                        authority: None,
+                        sha256: Some("e".repeat(64)),
+                        detail: "No package owner or OS signature found".to_string(),
+                    },
+                    risk_notes: vec!["unsigned executable".to_string()],
+                };
+                let entries = if hide_verified_os {
+                    vec![unsigned_entry]
+                } else {
+                    vec![verified_entry, unsigned_entry]
+                };
+                let report = PersistenceAuditReport {
+                    entries,
+                    total_count: 2,
+                    verified_os_count: 1,
+                    verified_third_party_count: 0,
+                    unsigned_count: 1,
+                    invalid_sig_count: 0,
+                    missing_binary_count: 0,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::PersistenceAuditReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::LookupVirusTotalHash { sha256 } => {
+                let cfg = self.config();
+                let _api_key = validate_virustotal_opt_in(cfg.virustotal_api_key.as_deref())?;
+                let normalized = normalize_virustotal_sha256(&sha256)?;
+                let verdict = VirusTotalHashVerdict {
+                    sha256: normalized.clone(),
+                    malicious: 0,
+                    suspicious: 0,
+                    harmless: 12,
+                    undetected: 58,
+                    permalink: format!("https://www.virustotal.com/gui/file/{normalized}"),
+                    detail:
+                        "mock-sample.bin: malicious=0, suspicious=0, harmless=12, undetected=58"
+                            .to_string(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::VirusTotalHashReady(verdict)).await;
+                Ok(())
+            }
+            CoreCommand::InspectFileMetadata { path } => {
+                let report = FileMetadataReport {
+                    path,
+                    format: MetadataFormat::Jpeg,
+                    findings: vec![
+                        MetadataFinding {
+                            key: "EXIF:GPS".to_string(),
+                            summary: "GPSLatitude / GPSLongitude coordinates present".to_string(),
+                            sensitive: true,
+                        },
+                        MetadataFinding {
+                            key: "EXIF:Model".to_string(),
+                            summary: "Camera make/model tag".to_string(),
+                            sensitive: false,
+                        },
+                    ],
+                    has_gps: true,
+                    removable_bytes: 4_096,
+                    supported_for_scrub: true,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::FileMetadataReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ScrubFileMetadata { paths, dry_run } => {
+                let results: Vec<MetadataScrubResult> = paths
+                    .into_iter()
+                    .map(|path| MetadataScrubResult {
+                        path,
+                        format: MetadataFormat::Jpeg,
+                        bytes_before: 128_000,
+                        bytes_after: 123_904,
+                        chunks_removed: 2,
+                        dry_run,
+                        scrubbed: !dry_run,
+                        note: if dry_run {
+                            "Dry-run: would strip 2 metadata segments".to_string()
+                        } else {
+                            "Stripped 2 metadata segments".to_string()
+                        },
+                    })
+                    .collect();
+                if !dry_run && let Ok(mut logs) = self.audit_logs.write() {
+                    let next_id = (logs.len() + 1) as i64;
+                    for (offset, res) in results.iter().enumerate() {
+                        logs.insert(
+                            0,
+                            AuditRecord {
+                                id: Some(next_id + offset as i64),
+                                session_id: format!(
+                                    "mock-metadata-scrub-{}",
+                                    Utc::now().timestamp_millis()
+                                ),
+                                timestamp: Utc::now(),
+                                cleaner_id: "privacy.metadata_scrub".to_string(),
+                                path: res.path.to_string_lossy().into_owned(),
+                                size_bytes: res.bytes_before.saturating_sub(res.bytes_after),
+                                deletion_mode: "MetadataScrub".to_string(),
+                                risk_level: "Safe".to_string(),
+                                outcome: "Scrubbed".to_string(),
+                                error_msg: None,
+                            },
+                        );
+                    }
+                }
+                RealCoreBackend::emit(&events, CoreEvent::MetadataScrubCompleted(results)).await;
+                Ok(())
+            }
+            CoreCommand::ScanOsTraces => {
+                let entries = vec![
+                    OsTraceEntry {
+                        id: "os-trace:xbel".to_string(),
+                        kind: OsTraceKind::RecentFilesXbel,
+                        name: "GTK/XDG Recently Used Files (recently-used.xbel)".to_string(),
+                        path: self.paths.home.join(".local/share/recently-used.xbel"),
+                        size_bytes: 24 * 1024,
+                        safe_to_clean: true,
+                        note: "Recently opened file history".to_string(),
+                    },
+                    OsTraceEntry {
+                        id: "os-trace:zsh-history".to_string(),
+                        kind: OsTraceKind::ShellHistoryAuditNote,
+                        name: "Zsh Shell History (.zsh_history)".to_string(),
+                        path: self.paths.home.join(".zsh_history"),
+                        size_bytes: 180 * 1024,
+                        safe_to_clean: false,
+                        note: "Informational audit note only; never auto-deleted".to_string(),
+                    },
+                ];
+                RealCoreBackend::emit(&events, CoreEvent::OsTracesReady(entries)).await;
+                Ok(())
+            }
+            CoreCommand::AuditSecretHygiene { max_files: _ } => {
+                let report = SecretHygieneReport {
+                    findings: vec![
+                        SecretHygieneFinding {
+                            id: "secret:zsh:github_pat".to_string(),
+                            kind: SecretFindingKind::ShellHistoryToken,
+                            severity: SecretSeverity::High,
+                            rule_id: "github_pat".to_string(),
+                            path: self.paths.home.join(".zsh_history"),
+                            line_number: Some(42),
+                            redacted_preview: "ghp_****9z".to_string(),
+                            remediation: "Revoke token in GitHub Settings and scrub history line"
+                                .to_string(),
+                            can_fix_permissions: false,
+                        },
+                        SecretHygieneFinding {
+                            id: "secret:ssh:id_ed25519".to_string(),
+                            kind: SecretFindingKind::WeakSshKeyPermissions,
+                            severity: SecretSeverity::High,
+                            rule_id: "ssh_weak_key_permissions".to_string(),
+                            path: self.paths.home.join(".ssh/id_ed25519"),
+                            line_number: None,
+                            redacted_preview: "mode=0644 (expected 0600)".to_string(),
+                            remediation: "Run chmod 0600 on private SSH key".to_string(),
+                            can_fix_permissions: true,
+                        },
+                    ],
+                    scanned_files: 8,
+                    high_count: 2,
+                    medium_count: 0,
+                    low_count: 0,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::SecretHygieneReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::FixSshKeyPermissions { path, dry_run } => {
+                let ssh_dir = self.paths.home.join(".ssh");
+                if !path.starts_with(&ssh_dir) || path == ssh_dir {
+                    return Err(BroomieError::SafetyViolation(SafetyError::SymlinkEscape {
+                        path: path.clone(),
+                        target: path,
+                        allowed_root: ssh_dir,
+                    }));
+                }
+                if !dry_run && let Ok(mut logs) = self.audit_logs.write() {
+                    let next_id = (logs.len() + 1) as i64;
+                    logs.insert(
+                        0,
+                        AuditRecord {
+                            id: Some(next_id),
+                            session_id: format!("mock-ssh-perm-{}", Utc::now().timestamp_millis()),
+                            timestamp: Utc::now(),
+                            cleaner_id: "privacy.ssh_permissions".to_string(),
+                            path: path.to_string_lossy().into_owned(),
+                            size_bytes: 0,
+                            deletion_mode: "Chmod0600".to_string(),
+                            risk_level: "Safe".to_string(),
+                            outcome: "Fixed".to_string(),
+                            error_msg: None,
+                        },
+                    );
+                }
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::SshKeyPermissionsFixed {
+                        path: path.clone(),
+                        previous_mode: Some(0o644),
+                        new_mode: Some(0o600),
+                        dry_run,
+                        detail: if dry_run {
+                            format!(
+                                "Dry-run: would set permissions 0644 -> 0600 on {}",
+                                path.display()
+                            )
+                        } else {
+                            format!(
+                                "Updated permissions from 0644 to 0600 on {}",
+                                path.display()
+                            )
+                        },
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::AuditPrivacyPermissions => {
+                let report = PrivacyPermissionsReport {
+                    entries: vec![AppPermissionEntry {
+                        app_id: "com.obsproject.Studio".to_string(),
+                        app_name: "OBS Studio".to_string(),
+                        category: PermissionCategory::ScreenRecording,
+                        granted: true,
+                        source: "flatpak-user-override".to_string(),
+                        detail: "shared=network;sockets=wayland".to_string(),
+                    }],
+                    source_notes: vec!["Inspected Flatpak user overrides".to_string()],
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::PrivacyPermissionsReady(Box::new(report)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ProbeVolumeSanitization { path: _ } => {
+                let profile = VolumeSanitizationProfile {
+                    is_ssd: Some(true),
+                    is_cow_fs: true,
+                    filesystem: Some("btrfs".to_string()),
+                    nist_guidance: "NIST SP 800-88 Rev. 2: SSD wear leveling and Copy-on-Write filesystem detected; prefer full-disk encryption + cryptographic erase."
+                        .to_string(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::VolumeSanitizationReady(profile)).await;
                 Ok(())
             }
             cmd @ (CoreCommand::ScanTrashAndAuditUndo

@@ -1063,4 +1063,49 @@ i18n_entries! {
     "smart.gate_blocked" => { en: "Deep scan blocked: S.M.A.R.T. indicates this drive is failing. Create a disk image first to avoid permanent data loss.", vi: "Đã chặn quét sâu: S.M.A.R.T. báo ổ đĩa sắp hỏng. Hãy tạo ảnh đĩa trước để tránh mất dữ liệu vĩnh viễn." },
     "smart.image_first_cta" => { en: "Create Disk Image First", vi: "Tạo ảnh đĩa trước" },
     "smart.override_failing" => { en: "Proceed Anyway (Unsafe Override)", vi: "Vẫn tiếp tục (Bỏ qua cảnh báo an toàn)" },
+
+    // Milestone v0.4.0 (F05 / F06 / F07 / F08 / F13 / F15 / F22a)
+    "ai_models.title" => { en: "Local AI & LLM Models", vi: "Mô hình AI & LLM cục bộ" },
+    "ai_models.orphans" => { en: "Orphaned Model Shards & Temp Downloads", vi: "Mảnh mô hình mồ côi & Tệp tải dở" },
+    "ai_models.duplicates" => { en: "Duplicate Model Weights", vi: "Trọng số mô hình trùng lặp" },
+    "ai_models.dedupe_reflink" => { en: "Deduplicate via CoW Reflink", vi: "Khử trùng bằng CoW Reflink" },
+    "ai_models.empty" => { en: "No local AI model caches or duplicate weights detected.", vi: "Không phát hiện bộ nhớ đệm mô hình AI hay tệp trọng số trùng lặp nào." },
+
+    "agent_storage.title" => { en: "Coding Agent Data & Storage", vi: "Dữ liệu & Lưu trữ Coding Agent" },
+    "agent_storage.vacuum_db" => { en: "VACUUM SQLite State DBs", vi: "Tối ưu VACUUM cơ sở dữ liệu SQLite" },
+    "agent_storage.clean_stale" => { en: "Clean Stale Agent Logs & Sessions", vi: "Dọn nhật ký & phiên Agent cũ" },
+    "agent_storage.empty" => { en: "No coding agent data stores or stale transcripts found.", vi: "Không tìm thấy kho dữ liệu hoặc lịch sử phiên cũ của Coding Agent." },
+
+    "git_hygiene.title" => { en: "Git Worktrees & Repository Hygiene", vi: "Vệ sinh Git Worktree & Kho mã nguồn" },
+    "git_hygiene.orphaned_worktrees" => { en: "Orphaned Git Worktrees", vi: "Git Worktree mồ côi" },
+    "git_hygiene.dirty_guard" => { en: "Blocked: dirty worktree has uncommitted changes", vi: "Đã chặn: worktree có thay đổi chưa commit" },
+    "git_hygiene.repo_bloat" => { en: "Oversized .git Objects & Loose Packs", vi: "Đối tượng .git quá cỡ & Pack rời rạc" },
+    "git_hygiene.empty" => { en: "All scanned Git repositories are clean and compact.", vi: "Tất cả kho Git đã quét đều sạch và gọn." },
+
+    "dev_infra.mobile_sdk" => { en: "Mobile SDKs & Simulators (Xcode / Android)", vi: "SDK Di động & Trình giả lập (Xcode / Android)" },
+    "dev_infra.containers" => { en: "Container Runtimes (Docker / Podman)", vi: "Môi trường Container (Docker / Podman)" },
+    "dev_infra.vm_disks" => { en: "VM Disk Images (WSL2 / QEMU / UTM)", vi: "Ảnh đĩa máy ảo (WSL2 / QEMU / UTM)" },
+    "dev_infra.compact_guide" => { en: "Guided VHDX / QCOW2 Compaction", vi: "Hướng dẫn nén tệp VHDX / QCOW2" },
+
+    "persistence.title" => { en: "Startup & Persistence Inspector", vi: "Kiểm tra Khởi động & Tiến trình nền" },
+    "persistence.hide_verified_os" => { en: "Hide Verified OS Items", vi: "Ẩn mục hệ điều hành đã xác thực" },
+    "persistence.verified_os" => { en: "Verified OS", vi: "Hệ điều hành (Đã xác thực)" },
+    "persistence.verified_3p" => { en: "Verified 3rd-Party", vi: "Bên thứ 3 (Đã ký)" },
+    "persistence.unsigned" => { en: "Unsigned", vi: "Chưa ký số" },
+    "persistence.invalid_sig" => { en: "Invalid Signature", vi: "Chữ ký không hợp lệ" },
+    "persistence.missing" => { en: "Binary Missing", vi: "Thiếu tệp nhị phân" },
+    "persistence.vt_lookup" => { en: "Inspect SHA-256 on VirusTotal", vi: "Tra cứu SHA-256 trên VirusTotal" },
+
+    "privacy.scrub_metadata" => { en: "Scrub EXIF & Document Metadata", vi: "Xóa siêu dữ liệu EXIF & Tài liệu" },
+    "privacy.scrub_gps_found" => { en: "GPS & Author Tags Detected", vi: "Phát hiện thẻ GPS & Tác giả" },
+    "privacy.os_traces" => { en: "OS Privacy & Telemetry Hardening", vi: "Gia cố riêng tư & Telemetry hệ điều hành" },
+    "privacy.secret_audit" => { en: "Plaintext Secret Hygiene Audit", vi: "Kiểm tra lộ khóa bí mật dạng văn bản thuần" },
+    "privacy.secret_redacted_note" => { en: "Secrets are never printed; only line/kind redacted previews are shown.", vi: "Giá trị bí mật không bao giờ được in ra; chỉ hiển thị loại và dòng đã che." },
+    "privacy.fix_ssh_perms" => { en: "Fix SSH Permissions (0700 / 0600)", vi: "Sửa quyền thư mục SSH (0700 / 0600)" },
+    "privacy.permissions_audit" => { en: "Privacy Permissions Audit", vi: "Kiểm tra quyền riêng tư ứng dụng" },
+    "privacy.nist_ssd_note" => { en: "Note: on SSDs/APFS/CoW volumes, single-file shred cannot guarantee media-level erasure; use FileVault/BitLocker/LUKS.", vi: "Lưu ý: trên SSD/APFS/CoW, ghi đè một tệp không đảm bảo xóa tận gốc phần cứng; hãy bật mã hóa ổ đĩa." },
+
+    "plan.title" => { en: "Maintenance Plan Preview", vi: "Xem trước Kế hoạch bảo trì" },
+    "plan.verify_sha256" => { en: "Plan Integrity Verified (SHA-256)", vi: "Đã xác minh toàn vẹn kế hoạch (SHA-256)" },
+    "plan.apply_dry_run" => { en: "Dry-Run Maintenance Plan", vi: "Chạy thử Kế hoạch bảo trì" },
 }

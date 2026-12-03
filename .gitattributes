@@ -1,0 +1,25 @@
+# Enforce LF line endings across all platforms so `cargo fmt --check` and Unix scripts
+# behave consistently on Windows, macOS, and Linux runners.
+* text=auto eol=lf
+
+# Windows batch scripts require CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets must never undergo newline conversion.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.pdf binary
+*.zip binary
+*.tar binary
+*.gz binary
+*.xz binary
+*.zst binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary

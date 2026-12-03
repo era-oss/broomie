@@ -1,9 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use broomie_analyzer::{
     AppRemnant, AppSource, BrowserExtensionInfo, ConfigReference, InstalledApp, OrphanedAppEntry,
-    OutdatedReport, StartupEntry, build_windows_reg_backup_command, collect_outdated_packages,
+    OutdatedReport, StartupEntry, audit_persistence, audit_privacy_permissions,
+    audit_secret_hygiene, build_windows_reg_backup_command, collect_outdated_packages,
     find_app_factory_reset_remnants, find_app_remnants, find_forced_uninstall_remnants,
     find_orphaned_app_data, infer_windows_silent_uninstall_plan, is_personal_user_data_remnant,
     list_browser_extensions, list_installed_apps, list_startup_entries,
@@ -13,7 +14,10 @@ use broomie_cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_platform::{
     ElevationCredential, ElevationExecOutcome, ElevationPlan, ElevationRunner, ElevationTool,
     OsKind, PlatformProfile, PrivilegeLevel, ProcessInspector, StandardPaths,
+    probe_volume_sanitization_profile,
 };
+#[cfg(unix)]
+use broomie_storage::PrivacyRollbackRecord;
 use broomie_storage::{AuditRecord, StorageDb};
 use chrono::Utc;
 use tokio::sync::mpsc;
@@ -21,15 +25,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::autostart::{AutoStartMode, autostart_status, set_autostart};
 use crate::config::DeletionMode;
-use crate::error::BroomieError;
-use crate::events::{CleanItemOutcome, CleanSummary, CoreEvent};
+use crate::error::{BroomieError, SafetyError};
+use crate::events::{CleanItemOutcome, CleanSummary, CoreEvent, VirusTotalHashVerdict};
 use crate::optimizer::{
     OptimizationAction, OptimizationApplyResult, OptimizationOutcome, OptimizationRecommendation,
     OptimizationRegistry, OptimizationRisk, OptimizeContext, verify_sqlite_vacuum_safe_at_apply,
 };
 use crate::safety::{
     DEFAULT_CLI_TIMEOUT, ELEVATION_TIMEOUT, ELEVATION_VALIDATE_TIMEOUT, SafetyGuard,
-    clean_item_from_remnant, run_bounded_cli_command,
+    clean_item_from_remnant, run_bounded_cli_command, run_bounded_cli_command_with_stdin,
 };
 use crate::slim::{
     SlimExecutionOutcome, build_slim_execution_plan, execute_bundle_slim_with_runner,
@@ -983,6 +987,442 @@ impl RealCoreBackend {
         Self::emit(&events, CoreEvent::BrowserExtensionsReady(extensions)).await;
         Ok(())
     }
+
+    pub(super) async fn cmd_audit_persistence(
+        &self,
+        hide_verified_os: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let paths = self.paths.clone();
+        let report =
+            tokio::task::spawn_blocking(move || audit_persistence(&paths, hide_verified_os))
+                .await
+                .map_err(|e| BroomieError::Other(format!("audit persistence join error: {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::PersistenceAuditReady(Box::new(report))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_lookup_virustotal_hash(
+        &self,
+        sha256: String,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let cfg = self.read_config();
+        let api_key = validate_virustotal_opt_in(cfg.virustotal_api_key.as_deref())?;
+        let normalized_sha = normalize_virustotal_sha256(&sha256)?;
+        let url = format!("https://www.virustotal.com/api/v3/files/{normalized_sha}");
+        let cancel_bg = cancel.clone();
+
+        let verdict =
+            tokio::task::spawn_blocking(move || -> Result<VirusTotalHashVerdict, BroomieError> {
+                let curl_stdin = format!("header = \"x-apikey: {api_key}\"\n");
+                let args = vec![
+                    "--proto".to_string(),
+                    "=https".to_string(),
+                    "--proto-redir".to_string(),
+                    "=https".to_string(),
+                    "-fsS".to_string(),
+                    "--globoff".to_string(),
+                    "--max-time".to_string(),
+                    "15".to_string(),
+                    "--config".to_string(),
+                    "-".to_string(),
+                    url,
+                ];
+                let body = run_bounded_cli_command_with_stdin(
+                    "curl",
+                    &args,
+                    Some(curl_stdin.as_bytes()),
+                    Duration::from_secs(20),
+                    None,
+                    &cancel_bg,
+                )?;
+                parse_virustotal_file_json(&normalized_sha, &body)
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("VirusTotal lookup join error: {e}")))??;
+
+        Self::emit(&events, CoreEvent::VirusTotalHashReady(verdict)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_audit_secret_hygiene(
+        &self,
+        max_files: usize,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let paths = self.paths.clone();
+        let report = tokio::task::spawn_blocking(move || audit_secret_hygiene(&paths, max_files))
+            .await
+            .map_err(|e| BroomieError::Other(format!("audit secret hygiene join error: {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::SecretHygieneReady(Box::new(report))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_fix_ssh_key_permissions(
+        &self,
+        path: PathBuf,
+        dry_run: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only && !dry_run {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        let paths = self.paths.clone();
+        let storage = self.storage_arc();
+        let path_bg = path.clone();
+        let (previous_mode, new_mode, detail) = tokio::task::spawn_blocking(
+            move || -> Result<(Option<u32>, Option<u32>, String), BroomieError> {
+                let meta = validate_ssh_key_target(&paths.home, &path_bg)?;
+
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let prev = meta.permissions().mode() & 0o7777;
+                    let target_mode = 0o600_u32;
+
+                    if dry_run {
+                        return Ok((
+                            Some(prev),
+                            Some(target_mode),
+                            format!(
+                                "Dry-run: would set permissions {:04o} -> 0600 on {}",
+                                prev,
+                                path_bg.display()
+                            ),
+                        ));
+                    }
+
+                    if prev == target_mode {
+                        if let Some(db) = storage.as_deref() {
+                            let record = AuditRecord {
+                                id: None,
+                                session_id: format!("ssh-perm-{}", Utc::now().timestamp_millis()),
+                                timestamp: Utc::now(),
+                                cleaner_id: "privacy.ssh_permissions".to_string(),
+                                path: path_bg.to_string_lossy().into_owned(),
+                                size_bytes: meta.len(),
+                                deletion_mode: "Chmod0600".to_string(),
+                                risk_level: "Safe".to_string(),
+                                outcome: "Skipped".to_string(),
+                                error_msg: Some("permissions already 0600".to_string()),
+                            };
+                            db.record_audit(&record)?;
+                        }
+                        return Ok((
+                            Some(prev),
+                            Some(target_mode),
+                            format!("Permissions already 0600 on {}", path_bg.display()),
+                        ));
+                    }
+
+                    let mut perms = meta.permissions();
+                    perms.set_mode(target_mode);
+                    std::fs::set_permissions(&path_bg, perms).map_err(|source| {
+                        SafetyError::Io {
+                            path: path_bg.clone(),
+                            source,
+                        }
+                    })?;
+
+                    if let Some(db) = storage.as_deref() {
+                        let now_ms = Utc::now().timestamp_millis();
+                        let path_str = path_bg.to_string_lossy().into_owned();
+                        let record = AuditRecord {
+                            id: None,
+                            session_id: format!("ssh-perm-{now_ms}"),
+                            timestamp: Utc::now(),
+                            cleaner_id: "privacy.ssh_permissions".to_string(),
+                            path: path_str.clone(),
+                            size_bytes: meta.len(),
+                            deletion_mode: "Chmod0600".to_string(),
+                            risk_level: "Safe".to_string(),
+                            outcome: "Fixed".to_string(),
+                            error_msg: None,
+                        };
+                        db.record_audit(&record)?;
+
+                        let rollback = PrivacyRollbackRecord {
+                            id: None,
+                            rule_id: "privacy.ssh_permissions".to_string(),
+                            target_key: path_str,
+                            previous_value: format!("{prev:04o}"),
+                            applied_value: "0600".to_string(),
+                            applied_at_ms: now_ms,
+                            reverted_at_ms: None,
+                        };
+                        db.record_privacy_rollback(&rollback)?;
+                    }
+
+                    Ok((
+                        Some(prev),
+                        Some(target_mode),
+                        format!(
+                            "Updated permissions from {:04o} to 0600 on {}",
+                            prev,
+                            path_bg.display()
+                        ),
+                    ))
+                }
+
+                #[cfg(not(unix))]
+                {
+                    let _ = (&meta, &storage);
+                    Ok((
+                        None,
+                        None,
+                        "SSH Unix chmod 0600 is only applicable on Unix platforms".to_string(),
+                    ))
+                }
+            },
+        )
+        .await
+        .map_err(|e| BroomieError::Other(format!("fix ssh permissions join error: {e}")))??;
+
+        Self::emit(
+            &events,
+            CoreEvent::SshKeyPermissionsFixed {
+                path,
+                previous_mode,
+                new_mode,
+                dry_run,
+                detail,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_audit_privacy_permissions(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let paths = self.paths.clone();
+        let report = tokio::task::spawn_blocking(move || audit_privacy_permissions(&paths))
+            .await
+            .map_err(|e| {
+                BroomieError::Other(format!("audit privacy permissions join error: {e}"))
+            })?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(
+            &events,
+            CoreEvent::PrivacyPermissionsReady(Box::new(report)),
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_probe_volume_sanitization(
+        &self,
+        path: PathBuf,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let profile = tokio::task::spawn_blocking(move || probe_volume_sanitization_profile(&path))
+            .await
+            .map_err(|e| {
+                BroomieError::Other(format!("probe volume sanitization join error: {e}"))
+            })?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::VolumeSanitizationReady(profile)).await;
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_virustotal_opt_in(api_key: Option<&str>) -> Result<String, BroomieError> {
+    let trimmed = api_key.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return Err(BroomieError::Other(
+            "VirusTotal lookup is opt-in and disabled: configure `virustotal_api_key` in BroomieConfig before querying file hashes"
+                .to_string(),
+        ));
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_graphic()) || trimmed.contains(['"', '\\']) {
+        return Err(BroomieError::Other(
+            "configured `virustotal_api_key` contains invalid characters".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn normalize_virustotal_sha256(sha256: &str) -> Result<String, BroomieError> {
+    let trimmed = sha256.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(BroomieError::Other(format!(
+            "invalid SHA-256 digest `{sha256}`: expected exactly 64 hexadecimal characters"
+        )));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Parses a VirusTotal API v3 `/api/v3/files/{sha256}` JSON response into [`VirusTotalHashVerdict`].
+pub fn parse_virustotal_file_json(
+    sha256: &str,
+    json_str: &str,
+) -> Result<VirusTotalHashVerdict, BroomieError> {
+    let normalized_sha = normalize_virustotal_sha256(sha256)?;
+    let root: serde_json::Value = serde_json::from_str(json_str).map_err(|err| {
+        BroomieError::Other(format!("failed to parse VirusTotal JSON response: {err}"))
+    })?;
+
+    let attributes = root
+        .pointer("/data/attributes")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            BroomieError::Other(
+                "missing `data.attributes` object in VirusTotal JSON response".to_string(),
+            )
+        })?;
+
+    let stats = attributes
+        .get("last_analysis_stats")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            BroomieError::Other(
+                "missing `data.attributes.last_analysis_stats` in VirusTotal JSON response"
+                    .to_string(),
+            )
+        })?;
+
+    let malicious = stats
+        .get("malicious")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let suspicious = stats
+        .get("suspicious")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let harmless = stats
+        .get("harmless")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let undetected = stats
+        .get("undetected")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+
+    let meaningful_name = attributes
+        .get("meaningful_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let stats_summary = format!(
+        "malicious={malicious}, suspicious={suspicious}, harmless={harmless}, undetected={undetected}"
+    );
+    let detail = match meaningful_name {
+        Some(name) => format!("{name}: {stats_summary}"),
+        None => stats_summary,
+    };
+
+    Ok(VirusTotalHashVerdict {
+        sha256: normalized_sha.clone(),
+        malicious,
+        suspicious,
+        harmless,
+        undetected,
+        permalink: format!("https://www.virustotal.com/gui/file/{normalized_sha}"),
+        detail,
+    })
+}
+
+pub(crate) fn validate_ssh_key_target(
+    home: &Path,
+    path: &Path,
+) -> Result<std::fs::Metadata, BroomieError> {
+    if path.as_os_str().is_empty() || path.to_string_lossy().contains('\0') {
+        return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+            path: path.to_path_buf(),
+            reason: "SSH key path is empty or contains NUL bytes".to_string(),
+        }));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+            path: path.to_path_buf(),
+            reason: "parent traversal '..' is not permitted in SSH key path".to_string(),
+        }));
+    }
+
+    let ssh_dir = home.join(".ssh");
+    let ssh_meta = std::fs::symlink_metadata(&ssh_dir).map_err(|source| SafetyError::Io {
+        path: ssh_dir.clone(),
+        source,
+    })?;
+    if ssh_meta.file_type().is_symlink() || !ssh_meta.is_dir() {
+        return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+            path: ssh_dir,
+            reason: "~/.ssh must be a real non-symlink directory".to_string(),
+        }));
+    }
+    let canon_ssh = std::fs::canonicalize(&ssh_dir).map_err(|source| SafetyError::Io {
+        path: ssh_dir.clone(),
+        source,
+    })?;
+
+    let target_meta = std::fs::symlink_metadata(path).map_err(|source| SafetyError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if target_meta.file_type().is_symlink() {
+        return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+            path: path.to_path_buf(),
+            reason: "symlinks inside ~/.ssh are rejected".to_string(),
+        }));
+    }
+    if !target_meta.is_file() {
+        return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+            path: path.to_path_buf(),
+            reason: "SSH permission fix only applies to regular files".to_string(),
+        }));
+    }
+
+    let canon_target = std::fs::canonicalize(path).map_err(|source| SafetyError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !canon_target.starts_with(&canon_ssh) || canon_target == canon_ssh {
+        return Err(BroomieError::SafetyViolation(SafetyError::SymlinkEscape {
+            path: path.to_path_buf(),
+            target: canon_target,
+            allowed_root: canon_ssh,
+        }));
+    }
+
+    Ok(target_meta)
 }
 
 fn resolve_target_binary_for_package(package: UpdatePackage) -> Result<PathBuf, BroomieError> {

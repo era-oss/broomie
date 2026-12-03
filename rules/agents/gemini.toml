@@ -1,0 +1,12 @@
+id = "agent.gemini"
+name = "Gemini CLI Caches"
+description = "Gemini CLI temporary and cache directories"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["gemini", "gemini-cli"]
+
+[[targets]]
+label = "Gemini CLI Caches"
+paths = ["~/.gemini/tmp", "$XDG_CACHE_HOME/gemini", "~/.cache/gemini"]
+risk = "Safe"

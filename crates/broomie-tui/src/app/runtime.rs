@@ -577,6 +577,20 @@ pub(super) enum TaskKind {
     BrowserDomainStorage,
     BrowserExtensions,
     PredictiveSmart,
+    GenerateCleanupPlan,
+    ScanAiModels,
+    ScanAgentStorage,
+    ScanGitHygiene,
+    ScanDevInfra,
+    AuditPersistence,
+    LookupVirusTotalHash,
+    InspectFileMetadata,
+    ScrubFileMetadata,
+    ScanOsTraces,
+    AuditSecretHygiene,
+    FixSshKeyPermissions,
+    AuditPrivacyPermissions,
+    ProbeVolumeSanitization,
 }
 
 impl TaskKind {
@@ -666,6 +680,20 @@ impl TaskKind {
             CoreCommand::InspectBrowserDomainStorage => Self::BrowserDomainStorage,
             CoreCommand::ListBrowserExtensions => Self::BrowserExtensions,
             CoreCommand::SamplePredictiveSmart => Self::PredictiveSmart,
+            CoreCommand::GenerateCleanupPlan { .. } => Self::GenerateCleanupPlan,
+            CoreCommand::ScanAiModels => Self::ScanAiModels,
+            CoreCommand::ScanAgentStorage => Self::ScanAgentStorage,
+            CoreCommand::ScanGitHygiene { .. } => Self::ScanGitHygiene,
+            CoreCommand::ScanDevInfra => Self::ScanDevInfra,
+            CoreCommand::AuditPersistence { .. } => Self::AuditPersistence,
+            CoreCommand::LookupVirusTotalHash { .. } => Self::LookupVirusTotalHash,
+            CoreCommand::InspectFileMetadata { .. } => Self::InspectFileMetadata,
+            CoreCommand::ScrubFileMetadata { .. } => Self::ScrubFileMetadata,
+            CoreCommand::ScanOsTraces => Self::ScanOsTraces,
+            CoreCommand::AuditSecretHygiene { .. } => Self::AuditSecretHygiene,
+            CoreCommand::FixSshKeyPermissions { .. } => Self::FixSshKeyPermissions,
+            CoreCommand::AuditPrivacyPermissions => Self::AuditPrivacyPermissions,
+            CoreCommand::ProbeVolumeSanitization { .. } => Self::ProbeVolumeSanitization,
         }
     }
 
@@ -721,6 +749,18 @@ impl TaskKind {
                 | Self::BrowserDomainStorage
                 | Self::BrowserExtensions
                 | Self::PredictiveSmart
+                | Self::GenerateCleanupPlan
+                | Self::ScanAiModels
+                | Self::ScanAgentStorage
+                | Self::ScanGitHygiene
+                | Self::ScanDevInfra
+                | Self::AuditPersistence
+                | Self::LookupVirusTotalHash
+                | Self::InspectFileMetadata
+                | Self::ScanOsTraces
+                | Self::AuditSecretHygiene
+                | Self::AuditPrivacyPermissions
+                | Self::ProbeVolumeSanitization
         )
     }
 
@@ -778,6 +818,19 @@ impl TaskKind {
             Self::AppFactoryReset => Some(BusyOp::AppFactoryReset),
             Self::ForcedUninstall => Some(BusyOp::ForcedUninstall),
             Self::SentinelLeftovers => Some(BusyOp::SentinelLeftovers),
+            Self::GenerateCleanupPlan => Some(BusyOp::CleanupPlan),
+            Self::ScanAiModels => Some(BusyOp::AiModels),
+            Self::ScanAgentStorage => Some(BusyOp::AgentStorage),
+            Self::ScanGitHygiene => Some(BusyOp::GitHygiene),
+            Self::ScanDevInfra => Some(BusyOp::DevInfra),
+            Self::AuditPersistence => Some(BusyOp::PersistenceAudit),
+            Self::LookupVirusTotalHash => Some(BusyOp::VirusTotalLookup),
+            Self::InspectFileMetadata => Some(BusyOp::FileMetadataInspect),
+            Self::ScrubFileMetadata => Some(BusyOp::FileMetadataScrub),
+            Self::ScanOsTraces => Some(BusyOp::OsTraces),
+            Self::AuditSecretHygiene => Some(BusyOp::SecretHygiene),
+            Self::FixSshKeyPermissions => Some(BusyOp::FixSshPermissions),
+            Self::AuditPrivacyPermissions => Some(BusyOp::PrivacyPermissions),
             Self::DetectPlatform
             | Self::Resources
             | Self::HardwareHealth
@@ -788,6 +841,7 @@ impl TaskKind {
             | Self::BrowserDomainStorage
             | Self::BrowserExtensions
             | Self::PredictiveSmart
+            | Self::ProbeVolumeSanitization
             | Self::ElevatedAudit
             | Self::RadarTimerStatus
             | Self::HygieneTimerStatus

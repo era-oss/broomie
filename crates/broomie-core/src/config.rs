@@ -107,7 +107,7 @@ pub enum IconSet {
 }
 
 /// Persistent user configuration loaded from `~/.config/broomie/config.toml`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BroomieConfig {
     /// Idle days threshold before a dev project artifact directory is classified as `[Stale]`.
@@ -145,6 +145,38 @@ pub struct BroomieConfig {
     /// Whether closing the desktop GUI window minimizes to the system tray instead of quitting.
     #[serde(default)]
     pub minimize_to_tray: bool,
+    /// Opt-in VirusTotal API v3 key for manual SHA-256 hash lookups (never logged in diagnostics).
+    #[serde(default)]
+    pub virustotal_api_key: Option<String>,
+}
+
+impl std::fmt::Debug for BroomieConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_vt = self
+            .virustotal_api_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .map(|_| "[REDACTED]");
+        f.debug_struct("BroomieConfig")
+            .field("idle_days", &self.idle_days)
+            .field("excludes", &self.excludes)
+            .field("whitelist_domains", &self.whitelist_domains)
+            .field("theme", &self.theme)
+            .field("lang", &self.lang)
+            .field("icon_set", &self.icon_set)
+            .field("default_profile", &self.default_profile)
+            .field("runaway_cpu_percent", &self.runaway_cpu_percent)
+            .field("runaway_rss_mb", &self.runaway_rss_mb)
+            .field("radar_interval_minutes", &self.radar_interval_minutes)
+            .field("hygiene_profiles", &self.hygiene_profiles)
+            .field("start_with_system", &self.start_with_system)
+            .field("daemon_auto_start", &self.daemon_auto_start)
+            .field("daemon_idle_timeout_secs", &self.daemon_idle_timeout_secs)
+            .field("daemon_embed_sentinel", &self.daemon_embed_sentinel)
+            .field("minimize_to_tray", &self.minimize_to_tray)
+            .field("virustotal_api_key", &redacted_vt)
+            .finish()
+    }
 }
 
 impl Default for BroomieConfig {
@@ -166,6 +198,7 @@ impl Default for BroomieConfig {
             daemon_idle_timeout_secs: 300,
             daemon_embed_sentinel: false,
             minimize_to_tray: false,
+            virustotal_api_key: None,
         }
     }
 }

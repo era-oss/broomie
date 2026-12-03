@@ -9,7 +9,7 @@ use broomie_core::{
     ThemeKind,
 };
 
-use super::cleaner::{CargoSweepOption, CleanerCategoryFilter, RiskFilter};
+use super::cleaner::{CargoSweepOption, CleanerCategoryFilter, DevCachesSubView, RiskFilter};
 use super::disk::{AgeThresholdFilter, DiskSubView, DupesMode};
 use super::logs::GuiLogFilter;
 use super::modals::CommandPaletteAction;
@@ -87,12 +87,25 @@ pub enum GuiAction {
     RequestCleanExternalVolume,
 
     // Dev Caches
+    SetDevCachesSubView(DevCachesSubView),
     SetDevIdleDays(u64),
     ToggleDevIncludeRecent,
     SetDevSweepOption(CargoSweepOption),
     ScanDevCaches,
     SelectSafeStaleDevItems,
     RequestCleanDevCaches,
+    ScanAiModels,
+    DedupeAiClusterReflink {
+        keep: PathBuf,
+        targets: Vec<PathBuf>,
+    },
+    RequestCleanAiOrphans,
+    ScanAgentStorage,
+    ToggleAgentStorageEntry(String),
+    RequestCleanAgentStorage,
+    ScanGitHygiene,
+    RequestCleanOrphanedWorktrees,
+    ScanDevInfra,
 
     // Disk & Space Lens
     SetDiskSubView(DiskSubView),
@@ -137,11 +150,28 @@ pub enum GuiAction {
     },
     RequestDeleteDiskSnapshot(String),
 
-    // Cloud Storage & Browser Privacy (F02 / F14)
+    // Cloud Storage, Browser Privacy & v0.4.0 Privacy/Plan (F02 / F14 / F15 / F22a)
     ScanCloudStorage,
     InspectBrowserDomainStorage,
     ToggleDomainAllowlist(String),
     ListBrowserExtensions,
+    GenerateCleanupPlan,
+    DryRunCleanupPlan,
+    TogglePrivacyHygieneDrawer,
+    ProbeVolumeSanitization,
+    ScanOsTraces,
+    RequestCleanOsTraces,
+    AuditSecretHygiene,
+    RequestFixSshKeyPermissions {
+        path: PathBuf,
+        dry_run: bool,
+    },
+    AuditPrivacyPermissions,
+    InspectFileMetadata(PathBuf),
+    RequestScrubFileMetadata {
+        paths: Vec<PathBuf>,
+        dry_run: bool,
+    },
 
     // Monitor
     ToggleMonitorLive,
@@ -191,6 +221,9 @@ pub enum GuiAction {
         id: String,
         enabled: bool,
     },
+    AuditPersistence,
+    TogglePersistenceHideVerifiedOs,
+    LookupVirusTotalHash(String),
 
     // Optimize, Auto-Hygiene & Utilities
     SetOptimizeSubView(OptimizeSubView),
@@ -244,6 +277,8 @@ pub enum GuiAction {
     SetDaemonIdleTimeoutSecs(u64),
     ToggleDaemonEmbedSentinel,
     ToggleMinimizeToTray,
+    SetVirusTotalApiKey(String),
+    ClearVirusTotalApiKey,
     SaveSettings,
     ResetSettingsDraft,
     CheckForUpdates,
@@ -333,6 +368,7 @@ pub enum FolderPickTarget {
 pub enum FilePickTarget {
     RecoveryDiskImageSource,
     RecoveryDiskImageResumeMap,
+    MetadataInspect,
 }
 
 /// Risk level filter alias for clean type exports.

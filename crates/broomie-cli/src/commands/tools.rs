@@ -6,7 +6,11 @@ use broomie_core::analyzer::{
     AppRemnant, AppSource, BrowserExtensionInfo, ConfigReference, InstalledApp, OrphanedAppEntry,
     RemnantConfidence, StartupEntry, official_uninstaller_warning,
 };
+use broomie_core::cleaners::privacy::{
+    FileMetadataReport, MetadataScrubResult, OsTraceEntry, os_traces_to_clean_items,
+};
 use broomie_core::cleaners::{CleanItem, DomainStorageEntry};
+use broomie_core::platform::VolumeSanitizationProfile;
 use broomie_core::{
     CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, clean_item_from_remnant,
 };
@@ -14,8 +18,8 @@ use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{
-    ExtensionsArgs, ExtensionsSubcommand, PrivacyArgs, PrivacySubcommand, StartupArgs,
-    StartupSubcommand, UninstallArgs,
+    ExtensionsArgs, ExtensionsSubcommand, PrivacyArgs, PrivacySubcommand, SanitizeArgs,
+    SanitizeSubcommand, ScrubArgs, StartupArgs, StartupSubcommand, UninstallArgs,
 };
 use crate::commands::scan_clean::{
     build_dry_run_clean_summary, ensure_clean_did_not_fail_all, extract_clean_summary,
@@ -712,10 +716,11 @@ fn write_remnant_preview_human(out: &mut dyn Write, remnants: &[AppRemnant]) -> 
     Ok(())
 }
 
-/// Runs `broomie privacy <domains>`.
+/// Runs `broomie privacy <domains|traces>`.
 pub async fn run_privacy(
     args: PrivacyArgs,
     backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
@@ -734,7 +739,298 @@ pub async fn run_privacy(
             }
             write_privacy_domains_human(out, &entries)
         }
+        PrivacySubcommand::Traces {
+            clean,
+            dry_run,
+            yes,
+            json,
+        } => {
+            let events = run_command(backend, CoreCommand::ScanOsTraces).await?;
+            let entries = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::OsTracesReady(list) => Some(list),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit OsTracesReady event"))?;
+
+            if !clean {
+                if json {
+                    return write_json(out, &entries);
+                }
+                return write_os_traces_human(out, &entries);
+            }
+
+            let mode = if dry_run {
+                DeletionMode::DryRun
+            } else {
+                DeletionMode::Trash
+            };
+            let items = os_traces_to_clean_items(&entries);
+
+            if mode != DeletionMode::DryRun && !yes && !items.is_empty() {
+                let total_bytes: u64 = items
+                    .iter()
+                    .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+                let prompt = format!(
+                    "Move {} OS activity trace item(s) ({}) to Trash?",
+                    items.len(),
+                    format_bytes(total_bytes)
+                );
+                if !confirm.confirm_destructive(&prompt, mode)? {
+                    return Err(miette!("privacy traces clean aborted by user"));
+                }
+            }
+
+            let summary = if mode == DeletionMode::DryRun {
+                build_dry_run_clean_summary(items)
+            } else {
+                let clean_events = run_command(
+                    backend,
+                    CoreCommand::CleanItems {
+                        items,
+                        mode,
+                        allow_active: false,
+                    },
+                )
+                .await?;
+                extract_clean_summary(clean_events)?
+            };
+
+            if json {
+                write_json(out, &summary)?;
+            } else {
+                write_clean_human(out, &summary)?;
+            }
+            ensure_clean_did_not_fail_all(&summary)
+        }
     }
+}
+
+fn write_os_traces_human(out: &mut dyn Write, entries: &[OsTraceEntry]) -> miette::Result<()> {
+    writeln!(out, "OS Activity Traces ({} entry/entries)", entries.len()).into_diagnostic()?;
+    if entries.is_empty() {
+        writeln!(out, "(no OS activity traces detected)").into_diagnostic()?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "{:<10} {:<22} {:>10} {:<28} PATH",
+        "CLEANABLE", "KIND", "SIZE", "NAME"
+    )
+    .into_diagnostic()?;
+    for entry in entries {
+        writeln!(
+            out,
+            "{:<10} {} {:>10} {} {}",
+            if entry.safe_to_clean {
+                "yes"
+            } else {
+                "audit-only"
+            },
+            pad_display(&format!("{:?}", entry.kind), 22),
+            format_bytes(entry.size_bytes),
+            pad_display(&entry.name, 28),
+            entry.path.display()
+        )
+        .into_diagnostic()?;
+        if !entry.note.is_empty() {
+            writeln!(out, "           Note: {}", entry.note).into_diagnostic()?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs `broomie scrub <PATHS...> [--inspect] [--dry-run] [-y/--yes] [--json]`.
+pub async fn run_scrub(
+    args: ScrubArgs,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let resolved_paths = args
+        .paths
+        .into_iter()
+        .map(resolve_cwd_path)
+        .collect::<miette::Result<Vec<_>>>()?;
+
+    if args.inspect {
+        let mut reports = Vec::with_capacity(resolved_paths.len());
+        for path in resolved_paths {
+            let events = run_command(backend, CoreCommand::InspectFileMetadata { path }).await?;
+            let report = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::FileMetadataReady(r) => Some(*r),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit FileMetadataReady event"))?;
+            reports.push(report);
+        }
+
+        if args.json {
+            return write_json(out, &reports);
+        }
+        return write_metadata_inspect_human(out, &reports);
+    }
+
+    if !args.dry_run && !args.yes {
+        let prompt = format!(
+            "Losslessly scrub embedded metadata from {} file(s)?",
+            resolved_paths.len()
+        );
+        if !confirm.confirm_action(&prompt, "metadata scrub")? {
+            return Err(miette!("metadata scrub aborted by user"));
+        }
+    }
+
+    let events = run_command(
+        backend,
+        CoreCommand::ScrubFileMetadata {
+            paths: resolved_paths,
+            dry_run: args.dry_run,
+        },
+    )
+    .await?;
+    let results = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::MetadataScrubCompleted(res) => Some(res),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit MetadataScrubCompleted event"))?;
+
+    if args.json {
+        return write_json(out, &results);
+    }
+    write_metadata_scrub_human(out, &results)
+}
+
+fn write_metadata_inspect_human(
+    out: &mut dyn Write,
+    reports: &[FileMetadataReport],
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Embedded File Metadata Inspection ({} file(s))",
+        reports.len()
+    )
+    .into_diagnostic()?;
+    for report in reports {
+        writeln!(
+            out,
+            "  {} [{:?}, gps={}, removable={}, scrub_supported={}]",
+            report.path.display(),
+            report.format,
+            if report.has_gps { "yes" } else { "no" },
+            format_bytes(report.removable_bytes),
+            if report.supported_for_scrub {
+                "yes"
+            } else {
+                "no"
+            }
+        )
+        .into_diagnostic()?;
+        if report.findings.is_empty() {
+            writeln!(out, "    (no embedded metadata findings)").into_diagnostic()?;
+        } else {
+            for f in &report.findings {
+                let tag = if f.sensitive { "[SENSITIVE] " } else { "" };
+                writeln!(out, "    - {tag}{}: {}", f.key, f.summary).into_diagnostic()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_metadata_scrub_human(
+    out: &mut dyn Write,
+    results: &[MetadataScrubResult],
+) -> miette::Result<()> {
+    writeln!(out, "File Metadata Scrub ({} file(s))", results.len()).into_diagnostic()?;
+    for res in results {
+        let status = if res.dry_run {
+            "DryRun"
+        } else if res.scrubbed {
+            "Scrubbed"
+        } else {
+            "Skipped"
+        };
+        writeln!(
+            out,
+            "  [{:<8}] [{:?}] {} -> {} (chunks removed: {}) {} ({})",
+            status,
+            res.format,
+            format_bytes(res.bytes_before),
+            format_bytes(res.bytes_after),
+            res.chunks_removed,
+            res.path.display(),
+            res.note
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
+}
+
+/// Runs `broomie sanitize <probe>`.
+pub async fn run_sanitize(
+    args: SanitizeArgs,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    match args.command {
+        SanitizeSubcommand::Probe { path, json } => {
+            let resolved = resolve_cwd_path(path)?;
+            let events = run_command(
+                backend,
+                CoreCommand::ProbeVolumeSanitization {
+                    path: resolved.clone(),
+                },
+            )
+            .await?;
+            let profile = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::VolumeSanitizationReady(p) => Some(p),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit VolumeSanitizationReady event"))?;
+
+            if json {
+                return write_json(out, &profile);
+            }
+            write_sanitize_probe_human(out, &resolved, &profile)
+        }
+    }
+}
+
+fn write_sanitize_probe_human(
+    out: &mut dyn Write,
+    path: &std::path::Path,
+    profile: &VolumeSanitizationProfile,
+) -> miette::Result<()> {
+    let ssd_str = match profile.is_ssd {
+        Some(true) => "yes (SSD/NVMe)",
+        Some(false) => "no (rotational HDD)",
+        None => "unknown",
+    };
+    writeln!(out, "Volume Sanitization Probe: {}", path.display()).into_diagnostic()?;
+    writeln!(
+        out,
+        "  Filesystem:    {}",
+        profile.filesystem.as_deref().unwrap_or("unknown")
+    )
+    .into_diagnostic()?;
+    writeln!(out, "  Solid-State:   {ssd_str}").into_diagnostic()?;
+    writeln!(
+        out,
+        "  Copy-on-Write: {}",
+        if profile.is_cow_fs { "yes" } else { "no" }
+    )
+    .into_diagnostic()?;
+    writeln!(out, "  NIST Guidance: {}", profile.nist_guidance).into_diagnostic()?;
+    Ok(())
 }
 
 fn write_privacy_domains_human(

@@ -32,6 +32,7 @@ use crate::daemon::protocol::{BackgroundJobInfo, DaemonStatusInfo};
 use crate::diagnostics::DiagnosticEntry;
 use crate::error::BroomieError;
 use crate::optimizer::{OptimizationApplyResult, OptimizationRecommendation, OptimizationReport};
+use crate::plan::CleanupPlan;
 use crate::slim::{SlimCandidate, SlimExecutionOutcome};
 use crate::smart_care::{SmartCareApplyResult, SmartCareReport};
 use crate::touchid::TouchIdStatus;
@@ -85,6 +86,28 @@ pub struct RecoverySessionSummary {
     pub candidate_count: u64,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+/// Aggregated developer infrastructure inventory (Xcode, Android/Gradle, Toolchains, Containers, VM disks).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevInfraInventory {
+    pub xcode: broomie_cleaners::XcodeInventory,
+    pub android_gradle: broomie_cleaners::AndroidGradleInventory,
+    pub toolchains: broomie_cleaners::ToolchainInventory,
+    pub containers: broomie_cleaners::ContainerInventory,
+    pub vm_disks: broomie_cleaners::VmDiskInventory,
+}
+
+/// Opt-in VirusTotal v3 SHA-256 file reputation verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirusTotalHashVerdict {
+    pub sha256: String,
+    pub malicious: u64,
+    pub suspicious: u64,
+    pub harmless: u64,
+    pub undetected: u64,
+    pub permalink: String,
+    pub detail: String,
 }
 
 /// Commands dispatched by UI/CLI/MCP frontends to a [`CoreBackend`].
@@ -367,6 +390,43 @@ pub enum CoreCommand {
     InspectBrowserDomainStorage,
     ListBrowserExtensions,
     SamplePredictiveSmart,
+    // v0.4.0 commands
+    GenerateCleanupPlan {
+        profile: ScanProfile,
+        deletion_mode: DeletionMode,
+        filter: Option<ScanFilter>,
+    },
+    ScanAiModels,
+    ScanAgentStorage,
+    ScanGitHygiene {
+        roots: Vec<PathBuf>,
+    },
+    ScanDevInfra,
+    AuditPersistence {
+        hide_verified_os: bool,
+    },
+    LookupVirusTotalHash {
+        sha256: String,
+    },
+    InspectFileMetadata {
+        path: PathBuf,
+    },
+    ScrubFileMetadata {
+        paths: Vec<PathBuf>,
+        dry_run: bool,
+    },
+    ScanOsTraces,
+    AuditSecretHygiene {
+        max_files: usize,
+    },
+    FixSshKeyPermissions {
+        path: PathBuf,
+        dry_run: bool,
+    },
+    AuditPrivacyPermissions,
+    ProbeVolumeSanitization {
+        path: PathBuf,
+    },
 }
 
 /// Asynchronous events emitted by a [`CoreBackend`] in response to [`CoreCommand`].
@@ -543,6 +603,27 @@ pub enum CoreEvent {
         reports: Vec<SmartPredictiveReport>,
         trends: Vec<SmartTrendDelta>,
     },
+    // v0.4.0 events
+    CleanupPlanReady(Box<CleanupPlan>),
+    AiModelsReady(Box<broomie_cleaners::AiModelInventory>),
+    AgentStorageReady(Box<broomie_cleaners::AgentStorageReport>),
+    GitHygieneReady(Box<broomie_cleaners::GitHygieneReport>),
+    DevInfraReady(Box<DevInfraInventory>),
+    PersistenceAuditReady(Box<broomie_analyzer::PersistenceAuditReport>),
+    VirusTotalHashReady(VirusTotalHashVerdict),
+    FileMetadataReady(Box<broomie_cleaners::privacy::FileMetadataReport>),
+    MetadataScrubCompleted(Vec<broomie_cleaners::privacy::MetadataScrubResult>),
+    OsTracesReady(Vec<broomie_cleaners::privacy::OsTraceEntry>),
+    SecretHygieneReady(Box<broomie_analyzer::SecretHygieneReport>),
+    SshKeyPermissionsFixed {
+        path: PathBuf,
+        previous_mode: Option<u32>,
+        new_mode: Option<u32>,
+        dry_run: bool,
+        detail: String,
+    },
+    PrivacyPermissionsReady(Box<broomie_analyzer::PrivacyPermissionsReport>),
+    VolumeSanitizationReady(broomie_platform::VolumeSanitizationProfile),
     Error(String),
 }
 

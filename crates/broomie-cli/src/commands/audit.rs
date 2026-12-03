@@ -1,0 +1,361 @@
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use broomie_core::analyzer::{
+    PersistenceAuditReport, PrivacyPermissionsReport, SecretHygieneReport,
+};
+use broomie_core::{CoreBackend, CoreCommand, CoreEvent, VirusTotalHashVerdict};
+use miette::{IntoDiagnostic, miette};
+use serde::Serialize;
+
+use crate::cli::{AuditArgs, AuditSubcommand};
+use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
+use crate::output::{pad_display, write_json};
+
+#[derive(Debug, Serialize)]
+struct PersistenceAuditJsonOutput<'a> {
+    #[serde(flatten)]
+    report: &'a PersistenceAuditReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    virustotal: Option<&'a VirusTotalHashVerdict>,
+}
+
+#[derive(Debug, Serialize)]
+struct SshKeyPermissionsOutput {
+    path: PathBuf,
+    previous_mode: Option<u32>,
+    new_mode: Option<u32>,
+    dry_run: bool,
+    detail: String,
+}
+
+/// Dispatches `broomie audit` subcommands (`persistence`, `secrets`, `permissions`).
+pub async fn run_audit(
+    args: AuditArgs,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    match args.command {
+        AuditSubcommand::Persistence {
+            all,
+            vt_lookup,
+            json,
+        } => run_audit_persistence(all, vt_lookup, json, backend, out).await,
+        AuditSubcommand::Secrets {
+            max_files,
+            fix_ssh,
+            dry_run,
+            yes,
+            json,
+        } => {
+            run_audit_secrets(
+                max_files, fix_ssh, dry_run, yes, json, backend, confirm, out,
+            )
+            .await
+        }
+        AuditSubcommand::Permissions { json } => run_audit_permissions(json, backend, out).await,
+    }
+}
+
+async fn run_audit_persistence(
+    all: bool,
+    vt_lookup: Option<String>,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let verdict = if let Some(sha256) = vt_lookup {
+        let vt_events = run_command(backend, CoreCommand::LookupVirusTotalHash { sha256 }).await?;
+        let v = vt_events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::VirusTotalHashReady(v) => Some(v),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit VirusTotalHashReady event"))?;
+        Some(v)
+    } else {
+        None
+    };
+
+    let events = run_command(
+        backend,
+        CoreCommand::AuditPersistence {
+            hide_verified_os: !all,
+        },
+    )
+    .await?;
+    let report = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::PersistenceAuditReady(r) => Some(*r),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit PersistenceAuditReady event"))?;
+
+    if json {
+        return write_json(
+            out,
+            &PersistenceAuditJsonOutput {
+                report: &report,
+                virustotal: verdict.as_ref(),
+            },
+        );
+    }
+
+    write_persistence_human(out, &report, verdict.as_ref(), all)
+}
+
+fn write_persistence_human(
+    out: &mut dyn Write,
+    report: &PersistenceAuditReport,
+    verdict: Option<&VirusTotalHashVerdict>,
+    all: bool,
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Persistence & Signature Audit (shown: {}, total: {}, verified_os: {}, third_party: {}, unsigned: {}, invalid_sig: {}, missing_bin: {}{})",
+        report.entries.len(),
+        report.total_count,
+        report.verified_os_count,
+        report.verified_third_party_count,
+        report.unsigned_count,
+        report.invalid_sig_count,
+        report.missing_binary_count,
+        if all {
+            ""
+        } else {
+            "; VerifiedOs hidden, pass --all to show"
+        }
+    )
+    .into_diagnostic()?;
+
+    if report.entries.is_empty() {
+        writeln!(out, "(no persistence entries to display)").into_diagnostic()?;
+    } else {
+        writeln!(
+            out,
+            "{:<8} {:<20} {:<18} {:<22} {:<28} RISK NOTES",
+            "SCOPE", "CATEGORY", "TRUST", "NAME", "EXECUTABLE"
+        )
+        .into_diagnostic()?;
+        for e in &report.entries {
+            let exe = e
+                .executable_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let notes = if e.risk_notes.is_empty() {
+                "-".to_string()
+            } else {
+                e.risk_notes.join("; ")
+            };
+            writeln!(
+                out,
+                "{:<8} {} {} {} {} {}",
+                format!("{:?}", e.scope),
+                pad_display(&format!("{:?}", e.category), 20),
+                pad_display(&format!("{:?}", e.trust.status), 18),
+                pad_display(&e.name, 22),
+                pad_display(&exe, 28),
+                notes
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    if let Some(vt) = verdict {
+        writeln!(out).into_diagnostic()?;
+        writeln!(out, "== VirusTotal SHA-256 Lookup ==").into_diagnostic()?;
+        writeln!(out, "  SHA-256:    {}", vt.sha256).into_diagnostic()?;
+        writeln!(
+            out,
+            "  Verdict:    malicious={}, suspicious={}, harmless={}, undetected={}",
+            vt.malicious, vt.suspicious, vt.harmless, vt.undetected
+        )
+        .into_diagnostic()?;
+        writeln!(out, "  Detail:     {}", vt.detail).into_diagnostic()?;
+        writeln!(out, "  Permalink:  {}", vt.permalink).into_diagnostic()?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_audit_secrets(
+    max_files: usize,
+    fix_ssh: Option<PathBuf>,
+    dry_run: bool,
+    yes: bool,
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    if let Some(raw_path) = fix_ssh {
+        let path = resolve_cwd_path(raw_path)?;
+        if !dry_run && !yes {
+            let prompt = format!(
+                "Set permissions to 0600 on private SSH key '{}'?",
+                path.display()
+            );
+            if !confirm.confirm_action(&prompt, "ssh key permission fix")? {
+                return Err(miette!("ssh key permission fix aborted by user"));
+            }
+        }
+        let events =
+            run_command(backend, CoreCommand::FixSshKeyPermissions { path, dry_run }).await?;
+        let output = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::SshKeyPermissionsFixed {
+                    path,
+                    previous_mode,
+                    new_mode,
+                    dry_run,
+                    detail,
+                } => Some(SshKeyPermissionsOutput {
+                    path,
+                    previous_mode,
+                    new_mode,
+                    dry_run,
+                    detail,
+                }),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit SshKeyPermissionsFixed event"))?;
+
+        if json {
+            return write_json(out, &output);
+        }
+        writeln!(out, "{}", output.detail).into_diagnostic()?;
+        return Ok(());
+    }
+
+    let events = run_command(backend, CoreCommand::AuditSecretHygiene { max_files }).await?;
+    let report = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SecretHygieneReady(r) => Some(*r),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit SecretHygieneReady event"))?;
+
+    if json {
+        return write_json(out, &report);
+    }
+    write_secret_hygiene_human(out, &report)
+}
+
+fn write_secret_hygiene_human(
+    out: &mut dyn Write,
+    report: &SecretHygieneReport,
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Secret & Credential Hygiene Audit (scanned_files: {}, findings: {}, high: {}, medium: {}, low: {})",
+        report.scanned_files,
+        report.findings.len(),
+        report.high_count,
+        report.medium_count,
+        report.low_count
+    )
+    .into_diagnostic()?;
+
+    if report.findings.is_empty() {
+        writeln!(out, "(no secret hygiene issues detected)").into_diagnostic()?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "{:<8} {:<24} {:<16} {:<30} REMEDIATION",
+        "SEVERITY", "RULE", "PREVIEW", "LOCATION"
+    )
+    .into_diagnostic()?;
+    for f in &report.findings {
+        let loc = match f.line_number {
+            Some(line) => format!("{}:{line}", f.path.display()),
+            None => f.path.display().to_string(),
+        };
+        writeln!(
+            out,
+            "{:<8} {} {} {} {}",
+            format!("{:?}", f.severity),
+            pad_display(&f.rule_id, 24),
+            pad_display(&f.redacted_preview, 16),
+            pad_display(&loc, 30),
+            f.remediation
+        )
+        .into_diagnostic()?;
+    }
+
+    Ok(())
+}
+
+async fn run_audit_permissions(
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let events = run_command(backend, CoreCommand::AuditPrivacyPermissions).await?;
+    let report = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::PrivacyPermissionsReady(r) => Some(*r),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit PrivacyPermissionsReady event"))?;
+
+    if json {
+        return write_json(out, &report);
+    }
+    write_privacy_permissions_human(out, &report)
+}
+
+fn write_privacy_permissions_human(
+    out: &mut dyn Write,
+    report: &PrivacyPermissionsReport,
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Application Privacy Permissions ({} entry/entries)",
+        report.entries.len()
+    )
+    .into_diagnostic()?;
+
+    if report.entries.is_empty() {
+        writeln!(out, "(no application privacy permissions detected)").into_diagnostic()?;
+    } else {
+        writeln!(
+            out,
+            "{:<22} {:<18} {:<8} {:<22} DETAIL",
+            "APP", "CATEGORY", "GRANTED", "SOURCE"
+        )
+        .into_diagnostic()?;
+        for e in &report.entries {
+            writeln!(
+                out,
+                "{} {} {:<8} {} {}",
+                pad_display(&e.app_name, 22),
+                pad_display(&format!("{:?}", e.category), 18),
+                if e.granted { "yes" } else { "no" },
+                pad_display(&e.source, 22),
+                e.detail
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    if !report.source_notes.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(out, "== Source Notes ==").into_diagnostic()?;
+        for note in &report.source_notes {
+            writeln!(out, "  - {note}").into_diagnostic()?;
+        }
+    }
+
+    Ok(())
+}

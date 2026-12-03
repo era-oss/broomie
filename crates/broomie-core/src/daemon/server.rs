@@ -319,6 +319,18 @@ pub fn is_background_job_allowed(cmd: &CoreCommand) -> bool {
             | CoreCommand::InspectBrowserDomainStorage
             | CoreCommand::ListBrowserExtensions
             | CoreCommand::SamplePredictiveSmart
+            | CoreCommand::GenerateCleanupPlan { .. }
+            | CoreCommand::ScanAiModels
+            | CoreCommand::ScanAgentStorage
+            | CoreCommand::ScanGitHygiene { .. }
+            | CoreCommand::ScanDevInfra
+            | CoreCommand::AuditPersistence { .. }
+            | CoreCommand::LookupVirusTotalHash { .. }
+            | CoreCommand::InspectFileMetadata { .. }
+            | CoreCommand::ScanOsTraces
+            | CoreCommand::AuditSecretHygiene { .. }
+            | CoreCommand::AuditPrivacyPermissions
+            | CoreCommand::ProbeVolumeSanitization { .. }
     )
 }
 
