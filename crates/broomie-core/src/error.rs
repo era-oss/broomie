@@ -117,6 +117,17 @@ pub enum BroomieError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    /// Connected daemon binary/protocol build does not match the client while busy.
+    #[error(
+        "daemon build mismatch (running={running_build_id}, client={client_build_id}, active_jobs={active_jobs}, active_mutating_tasks={active_mutating_tasks})"
+    )]
+    DaemonBuildMismatch {
+        running_build_id: String,
+        client_build_id: String,
+        active_jobs: usize,
+        active_mutating_tasks: usize,
+    },
+
     /// Catch-all operational error.
     #[error("{0}")]
     Other(String),

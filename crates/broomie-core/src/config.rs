@@ -142,6 +142,12 @@ pub struct BroomieConfig {
     pub hygiene_profiles: Vec<HygieneProfile>,
     /// Whether Broomie is configured to start automatically with the OS user session.
     pub start_with_system: bool,
+    /// Whether CLI/TUI/GUI frontends automatically start and attach to the on-demand daemon.
+    pub daemon_auto_start: bool,
+    /// Idle timeout (seconds) after which an on-demand daemon exits when no clients/jobs remain.
+    pub daemon_idle_timeout_secs: u64,
+    /// Whether the persistent daemon also embeds the read-only Sentinel watcher.
+    pub daemon_embed_sentinel: bool,
 }
 
 impl Default for BroomieConfig {
@@ -159,6 +165,9 @@ impl Default for BroomieConfig {
             radar_interval_minutes: 60,
             hygiene_profiles: default_hygiene_profiles(),
             start_with_system: false,
+            daemon_auto_start: true,
+            daemon_idle_timeout_secs: 300,
+            daemon_embed_sentinel: false,
         }
     }
 }

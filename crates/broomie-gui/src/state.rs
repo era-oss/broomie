@@ -2056,6 +2056,7 @@ pub fn format_autostart_backend(backend: AutoStartBackend) -> &'static str {
 /// Formats an [`AutoStartMode`] into a human-readable launch mode label.
 pub fn format_autostart_mode(mode: AutoStartMode) -> &'static str {
     match mode {
+        AutoStartMode::Daemon => "Background Daemon",
         AutoStartMode::Gui => "Desktop App",
         AutoStartMode::Sentinel => "Sentinel Watcher",
     }

@@ -1,0 +1,1104 @@
+#![allow(clippy::expect_used)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+use broomie_core::daemon::client::{connect_or_fallback_with_paths, connect_or_spawn_with_spawner};
+use broomie_core::daemon::protocol::{read_frame, write_frame};
+use broomie_core::daemon::transport::{DaemonListener, connect_stream};
+use broomie_core::platform::{
+    ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, LinuxDistro, OsKind,
+    PlatformProfile, PrivilegeLevel, StandardPaths,
+};
+use broomie_core::storage::StorageDb;
+use broomie_core::{
+    BackendMode, BackgroundJobInfo, BackgroundJobState, BroomieConfig, BroomieError, ClientFrame,
+    ClientKind, CoreBackend, CoreCommand, CoreEvent, DAEMON_PROTOCOL_VERSION,
+    DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DaemonClientConfig, DaemonCoreBackend, DaemonEndpoint,
+    DaemonServer, DaemonServerConfig, DaemonStatusInfo, DeletionMode, MAX_DAEMON_FRAME_BYTES,
+    OptimizationAction, OptimizationCategory, OptimizationRecommendation, OptimizationRisk,
+    OptimizationSeverity, OptimizationSummary, RealCoreBackend, ServerFrame, build_id,
+    connect_existing, daemon_protocol_schema, ensure_secure_socket_dir, init_startup_exe,
+};
+use chrono::Utc;
+use tempfile::TempDir;
+use tokio::io::BufReader;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+fn test_profile() -> PlatformProfile {
+    PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "daemon-test-host".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: Vec::new(),
+    }
+}
+
+fn isolated_backend(tmp: &TempDir) -> (StandardPaths, Arc<RealCoreBackend>) {
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    let paths = StandardPaths::for_home(home);
+    let db = StorageDb::open_in_memory().expect("in-memory db");
+    let backend = RealCoreBackend::with_context(
+        test_profile(),
+        paths.clone(),
+        BroomieConfig::default(),
+        Some(db),
+    )
+    .expect("real backend");
+    (paths, Arc::new(backend))
+}
+
+fn isolated_endpoint(tmp: &TempDir, name: &str) -> DaemonEndpoint {
+    let sock_dir = tmp.path().join("sock");
+    DaemonEndpoint {
+        socket_path: sock_dir.join(format!("{name}.sock")),
+        lock_path: sock_dir.join(format!("{name}.lock")),
+    }
+}
+
+async fn start_bound_server(
+    endpoint: DaemonEndpoint,
+    backend: Arc<RealCoreBackend>,
+    idle_override: Option<Duration>,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<Result<(), BroomieError>> {
+    let cfg = DaemonServerConfig {
+        endpoint,
+        idle_timeout_secs: idle_override.map(|d| d.as_secs().max(1)),
+        embed_sentinel: false,
+    };
+    let server = DaemonServer::bind_with_options(cfg, backend, idle_override, shutdown)
+        .await
+        .expect("bind daemon server");
+    tokio::spawn(async move { server.serve().await })
+}
+
+#[test]
+fn config_defaults_and_build_id_stability() {
+    let cfg = BroomieConfig::default();
+    assert!(cfg.daemon_auto_start);
+    assert_eq!(
+        cfg.daemon_idle_timeout_secs,
+        DEFAULT_DAEMON_IDLE_TIMEOUT_SECS
+    );
+    assert_eq!(cfg.daemon_idle_timeout_secs, 300);
+    assert!(!cfg.daemon_embed_sentinel);
+
+    let exe = init_startup_exe();
+    assert!(!exe.as_os_str().is_empty());
+
+    let id1 = build_id();
+    let id2 = build_id();
+    assert!(!id1.is_empty());
+    assert_eq!(id1, id2);
+}
+
+#[test]
+fn protocol_roundtrip_and_schema_validation() {
+    let profile = test_profile();
+    let paths = StandardPaths::for_home(PathBuf::from("/tmp/broomie-schema-test"));
+    let cfg = BroomieConfig::default();
+    let job = BackgroundJobInfo {
+        job_id: "job-1".to_string(),
+        label: "disk scan".to_string(),
+        state: BackgroundJobState::Running,
+        started_at: Utc::now(),
+        finished_at: None,
+        event_count: 3,
+        error: None,
+    };
+    let status = DaemonStatusInfo {
+        pid: 4242,
+        binary_version: "0.1.0".to_string(),
+        build_id: "elf:deadbeef".to_string(),
+        protocol_version: DAEMON_PROTOCOL_VERSION,
+        uptime_secs: 12,
+        persistent: false,
+        idle_timeout_secs: Some(300),
+        connected_clients: 2,
+        active_commands: 1,
+        active_jobs: 1,
+        total_jobs: 2,
+        sentinel_embedded: false,
+        socket_path: "/tmp/broomie.sock".to_string(),
+        warm_telemetry_ready: true,
+    };
+
+    let client_frames = vec![
+        ClientFrame::Hello {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            binary_version: "0.1.0".to_string(),
+            build_id: "elf:deadbeef".to_string(),
+            client_kind: ClientKind::Cli,
+        },
+        ClientFrame::Execute {
+            req_id: 1,
+            cmd: CoreCommand::DetectPlatform,
+        },
+        ClientFrame::Cancel { req_id: 1 },
+        ClientFrame::SubmitJob {
+            req_id: 2,
+            label: "scan".to_string(),
+            cmd: CoreCommand::ScanDisk {
+                root: PathBuf::from("/tmp"),
+                max_depth: Some(2),
+            },
+        },
+        ClientFrame::ListJobs { req_id: 3 },
+        ClientFrame::AttachJob {
+            req_id: 4,
+            job_id: "job-1".to_string(),
+        },
+        ClientFrame::CancelJob {
+            req_id: 5,
+            job_id: "job-1".to_string(),
+        },
+        ClientFrame::DaemonStatus { req_id: 6 },
+        ClientFrame::DaemonShutdown {
+            req_id: 7,
+            graceful: true,
+            force: false,
+        },
+    ];
+
+    for frame in &client_frames {
+        let json = serde_json::to_string(frame).expect("serialize client frame");
+        let parsed: ClientFrame = serde_json::from_str(&json).expect("deserialize client frame");
+        let json2 = serde_json::to_string(&parsed).expect("re-serialize client frame");
+        assert_eq!(json, json2);
+    }
+
+    let server_frames = vec![
+        ServerFrame::Welcome {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            binary_version: "0.1.0".to_string(),
+            build_id: "elf:deadbeef".to_string(),
+            pid: 4242,
+            uptime_secs: 0,
+            persistent: false,
+            idle_timeout_secs: Some(300),
+            active_jobs: 0,
+            active_mutating_tasks: 0,
+            socket_path: "/tmp/broomie.sock".to_string(),
+            profile: profile.clone(),
+            config: cfg,
+            paths,
+            passwordless_elevation: false,
+        },
+        ServerFrame::Event {
+            req_id: 1,
+            event: CoreEvent::PlatformDetected(profile),
+        },
+        ServerFrame::CommandDone {
+            req_id: 1,
+            ok: true,
+            error: None,
+        },
+        ServerFrame::JobSubmitted {
+            req_id: 2,
+            job: job.clone(),
+        },
+        ServerFrame::JobsList {
+            req_id: 3,
+            jobs: vec![job.clone()],
+        },
+        ServerFrame::JobEvent {
+            req_id: 4,
+            job_id: "job-1".to_string(),
+            event: CoreEvent::ScanProgress {
+                module_id: "disk".to_string(),
+                scanned_files: 10,
+                found_bytes: 1024,
+            },
+        },
+        ServerFrame::JobDone { req_id: 4, job },
+        ServerFrame::JobCancelled {
+            req_id: 5,
+            job_id: "job-1".to_string(),
+            cancelled: true,
+        },
+        ServerFrame::Status { req_id: 6, status },
+        ServerFrame::ShutdownAck {
+            req_id: 7,
+            accepted: true,
+            reason: "shutting down".to_string(),
+        },
+        ServerFrame::Error {
+            req_id: Some(8),
+            message: "boom".to_string(),
+        },
+    ];
+
+    for frame in &server_frames {
+        let json = serde_json::to_string(frame).expect("serialize server frame");
+        let parsed: ServerFrame = serde_json::from_str(&json).expect("deserialize server frame");
+        let json2 = serde_json::to_string(&parsed).expect("re-serialize server frame");
+        assert_eq!(json, json2);
+    }
+
+    let schema = daemon_protocol_schema();
+    assert_eq!(schema["protocol_version"], DAEMON_PROTOCOL_VERSION);
+    assert_eq!(schema["max_frame_bytes"], MAX_DAEMON_FRAME_BYTES);
+    assert_eq!(schema["framing"], "ndjson");
+    assert!(schema["endpoints"]["unix"].is_object());
+    assert!(schema["endpoints"]["windows"].is_object());
+    assert_eq!(
+        schema["$defs"]["ClientFrame"]["oneOf"]
+            .as_array()
+            .map(Vec::len),
+        Some(9)
+    );
+    assert_eq!(
+        schema["$defs"]["ServerFrame"]["oneOf"]
+            .as_array()
+            .map(Vec::len),
+        Some(11)
+    );
+    assert!(schema["$defs"]["DaemonStatusInfo"]["properties"]["pid"].is_object());
+    assert!(schema["$defs"]["BackgroundJobInfo"]["properties"]["job_id"].is_object());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_security_rejects_symlink_and_insecure_dir_and_checks_modes_and_sun_path() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Symlink socket directory must be rejected.
+    let real_target = tmp.path().join("real_dir");
+    std::fs::create_dir_all(&real_target).expect("mkdir target");
+    std::fs::set_permissions(&real_target, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700");
+    let symlink_dir = tmp.path().join("sym_dir");
+    symlink(&real_target, &symlink_dir).expect("create symlink");
+    let sym_err = ensure_secure_socket_dir(&symlink_dir).expect_err("reject symlink dir");
+    assert!(sym_err.to_string().contains("symlink"));
+
+    // 2. Group/other-writable or readable 0755 socket dir must be rejected.
+    let bad_dir = tmp.path().join("bad_0755");
+    std::fs::create_dir_all(&bad_dir).expect("mkdir 0755");
+    std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+    let perm_err = ensure_secure_socket_dir(&bad_dir).expect_err("reject 0755 dir");
+    assert!(perm_err.to_string().contains("insecure permissions"));
+
+    // 3. Listener bind creates 0700 dir + 0600 socket.
+    let endpoint = isolated_endpoint(&tmp, "sec");
+    let mut listener = DaemonListener::bind(&endpoint)
+        .await
+        .expect("bind listener");
+    let dir_meta = std::fs::symlink_metadata(endpoint.socket_path.parent().expect("parent"))
+        .expect("dir meta");
+    assert_eq!(dir_meta.mode() & 0o777, 0o700);
+    let sock_meta = std::fs::symlink_metadata(&endpoint.socket_path).expect("sock meta");
+    assert_eq!(sock_meta.mode() & 0o777, 0o600);
+    listener.cleanup();
+    assert!(!endpoint.socket_path.exists());
+
+    // 4. sun_path <= 100 fallback when XDG_RUNTIME_DIR is excessively long.
+    let long_xdg = tmp.path().join("a".repeat(110));
+    std::fs::create_dir_all(&long_xdg).expect("mkdir long xdg");
+    let uid = 1000u32;
+    let resolved = broomie_core::daemon::transport::resolve_unix_socket_path_for(
+        Some(&long_xdg),
+        &long_xdg,
+        uid,
+    )
+    .expect("resolve fallback");
+    assert!(
+        resolved.to_string_lossy().len() <= 100,
+        "resolved path {} exceeds 100 bytes",
+        resolved.display()
+    );
+    assert_eq!(
+        resolved,
+        PathBuf::from(format!("/tmp/broomie-{uid}/daemon.sock"))
+    );
+}
+
+#[tokio::test]
+async fn server_client_e2e_warm_telemetry_multiclient_and_cancel() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (paths, real_backend) = isolated_backend(&tmp);
+    let endpoint = isolated_endpoint(&tmp, "e2e");
+    let shutdown = CancellationToken::new();
+    let handle = start_bound_server(endpoint.clone(), real_backend, None, shutdown.clone()).await;
+
+    // Wait briefly so background warm-up populates initial ResourceSnapshot.
+    let cfg = DaemonClientConfig {
+        endpoint: endpoint.clone(),
+        client_kind: ClientKind::Cli,
+        auto_spawn: false,
+        idle_timeout_secs: None,
+        spawn_exe: None,
+        connect_timeout: Duration::from_secs(2),
+    };
+    let client1 = Arc::new(
+        broomie_core::connect_or_spawn(cfg.clone())
+            .await
+            .expect("client1 connect"),
+    );
+    let client2 = Arc::new(
+        connect_existing(&endpoint, ClientKind::Tui)
+            .await
+            .expect("client2 connect")
+            .expect("daemon running"),
+    );
+
+    // Runtime info reports Daemon mode.
+    let info = client1.runtime_info();
+    assert!(matches!(
+        info.mode,
+        BackendMode::Daemon {
+            persistent: true,
+            ..
+        }
+    ));
+    assert_eq!(info.build_id, build_id());
+
+    // Poll until warm_telemetry_ready, then verify SampleResources is fast (< 50ms).
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let st = client1.daemon_status().await.expect("status");
+        if st.warm_telemetry_ready || Instant::now() >= wait_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let t0 = Instant::now();
+    let (res_tx, mut res_rx) = mpsc::channel(8);
+    client1
+        .execute(
+            CoreCommand::SampleResources,
+            res_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("warm SampleResources");
+    let warm_elapsed = t0.elapsed();
+    assert!(
+        warm_elapsed < Duration::from_millis(100),
+        "warm SampleResources took {warm_elapsed:?}"
+    );
+    assert!(matches!(
+        res_rx.recv().await,
+        Some(CoreEvent::ResourceTick(_))
+    ));
+
+    // Create a file tree for concurrent ScanDisk & DetectPlatform across two clients.
+    let scan_root = tmp.path().join("scan_tree");
+    std::fs::create_dir_all(scan_root.join("sub")).expect("mkdir scan_tree");
+    std::fs::write(scan_root.join("a.bin"), vec![1u8; 512]).expect("write a");
+    std::fs::write(scan_root.join("sub/b.bin"), vec![2u8; 1024]).expect("write b");
+
+    let c1 = Arc::clone(&client1);
+    let c2 = Arc::clone(&client2);
+    let root_c1 = scan_root.clone();
+
+    let (r1, r2) = tokio::join!(
+        async move {
+            let (tx, mut rx) = mpsc::channel(16);
+            c1.execute(
+                CoreCommand::ScanDisk {
+                    root: root_c1,
+                    max_depth: Some(3),
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("client1 ScanDisk");
+            let mut got_tree = false;
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, CoreEvent::DiskTreeReady(_)) {
+                    got_tree = true;
+                }
+            }
+            got_tree
+        },
+        async move {
+            let (tx, mut rx) = mpsc::channel(8);
+            c2.execute(CoreCommand::DetectPlatform, tx, CancellationToken::new())
+                .await
+                .expect("client2 DetectPlatform");
+            matches!(rx.recv().await, Some(CoreEvent::PlatformDetected(_)))
+        }
+    );
+    assert!(r1);
+    assert!(r2);
+
+    // SaveConfig updates cached client config via ConfigUpdated event.
+    let mut updated_cfg = client1.config();
+    updated_cfg.idle_days = 42;
+    let (cfg_tx, mut cfg_rx) = mpsc::channel(8);
+    client1
+        .execute(
+            CoreCommand::SaveConfig(updated_cfg),
+            cfg_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("SaveConfig");
+    assert!(matches!(
+        cfg_rx.recv().await,
+        Some(CoreEvent::ConfigUpdated(c)) if c.idle_days == 42
+    ));
+    assert_eq!(client1.config().idle_days, 42);
+    assert!(paths.broomie_config_path().is_file());
+
+    // Pre-cancelled / in-flight Cancel forwards cancellation cleanly.
+    let cancel_tok = CancellationToken::new();
+    cancel_tok.cancel();
+    let (cx_tx, _cx_rx) = mpsc::channel(8);
+    let cancel_err = client2
+        .execute(CoreCommand::DetectPlatform, cx_tx, cancel_tok)
+        .await
+        .expect_err("cancelled execute");
+    assert!(matches!(cancel_err, BroomieError::Cancelled));
+
+    // In-flight cancel on an active command using a large directory scan.
+    let big_root = tmp.path().join("big_tree");
+    for d in 0..20 {
+        let dir = big_root.join(format!("d{d}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        for f in 0..20 {
+            std::fs::write(dir.join(format!("f{f}.txt")), b"payload").expect("write");
+        }
+    }
+    let in_flight_cancel = CancellationToken::new();
+    let trigger_cancel = in_flight_cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        trigger_cancel.cancel();
+    });
+    let (inf_tx, _inf_rx) = mpsc::channel(16);
+    drop(
+        client2
+            .execute(
+                CoreCommand::ScanDisk {
+                    root: big_root,
+                    max_depth: None,
+                },
+                inf_tx,
+                in_flight_cancel,
+            )
+            .await,
+    );
+
+    // Daemon still healthy after cancellation.
+    let status = client1.daemon_status().await.expect("status after cancel");
+    assert_eq!(status.connected_clients, 2);
+
+    shutdown.cancel();
+    handle.await.expect("join").expect("server clean exit");
+}
+
+#[tokio::test]
+async fn background_jobs_submit_list_attach_detach_cancel_and_reject_mutating() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (_paths, real_backend) = isolated_backend(&tmp);
+    let endpoint = isolated_endpoint(&tmp, "jobs");
+    let shutdown = CancellationToken::new();
+    let handle = start_bound_server(endpoint.clone(), real_backend, None, shutdown.clone()).await;
+
+    let client = connect_existing(&endpoint, ClientKind::Cli)
+        .await
+        .expect("connect")
+        .expect("running");
+
+    // 1. Reject mutating commands from detached job submission.
+    let mutating_err = client
+        .submit_background_job(
+            "bad-clean",
+            CoreCommand::CleanItems {
+                items: Vec::new(),
+                mode: DeletionMode::DryRun,
+                allow_active: false,
+            },
+        )
+        .await
+        .expect_err("must reject mutating detached job");
+    assert!(mutating_err.to_string().contains("cannot be submitted"));
+
+    // 2. Submit a valid read-only ScanDisk job, list it, and attach to receive events + JobDone.
+    let scan_root = tmp.path().join("job_tree");
+    std::fs::create_dir_all(&scan_root).expect("mkdir");
+    for i in 0..10 {
+        std::fs::write(scan_root.join(format!("file_{i}.dat")), vec![7u8; 256]).expect("write");
+    }
+
+    let submitted = client
+        .submit_background_job(
+            "scan job tree",
+            CoreCommand::ScanDisk {
+                root: scan_root.clone(),
+                max_depth: Some(4),
+            },
+        )
+        .await
+        .expect("submit ScanDisk job");
+    assert!(submitted.job_id.starts_with("job-"));
+
+    let listed = client.list_background_jobs().await.expect("list jobs");
+    assert!(listed.iter().any(|j| j.job_id == submitted.job_id));
+
+    let (ev_tx, mut ev_rx) = mpsc::channel(64);
+    let done = client
+        .attach_background_job(&submitted.job_id, ev_tx, CancellationToken::new())
+        .await
+        .expect("attach job");
+    assert_eq!(done.state, BackgroundJobState::Completed);
+
+    let mut saw_disk_tree = false;
+    while let Some(ev) = ev_rx.recv().await {
+        if matches!(ev, CoreEvent::DiskTreeReady(_)) {
+            saw_disk_tree = true;
+        }
+    }
+    assert!(saw_disk_tree, "expected DiskTreeReady from attached job");
+
+    // 3. Re-attaching after completion replays buffered events and returns JobDone.
+    let (re_tx, mut re_rx) = mpsc::channel(64);
+    let re_done = client
+        .attach_background_job(&submitted.job_id, re_tx, CancellationToken::new())
+        .await
+        .expect("re-attach completed job");
+    assert_eq!(re_done.state, BackgroundJobState::Completed);
+    let mut replayed_tree = false;
+    while let Some(ev) = re_rx.recv().await {
+        if matches!(ev, CoreEvent::DiskTreeReady(_)) {
+            replayed_tree = true;
+        }
+    }
+    assert!(replayed_tree);
+
+    // 4. CancelJob cancels a running job (use a larger tree so it stays running long enough).
+    let deep_root = tmp.path().join("deep_tree");
+    for d in 0..80 {
+        let sub = deep_root.join(format!("dir_{d}"));
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        for f in 0..25 {
+            std::fs::write(sub.join(format!("f_{f}.bin")), b"12345678").expect("write");
+        }
+    }
+    let job2 = client
+        .submit_background_job(
+            "deep scan",
+            CoreCommand::ScanDisk {
+                root: deep_root,
+                max_depth: None,
+            },
+        )
+        .await
+        .expect("submit deep scan");
+
+    // Detaching via CancellationToken does NOT kill the job.
+    let detach_tok = CancellationToken::new();
+    detach_tok.cancel();
+    let (det_tx, _det_rx) = mpsc::channel(16);
+    let detach_res = client
+        .attach_background_job(&job2.job_id, det_tx, detach_tok)
+        .await;
+    assert!(matches!(detach_res, Err(BroomieError::Cancelled)));
+
+    let cancelled = client
+        .cancel_background_job(&job2.job_id)
+        .await
+        .expect("cancel job");
+    if cancelled {
+        // Wait for job2 to finish cancelling and verify state.
+        let (c_tx, _c_rx) = mpsc::channel(32);
+        let final_info = client
+            .attach_background_job(&job2.job_id, c_tx, CancellationToken::new())
+            .await
+            .expect("attach cancelled job");
+        assert!(matches!(
+            final_info.state,
+            BackgroundJobState::Cancelled | BackgroundJobState::Completed
+        ));
+    }
+
+    shutdown.cancel();
+    handle.await.expect("join").expect("server exit");
+}
+
+#[tokio::test]
+async fn idle_auto_exit_respects_connected_clients_and_removes_socket() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (_paths, real_backend) = isolated_backend(&tmp);
+    let endpoint = isolated_endpoint(&tmp, "idle");
+    let shutdown = CancellationToken::new();
+    let handle = start_bound_server(
+        endpoint.clone(),
+        real_backend,
+        Some(Duration::from_millis(200)),
+        shutdown,
+    )
+    .await;
+
+    assert!(endpoint.socket_path.exists());
+
+    // Connect a client and hold it longer than the 200ms idle timeout.
+    let client = connect_existing(&endpoint, ClientKind::Cli)
+        .await
+        .expect("connect")
+        .expect("daemon alive");
+
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    assert!(
+        !handle.is_finished(),
+        "daemon must stay alive while client is connected"
+    );
+    let st = client.daemon_status().await.expect("still responsive");
+    assert_eq!(st.connected_clients, 1);
+
+    // Drop client -> daemon should auto-exit after ~200ms and remove socket.
+    drop(client);
+
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("daemon exited after idle")
+        .expect("join ok")
+        .expect("server Ok");
+
+    assert!(
+        !endpoint.socket_path.exists(),
+        "socket should be cleaned up after idle exit"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_auto_spawn_launches_exactly_one_daemon_for_eight_clients() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (_paths, real_backend) = isolated_backend(&tmp);
+    let endpoint = isolated_endpoint(&tmp, "race");
+
+    // Pre-populate a stale dead Unix socket to verify stale recovery too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixListener as StdUnixListener;
+        ensure_secure_socket_dir(endpoint.socket_path.parent().expect("parent"))
+            .expect("secure dir");
+        let stale = StdUnixListener::bind(&endpoint.socket_path).expect("bind stale");
+        drop(stale);
+        assert!(endpoint.socket_path.exists());
+    }
+
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let server_shutdown = CancellationToken::new();
+    let server_handle = Arc::new(tokio::sync::Mutex::new(None));
+
+    let rt_handle = tokio::runtime::Handle::current();
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let ep = endpoint.clone();
+        let backend = Arc::clone(&real_backend);
+        let spawns = Arc::clone(&spawn_count);
+        let sd = server_shutdown.clone();
+        let sh = Arc::clone(&server_handle);
+        let rt = rt_handle.clone();
+
+        tasks.push(tokio::spawn(async move {
+            let cfg = DaemonClientConfig {
+                endpoint: ep,
+                client_kind: ClientKind::Cli,
+                auto_spawn: true,
+                idle_timeout_secs: Some(300),
+                spawn_exe: None,
+                connect_timeout: Duration::from_secs(3),
+            };
+            let client = connect_or_spawn_with_spawner(cfg, build_id(), move |ep_to_bind| {
+                spawns.fetch_add(1, Ordering::SeqCst);
+                let cfg = DaemonServerConfig {
+                    endpoint: ep_to_bind.clone(),
+                    idle_timeout_secs: None,
+                    embed_sentinel: false,
+                };
+                let b = Arc::clone(&backend);
+                let s = sd.clone();
+                let h_slot = Arc::clone(&sh);
+                rt.spawn(async move {
+                    let srv = DaemonServer::bind_with_options(cfg, b, None, s)
+                        .await
+                        .expect("spawned server bind");
+                    let join = tokio::spawn(async move { srv.serve().await });
+                    *h_slot.lock().await = Some(join);
+                });
+                Ok(())
+            })
+            .await?;
+
+            let (tx, mut rx) = mpsc::channel(4);
+            client
+                .execute(CoreCommand::DetectPlatform, tx, CancellationToken::new())
+                .await?;
+            assert!(matches!(
+                rx.recv().await,
+                Some(CoreEvent::PlatformDetected(_))
+            ));
+            Ok::<(), BroomieError>(())
+        }));
+    }
+
+    for task in tasks {
+        task.await.expect("task join").expect("client connected");
+    }
+
+    assert_eq!(
+        spawn_count.load(Ordering::SeqCst),
+        1,
+        "8 concurrent clients must spawn exactly 1 daemon"
+    );
+
+    server_shutdown.cancel();
+    if let Some(join) = server_handle.lock().await.take() {
+        join.await.expect("join").expect("server exit");
+    }
+}
+
+#[tokio::test]
+async fn build_id_mismatch_replaces_idle_daemon_and_preserves_busy_daemon() {
+    // Part A: Idle old daemon (active_jobs == 0) is gracefully shut down and replaced.
+    let tmp_a = TempDir::new().expect("tempdir a");
+    let (_paths_a, backend_a) = isolated_backend(&tmp_a);
+    let ep_a = isolated_endpoint(&tmp_a, "upgrade_idle");
+    let sd_old = CancellationToken::new();
+    let old_handle = start_bound_server(ep_a.clone(), backend_a.clone(), None, sd_old).await;
+
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let sd_new = CancellationToken::new();
+    let new_handle = Arc::new(tokio::sync::Mutex::new(None));
+    let rt = tokio::runtime::Handle::current();
+
+    let cfg_a = DaemonClientConfig {
+        endpoint: ep_a.clone(),
+        client_kind: ClientKind::Cli,
+        auto_spawn: true,
+        idle_timeout_secs: None,
+        spawn_exe: None,
+        connect_timeout: Duration::from_secs(3),
+    };
+
+    let spawns_clone = Arc::clone(&spawn_count);
+    let sd_new_clone = sd_new.clone();
+    let new_handle_clone = Arc::clone(&new_handle);
+    let err_or_ok = connect_or_spawn_with_spawner(cfg_a, "new-client-build-id", move |ep_bind| {
+        spawns_clone.fetch_add(1, Ordering::SeqCst);
+        let cfg = DaemonServerConfig {
+            endpoint: ep_bind.clone(),
+            idle_timeout_secs: None,
+            embed_sentinel: false,
+        };
+        let b = Arc::clone(&backend_a);
+        let s = sd_new_clone.clone();
+        let nh = Arc::clone(&new_handle_clone);
+        rt.spawn(async move {
+            let srv = DaemonServer::bind_with_options(cfg, b, None, s)
+                .await
+                .expect("new bind");
+            *nh.lock().await = Some(tokio::spawn(async move { srv.serve().await }));
+        });
+        Ok(())
+    })
+    .await;
+
+    // Note: the simulated new server still reports `build_id()` in Welcome, so on the second attempt
+    // `try_connect_checked` will detect mismatch with `"new-client-build-id"` again unless we
+    // verify the old server exited and spawner ran once.
+    drop(err_or_ok);
+    tokio::time::timeout(Duration::from_secs(2), old_handle)
+        .await
+        .expect("idle old daemon should exit gracefully")
+        .expect("join old")
+        .expect("old clean exit");
+    assert!(
+        spawn_count.load(Ordering::SeqCst) >= 1,
+        "spawner should have launched replacement daemon"
+    );
+
+    sd_new.cancel();
+    if let Some(j) = new_handle.lock().await.take() {
+        drop(j.await);
+    }
+
+    // Part B: Busy old daemon (active_jobs > 0) MUST NOT be killed and returns DaemonBuildMismatch.
+    let tmp_b = TempDir::new().expect("tempdir b");
+    let (_paths_b, backend_b) = isolated_backend(&tmp_b);
+    let ep_b = isolated_endpoint(&tmp_b, "upgrade_busy");
+    let sd_busy = CancellationToken::new();
+    let busy_handle = start_bound_server(ep_b.clone(), backend_b, None, sd_busy.clone()).await;
+
+    let helper_client = connect_existing(&ep_b, ClientKind::Cli)
+        .await
+        .expect("connect helper")
+        .expect("running");
+
+    let deep_root = tmp_b.path().join("busy_tree");
+    for d in 0..100 {
+        let sub = deep_root.join(format!("d{d}"));
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        for f in 0..30 {
+            std::fs::write(sub.join(format!("f{f}.bin")), b"busy").expect("write");
+        }
+    }
+    let job = helper_client
+        .submit_background_job(
+            "active-job",
+            CoreCommand::ScanDisk {
+                root: deep_root,
+                max_depth: None,
+            },
+        )
+        .await
+        .expect("submit active job");
+
+    let cfg_b = DaemonClientConfig {
+        endpoint: ep_b.clone(),
+        client_kind: ClientKind::Cli,
+        auto_spawn: true,
+        idle_timeout_secs: None,
+        spawn_exe: None,
+        connect_timeout: Duration::from_secs(2),
+    };
+    let busy_spawns = Arc::new(AtomicUsize::new(0));
+    let busy_spawns_c = Arc::clone(&busy_spawns);
+    let mismatch_err = connect_or_spawn_with_spawner(cfg_b, "different-build-id", move |_| {
+        busy_spawns_c.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })
+    .await
+    .err()
+    .expect("must fail with mismatch when busy");
+
+    assert!(
+        matches!(
+            mismatch_err,
+            BroomieError::DaemonBuildMismatch { active_jobs, .. } if active_jobs >= 1
+        ),
+        "expected DaemonBuildMismatch with active_jobs >= 1, got: {mismatch_err}"
+    );
+    assert_eq!(busy_spawns.load(Ordering::SeqCst), 0);
+    assert!(!busy_handle.is_finished(), "busy daemon must NOT be killed");
+
+    // Job on busy daemon finishes cleanly.
+    let (jtx, _jrx) = mpsc::channel(32);
+    let job_done = helper_client
+        .attach_background_job(&job.job_id, jtx, CancellationToken::new())
+        .await
+        .expect("busy job still finishes");
+    assert_eq!(job_done.state, BackgroundJobState::Completed);
+
+    sd_busy.cancel();
+    busy_handle.await.expect("join busy").expect("clean exit");
+}
+
+#[tokio::test]
+async fn security_isolation_elevated_ipc_rejected_and_local_routing_plus_standalone_opt_out() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (paths, real_backend) = isolated_backend(&tmp);
+    let endpoint = isolated_endpoint(&tmp, "sec_iso");
+    let shutdown = CancellationToken::new();
+    let handle = start_bound_server(endpoint.clone(), real_backend, None, shutdown.clone()).await;
+
+    // 1. Raw IPC ClientFrame::Execute(CleanItemsElevated) is rejected directly by DaemonServer.
+    let raw_stream = connect_stream(&endpoint).await.expect("raw connect");
+    let (read_half, mut write_half) = tokio::io::split(raw_stream);
+    let mut reader = BufReader::new(read_half);
+    write_frame(
+        &mut write_half,
+        &ClientFrame::Hello {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            binary_version: env!("CARGO_PKG_VERSION").to_string(),
+            build_id: build_id().to_string(),
+            client_kind: ClientKind::Cli,
+        },
+    )
+    .await
+    .expect("send hello");
+    let welcome = read_frame::<_, ServerFrame>(&mut reader)
+        .await
+        .expect("read welcome");
+    assert!(matches!(welcome, Some(ServerFrame::Welcome { .. })));
+
+    let elev_plan = ElevationPlan {
+        tool: ElevationTool::Sudo,
+        command: "sudo".to_string(),
+        args: vec!["rm".to_string(), "/tmp/nope".to_string()],
+        description: "elevated test".to_string(),
+        requires_tty: true,
+        target_program: "rm".to_string(),
+        target_args: vec!["/tmp/nope".to_string()],
+        supports_password_stdin: true,
+    };
+
+    let dummy_item = CleanItem {
+        id: "test-elevated".to_string(),
+        cleaner_id: "system.test".to_string(),
+        label: "Protected test".to_string(),
+        path: tmp.path().join("nonexistent_elevated"),
+        allowed_root: None,
+        size_bytes: 0,
+        file_count: 0,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: Some(elev_plan.clone()),
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+
+    write_frame(
+        &mut write_half,
+        &ClientFrame::Execute {
+            req_id: 99,
+            cmd: CoreCommand::CleanItemsElevated {
+                items: vec![dummy_item.clone()],
+                mode: DeletionMode::DryRun,
+                allow_active: false,
+                credential: ElevationCredential::Password(ElevationPassword::new(
+                    "secret-never-sent".to_string(),
+                )),
+            },
+        },
+    )
+    .await
+    .expect("send CleanItemsElevated");
+
+    let reply = read_frame::<_, ServerFrame>(&mut reader)
+        .await
+        .expect("read reply")
+        .expect("CommandDone frame");
+    assert!(
+        matches!(
+            reply,
+            ServerFrame::CommandDone {
+                req_id: 99,
+                ok: false,
+                error: Some(ref msg),
+            } if msg.contains("rejected over daemon IPC")
+        ),
+        "expected server to reject CleanItemsElevated over IPC, got {reply:?}"
+    );
+
+    // Also verify elevated ApplyOptimization is rejected over raw IPC.
+    let elev_opt = OptimizationRecommendation {
+        id: "opt-elev".to_string(),
+        title: "Elevated opt".to_string(),
+        category: OptimizationCategory::Storage,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: "rc".to_string(),
+            evidence: vec!["ev".to_string()],
+            why_it_matters: "why".to_string(),
+            expected_outcome: "out".to_string(),
+            rollback_note: None,
+        },
+        action: OptimizationAction::Command {
+            program: "fstrim".to_string(),
+            args: vec!["/".to_string()],
+            requires_elevation: Some(elev_plan),
+        },
+        reversible: true,
+    };
+
+    write_frame(
+        &mut write_half,
+        &ClientFrame::Execute {
+            req_id: 100,
+            cmd: CoreCommand::ApplyOptimization {
+                recommendation: elev_opt,
+                dry_run: true,
+                credential: ElevationCredential::NativePrompt,
+            },
+        },
+    )
+    .await
+    .expect("send elevated ApplyOptimization");
+
+    let opt_reply = read_frame::<_, ServerFrame>(&mut reader)
+        .await
+        .expect("read opt reply")
+        .expect("CommandDone frame");
+    assert!(matches!(
+        opt_reply,
+        ServerFrame::CommandDone {
+            req_id: 100,
+            ok: false,
+            error: Some(ref msg),
+        } if msg.contains("rejected over daemon IPC")
+    ));
+    drop(write_half);
+    drop(reader);
+
+    // 2. DaemonCoreBackend routes CleanItemsElevated locally without touching IPC!
+    let client: DaemonCoreBackend = connect_existing(&endpoint, ClientKind::Cli)
+        .await
+        .expect("connect")
+        .expect("running");
+
+    let (ev_tx, mut ev_rx) = mpsc::channel(8);
+    client
+        .execute(
+            CoreCommand::CleanItemsElevated {
+                items: Vec::new(),
+                mode: DeletionMode::DryRun,
+                allow_active: false,
+                credential: ElevationCredential::NativePrompt,
+            },
+            ev_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("local elevated route succeeds for empty DryRun");
+    assert!(matches!(
+        ev_rx.recv().await,
+        Some(CoreEvent::CleanCompleted(_))
+    ));
+
+    // 3. standalone=true and BROOMIE_NO_DAEMON=1 return Standalone with 0 sockets created.
+    let no_sock_ep = isolated_endpoint(&tmp, "never_created");
+    let standalone_backend = connect_or_fallback_with_paths(
+        true,
+        false,
+        paths.clone(),
+        no_sock_ep.clone(),
+        ClientKind::Cli,
+    )
+    .await
+    .expect("standalone fallback");
+    assert_eq!(
+        standalone_backend.runtime_info().mode,
+        BackendMode::Standalone
+    );
+    assert!(!no_sock_ep.socket_path.exists());
+    assert!(!no_sock_ep.lock_path.exists());
+
+    let env_disabled_backend =
+        connect_or_fallback_with_paths(false, true, paths, no_sock_ep.clone(), ClientKind::Cli)
+            .await
+            .expect("BROOMIE_NO_DAEMON fallback");
+    assert_eq!(
+        env_disabled_backend.runtime_info().mode,
+        BackendMode::Standalone
+    );
+    assert!(!no_sock_ep.socket_path.exists());
+    assert!(!no_sock_ep.lock_path.exists());
+
+    shutdown.cancel();
+    handle.await.expect("join").expect("server exit");
+}

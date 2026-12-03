@@ -1,0 +1,1135 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use broomie_platform::{PlatformProfile, StandardPaths};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, OnceCell, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::BroomieConfig;
+use crate::daemon::protocol::{
+    BackgroundJobInfo, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION, DaemonStatusInfo,
+    ServerFrame, read_frame, write_frame,
+};
+use crate::daemon::transport::{
+    DaemonEndpoint, DaemonLock, connect_stream, remove_stale_socket_if_dead,
+    resolve_daemon_endpoint, spawn_detached_daemon,
+};
+use crate::daemon::{
+    BROOMIE_DAEMON_CHILD_ENV, BROOMIE_NO_DAEMON_ENV, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, build_id,
+    startup_exe,
+};
+use crate::engine::RealCoreBackend;
+use crate::error::BroomieError;
+use crate::events::{BackendMode, BackendRuntimeInfo, CoreBackend, CoreCommand, CoreEvent};
+use crate::optimizer::OptimizationAction;
+
+/// Configuration for connecting to or auto-spawning a Broomie daemon.
+#[derive(Debug, Clone)]
+pub struct DaemonClientConfig {
+    pub endpoint: DaemonEndpoint,
+    pub client_kind: ClientKind,
+    pub auto_spawn: bool,
+    pub idle_timeout_secs: Option<u64>,
+    pub spawn_exe: Option<PathBuf>,
+    pub connect_timeout: Duration,
+}
+
+impl DaemonClientConfig {
+    /// Creates a client configuration with default auto-spawn, 300s idle timeout, and 3s readiness timeout.
+    pub fn new(endpoint: DaemonEndpoint, client_kind: ClientKind) -> Self {
+        Self {
+            endpoint,
+            client_kind,
+            auto_spawn: true,
+            idle_timeout_secs: Some(DEFAULT_DAEMON_IDLE_TIMEOUT_SECS),
+            spawn_exe: None,
+            connect_timeout: Duration::from_secs(3),
+        }
+    }
+}
+
+enum PendingRequest {
+    Execute {
+        events: mpsc::Sender<CoreEvent>,
+        done: oneshot::Sender<Result<(), BroomieError>>,
+    },
+    AttachJob {
+        events: mpsc::Sender<CoreEvent>,
+        done: oneshot::Sender<Result<BackgroundJobInfo, BroomieError>>,
+    },
+    Single(oneshot::Sender<Result<ServerFrame, BroomieError>>),
+}
+
+struct WelcomeSnapshot {
+    build_id: String,
+    pid: u32,
+    uptime_secs: u64,
+    persistent: bool,
+    socket_path: String,
+    active_jobs: usize,
+    profile: PlatformProfile,
+    config: BroomieConfig,
+    paths: StandardPaths,
+    passwordless_elevation: bool,
+}
+
+/// [`CoreBackend`] implementation backed by a persistent multiplexed IPC connection to `broomie daemon`.
+pub struct DaemonCoreBackend {
+    profile: PlatformProfile,
+    paths: StandardPaths,
+    config: Arc<RwLock<BroomieConfig>>,
+    passwordless_elevation: bool,
+    daemon_pid: u32,
+    daemon_build_id: String,
+    base_uptime_secs: u64,
+    connected_at: Instant,
+    persistent: bool,
+    socket_path: String,
+    known_active_jobs: Arc<AtomicUsize>,
+    next_req_id: AtomicU64,
+    write_tx: mpsc::Sender<ClientFrame>,
+    pending: Arc<Mutex<HashMap<u64, PendingRequest>>>,
+    local_elevation_backend: OnceCell<Arc<RealCoreBackend>>,
+    shutdown: CancellationToken,
+}
+
+impl Drop for DaemonCoreBackend {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+impl DaemonCoreBackend {
+    async fn connect_raw(
+        endpoint: &DaemonEndpoint,
+        client_kind: ClientKind,
+        client_build_id: &str,
+    ) -> Result<(Self, WelcomeSnapshot, u32, usize, usize), ConnectAttemptError> {
+        let stream = connect_stream(endpoint)
+            .await
+            .map_err(ConnectAttemptError::Transport)?;
+
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half);
+
+        let hello = ClientFrame::Hello {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            binary_version: env!("CARGO_PKG_VERSION").to_string(),
+            build_id: client_build_id.to_string(),
+            client_kind,
+        };
+        write_frame(&mut write_half, &hello)
+            .await
+            .map_err(ConnectAttemptError::Other)?;
+
+        let welcome_frame = read_frame::<_, ServerFrame>(&mut reader)
+            .await
+            .map_err(ConnectAttemptError::Other)?
+            .ok_or_else(|| {
+                ConnectAttemptError::Other(BroomieError::Other(
+                    "daemon closed connection before Welcome".to_string(),
+                ))
+            })?;
+
+        let (
+            protocol_version,
+            server_build_id,
+            pid,
+            uptime_secs,
+            persistent,
+            active_jobs,
+            active_mutating_tasks,
+            socket_path,
+            profile,
+            config,
+            paths,
+            passwordless_elevation,
+        ) = match welcome_frame {
+            ServerFrame::Welcome {
+                protocol_version,
+                binary_version: _,
+                build_id,
+                pid,
+                uptime_secs,
+                persistent,
+                idle_timeout_secs: _,
+                active_jobs,
+                active_mutating_tasks,
+                socket_path,
+                profile,
+                config,
+                paths,
+                passwordless_elevation,
+            } => (
+                protocol_version,
+                build_id,
+                pid,
+                uptime_secs,
+                persistent,
+                active_jobs,
+                active_mutating_tasks,
+                socket_path,
+                profile,
+                config,
+                paths,
+                passwordless_elevation,
+            ),
+            ServerFrame::Error { message, .. } => {
+                return Err(ConnectAttemptError::Other(BroomieError::Other(message)));
+            }
+            other => {
+                return Err(ConnectAttemptError::Other(BroomieError::Other(format!(
+                    "unexpected daemon handshake frame: {other:?}"
+                ))));
+            }
+        };
+
+        let snapshot = WelcomeSnapshot {
+            build_id: server_build_id,
+            pid,
+            uptime_secs,
+            persistent,
+            socket_path,
+            active_jobs,
+            profile,
+            config,
+            paths,
+            passwordless_elevation,
+        };
+
+        let shared_config = Arc::new(RwLock::new(snapshot.config.clone()));
+        let known_active_jobs = Arc::new(AtomicUsize::new(snapshot.active_jobs));
+        let pending: Arc<Mutex<HashMap<u64, PendingRequest>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (write_tx, mut write_rx) = mpsc::channel::<ClientFrame>(256);
+        let shutdown = CancellationToken::new();
+
+        let writer_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = writer_shutdown.cancelled() => break,
+                    maybe_frame = write_rx.recv() => {
+                        let Some(frame) = maybe_frame else { break; };
+                        if write_frame(&mut write_half, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(write_half.shutdown().await);
+        });
+
+        let reader_pending = Arc::clone(&pending);
+        let reader_cfg = Arc::clone(&shared_config);
+        let reader_jobs = Arc::clone(&known_active_jobs);
+        let reader_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                let frame_res = tokio::select! {
+                    _ = reader_shutdown.cancelled() => break,
+                    res = read_frame::<_, ServerFrame>(&mut reader) => res,
+                };
+                match frame_res {
+                    Ok(Some(frame)) => {
+                        dispatch_server_frame(frame, &reader_pending, &reader_cfg, &reader_jobs)
+                            .await;
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            fail_all_pending(&reader_pending, "daemon IPC connection closed").await;
+        });
+
+        let backend = Self {
+            profile: snapshot.profile.clone(),
+            paths: snapshot.paths.clone(),
+            config: shared_config,
+            passwordless_elevation: snapshot.passwordless_elevation,
+            daemon_pid: snapshot.pid,
+            daemon_build_id: snapshot.build_id.clone(),
+            base_uptime_secs: snapshot.uptime_secs,
+            connected_at: Instant::now(),
+            persistent: snapshot.persistent,
+            socket_path: snapshot.socket_path.clone(),
+            known_active_jobs,
+            next_req_id: AtomicU64::new(1),
+            write_tx,
+            pending,
+            local_elevation_backend: OnceCell::new(),
+            shutdown,
+        };
+
+        Ok((
+            backend,
+            snapshot,
+            protocol_version,
+            active_jobs,
+            active_mutating_tasks,
+        ))
+    }
+
+    async fn get_or_init_local_elevation_backend(
+        &self,
+    ) -> Result<&Arc<RealCoreBackend>, BroomieError> {
+        self.local_elevation_backend
+            .get_or_try_init(|| async {
+                let local = RealCoreBackend::with_context(
+                    self.profile.clone(),
+                    self.paths.clone(),
+                    self.config(),
+                    None,
+                )?;
+                Ok(Arc::new(local))
+            })
+            .await
+    }
+
+    async fn execute_local_elevated(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        let local = self.get_or_init_local_elevation_backend().await?;
+        let is_clean_elevated = matches!(cmd, CoreCommand::CleanItemsElevated { .. });
+        if !is_clean_elevated {
+            return local.execute(cmd, events, cancel).await;
+        }
+
+        let clean_items = match &cmd {
+            CoreCommand::CleanItemsElevated { items, .. } => items.clone(),
+            _ => Vec::new(),
+        };
+        let (local_tx, mut local_rx) = mpsc::channel::<CoreEvent>(64);
+        let fwd_events = events.clone();
+        let summary_slot = Arc::new(Mutex::new(None));
+        let summary_capture = Arc::clone(&summary_slot);
+
+        let fwd_task = tokio::spawn(async move {
+            while let Some(ev) = local_rx.recv().await {
+                if let CoreEvent::CleanCompleted(ref summary) = ev {
+                    *summary_capture.lock().await = Some(summary.clone());
+                }
+                if fwd_events.send(ev).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let res = local.execute(cmd, local_tx, cancel).await;
+        drop(fwd_task.await);
+
+        if let Some(summary) = summary_slot.lock().await.take() {
+            let item_map: HashMap<String, _> =
+                clean_items.into_iter().map(|i| (i.id.clone(), i)).collect();
+            for outcome in summary.outcomes {
+                if let Some(item) = item_map.get(&outcome.item_id) {
+                    let (audit_tx, _audit_rx) = mpsc::channel(4);
+                    drop(
+                        self.send_execute_over_ipc(
+                            CoreCommand::RecordElevatedAudit {
+                                item: item.clone(),
+                                outcome: outcome.outcome,
+                                error: outcome.error,
+                            },
+                            audit_tx,
+                            CancellationToken::new(),
+                        )
+                        .await,
+                    );
+                }
+            }
+        }
+
+        res
+    }
+
+    async fn send_execute_over_ipc(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
+        let (done_tx, done_rx) = oneshot::channel();
+        {
+            let mut guard = self.pending.lock().await;
+            guard.insert(
+                req_id,
+                PendingRequest::Execute {
+                    events,
+                    done: done_tx,
+                },
+            );
+        }
+
+        if let Err(err) = self
+            .write_tx
+            .send(ClientFrame::Execute { req_id, cmd })
+            .await
+        {
+            self.pending.lock().await.remove(&req_id);
+            return Err(BroomieError::Other(format!(
+                "failed to send Execute frame to daemon: {err}"
+            )));
+        }
+
+        let cancel_tx = self.write_tx.clone();
+        let cancel_listener = cancel.clone();
+        let cancel_guard = CancellationToken::new();
+        let cancel_guard_clone = cancel_guard.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel_guard_clone.cancelled() => {}
+                _ = cancel_listener.cancelled() => {
+                    drop(cancel_tx.send(ClientFrame::Cancel { req_id }).await);
+                }
+            }
+        });
+
+        let res = done_rx.await.map_err(|_| {
+            BroomieError::Other("daemon execute response channel closed".to_string())
+        })?;
+        cancel_guard.cancel();
+        res
+    }
+
+    async fn single_rpc(
+        &self,
+        frame: ClientFrame,
+        req_id: u64,
+    ) -> Result<ServerFrame, BroomieError> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = self.pending.lock().await;
+            guard.insert(req_id, PendingRequest::Single(tx));
+        }
+
+        if let Err(err) = self.write_tx.send(frame).await {
+            self.pending.lock().await.remove(&req_id);
+            return Err(BroomieError::Other(format!(
+                "failed to send frame to daemon: {err}"
+            )));
+        }
+
+        rx.await
+            .map_err(|_| BroomieError::Other("daemon RPC response channel closed".to_string()))?
+    }
+
+    /// Queries live runtime status from the connected daemon.
+    pub async fn daemon_status(&self) -> Result<DaemonStatusInfo, BroomieError> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
+        match self
+            .single_rpc(ClientFrame::DaemonStatus { req_id }, req_id)
+            .await?
+        {
+            ServerFrame::Status { status, .. } => {
+                self.known_active_jobs
+                    .store(status.active_jobs, Ordering::SeqCst);
+                Ok(status)
+            }
+            other => Err(BroomieError::Other(format!(
+                "unexpected response to DaemonStatus: {other:?}"
+            ))),
+        }
+    }
+
+    /// Requests daemon shutdown, returning `(accepted, reason)`.
+    pub async fn request_shutdown(
+        &self,
+        graceful: bool,
+        force: bool,
+    ) -> Result<(bool, String), BroomieError> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
+        match self
+            .single_rpc(
+                ClientFrame::DaemonShutdown {
+                    req_id,
+                    graceful,
+                    force,
+                },
+                req_id,
+            )
+            .await?
+        {
+            ServerFrame::ShutdownAck {
+                accepted, reason, ..
+            } => Ok((accepted, reason)),
+            other => Err(BroomieError::Other(format!(
+                "unexpected response to DaemonShutdown: {other:?}"
+            ))),
+        }
+    }
+
+    /// Submits a detached read-only/scan background job to the daemon.
+    pub async fn submit_background_job(
+        &self,
+        label: impl Into<String>,
+        cmd: CoreCommand,
+    ) -> Result<BackgroundJobInfo, BroomieError> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
+        match self
+            .single_rpc(
+                ClientFrame::SubmitJob {
+                    req_id,
+                    label: label.into(),
+                    cmd,
+                },
+                req_id,
+            )
+            .await?
+        {
+            ServerFrame::JobSubmitted { job, .. } => {
+                self.known_active_jobs.fetch_add(1, Ordering::SeqCst);
+                Ok(job)
+            }
+            other => Err(BroomieError::Other(format!(
+                "unexpected response to SubmitJob: {other:?}"
+            ))),
+        }
+    }
+
+    /// Lists all active and recently retained background jobs on the daemon.
+    pub async fn list_background_jobs(&self) -> Result<Vec<BackgroundJobInfo>, BroomieError> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
+        match self
+            .single_rpc(ClientFrame::ListJobs { req_id }, req_id)
+            .await?
+        {
+            ServerFrame::JobsList { jobs, .. } => Ok(jobs),
+            other => Err(BroomieError::Other(format!(
+                "unexpected response to ListJobs: {other:?}"
+            ))),
+        }
+    }
+
+    /// Attaches to a background job, replaying buffered events and streaming live events until completion.
+    ///
+    /// Cancelling `cancel` detaches this client stream without stopping the background job.
+    pub async fn attach_background_job(
+        &self,
+        job_id: impl Into<String>,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<BackgroundJobInfo, BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
+        let (done_tx, done_rx) = oneshot::channel();
+        {
+            let mut guard = self.pending.lock().await;
+            guard.insert(
+                req_id,
+                PendingRequest::AttachJob {
+                    events,
+                    done: done_tx,
+                },
+            );
+        }
+
+        if let Err(err) = self
+            .write_tx
+            .send(ClientFrame::AttachJob {
+                req_id,
+                job_id: job_id.into(),
+            })
+            .await
+        {
+            self.pending.lock().await.remove(&req_id);
+            return Err(BroomieError::Other(format!(
+                "failed to send AttachJob frame to daemon: {err}"
+            )));
+        }
+
+        let cancel_tx = self.write_tx.clone();
+        let cancel_listener = cancel.clone();
+        let cancel_guard = CancellationToken::new();
+        let cancel_guard_clone = cancel_guard.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel_guard_clone.cancelled() => {}
+                _ = cancel_listener.cancelled() => {
+                    drop(cancel_tx.send(ClientFrame::Cancel { req_id }).await);
+                }
+            }
+        });
+
+        let res = done_rx.await.map_err(|_| {
+            BroomieError::Other("daemon attach response channel closed".to_string())
+        })?;
+        cancel_guard.cancel();
+        res
+    }
+
+    /// Cancels a running background job by ID, returning `true` if a running job was signalled.
+    pub async fn cancel_background_job(
+        &self,
+        job_id: impl Into<String>,
+    ) -> Result<bool, BroomieError> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
+        match self
+            .single_rpc(
+                ClientFrame::CancelJob {
+                    req_id,
+                    job_id: job_id.into(),
+                },
+                req_id,
+            )
+            .await?
+        {
+            ServerFrame::JobCancelled { cancelled, .. } => Ok(cancelled),
+            other => Err(BroomieError::Other(format!(
+                "unexpected response to CancelJob: {other:?}"
+            ))),
+        }
+    }
+}
+
+#[async_trait]
+impl CoreBackend for DaemonCoreBackend {
+    async fn execute(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        let needs_local_elevation = match &cmd {
+            CoreCommand::CleanItemsElevated { .. } => true,
+            CoreCommand::ApplyOptimization { recommendation, .. } => matches!(
+                recommendation.action,
+                OptimizationAction::Command {
+                    requires_elevation: Some(_),
+                    ..
+                }
+            ),
+            _ => false,
+        };
+
+        if needs_local_elevation {
+            return self.execute_local_elevated(cmd, events, cancel).await;
+        }
+
+        self.send_execute_over_ipc(cmd, events, cancel).await
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.profile.clone()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.config.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.paths.clone()
+    }
+
+    fn has_passwordless_elevation(&self) -> bool {
+        self.passwordless_elevation
+    }
+
+    fn runtime_info(&self) -> BackendRuntimeInfo {
+        BackendRuntimeInfo {
+            mode: BackendMode::Daemon {
+                pid: self.daemon_pid,
+                uptime_secs: self
+                    .base_uptime_secs
+                    .saturating_add(self.connected_at.elapsed().as_secs()),
+                active_jobs: self.known_active_jobs.load(Ordering::SeqCst),
+                persistent: self.persistent,
+                socket_path: self.socket_path.clone(),
+            },
+            build_id: self.daemon_build_id.clone(),
+        }
+    }
+}
+
+async fn dispatch_server_frame(
+    frame: ServerFrame,
+    pending: &Mutex<HashMap<u64, PendingRequest>>,
+    config_lock: &RwLock<BroomieConfig>,
+    active_jobs_counter: &AtomicUsize,
+) {
+    match frame {
+        ServerFrame::Event { req_id, event } => {
+            if let CoreEvent::ConfigUpdated(ref new_cfg) = event
+                && let Ok(mut w) = config_lock.write()
+            {
+                *w = new_cfg.clone();
+            }
+            let sender = {
+                let guard = pending.lock().await;
+                match guard.get(&req_id) {
+                    Some(PendingRequest::Execute { events, .. }) => Some(events.clone()),
+                    _ => None,
+                }
+            };
+            if let Some(tx) = sender {
+                drop(tx.send(event).await);
+            }
+        }
+        ServerFrame::CommandDone { req_id, ok, error } => {
+            let entry = pending.lock().await.remove(&req_id);
+            match entry {
+                Some(PendingRequest::Execute { done, .. }) => {
+                    let res = if ok {
+                        Ok(())
+                    } else {
+                        Err(classify_command_error(error))
+                    };
+                    drop(done.send(res));
+                }
+                Some(PendingRequest::AttachJob { done, .. }) => {
+                    let err_msg = error.unwrap_or_else(|| "detached".to_string());
+                    let res = if err_msg == "detached" || err_msg == "operation cancelled" {
+                        Err(BroomieError::Cancelled)
+                    } else {
+                        Err(BroomieError::Other(err_msg))
+                    };
+                    drop(done.send(res));
+                }
+                Some(PendingRequest::Single(tx)) => {
+                    drop(tx.send(Err(BroomieError::Other(
+                        error.unwrap_or_else(|| "unexpected CommandDone".to_string()),
+                    ))));
+                }
+                None => {}
+            }
+        }
+        ServerFrame::JobEvent { req_id, event, .. } => {
+            let sender = {
+                let guard = pending.lock().await;
+                match guard.get(&req_id) {
+                    Some(PendingRequest::AttachJob { events, .. }) => Some(events.clone()),
+                    _ => None,
+                }
+            };
+            if let Some(tx) = sender {
+                drop(tx.send(event).await);
+            }
+        }
+        ServerFrame::JobDone { req_id, job } => {
+            if let Some(PendingRequest::AttachJob { done, .. }) =
+                pending.lock().await.remove(&req_id)
+            {
+                drop(done.send(Ok(job)));
+            }
+        }
+        ServerFrame::JobSubmitted { req_id, job } => {
+            if let Some(PendingRequest::Single(tx)) = pending.lock().await.remove(&req_id) {
+                drop(tx.send(Ok(ServerFrame::JobSubmitted { req_id, job })));
+            }
+        }
+        ServerFrame::JobsList { req_id, jobs } => {
+            let running = jobs
+                .iter()
+                .filter(|j| j.state == crate::daemon::protocol::BackgroundJobState::Running)
+                .count();
+            active_jobs_counter.store(running, Ordering::SeqCst);
+            if let Some(PendingRequest::Single(tx)) = pending.lock().await.remove(&req_id) {
+                drop(tx.send(Ok(ServerFrame::JobsList { req_id, jobs })));
+            }
+        }
+        ServerFrame::JobCancelled {
+            req_id,
+            job_id,
+            cancelled,
+        } => {
+            if let Some(PendingRequest::Single(tx)) = pending.lock().await.remove(&req_id) {
+                drop(tx.send(Ok(ServerFrame::JobCancelled {
+                    req_id,
+                    job_id,
+                    cancelled,
+                })));
+            }
+        }
+        ServerFrame::Status { req_id, status } => {
+            active_jobs_counter.store(status.active_jobs, Ordering::SeqCst);
+            if let Some(PendingRequest::Single(tx)) = pending.lock().await.remove(&req_id) {
+                drop(tx.send(Ok(ServerFrame::Status { req_id, status })));
+            }
+        }
+        ServerFrame::ShutdownAck {
+            req_id,
+            accepted,
+            reason,
+        } => {
+            if let Some(PendingRequest::Single(tx)) = pending.lock().await.remove(&req_id) {
+                drop(tx.send(Ok(ServerFrame::ShutdownAck {
+                    req_id,
+                    accepted,
+                    reason,
+                })));
+            }
+        }
+        ServerFrame::Error {
+            req_id: Some(req_id),
+            message,
+        } => {
+            if let Some(entry) = pending.lock().await.remove(&req_id) {
+                match entry {
+                    PendingRequest::Execute { done, .. } => {
+                        drop(done.send(Err(BroomieError::Other(message))));
+                    }
+                    PendingRequest::AttachJob { done, .. } => {
+                        drop(done.send(Err(BroomieError::Other(message))));
+                    }
+                    PendingRequest::Single(tx) => {
+                        drop(tx.send(Err(BroomieError::Other(message))));
+                    }
+                }
+            }
+        }
+        ServerFrame::Error {
+            req_id: None,
+            message,
+        } => {
+            tracing::warn!(%message, "daemon sent unassociated IPC error");
+        }
+        ServerFrame::Welcome { .. } => {}
+    }
+}
+
+fn classify_command_error(error: Option<String>) -> BroomieError {
+    let msg = error.unwrap_or_else(|| "daemon command failed".to_string());
+    if msg == "operation cancelled" {
+        BroomieError::Cancelled
+    } else if let Some(rest) = msg.strip_prefix("elevation authentication failed: ") {
+        BroomieError::ElevationAuthFailed(rest.to_string())
+    } else {
+        BroomieError::Other(msg)
+    }
+}
+
+async fn fail_all_pending(pending: &Mutex<HashMap<u64, PendingRequest>>, message: &str) {
+    let mut guard = pending.lock().await;
+    for (_, entry) in guard.drain() {
+        match entry {
+            PendingRequest::Execute { done, .. } => {
+                drop(done.send(Err(BroomieError::Other(message.to_string()))));
+            }
+            PendingRequest::AttachJob { done, .. } => {
+                drop(done.send(Err(BroomieError::Other(message.to_string()))));
+            }
+            PendingRequest::Single(tx) => {
+                drop(tx.send(Err(BroomieError::Other(message.to_string()))));
+            }
+        }
+    }
+}
+
+enum ConnectAttemptError {
+    Transport(std::io::Error),
+    Other(BroomieError),
+}
+
+fn is_connect_missing_or_refused(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::AddrNotAvailable
+    )
+}
+
+/// Connects to an already-running daemon without auto-spawning.
+///
+/// Returns `Ok(None)` when no daemon socket/pipe is currently listening.
+pub async fn connect_existing(
+    endpoint: &DaemonEndpoint,
+    client_kind: ClientKind,
+) -> Result<Option<DaemonCoreBackend>, BroomieError> {
+    match DaemonCoreBackend::connect_raw(endpoint, client_kind, build_id()).await {
+        Ok((backend, _, _, _, _)) => Ok(Some(backend)),
+        Err(ConnectAttemptError::Transport(err)) if is_connect_missing_or_refused(&err) => Ok(None),
+        Err(ConnectAttemptError::Transport(err)) => Err(BroomieError::Io(err)),
+        Err(ConnectAttemptError::Other(err)) => Err(err),
+    }
+}
+
+/// Connects to an existing daemon or auto-spawns one under `daemon.lock` with TOCTOU double-check.
+pub async fn connect_or_spawn(
+    config: DaemonClientConfig,
+) -> Result<DaemonCoreBackend, BroomieError> {
+    let exe = config.spawn_exe.clone().unwrap_or_else(startup_exe);
+    let idle_timeout_secs = config.idle_timeout_secs;
+    connect_or_spawn_inner(&config, build_id(), move |endpoint| {
+        spawn_detached_daemon(&exe, endpoint, idle_timeout_secs, false)
+    })
+    .await
+}
+
+/// Test-friendly variant of [`connect_or_spawn`] with injectable spawner and expected `build_id`.
+#[doc(hidden)]
+pub async fn connect_or_spawn_with_spawner<F>(
+    config: DaemonClientConfig,
+    expected_build_id: &str,
+    spawner: F,
+) -> Result<DaemonCoreBackend, BroomieError>
+where
+    F: FnMut(&DaemonEndpoint) -> Result<(), BroomieError>,
+{
+    connect_or_spawn_inner(&config, expected_build_id, spawner).await
+}
+
+async fn connect_or_spawn_inner<F>(
+    config: &DaemonClientConfig,
+    expected_build_id: &str,
+    mut spawner: F,
+) -> Result<DaemonCoreBackend, BroomieError>
+where
+    F: FnMut(&DaemonEndpoint) -> Result<(), BroomieError>,
+{
+    for reload_attempt in 0..2u8 {
+        // 1. Fast path without acquiring the lock.
+        match try_connect_checked(config, expected_build_id).await? {
+            ConnectChecked::Ready(backend) => return Ok(*backend),
+            ConnectChecked::ReplacedOldDaemon => {
+                if reload_attempt == 0 {
+                    continue;
+                }
+            }
+            ConnectChecked::NotRunning => {}
+        }
+
+        if !config.auto_spawn || env_flag_enabled(BROOMIE_DAEMON_CHILD_ENV) {
+            return Err(BroomieError::Other(
+                "daemon is not running and auto-spawn is disabled".to_string(),
+            ));
+        }
+
+        // 2. Acquire exclusive lock to serialize spawn across concurrent clients.
+        let _lock =
+            DaemonLock::acquire_with_timeout(&config.endpoint.lock_path, config.connect_timeout)
+                .await?;
+
+        // 3. Double-check connect while holding the lock (closes TOCTOU window).
+        match try_connect_checked(config, expected_build_id).await? {
+            ConnectChecked::Ready(backend) => return Ok(*backend),
+            ConnectChecked::ReplacedOldDaemon => {
+                drop(_lock);
+                if reload_attempt == 0 {
+                    continue;
+                }
+            }
+            ConnectChecked::NotRunning => {}
+        }
+
+        remove_stale_socket_if_dead(&config.endpoint);
+        spawner(&config.endpoint)?;
+
+        // 4. Poll readiness with exponential backoff (10, 20, 40, 80, 160, 200ms... up to connect_timeout).
+        let deadline = Instant::now() + config.connect_timeout;
+        let mut backoff = Duration::from_millis(10);
+        loop {
+            match try_connect_checked(config, expected_build_id).await? {
+                ConnectChecked::Ready(backend) => return Ok(*backend),
+                ConnectChecked::ReplacedOldDaemon => {
+                    if reload_attempt == 0 {
+                        break;
+                    }
+                }
+                ConnectChecked::NotRunning => {}
+            }
+
+            if Instant::now() >= deadline {
+                return Err(BroomieError::Other(format!(
+                    "timed out waiting for daemon socket {} after {:?}",
+                    config.endpoint.socket_path.display(),
+                    config.connect_timeout
+                )));
+            }
+
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_millis(200));
+        }
+    }
+
+    Err(BroomieError::Other(
+        "failed to connect after replacing stale daemon build".to_string(),
+    ))
+}
+
+enum ConnectChecked {
+    Ready(Box<DaemonCoreBackend>),
+    NotRunning,
+    ReplacedOldDaemon,
+}
+
+async fn try_connect_checked(
+    config: &DaemonClientConfig,
+    expected_build_id: &str,
+) -> Result<ConnectChecked, BroomieError> {
+    let (backend, welcome, protocol_version, active_jobs, active_mutating_tasks) =
+        match DaemonCoreBackend::connect_raw(
+            &config.endpoint,
+            config.client_kind,
+            expected_build_id,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(ConnectAttemptError::Transport(err)) if is_connect_missing_or_refused(&err) => {
+                return Ok(ConnectChecked::NotRunning);
+            }
+            Err(ConnectAttemptError::Transport(err)) => return Err(BroomieError::Io(err)),
+            Err(ConnectAttemptError::Other(err)) => return Err(err),
+        };
+
+    if protocol_version == DAEMON_PROTOCOL_VERSION && welcome.build_id == expected_build_id {
+        return Ok(ConnectChecked::Ready(Box::new(backend)));
+    }
+
+    if active_jobs == 0 && active_mutating_tasks == 0 {
+        tracing::info!(
+            running_build_id = %welcome.build_id,
+            client_build_id = %expected_build_id,
+            running_protocol = protocol_version,
+            "gracefully shutting down idle outdated daemon before respawn"
+        );
+        if let Ok((accepted, _)) = backend.request_shutdown(true, false).await
+            && accepted
+        {
+            drop(backend);
+            wait_for_socket_close(&config.endpoint, Duration::from_secs(1)).await;
+            remove_stale_socket_if_dead(&config.endpoint);
+            return Ok(ConnectChecked::ReplacedOldDaemon);
+        }
+    }
+
+    tracing::warn!(
+        running_build_id = %welcome.build_id,
+        client_build_id = %expected_build_id,
+        active_jobs,
+        active_mutating_tasks,
+        "daemon build_id mismatch while jobs/tasks are active; falling back locally without killing daemon"
+    );
+    Err(BroomieError::DaemonBuildMismatch {
+        running_build_id: welcome.build_id,
+        client_build_id: expected_build_id.to_string(),
+        active_jobs,
+        active_mutating_tasks,
+    })
+}
+
+async fn wait_for_socket_close(endpoint: &DaemonEndpoint, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match connect_stream(endpoint).await {
+            Err(err) if is_connect_missing_or_refused(&err) => return,
+            Err(_) => return,
+            Ok(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+}
+
+/// Connects to or spawns the Broomie daemon, falling back cleanly to [`RealCoreBackend::new`]
+/// when `standalone == true`, `BROOMIE_NO_DAEMON=1`, or daemon startup/upgrade fails.
+pub async fn connect_or_fallback(
+    standalone: bool,
+    client_kind: ClientKind,
+) -> Result<Arc<dyn CoreBackend>, BroomieError> {
+    if standalone
+        || env_flag_enabled(BROOMIE_NO_DAEMON_ENV)
+        || env_flag_enabled(BROOMIE_DAEMON_CHILD_ENV)
+    {
+        return Ok(Arc::new(RealCoreBackend::new()?));
+    }
+
+    let paths = StandardPaths::resolve()?;
+    let cfg = BroomieConfig::load_or_default(&paths)?;
+    let endpoint = match resolve_daemon_endpoint(&paths) {
+        Ok(ep) => ep,
+        Err(err) => {
+            tracing::warn!(%err, "failed to resolve daemon endpoint; falling back to standalone backend");
+            return Ok(Arc::new(RealCoreBackend::new()?));
+        }
+    };
+
+    let idle_timeout_secs = if cfg.daemon_idle_timeout_secs == 0 {
+        None
+    } else {
+        Some(cfg.daemon_idle_timeout_secs)
+    };
+
+    let client_cfg = DaemonClientConfig {
+        endpoint,
+        client_kind,
+        auto_spawn: cfg.daemon_auto_start,
+        idle_timeout_secs,
+        spawn_exe: None,
+        connect_timeout: Duration::from_secs(3),
+    };
+
+    match connect_or_spawn(client_cfg).await {
+        Ok(backend) => Ok(Arc::new(backend)),
+        Err(err) => {
+            tracing::warn!(%err, "daemon unavailable; falling back to local standalone backend");
+            Ok(Arc::new(RealCoreBackend::new()?))
+        }
+    }
+}
+
+/// Isolated test helper matching [`connect_or_fallback`] using explicit `paths`, `no_daemon_env`, and `endpoint`.
+#[doc(hidden)]
+pub async fn connect_or_fallback_with_paths(
+    standalone: bool,
+    no_daemon_env: bool,
+    paths: StandardPaths,
+    endpoint: DaemonEndpoint,
+    client_kind: ClientKind,
+) -> Result<Arc<dyn CoreBackend>, BroomieError> {
+    let profile = PlatformProfile::detect();
+    let cfg = BroomieConfig::load_or_default(&paths)?;
+    let make_local = || -> Result<Arc<dyn CoreBackend>, BroomieError> {
+        Ok(Arc::new(RealCoreBackend::with_context(
+            profile.clone(),
+            paths.clone(),
+            cfg.clone(),
+            None,
+        )?))
+    };
+
+    if standalone || no_daemon_env {
+        return make_local();
+    }
+
+    let idle_timeout_secs = if cfg.daemon_idle_timeout_secs == 0 {
+        None
+    } else {
+        Some(cfg.daemon_idle_timeout_secs)
+    };
+
+    let client_cfg = DaemonClientConfig {
+        endpoint,
+        client_kind,
+        auto_spawn: cfg.daemon_auto_start,
+        idle_timeout_secs,
+        spawn_exe: None,
+        connect_timeout: Duration::from_secs(3),
+    };
+
+    match connect_or_spawn(client_cfg).await {
+        Ok(backend) => Ok(Arc::new(backend)),
+        Err(_) => make_local(),
+    }
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| {
+        let t = v.trim();
+        t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+    })
+}

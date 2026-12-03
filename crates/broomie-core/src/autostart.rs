@@ -19,8 +19,10 @@ const WINDOWS_RUN_LOCATION: &str = r"HKCU\Software\Microsoft\Windows\CurrentVers
 /// Launch target mode for OS login auto-start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AutoStartMode {
-    /// Launch the graphical Broomie application at login.
+    /// Launch the persistent background Broomie daemon (`broomie daemon run --no-idle-exit`).
     #[default]
+    Daemon,
+    /// Launch the graphical Broomie application at login.
     Gui,
     /// Launch the lightweight read-only `broomie sentinel run` background watcher at login.
     Sentinel,
@@ -274,6 +276,17 @@ pub fn resolve_autostart_command(
     let parent = current_exe.parent().filter(|p| !p.as_os_str().is_empty());
 
     match mode {
+        AutoStartMode::Daemon => {
+            let exe = resolve_cli_exe(current_exe, stem, parent, cli_name);
+            (
+                exe,
+                vec![
+                    "daemon".to_string(),
+                    "run".to_string(),
+                    "--no-idle-exit".to_string(),
+                ],
+            )
+        }
         AutoStartMode::Gui => {
             let exe = if stem.eq_ignore_ascii_case("broomie-gui") {
                 current_exe.to_path_buf()
@@ -285,28 +298,37 @@ pub fn resolve_autostart_command(
             (exe, Vec::new())
         }
         AutoStartMode::Sentinel => {
-            let exe = if stem.eq_ignore_ascii_case("broomie") {
-                current_exe.to_path_buf()
-            } else if stem.eq_ignore_ascii_case("broomie-gui") {
-                if let Some(dir) = parent {
-                    dir.join(cli_name)
-                } else {
-                    PathBuf::from(cli_name)
-                }
-            } else if let Some(dir) = parent {
-                let sibling = dir.join(cli_name);
-                if sibling.is_file() {
-                    sibling
-                } else {
-                    current_exe.to_path_buf()
-                }
-            } else if !current_exe.as_os_str().is_empty() {
-                current_exe.to_path_buf()
-            } else {
-                PathBuf::from(cli_name)
-            };
+            let exe = resolve_cli_exe(current_exe, stem, parent, cli_name);
             (exe, vec!["sentinel".to_string(), "run".to_string()])
         }
+    }
+}
+
+fn resolve_cli_exe(
+    current_exe: &Path,
+    stem: &str,
+    parent: Option<&Path>,
+    cli_name: &str,
+) -> PathBuf {
+    if stem.eq_ignore_ascii_case("broomie") {
+        current_exe.to_path_buf()
+    } else if stem.eq_ignore_ascii_case("broomie-gui") {
+        if let Some(dir) = parent {
+            dir.join(cli_name)
+        } else {
+            PathBuf::from(cli_name)
+        }
+    } else if let Some(dir) = parent {
+        let sibling = dir.join(cli_name);
+        if sibling.is_file() {
+            sibling
+        } else {
+            current_exe.to_path_buf()
+        }
+    } else if !current_exe.as_os_str().is_empty() {
+        current_exe.to_path_buf()
+    } else {
+        PathBuf::from(cli_name)
     }
 }
 
@@ -427,6 +449,11 @@ fn tokenize_xdg_exec(exec_value: &str) -> Vec<String> {
 fn detect_mode_from_tokens(tokens: &[String]) -> AutoStartMode {
     if tokens
         .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case("daemon") && w[1].eq_ignore_ascii_case("run"))
+    {
+        AutoStartMode::Daemon
+    } else if tokens
+        .windows(2)
         .any(|w| w[0].eq_ignore_ascii_case("sentinel") && w[1].eq_ignore_ascii_case("run"))
     {
         AutoStartMode::Sentinel
@@ -449,6 +476,7 @@ pub fn build_linux_xdg_desktop_entry(
     }
     let exec_line = exec_parts.join(" ");
     let (comment, mode_str) = match mode {
+        AutoStartMode::Daemon => ("Broomie persistent background daemon", "daemon"),
         AutoStartMode::Gui => (
             "Broomie system cleaner and developer workstation optimizer",
             "gui",
@@ -525,6 +553,7 @@ pub fn parse_linux_xdg_desktop_entry(content: &str) -> (bool, AutoStartMode, Opt
     let enabled = !is_hidden && !is_gnome_disabled;
 
     let mode = match mode_hint.as_deref().map(str::trim) {
+        Some(m) if m.eq_ignore_ascii_case("daemon") => AutoStartMode::Daemon,
         Some(m) if m.eq_ignore_ascii_case("sentinel") => AutoStartMode::Sentinel,
         Some(m) if m.eq_ignore_ascii_case("gui") => AutoStartMode::Gui,
         _ => exec_val
@@ -578,7 +607,7 @@ pub fn build_macos_launch_agent_plist(
 
     let (keep_alive, process_type) = match mode {
         AutoStartMode::Gui => ("<false/>", "Interactive"),
-        AutoStartMode::Sentinel => ("<true/>", "Background"),
+        AutoStartMode::Daemon | AutoStartMode::Sentinel => ("<true/>", "Background"),
     };
 
     Ok(format!(
@@ -911,7 +940,7 @@ pub fn autostart_status_for_os(
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(AutoStartStatus {
                     enabled: false,
-                    mode: AutoStartMode::Gui,
+                    mode: AutoStartMode::default(),
                     backend: AutoStartBackend::LinuxXdgAutostart,
                     command: None,
                     location,
@@ -942,7 +971,7 @@ pub fn autostart_status_for_os(
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(AutoStartStatus {
                     enabled: false,
-                    mode: AutoStartMode::Gui,
+                    mode: AutoStartMode::default(),
                     backend: AutoStartBackend::MacOsLaunchAgent,
                     command: None,
                     location,
@@ -973,7 +1002,7 @@ pub fn autostart_status_for_os(
                 }
                 None => Ok(AutoStartStatus {
                     enabled: false,
-                    mode: AutoStartMode::Gui,
+                    mode: AutoStartMode::default(),
                     backend: AutoStartBackend::WindowsRegistryRun,
                     command: None,
                     location,
@@ -1592,5 +1621,68 @@ mod tests {
         .expect("win disable 2");
         assert!(!s4.enabled);
         assert_eq!(*store.delete_calls.lock().expect("lock"), 2);
+    }
+
+    #[test]
+    fn autostart_daemon_mode_is_default_and_roundtrips_all_platforms() {
+        assert_eq!(AutoStartMode::default(), AutoStartMode::Daemon);
+
+        assert_eq!(
+            resolve_autostart_command(Path::new("/usr/bin/broomie-gui"), AutoStartMode::Daemon),
+            (
+                PathBuf::from("/usr/bin/broomie"),
+                vec![
+                    "daemon".to_string(),
+                    "run".to_string(),
+                    "--no-idle-exit".to_string(),
+                ]
+            )
+        );
+        assert_eq!(
+            resolve_autostart_command(
+                Path::new("/opt/Broomie/broomie-gui.exe"),
+                AutoStartMode::Daemon
+            ),
+            (
+                PathBuf::from("/opt/Broomie/broomie.exe"),
+                vec![
+                    "daemon".to_string(),
+                    "run".to_string(),
+                    "--no-idle-exit".to_string(),
+                ]
+            )
+        );
+
+        let (exe, args) =
+            resolve_autostart_command(Path::new("/usr/local/bin/broomie"), AutoStartMode::Daemon);
+        let xdg = build_linux_xdg_desktop_entry(&exe, &args, AutoStartMode::Daemon)
+            .expect("xdg daemon entry");
+        assert!(xdg.contains("X-Broomie-Mode=daemon"));
+        assert!(xdg.contains("Exec=/usr/local/bin/broomie daemon run --no-idle-exit"));
+        let (xdg_en, xdg_mode, _) = parse_linux_xdg_desktop_entry(&xdg);
+        assert!(xdg_en);
+        assert_eq!(xdg_mode, AutoStartMode::Daemon);
+
+        let plist = build_macos_launch_agent_plist(&exe, &args, AutoStartMode::Daemon)
+            .expect("macos daemon plist");
+        assert!(plist.contains("<key>KeepAlive</key>\n    <true/>"));
+        assert!(plist.contains("<key>ProcessType</key>\n    <string>Background</string>"));
+        let (mac_en, mac_mode, mac_cmd) = parse_macos_launch_agent_plist(&plist);
+        assert!(mac_en);
+        assert_eq!(mac_mode, AutoStartMode::Daemon);
+        assert_eq!(
+            mac_cmd.as_deref(),
+            Some("/usr/local/bin/broomie daemon run --no-idle-exit")
+        );
+
+        let win_cmd = build_windows_run_command(Path::new(r"C:\Broomie\broomie.exe"), &args)
+            .expect("win daemon run");
+        assert_eq!(
+            win_cmd,
+            r#""C:\Broomie\broomie.exe" daemon run --no-idle-exit"#
+        );
+        let (win_en, win_mode, _) = parse_windows_run_command(&win_cmd);
+        assert!(win_en);
+        assert_eq!(win_mode, AutoStartMode::Daemon);
     }
 }

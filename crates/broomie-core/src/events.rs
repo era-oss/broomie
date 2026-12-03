@@ -267,4 +267,32 @@ pub trait CoreBackend: Send + Sync {
     fn has_passwordless_elevation(&self) -> bool {
         false
     }
+
+    /// Returns runtime metadata describing whether this backend is standalone or connected to a daemon.
+    fn runtime_info(&self) -> BackendRuntimeInfo {
+        BackendRuntimeInfo {
+            mode: BackendMode::Standalone,
+            build_id: crate::daemon::build_id().to_string(),
+        }
+    }
+}
+
+/// Execution mode reported by [`CoreBackend::runtime_info`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackendMode {
+    Standalone,
+    Daemon {
+        pid: u32,
+        uptime_secs: u64,
+        active_jobs: usize,
+        persistent: bool,
+        socket_path: String,
+    },
+}
+
+/// Runtime metadata describing the active [`CoreBackend`] instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendRuntimeInfo {
+    pub mode: BackendMode,
+    pub build_id: String,
 }

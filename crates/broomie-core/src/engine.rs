@@ -282,7 +282,7 @@ impl RealCoreBackend {
         }
     }
 
-    async fn sample_resources_snapshot(&self) -> Result<ResourceSnapshot, BroomieError> {
+    pub(crate) async fn sample_resources_snapshot(&self) -> Result<ResourceSnapshot, BroomieError> {
         let tx = self.ensure_monitor_sender()?;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let reply_rx = match tx.send(reply_tx) {

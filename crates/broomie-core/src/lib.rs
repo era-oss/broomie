@@ -2,6 +2,7 @@
 
 pub mod autostart;
 pub mod config;
+pub mod daemon;
 pub mod diagnostics;
 pub mod engine;
 pub mod error;
@@ -34,6 +35,15 @@ pub use config::{
     BroomieConfig, DeletionMode, HygieneProfile, IconSet, Language, ScanProfile, ThemeKind,
     default_hygiene_profiles,
 };
+pub use daemon::{
+    BROOMIE_DAEMON_CHILD_ENV, BROOMIE_DAEMON_SOCKET_ENV, BROOMIE_NO_DAEMON_ENV, BackgroundJobInfo,
+    BackgroundJobState, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION,
+    DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DaemonClientConfig, DaemonCoreBackend, DaemonEndpoint,
+    DaemonLock, DaemonServer, DaemonServerConfig, DaemonStatusInfo, MAX_DAEMON_FRAME_BYTES,
+    ServerFrame, build_id, connect_existing, connect_or_fallback, connect_or_spawn,
+    daemon_protocol_schema, ensure_secure_socket_dir, init_startup_exe, resolve_daemon_endpoint,
+    spawn_detached_daemon, startup_exe,
+};
 pub use diagnostics::{
     DEFAULT_DIAGNOSTIC_CAPACITY, DiagnosticCounts, DiagnosticEntry, DiagnosticLevel,
     DiagnosticLogStore, TracingDiagnosticLayer, format_bug_report, global_diagnostics,
@@ -42,7 +52,8 @@ pub use diagnostics::{
 pub use engine::{MockCoreBackend, RealCoreBackend};
 pub use error::{BroomieError, SafetyError};
 pub use events::{
-    CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent, ScanSummary,
+    BackendMode, BackendRuntimeInfo, CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand,
+    CoreEvent, ScanSummary,
 };
 pub use hygiene::{
     install_hygiene_timer, install_hygiene_timer_with_runner, render_launchd_hygiene_plist,
