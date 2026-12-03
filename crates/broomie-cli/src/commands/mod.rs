@@ -453,7 +453,7 @@ pub async fn execute_cli_with_policies(
         Some(Commands::Startup(args)) => tools::run_startup(args, &backend, out).await,
         Some(Commands::Uninstall(args)) => tools::run_uninstall(args, &backend, confirm, out).await,
         Some(Commands::Status(args)) => status::run_status(args, &backend, out).await,
-        Some(Commands::Update(args)) => status::run_update(args, &backend, out).await,
+        Some(Commands::Update(args)) => status::run_update(args, &backend, confirm, out).await,
         Some(Commands::Outdated(args)) => status::run_outdated(args, &backend, out).await,
         Some(Commands::Optimize(args)) => {
             optimize::run(args, &backend, confirm, password, out).await

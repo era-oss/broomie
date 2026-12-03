@@ -47,7 +47,7 @@ pub fn collect_common_candidates(paths: &StandardPaths) -> Vec<CommonCandidate> 
     // 2. Thumbnail caches
     for tmpl in ["$XDG_CACHE_HOME/thumbnails", "~/.cache/thumbnails"] {
         if let Some(p) = paths.expand_template(tmpl)
-            && p.exists()
+            && std::fs::symlink_metadata(&p).is_ok()
             && seen.insert(p.clone())
         {
             candidates.push(CommonCandidate {
@@ -63,7 +63,7 @@ pub fn collect_common_candidates(paths: &StandardPaths) -> Vec<CommonCandidate> 
     // 3. Fontconfig cache
     for tmpl in ["$XDG_CACHE_HOME/fontconfig", "~/.cache/fontconfig"] {
         if let Some(p) = paths.expand_template(tmpl)
-            && p.exists()
+            && std::fs::symlink_metadata(&p).is_ok()
             && seen.insert(p.clone())
         {
             candidates.push(CommonCandidate {

@@ -580,3 +580,162 @@ fn mft_record_tree_builder_aggregates_sorts_and_guards_cycles() {
     // Missing root FRN returns None
     assert!(build_disk_tree_from_mft_records(Path::new("/mnt/c"), 999, &records).is_none());
 }
+
+fn make_tagged_mp3_with_album(
+    artist: &str,
+    album: &str,
+    title: &str,
+    frame_count: usize,
+) -> Vec<u8> {
+    fn id3_text_frame(id: &[u8; 4], text: &str) -> Vec<u8> {
+        let mut body = Vec::with_capacity(1 + text.len());
+        body.push(0x03); // UTF-8
+        body.extend_from_slice(text.as_bytes());
+        let mut frame = Vec::new();
+        frame.extend_from_slice(id);
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0u8, 0u8]);
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    let mut frames = Vec::new();
+    if !artist.is_empty() {
+        frames.extend_from_slice(&id3_text_frame(b"TPE1", artist));
+    }
+    if !album.is_empty() {
+        frames.extend_from_slice(&id3_text_frame(b"TALB", album));
+    }
+    frames.extend_from_slice(&id3_text_frame(b"TIT2", title));
+
+    let sz = frames.len() as u32;
+    let syncsafe = [
+        ((sz >> 21) & 0x7F) as u8,
+        ((sz >> 14) & 0x7F) as u8,
+        ((sz >> 7) & 0x7F) as u8,
+        (sz & 0x7F) as u8,
+    ];
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"ID3");
+    out.extend_from_slice(&[3, 0, 0]);
+    out.extend_from_slice(&syncsafe);
+    out.extend_from_slice(&frames);
+
+    for _ in 0..frame_count {
+        let mut frame = vec![0u8; 417];
+        frame[0] = 0xFF;
+        frame[1] = 0xFB;
+        frame[2] = 0x90;
+        frame[3] = 0x00;
+        out.extend_from_slice(&frame);
+    }
+    out
+}
+
+#[test]
+fn hygiene_deep_accepts_compatible_archives_dbs_appimages_and_motion_photo_jpegs() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    // Minimal valid ELF header (64 bytes, ELF64 x86_64)
+    let mut elf = vec![0u8; 64];
+    elf[..4].copy_from_slice(b"\x7FELF");
+    elf[4] = 2; // 64-bit
+    elf[5] = 1; // little-endian
+    elf[6] = 1; // ELF version
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    write_bytes(&root.join("tool.AppImage"), &elf);
+
+    // Gzip header (1F 8B 08)
+    let gzip_stub = [0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF, 0x03, 0x00];
+    write_bytes(&root.join("archive.tgz"), &gzip_stub);
+    write_bytes(&root.join("pkg.crate"), &gzip_stub);
+
+    // Bzip2, XZ, Zstd headers
+    write_bytes(&root.join("archive.tbz2"), b"BZh91AY&SY\x00\x00");
+    write_bytes(
+        &root.join("archive.txz"),
+        b"\xFD\x37\x7A\x58\x5A\x00\x00\x00",
+    );
+    write_bytes(&root.join("archive.tzst"), b"\x28\xB5\x2F\xFD\x20\x00");
+
+    // SQLite 3 header
+    let mut sqlite = b"SQLite format 3\0".to_vec();
+    sqlite.resize(128, 0);
+    write_bytes(&root.join("cache.sqlite3"), &sqlite);
+    write_bytes(&root.join("app.db"), &sqlite);
+
+    // Android AAR (ZIP container)
+    let valid_zip = make_minimal_zip("classes.jar", b"PK");
+    write_bytes(&root.join("library.aar"), &valid_zip);
+
+    // Valid JPEG with trailing Motion Photo / MPF bytes after FF D9
+    let img = make_test_image(32, 32, false);
+    let mut motion_jpg = encode_image_bytes(&img, ImageFormat::Jpeg);
+    motion_jpg.extend_from_slice(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomMPF_TAIL");
+    write_bytes(&root.join("PXL_motion_photo.jpg"), &motion_jpg);
+
+    let cancel = CancellationToken::new();
+    let report = find_broken_and_mismatched_files(root, true, &cancel).unwrap();
+
+    assert_eq!(report.scanned_files, 10);
+    assert!(
+        report.bad_extensions.is_empty(),
+        "unexpected bad extensions: {:?}",
+        report.bad_extensions
+    );
+    assert!(
+        report.broken_files.is_empty(),
+        "unexpected broken files: {:?}",
+        report.broken_files
+    );
+}
+
+#[test]
+fn media_dedupe_avoids_empty_artist_false_collisions_and_matches_album_title() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    // Two tracks with empty artist, empty album, same generic title "Intro", same duration -> MUST NOT match
+    write_bytes(
+        &root.join("no_album_1.mp3"),
+        &make_tagged_mp3_with_album("", "", "Intro", 60),
+    );
+    write_bytes(
+        &root.join("no_album_2.mp3"),
+        &make_tagged_mp3_with_album("", "", "Intro", 60),
+    );
+
+    // Two tracks with empty artist, DIFFERENT albums, same title "Intro" -> MUST NOT match
+    write_bytes(
+        &root.join("other_album.mp3"),
+        &make_tagged_mp3_with_album("", "Beta Album", "Intro", 60),
+    );
+
+    // Two tracks with empty artist, SAME album "Alpha Album", same title "Intro" -> MUST match
+    let alpha_a = root.join("alpha_1.mp3");
+    let alpha_b = root.join("alpha_2.mp3");
+    write_bytes(
+        &alpha_a,
+        &make_tagged_mp3_with_album("", "Alpha Album", "Intro", 60),
+    );
+    write_bytes(
+        &alpha_b,
+        &make_tagged_mp3_with_album("", "  alpha   album ", "INTRO", 62),
+    );
+
+    let cancel = CancellationToken::new();
+    let report = find_media_duplicates(root, 6, false, None, &cancel).unwrap();
+    assert_eq!(report.scanned_audio, 5);
+    assert_eq!(
+        report.groups.len(),
+        1,
+        "only same-album empty-artist tracks should cluster: {:?}",
+        report.groups
+    );
+    assert_eq!(report.groups[0].group_key, "audio:album:alpha album|intro");
+    let paths: Vec<&PathBuf> = report.groups[0].items.iter().map(|i| &i.path).collect();
+    assert!(paths.contains(&&alpha_a));
+    assert!(paths.contains(&&alpha_b));
+}

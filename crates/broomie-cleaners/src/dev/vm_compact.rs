@@ -125,7 +125,7 @@ pub fn discover_vm_disk_images(paths: &StandardPaths) -> Vec<VmDiskImage> {
             }
 
             let apparent_bytes = meta.len();
-            let physical_bytes = physical_file_bytes(&meta);
+            let physical_bytes = physical_file_bytes(&path, &meta);
             let sparse_vhd_enabled = match kind {
                 VmDiskKind::Wsl2Vhdx | VmDiskKind::DockerDesktopVhdx => wsl_sparse_state,
                 VmDiskKind::DockerDesktopRaw | VmDiskKind::OrbStackDisk | VmDiskKind::LimaDisk => {
@@ -149,14 +149,42 @@ pub fn discover_vm_disk_images(paths: &StandardPaths) -> Vec<VmDiskImage> {
     images
 }
 
-fn physical_file_bytes(meta: &std::fs::Metadata) -> u64 {
+fn physical_file_bytes(path: &Path, meta: &std::fs::Metadata) -> u64 {
     #[cfg(unix)]
     {
+        let _ = path;
         use std::os::unix::fs::MetadataExt;
         meta.blocks().saturating_mul(512)
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
     {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{GetLastError, NO_ERROR, SetLastError};
+        use windows_sys::Win32::Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE};
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut high: u32 = 0;
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path string and `&mut high` is a valid,
+        // aligned `u32` out-pointer for the duration of `GetCompressedFileSizeW`; clearing the
+        // thread-local Win32 error first disambiguates an `INVALID_FILE_SIZE` return value.
+        let (low, err) = unsafe {
+            SetLastError(NO_ERROR);
+            let low = GetCompressedFileSizeW(wide.as_ptr(), &mut high);
+            let err = GetLastError();
+            (low, err)
+        };
+        if low == INVALID_FILE_SIZE && err != NO_ERROR {
+            return meta.len();
+        }
+        (u64::from(high) << 32) | u64::from(low)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = path;
         meta.len()
     }
 }

@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, 
 use crate::app::{AppState, FocusPane, RadarSubView};
 use crate::components::widgets::{
     format_bytes, format_rate, format_signed_bytes, fractional_bar, render_inline_search_bar,
-    render_subview_strip,
+    render_scrollable_paragraph, render_subview_strip,
 };
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
@@ -39,24 +39,25 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     };
 
     let term_w = state.last_terminal_width.max(area.width);
+    let timer_lbl = tr(state.language, "radar.timer_label");
     let right_badge = Some(match &state.radar_timer {
         Some(timer) if timer.installed => {
             let label = if term_w >= 115 {
-                format!(" Timer: ON ({}) ", timer.backend)
+                format!(" {timer_lbl}: ON ({}) ", timer.backend)
             } else {
-                " Timer: ON ".to_string()
+                format!(" {timer_lbl}: ON ")
             };
             Span::styled(label, palette.pill_success_style())
         }
         Some(timer) => {
             let label = if term_w >= 115 {
-                format!(" Timer: OFF ({}) ", timer.backend)
+                format!(" {timer_lbl}: OFF ({}) ", timer.backend)
             } else {
-                " Timer: OFF ".to_string()
+                format!(" {timer_lbl}: OFF ")
             };
             Span::styled(label, palette.muted_style())
         }
-        None => Span::styled(" Timer: OFF ", palette.muted_style()),
+        None => Span::styled(format!(" {timer_lbl}: OFF "), palette.muted_style()),
     });
 
     let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
@@ -244,8 +245,14 @@ fn render_writers_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         ],
     )
     .header(
-        Row::new(vec!["Group", "Process", "Written", "Peak Rate", "Samples"])
-            .style(palette.title_style()),
+        Row::new(vec![
+            tr(state.language, "radar.col_group"),
+            tr(state.language, "radar.col_process"),
+            tr(state.language, "radar.col_written"),
+            tr(state.language, "radar.col_peak_rate"),
+            tr(state.language, "radar.col_samples"),
+        ])
+        .style(palette.title_style()),
     )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
@@ -256,7 +263,7 @@ fn render_writers_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
 fn render_writers_inspector(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &AppState,
+    state: &mut AppState,
     compact_back_hint: bool,
 ) {
     let palette = state.palette();
@@ -301,7 +308,10 @@ fn render_writers_inspector(
         let ratio = (w.peak_rate_bytes_per_sec / max_peak).clamp(0.0, 1.0);
         lines.extend([
             Line::from(vec![
-                Span::styled("App Group:    ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.field_app_group")),
+                    palette.muted_style(),
+                ),
                 Span::styled(
                     w.app_group.clone(),
                     Style::default()
@@ -310,11 +320,17 @@ fn render_writers_inspector(
                 ),
             ]),
             Line::from(vec![
-                Span::styled("Process:      ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.col_process")),
+                    palette.muted_style(),
+                ),
                 Span::raw(w.process_name.clone()),
             ]),
             Line::from(vec![
-                Span::styled("Total Write:  ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.field_total_write")),
+                    palette.muted_style(),
+                ),
                 Span::styled(
                     format_bytes(w.total_written_bytes),
                     Style::default()
@@ -323,7 +339,10 @@ fn render_writers_inspector(
                 ),
             ]),
             Line::from(vec![
-                Span::styled("Peak Rate:    ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.col_peak_rate")),
+                    palette.muted_style(),
+                ),
                 Span::raw(format!(
                     "{}  {}",
                     fractional_bar(ratio, 12, state.icon_set),
@@ -331,18 +350,27 @@ fn render_writers_inspector(
                 )),
             ]),
             Line::from(vec![
-                Span::styled("Samples:      ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.col_samples")),
+                    palette.muted_style(),
+                ),
                 Span::raw(w.sample_count.to_string()),
             ]),
         ]);
         if let Some(report) = &state.junk_report {
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
-                Span::styled("Window Start: ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.field_window_start")),
+                    palette.muted_style(),
+                ),
                 Span::raw(report.since.format("%Y-%m-%d %H:%M UTC").to_string()),
             ]));
             lines.push(Line::from(vec![
-                Span::styled("Generated:    ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.field_generated")),
+                    palette.muted_style(),
+                ),
                 Span::raw(report.generated_at.format("%Y-%m-%d %H:%M UTC").to_string()),
             ]));
         }
@@ -353,12 +381,9 @@ fn render_writers_inspector(
         )));
     }
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((state.inspector_scroll, 0))
-            .wrap(Wrap { trim: false }),
-        inner,
-    );
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
 }
 
 fn render_growth(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -403,8 +428,9 @@ fn render_growth_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         .style(palette.base_style())
         .title(Line::from(Span::styled(
             format!(
-                " {} (Total: {total_txt}) ",
-                tr(state.language, "radar.growth")
+                " {} ({}: {total_txt}) ",
+                tr(state.language, "radar.growth"),
+                tr(state.language, "radar.total_label")
             ),
             palette.title_style(),
         )));
@@ -502,11 +528,11 @@ fn render_growth_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
     )
     .header(
         Row::new(vec![
-            "Category",
-            "Delta",
-            "Baseline",
-            "Current",
-            "Directory",
+            tr(state.language, "radar.col_category"),
+            tr(state.language, "radar.col_delta"),
+            tr(state.language, "radar.col_baseline"),
+            tr(state.language, "radar.col_current"),
+            tr(state.language, "radar.col_directory"),
         ])
         .style(palette.title_style()),
     )
@@ -519,7 +545,7 @@ fn render_growth_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
 fn render_growth_inspector(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &AppState,
+    state: &mut AppState,
     compact_back_hint: bool,
 ) {
     let palette = state.palette();
@@ -560,7 +586,10 @@ fn render_growth_inspector(
         let delta_style = growth_delta_style(g.delta_bytes, &palette);
         lines.extend([
             Line::from(vec![
-                Span::styled("Category: ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.col_category")),
+                    palette.muted_style(),
+                ),
                 Span::styled(
                     g.category.clone(),
                     Style::default()
@@ -569,23 +598,38 @@ fn render_growth_inspector(
                 ),
             ]),
             Line::from(vec![
-                Span::styled("Delta:    ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.col_delta")),
+                    palette.muted_style(),
+                ),
                 Span::styled(format_signed_bytes(g.delta_bytes), delta_style),
             ]),
             Line::from(vec![
-                Span::styled("Baseline: ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.col_baseline")),
+                    palette.muted_style(),
+                ),
                 Span::raw(format_bytes(g.baseline_bytes)),
             ]),
             Line::from(vec![
-                Span::styled("Current:  ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.col_current")),
+                    palette.muted_style(),
+                ),
                 Span::raw(format_bytes(g.current_bytes)),
             ]),
             Line::from(""),
-            Line::from(Span::styled("Directory:", palette.title_style())),
+            Line::from(Span::styled(
+                format!("{}:", tr(state.language, "radar.col_directory")),
+                palette.title_style(),
+            )),
             Line::from(g.dir_path.clone()),
             Line::from(""),
             Line::from(vec![
-                Span::styled("Captured: ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.field_captured")),
+                    palette.muted_style(),
+                ),
                 Span::raw(format!(
                     "{} → {}",
                     g.baseline_at.format("%Y-%m-%d %H:%M"),
@@ -600,12 +644,9 @@ fn render_growth_inspector(
         )));
     }
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((state.inspector_scroll, 0))
-            .wrap(Wrap { trim: false }),
-        inner,
-    );
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
 }
 
 fn render_audit(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -728,8 +769,15 @@ fn render_audit_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         ],
     )
     .header(
-        Row::new(vec!["Time", "Cleaner", "Mode", "Outcome", "Size", "Path"])
-            .style(palette.title_style()),
+        Row::new(vec![
+            tr(state.language, "radar.col_time"),
+            tr(state.language, "radar.col_cleaner"),
+            tr(state.language, "radar.col_mode"),
+            tr(state.language, "radar.col_outcome"),
+            tr(state.language, "radar.col_size"),
+            tr(state.language, "radar.col_path"),
+        ])
+        .style(palette.title_style()),
     )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
@@ -740,7 +788,7 @@ fn render_audit_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
 fn render_audit_inspector(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &AppState,
+    state: &mut AppState,
     compact_back_hint: bool,
 ) {
     let palette = state.palette();
@@ -781,35 +829,59 @@ fn render_audit_inspector(
         let outcome_style = audit_outcome_style(&log.outcome, &palette);
         lines.extend([
             Line::from(vec![
-                Span::styled("Outcome:   ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.col_outcome")),
+                    palette.muted_style(),
+                ),
                 Span::styled(log.outcome.clone(), outcome_style),
             ]),
             Line::from(vec![
-                Span::styled("Cleaner:   ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.col_cleaner")),
+                    palette.muted_style(),
+                ),
                 Span::styled(log.cleaner_id.clone(), Style::default().fg(palette.accent)),
             ]),
             Line::from(vec![
-                Span::styled("Mode:      ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.col_mode")),
+                    palette.muted_style(),
+                ),
                 Span::raw(log.deletion_mode.clone()),
             ]),
             Line::from(vec![
-                Span::styled("Risk:      ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.field_risk")),
+                    palette.muted_style(),
+                ),
                 Span::raw(log.risk_level.clone()),
             ]),
             Line::from(vec![
-                Span::styled("Size:      ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.col_size")),
+                    palette.muted_style(),
+                ),
                 Span::raw(format_bytes(log.size_bytes)),
             ]),
             Line::from(vec![
-                Span::styled("Timestamp: ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.field_timestamp")),
+                    palette.muted_style(),
+                ),
                 Span::raw(log.timestamp.to_rfc3339()),
             ]),
             Line::from(vec![
-                Span::styled("Session:   ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.field_session")),
+                    palette.muted_style(),
+                ),
                 Span::raw(log.session_id.clone()),
             ]),
             Line::from(""),
-            Line::from(Span::styled("Full Path:", palette.title_style())),
+            Line::from(Span::styled(
+                format!("{}:", tr(state.language, "radar.field_full_path")),
+                palette.title_style(),
+            )),
             Line::from(log.path.clone()),
         ]);
         if let Some(err) = &log.error_msg
@@ -817,7 +889,7 @@ fn render_audit_inspector(
         {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "Error:",
+                format!("{}:", tr(state.language, "radar.field_error")),
                 Style::default()
                     .fg(palette.danger)
                     .add_modifier(Modifier::BOLD),
@@ -834,12 +906,9 @@ fn render_audit_inspector(
         )));
     }
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((state.inspector_scroll, 0))
-            .wrap(Wrap { trim: false }),
-        inner,
-    );
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
 }
 
 fn growth_delta_style(delta_bytes: i64, palette: &ThemePalette) -> Style {

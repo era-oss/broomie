@@ -157,7 +157,7 @@ pub async fn run_dupes(
             backend,
             CoreCommand::FindMediaDuplicates {
                 root: root.clone(),
-                max_hamming_distance: args.max_distance,
+                max_hamming_distance: args.max_distance.unwrap_or(6),
                 include_video: args.include_video,
             },
         )

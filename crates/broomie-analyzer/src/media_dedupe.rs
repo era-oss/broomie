@@ -3,14 +3,18 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::Metadata;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::UNIX_EPOCH;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use image::ImageReader;
 use image::imageops::FilterType;
-use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::config::ParseOptions;
+use lofty::file::{AudioFile, FileType, TaggedFileExt};
+use lofty::mp4::{AudioObjectType, Mp4Codec, Mp4File};
 use lofty::tag::Accessor;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -20,6 +24,9 @@ use crate::disk_tree::prepare_safe_walk;
 use crate::error::AnalyzerError;
 
 const AUDIO_DURATION_TOLERANCE_MS: u64 = 2_000;
+const FFMPEG_VERSION_TIMEOUT: Duration = Duration::from_secs(3);
+const FFMPEG_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_FFMPEG_FRAME_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Media category for perceptual deduplication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -231,7 +238,7 @@ pub fn find_media_duplicates(
 ) -> Result<MediaDuplicateReport, AnalyzerError> {
     let (_walk_root, _root_meta, walker) = prepare_safe_walk(root, cancel)?;
 
-    let has_ffmpeg = include_video && ffmpeg_is_available();
+    let has_ffmpeg = include_video && ffmpeg_is_available(cancel);
     let video_skipped_no_ffmpeg = include_video && !has_ffmpeg;
 
     let mut candidates: Vec<CandidateFile> = Vec::new();
@@ -299,7 +306,7 @@ pub fn find_media_duplicates(
             if cancel.is_cancelled() {
                 return ProcessedCandidate::Skipped { kind: cand.kind };
             }
-            process_candidate(cand, cache)
+            process_candidate(cand, cache, cancel)
         })
         .collect();
 
@@ -410,14 +417,30 @@ pub fn find_media_duplicates(
     Ok(report)
 }
 
+struct DecodedAudioMetadata {
+    audio_key: Option<String>,
+    bitrate: Option<u32>,
+    duration_ms: Option<u64>,
+    is_lossless: bool,
+}
+
 fn process_candidate(
     cand: CandidateFile,
     cache: Option<&dyn MediaHashCache>,
+    cancel: &CancellationToken,
 ) -> ProcessedCandidate {
     if let Some(c) = cache
         && let Some(cached) = c.get(&cand.path, cand.mtime_secs, cand.size_bytes)
         && cached.kind == cand.kind
     {
+        let is_lossless = if cand.kind == MediaKind::Audio
+            && !cand.is_lossless
+            && is_mp4_audio_extension(&cand.path)
+        {
+            is_mp4_lossless(&cand.path)
+        } else {
+            cand.is_lossless
+        };
         let item = MediaItem {
             path: cand.path,
             kind: cand.kind,
@@ -426,7 +449,7 @@ fn process_candidate(
             height: cached.height,
             bitrate: cached.bitrate,
             duration_ms: cached.duration_ms,
-            is_lossless: cand.is_lossless,
+            is_lossless,
             dhash: cached.dhash,
             audio_key: cached.audio_key,
             is_recommended_keep: false,
@@ -487,19 +510,19 @@ fn process_candidate(
                 kind: MediaKind::Image,
             },
         },
-        MediaKind::Audio => match decode_audio_metadata(&cand.path) {
-            Some((audio_key, bitrate, duration_ms)) => {
+        MediaKind::Audio => match decode_audio_metadata(&cand.path, cand.is_lossless) {
+            Some(meta) => {
                 let cache_rec = CachedMediaHash {
                     path: cand.path.clone(),
                     mtime_secs: cand.mtime_secs,
                     size_bytes: cand.size_bytes,
                     kind: MediaKind::Audio,
                     dhash: None,
-                    audio_key: audio_key.clone(),
+                    audio_key: meta.audio_key.clone(),
                     width: None,
                     height: None,
-                    bitrate,
-                    duration_ms,
+                    bitrate: meta.bitrate,
+                    duration_ms: meta.duration_ms,
                 };
                 ProcessedCandidate::Audio {
                     item: MediaItem {
@@ -508,11 +531,11 @@ fn process_candidate(
                         size_bytes: cand.size_bytes,
                         width: None,
                         height: None,
-                        bitrate,
-                        duration_ms,
-                        is_lossless: cand.is_lossless,
+                        bitrate: meta.bitrate,
+                        duration_ms: meta.duration_ms,
+                        is_lossless: meta.is_lossless,
                         dhash: None,
-                        audio_key,
+                        audio_key: meta.audio_key,
                         is_recommended_keep: false,
                     },
                     new_cache: Some(cache_rec),
@@ -523,7 +546,7 @@ fn process_candidate(
                 kind: MediaKind::Audio,
             },
         },
-        MediaKind::Video => match extract_video_frame_dhash(&cand.path) {
+        MediaKind::Video => match extract_video_frame_dhash(&cand.path, cancel) {
             Some((width, height, dhash)) => {
                 let cache_rec = CachedMediaHash {
                     path: cand.path.clone(),
@@ -591,7 +614,33 @@ fn decode_image_metadata(path: &Path) -> Option<(u32, u32, u64)> {
     }
 }
 
-fn decode_audio_metadata(path: &Path) -> Option<(Option<String>, Option<u32>, Option<u64>)> {
+fn is_mp4_audio_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("m4a"))
+}
+
+fn is_mp4_lossless(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    let Ok(mp4) = Mp4File::read_from(&mut reader, ParseOptions::new().read_tags(false)) else {
+        return false;
+    };
+    let props = mp4.properties();
+    matches!(props.codec(), Some(Mp4Codec::ALAC | Mp4Codec::FLAC))
+        || matches!(
+            props.audio_object_type(),
+            Some(
+                AudioObjectType::AudioLosslessCoding
+                    | AudioObjectType::ScalableLosslessCoding
+                    | AudioObjectType::ScalableLosslessCodingNoneCore
+            )
+        )
+}
+
+fn decode_audio_metadata(path: &Path, default_is_lossless: bool) -> Option<DecodedAudioMetadata> {
     let tagged = match lofty::read_from_path(path) {
         Ok(t) => t,
         Err(err) => {
@@ -604,10 +653,19 @@ fn decode_audio_metadata(path: &Path) -> Option<(Option<String>, Option<u32>, Op
         .ok()
         .filter(|&ms| ms > 0);
     let bitrate = props.audio_bitrate().or_else(|| props.overall_bitrate());
+    let is_lossless = match tagged.file_type() {
+        FileType::Flac | FileType::Wav | FileType::Aiff | FileType::Ape | FileType::WavPack => true,
+        FileType::Mp4 => is_mp4_lossless(path),
+        _ => default_is_lossless,
+    };
 
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
     let norm_artist = tag
         .and_then(|t| t.artist())
+        .map(|s| normalize_tag_text(&s))
+        .unwrap_or_default();
+    let norm_album = tag
+        .and_then(|t| t.album())
         .map(|s| normalize_tag_text(&s))
         .unwrap_or_default();
     let norm_title = tag
@@ -615,31 +673,110 @@ fn decode_audio_metadata(path: &Path) -> Option<(Option<String>, Option<u32>, Op
         .map(|s| normalize_tag_text(&s))
         .unwrap_or_default();
 
-    let audio_key = if (!norm_artist.is_empty() && !norm_title.is_empty())
-        || (!norm_title.is_empty() && duration_ms.unwrap_or(0) > 0)
-    {
+    let audio_key = if !norm_artist.is_empty() && !norm_title.is_empty() {
         Some(format!("{norm_artist}|{norm_title}"))
+    } else if !norm_album.is_empty() && !norm_title.is_empty() {
+        Some(format!("album:{norm_album}|{norm_title}"))
     } else {
         None
     };
 
-    Some((audio_key, bitrate, duration_ms))
+    Some(DecodedAudioMetadata {
+        audio_key,
+        bitrate,
+        duration_ms,
+        is_lossless,
+    })
 }
 
-fn ffmpeg_is_available() -> bool {
-    Command::new("ffmpeg")
-        .arg("-version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
+fn run_command_bounded(
+    cmd: &mut Command,
+    timeout: Duration,
+    capture_stdout: bool,
+    cancel: &CancellationToken,
+) -> Option<(ExitStatus, Vec<u8>)> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+
+    cmd.stdin(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+
+    let mut child = cmd.spawn().ok()?;
+    let reader_handle = if capture_stdout {
+        let stdout = child.stdout.take()?;
+        Some(std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            drop(stdout.take(MAX_FFMPEG_FRAME_BYTES).read_to_end(&mut buf));
+            buf
+        }))
+    } else {
+        None
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if cancel.is_cancelled() || Instant::now() >= deadline {
+            drop(child.kill());
+            drop(child.wait());
+            if let Some(handle) = reader_handle {
+                drop(handle.join());
+            }
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                drop(child.kill());
+                drop(child.wait());
+                if let Some(handle) = reader_handle {
+                    drop(handle.join());
+                }
+                return None;
+            }
+        }
+    };
+
+    let stdout_bytes = match reader_handle {
+        Some(handle) => handle.join().ok()?,
+        None => Vec::new(),
+    };
+    Some((status, stdout_bytes))
 }
 
-fn extract_video_frame_dhash(path: &Path) -> Option<(u32, u32, u64)> {
-    let png_bytes = run_ffmpeg_frame(path, "1")
+fn ffmpeg_is_available(cancel: &CancellationToken) -> bool {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.arg("-version");
+    run_command_bounded(&mut cmd, FFMPEG_VERSION_TIMEOUT, false, cancel)
+        .is_some_and(|(status, _)| status.success())
+}
+
+fn ffmpeg_input_arg(path: &Path) -> OsString {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let is_windows_drive_or_unc = raw.starts_with(r"\\")
+        || (cfg!(windows)
+            && raw.as_bytes().get(1) == Some(&b':')
+            && raw.as_bytes().first().is_some_and(u8::is_ascii_alphabetic));
+    if raw.contains(':') && !is_windows_drive_or_unc && !raw.starts_with("file:") {
+        let mut arg = OsString::from("file:");
+        arg.push(resolved.as_os_str());
+        arg
+    } else {
+        resolved.into_os_string()
+    }
+}
+
+fn extract_video_frame_dhash(path: &Path, cancel: &CancellationToken) -> Option<(u32, u32, u64)> {
+    let png_bytes = run_ffmpeg_frame(path, "1", cancel)
         .filter(|bytes| !bytes.is_empty())
-        .or_else(|| run_ffmpeg_frame(path, "0"))?;
+        .or_else(|| run_ffmpeg_frame(path, "0", cancel))?;
 
     let img = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png).ok()?;
     let w = img.width();
@@ -648,23 +785,20 @@ fn extract_video_frame_dhash(path: &Path) -> Option<(u32, u32, u64)> {
     Some((w, h, dhash))
 }
 
-fn run_ffmpeg_frame(path: &Path, seek_secs: &str) -> Option<Vec<u8>> {
-    let output = Command::new("ffmpeg")
-        .arg("-v")
+fn run_ffmpeg_frame(path: &Path, seek_secs: &str, cancel: &CancellationToken) -> Option<Vec<u8>> {
+    let input_arg = ffmpeg_input_arg(path);
+    let mut cmd = Command::new("ffmpeg");
+    cmd.arg("-v")
         .arg("error")
         .arg("-ss")
         .arg(seek_secs)
         .arg("-i")
-        .arg(path)
-        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .arg(input_arg)
+        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]);
 
-    if output.status.success() && !output.stdout.is_empty() {
-        Some(output.stdout)
+    let (status, stdout) = run_command_bounded(&mut cmd, FFMPEG_FRAME_TIMEOUT, true, cancel)?;
+    if status.success() && !stdout.is_empty() {
+        Some(stdout)
     } else {
         None
     }
@@ -867,5 +1001,173 @@ fn mtime_secs(meta: &Metadata) -> i64 {
             let secs = err.duration().as_secs();
             -i64::try_from(secs).unwrap_or(i64::MAX)
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    fn make_atom(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn make_minimal_alac_m4a(artist: &str, title: &str) -> Vec<u8> {
+        fn ilst_text_atom(fourcc: &[u8; 4], text: &str) -> Vec<u8> {
+            let mut data_payload = Vec::new();
+            data_payload.extend_from_slice(&1u32.to_be_bytes()); // UTF-8
+            data_payload.extend_from_slice(&0u32.to_be_bytes()); // locale
+            data_payload.extend_from_slice(text.as_bytes());
+            let data_atom = make_atom(b"data", &data_payload);
+            make_atom(fourcc, &data_atom)
+        }
+
+        // ftyp
+        let mut ftyp_payload = Vec::new();
+        ftyp_payload.extend_from_slice(b"M4A ");
+        ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(b"M4A isom");
+        let ftyp = make_atom(b"ftyp", &ftyp_payload);
+
+        // mdhd (v0, 24 bytes payload: version/flags(4) + ctime(4) + mtime(4) + timescale(4) + duration(4) + lang/qual(4))
+        let mut mdhd_payload = Vec::new();
+        mdhd_payload.extend_from_slice(&0u32.to_be_bytes());
+        mdhd_payload.extend_from_slice(&0u32.to_be_bytes());
+        mdhd_payload.extend_from_slice(&0u32.to_be_bytes());
+        mdhd_payload.extend_from_slice(&44_100u32.to_be_bytes());
+        mdhd_payload.extend_from_slice(&88_200u32.to_be_bytes()); // 2 seconds
+        mdhd_payload.extend_from_slice(&0u32.to_be_bytes());
+        let mdhd = make_atom(b"mdhd", &mdhd_payload);
+
+        // hdlr ("soun")
+        let mut hdlr_payload = vec![0u8; 8];
+        hdlr_payload.extend_from_slice(b"soun");
+        hdlr_payload.extend_from_slice(&[0u8; 12]);
+        let hdlr = make_atom(b"hdlr", &hdlr_payload);
+
+        // inner `alac` atom (28 bytes payload => 36 bytes total)
+        let mut inner_alac_payload = Vec::new();
+        inner_alac_payload.extend_from_slice(&0u32.to_be_bytes()); // version/flags
+        inner_alac_payload.extend_from_slice(&4096u32.to_be_bytes()); // samples per frame
+        inner_alac_payload.push(0); // compatible version
+        inner_alac_payload.push(16); // sample size
+        inner_alac_payload.extend_from_slice(&[40, 10, 14]); // rice params
+        inner_alac_payload.push(2); // channels
+        inner_alac_payload.extend_from_slice(&255u16.to_be_bytes()); // max run
+        inner_alac_payload.extend_from_slice(&0u32.to_be_bytes()); // max frame bytes
+        inner_alac_payload.extend_from_slice(&900_000u32.to_be_bytes()); // avg bitrate bps
+        inner_alac_payload.extend_from_slice(&44_100u32.to_be_bytes()); // sample rate
+        let inner_alac = make_atom(b"alac", &inner_alac_payload);
+
+        // outer `alac` sample entry (28 bytes AudioSampleEntry header + 36 bytes inner_alac = 64 payload => 72 total)
+        let mut alac_entry_payload = Vec::new();
+        alac_entry_payload.extend_from_slice(&[0u8; 6]); // reserved
+        alac_entry_payload.extend_from_slice(&1u16.to_be_bytes()); // data ref index
+        alac_entry_payload.extend_from_slice(&0u16.to_be_bytes()); // version 0
+        alac_entry_payload.extend_from_slice(&[0u8; 6]); // revision/vendor
+        alac_entry_payload.extend_from_slice(&2u16.to_be_bytes()); // channels
+        alac_entry_payload.extend_from_slice(&16u16.to_be_bytes()); // sample size
+        alac_entry_payload.extend_from_slice(&[0u8; 4]); // compression/pkt size
+        alac_entry_payload.extend_from_slice(&(44_100u32 << 16).to_be_bytes()); // sample rate 16.16
+        alac_entry_payload.extend_from_slice(&inner_alac);
+        let alac_entry = make_atom(b"alac", &alac_entry_payload);
+
+        // stsd (4 bytes version/flags + 4 bytes num_entries + 72 bytes alac_entry = 80 bytes payload)
+        let mut stsd_payload = Vec::new();
+        stsd_payload.extend_from_slice(&0u32.to_be_bytes());
+        stsd_payload.extend_from_slice(&1u32.to_be_bytes());
+        stsd_payload.extend_from_slice(&alac_entry);
+        let stsd = make_atom(b"stsd", &stsd_payload);
+
+        let stbl = make_atom(b"stbl", &stsd);
+        let minf = make_atom(b"minf", &stbl);
+        let mut mdia_payload = Vec::new();
+        mdia_payload.extend_from_slice(&mdhd);
+        mdia_payload.extend_from_slice(&hdlr);
+        mdia_payload.extend_from_slice(&minf);
+        let mdia = make_atom(b"mdia", &mdia_payload);
+        let trak = make_atom(b"trak", &mdia);
+
+        // udta -> meta -> ilst
+        let mut ilst_payload = Vec::new();
+        ilst_payload.extend_from_slice(&ilst_text_atom(b"\xa9ART", artist));
+        ilst_payload.extend_from_slice(&ilst_text_atom(b"\xa9nam", title));
+        let ilst = make_atom(b"ilst", &ilst_payload);
+        let mut meta_payload = vec![0u8; 4]; // full-box version/flags
+        meta_payload.extend_from_slice(&ilst);
+        let meta = make_atom(b"meta", &meta_payload);
+        let udta = make_atom(b"udta", &meta);
+
+        let mut moov_payload = Vec::new();
+        moov_payload.extend_from_slice(&trak);
+        moov_payload.extend_from_slice(&udta);
+        let moov = make_atom(b"moov", &moov_payload);
+
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(&ftyp);
+        file_bytes.extend_from_slice(&moov);
+        file_bytes.extend_from_slice(&make_atom(b"mdat", &[0u8; 64]));
+        file_bytes
+    }
+
+    #[test]
+    fn ffmpeg_input_arg_guards_colon_paths() {
+        let arg = ffmpeg_input_arg(Path::new("foo:bar.mp4"));
+        assert_eq!(arg.to_string_lossy(), "file:foo:bar.mp4");
+
+        let plain = ffmpeg_input_arg(Path::new("plain_clip.mp4"));
+        assert_eq!(plain.to_string_lossy(), "plain_clip.mp4");
+    }
+
+    #[test]
+    fn run_command_bounded_kills_on_timeout_and_cancellation() {
+        #[cfg(unix)]
+        {
+            let cancel = CancellationToken::new();
+            let start = Instant::now();
+            let mut cmd = Command::new("sleep");
+            cmd.arg("10");
+            let res = run_command_bounded(&mut cmd, Duration::from_millis(60), false, &cancel);
+            assert!(res.is_none());
+            assert!(start.elapsed() < Duration::from_secs(2));
+
+            let precancelled = CancellationToken::new();
+            precancelled.cancel();
+            let mut cmd2 = Command::new("sleep");
+            cmd2.arg("10");
+            assert!(
+                run_command_bounded(&mut cmd2, Duration::from_secs(5), false, &precancelled)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn decode_audio_metadata_requires_artist_or_album_and_detects_alac_lossless() {
+        let tmp = tempdir().unwrap();
+
+        // ALAC .m4a should be detected as lossless with artist|title key.
+        let alac_path = tmp.path().join("track.m4a");
+        {
+            let mut f = std::fs::File::create(&alac_path).unwrap();
+            f.write_all(&make_minimal_alac_m4a("Example Band", "Lossless Song"))
+                .unwrap();
+        }
+        let alac_meta = decode_audio_metadata(&alac_path, false).unwrap();
+        assert!(alac_meta.is_lossless, "ALAC .m4a must be marked lossless");
+        assert_eq!(
+            alac_meta.audio_key.as_deref(),
+            Some("example band|lossless song")
+        );
+        assert_eq!(alac_meta.bitrate, Some(900));
+        assert_eq!(alac_meta.duration_ms, Some(2000));
     }
 }

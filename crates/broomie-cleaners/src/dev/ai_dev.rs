@@ -48,7 +48,7 @@ impl CleanerModule for AiDevCleaner {
                     "~/.cache/huggingface/hub",
                     "~/.cache/huggingface/transformers",
                 ],
-                risk: RiskLevel::Moderate,
+                risk: RiskLevel::Caution,
                 notes: Some("Downloaded HuggingFace model weights and tokenizers"),
             },
             DevTargetSpec {

@@ -2268,6 +2268,11 @@ async fn phase_b_cleaner_grouping_subtotals_search_and_responsive_inspector() {
     let (_buf80_insp, txt80_insp) = draw_to_string(&mut state, 80, 24);
     assert!(txt80_insp.contains("Item Inspector & Safety Preview"));
     assert!(txt80_insp.contains("[w/Esc] Back to List"));
+    // At 80x24 the Cleaner inspector fits completely, so clamping keeps inspector_scroll at 0
+    state.apply_action(Action::MoveDown);
+    assert_eq!(state.inspector_scroll, 0);
+    // At a short viewport where lines overflow, MoveDown advances inspector_scroll by 1
+    draw_to_string(&mut state, 80, 10);
     state.apply_action(Action::MoveDown);
     assert_eq!(state.inspector_scroll, 1);
     state.apply_action(Action::Cancel);
@@ -3713,13 +3718,21 @@ async fn m3_disk_media_duplicates_keep_guard_and_trash() {
     assert!(state.media_selected.contains(&aud_dup2));
     assert_eq!(state.media_selected.len(), 3);
 
-    // `d` opens ConfirmModal and confirms Trash-by-default CleanItems
+    // `d` remains global DismissToasts even in media dupe Master mode; `c` opens ConfirmModal for Trash
     let act_d = map_key_event(
         KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
         &state,
     );
-    assert_eq!(act_d, Action::TriggerClean);
-    state.apply_action(act_d);
+    assert_eq!(act_d, Action::DismissToasts);
+
+    let act_c = map_key_event(
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(act_c, Action::TriggerClean);
+    let (_buf_media, txt_media) = draw_to_string(&mut state, 120, 35);
+    assert!(txt_media.contains("[c] Trash"));
+    state.apply_action(act_c);
     let modal = state.confirm_modal.as_ref().unwrap();
     assert_eq!(modal.action, ConfirmAction::CleanDuplicatesAndHygiene);
 
@@ -3895,6 +3908,7 @@ async fn m3_tools_sentinel_status_and_events_wiring() {
         state.language = lang;
         state.inspector_scroll = 0;
         let (_buf_wide, txt_wide) = draw_to_string(&mut state, 145, 42);
+        let (_buf_compact_top, _) = draw_to_string(&mut state, 80, 24);
         for _ in 0..14 {
             state.apply_action(Action::MoveDown);
         }
@@ -3928,4 +3942,327 @@ async fn m3_tools_sentinel_status_and_events_wiring() {
             assert!(!txt.contains("SentinelEventRecord"));
         }
     }
+}
+
+#[tokio::test]
+async fn wave3_w_focus_gating_and_compact_monitor_hw_net_toggle() {
+    use broomie_core::monitor::{
+        BatteryHealth, DiskSmartHealth, HardwareHealthSnapshot, ProcessSocketSummary,
+    };
+    use broomie_tui::FocusPane;
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.apply_event(CoreEvent::HardwareHealthReady(HardwareHealthSnapshot {
+        battery: Some(BatteryHealth {
+            present: true,
+            percent: Some(88.0),
+            charging: false,
+            cycle_count: Some(120),
+            max_capacity_percent: Some(93.0),
+            detail: "88% discharging".to_string(),
+        }),
+        smart_disks: vec![DiskSmartHealth {
+            device: "/dev/nvme0n1".to_string(),
+            model: Some("Samsung 990 PRO".to_string()),
+            wear_percent_used: Some(4),
+            temperature_celsius: Some(39.0),
+            power_on_hours: Some(500),
+            data_units_written_tb: Some(12.4),
+            healthy: Some(true),
+            detail: "Passed".to_string(),
+        }],
+    }));
+    state.apply_event(CoreEvent::ProcessNetworkReady(vec![ProcessSocketSummary {
+        pid: 4242,
+        process_name: "cargo-net".to_string(),
+        tcp_established: 3,
+        tcp_listen: 1,
+        udp_sockets: 2,
+        local_ports: vec![8080],
+        remote_endpoints: vec!["127.0.0.1:443".to_string()],
+    }]));
+
+    // 1. Views without an inspector keep focus_pane == Master and never freeze j/k
+    state.apply_action(Action::SelectTab(TabId::Dashboard));
+    assert!(!state.active_view_has_inspector());
+    state.apply_action(Action::ToggleFocusPane);
+    assert_eq!(state.focus_pane, FocusPane::Master);
+    state.apply_action(Action::MoveDown);
+    assert_eq!(state.dashboard_action_selected, 1);
+
+    state.apply_action(Action::SelectTab(TabId::Tools));
+    state.tools_subview = ToolsSubView::Startup;
+    assert!(!state.active_view_has_inspector());
+    state.apply_action(Action::ToggleFocusPane);
+    assert_eq!(state.focus_pane, FocusPane::Master);
+
+    state.tools_subview = ToolsSubView::Settings;
+    assert!(!state.active_view_has_inspector());
+    state.apply_action(Action::ToggleFocusPane);
+    assert_eq!(state.focus_pane, FocusPane::Master);
+    state.apply_action(Action::MoveDown);
+    assert_eq!(state.settings_selected, 1);
+
+    // 2. Monitor at Wide (>=100) has no toggleable inspector, so `w` stays Master and j/k scrolls procs
+    state.apply_action(Action::SelectTab(TabId::Monitor));
+    draw_to_string(&mut state, 120, 35);
+    assert!(!state.active_view_has_inspector());
+    state.apply_action(Action::ToggleFocusPane);
+    assert_eq!(state.focus_pane, FocusPane::Master);
+    state.apply_action(Action::MoveDown);
+    assert_eq!(state.monitor_selected, 1);
+
+    // 3. Monitor at 80x24 Compact advertises [w] HW/Net and toggles Battery/SMART/NetProcs detail view
+    let (_buf80, txt80_master) = draw_to_string(&mut state, 80, 24);
+    assert!(state.active_view_has_inspector());
+    assert!(
+        txt80_master.contains("[w] HW/Net"),
+        "80x24 Monitor KeycapBar must advertise [w] HW/Net:\n{txt80_master}"
+    );
+    state.apply_action(Action::ToggleFocusPane);
+    assert_eq!(state.focus_pane, FocusPane::Inspector);
+    let (_buf80_hw, txt80_hw) = draw_to_string(&mut state, 80, 24);
+    assert!(txt80_hw.contains("88%"));
+    assert!(txt80_hw.contains("/dev/nvme0n1"));
+    assert!(txt80_hw.contains("Samsung 990 PRO"));
+    assert!(txt80_hw.contains("cargo-net"));
+    assert!(txt80_hw.contains("[w] Procs"));
+
+    // Resizing from Compact to Wide while in Monitor Inspector auto-resets to Master so j/k never freezes
+    draw_to_string(&mut state, 120, 35);
+    assert_eq!(state.focus_pane, FocusPane::Master);
+}
+
+#[tokio::test]
+async fn wave3_hygiene_row_map_click_and_readonly_space_toast() {
+    use broomie_core::analyzer::{
+        BadExtensionEntry, BrokenFileEntry, BrokenFilesReport, DuplicateReport, HygieneScanReport,
+    };
+    use broomie_tui::FocusPane;
+
+    let (_backend, mut state) = populated_mock_state().await;
+    let home = state.paths.home.clone();
+    state.apply_action(Action::SelectTab(TabId::Disk));
+    state.disk_subview = DiskSubView::Duplicates;
+    state.apply_event(CoreEvent::DuplicatesReady {
+        duplicates: DuplicateReport {
+            groups: Vec::new(),
+            total_wasted_bytes: 0,
+            scanned_files: 10,
+        },
+        hygiene: HygieneScanReport {
+            empty_dirs: vec![home.join("empty_a")],
+            broken_symlinks: vec![home.join("broken_b")],
+        },
+    });
+    state.apply_event(CoreEvent::BrokenFilesReady(BrokenFilesReport {
+        scanned_files: 20,
+        broken_files: vec![BrokenFileEntry {
+            path: home.join("corrupt.pdf"),
+            format: "pdf".to_string(),
+            reason: "missing %%EOF".to_string(),
+            size_bytes: 1024,
+        }],
+        bad_extensions: vec![BadExtensionEntry {
+            path: home.join("photo.png"),
+            current_extension: "png".to_string(),
+            detected_extension: "jpg".to_string(),
+            detected_mime: "image/jpeg".to_string(),
+            size_bytes: 2048,
+        }],
+    }));
+
+    draw_to_string(&mut state, 140, 40);
+    // 1-line empty dir (0), 1-line broken symlink (1), 2-line broken file (2,2), 2-line bad ext (3,3)
+    assert_eq!(state.hygiene_row_map, vec![0, 1, 2, 2, 3, 3]);
+    assert_eq!(state.hygiene_display_len(), 4);
+
+    // Click on 2nd visual line of BrokenFileEntry (visual row 3 -> logical index 2)
+    let click_col = state.hygiene_body_area.x + 2;
+    let click_row_broken_second = state.hygiene_body_area.y + 3;
+    state.apply_action(Action::MouseClick(click_col, click_row_broken_second));
+    assert_eq!(state.focus_pane, FocusPane::Inspector);
+    assert_eq!(state.hygiene_selected, 2);
+
+    // Pressing Space on read-only BrokenFileEntry shows clear EN status/toast
+    state.dismiss_toasts();
+    state.apply_action(Action::ToggleSelect);
+    assert!(state.selected_hygiene_paths.is_empty());
+    assert!(state.toasts.iter().any(|t| {
+        t.message
+            .contains("Broken/mismatched files are read-only preview")
+    }));
+
+    // Click on BadExtensionEntry (visual row 4 -> logical index 3) and test VI toast
+    let click_row_bad_ext = state.hygiene_body_area.y + 4;
+    state.apply_action(Action::MouseClick(click_col, click_row_bad_ext));
+    assert_eq!(state.hygiene_selected, 3);
+    state.language = Language::Vi;
+    state.dismiss_toasts();
+    state.apply_action(Action::ToggleSelect);
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.message.contains("chỉ xem trước"))
+    );
+}
+
+#[tokio::test]
+async fn wave3_clean_completed_prunes_smart_care_and_sentinel_toggle_and_scroll_clamp() {
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::{
+        CleanItemOutcome, CleanSummary, DeletionMode, OptimizationReport, SmartCareReport,
+    };
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+
+    // 1. CleanCompleted prunes smart_care_report.safe_clean_items & recomputes safe_reclaimable_bytes
+    state.apply_event(CoreEvent::SmartCareReady(SmartCareReport {
+        pre_health: None,
+        safe_clean_items: vec![
+            CleanItem {
+                id: "safe.a".to_string(),
+                cleaner_id: "test".to_string(),
+                label: "Safe A".to_string(),
+                path: state.paths.home.join("a"),
+                allowed_root: None,
+                size_bytes: 1_000,
+                file_count: 1,
+                category: CleanerCategory::System,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            },
+            CleanItem {
+                id: "safe.b".to_string(),
+                cleaner_id: "test".to_string(),
+                label: "Safe B".to_string(),
+                path: state.paths.home.join("b"),
+                allowed_root: None,
+                size_bytes: 2_500,
+                file_count: 1,
+                category: CleanerCategory::System,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            },
+        ],
+        safe_reclaimable_bytes: 3_500,
+        skipped_non_safe_count: 1,
+        optimizations: OptimizationReport {
+            recommendations: Vec::new(),
+            scanned_rules: 0,
+            duration_ms: 0,
+        },
+        agent_anomalies: 0,
+        hygiene_count: 0,
+        duration_ms: 5,
+    }));
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "s-prune".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 1_000,
+        succeeded_count: 1,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: vec![CleanItemOutcome {
+            item_id: "safe.a".to_string(),
+            path: state.paths.home.join("a"),
+            size_bytes: 1_000,
+            outcome: "Trashed".to_string(),
+            error: None,
+        }],
+    }));
+    let sc = state.smart_care_report.as_ref().unwrap();
+    assert_eq!(sc.safe_clean_items.len(), 1);
+    assert_eq!(sc.safe_clean_items[0].id, "safe.b");
+    assert_eq!(sc.safe_reclaimable_bytes, 2_500);
+
+    // 2. Sentinel install/uninstall toggle via `W` in Tools & Command Palette
+    let enter_effects = state.apply_action(Action::SelectTab(TabId::Tools));
+    state.tools_subview = ToolsSubView::Apps;
+    for eff in enter_effects {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    let was_installed = state.sentinel_status.as_ref().unwrap().service_installed;
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('W'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::ToggleSentinelService
+    );
+    state.dismiss_toasts();
+    let eff_toggle = state.apply_action(Action::ToggleSentinelService);
+    assert!(eff_toggle.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::InstallSentinelService)
+            | TuiEffect::DispatchCore(CoreCommand::UninstallSentinelService)
+    )));
+    for eff in eff_toggle {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert_ne!(
+        state.sentinel_status.as_ref().unwrap().service_installed,
+        was_installed
+    );
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.message.contains("Read-only detector: never auto-deletes"))
+    );
+
+    // 3. Help scroll and Inspector scroll clamp against rendered max_scroll
+    state.apply_action(Action::ToggleHelp);
+    draw_to_string(&mut state, 80, 24);
+    let max_help = state.help_max_scroll.expect("help_max_scroll recorded");
+    for _ in 0..100 {
+        state.apply_action(Action::MoveDown);
+    }
+    assert_eq!(state.help_scroll, max_help);
+    state.apply_action(Action::MoveUp);
+    assert_eq!(state.help_scroll, max_help.saturating_sub(1));
+    state.apply_action(Action::ToggleHelp);
+
+    state.apply_action(Action::SelectTab(TabId::Logs));
+    state.diagnostic_logs = vec![broomie_core::DiagnosticEntry {
+        id: 1,
+        timestamp: Utc::now(),
+        level: DiagnosticLevel::Info,
+        source: "clamp".to_string(),
+        message: "scroll clamp test".to_string(),
+        detail: Some(
+            (1..=30)
+                .map(|i| format!("line-{i:02}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    }];
+    state.apply_action(Action::ToggleFocusPane);
+    draw_to_string(&mut state, 120, 24);
+    let max_insp = state
+        .inspector_max_scroll
+        .expect("inspector_max_scroll recorded");
+    assert!(max_insp > 0);
+    for _ in 0..100 {
+        state.apply_action(Action::MoveDown);
+    }
+    assert_eq!(state.inspector_scroll, max_insp);
+    state.apply_action(Action::MoveUp);
+    assert_eq!(state.inspector_scroll, max_insp.saturating_sub(1));
 }

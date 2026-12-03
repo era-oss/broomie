@@ -5,7 +5,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
 use crate::app::{AppState, ConfirmAction, TabId};
-use crate::components::widgets::{format_bytes, format_elevation_tool_label, glyphs};
+use crate::components::widgets::{
+    format_bytes, format_elevation_tool_label, glyphs, wrapped_line_count,
+};
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
 
@@ -419,9 +421,15 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         ))
     } else if modal.entering_password {
         Line::from(vec![
-            Span::styled(" [Enter] Unlock ", palette.pill_success_style()),
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.pill_unlock")),
+                palette.pill_success_style(),
+            ),
             Span::raw(" "),
-            Span::styled(" [Tab] Options ", palette.pill_secondary_style()),
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.pill_options")),
+                palette.pill_secondary_style(),
+            ),
             Span::raw(" "),
             Span::styled(
                 tr(state.language, "modal.elevate_password_hint"),
@@ -430,21 +438,42 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         ])
     } else if modal.password_supported {
         Line::from(vec![
-            Span::styled(" [e] Elevate & Run ", palette.pill_accent_style()),
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.pill_elevate_run")),
+                palette.pill_accent_style(),
+            ),
             Span::raw(" "),
-            Span::styled(" [y] Copy Command ", palette.pill_secondary_style()),
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.pill_copy_cmd")),
+                palette.pill_secondary_style(),
+            ),
             Span::raw(" "),
-            Span::styled(" [p/Tab] Password ", palette.pill_success_style()),
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.pill_password")),
+                palette.pill_success_style(),
+            ),
             Span::raw(" "),
-            Span::styled(" [Esc] Close ", palette.muted_style()),
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.pill_close")),
+                palette.muted_style(),
+            ),
         ])
     } else {
         Line::from(vec![
-            Span::styled(" [e] Elevate & Run ", palette.pill_accent_style()),
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.pill_elevate_run")),
+                palette.pill_accent_style(),
+            ),
             Span::raw(" "),
-            Span::styled(" [y] Copy Command ", palette.pill_secondary_style()),
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.pill_copy_cmd")),
+                palette.pill_secondary_style(),
+            ),
             Span::raw(" "),
-            Span::styled(" [Esc] Close ", palette.muted_style()),
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.pill_close")),
+                palette.muted_style(),
+            ),
         ])
     };
     frame.render_widget(
@@ -538,7 +567,7 @@ fn render_command_palette(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     frame.render_widget(footer, chunks[2]);
 }
 
-fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
     apply_backdrop_scrim(frame, area, &palette);
 
@@ -607,11 +636,16 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         Line::from(tr(state.language, "help.ops_mouse")),
     ];
 
+    let inner_w = popup.width.saturating_sub(2);
     let inner_h = popup.height.saturating_sub(2);
     let body_h = inner_h.saturating_sub(1) as usize;
-    let total_lines = help_lines.len();
-    let max_scroll = total_lines.saturating_sub(body_h.max(1));
-    let scroll = (state.help_scroll as usize).min(max_scroll);
+    let total_lines = wrapped_line_count(&help_lines, inner_w);
+    let max_scroll = total_lines
+        .saturating_sub(body_h.max(1))
+        .min(u16::MAX as usize) as u16;
+    state.help_max_scroll = Some(max_scroll);
+    state.help_scroll = state.help_scroll.min(max_scroll);
+    let scroll = state.help_scroll as usize;
     let start_line = scroll.saturating_add(1).min(total_lines.max(1));
     let end_line = scroll.saturating_add(body_h.max(1)).min(total_lines);
 
@@ -640,7 +674,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .split(inner);
 
     let body = Paragraph::new(help_lines)
-        .scroll((scroll as u16, 0))
+        .scroll((state.help_scroll, 0))
         .wrap(Wrap { trim: false })
         .style(palette.elevated_surface_style());
     frame.render_widget(body, chunks[0]);

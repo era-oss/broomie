@@ -27,9 +27,10 @@ use broomie_monitor::{
     BatteryHealth, ClassifierThresholds, DiskSmartHealth, DiskStats, HardwareHealthSnapshot,
     IoTracker, JunkReport, OsTimerCommandRunner, ProcessSocketSummary, ReapAction, ReapReport,
     ResourceMonitor, ResourceSnapshot, SentinelStatus, SystemHealthScore, TimerStatus,
-    TopProcessEntry, build_junk_report, capture_hot_dir_snapshots, install_radar_timer,
-    install_sentinel_service, sample_hardware_health, sample_process_network_connections,
-    scan_agent_tree, sentinel_service_status, uninstall_radar_timer, uninstall_sentinel_service,
+    TopProcessEntry, build_junk_report, capture_hot_dir_snapshots,
+    compute_health_score_with_hardware, install_radar_timer, install_sentinel_service,
+    sample_hardware_health, sample_process_network_connections, scan_agent_tree,
+    sentinel_service_status, uninstall_radar_timer, uninstall_sentinel_service,
 };
 use broomie_platform::{
     DevToolchain, ElevationCredential, ElevationExecOutcome, ElevationPlan, ElevationRunner,
@@ -56,7 +57,7 @@ use crate::media_cache::StorageMediaHashCache;
 use crate::optimizer::{
     OptimizationAction, OptimizationApplyResult, OptimizationCategory, OptimizationOutcome,
     OptimizationRecommendation, OptimizationRegistry, OptimizationReport, OptimizationRisk,
-    OptimizationSeverity, OptimizationSummary, OptimizeContext,
+    OptimizationSeverity, OptimizationSummary, OptimizeContext, verify_sqlite_vacuum_safe_at_apply,
 };
 use crate::safety::{
     DEFAULT_CLI_TIMEOUT, ELEVATION_TIMEOUT, ELEVATION_VALIDATE_TIMEOUT, SafetyGuard,
@@ -99,6 +100,12 @@ impl RealCoreBackend {
     /// or writes to `telemetry.db` or records process write samples.
     pub fn new_read_only() -> Result<Self, BroomieError> {
         let paths = StandardPaths::resolve()?;
+        Self::new_read_only_with_paths(paths)
+    }
+
+    /// Initializes a strict read-only [`RealCoreBackend`] using explicit [`StandardPaths`]
+    /// (never creates or writes to `telemetry.db` or records process write samples).
+    pub fn new_read_only_with_paths(paths: StandardPaths) -> Result<Self, BroomieError> {
         let profile = PlatformProfile::detect();
         let config = BroomieConfig::load_or_default(&paths)?;
         let storage = StorageDb::open_read_only(&paths.broomie_telemetry_db())?;
@@ -346,9 +353,18 @@ impl RealCoreBackend {
     }
 
     async fn sample_health_and_anomalies(&self) -> (Option<SystemHealthScore>, usize) {
-        let agent_anomalies = self.count_agent_anomalies().await;
-        let health = match self.sample_resources_snapshot().await {
-            Ok(snap) => Some(snap.health_score(agent_anomalies)),
+        let (agent_anomalies, hw_res, snap_res) = tokio::join!(
+            self.count_agent_anomalies(),
+            tokio::task::spawn_blocking(sample_hardware_health),
+            self.sample_resources_snapshot(),
+        );
+        let hw = hw_res.ok();
+        let health = match snap_res {
+            Ok(snap) => Some(compute_health_score_with_hardware(
+                &snap,
+                agent_anomalies,
+                hw.as_ref(),
+            )),
             Err(err) => {
                 tracing::debug!(%err, "resource monitor unavailable while sampling health score");
                 None
@@ -485,6 +501,9 @@ impl CoreBackend for RealCoreBackend {
                 mode,
                 allow_active,
             } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
                 let summary = self
                     .run_clean_with_progress(items, mode, allow_active, &events, &cancel)
                     .await?;
@@ -551,6 +570,9 @@ impl CoreBackend for RealCoreBackend {
                 outcome,
                 error,
             } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
                 if let Some(db) = self.storage.clone() {
                     tokio::task::spawn_blocking(move || -> Result<(), BroomieError> {
                         let record = AuditRecord {
@@ -602,6 +624,9 @@ impl CoreBackend for RealCoreBackend {
             }
 
             CoreCommand::ReapAgents { action, dry_run } => {
+                if self.read_only && !dry_run {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
                 let cfg = self.read_config();
                 let paths = self.paths.clone();
                 let inspector = self.inspector.clone();
@@ -825,6 +850,9 @@ impl CoreBackend for RealCoreBackend {
             }
 
             CoreCommand::TakeJunkSnapshot => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
                 let paths = self.paths.clone();
                 let profile = self.profile.clone();
                 let storage = self.storage.clone();
@@ -867,6 +895,9 @@ impl CoreBackend for RealCoreBackend {
             }
 
             CoreCommand::InstallRadarTimer { interval_minutes } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
                 let profile = self.profile.clone();
                 let paths = self.paths.clone();
                 let status =
@@ -888,6 +919,9 @@ impl CoreBackend for RealCoreBackend {
             }
 
             CoreCommand::UninstallRadarTimer => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
                 let profile = self.profile.clone();
                 let paths = self.paths.clone();
                 let status =
@@ -976,6 +1010,9 @@ impl CoreBackend for RealCoreBackend {
             }
 
             CoreCommand::SetStartupEnabled { entry, enabled } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
                 let entry_id = entry.id.clone();
                 tokio::task::spawn_blocking(move || -> Result<(), BroomieError> {
                     set_startup_enabled(&entry, enabled)?;
@@ -1037,6 +1074,9 @@ impl CoreBackend for RealCoreBackend {
                 mode,
                 keep_data,
             } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
                 let profile = self.profile.clone();
                 let paths = self.paths.clone();
                 let guard = self.guard.clone();
@@ -1307,6 +1347,8 @@ impl CoreBackend for RealCoreBackend {
                 let profile = self.profile.clone();
                 let storage = self.storage.clone();
                 let elevation_runner = self.elevation_runner.clone();
+                let inspector = self.inspector.clone();
+                let guard = self.guard.clone();
                 let cancel_bg = cancel.clone();
 
                 let res = tokio::task::spawn_blocking(
@@ -1317,6 +1359,8 @@ impl CoreBackend for RealCoreBackend {
                             &credential,
                             profile.privilege,
                             elevation_runner.as_ref(),
+                            inspector.as_ref(),
+                            &guard,
                             storage.as_deref(),
                             &cancel_bg,
                         )
@@ -1472,6 +1516,12 @@ impl CoreBackend for RealCoreBackend {
                         ))
                     })?;
 
+                if !hygiene_profile.enabled && !dry_run {
+                    return Err(BroomieError::Other(format!(
+                        "hygiene profile `{profile_name}` is disabled; enable it in config (`enabled = true`) or pass `dry_run = true` to simulate"
+                    )));
+                }
+
                 let scan_home_projects = hygiene_profile
                     .categories
                     .contains(&CleanerCategory::DevProject);
@@ -1515,6 +1565,9 @@ impl CoreBackend for RealCoreBackend {
             }
 
             CoreCommand::SaveConfig(new_cfg) => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
                 let _save_guard = self.config_save_lock.lock().await;
                 let paths = self.paths.clone();
                 let cfg_to_save = new_cfg.clone();
@@ -3633,6 +3686,11 @@ impl CoreBackend for MockCoreBackend {
                             "hygiene profile `{profile_name}` not found"
                         ))
                     })?;
+                if !hygiene_profile.enabled && !dry_run {
+                    return Err(BroomieError::Other(format!(
+                        "hygiene profile `{profile_name}` is disabled; enable it in config (`enabled = true`) or pass `dry_run = true` to simulate"
+                    )));
+                }
                 let selected = select_hygiene_items(&self.items, &hygiene_profile);
                 let mode = if dry_run || hygiene_profile.dry_run_only {
                     DeletionMode::DryRun
@@ -3720,12 +3778,15 @@ fn record_real_optimization_audit(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_optimization_command(
     recommendation: &OptimizationRecommendation,
     dry_run: bool,
     credential: &ElevationCredential,
     privilege: PrivilegeLevel,
     elevation_runner: &dyn ElevationRunner,
+    inspector: &dyn ProcessInspector,
+    guard: &SafetyGuard,
     storage: Option<&StorageDb>,
     cancel: &CancellationToken,
 ) -> Result<OptimizationApplyResult, BroomieError> {
@@ -3784,6 +3845,29 @@ fn execute_optimization_command(
             title: recommendation.title.clone(),
             outcome: OptimizationOutcome::Failed,
             detail: msg,
+            dry_run: false,
+        });
+    }
+
+    if (recommendation.id == "opt.macos.sqlite_vacuum"
+        || recommendation.id.starts_with("opt.macos.sqlite_vacuum:"))
+        && program == "sqlite3"
+        && let Some(db_arg) = args.first()
+        && let Err(reason) = verify_sqlite_vacuum_safe_at_apply(Path::new(db_arg), inspector, guard)
+    {
+        record_real_optimization_audit(
+            storage,
+            &recommendation.id,
+            &cmd_display,
+            recommendation.risk,
+            "Skipped",
+            Some(reason.clone()),
+        )?;
+        return Ok(OptimizationApplyResult {
+            id: recommendation.id.clone(),
+            title: recommendation.title.clone(),
+            outcome: OptimizationOutcome::Skipped,
+            detail: reason,
             dry_run: false,
         });
     }

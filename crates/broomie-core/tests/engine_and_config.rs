@@ -747,6 +747,235 @@ async fn read_only_backend_and_extreme_since_hours_are_safe() {
 }
 
 #[tokio::test]
+async fn read_only_backend_fails_closed_for_all_mutating_commands_with_zero_side_effects() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("ro_home");
+    std::fs::create_dir_all(&home).expect("mkdir ro_home");
+    let target_file = tmp.path().join("do_not_delete.txt");
+    std::fs::write(&target_file, b"important").expect("write target");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let ro =
+        RealCoreBackend::new_read_only_with_paths(paths.clone()).expect("new_read_only_with_paths");
+
+    let sample_item = broomie_core::cleaners::CleanItem {
+        id: "ro.test.item".to_string(),
+        cleaner_id: "test".to_string(),
+        label: "Test Item".to_string(),
+        path: target_file.clone(),
+        allowed_root: Some(tmp.path().to_path_buf()),
+        size_bytes: 9,
+        file_count: 1,
+        category: broomie_core::cleaners::CleanerCategory::System,
+        risk: broomie_core::cleaners::RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: true,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+
+    let startup_entry = broomie_core::analyzer::StartupEntry {
+        id: "ro.startup".to_string(),
+        name: "ro-startup".to_string(),
+        command: "/bin/true".to_string(),
+        enabled: true,
+        backend: broomie_core::analyzer::StartupBackend::SystemdUser,
+        source_path: Some(home.join(".config/systemd/user/ro.service")),
+    };
+
+    let opt_rec = broomie_core::OptimizationRecommendation {
+        id: "opt.test.ro".to_string(),
+        title: "Test".to_string(),
+        category: broomie_core::OptimizationCategory::System,
+        severity: broomie_core::OptimizationSeverity::Info,
+        risk: broomie_core::OptimizationRisk::Safe,
+        summary: broomie_core::OptimizationSummary {
+            root_cause: "test".to_string(),
+            evidence: vec!["test".to_string()],
+            why_it_matters: "test".to_string(),
+            expected_outcome: "test".to_string(),
+            rollback_note: None,
+        },
+        action: broomie_core::OptimizationAction::Command {
+            program: "true".to_string(),
+            args: Vec::new(),
+            requires_elevation: None,
+        },
+        reversible: true,
+    };
+
+    let mutating_cmds: Vec<(&str, CoreCommand)> = vec![
+        (
+            "CleanItems",
+            CoreCommand::CleanItems {
+                items: vec![sample_item.clone()],
+                mode: DeletionMode::Permanent,
+                allow_active: true,
+            },
+        ),
+        (
+            "CleanItemsElevated",
+            CoreCommand::CleanItemsElevated {
+                items: vec![sample_item.clone()],
+                mode: DeletionMode::Permanent,
+                allow_active: true,
+                credential: ElevationCredential::NativePrompt,
+            },
+        ),
+        (
+            "RecordElevatedAudit",
+            CoreCommand::RecordElevatedAudit {
+                item: sample_item.clone(),
+                outcome: "Deleted".to_string(),
+                error: None,
+            },
+        ),
+        (
+            "ReapAgents(!dry_run)",
+            CoreCommand::ReapAgents {
+                action: broomie_core::monitor::ReapAction::GracefulKill { pid: 999_999 },
+                dry_run: false,
+            },
+        ),
+        (
+            "InstallSentinelService",
+            CoreCommand::InstallSentinelService,
+        ),
+        (
+            "UninstallSentinelService",
+            CoreCommand::UninstallSentinelService,
+        ),
+        ("TakeJunkSnapshot", CoreCommand::TakeJunkSnapshot),
+        (
+            "InstallRadarTimer",
+            CoreCommand::InstallRadarTimer {
+                interval_minutes: 60,
+            },
+        ),
+        ("UninstallRadarTimer", CoreCommand::UninstallRadarTimer),
+        (
+            "SetStartupEnabled",
+            CoreCommand::SetStartupEnabled {
+                entry: startup_entry,
+                enabled: false,
+            },
+        ),
+        (
+            "UninstallApp",
+            CoreCommand::UninstallApp {
+                app_identifier: "nonexistent-app".to_string(),
+                remnants_only: true,
+                mode: DeletionMode::Permanent,
+                keep_data: false,
+            },
+        ),
+        (
+            "ApplyOptimization",
+            CoreCommand::ApplyOptimization {
+                recommendation: opt_rec,
+                dry_run: false,
+                credential: ElevationCredential::NativePrompt,
+            },
+        ),
+        (
+            "ApplySmartCareSafe",
+            CoreCommand::ApplySmartCareSafe {
+                items: vec![sample_item],
+                dry_run: false,
+            },
+        ),
+        (
+            "RunHygieneProfile",
+            CoreCommand::RunHygieneProfile {
+                profile_name: "daily-safe".to_string(),
+                dry_run: false,
+            },
+        ),
+        (
+            "SaveConfig",
+            CoreCommand::SaveConfig(BroomieConfig::default()),
+        ),
+    ];
+
+    for (label, cmd) in mutating_cmds {
+        let (tx, _rx) = mpsc::channel(8);
+        let err = ro
+            .execute(cmd, tx, CancellationToken::new())
+            .await
+            .expect_err(&format!("expected {label} to fail closed on read-only"));
+        assert!(
+            err.to_string().contains("read-only"),
+            "expected read-only error for {label}, got: {err}"
+        );
+    }
+
+    // ReapAgents with dry_run: true MUST still work in read-only mode!
+    let reap_dry = dispatch(
+        &ro,
+        CoreCommand::ReapAgents {
+            action: broomie_core::monitor::ReapAction::GracefulKill { pid: 999_999 },
+            dry_run: true,
+        },
+    )
+    .await;
+    assert!(matches!(reap_dry.as_slice(), [CoreEvent::AgentsReaped(_)]));
+
+    // Target file untouched and zero files/dirs created in home.
+    assert!(target_file.exists());
+    assert!(!paths.broomie_telemetry_db().exists());
+    assert!(!paths.broomie_config_path().exists());
+    let home_entries: Vec<_> = std::fs::read_dir(&home)
+        .expect("read ro_home")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect ro_home");
+    assert!(
+        home_entries.is_empty(),
+        "read-only backend created unexpected entries in home: {home_entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn hygiene_profile_refuses_non_dry_run_when_disabled() {
+    let mock = MockCoreBackend::new();
+    let (tx, _rx) = mpsc::channel(8);
+    let err = mock
+        .execute(
+            CoreCommand::RunHygieneProfile {
+                profile_name: "daily-safe".to_string(),
+                dry_run: false,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("disabled hygiene profile must refuse non-dry-run");
+    assert!(err.to_string().contains("disabled"));
+
+    // Enabling the profile allows non-dry-run execution.
+    let mut cfg = mock.config();
+    cfg.hygiene_profiles
+        .iter_mut()
+        .find(|p| p.name == "daily-safe")
+        .expect("daily-safe")
+        .enabled = true;
+    let _ = dispatch(&mock, CoreCommand::SaveConfig(cfg)).await;
+    let evs = dispatch(
+        &mock,
+        CoreCommand::RunHygieneProfile {
+            profile_name: "daily-safe".to_string(),
+            dry_run: false,
+        },
+    )
+    .await;
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        CoreEvent::HygieneProfileCompleted { profile_name, .. } if profile_name == "daily-safe"
+    )));
+}
+
+#[tokio::test]
 async fn core_command_clean_items_elevated_skips_credential_in_json_and_mock_backend() {
     let secret = "top-secret-sudo-pass-42";
     let mock = MockCoreBackend::new()
@@ -1154,12 +1383,19 @@ async fn hidden_space_insights_and_uninstaller_edr_guard_and_config_refs() {
         elevation_tools: Vec::new(),
     };
     let db = StorageDb::open_in_memory().expect("in-memory db");
+    let ro_backend = RealCoreBackend::with_context(
+        profile.clone(),
+        paths.clone(),
+        BroomieConfig::default(),
+        None,
+    )
+    .expect("ro backend")
+    .with_read_only(true);
     let backend = RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), Some(db))
-        .expect("backend")
-        .with_read_only(true);
+        .expect("backend");
 
     // 1. ListHiddenSpaceInsights is strictly read-only and returns real insights on disk.
-    let insight_evs = dispatch(&backend, CoreCommand::ListHiddenSpaceInsights).await;
+    let insight_evs = dispatch(&ro_backend, CoreCommand::ListHiddenSpaceInsights).await;
     let insights = match insight_evs.as_slice() {
         [CoreEvent::HiddenSpaceInsightsReady(list)] => list,
         other => panic!("unexpected hidden space events: {other:?}"),

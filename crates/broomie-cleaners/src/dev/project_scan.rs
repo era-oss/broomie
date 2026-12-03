@@ -13,6 +13,7 @@ use rayon::prelude::*;
 use tokio_util::sync::CancellationToken;
 
 use crate::dev::go::has_go_cache_readme_signature;
+use crate::dev::rust::{DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS, cargo_sweep_items_for_target};
 use crate::error::CleanerError;
 use crate::fs_util::{
     is_excluded, is_protected_cleaner_target, list_processes_blocking_safe, make_item_id,
@@ -128,6 +129,12 @@ const BUILD_PROCESS_NAMES: &[&str] = &[
     "swift",
     "godot",
     "godot4",
+    "unity",
+    "unityeditor",
+    "unrealeditor",
+    "ue4editor",
+    "ue5editor",
+    "unrealbuildtool",
 ];
 
 #[derive(Debug, Clone)]
@@ -137,6 +144,7 @@ struct DetectedArtifact {
     label: String,
     risk: RiskLevel,
     manifest_paths: Vec<PathBuf>,
+    is_rust_target: bool,
 }
 
 /// Single-pass parallel `$HOME` project artifact scanner (`jwalk` + `rayon`).
@@ -238,7 +246,7 @@ impl CleanerModule for HomeProjectScanner {
             let found_bytes_counter = Arc::new(AtomicU64::new(0));
             let now = Utc::now();
 
-            let results: Vec<Result<Option<CleanItem>, CleanerError>> = artifacts
+            let results: Vec<Result<Vec<CleanItem>, CleanerError>> = artifacts
                 .into_par_iter()
                 .map(|art| {
                     if cancel_bg.is_cancelled() {
@@ -246,7 +254,7 @@ impl CleanerModule for HomeProjectScanner {
                     }
                     let (size_bytes, file_count) = measure_path(&art.artifact_path, &cancel_bg)?;
                     if size_bytes == 0 && file_count == 0 {
-                        return Ok(None);
+                        return Ok(Vec::new());
                     }
 
                     let total_files = scanned_files_counter
@@ -326,12 +334,12 @@ impl CleanerModule for HomeProjectScanner {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "artifact".to_string());
 
-                    Ok(Some(CleanItem {
+                    let mut emitted = vec![CleanItem {
                         id: make_item_id("dev.projects", &art.artifact_path.to_string_lossy()),
                         cleaner_id: "dev.projects".to_string(),
                         label: format!("{project_name}/{artifact_name} ({})", art.label),
                         path: art.artifact_path,
-                        allowed_root: Some(art.project_dir),
+                        allowed_root: Some(art.project_dir.clone()),
                         size_bytes,
                         file_count,
                         category: CleanerCategory::DevProject,
@@ -339,18 +347,47 @@ impl CleanerModule for HomeProjectScanner {
                         method: CleanMethod::FileDelete,
                         selected_by_default,
                         requires_elevation: None,
-                        active_pids,
+                        active_pids: active_pids.clone(),
                         activity: Some(activity),
                         notes,
-                    }))
+                    }];
+
+                    if art.is_rust_target {
+                        for mut sweep_item in cargo_sweep_items_for_target(
+                            &art.project_dir,
+                            DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS,
+                        ) {
+                            if is_excluded(&sweep_item.path, &excludes)
+                                || is_protected_cleaner_target(&sweep_item.path)
+                            {
+                                continue;
+                            }
+                            if !active_pids.is_empty() {
+                                sweep_item.active_pids = active_pids.clone();
+                                sweep_item.selected_by_default = false;
+                                sweep_item.activity = Some(ProjectActivityStatus::Active {
+                                    pids: active_pids.clone(),
+                                });
+                                let guard = format!(
+                                    "Active build process detected (PIDs: {:?})",
+                                    active_pids
+                                );
+                                sweep_item.notes = Some(match sweep_item.notes {
+                                    Some(existing) => format!("{existing}; {guard}"),
+                                    None => guard,
+                                });
+                            }
+                            emitted.push(sweep_item);
+                        }
+                    }
+
+                    Ok(emitted)
                 })
                 .collect();
 
             let mut items = Vec::new();
             for res in results {
-                if let Some(item) = res? {
-                    items.push(item);
-                }
+                items.extend(res?);
             }
 
             items.sort_by(|a, b| a.path.cmp(&b.path));
@@ -510,6 +547,7 @@ fn collect_project_artifacts(
                         label: "Standard Cache Directory (CACHEDIR.TAG)".to_string(),
                         risk: RiskLevel::Safe,
                         manifest_paths: manifests,
+                        is_rust_target: false,
                     });
                 }
                 for child in children.iter_mut().flatten() {
@@ -541,9 +579,11 @@ fn collect_project_artifacts(
                 let mut artifact_risk = RiskLevel::Moderate;
                 let mut artifact_path_override: Option<PathBuf> = None;
                 let mut artifact_project_dir = dir_path.to_path_buf();
+                let mut is_rust_target = false;
 
                 if has_cargo && name == "target" {
                     artifact_label = Some("Rust target");
+                    is_rust_target = true;
                 } else if has_node
                     && matches!(
                         name.as_str(),
@@ -605,6 +645,12 @@ fn collect_project_artifacts(
                 } else if has_cmake && name == "CMakeFiles" {
                     artifact_label = Some("CMake build cache");
                     artifact_risk = RiskLevel::Safe;
+                } else if std::fs::symlink_metadata(child_path.join("CMakeLists.txt")).is_err()
+                    && is_real_file(&child_path.join("CMakeCache.txt"))
+                    && is_real_dir(&child_path.join("CMakeFiles"))
+                {
+                    artifact_label = Some("CMake build output");
+                    artifact_risk = RiskLevel::Moderate;
                 } else if (name == ".gocache" || name == "gocache")
                     && has_go_cache_readme_signature(&child_path)
                 {
@@ -653,6 +699,7 @@ fn collect_project_artifacts(
                         label: label.to_string(),
                         risk: artifact_risk,
                         manifest_paths: manifests.clone(),
+                        is_rust_target,
                     });
                     // Skip recursion inside matched artifact directories.
                     child.read_children = None;
@@ -684,6 +731,16 @@ fn collect_project_artifacts(
     let mut seen = HashSet::new();
     out.retain(|a| seen.insert(a.artifact_path.clone()));
     Ok(out)
+}
+
+fn is_real_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
 }
 
 fn should_prune_dir(path: &Path, name: &str) -> bool {

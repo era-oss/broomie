@@ -8,7 +8,8 @@ use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wr
 use crate::app::{AppState, FocusPane};
 use crate::components::widgets::{
     checkbox_span_with, format_bytes, format_category_label, format_elevation_tool_label,
-    format_method_label, fractional_bar, glyphs, render_inline_search_bar, risk_badge,
+    format_method_label, fractional_bar, glyphs, render_inline_search_bar,
+    render_scrollable_paragraph, risk_badge,
 };
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
@@ -261,7 +262,7 @@ fn build_cleaner_row(
 fn render_inspector_pane(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &AppState,
+    state: &mut AppState,
     compact_fullscreen: bool,
 ) {
     let palette = state.palette();
@@ -401,12 +402,14 @@ fn render_inspector_pane(
         ]));
     }
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((state.inspector_scroll, 0))
-            .wrap(Wrap { trim: false }),
+    let max_scroll = render_scrollable_paragraph(
+        frame,
         preview_inner,
+        lines,
+        &mut state.inspector_scroll,
+        None,
     );
+    state.inspector_max_scroll = Some(max_scroll);
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

@@ -4,6 +4,10 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use broomie_cleaners::dev::AiDevCleaner;
+use broomie_cleaners::dev::docker::{
+    DOCKER_BUILDX_INACTIVE_ID, build_inactive_buildx_item, parse_inactive_buildx_builders,
+};
+use broomie_cleaners::system::macos::should_skip_macos_library_cache;
 use broomie_cleaners::{
     CleanMethod, CleanerCategory, CleanerModule, CleanerRegistry, DEFAULT_MIN_ATTACHMENT_AGE_DAYS,
     DEFAULT_MIN_ATTACHMENT_BYTES, HomeProjectScanner, MailAttachmentsCleaner,
@@ -130,6 +134,9 @@ async fn ai_dev_cleaner_separates_caution_weights_from_safe_temp_caches_and_guar
     let paths = StandardPaths::for_home(root.to_path_buf());
 
     // Model weights -> ALWAYS RiskLevel::Caution + selected_by_default == false
+    let hf_hub_models =
+        root.join(".cache/huggingface/hub/models--foo/snapshots/1/model.safetensors");
+    let hf_transformers = root.join(".cache/huggingface/transformers/tokenizer.bin");
     let lmstudio_models = root.join(".lmstudio/models/qwen2.5/model.gguf");
     let lmstudio_cache_models = root.join(".cache/lm-studio/models/llama3/weights.gguf");
     let gpt4all_models = root.join(".local/share/nomic.ai/GPT4All/mistral.gguf");
@@ -145,6 +152,8 @@ async fn ai_dev_cleaner_separates_caution_weights_from_safe_temp_caches_and_guar
     let comfy_temp = root.join("ComfyUI/temp/preview.png");
 
     for p in [
+        &hf_hub_models,
+        &hf_transformers,
         &lmstudio_models,
         &lmstudio_cache_models,
         &gpt4all_models,
@@ -181,6 +190,8 @@ async fn ai_dev_cleaner_separates_caution_weights_from_safe_temp_caches_and_guar
 
     // Check Caution model weights
     for weight_dir in [
+        root.join(".cache/huggingface/hub"),
+        root.join(".cache/huggingface/transformers"),
         root.join(".lmstudio/models"),
         root.join(".cache/lm-studio/models"),
         root.join(".local/share/nomic.ai/GPT4All"),
@@ -315,12 +326,37 @@ async fn home_project_scanner_detects_kondo_polyglot_game_engines_and_caution_ve
     set_age_days(&swift.join("Package.swift"), 45);
     set_age_days(&swift.join(".build/debug/App.swiftmodule"), 45);
 
-    // CMake
+    // CMake (in-source)
     let cmake = root.join("code/cmake-app");
     write_bytes(&cmake.join("CMakeLists.txt"), b"project(app)");
     write_bytes(&cmake.join("CMakeFiles/app.dir/main.o"), b"obj");
     set_age_days(&cmake.join("CMakeLists.txt"), 45);
     set_age_days(&cmake.join("CMakeFiles/app.dir/main.o"), 45);
+
+    // CMake (out-of-source build/ containing CMakeCache.txt + CMakeFiles/)
+    let cmake_oos = root.join("code/cmake-oos-app");
+    write_bytes(&cmake_oos.join("CMakeLists.txt"), b"project(oos)");
+    write_bytes(
+        &cmake_oos.join("build/CMakeCache.txt"),
+        b"CMAKE_BUILD_TYPE:STRING=Release",
+    );
+    write_bytes(&cmake_oos.join("build/CMakeFiles/oos.dir/main.o"), b"obj");
+    write_bytes(&cmake_oos.join("subproj/CMakeLists.txt"), b"project(sub)");
+    write_bytes(&cmake_oos.join("subproj/CMakeCache.txt"), b"in-source");
+    write_bytes(&cmake_oos.join("subproj/CMakeFiles/sub.dir/s.o"), b"obj");
+    set_old_dir_tree(&cmake_oos);
+
+    // Rust project with stale (>30d) incremental artifacts -> surfaces both target/ and dev.rust.sweep
+    let rust_sweep = root.join("code/rust-sweep-app");
+    write_bytes(
+        &rust_sweep.join("Cargo.toml"),
+        b"[package]\nname=\"sweep\"\n",
+    );
+    let sweep_old_dep = rust_sweep.join("target/debug/deps/libold_dep-111.rlib");
+    let sweep_fresh_dep = rust_sweep.join("target/debug/deps/libnew_dep-222.rlib");
+    write_bytes(&sweep_old_dep, b"old-rlib");
+    write_bytes(&sweep_fresh_dep, b"new-rlib");
+    set_age_days(&sweep_old_dep, 45);
 
     // Python Virtualenvs (.venv and venv) -> RiskLevel::Caution, selected_by_default == false even when Stale!
     let py_dotvenv = root.join("code/py-dotvenv");
@@ -366,6 +402,9 @@ async fn home_project_scanner_detects_kondo_polyglot_game_engines_and_caution_ve
         (hs_cabal.join("dist-newstyle"), RiskLevel::Safe),
         (swift.join(".build"), RiskLevel::Safe),
         (cmake.join("CMakeFiles"), RiskLevel::Safe),
+        (cmake_oos.join("build"), RiskLevel::Moderate),
+        (cmake_oos.join("subproj/CMakeFiles"), RiskLevel::Safe),
+        (rust_sweep.join("target"), RiskLevel::Moderate),
         (py_dotvenv.join(".venv"), RiskLevel::Caution),
         (py_venv.join("venv"), RiskLevel::Caution),
     ];
@@ -400,6 +439,24 @@ async fn home_project_scanner_detects_kondo_polyglot_game_engines_and_caution_ve
             .any(|i| i.path.starts_with(root.join("Library"))),
         "macOS ~/Library without ProjectSettings/ProjectVersion.txt must remain pruned"
     );
+    assert!(
+        !items
+            .iter()
+            .any(|i| i.path == cmake_oos.join("build/CMakeFiles")),
+        "out-of-source CMake build/ must not double-emit build/CMakeFiles"
+    );
+    assert!(
+        !items.iter().any(|i| i.path == cmake_oos.join("subproj")),
+        "in-source CMake subproj with CMakeLists.txt must never be emitted as build dir"
+    );
+    let sweep_item = items
+        .iter()
+        .find(|i| i.path == sweep_old_dep)
+        .expect("HomeProjectScanner should surface stale dev.rust.sweep candidate");
+    assert_eq!(sweep_item.cleaner_id, "dev.rust.sweep");
+    assert_eq!(sweep_item.risk, RiskLevel::Moderate);
+    assert!(!sweep_item.selected_by_default);
+    assert!(!items.iter().any(|i| i.path == sweep_fresh_dep));
 }
 
 #[test]
@@ -475,22 +532,40 @@ async fn mail_attachments_cleaner_surfaces_only_heavy_aged_non_db_files() {
     let root = tmp.path();
     let paths = StandardPaths::for_home(root.to_path_buf());
 
+    let apple_mail = root.join("Library/Mail Downloads");
+    let old_big_zip = apple_mail.join("presentation_backup.zip");
+    let recent_big_zip = apple_mail.join("recent_video.mp4");
+    let old_small_pdf = apple_mail.join("tiny_receipt.pdf");
+    let old_msf = apple_mail.join("INBOX.msf");
+    let old_sqlite = apple_mail.join("global-messages-db.sqlite");
+    let old_db = apple_mail.join("cache.db");
+    let old_inbox = apple_mail.join("INBOX");
+    let old_sent = apple_mail.join("Sent");
+    let old_drafts = apple_mail.join("Drafts");
+    let old_trash = apple_mail.join("Trash");
+    let extensionless_folder = apple_mail.join("Invoices");
+    let companion_msf_target = apple_mail.join("Archive.dat");
+    let companion_msf_index = apple_mail.join("Archive.dat.msf");
+    let mbox_header_file = apple_mail.join("ExportedMail.dat");
+
+    // Thunderbird ImapMail tree must NEVER be scanned or returned (custom folders or attachments).
     let tb_imap = root.join(".thunderbird/abcd.default/ImapMail/imap.example.com");
-    let old_big_zip = tb_imap.join("attachments/presentation_backup.zip");
-    let recent_big_zip = tb_imap.join("attachments/recent_video.mp4");
-    let old_small_pdf = tb_imap.join("attachments/tiny_receipt.pdf");
-    let old_msf = tb_imap.join("INBOX.msf");
-    let old_sqlite = tb_imap.join("global-messages-db.sqlite");
-    let old_db = tb_imap.join("cache.db");
-    let old_inbox = tb_imap.join("INBOX");
-    let old_sent = tb_imap.join("Sent");
-    let old_drafts = tb_imap.join("Drafts");
-    let old_trash = tb_imap.join("Trash");
+    let tb_custom_invoices = tb_imap.join("Invoices");
+    let tb_custom_invoices_msf = tb_imap.join("Invoices.msf");
+    let tb_attachment_zip = tb_imap.join("attachments/presentation_backup.zip");
 
     let big_payload = vec![b'x'; (DEFAULT_MIN_ATTACHMENT_BYTES + 1024) as usize];
+    let mut mbox_payload = b"From user@example.com Thu Jan 1 00:00:00 2026\n".to_vec();
+    mbox_payload.resize((DEFAULT_MIN_ATTACHMENT_BYTES + 1024) as usize, b'm');
+
     write_bytes(&old_big_zip, &big_payload);
     write_bytes(&recent_big_zip, &big_payload);
     write_bytes(&old_small_pdf, &[b'y'; 4096]);
+    write_bytes(&companion_msf_index, b"msf-index");
+    write_bytes(&tb_custom_invoices_msf, b"msf-index");
+    write_bytes(&mbox_header_file, &mbox_payload);
+    set_age_days(&mbox_header_file, 60);
+
     for forbidden in [
         &old_msf,
         &old_sqlite,
@@ -499,17 +574,23 @@ async fn mail_attachments_cleaner_surfaces_only_heavy_aged_non_db_files() {
         &old_sent,
         &old_drafts,
         &old_trash,
+        &extensionless_folder,
+        &companion_msf_target,
+        &tb_custom_invoices,
+        &tb_attachment_zip,
     ] {
         write_bytes(forbidden, &big_payload);
         set_age_days(forbidden, 60);
     }
+    write_bytes(&tb_custom_invoices, &mbox_payload);
+    set_age_days(&tb_custom_invoices, 60);
     set_age_days(&old_big_zip, 45);
     set_age_days(&old_small_pdf, 45);
     // recent_big_zip stays fresh (<30 days)
 
-    // Direct helper check
+    // Direct helper check: extensionless, companion .msf, and `From ` mbox files are all excluded.
     let found = scan_heavy_attachments_in(
-        &tb_imap,
+        &apple_mail,
         DEFAULT_MIN_ATTACHMENT_BYTES,
         DEFAULT_MIN_ATTACHMENT_AGE_DAYS,
         &CancellationToken::new(),
@@ -522,7 +603,19 @@ async fn mail_attachments_cleaner_surfaces_only_heavy_aged_non_db_files() {
     assert!(!found[0].selected_by_default);
     assert_eq!(found[0].method, CleanMethod::FileDelete);
 
-    // Registry integration check + Thunderbird process guard
+    // Direct helper check on ImapMail/server/Invoices and sibling .msf: NEVER returned.
+    let found_tb = scan_heavy_attachments_in(
+        &tb_imap,
+        DEFAULT_MIN_ATTACHMENT_BYTES,
+        DEFAULT_MIN_ATTACHMENT_AGE_DAYS,
+        &CancellationToken::new(),
+    );
+    assert!(
+        !found_tb.iter().any(|i| i.path == tb_custom_invoices),
+        "Thunderbird ImapMail custom folder `Invoices` must never be returned"
+    );
+
+    // Registry integration check: Thunderbird ImapMail is never scanned; Apple Mail is guarded.
     let registry = CleanerRegistry::with_builtins(&paths).expect("with_builtins");
     assert!(
         registry
@@ -531,9 +624,10 @@ async fn mail_attachments_cleaner_surfaces_only_heavy_aged_non_db_files() {
             .any(|m| m.meta().id == "system.mail_attachments")
     );
 
-    let profile = fake_profile(OsKind::Linux(LinuxDistro::Ubuntu));
-    let inspector =
-        MockProcessBackend::new(vec![make_proc(5150, "thunderbird", vec!["thunderbird"])], 1);
+    let profile = fake_profile(OsKind::MacOs {
+        version: "15.2".to_string(),
+    });
+    let inspector = MockProcessBackend::new(vec![make_proc(5150, "Mail", vec!["Mail"])], 1);
     let ctx = ScanContext {
         profile: &profile,
         paths: &paths,
@@ -560,6 +654,7 @@ async fn mail_attachments_cleaner_surfaces_only_heavy_aged_non_db_files() {
     assert_eq!(items[0].path, old_big_zip);
     assert_eq!(items[0].active_pids, vec![5150]);
     assert!(!items[0].selected_by_default);
+    assert!(!items.iter().any(|i| i.path.starts_with(&tb_imap)));
     assert!(MailAttachmentsCleaner.meta().id == "system.mail_attachments");
 }
 
@@ -647,4 +742,112 @@ fn wslconfig_parser_and_vm_disk_discovery_work_on_synthetic_tempdirs() {
         .find(|i| i.path == lima_diffdisk)
         .expect("lima");
     assert_eq!(lima.kind, VmDiskKind::LimaDisk);
+}
+
+#[test]
+fn parse_inactive_buildx_builders_filters_header_nodes_default_active_and_malformed() {
+    let sample = "\
+NAME/NODE           DRIVER/ENDPOINT                   STATUS    BUILDKIT   PLATFORMS
+passiontech         docker-container
+ \\_ passiontech0     \\_ unix:///var/run/docker.sock   inactive
+vibase              docker-container
+  vibase0             unix:///var/run/docker.sock     stopped
+testnovation        docker-container
+passiontech         docker-container
+mybuilder*          docker-container
+  mybuilder0          unix:///var/run/docker.sock     running   v0.17.3    linux/amd64
+default             docker
+  default             default                         running   v0.17.3    linux/amd64
+
+single_token_malformed
+bad;builder         docker-container
+../escape           docker-container
+-flag-injection     docker-container
+";
+
+    let parsed = parse_inactive_buildx_builders(sample);
+    assert_eq!(parsed, vec!["passiontech", "testnovation", "vibase"]);
+
+    let item = build_inactive_buildx_item(&parsed).expect("buildx item");
+    assert_eq!(item.id, DOCKER_BUILDX_INACTIVE_ID);
+    assert_eq!(item.cleaner_id, "dev.docker");
+    assert_eq!(item.risk, RiskLevel::Moderate);
+    assert!(!item.selected_by_default);
+    assert_eq!(
+        item.method,
+        CleanMethod::CliCommand {
+            program: "docker".to_string(),
+            args: vec![
+                "buildx".to_string(),
+                "rm".to_string(),
+                "-f".to_string(),
+                "passiontech".to_string(),
+                "testnovation".to_string(),
+                "vibase".to_string(),
+            ],
+        }
+    );
+    let notes = item.notes.as_deref().unwrap_or_default();
+    assert!(notes.contains("passiontech"));
+    assert!(notes.contains("testnovation"));
+    assert!(notes.contains("vibase"));
+    assert!(build_inactive_buildx_item(&[]).is_none());
+}
+
+#[tokio::test]
+async fn unity_and_unreal_build_processes_protect_game_project_artifacts() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let paths = StandardPaths::for_home(root.to_path_buf());
+
+    for (proj_name, proc_name) in [
+        ("unity-win", "Unity.exe"),
+        ("unity-ed", "UnityEditor"),
+        ("unreal-ed", "UnrealEditor"),
+        ("ue5-ed", "UE5Editor"),
+        ("ubt", "UnrealBuildTool"),
+    ] {
+        let proj = root.join(proj_name);
+        if proj_name.starts_with("unity") {
+            write_bytes(&proj.join("ProjectSettings/ProjectVersion.txt"), b"2022.3");
+            write_bytes(&proj.join("Library/ArtifactDB"), b"db");
+        } else {
+            write_bytes(&proj.join("Game.uproject"), b"{}");
+            write_bytes(&proj.join("Intermediate/Build/data.bin"), b"bin");
+        }
+        set_old_dir_tree(&proj);
+
+        let mut proc = make_proc(8800, proc_name, vec![proc_name]);
+        proc.cwd = Some(proj.clone());
+        let inspector = MockProcessBackend::new(vec![proc], 1);
+        let profile = fake_profile(OsKind::Linux(LinuxDistro::Ubuntu));
+        let ctx = ScanContext {
+            profile: &profile,
+            paths: &paths,
+            inspector: &inspector,
+            idle_days_threshold: 14,
+            excludes: &[],
+            whitelist_domains: &[],
+            scan_home_projects: true,
+            include_recent_projects: false,
+            progress_tx: None,
+        };
+        let items = HomeProjectScanner::with_root(&proj)
+            .scan(&ctx, &CancellationToken::new())
+            .await
+            .expect("scan");
+        assert_eq!(items.len(), 1, "expected 1 artifact for {proj_name}");
+        assert_eq!(items[0].active_pids, vec![8800]);
+        assert!(!items[0].selected_by_default);
+        assert!(matches!(
+            items[0].activity,
+            Some(ProjectActivityStatus::Active { .. })
+        ));
+    }
+}
+
+#[test]
+fn macos_skip_list_includes_llama_cpp_and_mlx() {
+    assert!(should_skip_macos_library_cache("llama.cpp"));
+    assert!(should_skip_macos_library_cache("mlx"));
 }

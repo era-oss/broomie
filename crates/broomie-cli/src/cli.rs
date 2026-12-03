@@ -41,7 +41,7 @@ pub enum Commands {
     Slim(SlimArgs),
     /// Analyze disk usage tree and find large/old files
     Analyze(AnalyzeArgs),
-    /// Find duplicate files (BLAKE3), empty directories, and broken symlinks
+    /// Find duplicate files (BLAKE3), media dupes (--media), broken files (--broken-files), bad extensions (--bad-extensions), empty dirs, and broken symlinks
     Dupes(DupesArgs),
     /// Launch the TUI directly on the live Resource Monitor tab
     Monitor,
@@ -59,7 +59,7 @@ pub enum Commands {
     Uninstall(UninstallArgs),
     /// Show live system health, resource telemetry, hardware status, and top networked processes
     Status(StatusArgs),
-    /// Check GitHub Releases for a newer version of broomie
+    /// Check GitHub Releases for a newer version of broomie or apply a verified update
     Update(UpdateArgs),
     /// Check installed package managers for outdated packages
     Outdated(OutdatedArgs),
@@ -269,6 +269,9 @@ pub struct SlimArgs {
     /// Simulate slimming and preview exact lipo/codesign commands without modifying bundles
     #[arg(long)]
     pub dry_run: bool,
+    /// Read the admin password from stdin (requires -y/--yes when --apply is used without --dry-run)
+    #[arg(long)]
+    pub password_stdin: bool,
     /// Skip interactive confirmation prompt when --apply is used
     #[arg(short = 'y', long)]
     pub yes: bool,
@@ -336,11 +339,11 @@ pub struct DupesArgs {
     /// Run perceptual image/audio/video media deduplication
     #[arg(long)]
     pub media: bool,
-    /// Maximum perceptual dHash Hamming distance when --media is set
-    #[arg(long, default_value_t = 6)]
-    pub max_distance: u32,
+    /// Maximum perceptual dHash Hamming distance when --media is set (default: 6)
+    #[arg(long, requires = "media")]
+    pub max_distance: Option<u32>,
     /// Also scan video files using external ffmpeg CLI in PATH when --media is set
-    #[arg(long)]
+    #[arg(long, requires = "media")]
     pub include_video: bool,
     /// Scan for structurally broken PNG, JPEG, ZIP, and PDF files
     #[arg(long)]
@@ -563,6 +566,12 @@ pub struct UpdateArgs {
     /// Check GitHub Releases without downloading or modifying binaries (default)
     #[arg(long)]
     pub check: bool,
+    /// Download, SHA-256 verify, extract, and atomically install the latest GitHub release
+    #[arg(long, conflicts_with = "check")]
+    pub apply: bool,
+    /// Skip interactive confirmation prompt when --apply is used
+    #[arg(short = 'y', long)]
+    pub yes: bool,
     /// GitHub repository slug (`owner/repo`) to check for releases
     #[arg(long, default_value = "oo00spy00oo/broomie")]
     pub repo: String,

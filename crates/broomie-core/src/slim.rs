@@ -10,10 +10,20 @@ use serde::{Deserialize, Serialize};
 pub const FAT_MAGIC: u32 = 0xCAFE_BABE;
 /// Mach-O universal ("fat") binary magic number (64-bit offsets, big-endian).
 pub const FAT_MAGIC_64: u32 = 0xCAFE_BABF;
+/// Mach-O `CPU_TYPE_X86` (32-bit x86).
+pub const CPU_TYPE_X86: u32 = 0x0000_0007;
+/// Mach-O `CPU_TYPE_ARM` (32-bit ARM).
+pub const CPU_TYPE_ARM: u32 = 0x0000_000C;
 /// Mach-O `CPU_TYPE_ARM64` (`CPU_TYPE_ARM | CPU_ARCH_ABI64`).
 pub const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+/// Mach-O `CPU_TYPE_ARM64_32` (`CPU_TYPE_ARM | CPU_ARCH_ABI64_32`).
+pub const CPU_TYPE_ARM64_32: u32 = 0x0200_000C;
 /// Mach-O `CPU_TYPE_X86_64` (`CPU_TYPE_X86 | CPU_ARCH_ABI64`).
 pub const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+/// Mach-O `CPU_TYPE_POWERPC` (32-bit PowerPC).
+pub const CPU_TYPE_POWERPC: u32 = 0x0000_0012;
+/// Mach-O `CPU_TYPE_POWERPC64` (`CPU_TYPE_POWERPC | CPU_ARCH_ABI64`).
+pub const CPU_TYPE_POWERPC64: u32 = 0x0100_0012;
 
 const MAX_FAT_ARCH_COUNT: usize = 64;
 const HEADER_READ_BYTES: usize = 4096;
@@ -46,12 +56,41 @@ fn read_be_u64(bytes: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_be_bytes(slice))
 }
 
+fn is_valid_macho_cputype(cputype: u32) -> bool {
+    matches!(
+        cputype,
+        CPU_TYPE_X86
+            | CPU_TYPE_X86_64
+            | CPU_TYPE_ARM
+            | CPU_TYPE_ARM64
+            | CPU_TYPE_ARM64_32
+            | CPU_TYPE_POWERPC
+            | CPU_TYPE_POWERPC64
+    )
+}
+
 /// Pure-Rust, zero-`unsafe`, bounds-checked Mach-O Fat Binary (`FAT_MAGIC` / `FAT_MAGIC_64`)
 /// header parser.
 ///
 /// Returns `None` if `header_bytes` is truncated, has an unknown magic, or fails structural bounds
 /// validation (including rejecting Java `.class` files that share `0xCAFEBABE`).
 pub fn parse_macho_fat_slices(header_bytes: &[u8]) -> Option<Vec<MachoSliceInfo>> {
+    parse_macho_fat_slices_inner(header_bytes, None)
+}
+
+/// Bounds-checked Mach-O Fat Binary header parser that additionally verifies every slice fits
+/// within `file_len` (`offset + size <= file_len`).
+pub fn parse_macho_fat_slices_with_file_len(
+    header_bytes: &[u8],
+    file_len: u64,
+) -> Option<Vec<MachoSliceInfo>> {
+    parse_macho_fat_slices_inner(header_bytes, Some(file_len))
+}
+
+fn parse_macho_fat_slices_inner(
+    header_bytes: &[u8],
+    file_len: Option<u64>,
+) -> Option<Vec<MachoSliceInfo>> {
     let magic = read_be_u32(header_bytes, 0)?;
     let entry_size: usize = match magic {
         FAT_MAGIC => 20,
@@ -69,11 +108,19 @@ pub fn parse_macho_fat_slices(header_bytes: &[u8]) -> Option<Vec<MachoSliceInfo>
     if header_bytes.len() < total_header_bytes {
         return None;
     }
+    if let Some(len) = file_len
+        && (total_header_bytes as u64) > len
+    {
+        return None;
+    }
 
     let mut slices = Vec::with_capacity(nfat_arch);
     for idx in 0..nfat_arch {
         let base = 8usize.checked_add(idx.checked_mul(entry_size)?)?;
         let cputype = read_be_u32(header_bytes, base)?;
+        if !is_valid_macho_cputype(cputype) {
+            return None;
+        }
         let (offset, size) = if magic == FAT_MAGIC {
             let off = u64::from(read_be_u32(header_bytes, base + 8)?);
             let sz = u64::from(read_be_u32(header_bytes, base + 12)?);
@@ -83,6 +130,15 @@ pub fn parse_macho_fat_slices(header_bytes: &[u8]) -> Option<Vec<MachoSliceInfo>
             let sz = read_be_u64(header_bytes, base + 16)?;
             (off, sz)
         };
+        if size == 0 || offset < (total_header_bytes as u64) {
+            return None;
+        }
+        let end = offset.checked_add(size)?;
+        if let Some(len) = file_len
+            && end > len
+        {
+            return None;
+        }
         slices.push(MachoSliceInfo {
             cputype,
             offset,
@@ -408,6 +464,7 @@ pub fn build_slim_execution_plan(
 
     let mut lipo_steps = Vec::with_capacity(candidate.binary_paths.len());
     let mut lipo_shell_parts = Vec::with_capacity(candidate.binary_paths.len());
+    let mut tmp_shell_quotes = Vec::with_capacity(candidate.binary_paths.len());
     for bin_path in &candidate.binary_paths {
         let tmp_arm64 = PathBuf::from(format!("{}.arm64", bin_path.display()));
         let (prog, args) = slim_binary_command_plan(bin_path, &tmp_arm64);
@@ -415,6 +472,7 @@ pub fn build_slim_execution_plan(
 
         let bin_q = shell_single_quote(&bin_path.to_string_lossy());
         let tmp_q = shell_single_quote(&tmp_arm64.to_string_lossy());
+        tmp_shell_quotes.push(tmp_q.clone());
         lipo_shell_parts.push(format!(
             "lipo -thin arm64 {bin_q} -output {tmp_q} && mv -f {tmp_q} {bin_q}"
         ));
@@ -435,14 +493,21 @@ pub fn build_slim_execution_plan(
         } else {
             let bundle_q = shell_single_quote(&bundle_str);
             let backup_q = shell_single_quote(&backup_str);
-            let mut cmds = vec![
-                "set -e".to_string(),
-                format!("ditto --clone {bundle_q} {backup_q}"),
-                format!("xattr -cr {bundle_q}"),
-            ];
-            cmds.extend(lipo_shell_parts);
-            cmds.push(format!("codesign --verify --deep --strict {bundle_q}"));
-            let script = cmds.join(" && ");
+            let mut inner_cmds = vec![format!("xattr -cr {bundle_q}")];
+            inner_cmds.extend(lipo_shell_parts);
+            inner_cmds.push(format!("codesign --verify --deep --strict {bundle_q}"));
+            let inner_chain = inner_cmds.join(" && ");
+            let rm_tmps = if tmp_shell_quotes.is_empty() {
+                String::new()
+            } else {
+                format!("rm -f {} && ", tmp_shell_quotes.join(" "))
+            };
+            // On verified success, remove the root-owned backup so `.broomie-backup` does not
+            // accumulate in `/Applications`. On any failure after `ditto --clone`, clean up `.arm64`
+            // temp files and restore the bundle from `backup_path` (rollback).
+            let script = format!(
+                "ditto --clone {bundle_q} {backup_q} && if {inner_chain}; then {rm_tmps}rm -rf {backup_q}; else {rm_tmps}rm -rf {bundle_q} && mv -f {backup_q} {bundle_q}; exit 1; fi"
+            );
             ElevationPlan::for_command(
                 profile,
                 "sh",
@@ -463,5 +528,271 @@ pub fn build_slim_execution_plan(
         lipo_steps,
         verify_cmd,
         elevation_plan,
+    }
+}
+
+/// Outcome of executing a non-elevated [`SlimExecutionPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlimExecutionOutcome {
+    pub bundle_path: PathBuf,
+    pub backup_path: PathBuf,
+    pub binaries_slimmed: usize,
+    pub rolled_back: bool,
+    pub backup_trashed: bool,
+    pub error: Option<String>,
+}
+
+/// Executes a non-elevated [`SlimExecutionPlan`] with automatic rollback on `lipo` or
+/// `codesign --verify` failure and automatic `trash::delete` cleanup of `backup_path` on success.
+pub fn execute_bundle_slim_with_runner<F>(
+    plan: &SlimExecutionPlan,
+    mut run_cmd: F,
+) -> SlimExecutionOutcome
+where
+    F: FnMut(&str, &[String]) -> Result<(), String>,
+{
+    if let Err(err) = run_cmd(&plan.clone_backup_cmd.0, &plan.clone_backup_cmd.1) {
+        return SlimExecutionOutcome {
+            bundle_path: plan.bundle_path.clone(),
+            backup_path: plan.backup_path.clone(),
+            binaries_slimmed: 0,
+            rolled_back: false,
+            backup_trashed: false,
+            error: Some(format!("ditto --clone failed: {err}")),
+        };
+    }
+
+    let tmp_paths: Vec<PathBuf> = plan
+        .lipo_steps
+        .iter()
+        .map(|(bin_path, _, _)| PathBuf::from(format!("{}.arm64", bin_path.display())))
+        .collect();
+
+    if let Err(err) = run_cmd(&plan.strip_xattr_cmd.0, &plan.strip_xattr_cmd.1) {
+        let rolled_back = rollback_slim_bundle(&plan.bundle_path, &plan.backup_path, &tmp_paths);
+        return SlimExecutionOutcome {
+            bundle_path: plan.bundle_path.clone(),
+            backup_path: plan.backup_path.clone(),
+            binaries_slimmed: 0,
+            rolled_back,
+            backup_trashed: false,
+            error: Some(format!("xattr -cr failed: {err}")),
+        };
+    }
+
+    let mut binaries_slimmed = 0usize;
+    for ((bin_path, prog, args), tmp_path) in plan.lipo_steps.iter().zip(tmp_paths.iter()) {
+        if let Err(err) = run_cmd(prog, args) {
+            let rolled_back =
+                rollback_slim_bundle(&plan.bundle_path, &plan.backup_path, &tmp_paths);
+            return SlimExecutionOutcome {
+                bundle_path: plan.bundle_path.clone(),
+                backup_path: plan.backup_path.clone(),
+                binaries_slimmed,
+                rolled_back,
+                backup_trashed: false,
+                error: Some(format!("lipo failed for {}: {err}", bin_path.display())),
+            };
+        }
+        if let Ok(orig_meta) = std::fs::metadata(bin_path)
+            && let Err(err) = std::fs::set_permissions(tmp_path, orig_meta.permissions())
+        {
+            tracing::debug!(%err, path = %tmp_path.display(), "failed preserving binary permissions");
+        }
+        if let Err(err) = std::fs::rename(tmp_path, bin_path) {
+            let rolled_back =
+                rollback_slim_bundle(&plan.bundle_path, &plan.backup_path, &tmp_paths);
+            return SlimExecutionOutcome {
+                bundle_path: plan.bundle_path.clone(),
+                backup_path: plan.backup_path.clone(),
+                binaries_slimmed,
+                rolled_back,
+                backup_trashed: false,
+                error: Some(format!("failed to replace {}: {err}", bin_path.display())),
+            };
+        }
+        binaries_slimmed += 1;
+    }
+
+    if let Err(err) = run_cmd(&plan.verify_cmd.0, &plan.verify_cmd.1) {
+        let rolled_back = rollback_slim_bundle(&plan.bundle_path, &plan.backup_path, &tmp_paths);
+        return SlimExecutionOutcome {
+            bundle_path: plan.bundle_path.clone(),
+            backup_path: plan.backup_path.clone(),
+            binaries_slimmed,
+            rolled_back,
+            backup_trashed: false,
+            error: Some(format!("codesign verification failed: {err}")),
+        };
+    }
+
+    remove_temp_arm64_files(&tmp_paths);
+    let backup_trashed = if plan.backup_path.exists() {
+        trash::delete(&plan.backup_path).is_ok()
+    } else {
+        false
+    };
+
+    SlimExecutionOutcome {
+        bundle_path: plan.bundle_path.clone(),
+        backup_path: plan.backup_path.clone(),
+        binaries_slimmed,
+        rolled_back: false,
+        backup_trashed,
+        error: None,
+    }
+}
+
+fn remove_temp_arm64_files(tmp_paths: &[PathBuf]) {
+    for tmp in tmp_paths {
+        if tmp.exists()
+            && let Err(err) = std::fs::remove_file(tmp)
+        {
+            tracing::debug!(%err, path = %tmp.display(), "failed removing temporary .arm64 file");
+        }
+    }
+}
+
+fn rollback_slim_bundle(bundle_path: &Path, backup_path: &Path, tmp_paths: &[PathBuf]) -> bool {
+    remove_temp_arm64_files(tmp_paths);
+    if !backup_path.exists() {
+        return false;
+    }
+    if bundle_path.exists() {
+        let remove_res = if bundle_path.is_dir() {
+            std::fs::remove_dir_all(bundle_path)
+        } else {
+            std::fs::remove_file(bundle_path)
+        };
+        if remove_res.is_err() {
+            return false;
+        }
+    }
+    std::fs::rename(backup_path, bundle_path).is_ok()
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use broomie_platform::OsKind;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn mac_arm64_profile() -> PlatformProfile {
+        PlatformProfile {
+            os: OsKind::MacOs {
+                version: "15.2".to_string(),
+            },
+            arch: "aarch64".to_string(),
+            hostname: "mac-arm64".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn java_class_files_with_cafebabe_and_valid_major_version_are_rejected() {
+        // Real minimal Java 17 .class file (major version 61 = 0x3D <= MAX_FAT_ARCH_COUNT=64)
+        // padded past 8 + 61*20 = 1228 bytes so header length alone does not reject it.
+        let mut class_bytes = vec![
+            0xCA, 0xFE, 0xBA, 0xBE, // magic
+            0x00, 0x00, // minor_version
+            0x00, 0x3D, // major_version (61 = Java 17)
+            0x00, 0x05, // constant_pool_count
+            0x01, 0x00, 0x04, b'M', b'a', b'i', b'n', // Utf8 "Main"
+            0x07, 0x00, 0x01, // Class #1
+            0x01, 0x00, 0x10, b'j', b'a', b'v', b'a', b'/', b'l', b'a', b'n', b'g', b'/', b'O',
+            b'b', b'j', b'e', b'c', b't', // Utf8 "java/lang/Object"
+            0x07, 0x00, 0x03, // Class #3
+        ];
+        class_bytes.resize(1500, 0x00);
+        assert!(
+            parse_macho_fat_slices(&class_bytes).is_none(),
+            "Java .class with 0xCAFEBABE must be rejected"
+        );
+        assert!(
+            parse_macho_fat_slices_with_file_len(&class_bytes, class_bytes.len() as u64).is_none()
+        );
+    }
+
+    #[test]
+    fn execute_bundle_slim_rolls_back_on_lipo_or_codesign_failure_and_cleans_temp_files() {
+        let tmp = TempDir::new().expect("tempdir");
+        let bundle = tmp.path().join("Demo.app");
+        let macos_dir = bundle.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos_dir).expect("mkdir");
+        let bin = macos_dir.join("Demo");
+        std::fs::write(&bin, b"ORIGINAL_FAT_BINARY").expect("write orig");
+
+        let candidate = SlimCandidate {
+            app_name: "Demo".to_string(),
+            bundle_path: bundle.clone(),
+            binary_paths: vec![bin.clone()],
+            reclaimable_bytes: 1024,
+            skipped_reason: None,
+        };
+        let plan = build_slim_execution_plan(&candidate, &mac_arm64_profile(), true);
+        let tmp_arm64 = PathBuf::from(format!("{}.arm64", bin.display()));
+
+        // 1. Fail during `lipo` -> `.arm64` temp removed, original binary restored, backup gone.
+        let outcome_lipo_fail = execute_bundle_slim_with_runner(&plan, |prog, args| {
+            if prog == "ditto" {
+                std::fs::create_dir_all(plan.backup_path.join("Contents/MacOS")).expect("mkbak");
+                std::fs::write(
+                    plan.backup_path.join("Contents/MacOS/Demo"),
+                    b"ORIGINAL_FAT_BINARY",
+                )
+                .expect("write bak");
+                Ok(())
+            } else if prog == "lipo" {
+                let out_path = Path::new(&args[4]);
+                std::fs::write(out_path, b"PARTIAL_ARM64").expect("write partial");
+                Err("simulated lipo error".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(outcome_lipo_fail.error.is_some());
+        assert!(outcome_lipo_fail.rolled_back);
+        assert!(!tmp_arm64.exists(), ".arm64 temp file must be removed");
+        assert!(!plan.backup_path.exists());
+        assert_eq!(
+            std::fs::read(&bin).expect("read restored"),
+            b"ORIGINAL_FAT_BINARY"
+        );
+
+        // 2. Fail during `codesign --verify` -> bundle rolled back from backup!
+        let outcome_cs_fail = execute_bundle_slim_with_runner(&plan, |prog, args| {
+            if prog == "ditto" {
+                std::fs::create_dir_all(plan.backup_path.join("Contents/MacOS")).expect("mkbak");
+                std::fs::write(
+                    plan.backup_path.join("Contents/MacOS/Demo"),
+                    b"ORIGINAL_FAT_BINARY",
+                )
+                .expect("write bak");
+                Ok(())
+            } else if prog == "lipo" {
+                let out_path = Path::new(&args[4]);
+                std::fs::write(out_path, b"SLIMMED_ARM64").expect("write slim");
+                Ok(())
+            } else if prog == "codesign" {
+                Err("invalid signature".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(outcome_cs_fail.error.is_some());
+        assert!(outcome_cs_fail.rolled_back);
+        assert!(!plan.backup_path.exists());
+        assert_eq!(
+            std::fs::read(&bin).expect("read restored after codesign fail"),
+            b"ORIGINAL_FAT_BINARY"
+        );
     }
 }

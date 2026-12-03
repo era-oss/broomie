@@ -13,6 +13,8 @@ const NVME_DATA_UNIT_BYTES: f64 = 512_000.0;
 const BYTES_PER_TB: f64 = 1_000_000_000_000.0;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 const HARDWARE_CMD_TIMEOUT: Duration = Duration::from_millis(1500);
+#[cfg(target_os = "windows")]
+const WINDOWS_PS_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 const HARDWARE_BUDGET: Duration = Duration::from_millis(1900);
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -603,23 +605,7 @@ fn sample_linux() -> HardwareHealthSnapshot {
         };
 
         let disk = match cli_disk {
-            Some(mut parsed) => {
-                if parsed.model.is_none() {
-                    parsed.model = sysfs_model;
-                    parsed.detail = format_disk_detail(
-                        &parsed.device,
-                        parsed.model.as_deref(),
-                        parsed.wear_percent_used,
-                        parsed.temperature_celsius,
-                        parsed.data_units_written_tb,
-                        parsed.healthy,
-                    );
-                }
-                if parsed.temperature_celsius.is_none() {
-                    parsed.temperature_celsius = sysfs_temp;
-                }
-                parsed
-            }
+            Some(parsed) => enrich_linux_disk(parsed, sysfs_model, sysfs_temp),
             None => {
                 let detail = format_disk_detail(
                     &device,
@@ -719,6 +705,190 @@ fn read_linux_nvme_hwmon_temp(nvme_dir: &std::path::Path) -> Option<f32> {
     None
 }
 
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn enrich_linux_disk(
+    mut parsed: DiskSmartHealth,
+    sysfs_model: Option<String>,
+    sysfs_temp: Option<f32>,
+) -> DiskSmartHealth {
+    let mut changed = false;
+    if parsed.model.is_none() && sysfs_model.is_some() {
+        parsed.model = sysfs_model;
+        changed = true;
+    }
+    if parsed.temperature_celsius.is_none() && sysfs_temp.is_some() {
+        parsed.temperature_celsius = sysfs_temp;
+        changed = true;
+    }
+    if changed {
+        parsed.detail = format_disk_detail(
+            &parsed.device,
+            parsed.model.as_deref(),
+            parsed.wear_percent_used,
+            parsed.temperature_celsius,
+            parsed.data_units_written_tb,
+            parsed.healthy,
+        );
+    }
+    parsed
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+fn parse_smartctl_scan_devices(raw: &str, max_devices: usize) -> Vec<String> {
+    let Ok(scan_json) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(devices) = scan_json.get("devices").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    devices
+        .iter()
+        .filter_map(|dev| {
+            dev.get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .take(max_devices)
+        .collect()
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn collect_smartctl_disks(
+    deadline: std::time::Instant,
+    max_devices: usize,
+) -> Vec<DiskSmartHealth> {
+    use std::time::Instant;
+
+    let mut smart_disks = Vec::new();
+    let rem = deadline.saturating_duration_since(Instant::now());
+    let Some(scan_raw) = run_command_bounded(
+        "smartctl",
+        &["--scan", "-j"],
+        rem.min(HARDWARE_CMD_TIMEOUT),
+        MAX_CMD_OUTPUT_BYTES,
+    ) else {
+        return smart_disks;
+    };
+
+    for dev_name in parse_smartctl_scan_devices(&scan_raw, max_devices) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        if let Some(out) = run_command_bounded(
+            "smartctl",
+            &["-j", "-H", "-A", &dev_name],
+            rem.min(HARDWARE_CMD_TIMEOUT),
+            MAX_CMD_OUTPUT_BYTES,
+        ) && let Some(disk) = parse_smartctl_json(&dev_name, &out)
+        {
+            smart_disks.push(disk);
+        }
+    }
+
+    smart_disks
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn parse_windows_health_status(val: &Value) -> Option<bool> {
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("Healthy") {
+            return Some(true);
+        }
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Unknown") {
+            return None;
+        }
+        return Some(false);
+    }
+
+    match json_u64(val) {
+        Some(0) => Some(true),
+        Some(1 | 2) => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn parse_windows_hardware_json(raw: &str) -> Option<HardwareHealthSnapshot> {
+    let root = serde_json::from_str::<Value>(raw.trim()).ok()?;
+    let mut battery = None;
+    let mut smart_disks = Vec::new();
+
+    if let Some(bat) = root.get("Battery").filter(|v| !v.is_null()) {
+        let percent = bat
+            .get("EstimatedChargeRemaining")
+            .and_then(json_f64)
+            .map(|v| v.clamp(0.0, 100.0) as f32);
+        let status_code = bat.get("BatteryStatus").and_then(json_u64);
+        // Win32_Battery.BatteryStatus: 2 = AC/Unknown, 6..=9 = Charging states.
+        let charging = status_code.is_some_and(|c| matches!(c, 6..=9));
+        let detail = format_battery_detail(true, percent, charging, None, None, None);
+        battery = Some(BatteryHealth {
+            present: true,
+            percent,
+            charging,
+            cycle_count: None,
+            max_capacity_percent: None,
+            detail,
+        });
+    }
+
+    if let Some(disks) = root.get("Disks").and_then(Value::as_array) {
+        for disk in disks {
+            let dev_id = disk
+                .get("DeviceId")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(ToString::to_string)
+                        .or_else(|| json_u64(v).map(|n| n.to_string()))
+                })
+                .unwrap_or_else(|| "0".to_string());
+            let device = format!("PhysicalDrive{dev_id}");
+            let model = disk
+                .get("FriendlyName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let healthy = disk
+                .get("HealthStatus")
+                .and_then(parse_windows_health_status);
+            let wear_percent_used = disk.get("Wear").and_then(json_u8_clamped);
+            let temperature_celsius = disk.get("Temperature").and_then(json_f64).map(|t| t as f32);
+            let power_on_hours = disk.get("PowerOnHours").and_then(json_u64);
+            let detail = format_disk_detail(
+                &device,
+                model.as_deref(),
+                wear_percent_used,
+                temperature_celsius,
+                None,
+                healthy,
+            );
+            smart_disks.push(DiskSmartHealth {
+                device,
+                model,
+                wear_percent_used,
+                temperature_celsius,
+                power_on_hours,
+                data_units_written_tb: None,
+                healthy,
+                detail,
+            });
+        }
+    }
+
+    Some(HardwareHealthSnapshot {
+        battery,
+        smart_disks,
+    })
+}
+
 #[cfg(target_os = "macos")]
 fn sample_macos() -> HardwareHealthSnapshot {
     use std::time::Instant;
@@ -733,35 +903,7 @@ fn sample_macos() -> HardwareHealthSnapshot {
     .and_then(|out| parse_macos_ioreg_battery(&out))
     .filter(|b| b.present);
 
-    let mut smart_disks = Vec::new();
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if let Some(scan_raw) = run_command_bounded(
-        "smartctl",
-        &["--scan", "-j"],
-        rem.min(HARDWARE_CMD_TIMEOUT),
-        MAX_CMD_OUTPUT_BYTES,
-    ) && let Ok(scan_json) = serde_json::from_str::<Value>(&scan_raw)
-        && let Some(devices) = scan_json.get("devices").and_then(Value::as_array)
-    {
-        for dev in devices.iter().take(4) {
-            let Some(dev_name) = dev.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            if let Some(out) = run_command_bounded(
-                "smartctl",
-                &["-j", "-H", "-A", dev_name],
-                rem.min(HARDWARE_CMD_TIMEOUT),
-                MAX_CMD_OUTPUT_BYTES,
-            ) && let Some(disk) = parse_smartctl_json(dev_name, &out)
-            {
-                smart_disks.push(disk);
-            }
-        }
-    }
+    let smart_disks = collect_smartctl_disks(deadline, 4);
 
     HardwareHealthSnapshot {
         battery,
@@ -773,109 +915,141 @@ fn sample_macos() -> HardwareHealthSnapshot {
 fn sample_windows() -> HardwareHealthSnapshot {
     use std::time::Instant;
 
-    let deadline = Instant::now() + HARDWARE_BUDGET;
-
     let ps_script = concat!(
         "$bat = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1 EstimatedChargeRemaining,BatteryStatus;",
         "$disks = Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {",
         "  $rel = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue;",
-        "  [PSCustomObject]@{ DeviceId=$_.DeviceId; FriendlyName=$_.FriendlyName; HealthStatus=$_.HealthStatus; Wear=$rel.Wear; Temperature=$rel.Temperature; PowerOnHours=$rel.PowerOnHours }",
+        "  [PSCustomObject]@{ DeviceId=$_.DeviceId; FriendlyName=$_.FriendlyName; HealthStatus=\"$($_.HealthStatus)\"; Wear=$rel.Wear; Temperature=$rel.Temperature; PowerOnHours=$rel.PowerOnHours }",
         "};",
         "[PSCustomObject]@{ Battery=$bat; Disks=@($disks) } | ConvertTo-Json -Compress -Depth 4"
     );
 
-    let mut battery = None;
-    let mut smart_disks = Vec::new();
-
-    if let Some(out) = run_command_bounded(
+    let mut snapshot = run_command_bounded(
         "powershell",
         &["-NoProfile", "-NonInteractive", "-Command", ps_script],
-        HARDWARE_CMD_TIMEOUT,
+        WINDOWS_PS_TIMEOUT,
         MAX_CMD_OUTPUT_BYTES,
-    ) && let Ok(root) = serde_json::from_str::<Value>(out.trim())
-    {
-        if let Some(bat) = root.get("Battery").filter(|v| !v.is_null()) {
-            let percent = bat
-                .get("EstimatedChargeRemaining")
-                .and_then(json_f64)
-                .map(|v| v.clamp(0.0, 100.0) as f32);
-            let status_code = bat.get("BatteryStatus").and_then(json_u64);
-            // Win32_Battery.BatteryStatus: 2 = AC/Unknown, 6..=9 = Charging states.
-            let charging = status_code.is_some_and(|c| matches!(c, 6..=9));
-            let detail = format_battery_detail(true, percent, charging, None, None, None);
-            battery = Some(BatteryHealth {
-                present: true,
-                percent,
-                charging,
-                cycle_count: None,
-                max_capacity_percent: None,
-                detail,
-            });
-        }
-
-        if let Some(disks) = root.get("Disks").and_then(Value::as_array) {
-            for disk in disks {
-                let dev_id = disk
-                    .get("DeviceId")
-                    .and_then(|v| {
-                        v.as_str()
-                            .map(ToString::to_string)
-                            .or_else(|| json_u64(v).map(|n| n.to_string()))
-                    })
-                    .unwrap_or_else(|| "0".to_string());
-                let device = format!("PhysicalDrive{dev_id}");
-                let model = disk
-                    .get("FriendlyName")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                let healthy = disk
-                    .get("HealthStatus")
-                    .and_then(Value::as_str)
-                    .map(|s| s.eq_ignore_ascii_case("Healthy"));
-                let wear_percent_used = disk.get("Wear").and_then(json_u8_clamped);
-                let temperature_celsius =
-                    disk.get("Temperature").and_then(json_f64).map(|t| t as f32);
-                let power_on_hours = disk.get("PowerOnHours").and_then(json_u64);
-                let detail = format_disk_detail(
-                    &device,
-                    model.as_deref(),
-                    wear_percent_used,
-                    temperature_celsius,
-                    None,
-                    healthy,
-                );
-                smart_disks.push(DiskSmartHealth {
-                    device,
-                    model,
-                    wear_percent_used,
-                    temperature_celsius,
-                    power_on_hours,
-                    data_units_written_tb: None,
-                    healthy,
-                    detail,
-                });
-            }
-        }
-    }
+    )
+    .and_then(|out| parse_windows_hardware_json(&out))
+    .unwrap_or(HardwareHealthSnapshot {
+        battery: None,
+        smart_disks: Vec::new(),
+    });
 
     // Best-effort smartctl enrichment if PowerShell returned no disks or lacks wear/TBW.
-    if smart_disks.is_empty() {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if let Some(out) = run_command_bounded(
-            "smartctl",
-            &["-j", "-H", "-A", "/dev/sda"],
-            rem.min(HARDWARE_CMD_TIMEOUT),
-            MAX_CMD_OUTPUT_BYTES,
-        ) && let Some(disk) = parse_smartctl_json("/dev/sda", &out)
-        {
-            smart_disks.push(disk);
-        }
+    if snapshot.smart_disks.is_empty() {
+        let deadline = Instant::now() + HARDWARE_BUDGET;
+        snapshot.smart_disks = collect_smartctl_disks(deadline, 8);
     }
 
-    HardwareHealthSnapshot {
-        battery,
-        smart_disks,
+    snapshot
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_hardware_json_parses_string_and_integer_health_status() {
+        let raw = r#"{
+            "Battery": { "EstimatedChargeRemaining": 84, "BatteryStatus": 6 },
+            "Disks": [
+                { "DeviceId": "0", "FriendlyName": "WD Black SN850X", "HealthStatus": "Healthy", "Wear": 4, "Temperature": 42, "PowerOnHours": 1000 },
+                { "DeviceId": 1, "FriendlyName": "Old SATA", "HealthStatus": 0, "Wear": 10, "Temperature": 35, "PowerOnHours": 5000 },
+                { "DeviceId": 2, "FriendlyName": "Warn Disk", "HealthStatus": 1, "Wear": 88 },
+                { "DeviceId": 3, "FriendlyName": "Bad Disk", "HealthStatus": 2 },
+                { "DeviceId": 4, "FriendlyName": "Unknown Int", "HealthStatus": 5 },
+                { "DeviceId": 5, "FriendlyName": "Unhealthy Str", "HealthStatus": "Unhealthy" }
+            ]
+        }"#;
+
+        let parsed = parse_windows_hardware_json(raw).expect("valid windows json");
+        let bat = parsed.battery.expect("battery");
+        assert!(bat.present);
+        assert_eq!(bat.percent, Some(84.0));
+        assert!(bat.charging);
+
+        assert_eq!(parsed.smart_disks.len(), 6);
+        assert_eq!(parsed.smart_disks[0].device, "PhysicalDrive0");
+        assert_eq!(parsed.smart_disks[0].healthy, Some(true));
+        assert_eq!(parsed.smart_disks[1].device, "PhysicalDrive1");
+        assert_eq!(parsed.smart_disks[1].healthy, Some(true));
+        assert_eq!(parsed.smart_disks[2].healthy, Some(false));
+        assert_eq!(parsed.smart_disks[3].healthy, Some(false));
+        assert_eq!(parsed.smart_disks[4].healthy, None);
+        assert_eq!(parsed.smart_disks[5].healthy, Some(false));
+    }
+
+    #[test]
+    fn smartctl_scan_json_parses_bounded_device_names() {
+        let scan = r#"{
+            "devices": [
+                { "name": "/dev/nvme0", "type": "nvme" },
+                { "name": "", "type": "sat" },
+                { "type": "scsi" },
+                { "name": "/dev/sda", "type": "sat" },
+                { "name": "/dev/sdb", "type": "sat" },
+                { "name": "/dev/sdc", "type": "sat" },
+                { "name": "/dev/sdd", "type": "sat" },
+                { "name": "/dev/sde", "type": "sat" },
+                { "name": "/dev/sdf", "type": "sat" },
+                { "name": "/dev/sdg", "type": "sat" },
+                { "name": "/dev/sdh", "type": "sat" }
+            ]
+        }"#;
+
+        let devs = parse_smartctl_scan_devices(scan, 8);
+        assert_eq!(devs.len(), 8);
+        assert_eq!(devs[0], "/dev/nvme0");
+        assert_eq!(devs[1], "/dev/sda");
+        assert_eq!(devs[7], "/dev/sdg");
+
+        assert!(parse_smartctl_scan_devices("not json", 8).is_empty());
+        assert!(parse_smartctl_scan_devices("{}", 8).is_empty());
+    }
+
+    #[test]
+    fn linux_disk_enrichment_refreshes_detail_when_sysfs_temp_or_model_added() {
+        let base = DiskSmartHealth {
+            device: "/dev/nvme0".to_string(),
+            model: None,
+            wear_percent_used: Some(5),
+            temperature_celsius: None,
+            power_on_hours: Some(250),
+            data_units_written_tb: Some(1.5),
+            healthy: Some(true),
+            detail: "/dev/nvme0, SMART PASSED, 5% wear, 1.50 TBW".to_string(),
+        };
+
+        let enriched = enrich_linux_disk(
+            base.clone(),
+            Some("Samsung 990 PRO".to_string()),
+            Some(43.4),
+        );
+        assert_eq!(enriched.model.as_deref(), Some("Samsung 990 PRO"));
+        assert_eq!(enriched.temperature_celsius, Some(43.4));
+        assert!(
+            enriched.detail.contains("Samsung 990 PRO"),
+            "detail missing model: {}",
+            enriched.detail
+        );
+        assert!(
+            enriched.detail.contains("43°C"),
+            "detail missing temperature: {}",
+            enriched.detail
+        );
+
+        let only_temp = DiskSmartHealth {
+            model: Some("WD SN850".to_string()),
+            detail: "WD SN850, SMART PASSED".to_string(),
+            ..base
+        };
+        let enriched_temp = enrich_linux_disk(only_temp, None, Some(39.0));
+        assert_eq!(enriched_temp.temperature_celsius, Some(39.0));
+        assert!(
+            enriched_temp.detail.contains("39°C"),
+            "detail missing temperature when only sysfs_temp added: {}",
+            enriched_temp.detail
+        );
     }
 }

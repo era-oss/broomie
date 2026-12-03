@@ -28,8 +28,11 @@ use crate::error::GuiError;
 use crate::state::{
     GUI_LARGE_FILE_THRESHOLDS_MB, GuiCleanAction, GuiElevationPrompt, GuiLogFilter,
     GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToastLevel,
-    format_activity, format_agent_state, format_bytes, format_os, format_rate, format_signed_bytes,
-    now_epoch_ms,
+    format_activity, format_agent_state, format_bytes, format_cleaner_category,
+    format_deletion_mode, format_optimization_category, format_optimization_outcome,
+    format_optimization_risk, format_os, format_privilege_level, format_rate,
+    format_remnant_confidence, format_remnant_kind, format_risk_level, format_scan_profile,
+    format_signed_bytes, now_epoch_ms,
 };
 
 enum GuiWorkerRequest {
@@ -65,6 +68,7 @@ enum GuiWorkerRequest {
     },
     InstallSentinel,
     UninstallSentinel,
+    ScanOrphansAndOutdated,
 }
 
 struct WorkerCommand {
@@ -128,13 +132,26 @@ fn clear_password_edit(edit: &mut TextEdit) {
 }
 
 fn apply_refresh_snapshot(gui: &mut GuiState, snapshot: GuiState, is_latest: bool) {
+    if !is_latest {
+        return;
+    }
     gui.profile = snapshot.profile;
     gui.config = snapshot.config;
-    gui.resources = snapshot.resources;
-    gui.agents = snapshot.agents;
-    gui.junk_report = snapshot.junk_report;
-    gui.disk_tree = snapshot.disk_tree;
-    gui.large_files = snapshot.large_files;
+    if let Some(resources) = snapshot.resources {
+        gui.resources = Some(resources);
+    }
+    if let Some(agents) = snapshot.agents {
+        gui.agents = Some(agents);
+    }
+    if let Some(junk_report) = snapshot.junk_report {
+        gui.junk_report = Some(junk_report);
+    }
+    if let Some(disk_tree) = snapshot.disk_tree {
+        gui.disk_tree = Some(disk_tree);
+    }
+    if !snapshot.large_files.is_empty() || snapshot.section == GuiSection::Disk {
+        gui.large_files = snapshot.large_files;
+    }
     if !snapshot.hidden_space_insights.is_empty() || snapshot.section == GuiSection::Disk {
         gui.hidden_space_insights = snapshot.hidden_space_insights;
     }
@@ -172,7 +189,9 @@ fn apply_refresh_snapshot(gui: &mut GuiState, snapshot: GuiState, is_latest: boo
         gui.large_files.iter().map(|e| e.path.clone()).collect();
     gui.selected_large_paths
         .retain(|path| present_large.contains(path));
-    if let Some(scan) = snapshot.scan_summary {
+    if gui.elevation_prompt.is_none()
+        && let Some(scan) = snapshot.scan_summary
+    {
         gui.sync_scan_summary(scan);
     }
     if let Some(report) = snapshot.optimizations {
@@ -199,7 +218,7 @@ fn apply_refresh_snapshot(gui: &mut GuiState, snapshot: GuiState, is_latest: boo
     if !snapshot.diagnostic_logs.is_empty() {
         gui.merge_diagnostic_logs(snapshot.diagnostic_logs);
     }
-    if is_latest {
+    if gui.elevation_prompt.is_none() {
         gui.busy = false;
         gui.status_message = snapshot.status_message;
     }
@@ -240,6 +259,7 @@ struct GuiViewHandlers<S: 'static> {
     on_clean_media_duplicates: fn(&mut S),
     on_scan_broken_files: fn(&mut S),
     on_toggle_sentinel_service: fn(&mut S),
+    on_scan_orphans_and_outdated: fn(&mut S),
 }
 
 /// Pure Rune view function rendering [`GuiState`] directly (usable in headless [`Runtime`] tests).
@@ -424,6 +444,10 @@ pub fn view_gui(state: &GuiState, _cx: &mut Cx<GuiState>) -> El {
                     "Installing opt-in Sentinel service...".to_string()
                 };
             },
+            on_scan_orphans_and_outdated: |s: &mut GuiState| {
+                s.status_message =
+                    "Scanning orphaned app data and outdated packages...".to_string();
+            },
         },
     )
 }
@@ -539,26 +563,29 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
                             if req.gen_id != worker_latest_gen.load(Ordering::SeqCst) {
                                 continue;
                             }
+                            let mut next_state = shadow_state.clone();
                             if section == GuiSection::Logs {
-                                shadow_state.mark_logs_read();
+                                next_state.mark_logs_read();
                             }
                             let refresh_err = match adapter
                                 .refresh_section_cancellable(
-                                    &mut shadow_state,
+                                    &mut next_state,
                                     section,
                                     req.cancel.clone(),
                                 )
                                 .await
                             {
                                 Ok(()) => {
-                                    shadow_state.busy = false;
+                                    next_state.busy = false;
+                                    shadow_state = next_state;
                                     None
                                 }
                                 Err(GuiError::Cancelled) => continue,
                                 Err(err) => {
-                                    shadow_state.busy = false;
+                                    next_state.busy = false;
                                     let err_msg = err.to_string();
-                                    shadow_state.status_message = format!("Error: {err_msg}");
+                                    next_state.status_message = format!("Error: {err_msg}");
+                                    shadow_state = next_state;
                                     Some(err_msg)
                                 }
                             };
@@ -580,7 +607,10 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
                                 for entry in live_entries {
                                     app_state.gui.push_diagnostic(entry, true);
                                 }
-                                if let Some(err_msg) = refresh_err {
+                                if is_latest
+                                    && app_state.gui.elevation_prompt.is_none()
+                                    && let Some(err_msg) = refresh_err
+                                {
                                     app_state.gui.apply_event(CoreEvent::Error(err_msg));
                                 }
                                 has_toasts_flag.store(
@@ -590,16 +620,20 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
                             });
                         }
                         GuiWorkerRequest::Clean { items, mode } => {
-                            shadow_state.clean_summary = None;
+                            let mut next_state = shadow_state.clone();
+                            next_state.clean_summary = None;
                             let res = adapter
                                 .clean_items_cancellable(
-                                    &mut shadow_state,
+                                    &mut next_state,
                                     items,
                                     mode,
                                     false,
                                     req.cancel.clone(),
                                 )
                                 .await;
+                            if res.is_ok() {
+                                shadow_state = next_state;
+                            }
                             let live_entries = drain_live_diagnostics(&mut last_diag_id);
                             apply_clean_result_to_ui(
                                 res,
@@ -614,10 +648,11 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
                             mode,
                             credential,
                         } => {
-                            shadow_state.clean_summary = None;
+                            let mut next_state = shadow_state.clone();
+                            next_state.clean_summary = None;
                             let res = adapter
                                 .clean_items_elevated_cancellable(
-                                    &mut shadow_state,
+                                    &mut next_state,
                                     items,
                                     mode,
                                     false,
@@ -625,6 +660,9 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
                                     req.cancel.clone(),
                                 )
                                 .await;
+                            if res.is_ok() {
+                                shadow_state = next_state;
+                            }
                             let live_entries = drain_live_diagnostics(&mut last_diag_id);
                             apply_clean_result_to_ui(
                                 res,
@@ -639,16 +677,20 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
                             dry_run,
                             credential,
                         } => {
-                            shadow_state.last_opt_result = None;
+                            let mut next_state = shadow_state.clone();
+                            next_state.last_opt_result = None;
                             let res = adapter
                                 .apply_optimization_cancellable(
-                                    &mut shadow_state,
+                                    &mut next_state,
                                     *recommendation,
                                     dry_run,
                                     credential,
                                     req.cancel.clone(),
                                 )
                                 .await;
+                            if res.is_ok() {
+                                shadow_state = next_state;
+                            }
                             let live_entries = drain_live_diagnostics(&mut last_diag_id);
                             apply_optimize_result_to_ui(
                                 res,
@@ -659,38 +701,60 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
                             );
                         }
                         GuiWorkerRequest::SmartCareScan => {
-                            shadow_state.smart_care_report = None;
+                            let mut next_state = shadow_state.clone();
+                            next_state.smart_care_report = None;
                             let res = adapter
                                 .run_smart_care_scan_cancellable(
-                                    &mut shadow_state,
+                                    &mut next_state,
                                     req.cancel.clone(),
                                 )
                                 .await;
                             let live_entries = drain_live_diagnostics(&mut last_diag_id);
-                            let report = shadow_state.smart_care_report.clone();
-                            apply_smart_care_outcome_to_ui(
+                            let events = if res.is_ok() {
+                                shadow_state = next_state;
+                                shadow_state
+                                    .smart_care_report
+                                    .clone()
+                                    .into_iter()
+                                    .map(CoreEvent::SmartCareReady)
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            apply_events_outcome_to_ui(
                                 res,
-                                report.map(CoreEvent::SmartCareReady),
+                                events,
                                 live_entries,
                                 &worker_handle,
                                 &worker_toasts_active,
                             );
                         }
                         GuiWorkerRequest::SmartCareApplySafe { items, dry_run } => {
-                            shadow_state.last_smart_care_result = None;
+                            let mut next_state = shadow_state.clone();
+                            next_state.last_smart_care_result = None;
                             let res = adapter
                                 .apply_smart_care_safe_cancellable(
-                                    &mut shadow_state,
+                                    &mut next_state,
                                     items,
                                     dry_run,
                                     req.cancel.clone(),
                                 )
                                 .await;
                             let live_entries = drain_live_diagnostics(&mut last_diag_id);
-                            let apply_res = shadow_state.last_smart_care_result.clone();
-                            apply_smart_care_outcome_to_ui(
+                            let events = if res.is_ok() {
+                                shadow_state = next_state;
+                                shadow_state
+                                    .last_smart_care_result
+                                    .clone()
+                                    .into_iter()
+                                    .map(CoreEvent::SmartCareApplied)
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            apply_events_outcome_to_ui(
                                 res,
-                                apply_res.map(CoreEvent::SmartCareApplied),
+                                events,
                                 live_entries,
                                 &worker_handle,
                                 &worker_toasts_active,
@@ -701,10 +765,11 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
                             max_hamming_distance,
                             include_video,
                         } => {
-                            shadow_state.media_duplicates = None;
+                            let mut next_state = shadow_state.clone();
+                            next_state.media_duplicates = None;
                             let res = adapter
                                 .scan_media_duplicates_cancellable(
-                                    &mut shadow_state,
+                                    &mut next_state,
                                     root,
                                     max_hamming_distance,
                                     include_video,
@@ -712,10 +777,20 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
                                 )
                                 .await;
                             let live_entries = drain_live_diagnostics(&mut last_diag_id);
-                            let report = shadow_state.media_duplicates.clone();
-                            apply_smart_care_outcome_to_ui(
+                            let events = if res.is_ok() {
+                                shadow_state = next_state;
+                                shadow_state
+                                    .media_duplicates
+                                    .clone()
+                                    .into_iter()
+                                    .map(CoreEvent::MediaDuplicatesReady)
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            apply_events_outcome_to_ui(
                                 res,
-                                report.map(CoreEvent::MediaDuplicatesReady),
+                                events,
                                 live_entries,
                                 &worker_handle,
                                 &worker_toasts_active,
@@ -725,53 +800,116 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
                             root,
                             check_bad_extensions,
                         } => {
-                            shadow_state.broken_files = None;
+                            let mut next_state = shadow_state.clone();
+                            next_state.broken_files = None;
                             let res = adapter
                                 .scan_broken_files_cancellable(
-                                    &mut shadow_state,
+                                    &mut next_state,
                                     root,
                                     check_bad_extensions,
                                     req.cancel.clone(),
                                 )
                                 .await;
                             let live_entries = drain_live_diagnostics(&mut last_diag_id);
-                            let report = shadow_state.broken_files.clone();
-                            apply_smart_care_outcome_to_ui(
+                            let events = if res.is_ok() {
+                                shadow_state = next_state;
+                                shadow_state
+                                    .broken_files
+                                    .clone()
+                                    .into_iter()
+                                    .map(CoreEvent::BrokenFilesReady)
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            apply_events_outcome_to_ui(
                                 res,
-                                report.map(CoreEvent::BrokenFilesReady),
+                                events,
                                 live_entries,
                                 &worker_handle,
                                 &worker_toasts_active,
                             );
                         }
                         GuiWorkerRequest::InstallSentinel => {
-                            shadow_state.sentinel_status = None;
+                            let mut next_state = shadow_state.clone();
+                            next_state.sentinel_status = None;
                             let res = adapter
-                                .install_sentinel_cancellable(&mut shadow_state, req.cancel.clone())
+                                .install_sentinel_cancellable(&mut next_state, req.cancel.clone())
                                 .await;
                             let live_entries = drain_live_diagnostics(&mut last_diag_id);
-                            let status = shadow_state.sentinel_status.clone();
-                            apply_smart_care_outcome_to_ui(
+                            let events = if res.is_ok() {
+                                shadow_state = next_state;
+                                shadow_state
+                                    .sentinel_status
+                                    .clone()
+                                    .into_iter()
+                                    .map(CoreEvent::SentinelStatusReady)
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            apply_events_outcome_to_ui(
                                 res,
-                                status.map(CoreEvent::SentinelStatusReady),
+                                events,
                                 live_entries,
                                 &worker_handle,
                                 &worker_toasts_active,
                             );
                         }
                         GuiWorkerRequest::UninstallSentinel => {
-                            shadow_state.sentinel_status = None;
+                            let mut next_state = shadow_state.clone();
+                            next_state.sentinel_status = None;
                             let res = adapter
                                 .uninstall_sentinel_cancellable(
-                                    &mut shadow_state,
+                                    &mut next_state,
                                     req.cancel.clone(),
                                 )
                                 .await;
                             let live_entries = drain_live_diagnostics(&mut last_diag_id);
-                            let status = shadow_state.sentinel_status.clone();
-                            apply_smart_care_outcome_to_ui(
+                            let events = if res.is_ok() {
+                                shadow_state = next_state;
+                                shadow_state
+                                    .sentinel_status
+                                    .clone()
+                                    .into_iter()
+                                    .map(CoreEvent::SentinelStatusReady)
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            apply_events_outcome_to_ui(
                                 res,
-                                status.map(CoreEvent::SentinelStatusReady),
+                                events,
+                                live_entries,
+                                &worker_handle,
+                                &worker_toasts_active,
+                            );
+                        }
+                        GuiWorkerRequest::ScanOrphansAndOutdated => {
+                            let mut next_state = shadow_state.clone();
+                            next_state.outdated_report = None;
+                            let res = adapter
+                                .refresh_orphans_and_outdated_cancellable(
+                                    &mut next_state,
+                                    req.cancel.clone(),
+                                )
+                                .await;
+                            let live_entries = drain_live_diagnostics(&mut last_diag_id);
+                            let events = if res.is_ok() {
+                                shadow_state = next_state;
+                                let mut evs = vec![CoreEvent::OrphanedAppDataReady(
+                                    shadow_state.orphaned_app_data.clone(),
+                                )];
+                                if let Some(report) = shadow_state.outdated_report.clone() {
+                                    evs.push(CoreEvent::OutdatedPackagesReady(report));
+                                }
+                                evs
+                            } else {
+                                Vec::new()
+                            };
+                            apply_events_outcome_to_ui(
+                                res,
+                                events,
                                 live_entries,
                                 &worker_handle,
                                 &worker_toasts_active,
@@ -941,9 +1079,9 @@ fn apply_optimize_result_to_ui(
     }
 }
 
-fn apply_smart_care_outcome_to_ui(
+fn apply_events_outcome_to_ui(
     res: Result<(), GuiError>,
-    event: Option<CoreEvent>,
+    events: Vec<CoreEvent>,
     live_entries: Vec<DiagnosticEntry>,
     worker_handle: &rune::AppHandle<RuneAppState>,
     toasts_active: &Arc<AtomicBool>,
@@ -955,10 +1093,12 @@ fn apply_smart_care_outcome_to_ui(
                 for entry in live_entries {
                     app_state.gui.push_diagnostic(entry, true);
                 }
-                if let Some(ev) = event {
-                    app_state.gui.apply_event(ev);
-                } else {
+                if events.is_empty() {
                     app_state.gui.busy = false;
+                } else {
+                    for ev in events {
+                        app_state.gui.apply_event(ev);
+                    }
                 }
                 toasts_flag.store(!app_state.gui.toasts.is_empty(), Ordering::Relaxed);
             });
@@ -1400,6 +1540,19 @@ fn view_app_state(state: &RuneAppState, _cx: &mut Cx<RuneAppState>) -> El {
                     s.gui.status_message = format!("Error: {msg}");
                 }
             },
+            on_scan_orphans_and_outdated: |s: &mut RuneAppState| {
+                s.gui.busy = true;
+                s.gui.status_message =
+                    "Scanning orphaned app data and outdated packages...".to_string();
+                if let Err(msg) = s
+                    .coordinator
+                    .enqueue(GuiWorkerRequest::ScanOrphansAndOutdated)
+                {
+                    tracing::debug!(%msg, "gui command worker channel closed");
+                    s.gui.busy = false;
+                    s.gui.status_message = format!("Error: {msg}");
+                }
+            },
         },
     )
 }
@@ -1415,6 +1568,17 @@ fn render_gui_root<S: 'static>(
     let sidebar = render_sidebar(state, t, accent, handlers.on_nav);
     let main_pane = render_main_pane(state, t, accent, &handlers);
     let toast_stack = render_toast_stack(state, t, accent, &handlers);
+    let opt_confirm_overlay = if state.elevation_prompt.is_none() {
+        state.pending_opt_confirm.as_ref().map(|pending| {
+            el().key("opt-confirm-scrim")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(Color::BLACK.alpha(0.45))
+                .center()
+                .child(render_opt_confirm_modal(pending, t, accent, &handlers))
+        })
+    } else {
+        None
+    };
     let modal_overlay = state.elevation_prompt.as_ref().map(|prompt| {
         el().key("elevation-scrim")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -1437,6 +1601,7 @@ fn render_gui_root<S: 'static>(
         .child(sidebar)
         .child(main_pane)
         .children(toast_stack)
+        .children(opt_confirm_overlay)
         .children(modal_overlay)
 }
 
@@ -1977,12 +2142,12 @@ fn render_dashboard<S: 'static>(
         ));
 
     let host_summary = format!(
-        "Host: {} • OS: {} ({}) • Privilege: {:?} • Default Profile: {:?}",
+        "Host: {} • OS: {} ({}) • Privilege: {} • Default Profile: {}",
         state.profile.hostname,
         format_os(&state.profile.os),
         state.profile.arch,
-        state.profile.privilege,
-        state.config.default_profile
+        format_privilege_level(state.profile.privilege),
+        format_scan_profile(state.config.default_profile)
     );
 
     let platform_card = col()
@@ -2153,8 +2318,8 @@ fn render_cleanable_section<S: 'static>(
 
     if let Some(clean) = &state.clean_summary {
         let clean_msg = format!(
-            "Last Clean ({:?}): {} freed ({} ok, {} skipped, {} failed)",
-            clean.mode,
+            "Last Clean ({}): {} freed ({} ok, {} skipped, {} failed)",
+            format_deletion_mode(clean.mode),
             format_bytes(clean.freed_bytes),
             clean.succeeded_count,
             clean.skipped_count,
@@ -2198,16 +2363,16 @@ fn render_cleanable_section<S: 'static>(
         let elev = if needs_elev { " [Admin Required]" } else { "" };
         let meta = match section {
             GuiSection::DevCaches => format!(
-                "{:?} • [{}] • {}{}",
-                item.category,
+                "{} • [{}] • {}{}",
+                format_cleaner_category(item.category),
                 format_activity(item.activity.as_ref()),
                 format_bytes(item.size_bytes),
                 elev
             ),
             _ => format!(
-                "{:?} • {:?} • {}{}",
-                item.category,
-                item.risk,
+                "{} • {} • {}{}",
+                format_cleaner_category(item.category),
+                format_risk_level(item.risk),
                 format_bytes(item.size_bytes),
                 elev
             ),
@@ -2356,8 +2521,10 @@ fn render_elevation_modal<S: 'static>(
                 ),
         );
         format!(
-            "Optimization: {} • Category: {:?} • Risk: {:?}",
-            opt.title, opt.category, opt.risk
+            "Optimization: {} • Category: {} • Risk: {}",
+            opt.title,
+            format_optimization_category(opt.category),
+            format_optimization_risk(opt.risk)
         )
     } else {
         for (idx, (item, plan)) in prompt.elevated_items.iter().enumerate() {
@@ -2397,10 +2564,10 @@ fn render_elevation_modal<S: 'static>(
             );
         }
         format!(
-            "{} item(s) selected ({} require admin privileges) • Mode: {:?}",
+            "{} item(s) selected ({} require admin privileges) • Mode: {}",
             prompt.items.len(),
             prompt.elevated_items.len(),
-            prompt.mode
+            format_deletion_mode(prompt.mode)
         )
     };
 
@@ -3380,6 +3547,15 @@ fn render_disk_treemap(state: &GuiState, t: Theme) -> Option<El> {
         canvas = canvas.child(tile);
     }
 
+    let viewport = el()
+        .key("disk-treemap-viewport")
+        .w_full()
+        .h(TREEMAP_H)
+        .radius(radius::SM)
+        .clip_rounded(radius::SM)
+        .scroll_x()
+        .child(canvas);
+
     let title = format!(
         "Space Lens — {} ({} • {} tiles)",
         tree.name,
@@ -3397,13 +3573,14 @@ fn render_disk_treemap(state: &GuiState, t: Theme) -> Option<El> {
             .radius(radius::MD)
             .fill(t.card)
             .border(1.0, t.card_border)
+            .clip_rounded(radius::MD)
             .child(
                 text(title)
                     .key("disk-treemap-title")
                     .font(type_::SECTION)
                     .color(t.text),
             )
-            .child(canvas),
+            .child(viewport),
     )
 }
 
@@ -3958,8 +4135,8 @@ fn render_disk<S: 'static>(
 
     if let Some(clean) = &state.clean_summary {
         let clean_msg = format!(
-            "Last Clean ({:?}): {} freed ({} ok, {} skipped, {} failed)",
-            clean.mode,
+            "Last Clean ({}): {} freed ({} ok, {} skipped, {} failed)",
+            format_deletion_mode(clean.mode),
             format_bytes(clean.freed_bytes),
             clean.succeeded_count,
             clean.skipped_count,
@@ -4206,21 +4383,299 @@ fn render_disk<S: 'static>(
     container.child(media_card).child(broken_card)
 }
 
+fn render_opt_confirm_modal<S: 'static>(
+    pending: &OptimizationRecommendation,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> El {
+    let on_confirm = handlers.on_confirm_apply_opt;
+    let on_cancel = handlers.on_cancel_apply_opt;
+    let (cmd_line, elev_note) = match &pending.action {
+        OptimizationAction::Command {
+            program,
+            args,
+            requires_elevation,
+        } => (
+            format_opt_command(program, args),
+            if requires_elevation.is_some() {
+                "Administrator elevation will be requested after confirmation."
+            } else {
+                "Runs as current user without elevation."
+            },
+        ),
+        OptimizationAction::Advisory { .. } => {
+            (String::new(), "Advisory only; manual steps required.")
+        }
+    };
+    let confirm_desc = format!(
+        "Explicit Consent Required: Apply \"{}\" — command `{cmd_line}`. {elev_note}",
+        pending.title
+    );
+    col()
+        .key("opt-confirm-box")
+        .role("dialog")
+        .label(confirm_desc.clone())
+        .w(540.0)
+        .max_w(600.0)
+        .padding(20.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.5, accent)
+        .modal(true, move |s: &mut S| on_cancel(s))
+        .child(
+            text("Confirm Optimization Execution")
+                .key("opt-confirm-title")
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(confirm_desc)
+                .key("opt-confirm-desc")
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .key("opt-confirm-actions")
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(
+                    row()
+                        .key("opt-confirm-apply")
+                        .role("button")
+                        .label("Confirm & Apply")
+                        .focusable(true)
+                        .h(32.0)
+                        .px(14.0)
+                        .center_y()
+                        .radius(radius::SM)
+                        .fill(accent.alpha(0.28))
+                        .border(1.0, accent)
+                        .hover_fill(accent.alpha(0.38))
+                        .on_press(move |s: &mut S| on_confirm(s))
+                        .child(
+                            text("Confirm & Apply")
+                                .key("opt-confirm-apply-label")
+                                .font(type_::LABEL)
+                                .color(t.text),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("opt-confirm-cancel")
+                        .role("button")
+                        .label("Cancel")
+                        .focusable(true)
+                        .h(32.0)
+                        .px(14.0)
+                        .center_y()
+                        .radius(radius::SM)
+                        .fill(t.control_track)
+                        .border(1.0, t.card_border)
+                        .hover_fill(t.hover)
+                        .on_press(move |s: &mut S| on_cancel(s))
+                        .child(
+                            text("Cancel")
+                                .key("opt-confirm-cancel-label")
+                                .font(type_::LABEL)
+                                .color(t.text_secondary),
+                        ),
+                ),
+        )
+}
+
+fn render_orphans_and_outdated_card<S: 'static>(
+    state: &GuiState,
+    t: Theme,
+    accent: Color,
+    handlers: &GuiViewHandlers<S>,
+) -> El {
+    let on_scan = handlers.on_scan_orphans_and_outdated;
+    let orphan_bytes: u64 = state
+        .orphaned_app_data
+        .iter()
+        .fold(0u64, |acc, entry| acc.saturating_add(entry.size_bytes));
+    let outdated_count = state
+        .outdated_report
+        .as_ref()
+        .map_or(0, |report| report.packages.len());
+    let summary_text = match &state.outdated_report {
+        Some(report) => format!(
+            "Orphaned App Data: {} entry(s) ({}) • Outdated Packages: {} update(s) across {} manager(s) ({} ms)",
+            state.orphaned_app_data.len(),
+            format_bytes(orphan_bytes),
+            report.packages.len(),
+            report.checked_managers.len(),
+            report.duration_ms
+        ),
+        None if !state.orphaned_app_data.is_empty() => format!(
+            "Orphaned App Data: {} entry(s) ({}) • Outdated Packages: not scanned yet",
+            state.orphaned_app_data.len(),
+            format_bytes(orphan_bytes),
+        ),
+        None => {
+            "Check for leftover uninstalled app data and outdated system/dev packages.".to_string()
+        }
+    };
+
+    let scan_btn = row()
+        .key("opt-scan-orphans-outdated-btn")
+        .role("button")
+        .label("Scan Orphans & Outdated")
+        .focusable(true)
+        .h(28.0)
+        .px(10.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(accent.alpha(0.20))
+        .border(1.0, accent)
+        .hover_fill(accent.alpha(0.32))
+        .on_press(move |s: &mut S| on_scan(s))
+        .child(
+            text("Scan Orphans & Outdated")
+                .key("opt-scan-orphans-outdated-btn-label")
+                .font(type_::LABEL)
+                .color(t.text),
+        );
+
+    let mut card = col()
+        .key("opt-orphans-outdated")
+        .role("region")
+        .label(format!(
+            "Orphaned App Data & Outdated Packages — {summary_text}"
+        ))
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .radius(radius::MD)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    text("Orphaned App Data & Outdated Packages")
+                        .key("opt-orphans-outdated-title")
+                        .font(type_::SECTION)
+                        .color(t.text),
+                )
+                .child(scan_btn),
+        )
+        .child(
+            text(summary_text)
+                .key("opt-orphans-outdated-summary")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+
+    if !state.orphaned_app_data.is_empty() {
+        let mut orphans_col = col().key("opt-orphans-list").w_full().gap(6.0);
+        for (idx, entry) in state.orphaned_app_data.iter().take(5).enumerate() {
+            let line = format!(
+                "{} • {} ({}) • {}",
+                entry.app_guess,
+                format_remnant_kind(entry.kind),
+                format_remnant_confidence(entry.confidence),
+                format_bytes(entry.size_bytes)
+            );
+            let path_text = entry.path.to_string_lossy().into_owned();
+            orphans_col = orphans_col.child(
+                col()
+                    .key(format!("opt-orphan-{idx}"))
+                    .role("listitem")
+                    .label(format!("{line} — {path_text}"))
+                    .w_full()
+                    .padding(8.0)
+                    .gap(2.0)
+                    .radius(radius::SM)
+                    .fill(t.control_track)
+                    .border(1.0, t.card_border)
+                    .child(
+                        text(line)
+                            .key(format!("opt-orphan-{idx}-label"))
+                            .font(type_::LABEL)
+                            .color(t.text),
+                    )
+                    .child(
+                        text(path_text)
+                            .key(format!("opt-orphan-{idx}-path"))
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    ),
+            );
+        }
+        card = card.child(orphans_col);
+    }
+
+    if let Some(report) = &state.outdated_report
+        && outdated_count > 0
+    {
+        let mut pkg_col = col().key("opt-outdated-list").w_full().gap(6.0);
+        for (idx, pkg) in report.packages.iter().take(5).enumerate() {
+            let line = format!(
+                "[{}] {} ({} -> {})",
+                pkg.manager, pkg.name, pkg.current_version, pkg.latest_version
+            );
+            pkg_col = pkg_col.child(
+                col()
+                    .key(format!("opt-outdated-{idx}"))
+                    .role("listitem")
+                    .label(format!("{line} • {}", pkg.update_command))
+                    .w_full()
+                    .padding(8.0)
+                    .gap(2.0)
+                    .radius(radius::SM)
+                    .fill(t.control_track)
+                    .border(1.0, t.card_border)
+                    .child(
+                        text(line)
+                            .key(format!("opt-outdated-{idx}-label"))
+                            .font(type_::LABEL)
+                            .color(t.text),
+                    )
+                    .child(
+                        text(pkg.update_command.clone())
+                            .key(format!("opt-outdated-{idx}-cmd"))
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    ),
+            );
+        }
+        card = card.child(pkg_col);
+    }
+
+    card
+}
+
 fn render_optimize<S: 'static>(
     state: &GuiState,
     t: Theme,
     accent: Color,
     handlers: &GuiViewHandlers<S>,
 ) -> El {
+    let orphans_outdated_card = render_orphans_and_outdated_card(state, t, accent, handlers);
     let Some(report) = &state.optimizations else {
-        return col().gap(10.0).child(
-            text(
-                "No optimization scan results yet. Click Refresh to inspect system optimizations.",
+        return col()
+            .gap(12.0)
+            .child(
+                text(
+                    "No optimization scan results yet. Click Refresh to inspect system optimizations.",
+                )
+                .key("opt-empty")
+                .font(type_::BODY)
+                .color(t.text_secondary),
             )
-            .key("opt-empty")
-            .font(type_::BODY)
-            .color(t.text_secondary),
-        );
+            .child(orphans_outdated_card);
     };
 
     let command_count = report
@@ -4266,8 +4721,10 @@ fn render_optimize<S: 'static>(
             _ => t.text_secondary,
         };
         let result_msg = format!(
-            "Last Result — {} ({:?}): {}",
-            last_res.title, last_res.outcome, last_res.detail
+            "Last Result — {} ({}): {}",
+            last_res.title,
+            format_optimization_outcome(last_res.outcome),
+            last_res.detail
         );
         container = container.child(
             col()
@@ -4289,113 +4746,15 @@ fn render_optimize<S: 'static>(
         );
     }
 
-    if let Some(pending) = &state.pending_opt_confirm {
-        let on_confirm = handlers.on_confirm_apply_opt;
-        let on_cancel = handlers.on_cancel_apply_opt;
-        let (cmd_line, elev_note) = match &pending.action {
-            OptimizationAction::Command {
-                program,
-                args,
-                requires_elevation,
-            } => (
-                format_opt_command(program, args),
-                if requires_elevation.is_some() {
-                    "Administrator elevation will be requested after confirmation."
-                } else {
-                    "Runs as current user without elevation."
-                },
-            ),
-            OptimizationAction::Advisory { .. } => {
-                (String::new(), "Advisory only; manual steps required.")
-            }
-        };
-        let confirm_desc = format!(
-            "Explicit Consent Required: Apply \"{}\" — command `{cmd_line}`. {elev_note}",
-            pending.title
-        );
-        container = container.child(
-            col()
-                .key("opt-confirm-box")
-                .role("region")
-                .label(confirm_desc.clone())
-                .w_full()
-                .padding(14.0)
-                .gap(8.0)
-                .radius(radius::MD)
-                .fill(accent.alpha(0.10))
-                .border(1.5, accent)
-                .child(
-                    text("Confirm Optimization Execution")
-                        .key("opt-confirm-title")
-                        .font(type_::SECTION)
-                        .color(t.text),
-                )
-                .child(
-                    text(confirm_desc)
-                        .key("opt-confirm-desc")
-                        .font(type_::BODY)
-                        .color(t.text_secondary)
-                        .wrap(),
-                )
-                .child(
-                    row()
-                        .key("opt-confirm-actions")
-                        .w_full()
-                        .justify_end()
-                        .gap(8.0)
-                        .child(
-                            row()
-                                .key("opt-confirm-apply")
-                                .role("button")
-                                .label("Confirm & Apply")
-                                .focusable(true)
-                                .h(32.0)
-                                .px(14.0)
-                                .center_y()
-                                .radius(radius::SM)
-                                .fill(accent.alpha(0.28))
-                                .border(1.0, accent)
-                                .hover_fill(accent.alpha(0.38))
-                                .on_press(move |s: &mut S| on_confirm(s))
-                                .child(
-                                    text("Confirm & Apply")
-                                        .key("opt-confirm-apply-label")
-                                        .font(type_::LABEL)
-                                        .color(t.text),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .key("opt-confirm-cancel")
-                                .role("button")
-                                .label("Cancel")
-                                .focusable(true)
-                                .h(32.0)
-                                .px(14.0)
-                                .center_y()
-                                .radius(radius::SM)
-                                .fill(t.control_track)
-                                .border(1.0, t.card_border)
-                                .hover_fill(t.hover)
-                                .on_press(move |s: &mut S| on_cancel(s))
-                                .child(
-                                    text("Cancel")
-                                        .key("opt-confirm-cancel-label")
-                                        .font(type_::LABEL)
-                                        .color(t.text_secondary),
-                                ),
-                        ),
-                ),
-        );
-    }
-
     if report.recommendations.is_empty() {
-        return container.child(
-            text("No optimization recommendations detected for this host.")
-                .key("opt-empty")
-                .font(type_::BODY)
-                .color(t.text_secondary),
-        );
+        return container
+            .child(
+                text("No optimization recommendations detected for this host.")
+                    .key("opt-empty")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+            )
+            .child(orphans_outdated_card);
     }
 
     let on_select_opt = handlers.on_select_opt;
@@ -4421,7 +4780,10 @@ fn render_optimize<S: 'static>(
             } => "[Command]",
             OptimizationAction::Advisory { .. } => "[Advisory]",
         };
-        let badge_line = format!("[{severity_label}] {:?} • {action_badge}", rec.category);
+        let badge_line = format!(
+            "[{severity_label}] {} • {action_badge}",
+            format_optimization_category(rec.category)
+        );
         let a11y = format!("{badge_line} {}", rec.title);
         let rec_id = rec.id.clone();
 
@@ -4482,10 +4844,10 @@ fn render_optimize<S: 'static>(
             OptimizationAction::Advisory { .. } => "[Advisory]",
         };
         let meta_line = format!(
-            "[{}] {:?} • Risk: {:?} • Reversible: {} • {action_badge}",
+            "[{}] {} • Risk: {} • Reversible: {} • {action_badge}",
             format_opt_severity(rec.severity),
-            rec.category,
-            rec.risk,
+            format_optimization_category(rec.category),
+            format_optimization_risk(rec.risk),
             if rec.reversible { "Yes" } else { "No" }
         );
         let evidence_text = if rec.summary.evidence.is_empty() {
@@ -4685,7 +5047,7 @@ fn render_optimize<S: 'static>(
         container = container.child(detail);
     }
 
-    container
+    container.child(orphans_outdated_card)
 }
 
 fn opt_summary_block(key: &str, heading: &str, body: &str, t: Theme) -> El {
@@ -5119,11 +5481,21 @@ mod tests {
         assert!(!r2.cancel.is_cancelled());
     }
 
-    #[test]
-    fn refresh_snapshot_preserves_open_elevation_prompt_and_error() {
-        let backend = broomie_core::MockCoreBackend::new();
-        let mut gui = GuiState::from_backend(&backend);
-        let snapshot = GuiState::from_backend(&backend);
+    #[tokio::test]
+    async fn refresh_snapshot_preserves_open_elevation_prompt_and_error() {
+        let backend: Arc<dyn CoreBackend> = Arc::new(broomie_core::MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend.clone());
+        let mut gui = adapter.initial_state();
+        let mut snapshot = adapter.initial_state();
+
+        let existing_scan = broomie_core::ScanSummary {
+            profile: broomie_core::ScanProfile::Quick,
+            items: Vec::new(),
+            total_bytes: 12_345,
+            selected_bytes: 0,
+            duration_ms: 1,
+        };
+        gui.scan_summary = Some(existing_scan);
 
         gui.elevation_prompt = Some(GuiElevationPrompt {
             items: Vec::new(),
@@ -5138,14 +5510,90 @@ mod tests {
         gui.busy = true;
         gui.status_message = "Authenticating elevation...".to_string();
 
-        // Stale refresh (is_latest == false) must not wipe prompt, error, busy, or status_message.
-        apply_refresh_snapshot(&mut gui, snapshot, false);
+        adapter
+            .refresh_section(&mut snapshot, GuiSection::Dashboard)
+            .await
+            .expect("dashboard snapshot");
+        snapshot.status_message = "Background refresh completed".to_string();
+        snapshot.busy = false;
+
+        // Stale refresh (is_latest == false) must not wipe ANY state, including resources.
+        apply_refresh_snapshot(&mut gui, snapshot.clone(), false);
         let prompt = gui.elevation_prompt.as_ref().expect("prompt preserved");
         assert_eq!(prompt.error.as_deref(), Some("Sorry, try again."));
         assert_eq!(prompt.attempts, 1);
         assert!(prompt.submitting);
         assert!(gui.busy);
         assert_eq!(gui.status_message, "Authenticating elevation...");
+        assert_eq!(
+            gui.scan_summary.as_ref().map(|s| s.total_bytes),
+            Some(12_345)
+        );
+        assert!(gui.resources.is_none());
+
+        // Even when is_latest == true, open elevation_prompt must keep status_message, busy, and scan_summary intact.
+        apply_refresh_snapshot(&mut gui, snapshot, true);
+        let prompt = gui.elevation_prompt.as_ref().expect("prompt preserved");
+        assert_eq!(prompt.error.as_deref(), Some("Sorry, try again."));
+        assert_eq!(prompt.attempts, 1);
+        assert!(prompt.submitting);
+        assert!(gui.busy);
+        assert_eq!(gui.status_message, "Authenticating elevation...");
+        assert_eq!(
+            gui.scan_summary.as_ref().map(|s| s.total_bytes),
+            Some(12_345)
+        );
+        assert!(gui.resources.is_some());
+    }
+
+    #[tokio::test]
+    async fn refresh_snapshot_partial_and_stale_never_wipe_loaded_sections() {
+        let backend: Arc<dyn CoreBackend> = Arc::new(broomie_core::MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend.clone());
+        let mut gui = adapter.initial_state();
+        adapter
+            .refresh_section(&mut gui, GuiSection::Dashboard)
+            .await
+            .expect("dashboard");
+        adapter
+            .refresh_section(&mut gui, GuiSection::Disk)
+            .await
+            .expect("disk");
+        adapter
+            .refresh_section(&mut gui, GuiSection::JunkRadar)
+            .await
+            .expect("junk radar");
+        let loaded_large_len = gui.large_files.len();
+        assert!(gui.resources.is_some());
+        assert!(gui.agents.is_some());
+        assert!(gui.junk_report.is_some());
+        assert!(gui.disk_tree.is_some());
+        assert!(loaded_large_len > 0);
+        gui.status_message = "Current UI state".to_string();
+
+        // Stale snapshot (is_latest == false) with newer status must be completely ignored.
+        let mut stale = adapter.initial_state();
+        stale.status_message = "Stale overwrite".to_string();
+        stale.section = GuiSection::Disk;
+        apply_refresh_snapshot(&mut gui, stale, false);
+        assert_eq!(gui.status_message, "Current UI state");
+        assert!(gui.resources.is_some());
+        assert!(gui.agents.is_some());
+        assert!(gui.junk_report.is_some());
+        assert!(gui.disk_tree.is_some());
+        assert_eq!(gui.large_files.len(), loaded_large_len);
+
+        // Partial unrelated refresh (Monitor) with None/empty fields must not wipe existing loaded sections.
+        let mut partial = adapter.initial_state();
+        partial.section = GuiSection::Monitor;
+        partial.status_message = "Monitor refreshed".to_string();
+        apply_refresh_snapshot(&mut gui, partial, true);
+        assert_eq!(gui.status_message, "Monitor refreshed");
+        assert!(gui.resources.is_some());
+        assert!(gui.agents.is_some());
+        assert!(gui.junk_report.is_some());
+        assert!(gui.disk_tree.is_some());
+        assert_eq!(gui.large_files.len(), loaded_large_len);
     }
 
     #[test]

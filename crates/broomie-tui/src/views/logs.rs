@@ -7,7 +7,8 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, 
 
 use crate::app::{AppState, FocusPane, LogFilter};
 use crate::components::widgets::{
-    format_os_label, format_privilege_label, glyphs, render_inline_search_bar, render_subview_strip,
+    format_os_label, format_privilege_label, glyphs, render_inline_search_bar,
+    render_scrollable_paragraph, render_subview_strip,
 };
 use crate::i18n::tr;
 
@@ -214,7 +215,15 @@ fn render_master_pane(
             Constraint::Min(14),
         ],
     )
-    .header(Row::new(vec!["Level", "Time", "Source", "Message"]).style(palette.title_style()))
+    .header(
+        Row::new(vec![
+            tr(state.language, "logs.col_level"),
+            tr(state.language, "logs.col_time"),
+            tr(state.language, "logs.col_source"),
+            tr(state.language, "logs.col_message"),
+        ])
+        .style(palette.title_style()),
+    )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
     frame.render_stateful_widget(table, table_area, &mut table_state);
@@ -224,7 +233,7 @@ fn render_master_pane(
 fn render_detail_pane(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &AppState,
+    state: &mut AppState,
     selected_entry: Option<&broomie_core::DiagnosticEntry>,
     compact_back_hint: bool,
 ) {
@@ -275,26 +284,41 @@ fn render_detail_pane(
         }
         lines.extend([
             Line::from(vec![
-                Span::styled("Timestamp: ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "radar.field_timestamp")),
+                    palette.muted_style(),
+                ),
                 Span::raw(entry.timestamp.to_rfc3339()),
             ]),
             Line::from(vec![
-                Span::styled("Level:     ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "logs.col_level")),
+                    palette.muted_style(),
+                ),
                 Span::styled(entry.level.as_str(), lvl_style),
             ]),
             Line::from(vec![
-                Span::styled("Source:    ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "logs.col_source")),
+                    palette.muted_style(),
+                ),
                 Span::styled(entry.source.clone(), Style::default().fg(palette.accent)),
             ]),
             Line::from(vec![
-                Span::styled("Host:      ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "logs.field_host")),
+                    palette.muted_style(),
+                ),
                 Span::raw(format!(
                     "{os_label} / {} ({priv_label})",
                     state.profile.arch
                 )),
             ]),
             Line::from(""),
-            Line::from(Span::styled("Message:", palette.title_style())),
+            Line::from(Span::styled(
+                format!("{}:", tr(state.language, "logs.col_message")),
+                palette.title_style(),
+            )),
             Line::from(entry.message.clone()),
         ]);
 
@@ -302,18 +326,23 @@ fn render_detail_pane(
             && !detail.trim().is_empty()
         {
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled("Detail:", palette.title_style())));
+            lines.push(Line::from(Span::styled(
+                format!("{}:", tr(state.language, "logs.field_detail")),
+                palette.title_style(),
+            )));
             for d_line in detail.lines() {
                 lines.push(Line::from(d_line.to_string()));
             }
         }
 
-        frame.render_widget(
-            Paragraph::new(lines)
-                .scroll((state.inspector_scroll, 0))
-                .wrap(Wrap { trim: false }),
+        let max_scroll = render_scrollable_paragraph(
+            frame,
             detail_inner,
+            lines,
+            &mut state.inspector_scroll,
+            None,
         );
+        state.inspector_max_scroll = Some(max_scroll);
     } else {
         frame.render_widget(
             Paragraph::new(tr(state.language, "logs.no_selection"))

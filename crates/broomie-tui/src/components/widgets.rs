@@ -10,7 +10,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Sparkline};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Sparkline, Wrap};
 
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
@@ -884,4 +884,47 @@ pub fn format_health_grade_label(grade: HealthGrade, lang: Language) -> &'static
         HealthGrade::Warning => tr(lang, "health.warning"),
         HealthGrade::Critical => tr(lang, "health.critical"),
     }
+}
+
+/// Estimates rendered line count for wrapped lines at `width` columns.
+pub fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
+    if width == 0 {
+        return 0;
+    }
+    let w = width as usize;
+    lines
+        .iter()
+        .map(|line| {
+            let line_w = line.width();
+            if line_w == 0 { 1 } else { line_w.div_ceil(w) }
+        })
+        .sum()
+}
+
+/// Renders a wrapped, scrollable [`Paragraph`] inside `area`, clamping `scroll` against the
+/// wrapped line count and returning the computed `max_scroll` for the frame.
+pub fn render_scrollable_paragraph(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    lines: Vec<Line<'static>>,
+    scroll: &mut u16,
+    style: Option<Style>,
+) -> u16 {
+    if area.width == 0 || area.height == 0 {
+        *scroll = 0;
+        return 0;
+    }
+    let total_lines = wrapped_line_count(&lines, area.width);
+    let max_scroll = total_lines
+        .saturating_sub(area.height as usize)
+        .min(u16::MAX as usize) as u16;
+    *scroll = (*scroll).min(max_scroll);
+    let mut para = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((*scroll, 0));
+    if let Some(st) = style {
+        para = para.style(st);
+    }
+    frame.render_widget(para, area);
+    max_scroll
 }

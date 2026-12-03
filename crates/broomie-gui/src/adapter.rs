@@ -413,6 +413,26 @@ impl GuiAdapter {
             .await
     }
 
+    /// Scans orphaned application data remnants and outdated packages without slowing initial boot.
+    pub async fn refresh_orphans_and_outdated(&self, state: &mut GuiState) -> Result<(), GuiError> {
+        self.refresh_orphans_and_outdated_cancellable(state, CancellationToken::new())
+            .await
+    }
+
+    /// Scans orphaned application data remnants and outdated packages respecting `cancel`.
+    pub async fn refresh_orphans_and_outdated_cancellable(
+        &self,
+        state: &mut GuiState,
+        cancel: CancellationToken,
+    ) -> Result<(), GuiError> {
+        let cmds = [
+            CoreCommand::ScanOrphanedAppData,
+            CoreCommand::ScanOutdatedPackages,
+        ];
+        self.dispatch_section_commands(state, "Orphans & Outdated", cmds, cancel)
+            .await
+    }
+
     /// Installs the opt-in read-only Sentinel background watcher service.
     pub async fn install_sentinel(&self, state: &mut GuiState) -> Result<(), GuiError> {
         self.install_sentinel_cancellable(state, CancellationToken::new())

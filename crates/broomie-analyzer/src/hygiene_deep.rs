@@ -366,49 +366,95 @@ fn verify_jpeg(path: &Path, file: &mut File, size_bytes: u64, header: &[u8]) -> 
         return Err("missing JPEG SOI marker".to_string());
     }
 
-    let last_nonzero = find_last_nonzero_offset(file, size_bytes)?;
-    if last_nonzero < 3 {
-        return Err("missing JPEG EOI marker".to_string());
-    }
-
-    file.seek(SeekFrom::Start(last_nonzero - 1))
-        .map_err(|e| format!("failed to seek JPEG EOI marker: {e}"))?;
-    let mut eoi = [0u8; 2];
-    file.read_exact(&mut eoi)
-        .map_err(|e| format!("failed to read JPEG EOI marker: {e}"))?;
-    if eoi != [0xFF, 0xD9] {
-        return Err("missing JPEG EOI marker".to_string());
-    }
-
     if size_bytes <= SMALL_IMAGE_DECODE_LIMIT_BYTES {
         let bytes = read_entire_file(file, size_bytes)
             .map_err(|e| format!("failed reading JPEG for decode ({}): {e}", path.display()))?;
+        if !bytes_contain_jpeg_eoi(&bytes) {
+            return Err("missing JPEG EOI marker".to_string());
+        }
         image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
             .map_err(|e| format!("JPEG decode failed: {e}"))?;
+        return Ok(());
+    }
+
+    if !file_contains_jpeg_eoi(file, size_bytes)? {
+        return Err("missing JPEG EOI marker".to_string());
     }
 
     Ok(())
 }
 
-fn find_last_nonzero_offset(file: &mut File, size_bytes: u64) -> Result<u64, String> {
-    const CHUNK_SIZE: u64 = 4096;
+fn file_contains_jpeg_eoi(file: &mut File, size_bytes: u64) -> Result<bool, String> {
+    const CHUNK_SIZE: u64 = 64 * 1024;
     let mut end = size_bytes;
-    let mut buf = vec![0u8; CHUNK_SIZE as usize];
+    let mut buf = vec![0u8; (CHUNK_SIZE as usize) + 1];
 
-    while end > 0 {
-        let start = end.saturating_sub(CHUNK_SIZE);
+    // Scan backwards in chunks with a 1-byte overlap so an EOI marker (`FF D9`) split
+    // across a chunk boundary is never missed, while normal JPEGs match in the first read
+    // and Motion Photos / MPF files still locate EOI before their appended payload.
+    while end > 2 {
+        let start = end.saturating_sub(CHUNK_SIZE).max(2);
         let len = (end - start) as usize;
-        file.seek(SeekFrom::Start(start))
-            .map_err(|e| format!("failed to seek file tail: {e}"))?;
-        file.read_exact(&mut buf[..len])
-            .map_err(|e| format!("failed to read file tail: {e}"))?;
-        if let Some(rel_idx) = buf[..len].iter().rposition(|&b| b != 0) {
-            return Ok(start + rel_idx as u64);
+        if len < 2 {
+            break;
         }
-        end = start;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| format!("failed to seek JPEG tail: {e}"))?;
+        file.read_exact(&mut buf[..len])
+            .map_err(|e| format!("failed to read JPEG tail: {e}"))?;
+        if buf[..len].windows(2).any(|w| w == [0xFF, 0xD9]) {
+            return Ok(true);
+        }
+        if start == 2 {
+            break;
+        }
+        end = start + 1;
     }
 
-    Ok(0)
+    Ok(false)
+}
+
+fn bytes_contain_jpeg_eoi(bytes: &[u8]) -> bool {
+    let mut i = 2usize; // skip SOI (FF D8)
+    while i + 1 < bytes.len() {
+        if bytes[i] != 0xFF {
+            break;
+        }
+        while i + 1 < bytes.len() && bytes[i + 1] == 0xFF {
+            i += 1;
+        }
+        if i + 1 >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i + 1];
+        i += 2;
+        match marker {
+            0xD9 => return true,
+            0x00 | 0x01 | 0xD0..=0xD8 => continue,
+            0xDA => {
+                if i + 1 >= bytes.len() {
+                    return false;
+                }
+                let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+                if seg_len < 2 || i + seg_len > bytes.len() {
+                    return false;
+                }
+                i += seg_len;
+                return bytes[i..].windows(2).any(|w| w == [0xFF, 0xD9]);
+            }
+            _ => {
+                if i + 1 >= bytes.len() {
+                    return false;
+                }
+                let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+                if seg_len < 2 || i + seg_len > bytes.len() {
+                    return false;
+                }
+                i += seg_len;
+            }
+        }
+    }
+    false
 }
 
 fn verify_zip(file: &mut File, size_bytes: u64, header: &[u8]) -> Result<(), String> {
@@ -503,10 +549,22 @@ fn extensions_are_compatible(current: &str, detected_ext: &str, detected_mime: &
         {
             return true;
         }
-        "elf" if matches!(current, "elf" | "so" | "o" | "ko" | "node" | "axf" | "bin") => {
+        "elf"
+            if matches!(
+                current,
+                "elf" | "so" | "o" | "ko" | "node" | "axf" | "bin" | "appimage"
+            ) =>
+        {
             return true;
         }
         "mach" if matches!(current, "mach" | "dylib" | "so" | "o" | "bundle") => {
+            return true;
+        }
+        "gz" if matches!(current, "gz" | "tgz" | "svgz" | "crate") => return true,
+        "bz2" if matches!(current, "bz2" | "tbz" | "tbz2") => return true,
+        "xz" if matches!(current, "xz" | "txz") => return true,
+        "zst" if matches!(current, "zst" | "zstd" | "tzst") => return true,
+        "sqlite" if matches!(current, "sqlite" | "sqlite3" | "db" | "db3" | "s3db") => {
             return true;
         }
         _ => {}
@@ -588,6 +646,7 @@ fn is_zip_container_extension(ext: &str) -> bool {
             | "zipx"
             | "cbz"
             | "aab"
+            | "aar"
             | "ipa"
             | "appx"
             | "msix"
@@ -637,4 +696,52 @@ fn is_markup_extension(ext: &str) -> bool {
             | "ui"
             | "qrc"
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    #[test]
+    fn verify_jpeg_accepts_large_jpeg_with_trailing_motion_photo_payload() {
+        let tmp = tempdir().unwrap();
+        let ok_large = tmp.path().join("motion_large.jpg");
+        {
+            let mut f = File::create(&ok_large).unwrap();
+            // SOI + minimal SOS + EOI + 17 MiB trailing MP4 Motion Photo payload (> 16 MiB)
+            f.write_all(&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9])
+                .unwrap();
+            f.seek(SeekFrom::Start(
+                SMALL_IMAGE_DECODE_LIMIT_BYTES + 1024 * 1024,
+            ))
+            .unwrap();
+            f.write_all(b"ftypmp42motion").unwrap();
+        }
+        let size = std::fs::metadata(&ok_large).unwrap().len();
+        assert!(size > SMALL_IMAGE_DECODE_LIMIT_BYTES);
+        let mut file = File::open(&ok_large).unwrap();
+        let mut header = [0u8; 64];
+        let n = read_up_to(&mut file, &mut header).unwrap();
+        assert!(verify_jpeg(&ok_large, &mut file, size, &header[..n]).is_ok());
+
+        // Large file missing EOI anywhere must still fail.
+        let bad_large = tmp.path().join("truncated_large.jpg");
+        {
+            let mut f = File::create(&bad_large).unwrap();
+            f.write_all(&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00])
+                .unwrap();
+            f.seek(SeekFrom::Start(
+                SMALL_IMAGE_DECODE_LIMIT_BYTES + 1024 * 1024,
+            ))
+            .unwrap();
+            f.write_all(b"EOF").unwrap();
+        }
+        let bad_size = std::fs::metadata(&bad_large).unwrap().len();
+        let mut bad_file = File::open(&bad_large).unwrap();
+        let n_bad = read_up_to(&mut bad_file, &mut header).unwrap();
+        assert!(verify_jpeg(&bad_large, &mut bad_file, bad_size, &header[..n_bad]).is_err());
+    }
 }

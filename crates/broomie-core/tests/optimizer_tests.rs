@@ -372,7 +372,7 @@ fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
             .iter()
             .filter(|r| r.is_supported(&linux_prof))
             .count(),
-        10
+        12
     );
     assert_eq!(
         builtins
@@ -380,7 +380,7 @@ fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
             .iter()
             .filter(|r| r.is_supported(&mac_prof))
             .count(),
-        8
+        10
     );
     assert_eq!(
         builtins
@@ -388,9 +388,21 @@ fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
             .iter()
             .filter(|r| r.is_supported(&win_prof))
             .count(),
-        4
+        5
     );
-    assert_eq!(builtins.rules().len(), 22);
+    assert_eq!(builtins.rules().len(), 24);
+    assert!(
+        builtins
+            .rules()
+            .iter()
+            .any(|r| r.id() == "opt.hardware.health")
+    );
+    assert!(
+        builtins
+            .rules()
+            .iter()
+            .any(|r| r.id() == "opt.storage.btrfs_snapshots")
+    );
 
     let mut custom_reg = OptimizationRegistry::new();
     custom_reg.register(Box::new(DummyRule));
@@ -745,7 +757,7 @@ async fn real_core_backend_apply_optimization_with_mock_elevation_runner_and_rea
     let ro_scan = dispatch(&ro_backend, CoreCommand::ScanOptimizations).await;
     assert!(matches!(
         ro_scan.as_slice(),
-        [CoreEvent::OptimizationsReady(r)] if r.scanned_rules == 10
+        [CoreEvent::OptimizationsReady(r)] if r.scanned_rules == 12
     ));
 
     let (tx_ro, _rx_ro) = mpsc::channel(8);

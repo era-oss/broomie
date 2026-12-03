@@ -179,14 +179,39 @@ fn non_interactive_dev_clean_and_uninstall_refuse_without_yes() {
         "dev --clean must not delete without -y"
     );
 
-    let uninst_out = broomie_cmd(home.path())
+    // Nonexistent app exits cleanly without prompting
+    let uninst_missing = broomie_cmd(home.path())
         .args(["uninstall", "nonexistent-app"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run uninstall nonexistent-app");
+    assert!(
+        uninst_missing.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&uninst_missing.stderr)
+    );
+    let missing_stdout = String::from_utf8_lossy(&uninst_missing.stdout);
+    assert!(
+        missing_stdout.contains("No matching app or remnants found"),
+        "unexpected stdout: {missing_stdout}"
+    );
+
+    // Existing remnant still refuses non-interactive uninstall without -y
+    let remnant_dir = home.path().join(".config/demo-orphan-app");
+    std::fs::create_dir_all(&remnant_dir).expect("create remnant dir");
+    std::fs::write(remnant_dir.join("prefs.json"), b"{}").expect("write remnant file");
+    let uninst_out = broomie_cmd(home.path())
+        .args(["uninstall", "demo-orphan-app"])
         .stdin(Stdio::null())
         .output()
         .expect("run uninstall");
     assert!(!uninst_out.status.success());
     let stderr = String::from_utf8_lossy(&uninst_out.stderr);
     assert!(stderr.contains("refusing non-interactive"));
+    assert!(
+        remnant_dir.exists(),
+        "uninstall must not delete remnants without -y"
+    );
 }
 
 #[test]

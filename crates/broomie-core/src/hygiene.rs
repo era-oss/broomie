@@ -80,6 +80,7 @@ fn escape_systemd_exec_arg(raw: &str) -> String {
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('%', "%%")
+        .replace('$', "$$")
 }
 
 fn escape_xml(raw: &str) -> String {
@@ -430,14 +431,134 @@ pub fn uninstall_hygiene_timer_with_runner(
         }
         OsKind::Windows { .. } => {
             let task_name = windows_task_name(profile_name);
-            runner.run("schtasks", &["/Delete", "/F", "/TN", &task_name])?;
+            let detail = match runner.run("schtasks", &["/Delete", "/F", "/TN", &task_name]) {
+                Ok(_) => format!("Deleted scheduled task {task_name}"),
+                Err(err) if is_schtasks_missing_error(&err.to_string()) => {
+                    tracing::debug!(%err, task_name, "scheduled task already absent during hygiene uninstall");
+                    format!("Scheduled task {task_name} was not installed (already absent)")
+                }
+                Err(err) => return Err(err.into()),
+            };
             Ok(TimerStatus {
                 installed: false,
                 backend: "windows-task-scheduler".to_string(),
                 unit_path: None,
                 interval_minutes: None,
-                detail: format!("Deleted scheduled task {task_name}"),
+                detail,
             })
         }
+    }
+}
+
+fn is_schtasks_missing_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("cannot find")
+        || lower.contains("does not exist")
+        || lower.contains("not exist")
+        || lower.contains("not found")
+        || lower.contains("no such")
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::sync::Mutex;
+
+    use broomie_monitor::MonitorError;
+    use broomie_platform::PrivilegeLevel;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct StubRunner {
+        result: Mutex<Option<Result<String, MonitorError>>>,
+    }
+
+    impl StubRunner {
+        fn with_err(msg: &str) -> Self {
+            Self {
+                result: Mutex::new(Some(Err(MonitorError::TimerCommand(msg.to_string())))),
+            }
+        }
+
+        fn ok() -> Self {
+            Self {
+                result: Mutex::new(Some(Ok(String::new()))),
+            }
+        }
+    }
+
+    impl TimerCommandRunner for StubRunner {
+        fn run(&self, _program: &str, _args: &[&str]) -> Result<String, MonitorError> {
+            self.result
+                .lock()
+                .expect("lock")
+                .take()
+                .unwrap_or_else(|| Ok(String::new()))
+        }
+    }
+
+    fn windows_profile() -> PlatformProfile {
+        PlatformProfile {
+            os: OsKind::Windows {
+                build: "26100".to_string(),
+            },
+            arch: "x86_64".to_string(),
+            hostname: "win-host".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn systemd_exec_arg_escapes_dollar_percent_quotes_and_backslashes() {
+        let bin = Path::new(r#"/opt/$HOME/my "app"\bin/%u/broomie"#);
+        let unit = render_systemd_hygiene_service(bin, "daily-safe");
+        assert!(
+            unit.contains(
+                r#"ExecStart="/opt/$$HOME/my \"app\"\\bin/%%u/broomie" hygiene run daily-safe"#
+            ),
+            "unexpected systemd unit:\n{unit}"
+        );
+    }
+
+    #[test]
+    fn windows_hygiene_uninstall_is_idempotent_when_task_missing_but_propagates_other_errors() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let profile = windows_profile();
+
+        let ok_status =
+            uninstall_hygiene_timer_with_runner(&profile, &paths, "daily-safe", &StubRunner::ok())
+                .expect("normal uninstall succeeds");
+        assert!(!ok_status.installed);
+
+        for missing_msg in [
+            "ERROR: The system cannot find the file specified.",
+            "ERROR: The specified task name \"BroomieHygiene-daily-safe\" does not exist in the system.",
+        ] {
+            let status = uninstall_hygiene_timer_with_runner(
+                &profile,
+                &paths,
+                "daily-safe",
+                &StubRunner::with_err(missing_msg),
+            )
+            .expect("missing scheduled task must uninstall idempotently");
+            assert!(!status.installed);
+            assert_eq!(status.backend, "windows-task-scheduler");
+        }
+
+        let denied = uninstall_hygiene_timer_with_runner(
+            &profile,
+            &paths,
+            "daily-safe",
+            &StubRunner::with_err("ERROR: Access is denied."),
+        );
+        assert!(denied.is_err(), "non-missing errors must still propagate");
     }
 }

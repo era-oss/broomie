@@ -137,8 +137,8 @@ impl ElevationPlan {
             }
             ElevationTool::Osascript => {
                 let mut parts = Vec::with_capacity(1 + args.len());
-                parts.push(shell_quote(&program.replace('\0', "")));
-                parts.extend(args.iter().map(|a| shell_quote(&a.replace('\0', ""))));
+                parts.push(shell_quote(&program));
+                parts.extend(args.iter().map(|a| shell_quote(a)));
                 let shell_cmd = parts.join(" ");
                 let expr = osascript_string_expr(&shell_cmd);
                 let script = format!("do shell script {expr} with administrator privileges");
@@ -221,12 +221,7 @@ impl ElevationPlan {
     /// Formats the target command as a shell-quoted string, falling back to [`Self::display_command`].
     pub fn display_target_command(&self) -> String {
         if let Some((program, args)) = self.target_command() {
-            let mut parts = Vec::with_capacity(1 + args.len());
-            parts.push(shell_quote(program));
-            for arg in args {
-                parts.push(shell_quote(arg));
-            }
-            parts.join(" ")
+            join_shell_quoted(std::iter::once(program).chain(args.iter().map(String::as_str)))
         } else {
             self.display_command()
         }
@@ -234,12 +229,9 @@ impl ElevationPlan {
 
     /// Formats the elevation command as a copyable single-line shell command.
     pub fn display_command(&self) -> String {
-        let mut parts = Vec::with_capacity(1 + self.args.len());
-        parts.push(shell_quote(&self.command));
-        for arg in &self.args {
-            parts.push(shell_quote(arg));
-        }
-        parts.join(" ")
+        join_shell_quoted(
+            std::iter::once(self.command.as_str()).chain(self.args.iter().map(String::as_str)),
+        )
     }
 }
 
@@ -466,6 +458,8 @@ fn run_native_prompt(
     if plan.command.is_empty()
         || plan.command.contains('\0')
         || plan.args.iter().any(|arg| arg.contains('\0'))
+        || plan.target_program.contains('\0')
+        || plan.target_args.iter().any(|arg| arg.contains('\0'))
     {
         return ElevationExecOutcome::Failed("invalid elevation command".to_string());
     }
@@ -824,6 +818,14 @@ impl ElevationRunner for MockElevationRunner {
         }
         ElevationExecOutcome::Succeeded
     }
+}
+
+fn join_shell_quoted<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    parts
+        .into_iter()
+        .map(|part| shell_quote(&part.replace('\0', "\\0")))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn shell_quote(arg: &str) -> String {
@@ -1257,6 +1259,87 @@ mod tests {
         let legacy_sudo: ElevationPlan =
             serde_json::from_str(legacy_sudo_json).expect("legacy sudo deserialize");
         assert!(legacy_sudo.sudo_stdin_command().is_some());
+    }
+
+    #[test]
+    fn elevation_plan_preserves_nul_for_rejection_and_sanitizes_display() {
+        let sys = SystemElevationRunner;
+        let pwd = ElevationPassword::new("test-password".to_string());
+
+        let profiles = [
+            fake_profile(
+                OsKind::MacOs {
+                    version: "15.1".to_string(),
+                },
+                vec![ElevationTool::Osascript, ElevationTool::Sudo],
+            ),
+            fake_profile(
+                OsKind::Linux(LinuxDistro::Arch),
+                vec![ElevationTool::Pkexec, ElevationTool::Sudo],
+            ),
+            fake_profile(
+                OsKind::Linux(LinuxDistro::Debian),
+                vec![ElevationTool::Sudo],
+            ),
+            fake_profile(
+                OsKind::Windows {
+                    build: "26100".to_string(),
+                },
+                vec![ElevationTool::WindowsUac],
+            ),
+        ];
+
+        for profile in &profiles {
+            for (prog, args) in [
+                ("rm\0bad", &["/tmp/a"][..]),
+                ("rm", &["-rf", "/tmp/\0bad"][..]),
+            ] {
+                let Some(plan) = ElevationPlan::for_command(profile, prog, args, "bad") else {
+                    panic!("expected plan for {profile:?}");
+                };
+
+                if plan.tool == ElevationTool::Osascript {
+                    assert!(
+                        plan.args.iter().any(|a| a.contains('\0')),
+                        "osascript plan args must not silently strip NUL bytes"
+                    );
+                }
+
+                assert!(
+                    !plan.display_command().contains('\0'),
+                    "display_command must not emit raw NUL bytes"
+                );
+                assert!(
+                    !plan.display_target_command().contains('\0'),
+                    "display_target_command must not emit raw NUL bytes"
+                );
+                assert_eq!(plan.sudo_stdin_command(), None);
+
+                let native_res = sys.execute(
+                    &plan,
+                    &ElevationCredential::NativePrompt,
+                    Duration::from_secs(1),
+                    &|| false,
+                );
+                assert!(
+                    matches!(native_res, ElevationExecOutcome::Failed(_)),
+                    "expected native prompt rejection for {:?}: {native_res:?}",
+                    plan.tool
+                );
+
+                let pwd_res = sys.execute(
+                    &plan,
+                    &ElevationCredential::Password(pwd.clone()),
+                    Duration::from_secs(1),
+                    &|| false,
+                );
+                assert!(
+                    matches!(pwd_res, ElevationExecOutcome::Failed(_)),
+                    "expected password-stdin rejection for {:?}: {pwd_res:?}",
+                    plan.tool
+                );
+            }
+        }
     }
 
     #[test]

@@ -78,6 +78,41 @@ async fn run_sentinel_daemon(
 ) -> miette::Result<()> {
     let paths = backend.paths();
     let watch_paths = existing_sentinel_watch_paths(&paths);
+    run_sentinel_daemon_with_paths(
+        backend,
+        watch_paths,
+        cancel,
+        listen_ctrl_c,
+        no_notify,
+        json,
+        out,
+    )
+    .await
+}
+
+pub(crate) async fn run_sentinel_daemon_with_paths(
+    backend: &Arc<dyn CoreBackend>,
+    watch_paths: Vec<PathBuf>,
+    cancel: CancellationToken,
+    listen_ctrl_c: bool,
+    no_notify: bool,
+    json: bool,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let paths = backend.paths();
+    let has_watch_dirs = watch_paths.iter().any(|p| p.is_dir());
+    if !has_watch_dirs && !cancel.is_cancelled() {
+        return tokio::task::spawn_blocking(move || {
+            run_sentinel_watcher(&watch_paths, &cancel, |_| {})
+        })
+        .await
+        .map_err(|e| miette!("sentinel watcher join error: {e}"))?
+        .map_err(|e| match e {
+            broomie_core::monitor::MonitorError::Io(io_err) => miette!("{io_err}"),
+            other => miette!("{other}"),
+        });
+    }
+
     let db = StorageDb::open(&paths.broomie_telemetry_db()).into_diagnostic()?;
 
     if json {
@@ -125,7 +160,10 @@ async fn run_sentinel_daemon(
     watcher_handle
         .await
         .map_err(|e| miette!("sentinel watcher join error: {e}"))?
-        .map_err(|e| miette!("{e}"))?;
+        .map_err(|e| match e {
+            broomie_core::monitor::MonitorError::Io(io_err) => miette!("{io_err}"),
+            other => miette!("{other}"),
+        })?;
 
     Ok(())
 }

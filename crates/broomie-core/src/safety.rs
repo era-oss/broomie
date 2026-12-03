@@ -212,6 +212,25 @@ impl SafetyGuard {
     }
 
     fn matches_protected_roots(&self, path: &Path) -> bool {
+        self.matches_protected_roots_inner(path, cfg!(target_os = "macos"))
+    }
+
+    fn matches_protected_roots_inner(&self, path: &Path, case_insensitive_prefixes: bool) -> bool {
+        if case_insensitive_prefixes {
+            let path_norm = normalize_slashes_lower(path);
+            if self
+                .exact_protected
+                .iter()
+                .any(|p| normalize_slashes_lower(p) == path_norm)
+            {
+                return true;
+            }
+            return self
+                .prefix_protected
+                .iter()
+                .any(|prefix| path_starts_with_ci(&path_norm, prefix));
+        }
+
         if self.exact_protected.iter().any(|p| p == path) {
             return true;
         }
@@ -578,6 +597,36 @@ impl SafetyGuard {
                         Some(err_msg.clone()),
                     )?;
                     batch.push_skipped(item, err_msg);
+                    if let Some(cb) = progress_cb {
+                        cb(idx + 1, total, batch.freed_bytes);
+                    }
+                    continue;
+                }
+
+                if matches!(item.method, CleanMethod::FileDelete)
+                    && let Err(err) = self.validate_path(&item.path, item.allowed_root.as_deref())
+                {
+                    let err_msg = err.to_string();
+                    self.record_item_audit_with_mode_label(
+                        storage,
+                        &batch.session_id,
+                        item,
+                        item.size_bytes,
+                        if mode == DeletionMode::DryRun {
+                            "DryRun"
+                        } else {
+                            "Elevated"
+                        },
+                        "Failed",
+                        Some(err_msg.clone()),
+                    )?;
+                    if matches!(
+                        err,
+                        SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }
+                    ) {
+                        return Err(BroomieError::SafetyViolation(err));
+                    }
+                    batch.push_failed(item, err_msg);
                     if let Some(cb) = progress_cb {
                         cb(idx + 1, total, batch.freed_bytes);
                     }
@@ -980,10 +1029,11 @@ impl SafetyGuard {
         shred: bool,
     ) -> Result<(), SafetyError> {
         use std::os::fd::AsFd;
+        use std::os::unix::fs::MetadataExt;
 
         use nix::dir::Dir;
         use nix::fcntl::{AtFlags, OFlag, openat};
-        use nix::sys::stat::{Mode, SFlag, fstatat};
+        use nix::sys::stat::{Mode, SFlag, fstat, fstatat};
         use nix::unistd::{UnlinkatFlags, unlinkat};
 
         let Some(file_name) = target.file_name() else {
@@ -996,15 +1046,42 @@ impl SafetyGuard {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        let parent_meta =
+            std::fs::symlink_metadata(parent_path).map_err(|source| SafetyError::Io {
+                path: parent_path.to_path_buf(),
+                source,
+            })?;
+        if parent_meta.file_type().is_symlink() {
+            return Err(SafetyError::SymlinkEscape {
+                path: target.to_path_buf(),
+                target: resolve_symlink_target(parent_path)
+                    .unwrap_or_else(|_| parent_path.to_path_buf()),
+                allowed_root: allowed_root.unwrap_or(parent_path).to_path_buf(),
+            });
+        }
         let parent_dir = Dir::open(
             parent_path,
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
         .map_err(|err| SafetyError::Io {
             path: target.to_path_buf(),
             source: std::io::Error::from(err),
         })?;
+        let fd_stat = fstat(parent_dir.as_fd()).map_err(|err| SafetyError::Io {
+            path: parent_path.to_path_buf(),
+            source: std::io::Error::from(err),
+        })?;
+        #[allow(clippy::unnecessary_cast)]
+        let dev_mismatch = (fd_stat.st_dev as u64) != parent_meta.dev()
+            || (fd_stat.st_ino as u64) != parent_meta.ino();
+        if dev_mismatch {
+            return Err(SafetyError::InvalidPath {
+                path: target.to_path_buf(),
+                reason: "parent directory changed during open (possible symlink/mount TOCTOU)"
+                    .to_string(),
+            });
+        }
 
         let st = fstatat(parent_dir.as_fd(), file_name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(
             |err| SafetyError::Io {
@@ -1675,6 +1752,14 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     }
 }
 
+fn path_starts_with_ci(path_norm: &str, prefix: &Path) -> bool {
+    let prefix_norm = normalize_slashes_lower(prefix);
+    path_norm == prefix_norm
+        || path_norm
+            .strip_prefix(&prefix_norm)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 fn normalize_slashes_lower(path: &Path) -> String {
     let raw_owned = path.to_string_lossy().replace('\\', "/");
     let raw = if let Some(rest) = raw_owned
@@ -1795,6 +1880,165 @@ impl CleanBatchAcc {
             failed_count: self.failed_count,
             skipped_count: self.skipped_count,
             outcomes: self.outcomes,
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use broomie_platform::{
+        ElevationPlan, ElevationTool, LinuxDistro, MockElevationRunner, MockProcessBackend, OsKind,
+        PlatformProfile,
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn test_user_profile() -> PlatformProfile {
+        PlatformProfile {
+            os: OsKind::Linux(LinuxDistro::Arch),
+            arch: "x86_64".to_string(),
+            hostname: "safety-unit".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: vec![ElevationTool::Sudo],
+        }
+    }
+
+    #[test]
+    fn macos_case_insensitive_unix_protected_prefixes_block_nonexistent_and_broken_paths() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let paths = StandardPaths::for_home(home);
+        let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+        assert!(
+            guard.matches_protected_roots_inner(Path::new("/system/Library/CoreServices"), true)
+        );
+        assert!(guard.matches_protected_roots_inner(Path::new("/SYSTEM"), true));
+        assert!(guard.matches_protected_roots_inner(Path::new("/etc/nonexistent_shadow"), true));
+        assert!(guard.matches_protected_roots_inner(Path::new("/ETC/NonExistent"), true));
+        assert!(guard.matches_protected_roots_inner(Path::new("/Usr/Local/bin/tool"), true));
+        // Non-matching prefix sharing substring must NOT be blocked.
+        assert!(!guard.matches_protected_roots_inner(Path::new("/etcetera/app.conf"), true));
+        assert!(!guard.matches_protected_roots_inner(Path::new("/systemic/cache"), true));
+    }
+
+    #[test]
+    fn elevated_file_delete_always_runs_validate_path_even_for_user_privilege() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let cache_dir = home.join(".cache/test");
+        std::fs::create_dir_all(&cache_dir).expect("mkdir");
+        let paths = StandardPaths::for_home(home);
+        let profile = test_user_profile();
+        let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+        let runner = MockElevationRunner::new().with_passwordless(true);
+        let inspector = MockProcessBackend::default();
+
+        // Attempt elevated FileDelete against protected `/etc/passwd`.
+        let protected_item = CleanItem {
+            id: "elev.protected".to_string(),
+            cleaner_id: "test".to_string(),
+            label: "Protected File".to_string(),
+            path: PathBuf::from("/etc/passwd"),
+            allowed_root: None,
+            size_bytes: 128,
+            file_count: 1,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Caution,
+            method: CleanMethod::FileDelete,
+            selected_by_default: false,
+            requires_elevation: ElevationPlan::for_command(
+                &profile,
+                "rm",
+                &["-f", "/etc/passwd"],
+                "Delete",
+            ),
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        };
+
+        let res = guard.execute_clean_elevated_with_progress(
+            &[protected_item],
+            DeletionMode::Permanent,
+            false,
+            &ElevationCredential::NativePrompt,
+            &runner,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+            None,
+        );
+        assert!(
+            matches!(
+                res,
+                Err(BroomieError::SafetyViolation(
+                    SafetyError::ProtectedPath { .. }
+                ))
+            ),
+            "elevated FileDelete against /etc/passwd must fail with ProtectedPath, got {res:?}"
+        );
+        assert!(runner.executed_commands().is_empty());
+
+        // Attempt elevated FileDelete against symlink escaping allowed_root.
+        let outside_file = tmp.path().join("outside.txt");
+        std::fs::write(&outside_file, b"keep-me").expect("write outside");
+        let escape_link = cache_dir.join("escape_link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_file, &escape_link).expect("symlink");
+
+        #[cfg(unix)]
+        {
+            let escape_item = CleanItem {
+                id: "elev.escape".to_string(),
+                cleaner_id: "test".to_string(),
+                label: "Escape Symlink".to_string(),
+                path: escape_link,
+                allowed_root: Some(cache_dir),
+                size_bytes: 7,
+                file_count: 1,
+                category: CleanerCategory::System,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: ElevationPlan::for_command(
+                    &profile,
+                    "rm",
+                    &["-f", "escape_link"],
+                    "Delete",
+                ),
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            };
+            let res_escape = guard.execute_clean_elevated_with_progress(
+                &[escape_item],
+                DeletionMode::Permanent,
+                false,
+                &ElevationCredential::NativePrompt,
+                &runner,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+                None,
+            );
+            assert!(
+                matches!(
+                    res_escape,
+                    Err(BroomieError::SafetyViolation(
+                        SafetyError::SymlinkEscape { .. }
+                    ))
+                ),
+                "elevated FileDelete symlink escape must fail with SymlinkEscape, got {res_escape:?}"
+            );
+            assert!(runner.executed_commands().is_empty());
         }
     }
 }

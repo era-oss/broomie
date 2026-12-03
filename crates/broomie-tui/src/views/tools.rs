@@ -14,7 +14,7 @@ use crate::components::widgets::{
     format_app_source_label, format_bytes, format_optimization_category_label,
     format_optimization_risk_label, format_optimization_severity_tag, format_profile_label,
     format_remnant_kind_label, format_startup_backend_label, glyphs, icon_set_name,
-    render_inline_search_bar, render_subview_strip,
+    render_inline_search_bar, render_scrollable_paragraph, render_subview_strip,
 };
 use crate::i18n::{language_name, tr};
 use crate::theme::theme_name;
@@ -137,7 +137,7 @@ fn render_apps_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .border_style(border_style)
         .style(palette.base_style())
         .title(Line::from(Span::styled(
-            format!(" Installed Apps ({row_count}) "),
+            format!(" {} ({row_count}) ", tr(state.language, "tools.apps")),
             palette.title_style(),
         )));
     let inner = apps_block.inner(area);
@@ -173,7 +173,7 @@ fn render_apps_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         state.list_body_area = Rect::default();
         state.tools_apps_table_state.select(None);
         frame.render_widget(
-            Paragraph::new("No apps loaded yet. Press [s] to scan.")
+            Paragraph::new(tr(state.language, "tools.apps_empty"))
                 .wrap(Wrap { trim: false })
                 .style(palette.muted_style()),
             table_area,
@@ -199,7 +199,15 @@ fn render_apps_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             Constraint::Length(11),
         ],
     )
-    .header(Row::new(vec!["App", "Version", "Source", "Size"]).style(palette.title_style()))
+    .header(
+        Row::new(vec![
+            tr(state.language, "tools.col_app"),
+            tr(state.language, "tools.col_version"),
+            tr(state.language, "tools.col_source"),
+            tr(state.language, "cleaner.size"),
+        ])
+        .style(palette.title_style()),
+    )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
     frame.render_stateful_widget(table, table_area, &mut table_state);
@@ -209,7 +217,7 @@ fn render_apps_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 fn render_remnants_pane(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &AppState,
+    state: &mut AppState,
     compact_back_hint: bool,
 ) {
     let palette = state.palette();
@@ -279,7 +287,10 @@ fn render_remnants_pane(
         ]));
         if let Some(install_path) = &app.install_path {
             lines.push(Line::from(vec![
-                Span::styled("Install: ", palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", tr(state.language, "tools.install_path")),
+                    palette.muted_style(),
+                ),
                 Span::raw(install_path.display().to_string()),
             ]));
         }
@@ -589,6 +600,10 @@ fn render_remnants_pane(
                 )));
             }
         }
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "tools.sentinel_toggle_hint"),
+            Style::default().fg(palette.info),
+        )));
         lines.push(Line::from(""));
     }
 
@@ -618,12 +633,9 @@ fn render_remnants_pane(
         }
     }
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((state.inspector_scroll, 0))
-            .wrap(Wrap { trim: false }),
-        inner,
-    );
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
 }
 
 fn render_startup(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -697,7 +709,7 @@ fn render_startup(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         state.list_body_area = Rect::default();
         state.tools_startup_table_state.select(None);
         frame.render_widget(
-            Paragraph::new("No startup entries loaded yet. Press [s] to scan.")
+            Paragraph::new(tr(state.language, "tools.startup_empty"))
                 .wrap(Wrap { trim: false })
                 .style(palette.muted_style()),
             table_area,
@@ -724,7 +736,15 @@ fn render_startup(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             Constraint::Min(20),
         ],
     )
-    .header(Row::new(vec!["State", "Backend", "Service", "Command"]).style(palette.title_style()))
+    .header(
+        Row::new(vec![
+            tr(state.language, "tools.col_state"),
+            tr(state.language, "tools.col_backend"),
+            tr(state.language, "tools.col_service"),
+            tr(state.language, "tools.col_command"),
+        ])
+        .style(palette.title_style()),
+    )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
     frame.render_stateful_widget(table, table_area, &mut table_state);
@@ -785,7 +805,11 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         ),
         (
             tr(state.language, "tools.idle_days"),
-            format!("{} days", state.config.idle_days),
+            format!(
+                "{} {}",
+                state.config.idle_days,
+                tr(state.language, "tools.days_unit")
+            ),
         ),
         (
             tr(state.language, "tools.icon_set"),
@@ -805,12 +829,16 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         ),
         (
             tr(state.language, "tools.radar_interval"),
-            format!("{} min", state.config.radar_interval_minutes),
+            format!(
+                "{} {}",
+                state.config.radar_interval_minutes,
+                tr(state.language, "tools.min_unit")
+            ),
         ),
         (
             tr(state.language, "tools.excludes"),
             if state.config.excludes.is_empty() {
-                "(none — edit config.toml)".to_string()
+                tr(state.language, "tools.none_config").to_string()
             } else {
                 format!("{} (config.toml)", state.config.excludes.join(", "))
             },
@@ -818,7 +846,7 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         (
             tr(state.language, "tools.whitelist"),
             if state.config.whitelist_domains.is_empty() {
-                "(none — edit config.toml)".to_string()
+                tr(state.language, "tools.none_config").to_string()
             } else {
                 format!(
                     "{} (config.toml)",
@@ -909,17 +937,24 @@ fn render_optimize_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
             };
             let cat_lbl = format_optimization_category_label(rec.category, state.language);
             let (pill_text, pill_style) = match &rec.action {
-                OptimizationAction::Advisory { .. } => {
-                    (" [Advisory] ", palette.pill_secondary_style())
-                }
+                OptimizationAction::Advisory { .. } => (
+                    format!(" {} ", tr(state.language, "tools.pill_advisory")),
+                    palette.pill_secondary_style(),
+                ),
                 OptimizationAction::Command {
                     requires_elevation: Some(_),
                     ..
-                } => (" [Admin] ", palette.pill_warning_style()),
+                } => (
+                    format!(" {} ", tr(state.language, "tools.pill_admin")),
+                    palette.pill_warning_style(),
+                ),
                 OptimizationAction::Command {
                     requires_elevation: None,
                     ..
-                } => (" [Auto] ", palette.pill_success_style()),
+                } => (
+                    format!(" {} ", tr(state.language, "tools.pill_auto")),
+                    palette.pill_success_style(),
+                ),
             };
             let fixed_w = sev_tag.chars().count()
                 + 1
@@ -1015,7 +1050,7 @@ fn render_optimize_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
 fn render_optimize_inspector(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &AppState,
+    state: &mut AppState,
     compact_back_hint: bool,
 ) {
     let palette = state.palette();
@@ -1056,12 +1091,9 @@ fn render_optimize_inspector(
             tr(state.language, "tools.optimize_no_selection"),
             palette.muted_style(),
         )));
-        frame.render_widget(
-            Paragraph::new(lines)
-                .scroll((state.inspector_scroll, 0))
-                .wrap(Wrap { trim: false }),
-            inner,
-        );
+        let max_scroll =
+            render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+        state.inspector_max_scroll = Some(max_scroll);
         return;
     };
 
@@ -1236,12 +1268,9 @@ fn render_optimize_inspector(
         }
     }
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((state.inspector_scroll, 0))
-            .wrap(Wrap { trim: false }),
-        inner,
-    );
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

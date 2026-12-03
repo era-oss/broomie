@@ -6,10 +6,11 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Gauge, Paragraph, Row, Table, Wrap};
 
-use crate::app::{AppState, ProcessSort};
+use crate::app::{AppState, FocusPane, ProcessSort};
 use crate::components::widgets::{
-    format_bytes, format_compact_bytes, format_health_grade_label, format_rate, fractional_bar,
-    glyphs, health_grade_style, render_inline_search_bar, render_sparkline_card,
+    LayoutTier, format_bytes, format_compact_bytes, format_health_grade_label, format_rate,
+    fractional_bar, glyphs, health_grade_style, render_inline_search_bar,
+    render_scrollable_paragraph, render_sparkline_card,
 };
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
@@ -24,6 +25,22 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     let palette = state.palette();
     let show_header = area.height >= 16;
+
+    if state.last_layout_tier == LayoutTier::Compact && state.focus_pane == FocusPane::Inspector {
+        state.list_body_area = Rect::default();
+        if show_header {
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(3)])
+                .split(area);
+            render_health_header(frame, rows[0], state);
+            render_compact_hw_net_detail(frame, rows[1], state);
+        } else {
+            render_compact_hw_net_detail(frame, area, state);
+        }
+        return;
+    }
+
     let (top_h, mid_h, min_proc_h) = if area.height < 26 {
         (6u16, 5u16, 6u16)
     } else {
@@ -222,8 +239,12 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
     if res.cpu_per_core.is_empty() {
         frame.render_widget(
-            Paragraph::new(format!("CPU Total: {:.1}%", res.cpu_total_percent))
-                .style(Style::default().fg(palette.accent)),
+            Paragraph::new(format!(
+                "{}: {:.1}%",
+                tr(state.language, "monitor.cpu_total"),
+                res.cpu_total_percent
+            ))
+            .style(Style::default().fg(palette.accent)),
             inner,
         );
         return;
@@ -338,9 +359,12 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         let max_v = rem.iter().copied().fold(0.0f32, f32::max);
         let summary = truncate_chars(
             &format!(
-                "+{} more cores (avg {:.0}%, max {:.0}%)",
+                "+{} {} ({} {:.0}%, {} {:.0}%)",
                 rem.len(),
+                tr(state.language, "monitor.more_cores_fmt"),
+                tr(state.language, "monitor.avg_short"),
                 avg,
+                tr(state.language, "monitor.max_short"),
                 max_v
             ),
             inner.width as usize,
@@ -403,9 +427,10 @@ fn render_mem_temp_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         )
     } else {
         format!(
-            "RAM {} / {} (Avail {})",
+            "RAM {} / {} ({} {})",
             format_bytes(res.mem_used_bytes),
             format_bytes(res.mem_total_bytes),
+            tr(state.language, "monitor.avail_short"),
             format_bytes(res.mem_available_bytes),
         )
     };
@@ -457,13 +482,18 @@ fn render_mem_temp_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
         let text = if inner.width < 40 {
             format!(
-                "CPU {cpu_temp} · GPU {gpu_temp} | Load {:.2} {:.2}",
-                res.load_avg[0], res.load_avg[1]
+                "CPU {cpu_temp} · GPU {gpu_temp} | {} {:.2} {:.2}",
+                tr(state.language, "monitor.load_label"),
+                res.load_avg[0],
+                res.load_avg[1]
             )
         } else {
             format!(
-                "CPU Temp: {cpu_temp}  |  GPU: {gpu_temp} ({gpu_use})  |  Load: {:.2} {:.2} {:.2}",
-                res.load_avg[0], res.load_avg[1], res.load_avg[2]
+                "CPU: {cpu_temp}  |  GPU: {gpu_temp} ({gpu_use})  |  {}: {:.2} {:.2} {:.2}",
+                tr(state.language, "monitor.load_label"),
+                res.load_avg[0],
+                res.load_avg[1],
+                res.load_avg[2]
             )
         };
         let mut sensor_lines = vec![Line::from(Span::styled(
@@ -601,7 +631,7 @@ fn render_disk_io_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .border_style(palette.border_style())
         .style(palette.base_style())
         .title(Line::from(Span::styled(
-            " Disk Space & I/O ",
+            format!(" {} ", tr(state.language, "monitor.disk_io")),
             palette.title_style(),
         )));
     let inner = block.inner(area);
@@ -659,7 +689,11 @@ fn render_disk_io_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     format_compact_bytes(d.write_bytes_per_sec as u64),
                 );
                 let space = if inner.width < 42 {
-                    format!("{} free", format_compact_bytes(d.available_bytes))
+                    format!(
+                        "{} {}",
+                        format_compact_bytes(d.available_bytes),
+                        tr(state.language, "monitor.free_short")
+                    )
                 } else {
                     format!(
                         "{pct:>3}% ({}/{})",
@@ -766,6 +800,187 @@ fn render_networked_processes(frame: &mut Frame<'_>, area: Rect, state: &AppStat
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn render_compact_hw_net_detail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let title = format!(
+        " {} · {} ",
+        tr(state.language, "monitor.hw_net_title"),
+        tr(state.language, "cleaner.back_list_hint")
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.focused_border_style())
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        tr(state.language, "cleaner.back_list_hint"),
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(""));
+
+    // 1. Hardware Health & Battery
+    lines.push(Line::from(Span::styled(
+        tr(state.language, "monitor.hw_section"),
+        palette.title_style(),
+    )));
+    if let Some(hw) = &state.hardware_health {
+        if let Some(bat) = &hw.battery {
+            lines.push(format_battery_line(bat, state.language, &palette));
+            if !bat.detail.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(bat.detail.clone(), palette.muted_style()),
+                ]));
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "monitor.no_battery"),
+                palette.muted_style(),
+            )));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "monitor.no_battery"),
+            palette.muted_style(),
+        )));
+    }
+    lines.push(Line::from(""));
+
+    // 2. Disk S.M.A.R.T. & Storage
+    lines.push(Line::from(Span::styled(
+        tr(state.language, "monitor.smart_section"),
+        palette.title_style(),
+    )));
+    let smart_disks = state
+        .hardware_health
+        .as_ref()
+        .map(|hw| hw.smart_disks.as_slice())
+        .unwrap_or(&[]);
+    if smart_disks.is_empty() {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "monitor.no_smart_disks"),
+            palette.muted_style(),
+        )));
+    } else {
+        for disk in smart_disks {
+            lines.push(format_smart_disk_line(disk, state.language, &palette));
+            let mut extra_parts = Vec::new();
+            if let Some(model) = &disk.model {
+                extra_parts.push(model.clone());
+            }
+            if let Some(poh) = disk.power_on_hours {
+                extra_parts.push(format!("{poh} {}", tr(state.language, "monitor.poh_short")));
+            }
+            if let Some(tbw) = disk.data_units_written_tb {
+                extra_parts.push(format!(
+                    "{tbw:.1} {}",
+                    tr(state.language, "monitor.tbw_short")
+                ));
+            }
+            if !extra_parts.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(extra_parts.join(" · "), palette.muted_style()),
+                ]));
+            }
+        }
+    }
+    if let Some(res) = &state.resources {
+        for d in &res.disks {
+            let total = d.total_bytes.max(1);
+            let used = d.total_bytes.saturating_sub(d.available_bytes);
+            let pct = ((used as f64 / total as f64).clamp(0.0, 1.0) * 100.0).round() as u64;
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {} ", d.mount_point.display()),
+                    Style::default().fg(palette.fg),
+                ),
+                Span::styled(
+                    format!(
+                        "{pct}% ({} {} / {}) · R:{} W:{}",
+                        format_compact_bytes(d.available_bytes),
+                        tr(state.language, "monitor.free_short"),
+                        format_compact_bytes(d.total_bytes),
+                        format_compact_bytes(d.read_bytes_per_sec as u64),
+                        format_compact_bytes(d.write_bytes_per_sec as u64),
+                    ),
+                    palette.muted_style(),
+                ),
+            ]));
+        }
+    }
+    lines.push(Line::from(""));
+
+    // 3. Top Networked Processes
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} ({})",
+            tr(state.language, "monitor.net_procs_title"),
+            state.process_network.len()
+        ),
+        palette.title_style(),
+    )));
+    if state.process_network.is_empty() {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "monitor.net_procs_empty"),
+            palette.muted_style(),
+        )));
+    } else {
+        for p in &state.process_network {
+            let udp_part = if p.udp_sockets > 0 {
+                format!(" · {} udp", p.udp_sockets)
+            } else {
+                String::new()
+            };
+            let listen_style = if p.tcp_listen > 0 {
+                Style::default().fg(palette.success)
+            } else {
+                palette.muted_style()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{:>6} ", p.pid), palette.muted_style()),
+                Span::styled(
+                    format!("{}: ", p.process_name),
+                    Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "{} {}",
+                        p.tcp_established,
+                        tr(state.language, "monitor.est_short")
+                    ),
+                    Style::default().fg(palette.info),
+                ),
+                Span::styled(" / ", palette.muted_style()),
+                Span::styled(
+                    format!(
+                        "{} {}",
+                        p.tcp_listen,
+                        tr(state.language, "monitor.listen_short")
+                    ),
+                    listen_style,
+                ),
+                Span::styled(udp_part, palette.muted_style()),
+            ]));
+        }
+    }
+
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
+}
+
 fn render_top_processes(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
     let searching = state.search_active || !state.search_input.value().is_empty();
@@ -790,7 +1005,7 @@ fn render_top_processes(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         state.monitor_table_state.select(None);
         frame.render_widget(block, area);
         frame.render_widget(
-            Paragraph::new("No process telemetry yet.").style(palette.muted_style()),
+            Paragraph::new(tr(state.language, "monitor.no_telemetry")).style(palette.muted_style()),
             inner,
         );
         return;
@@ -892,10 +1107,16 @@ fn render_top_processes(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
     )
     .header(Row::new(vec![
         pid_hdr,
-        Cell::from(Span::styled("Process", palette.title_style())),
+        Cell::from(Span::styled(
+            tr(state.language, "monitor.col_process"),
+            palette.title_style(),
+        )),
         cpu_hdr,
         ram_hdr,
-        Cell::from(Span::styled("Disk Write", palette.title_style())),
+        Cell::from(Span::styled(
+            tr(state.language, "monitor.col_disk_write"),
+            palette.title_style(),
+        )),
     ]))
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");

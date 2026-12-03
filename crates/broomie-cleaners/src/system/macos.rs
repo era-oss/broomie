@@ -91,6 +91,8 @@ const MACOS_SKIPPED_CACHE_NAMES: &[&str] = &[
     "copilot",
     "gh",
     "mise",
+    "llama.cpp",
+    "mlx",
 ];
 
 const MACOS_SKIPPED_CACHE_PREFIXES: &[&str] = &[

@@ -12,7 +12,7 @@ use ratatui::widgets::{
 use crate::app::{AppState, DiskSubView, DupeListRow, FocusPane, MediaDupeListRow};
 use crate::components::widgets::{
     checkbox_span_with, format_bytes, fractional_bar, glyphs, render_inline_search_bar,
-    render_subview_strip,
+    render_scrollable_paragraph, render_subview_strip,
 };
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
@@ -426,9 +426,9 @@ fn render_tree_master(
     )
     .header(
         Row::new(vec![
-            "Entry",
+            tr(state.language, "disk.col_entry"),
             tr(state.language, "cleaner.size"),
-            "Usage",
+            tr(state.language, "disk.col_usage"),
             tr(state.language, "cleaner.files"),
         ])
         .style(palette.title_style()),
@@ -507,7 +507,7 @@ fn render_breadcrumb_bar(
 fn render_tree_inspector(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &AppState,
+    state: &mut AppState,
     compact_fullscreen: bool,
 ) {
     let palette = state.palette();
@@ -559,7 +559,10 @@ fn render_tree_inspector(
                 };
                 lines.extend([
                     Line::from(vec![
-                        Span::styled("Name: ", palette.muted_style()),
+                        Span::styled(
+                            format!("{}: ", tr(state.language, "disk.name_label")),
+                            palette.muted_style(),
+                        ),
                         Span::styled(
                             row.name.clone(),
                             Style::default().add_modifier(Modifier::BOLD),
@@ -645,7 +648,10 @@ fn render_tree_inspector(
                     };
                     lines.extend([
                         Line::from(vec![
-                            Span::styled("Name: ", palette.muted_style()),
+                            Span::styled(
+                                format!("{}: ", tr(state.language, "disk.name_label")),
+                                palette.muted_style(),
+                            ),
                             Span::styled(
                                 child.name.clone(),
                                 Style::default().add_modifier(Modifier::BOLD),
@@ -700,12 +706,9 @@ fn render_tree_inspector(
 
     append_hidden_space_insights_lines(&mut lines, state, &palette);
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((state.inspector_scroll, 0))
-            .wrap(Wrap { trim: false }),
-        inner,
-    );
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
 }
 
 fn render_hidden_insights_compact_bar(
@@ -981,7 +984,7 @@ fn render_large_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
 fn render_large_inspector(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &AppState,
+    state: &mut AppState,
     compact_fullscreen: bool,
 ) {
     let palette = state.palette();
@@ -1083,12 +1086,9 @@ fn render_large_inspector(
         )),
     ];
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((state.inspector_scroll, 0))
-            .wrap(Wrap { trim: false }),
-        inner,
-    );
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
 }
 
 fn render_duplicates(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1243,7 +1243,7 @@ fn render_dupes_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 ];
                 if sel_in_grp > 0 {
                     spans.push(Span::styled(
-                        format!("[{sel_in_grp} sel] "),
+                        format!("[{sel_in_grp} {}] ", tr(state.language, "disk.sel_short")),
                         Style::default()
                             .fg(palette.success)
                             .add_modifier(Modifier::BOLD),
@@ -1404,13 +1404,18 @@ fn render_media_dupes_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
             ),
             Span::styled("· ", palette.subtle_border_style()),
             Span::styled(
-                format!("Cache: {} hits", report.cache_hits),
+                format!(
+                    "{}: {} {}",
+                    tr(state.language, "disk.cache_hits_label"),
+                    report.cache_hits,
+                    tr(state.language, "disk.hits_unit"),
+                ),
                 Style::default().fg(palette.success),
             ),
         ];
         if report.video_skipped_no_ffmpeg {
             stats_spans.push(Span::styled(
-                " · video skipped (no ffmpeg)",
+                format!(" · {}", tr(state.language, "disk.video_skipped_no_ffmpeg")),
                 palette.muted_style(),
             ));
         }
@@ -1484,7 +1489,7 @@ fn render_media_dupes_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                 ];
                 if sel_in_grp > 0 {
                     spans.push(Span::styled(
-                        format!("[{sel_in_grp} sel] "),
+                        format!("[{sel_in_grp} {}] ", tr(state.language, "disk.sel_short")),
                         Style::default()
                             .fg(palette.success)
                             .add_modifier(Modifier::BOLD),
@@ -1580,6 +1585,7 @@ fn render_hygiene_pane(
 
     if hyg_inner.width == 0 || hyg_inner.height == 0 {
         state.hygiene_body_area = Rect::default();
+        state.hygiene_row_map.clear();
         return;
     }
 
@@ -1605,23 +1611,35 @@ fn render_hygiene_pane(
             .split(hyg_inner);
         let summary_line = Line::from(vec![
             Span::styled(
-                format!("Empty Dirs: {empty_count}"),
+                format!(
+                    "{}: {empty_count}",
+                    tr(state.language, "disk.empty_dirs_label")
+                ),
                 Style::default().fg(palette.warning),
             ),
             Span::styled("  •  ", palette.subtle_border_style()),
             Span::styled(
-                format!("Broken Symlinks: {broken_count}"),
+                format!(
+                    "{}: {broken_count}",
+                    tr(state.language, "disk.broken_links_label")
+                ),
                 Style::default().fg(palette.danger),
             ),
         ]);
         let deep_line = Line::from(vec![
             Span::styled(
-                format!("Broken Files: {broken_files_count}"),
+                format!(
+                    "{}: {broken_files_count}",
+                    tr(state.language, "disk.broken_files_label")
+                ),
                 Style::default().fg(palette.danger),
             ),
             Span::styled("  •  ", palette.subtle_border_style()),
             Span::styled(
-                format!("Bad Extensions: {bad_ext_count}"),
+                format!(
+                    "{}: {bad_ext_count}",
+                    tr(state.language, "disk.bad_exts_label")
+                ),
                 Style::default().fg(palette.warning),
             ),
         ]);
@@ -1635,12 +1653,18 @@ fn render_hygiene_pane(
             .split(hyg_inner);
         let summary_line = Line::from(vec![
             Span::styled(
-                format!("Empty Dirs: {empty_count}"),
+                format!(
+                    "{}: {empty_count}",
+                    tr(state.language, "disk.empty_dirs_label")
+                ),
                 Style::default().fg(palette.warning),
             ),
             Span::styled("  •  ", palette.subtle_border_style()),
             Span::styled(
-                format!("Broken Symlinks: {broken_count}"),
+                format!(
+                    "{}: {broken_count}",
+                    tr(state.language, "disk.broken_links_label")
+                ),
                 Style::default().fg(palette.danger),
             ),
         ]);
@@ -1650,25 +1674,29 @@ fn render_hygiene_pane(
         hyg_inner
     };
 
-    let mut items: Vec<ListItem<'_>> = state
-        .hygiene_entries()
-        .into_iter()
-        .map(|(is_broken, path)| {
-            let is_sel = state.selected_hygiene_paths.contains(path);
-            let (tag, tag_color) = if is_broken {
-                (tr(state.language, "disk.broken_link_tag"), palette.danger)
-            } else {
-                (tr(state.language, "disk.empty_dir_tag"), palette.warning)
-            };
-            ListItem::new(Line::from(vec![
-                checkbox_span_with(is_sel, false, state.icon_set, &palette),
-                Span::styled(format!("{tag} "), Style::default().fg(tag_color)),
-                Span::styled(path.display().to_string(), Style::default().fg(palette.fg)),
-            ]))
-        })
-        .collect();
+    let mut row_map: Vec<usize> = Vec::new();
+    let mut items: Vec<ListItem<'_>> = Vec::new();
+
+    for (is_broken, path) in state.hygiene_entries() {
+        let idx = items.len();
+        row_map.push(idx);
+        let is_sel = state.selected_hygiene_paths.contains(path);
+        let (tag, tag_color) = if is_broken {
+            (tr(state.language, "disk.broken_link_tag"), palette.danger)
+        } else {
+            (tr(state.language, "disk.empty_dir_tag"), palette.warning)
+        };
+        items.push(ListItem::new(Line::from(vec![
+            checkbox_span_with(is_sel, false, state.icon_set, &palette),
+            Span::styled(format!("{tag} "), Style::default().fg(tag_color)),
+            Span::styled(path.display().to_string(), Style::default().fg(palette.fg)),
+        ])));
+    }
 
     for entry in state.filtered_broken_files() {
+        let idx = items.len();
+        row_map.push(idx);
+        row_map.push(idx);
         let fmt_tag = entry.format.to_ascii_uppercase();
         items.push(ListItem::new(vec![
             Line::from(vec![
@@ -1699,6 +1727,9 @@ fn render_hygiene_pane(
     }
 
     for entry in state.filtered_bad_extensions() {
+        let idx = items.len();
+        row_map.push(idx);
+        row_map.push(idx);
         items.push(ListItem::new(vec![
             Line::from(vec![
                 Span::styled(
@@ -1728,6 +1759,7 @@ fn render_hygiene_pane(
 
     if items.is_empty() {
         state.hygiene_body_area = Rect::default();
+        state.hygiene_row_map.clear();
         state.hygiene_list_state.select(None);
         let empty_key = if state.broken_files.is_some() {
             "disk.broken_files_empty"
@@ -1742,6 +1774,7 @@ fn render_hygiene_pane(
         );
     } else {
         state.hygiene_body_area = list_area;
+        state.hygiene_row_map = row_map;
         let selected_idx = state.hygiene_selected.min(items.len() - 1);
         let mut list_state = std::mem::take(&mut state.hygiene_list_state);
         list_state.select(Some(selected_idx));

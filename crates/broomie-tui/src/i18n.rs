@@ -103,6 +103,9 @@ fn tr_en(key: &str) -> &'static str {
         "key.copy" => "Copy",
         "key.bars_tree" => "Bars/Tree",
         "key.media_mode" => "Media/Exact",
+        "key.hw_net" => "HW/Net",
+        "key.procs" => "Procs",
+        "key.sentinel" => "Sentinel",
 
         // Dashboard
         "dash.overview" => "System Overview",
@@ -196,6 +199,20 @@ fn tr_en(key: &str) -> &'static str {
         }
         "disk.broken_file_tag" => "[Corrupt]",
         "disk.bad_ext_tag" => "[BadExt]",
+        "disk.hygiene_readonly_preview" => {
+            "Broken/mismatched files are read-only preview — inspect before manually removing"
+        }
+        "disk.empty_dirs_label" => "Empty Dirs",
+        "disk.broken_links_label" => "Broken Symlinks",
+        "disk.broken_files_label" => "Broken Files",
+        "disk.bad_exts_label" => "Bad Extensions",
+        "disk.name_label" => "Name",
+        "disk.col_entry" => "Entry",
+        "disk.col_usage" => "Usage",
+        "disk.sel_short" => "sel",
+        "disk.cache_hits_label" => "Cache",
+        "disk.hits_unit" => "hits",
+        "disk.video_skipped_no_ffmpeg" => "video skipped (no ffmpeg)",
         "disk.dupe_keep_one_warn" => "Must keep at least 1 copy in each duplicate group",
         "disk.dupe_keep_tag" => "[Keep]",
         "disk.trash_safety_note" => "Moved safely to system Trash (recoverable).",
@@ -235,6 +252,24 @@ fn tr_en(key: &str) -> &'static str {
         "monitor.net_procs_empty" => "No active network sockets sampled.",
         "monitor.est_short" => "est",
         "monitor.listen_short" => "listen",
+        "monitor.hw_net_title" => "Hardware Health (Battery / S.M.A.R.T.) & Network",
+        "monitor.hw_section" => "Hardware Health & Battery",
+        "monitor.smart_section" => "Disk S.M.A.R.T. & Storage",
+        "monitor.no_smart_disks" => "No S.M.A.R.T. disk telemetry reported.",
+        "monitor.no_battery" => "No battery telemetry reported.",
+        "monitor.disk_io" => "Disk Space & I/O",
+        "monitor.free_short" => "free",
+        "monitor.avail_short" => "Avail",
+        "monitor.cpu_total" => "CPU Total",
+        "monitor.load_label" => "Load",
+        "monitor.more_cores_fmt" => "more cores",
+        "monitor.avg_short" => "avg",
+        "monitor.max_short" => "max",
+        "monitor.no_telemetry" => "No process telemetry yet.",
+        "monitor.col_process" => "Process",
+        "monitor.col_disk_write" => "Disk Write",
+        "monitor.poh_short" => "POH",
+        "monitor.tbw_short" => "TBW",
 
         // Agents
         "agents.title" => "Coding Agent Harness Process Tree",
@@ -262,6 +297,34 @@ fn tr_en(key: &str) -> &'static str {
         "radar.hint" => {
             "[h/l] Subview  [n] Snapshot  [i] Install Timer  [u] Uninstall Timer  [s] Refresh"
         }
+        "radar.timer_label" => "Timer",
+        "radar.total_label" => "Total",
+        "radar.col_group" => "Group",
+        "radar.col_process" => "Process",
+        "radar.col_written" => "Written",
+        "radar.col_peak_rate" => "Peak Rate",
+        "radar.col_samples" => "Samples",
+        "radar.col_category" => "Category",
+        "radar.col_delta" => "Delta",
+        "radar.col_baseline" => "Baseline",
+        "radar.col_current" => "Current",
+        "radar.col_directory" => "Directory",
+        "radar.col_time" => "Time",
+        "radar.col_cleaner" => "Cleaner",
+        "radar.col_mode" => "Mode",
+        "radar.col_outcome" => "Outcome",
+        "radar.col_size" => "Size",
+        "radar.col_path" => "Path",
+        "radar.field_app_group" => "App Group",
+        "radar.field_total_write" => "Total Write",
+        "radar.field_window_start" => "Window Start",
+        "radar.field_generated" => "Generated",
+        "radar.field_captured" => "Captured",
+        "radar.field_risk" => "Risk",
+        "radar.field_timestamp" => "Timestamp",
+        "radar.field_session" => "Session",
+        "radar.field_full_path" => "Full Path",
+        "radar.field_error" => "Error",
 
         // Tools
         "tools.apps" => "Installed Apps & Remnants",
@@ -326,6 +389,23 @@ fn tr_en(key: &str) -> &'static str {
         "tools.sentinel_watched" => "watched paths",
         "tools.sentinel_events_empty" => "No uninstalled-app events detected yet.",
         "tools.sentinel_remnants_unit" => "remnants",
+        "tools.sentinel_toggle_hint" => "[W] Enable/Disable Sentinel Watcher (Opt-In)",
+        "tools.apps_empty" => "No apps loaded yet. Press [s] to scan.",
+        "tools.startup_empty" => "No startup entries loaded yet. Press [s] to scan.",
+        "tools.col_app" => "App",
+        "tools.col_version" => "Version",
+        "tools.col_source" => "Source",
+        "tools.col_state" => "State",
+        "tools.col_backend" => "Backend",
+        "tools.col_service" => "Service",
+        "tools.col_command" => "Command",
+        "tools.install_path" => "Install",
+        "tools.days_unit" => "days",
+        "tools.min_unit" => "min",
+        "tools.none_config" => "(none — edit config.toml)",
+        "tools.pill_advisory" => "[Advisory]",
+        "tools.pill_admin" => "[Admin]",
+        "tools.pill_auto" => "[Auto]",
         "tools.theme" => "Color Theme",
         "tools.lang" => "Language",
         "tools.idle_days" => "Stale Project Threshold (days)",
@@ -353,6 +433,12 @@ fn tr_en(key: &str) -> &'static str {
         "logs.hint" => {
             "[h/l/f] Filter  [y] Copy Bug Report  [x] Clear  [r] Reload File Logs  [/] Search"
         }
+        "logs.col_level" => "Level",
+        "logs.col_time" => "Time",
+        "logs.col_source" => "Source",
+        "logs.col_message" => "Message",
+        "logs.field_host" => "Host",
+        "logs.field_detail" => "Detail",
 
         // Command Palette entries
         "palette.scan_smart" => "Run Smart Cleaner Scan",
@@ -379,6 +465,7 @@ fn tr_en(key: &str) -> &'static str {
         "palette.ui_icons" => "Cycle Icon Set (NerdFont / Unicode / ASCII)",
         "palette.ui_focus" => "Toggle Master / Inspector Focus",
         "palette.ui_help" => "Toggle Help Overlay",
+        "palette.sentinel_toggle" => "Toggle Sentinel Watcher (Opt-In)",
 
         // Help Overlay sections & lines
         "help.sec_nav" => "Global Navigation & Chrome",
@@ -413,7 +500,7 @@ fn tr_en(key: &str) -> &'static str {
             "  Agents [x/X/z/R] Graceful Kill / Force Tree / Reap Parent / Reap All Orphans"
         }
         "help.ops_disk" => {
-            "  Disk Tree/Dupes  [b] Bars/Tree  [Space] Select  [c/d] Trash  [m] Threshold/Media"
+            "  Disk Tree/Dupes  [b] Bars/Tree  [Space] Select  [c] Trash  [m] Threshold/Media"
         }
         "help.ops_logs" => {
             "  Logs & Toasts    [h/l/f] Filter  [y] Copy Bug Report  [x] Clear  [d] Dismiss Toasts"
@@ -454,6 +541,12 @@ fn tr_en(key: &str) -> &'static str {
             "Native OS elevation prompt will be used (password stdin unavailable)."
         }
         "modal.elevate_submitting_hint" => "Executing elevated cleanup... [Ctrl+C] Quit",
+        "modal.pill_unlock" => "[Enter] Unlock",
+        "modal.pill_options" => "[Tab] Options",
+        "modal.pill_elevate_run" => "[e] Elevate & Run",
+        "modal.pill_copy_cmd" => "[y] Copy Command",
+        "modal.pill_password" => "[p/Tab] Password",
+        "modal.pill_close" => "[Esc] Close",
         "modal.palette_title" => "Command Palette (Ctrl+P)",
         "modal.palette_hint" => "Type to filter, [Up/Down] Select, [Enter] Run, [Esc] Close",
         "modal.help_title" => "broomie Keyboard & Mouse Guide (?)",
@@ -469,10 +562,10 @@ fn tr_en(key: &str) -> &'static str {
             "  Space / a / c/e  Toggle / Safe & Stale / Clean / Elevate  [w] Inspector"
         }
         "help.tab_disk" => {
-            "  h/l  View  [b] Bars/Tree  [Enter/Bksp] Drill  [Space/c/d] Trash  [m] Mode  [w] Detail"
+            "  h/l  View  [b] Bars/Tree  [Enter/Bksp] Drill  [Space/c] Trash  [m] Mode  [w] Detail"
         }
         "help.tab_monitor" => {
-            "  o / j/k / r / /  Sort (CPU/RAM/PID) / Scroll processes / Refresh / Filter"
+            "  o / j/k / r / /  Sort (CPU/RAM/PID) / Scroll / Refresh / Filter  [w] HW/Net (<100w)"
         }
         "help.tab_agents" => {
             "  x/X/z/R  Graceful/Force Tree/Parent/Orphans  [h/l] Fold  [w] Inspector"
@@ -481,7 +574,7 @@ fn tr_en(key: &str) -> &'static str {
             "  n / i / u / h/l  Take Snapshot / Timer On / Timer Off / Subview  [w] Detail"
         }
         "help.tab_tools" => {
-            "  h/l / Enter / S  Subview / Cycle, Clean, or Apply / Save Config  [w] Inspector"
+            "  h/l / Enter / W / S  Subview / Run / Sentinel / Save Config  [w] Inspector"
         }
         "help.tab_logs" => {
             "  f/h/l / y / x/r  Filter / Copy Bug Report / Clear / Reload  [w] Detail"
@@ -494,6 +587,7 @@ fn tr_en(key: &str) -> &'static str {
         "status.reaping" => "Reaping...",
         "status.uninstalling" => "Uninstalling...",
         "status.optimizing" => "Applying optimization...",
+        "status.sentinel_updating" => "Updating Sentinel Watcher...",
         "status.clipboard_ok" => "Copied elevation command to clipboard.",
         "status.clipboard_fallback" => "Clipboard unavailable (headless): copy manually -> ",
         "status.bug_report_copied" => "Copied Markdown bug report to clipboard.",
@@ -595,6 +689,9 @@ fn tr_vi(key: &str) -> &'static str {
         "key.copy" => "Chép",
         "key.bars_tree" => "Thanh/Cây",
         "key.media_mode" => "Media/BLAKE3",
+        "key.hw_net" => "HW/Mạng",
+        "key.procs" => "Tiến trình",
+        "key.sentinel" => "Sentinel",
 
         // Dashboard
         "dash.overview" => "Tổng quan hệ thống",
@@ -678,6 +775,20 @@ fn tr_vi(key: &str) -> &'static str {
         "disk.broken_files_empty" => "Không có thư mục rỗng, symlink hỏng, tệp lỗi hay sai đuôi.",
         "disk.broken_file_tag" => "[Lỗi tệp]",
         "disk.bad_ext_tag" => "[Sai đuôi]",
+        "disk.hygiene_readonly_preview" => {
+            "Tệp lỗi/sai đuôi chỉ xem trước (chỉ đọc) — hãy kiểm tra kỹ trước khi xóa thủ công"
+        }
+        "disk.empty_dirs_label" => "Thư mục rỗng",
+        "disk.broken_links_label" => "Symlink hỏng",
+        "disk.broken_files_label" => "Tệp lỗi",
+        "disk.bad_exts_label" => "Sai đuôi tệp",
+        "disk.name_label" => "Tên",
+        "disk.col_entry" => "Mục",
+        "disk.col_usage" => "Tỷ lệ",
+        "disk.sel_short" => "chọn",
+        "disk.cache_hits_label" => "Cache",
+        "disk.hits_unit" => "khớp",
+        "disk.video_skipped_no_ffmpeg" => "bỏ qua video (thiếu ffmpeg)",
         "disk.dupe_keep_one_warn" => "Phải giữ lại ít nhất 1 bản gốc trong mỗi nhóm trùng",
         "disk.dupe_keep_tag" => "[Giữ]",
         "disk.trash_safety_note" => "Chuyển an toàn vào Thùng rác (có thể khôi phục).",
@@ -715,6 +826,24 @@ fn tr_vi(key: &str) -> &'static str {
         "monitor.net_procs_empty" => "Chưa có kết nối mạng nào được ghi nhận.",
         "monitor.est_short" => "kết nối",
         "monitor.listen_short" => "lắng nghe",
+        "monitor.hw_net_title" => "Phần cứng (Pin / S.M.A.R.T.) & Kết nối mạng",
+        "monitor.hw_section" => "Sức khỏe phần cứng & Pin",
+        "monitor.smart_section" => "Ổ đĩa S.M.A.R.T. & Dung lượng",
+        "monitor.no_smart_disks" => "Chưa có thông số ổ đĩa S.M.A.R.T.",
+        "monitor.no_battery" => "Chưa có thông số pin.",
+        "monitor.disk_io" => "Dung lượng đĩa & Đọc/Ghi",
+        "monitor.free_short" => "trống",
+        "monitor.avail_short" => "Trống",
+        "monitor.cpu_total" => "Tổng CPU",
+        "monitor.load_label" => "Tải",
+        "monitor.more_cores_fmt" => "nhân khác",
+        "monitor.avg_short" => "TB",
+        "monitor.max_short" => "tối đa",
+        "monitor.no_telemetry" => "Chưa có dữ liệu tiến trình.",
+        "monitor.col_process" => "Tiến trình",
+        "monitor.col_disk_write" => "Ghi đĩa",
+        "monitor.poh_short" => "giờ bật",
+        "monitor.tbw_short" => "TB ghi",
 
         // Agents
         "agents.title" => "Cây tiến trình Coding Agent",
@@ -742,6 +871,34 @@ fn tr_vi(key: &str) -> &'static str {
         "radar.hint" => {
             "[h/l] Chuyển mục  [n] Chụp  [i] Bật hẹn giờ  [u] Tắt hẹn giờ  [s] Cập nhật"
         }
+        "radar.timer_label" => "Hẹn giờ",
+        "radar.total_label" => "Tổng",
+        "radar.col_group" => "Nhóm",
+        "radar.col_process" => "Tiến trình",
+        "radar.col_written" => "Đã ghi",
+        "radar.col_peak_rate" => "Tốc độ đỉnh",
+        "radar.col_samples" => "Mẫu",
+        "radar.col_category" => "Danh mục",
+        "radar.col_delta" => "Chênh lệch",
+        "radar.col_baseline" => "Mốc đầu",
+        "radar.col_current" => "Hiện tại",
+        "radar.col_directory" => "Thư mục",
+        "radar.col_time" => "Thời gian",
+        "radar.col_cleaner" => "Trình dọn",
+        "radar.col_mode" => "Chế độ",
+        "radar.col_outcome" => "Kết quả",
+        "radar.col_size" => "Kích thước",
+        "radar.col_path" => "Đường dẫn",
+        "radar.field_app_group" => "Nhóm ứng dụng",
+        "radar.field_total_write" => "Tổng đã ghi",
+        "radar.field_window_start" => "Bắt đầu đo",
+        "radar.field_generated" => "Tạo lúc",
+        "radar.field_captured" => "Thời điểm đo",
+        "radar.field_risk" => "Rủi ro",
+        "radar.field_timestamp" => "Dấu thời gian",
+        "radar.field_session" => "Phiên",
+        "radar.field_full_path" => "Đường dẫn đầy đủ",
+        "radar.field_error" => "Lỗi",
 
         // Tools
         "tools.apps" => "Ứng dụng đã cài & Dữ liệu thừa",
@@ -810,6 +967,23 @@ fn tr_vi(key: &str) -> &'static str {
         "tools.sentinel_watched" => "đường dẫn theo dõi",
         "tools.sentinel_events_empty" => "Chưa phát hiện sự kiện gỡ ứng dụng nào.",
         "tools.sentinel_remnants_unit" => "dữ liệu thừa",
+        "tools.sentinel_toggle_hint" => "[W] Bật/Tắt Giám sát Sentinel (Tùy chọn)",
+        "tools.apps_empty" => "Chưa tải danh sách ứng dụng. Nhấn [s] để quét.",
+        "tools.startup_empty" => "Chưa tải mục khởi động nào. Nhấn [s] để quét.",
+        "tools.col_app" => "Ứng dụng",
+        "tools.col_version" => "Phiên bản",
+        "tools.col_source" => "Nguồn",
+        "tools.col_state" => "Trạng thái",
+        "tools.col_backend" => "Nền tảng",
+        "tools.col_service" => "Dịch vụ",
+        "tools.col_command" => "Lệnh",
+        "tools.install_path" => "Đường dẫn cài",
+        "tools.days_unit" => "ngày",
+        "tools.min_unit" => "phút",
+        "tools.none_config" => "(trống — chỉnh trong config.toml)",
+        "tools.pill_advisory" => "[Khuyến nghị]",
+        "tools.pill_admin" => "[Admin]",
+        "tools.pill_auto" => "[Tự động]",
         "tools.theme" => "Giao diện màu",
         "tools.lang" => "Ngôn ngữ",
         "tools.idle_days" => "Ngưỡng dự án cũ (ngày)",
@@ -833,6 +1007,12 @@ fn tr_vi(key: &str) -> &'static str {
         "logs.empty" => "Không có mục nhật ký nào khớp bộ lọc. Nhấn [r] để nạp lại nhật ký tệp.",
         "logs.no_selection" => "Chọn một mục nhật ký để xem chi tiết.",
         "logs.hint" => "[h/l/f] Lọc  [y] Chép Báo lỗi  [x] Xóa  [r] Nạp nhật ký tệp  [/] Tìm",
+        "logs.col_level" => "Mức",
+        "logs.col_time" => "Giờ",
+        "logs.col_source" => "Nguồn",
+        "logs.col_message" => "Thông báo",
+        "logs.field_host" => "Máy chủ",
+        "logs.field_detail" => "Chi tiết",
 
         // Command Palette entries
         "palette.scan_smart" => "Chạy quét dọn rác thông minh",
@@ -859,6 +1039,7 @@ fn tr_vi(key: &str) -> &'static str {
         "palette.ui_icons" => "Đổi bộ biểu tượng (NerdFont / Unicode / ASCII)",
         "palette.ui_focus" => "Chuyển focus Danh sách / Chi tiết",
         "palette.ui_help" => "Bật/Tắt bảng hướng dẫn",
+        "palette.sentinel_toggle" => "Bật/Tắt Giám sát Sentinel (Tùy chọn)",
 
         // Help Overlay sections & lines
         "help.sec_nav" => "Điều hướng & Giao diện",
@@ -891,7 +1072,7 @@ fn tr_vi(key: &str) -> &'static str {
             "  Agent [x/X/z/R]  Dừng êm / Diệt cả cây / Diệt cha Zombie / Dọn mồ côi"
         }
         "help.ops_disk" => {
-            "  Ổ đĩa Cây/Trùng  [b] Thanh/Cây  [Space] Chọn  [c/d] Thùng rác  [m] Ngưỡng/Media"
+            "  Ổ đĩa Cây/Trùng  [b] Thanh/Cây  [Space] Chọn  [c] Thùng rác  [m] Ngưỡng/Media"
         }
         "help.ops_logs" => {
             "  Nhật ký & Toast  [h/l/f] Lọc  [y] Chép Báo lỗi  [x] Xóa  [d] Ẩn Toast"
@@ -934,6 +1115,12 @@ fn tr_vi(key: &str) -> &'static str {
         "modal.elevate_submitting_hint" => {
             "Đang tiến hành dọn dẹp với quyền quản trị... [Ctrl+C] Thoát"
         }
+        "modal.pill_unlock" => "[Enter] Mở khóa",
+        "modal.pill_options" => "[Tab] Tùy chọn",
+        "modal.pill_elevate_run" => "[e] Nâng quyền & Chạy",
+        "modal.pill_copy_cmd" => "[y] Chép lệnh",
+        "modal.pill_password" => "[p/Tab] Mật khẩu",
+        "modal.pill_close" => "[Esc] Đóng",
         "modal.palette_title" => "Bảng lệnh nhanh (Ctrl+P)",
         "modal.palette_hint" => "Gõ để lọc, [Lên/Xuống] Chọn, [Enter] Chạy, [Esc] Đóng",
         "modal.help_title" => "Hướng dẫn phím tắt & chuột (?)",
@@ -947,17 +1134,17 @@ fn tr_vi(key: &str) -> &'static str {
         }
         "help.tab_dev" => "  Space / a / c/e  Chọn / An toàn & cũ / Dọn / Nâng quyền  [w] Chi tiết",
         "help.tab_disk" => {
-            "  h/l  Mục  [b] Thanh/Cây  [Enter/Bksp] Mở  [Space/c/d] Thùng rác  [m] Chế độ  [w] Chi tiết"
+            "  h/l  Mục  [b] Thanh/Cây  [Enter/Bksp] Mở  [Space/c] Thùng rác  [m] Chế độ  [w] Chi tiết"
         }
         "help.tab_monitor" => {
-            "  o / j/k / r / /  Sắp xếp (CPU/RAM/PID) / Cuộn tiến trình / Làm mới / Lọc"
+            "  o / j/k / r / /  Sắp xếp (CPU/RAM/PID) / Cuộn / Làm mới / Lọc  [w] HW/Mạng (<100w)"
         }
         "help.tab_agents" => "  x/X/z/R  Dừng/Diệt cây/Cha/Mồ côi  [h/l] Đóng mở  [w] Chi tiết",
         "help.tab_radar" => {
             "  n / i / u / h/l  Chụp mốc / Bật hẹn giờ / Tắt / Chuyển mục  [w] Chi tiết"
         }
         "help.tab_tools" => {
-            "  h/l / Enter / S  Mục / Đổi, Dọn hoặc Áp dụng / Lưu cấu hình  [w] Chi tiết"
+            "  h/l / Enter / W / S  Mục / Chạy / Sentinel / Lưu cấu hình  [w] Chi tiết"
         }
         "help.tab_logs" => "  f/h/l / y / x/r  Lọc / Chép báo lỗi / Xóa / Nạp lại  [w] Chi tiết",
 
@@ -968,6 +1155,7 @@ fn tr_vi(key: &str) -> &'static str {
         "status.reaping" => "Đang xử lý tiến trình...",
         "status.uninstalling" => "Đang gỡ cài đặt...",
         "status.optimizing" => "Đang áp dụng tối ưu...",
+        "status.sentinel_updating" => "Đang cập nhật Giám sát Sentinel...",
         "status.clipboard_ok" => "Đã sao chép lệnh nâng quyền vào clipboard.",
         "status.clipboard_fallback" => "Không có clipboard (headless): hãy tự chép -> ",
         "status.bug_report_copied" => "Đã sao chép báo cáo lỗi Markdown vào clipboard.",

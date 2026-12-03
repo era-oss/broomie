@@ -122,15 +122,19 @@ pub async fn run_hygiene(
             interval_hours,
             json,
         } => {
-            let hours = interval_hours.unwrap_or_else(|| {
-                backend
-                    .config()
-                    .hygiene_profiles
-                    .iter()
-                    .find(|p| p.name == profile)
-                    .map(|p| p.interval_hours)
-                    .unwrap_or(24)
-            });
+            let profiles = backend.config().hygiene_profiles;
+            let matched = profiles.iter().find(|p| p.name == profile).ok_or_else(|| {
+                let valid_names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+                let available = if valid_names.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    valid_names.join(", ")
+                };
+                miette!(
+                    "unknown hygiene profile '{profile}'; valid configured profiles: {available}"
+                )
+            })?;
+            let hours = interval_hours.unwrap_or(matched.interval_hours);
             let status =
                 install_hygiene_timer(&backend.profile(), &backend.paths(), &profile, hours)
                     .map_err(miette::Report::new)?;

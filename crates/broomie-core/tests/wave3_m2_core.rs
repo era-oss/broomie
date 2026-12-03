@@ -99,21 +99,34 @@ fn semver_parsing_comparison_and_target_triples() {
     assert!(!is_newer_version("0.2.0", "0.2.0-rc.1"));
 
     let mut p = linux_x86_64_profile();
-    assert_eq!(host_dist_target_triple(&p), "x86_64-unknown-linux-gnu");
+    assert_eq!(
+        host_dist_target_triple(&p),
+        Some("x86_64-unknown-linux-gnu")
+    );
+    p.arch = "amd64".to_string();
+    assert_eq!(
+        host_dist_target_triple(&p),
+        Some("x86_64-unknown-linux-gnu")
+    );
     p.arch = "aarch64".to_string();
-    assert_eq!(host_dist_target_triple(&p), "aarch64-unknown-linux-gnu");
+    assert_eq!(
+        host_dist_target_triple(&p),
+        Some("aarch64-unknown-linux-gnu")
+    );
     p.os = OsKind::MacOs {
         version: "15.0".to_string(),
     };
-    assert_eq!(host_dist_target_triple(&p), "aarch64-apple-darwin");
+    assert_eq!(host_dist_target_triple(&p), Some("aarch64-apple-darwin"));
     p.arch = "x86_64".to_string();
-    assert_eq!(host_dist_target_triple(&p), "x86_64-apple-darwin");
+    assert_eq!(host_dist_target_triple(&p), Some("x86_64-apple-darwin"));
     p.os = OsKind::Windows {
         build: "26100".to_string(),
     };
-    assert_eq!(host_dist_target_triple(&p), "x86_64-pc-windows-msvc");
+    assert_eq!(host_dist_target_triple(&p), Some("x86_64-pc-windows-msvc"));
     p.arch = "aarch64".to_string();
-    assert_eq!(host_dist_target_triple(&p), "aarch64-pc-windows-msvc");
+    assert_eq!(host_dist_target_triple(&p), Some("aarch64-pc-windows-msvc"));
+    p.arch = "riscv64".to_string();
+    assert_eq!(host_dist_target_triple(&p), None);
 }
 
 #[test]

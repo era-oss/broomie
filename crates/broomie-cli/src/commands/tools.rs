@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use broomie_core::analyzer::{
     AppRemnant, ConfigReference, InstalledApp, OrphanedAppEntry, RemnantConfidence, StartupEntry,
+    official_uninstaller_warning,
 };
 use broomie_core::{CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode};
 use miette::{IntoDiagnostic, miette};
@@ -173,6 +174,56 @@ pub async fn run_uninstall(
     } else {
         DeletionMode::Trash
     };
+
+    if official_uninstaller_warning(&app_identifier, Some(&app_identifier)).is_none() {
+        let probe_events = run_command(
+            backend,
+            CoreCommand::FindAppRemnants {
+                app_filter: Some(app_identifier.clone()),
+            },
+        )
+        .await?;
+        let (apps, remnants) = probe_events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::UninstallerReady { apps, remnants } => Some((apps, remnants)),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit UninstallerReady event"))?;
+
+        let has_matching_app = !args.remnants_only
+            && apps.iter().any(|a| {
+                a.identifier.eq_ignore_ascii_case(&app_identifier)
+                    || a.name.eq_ignore_ascii_case(&app_identifier)
+            });
+
+        if !has_matching_app && remnants.is_empty() {
+            if args.json {
+                return write_json(
+                    out,
+                    &UninstallOutput {
+                        summary: CleanSummary {
+                            session_id: String::new(),
+                            mode,
+                            freed_bytes: 0,
+                            succeeded_count: 0,
+                            failed_count: 0,
+                            skipped_count: 0,
+                            outcomes: Vec::new(),
+                        },
+                        official_warning: None,
+                        config_refs: Vec::new(),
+                    },
+                );
+            }
+            writeln!(
+                out,
+                "No matching app or remnants found for '{app_identifier}'."
+            )
+            .into_diagnostic()?;
+            return Ok(());
+        }
+    }
 
     if mode != DeletionMode::DryRun && !args.yes {
         let scope = match (args.remnants_only, args.keep_data) {

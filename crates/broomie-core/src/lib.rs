@@ -47,18 +47,22 @@ pub use optimizer::{
     OptimizationApplyResult, OptimizationCategory, OptimizationOutcome, OptimizationRecommendation,
     OptimizationRegistry, OptimizationReport, OptimizationRisk, OptimizationRule,
     OptimizationSeverity, OptimizationSummary, OptimizeContext, OversizedMacosDb,
-    build_wsl_vhdx_recommendation, parse_wslconfig_sparse_vhd,
+    build_vm_disk_compaction_recommendation, build_wsl_vhdx_recommendation,
+    evaluate_btrfs_snapshot_advisory, evaluate_hardware_health_recommendation,
+    parse_wslconfig_sparse_vhd,
 };
 pub use safety::{
     SafetyGuard, clean_item_from_duplicate_path, clean_item_from_hygiene_path,
     clean_item_from_large_file, clean_item_from_remnant,
 };
-pub use sentinel::handle_sentinel_candidate;
+pub use sentinel::{handle_sentinel_candidate, handle_sentinel_candidate_with_profile};
 pub use slim::{
-    CPU_TYPE_ARM64, CPU_TYPE_X86_64, FAT_MAGIC, FAT_MAGIC_64, MachoSliceInfo, SlimCandidate,
-    SlimExecutionPlan, build_slim_execution_plan, parse_macho_fat_slices, reclaimable_x86_64_bytes,
-    scan_universal_apps, slim_binary_command_plan, slim_verification_description,
-    slim_verify_codesign_command,
+    CPU_TYPE_ARM, CPU_TYPE_ARM64, CPU_TYPE_ARM64_32, CPU_TYPE_POWERPC, CPU_TYPE_POWERPC64,
+    CPU_TYPE_X86, CPU_TYPE_X86_64, FAT_MAGIC, FAT_MAGIC_64, MachoSliceInfo, SlimCandidate,
+    SlimExecutionOutcome, SlimExecutionPlan, build_slim_execution_plan,
+    execute_bundle_slim_with_runner, parse_macho_fat_slices, parse_macho_fat_slices_with_file_len,
+    reclaimable_x86_64_bytes, scan_universal_apps, slim_binary_command_plan,
+    slim_verification_description, slim_verify_codesign_command,
 };
 pub use smart_care::{SmartCareApplyResult, SmartCareReport, filter_smart_care_safe_items};
 pub use touchid::{
@@ -66,7 +70,8 @@ pub use touchid::{
     parse_pam_tid_enabled, render_sudo_local_with_tid,
 };
 pub use update::{
-    UpdateCheckResult, check_github_release, host_dist_target_triple, is_newer_version,
-    parse_github_release_json, parse_semver_triple, parse_sha256_checksum, sha256_hex,
-    verify_sha256_bytes,
+    UpdateApplyResult, UpdateCheckInfo, UpdateCheckResult, apply_github_release_update,
+    atomic_swap_binary_with_rollback, check_github_release, extract_binary_from_archive_bytes,
+    host_dist_target_triple, is_newer_version, parse_github_release_json, parse_semver_triple,
+    parse_sha256_checksum, sha256_hex, verify_sha256_bytes,
 };

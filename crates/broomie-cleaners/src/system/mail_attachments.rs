@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -27,10 +28,6 @@ const ATTACHMENT_CACHE_TEMPLATES: &[&str] = &[
     "~/Library/Mail Downloads",
     // macOS Microsoft Outlook cached attachment files
     "~/Library/Group Containers/UBF8T346G9.Office/Outlook/Outlook 15 Profiles/*/Files",
-    // Thunderbird IMAP attachment cache directories (DB/mbox files strictly excluded)
-    "~/.thunderbird/*/ImapMail",
-    "~/Library/Thunderbird/Profiles/*/ImapMail",
-    "%APPDATA%/Thunderbird/Profiles/*/ImapMail",
 ];
 
 const MAIL_PROCESS_NAMES: &[&str] = &["Mail", "thunderbird", "thunderbird-bin", "outlook"];
@@ -71,10 +68,11 @@ const FORBIDDEN_MAIL_EXTENSIONS: &[&str] = &[
     "emlx",
 ];
 
-/// Cleaner for large, aged cached email attachments in Apple Mail, Outlook, and Thunderbird.
+/// Cleaner for large, aged cached email attachments in Apple Mail and Outlook.
 ///
 /// Only targets attachment cache directories and strictly excludes mail databases, indices,
-/// and mailbox stores (`.msf`, `.sqlite`, `.db`, `INBOX`, `Sent`, `Drafts`, `Trash`).
+/// and mailbox stores (`.msf`, `.sqlite`, `.db`, extensionless folders, `From ` mbox files,
+/// `INBOX`, `Sent`, `Drafts`, `Trash`).
 pub struct MailAttachmentsCleaner;
 
 #[async_trait]
@@ -83,7 +81,7 @@ impl CleanerModule for MailAttachmentsCleaner {
         CleanerMeta {
             id: "system.mail_attachments".to_string(),
             name: "Mail & Messaging Heavy Attachments".to_string(),
-            description: "Large (>=10 MiB) aged (>=30 days) cached attachments in Apple Mail, Outlook, and Thunderbird (preserves mail databases)"
+            description: "Large (>=10 MiB) aged (>=30 days) cached attachments in Apple Mail and Outlook (preserves mail databases and Thunderbird mbox stores)"
                 .to_string(),
             category: CleanerCategory::App,
             risk: RiskLevel::Moderate,
@@ -284,16 +282,22 @@ pub fn scan_heavy_attachments_in(
 }
 
 fn is_forbidden_mail_file(path: &Path) -> bool {
-    let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
+    let Some(name) = path.file_name() else {
         return true;
     };
-    let lower = name.to_ascii_lowercase();
+    let lower = name.to_string_lossy().to_ascii_lowercase();
 
     if FORBIDDEN_MAILBOX_FILENAMES.contains(&lower.as_str()) {
         return true;
     }
 
     if lower.starts_with("envelope index") {
+        return true;
+    }
+
+    // Extensionless files in mail trees (e.g. Thunderbird mbox folders like `Invoices`) must
+    // never be treated as attachments.
+    if path.extension().is_none() {
         return true;
     }
 
@@ -320,5 +324,25 @@ fn is_forbidden_mail_file(path: &Path) -> bool {
         }
     }
 
+    // Thunderbird pairs mailbox stores with a `<filename>.msf` summary index file.
+    let mut msf_name = name.to_os_string();
+    msf_name.push(".msf");
+    if std::fs::symlink_metadata(path.with_file_name(msf_name)).is_ok() {
+        return true;
+    }
+
+    // Standard mbox files begin with the `"From "` message separator line.
+    if has_mbox_header(path) {
+        return true;
+    }
+
     false
+}
+
+fn has_mbox_header(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 5];
+    file.read_exact(&mut header).is_ok() && &header == b"From "
 }

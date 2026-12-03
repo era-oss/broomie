@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use broomie_platform::StandardPaths;
-use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
+use notify::event::{ModifyKind, RemoveKind, RenameMode};
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -143,15 +143,11 @@ pub fn classify_sentinel_fs_event(
             .iter()
             .find_map(|p| classify_removal_path(p, event_kind)),
         EventKind::Create(_)
-        | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Any)) => paths
-            .iter()
-            .find_map(|p| classify_trash_path(p, event_kind)),
+        | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Any)) => {
+            paths.iter().find_map(|p| classify_trash_path(p))
+        }
         EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
-            if let Some(trashed) = paths
-                .iter()
-                .rev()
-                .find_map(|p| classify_trash_path(p, event_kind))
-            {
+            if let Some(trashed) = paths.iter().rev().find_map(|p| classify_trash_path(p)) {
                 return Some(trashed);
             }
             if paths.len() >= 2
@@ -258,7 +254,7 @@ fn is_in_install_dir(path: &Path) -> bool {
         || is_in_local_programs(ancestors)
 }
 
-fn classify_trash_path(path: &Path, event_kind: &EventKind) -> Option<SentinelCandidate> {
+fn classify_trash_path(path: &Path) -> Option<SentinelCandidate> {
     let parts = split_path_components(path);
     if parts.len() < 2 {
         return None;
@@ -275,7 +271,9 @@ fn classify_trash_path(path: &Path, event_kind: &EventKind) -> Option<SentinelCa
     let app_name = match ext_lower.as_deref() {
         Some("app" | "lnk" | "appimage") => stem.to_string(),
         Some("desktop") => normalize_desktop_app_name(stem),
-        None if !matches!(event_kind, EventKind::Create(CreateKind::File)) => file_name.to_string(),
+        _ if path.is_dir() && path.join("Contents").join("Info.plist").is_file() => {
+            file_name.to_string()
+        }
         _ => return None,
     };
 
@@ -466,8 +464,10 @@ where
 
     let existing_dirs: Vec<&PathBuf> = watch_paths.iter().filter(|p| p.is_dir()).collect();
     if existing_dirs.is_empty() {
-        tracing::debug!("sentinel watcher has no existing directories to watch");
-        return Ok(());
+        return Err(MonitorError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no watchable sentinel directories found",
+        )));
     }
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -475,8 +475,20 @@ where
         drop(tx.send(res));
     })?;
 
+    let mut watched_count = 0usize;
     for dir in existing_dirs {
-        watcher.watch(dir, RecursiveMode::NonRecursive)?;
+        if let Err(err) = watcher.watch(dir, RecursiveMode::NonRecursive) {
+            tracing::warn!(path = %dir.display(), %err, "failed to watch sentinel directory");
+        } else {
+            watched_count += 1;
+        }
+    }
+
+    if watched_count == 0 {
+        return Err(MonitorError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no watchable sentinel directories found",
+        )));
     }
 
     let mut last_seen: HashMap<(String, SentinelTriggerKind), Instant> = HashMap::new();
@@ -800,7 +812,7 @@ fn uninstall_sentinel_service_for_os(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{AccessKind, DataChange, MetadataKind};
+    use notify::event::{AccessKind, CreateKind, DataChange, MetadataKind};
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
@@ -963,13 +975,91 @@ mod tests {
             SentinelTriggerKind::AppTrashed
         );
 
-        let trashed_dir = classify_sentinel_fs_event(
+        // Arbitrary extensionless directories in Trash must NOT be flagged as AppTrashed.
+        assert!(
+            classify_sentinel_fs_event(
+                &EventKind::Create(CreateKind::Folder),
+                &[PathBuf::from("/home/alice/.local/share/Trash/files/MyApp")],
+            )
+            .is_none()
+        );
+        assert!(
+            classify_sentinel_fs_event(
+                &EventKind::Create(CreateKind::Folder),
+                &[PathBuf::from("/Users/alice/.Trash/photos")],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn classify_trash_ignores_arbitrary_dirs_and_detects_bundles_and_apps() {
+        let tmp = TempDir::new().expect("tempdir");
+        let trash = tmp.path().join(".Trash");
+        let photos_dir = trash.join("photos");
+        std::fs::create_dir_all(&photos_dir).expect("create photos dir");
+
+        // Real extensionless directory on disk without Contents/Info.plist is ignored.
+        assert!(
+            classify_sentinel_fs_event(&EventKind::Create(CreateKind::Folder), &[photos_dir])
+                .is_none()
+        );
+
+        // .app, .desktop, .AppImage, .lnk entries in Trash are detected.
+        let slack = classify_sentinel_fs_event(
             &EventKind::Create(CreateKind::Folder),
-            &[PathBuf::from("/home/alice/.local/share/Trash/files/MyApp")],
+            &[trash.join("Slack.app")],
         )
-        .expect("app dir trashed");
-        assert_eq!(trashed_dir.app_name, "MyApp");
-        assert_eq!(trashed_dir.trigger_kind, SentinelTriggerKind::AppTrashed);
+        .expect("Slack.app trashed");
+        assert_eq!(slack.app_name, "Slack");
+        assert_eq!(slack.trigger_kind, SentinelTriggerKind::AppTrashed);
+
+        let desktop = classify_sentinel_fs_event(
+            &EventKind::Create(CreateKind::File),
+            &[trash.join("org.app.desktop")],
+        )
+        .expect("org.app.desktop trashed");
+        assert_eq!(desktop.app_name, "org.app");
+        assert_eq!(desktop.trigger_kind, SentinelTriggerKind::AppTrashed);
+
+        let appimage = classify_sentinel_fs_event(
+            &EventKind::Create(CreateKind::File),
+            &[trash.join("Cursor.AppImage")],
+        )
+        .expect("Cursor.AppImage trashed");
+        assert_eq!(appimage.app_name, "Cursor");
+        assert_eq!(appimage.trigger_kind, SentinelTriggerKind::AppTrashed);
+
+        // Extensionless directory on disk containing Contents/Info.plist is detected.
+        let bundle_dir = trash.join("CustomBundle");
+        std::fs::create_dir_all(bundle_dir.join("Contents")).expect("create bundle Contents");
+        std::fs::write(bundle_dir.join("Contents").join("Info.plist"), "<plist/>")
+            .expect("write Info.plist");
+        let bundle =
+            classify_sentinel_fs_event(&EventKind::Create(CreateKind::Folder), &[bundle_dir])
+                .expect("bundle with Info.plist trashed");
+        assert_eq!(bundle.app_name, "CustomBundle");
+        assert_eq!(bundle.trigger_kind, SentinelTriggerKind::AppTrashed);
+    }
+
+    #[test]
+    fn run_sentinel_watcher_errors_when_no_watchable_dirs_exist() {
+        let cancel = CancellationToken::new();
+        let err = run_sentinel_watcher(&[], &cancel, |_| {})
+            .expect_err("empty watch_paths must return NotFound error");
+        assert!(
+            matches!(err, MonitorError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound),
+            "expected NotFound IO error, got {err:?}"
+        );
+
+        let tmp = TempDir::new().expect("tempdir");
+        let missing = tmp.path().join("does-not-exist");
+        let err_missing = run_sentinel_watcher(&[missing], &cancel, |_| {})
+            .expect_err("nonexistent watch_paths must return NotFound error");
+        assert!(
+            matches!(err_missing, MonitorError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound),
+            "expected NotFound IO error, got {err_missing:?}"
+        );
     }
 
     #[test]

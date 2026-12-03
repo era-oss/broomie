@@ -122,7 +122,7 @@ fn decode_proc_ip_port(field: &str, is_ipv6: bool) -> Option<(String, u16)> {
             return None;
         }
         let word = u32::from_str_radix(addr_hex, 16).ok()?;
-        let ip = Ipv4Addr::from(word.to_le_bytes());
+        let ip = Ipv4Addr::from(word.to_ne_bytes());
         return Some((ip.to_string(), port));
     }
 
@@ -137,9 +137,9 @@ fn decode_proc_ip_port(field: &str, is_ipv6: bool) -> Option<(String, u16)> {
     for (idx, chunk) in chunks.iter().enumerate() {
         let chunk_str = std::str::from_utf8(chunk).ok()?;
         let word = u32::from_str_radix(chunk_str, 16).ok()?;
-        let le = word.to_le_bytes();
+        let ne = word.to_ne_bytes();
         let offset = idx * 4;
-        bytes[offset..offset + 4].copy_from_slice(&le);
+        bytes[offset..offset + 4].copy_from_slice(&ne);
     }
     let ip = Ipv6Addr::from(bytes);
     Some((ip.to_string(), port))
@@ -262,11 +262,12 @@ fn flush_lsof_socket(
     }
 }
 
-/// Parses `lsof -nP -iTCP -iUDP -F pcnT` field output into [`ProcessSocketSummary`] entries.
+/// Parses `lsof -nP -iTCP -iUDP -F pcnPT` field output into [`ProcessSocketSummary`] entries.
 pub fn parse_lsof_network_output(raw: &str) -> Vec<ProcessSocketSummary> {
     let mut acc_map: HashMap<u32, ProcessAcc> = HashMap::new();
     let mut current_pid: Option<u32> = None;
     let mut pending: Option<PendingLsofSocket> = None;
+    let mut pending_proto: Option<SocketProtocol> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim_end_matches('\r');
@@ -282,6 +283,7 @@ pub fn parse_lsof_network_output(raw: &str) -> Vec<ProcessSocketSummary> {
         match tag {
             'p' => {
                 flush_lsof_socket(&mut acc_map, current_pid, &mut pending);
+                pending_proto = None;
                 current_pid = value.trim().parse::<u32>().ok();
                 if let Some(pid) = current_pid {
                     acc_map.entry(pid).or_default();
@@ -297,24 +299,24 @@ pub fn parse_lsof_network_output(raw: &str) -> Vec<ProcessSocketSummary> {
             }
             'f' => {
                 flush_lsof_socket(&mut acc_map, current_pid, &mut pending);
+                pending_proto = None;
+            }
+            'P' => {
+                flush_lsof_socket(&mut acc_map, current_pid, &mut pending);
+                let proto_upper = value.trim().to_ascii_uppercase();
+                pending_proto = match proto_upper.as_str() {
+                    "TCP" => Some(SocketProtocol::Tcp),
+                    "UDP" => Some(SocketProtocol::Udp),
+                    _ => None,
+                };
             }
             'n' => {
                 flush_lsof_socket(&mut acc_map, current_pid, &mut pending);
                 pending = Some(PendingLsofSocket {
                     name: value.trim().to_string(),
-                    proto_hint: None,
+                    proto_hint: pending_proto.take(),
                     tcp_state: None,
                 });
-            }
-            'P' => {
-                if let Some(ref mut sock) = pending {
-                    let proto_upper = value.trim().to_ascii_uppercase();
-                    if proto_upper == "TCP" {
-                        sock.proto_hint = Some(SocketProtocol::Tcp);
-                    } else if proto_upper == "UDP" {
-                        sock.proto_hint = Some(SocketProtocol::Udp);
-                    }
-                }
             }
             'T' => {
                 if let Some(ref mut sock) = pending
@@ -549,7 +551,7 @@ fn sample_linux_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocket
 fn sample_macos_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocketSummary> {
     let Some(raw) = run_command_bounded(
         "lsof",
-        &["-nP", "-iTCP", "-iUDP", "-F", "pcnT"],
+        &["-nP", "-iTCP", "-iUDP", "-F", "pcnPT"],
         NETWORK_CMD_TIMEOUT,
         MAX_NET_CMD_BYTES,
     ) else {
@@ -582,4 +584,43 @@ fn sample_windows_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSock
         }
     }
     summaries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsof_preserves_protocol_before_name_for_tcp_without_state_and_udp() {
+        let sample = "\
+p700
+cproxy
+PTCP
+n127.0.0.1:50000->127.0.0.1:8080
+PTCP
+n*:3000
+TST=LISTEN
+PTCP
+n10.0.0.2:44444->1.1.1.1:443
+TST=ESTABLISHED
+PUDP
+n*:5353
+";
+        let summaries = parse_lsof_network_output(sample);
+        assert_eq!(summaries.len(), 1);
+        let s = &summaries[0];
+        assert_eq!(s.pid, 700);
+        assert_eq!(s.process_name, "proxy");
+        assert_eq!(s.tcp_listen, 1);
+        assert_eq!(s.tcp_established, 1);
+        assert_eq!(
+            s.udp_sockets, 1,
+            "TCP socket without TST= must not be counted as UDP"
+        );
+        assert_eq!(s.local_ports, vec![3000, 5353, 44444, 50000]);
+        assert_eq!(
+            s.remote_endpoints,
+            vec!["1.1.1.1:443".to_string(), "127.0.0.1:8080".to_string(),]
+        );
+    }
 }

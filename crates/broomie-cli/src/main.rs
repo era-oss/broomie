@@ -111,7 +111,7 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
-    use crate::cli::{Cli, parse_duration_hours, parse_human_size};
+    use crate::cli::{Cli, Commands, parse_duration_hours, parse_human_size};
     use crate::commands::{
         ConfirmPolicy, PasswordPolicy, execute_cli, execute_cli_with_confirm,
         execute_cli_with_policies, parse_confirmation_answer,
@@ -3042,5 +3042,611 @@ mod tests {
         assert!(banner.contains("strictly read-only"));
         assert!(banner.contains("never auto-deletes"));
         assert!(banner.contains("disabled (--no-notify)"));
+    }
+
+    #[tokio::test]
+    async fn wave3_update_check_apply_conflict_and_confirmation_cancellation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Flag parsing: --check vs --apply, and conflict detection
+        let parsed_check = Cli::try_parse_from(["broomie", "update", "--check"]).expect("parse");
+        let Some(Commands::Update(u_check)) = parsed_check.command else {
+            panic!("expected Update");
+        };
+        assert!(u_check.check);
+        assert!(!u_check.apply);
+
+        let parsed_apply =
+            Cli::try_parse_from(["broomie", "update", "--apply", "-y"]).expect("parse");
+        let Some(Commands::Update(u_apply)) = parsed_apply.command else {
+            panic!("expected Update");
+        };
+        assert!(!u_apply.check);
+        assert!(u_apply.apply);
+        assert!(u_apply.yes);
+
+        let conflict = Cli::try_parse_from(["broomie", "update", "--check", "--apply"]);
+        assert!(
+            conflict.is_err(),
+            "clap must reject --check and --apply together"
+        );
+
+        let backend = mock_backend();
+        let sample_info = broomie_core::UpdateCheckInfo {
+            current_version: "0.2.0".to_string(),
+            latest_version: "0.3.0".to_string(),
+            update_available: true,
+            release_url: "https://github.com/oo00spy00oo/broomie/releases/tag/v0.3.0".to_string(),
+            asset_name: Some("broomie-x86_64-unknown-linux-gnu.tar.xz".to_string()),
+            asset_url: Some(
+                "https://github.com/oo00spy00oo/broomie/releases/download/v0.3.0/broomie-x86_64-unknown-linux-gnu.tar.xz"
+                    .to_string(),
+            ),
+            sha256_url: Some(
+                "https://github.com/oo00spy00oo/broomie/releases/download/v0.3.0/broomie-x86_64-unknown-linux-gnu.tar.xz.sha256"
+                    .to_string(),
+            ),
+            notes_excerpt: None,
+        };
+
+        // 2. Confirmation cancellation (AlwaysNo) aborts before apply_fn runs
+        let apply_called = Arc::new(AtomicBool::new(false));
+        let apply_called_flag = Arc::clone(&apply_called);
+        let info_cancel = sample_info.clone();
+        let mut out_cancel = Vec::new();
+        let cli_apply_prompt =
+            Cli::try_parse_from(["broomie", "update", "--apply"]).expect("parse");
+        let Some(Commands::Update(args_cancel)) = cli_apply_prompt.command else {
+            panic!("expected Update");
+        };
+        let err_cancel = crate::commands::status::run_update_with_handlers(
+            args_cancel,
+            &backend,
+            &ConfirmPolicy::AlwaysNo,
+            Some(PathBuf::from("/tmp/broomie-bin")),
+            move |_, _, _| Ok(info_cancel),
+            move |_, _| {
+                apply_called_flag.store(true, Ordering::SeqCst);
+                unreachable!("apply must not run when confirmation is declined")
+            },
+            &mut out_cancel,
+        )
+        .await
+        .expect_err("declining confirmation must abort update --apply");
+        assert!(err_cancel.to_string().contains("aborted"));
+        assert!(!apply_called.load(Ordering::SeqCst));
+        let plan_text = String::from_utf8(out_cancel).expect("utf8");
+        assert!(plan_text.contains("0.2.0 -> 0.3.0"));
+        assert!(plan_text.contains("SHA-256 plan"));
+
+        // 3. Non-interactive without -y refuses cleanly
+        let info_non_int = sample_info.clone();
+        let mut out_non_int = Vec::new();
+        let cli_apply_non_int =
+            Cli::try_parse_from(["broomie", "update", "--apply"]).expect("parse");
+        let Some(Commands::Update(args_non_int)) = cli_apply_non_int.command else {
+            panic!("expected Update");
+        };
+        let err_non_int = crate::commands::status::run_update_with_handlers(
+            args_non_int,
+            &backend,
+            &ConfirmPolicy::RefuseNonInteractive,
+            Some(PathBuf::from("/tmp/broomie-bin")),
+            move |_, _, _| Ok(info_non_int),
+            move |_, _| unreachable!("apply must not run in non-interactive without -y"),
+            &mut out_non_int,
+        )
+        .await
+        .expect_err("non-interactive without -y must refuse");
+        assert!(err_non_int.to_string().contains("refusing non-interactive"));
+
+        // 4. --apply -y executes apply_fn and formats UpdateApplyResult in human & JSON modes
+        let info_yes_human = sample_info.clone();
+        let mut out_yes_human = Vec::new();
+        let cli_yes_human =
+            Cli::try_parse_from(["broomie", "update", "--apply", "-y"]).expect("parse");
+        let Some(Commands::Update(args_yes_human)) = cli_yes_human.command else {
+            panic!("expected Update");
+        };
+        crate::commands::status::run_update_with_handlers(
+            args_yes_human,
+            &backend,
+            &ConfirmPolicy::RefuseNonInteractive,
+            Some(PathBuf::from("/tmp/broomie-bin")),
+            move |_, _, _| Ok(info_yes_human),
+            move |info, exe| {
+                Ok(broomie_core::UpdateApplyResult {
+                    previous_version: info.current_version.clone(),
+                    new_version: info.latest_version.clone(),
+                    binary_path: exe.to_path_buf(),
+                    sha256_verified: "abcd1234".to_string(),
+                    backup_path: Some(PathBuf::from("/tmp/broomie-bin.bak")),
+                })
+            },
+            &mut out_yes_human,
+        )
+        .await
+        .expect("update --apply -y human");
+        let applied_human = String::from_utf8(out_yes_human).expect("utf8");
+        assert!(applied_human.contains("broomie update applied"));
+        assert!(applied_human.contains("abcd1234"));
+        assert!(applied_human.contains("/tmp/broomie-bin.bak"));
+
+        let info_yes_json = sample_info;
+        let mut out_yes_json = Vec::new();
+        let cli_yes_json =
+            Cli::try_parse_from(["broomie", "update", "--apply", "-y", "--json"]).expect("parse");
+        let Some(Commands::Update(args_yes_json)) = cli_yes_json.command else {
+            panic!("expected Update");
+        };
+        crate::commands::status::run_update_with_handlers(
+            args_yes_json,
+            &backend,
+            &ConfirmPolicy::RefuseNonInteractive,
+            Some(PathBuf::from("/tmp/broomie-bin")),
+            move |_, _, _| Ok(info_yes_json),
+            move |info, exe| {
+                Ok(broomie_core::UpdateApplyResult {
+                    previous_version: info.current_version.clone(),
+                    new_version: info.latest_version.clone(),
+                    binary_path: exe.to_path_buf(),
+                    sha256_verified: "efgh5678".to_string(),
+                    backup_path: None,
+                })
+            },
+            &mut out_yes_json,
+        )
+        .await
+        .expect("update --apply -y --json");
+        let applied_val: serde_json::Value =
+            serde_json::from_slice(&out_yes_json).expect("valid apply json");
+        assert_eq!(applied_val["previous_version"], "0.2.0");
+        assert_eq!(applied_val["new_version"], "0.3.0");
+        assert_eq!(applied_val["sha256_verified"], "efgh5678");
+    }
+
+    #[tokio::test]
+    async fn wave3_hygiene_install_timer_rejects_unknown_profile() {
+        let backend = mock_backend();
+        let cli = Cli::try_parse_from([
+            "broomie",
+            "hygiene",
+            "install-timer",
+            "--profile",
+            "nonexistent",
+        ])
+        .expect("parse hygiene install-timer");
+        let mut out = Vec::new();
+        let err = execute_cli(cli, backend, &mut out)
+            .await
+            .expect_err("unknown hygiene profile must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("nonexistent"), "unexpected error: {msg}");
+        assert!(msg.contains("daily-safe"), "unexpected error: {msg}");
+        assert!(msg.contains("weekly-dev"), "unexpected error: {msg}");
+        assert!(msg.contains("privacy-safe"), "unexpected error: {msg}");
+    }
+
+    #[tokio::test]
+    async fn wave3_slim_password_stdin_retry_and_outcome_status() {
+        // 1. --apply --password-stdin without -y fails immediately
+        let backend = mock_backend();
+        let cli_no_yes =
+            Cli::try_parse_from(["broomie", "slim", "--apply", "--password-stdin"]).expect("parse");
+        let mut out_no_yes = Vec::new();
+        let err_no_yes = execute_cli_with_policies(
+            cli_no_yes,
+            backend,
+            &ConfirmPolicy::AlwaysYes,
+            &PasswordPolicy::from_stdin("hunter2\n"),
+            &mut out_no_yes,
+        )
+        .await
+        .expect_err("--password-stdin without -y must fail");
+        assert!(
+            err_no_yes
+                .to_string()
+                .contains("--password-stdin requires -y/--yes")
+        );
+
+        // Build synthetic macOS arm64 bundle for elevation retry + --password-stdin tests
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let apps_dir = tmp.path().join("Applications");
+        let root_app = apps_dir.join("RootTool.app");
+        std::fs::create_dir_all(root_app.join("Contents/MacOS")).expect("mkdir macos");
+        std::fs::write(
+            root_app.join("Contents/Info.plist"),
+            "<dict><key>CFBundleDisplayName</key><string>RootTool</string></dict>",
+        )
+        .expect("write plist");
+
+        let mut fat_bytes = Vec::new();
+        fat_bytes.extend_from_slice(&broomie_core::FAT_MAGIC.to_be_bytes());
+        fat_bytes.extend_from_slice(&2u32.to_be_bytes());
+        for (cputype, offset, size) in [
+            (broomie_core::CPU_TYPE_X86_64, 16_384u32, 2_500_000u32),
+            (broomie_core::CPU_TYPE_ARM64, 2_523_136u32, 2_000_000u32),
+        ] {
+            fat_bytes.extend_from_slice(&cputype.to_be_bytes());
+            fat_bytes.extend_from_slice(&0u32.to_be_bytes());
+            fat_bytes.extend_from_slice(&offset.to_be_bytes());
+            fat_bytes.extend_from_slice(&size.to_be_bytes());
+            fat_bytes.extend_from_slice(&14u32.to_be_bytes());
+        }
+        std::fs::write(root_app.join("Contents/MacOS/RootTool"), &fat_bytes)
+            .expect("write fat binary");
+
+        let mac_profile = PlatformProfile {
+            os: OsKind::MacOs {
+                version: "15.2".to_string(),
+            },
+            arch: "aarch64".to_string(),
+            hostname: "mac-arm64".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: Some("Aqua".to_string()),
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: vec![ElevationTool::Sudo],
+        };
+        let mac_backend: Arc<dyn CoreBackend> = Arc::new(NativePromptMockBackend::new(mac_profile));
+
+        // 2. Interactive 3-attempt retry succeeds on second attempt
+        let runner: Arc<dyn broomie_core::platform::ElevationRunner> = Arc::new(
+            broomie_core::platform::MockElevationRunner::new().with_expected_password("hunter2"),
+        );
+        let cli_retry = Cli::try_parse_from([
+            "broomie",
+            "slim",
+            &root_app.to_string_lossy(),
+            "--apply",
+            "-y",
+            "--json",
+        ])
+        .expect("parse");
+        let Some(Commands::Slim(args_retry)) = cli_retry.command else {
+            panic!("expected Slim");
+        };
+        let mut out_retry = Vec::new();
+        crate::commands::slim::run_slim_with_owner_override(
+            args_retry,
+            &mac_backend,
+            &ConfirmPolicy::AlwaysYes,
+            &PasswordPolicy::scripted(["wrong-pass", "hunter2"]),
+            &runner,
+            Some(false),
+            &mut out_retry,
+        )
+        .await
+        .expect("slim retry should succeed on second attempt");
+        let val_retry: serde_json::Value = serde_json::from_slice(&out_retry).expect("valid json");
+        assert_eq!(val_retry["applied"], true);
+        assert_eq!(val_retry["results"][0]["status"], "Slimmed");
+        assert_eq!(val_retry["results"][0]["requires_elevation"], true);
+
+        // 3. 3 wrong passwords fails cleanly
+        let cli_fail3 = Cli::try_parse_from([
+            "broomie",
+            "slim",
+            &root_app.to_string_lossy(),
+            "--apply",
+            "-y",
+        ])
+        .expect("parse");
+        let Some(Commands::Slim(args_fail3)) = cli_fail3.command else {
+            panic!("expected Slim");
+        };
+        let mut out_fail3 = Vec::new();
+        let err_fail3 = crate::commands::slim::run_slim_with_owner_override(
+            args_fail3,
+            &mac_backend,
+            &ConfirmPolicy::AlwaysYes,
+            &PasswordPolicy::scripted(["bad1", "bad2", "bad3"]),
+            &runner,
+            Some(false),
+            &mut out_fail3,
+        )
+        .await
+        .expect_err("3 wrong passwords must fail");
+        assert!(
+            err_fail3.to_string().contains("3 attempts"),
+            "unexpected error: {err_fail3}"
+        );
+
+        // 4. --password-stdin -y succeeds with single attempt
+        let cli_stdin = Cli::try_parse_from([
+            "broomie",
+            "slim",
+            &root_app.to_string_lossy(),
+            "--apply",
+            "--password-stdin",
+            "-y",
+            "--json",
+        ])
+        .expect("parse");
+        let Some(Commands::Slim(args_stdin)) = cli_stdin.command else {
+            panic!("expected Slim");
+        };
+        let mut out_stdin = Vec::new();
+        crate::commands::slim::run_slim_with_owner_override(
+            args_stdin,
+            &mac_backend,
+            &ConfirmPolicy::RefuseNonInteractive,
+            &PasswordPolicy::from_stdin("hunter2\n"),
+            &runner,
+            Some(false),
+            &mut out_stdin,
+        )
+        .await
+        .expect("slim --password-stdin -y succeeds");
+        let val_stdin: serde_json::Value = serde_json::from_slice(&out_stdin).expect("valid json");
+        assert_eq!(val_stdin["results"][0]["status"], "Slimmed");
+
+        // 5. Verify rolled_back & backup_trashed mapping from SlimExecutionOutcome
+        let cand = broomie_core::SlimCandidate {
+            app_name: "Demo".to_string(),
+            bundle_path: PathBuf::from("/Applications/Demo.app"),
+            binary_paths: vec![PathBuf::from("/Applications/Demo.app/Contents/MacOS/Demo")],
+            reclaimable_bytes: 1_000_000,
+            skipped_reason: None,
+        };
+        let plan = crate::commands::slim::build_bundle_plan(&cand, &mac_backend.profile(), true);
+        let res_ok = crate::commands::slim::slim_bundle_result_from_outcome(
+            &plan,
+            broomie_core::SlimExecutionOutcome {
+                bundle_path: cand.bundle_path.clone(),
+                backup_path: plan.backup_path.clone(),
+                binaries_slimmed: 1,
+                rolled_back: false,
+                backup_trashed: true,
+                error: None,
+            },
+        );
+        assert_eq!(res_ok.status, "Slimmed");
+        assert!(res_ok.backup_trashed);
+        assert!(!res_ok.rolled_back);
+
+        let res_rb = crate::commands::slim::slim_bundle_result_from_outcome(
+            &plan,
+            broomie_core::SlimExecutionOutcome {
+                bundle_path: cand.bundle_path.clone(),
+                backup_path: plan.backup_path.clone(),
+                binaries_slimmed: 1,
+                rolled_back: true,
+                backup_trashed: false,
+                error: Some("codesign verification failed".to_string()),
+            },
+        );
+        assert_eq!(res_rb.status, "RolledBack");
+        assert!(res_rb.rolled_back);
+        assert!(!res_rb.backup_trashed);
+
+        let mut human_out = Vec::new();
+        crate::commands::slim::write_slim_human(
+            &mut human_out,
+            &crate::commands::slim::SlimOutput {
+                supported: true,
+                dry_run: false,
+                applied: true,
+                search_roots: vec![PathBuf::from("/Applications")],
+                candidates: vec![cand],
+                total_reclaimable_bytes: 1_000_000,
+                plans: Vec::new(),
+                results: vec![res_ok, res_rb],
+                message: None,
+            },
+        )
+        .expect("render slim human");
+        let human_text = String::from_utf8(human_out).expect("utf8");
+        assert!(human_text.contains("backup_trashed=true"));
+        assert!(human_text.contains("rolled_back=true"));
+        assert!(human_text.contains("[RolledBack]"));
+    }
+
+    #[tokio::test]
+    async fn wave3_dupes_media_requirements_and_help_text() {
+        use clap::CommandFactory;
+
+        // Help text accurately mentions --media, --broken-files, and --bad-extensions
+        let cmd = Cli::command();
+        let dupes_sub = cmd
+            .get_subcommands()
+            .find(|s| s.get_name() == "dupes")
+            .expect("dupes subcommand");
+        let about = dupes_sub
+            .get_about()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        assert!(about.contains("--media"), "about missing --media: {about}");
+        assert!(
+            about.contains("--broken-files"),
+            "about missing --broken-files: {about}"
+        );
+        assert!(
+            about.contains("--bad-extensions"),
+            "about missing --bad-extensions: {about}"
+        );
+
+        // Plain `broomie dupes` still parses cleanly
+        assert!(Cli::try_parse_from(["broomie", "dupes"]).is_ok());
+
+        // `--max-distance` and `--include-video` require `--media`
+        assert!(
+            Cli::try_parse_from(["broomie", "dupes", "--max-distance", "4"]).is_err(),
+            "--max-distance without --media must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from(["broomie", "dupes", "--include-video"]).is_err(),
+            "--include-video without --media must be rejected"
+        );
+
+        // `broomie dupes --media` uses default max_hamming_distance = 6
+        let profile = broomie_core::platform::PlatformProfile::detect();
+        let mock = Arc::new(NativePromptMockBackend::new(profile));
+        let backend: Arc<dyn CoreBackend> = mock.clone();
+        let cli_media = Cli::try_parse_from([
+            "broomie",
+            "dupes",
+            "/tmp/media-default",
+            "--media",
+            "--json",
+        ])
+        .expect("parse dupes --media");
+        let mut out = Vec::new();
+        execute_cli(cli_media, backend, &mut out)
+            .await
+            .expect("run dupes --media");
+        let cmds = mock.take_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                CoreCommand::FindMediaDuplicates {
+                    max_hamming_distance: 6,
+                    include_video: false,
+                    ..
+                }
+            )),
+            "expected default max_hamming_distance=6, got {cmds:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave3_status_degrades_secondary_probes_gracefully() {
+        struct FailingSecondaryProbesBackend {
+            inner: MockCoreBackend,
+        }
+
+        impl CoreBackend for FailingSecondaryProbesBackend {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                cmd: CoreCommand,
+                events: mpsc::Sender<CoreEvent>,
+                cancel: CancellationToken,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), BroomieError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                if matches!(
+                    cmd,
+                    CoreCommand::SampleHardwareHealth | CoreCommand::SampleProcessNetwork { .. }
+                ) {
+                    return Box::pin(async move {
+                        Err(BroomieError::Other(
+                            "secondary probe unavailable".to_string(),
+                        ))
+                    });
+                }
+                self.inner.execute(cmd, events, cancel)
+            }
+
+            fn profile(&self) -> PlatformProfile {
+                self.inner.profile()
+            }
+
+            fn config(&self) -> BroomieConfig {
+                self.inner.config()
+            }
+
+            fn paths(&self) -> StandardPaths {
+                self.inner.paths()
+            }
+        }
+
+        let backend: Arc<dyn CoreBackend> = Arc::new(FailingSecondaryProbesBackend {
+            inner: MockCoreBackend::new(),
+        });
+
+        let cli_json = Cli::try_parse_from(["broomie", "status", "--json"]).expect("parse");
+        let mut out_json = Vec::new();
+        execute_cli(cli_json, backend.clone(), &mut out_json)
+            .await
+            .expect("status --json must degrade secondary probes gracefully");
+        let val: serde_json::Value = serde_json::from_slice(&out_json).expect("valid status json");
+        assert!(val["health"]["score"].as_u64().is_some());
+        assert!(val["hardware"]["battery"].is_null());
+        assert_eq!(
+            val["hardware"]["smart_disks"].as_array().map(Vec::len),
+            Some(0)
+        );
+        assert_eq!(val["network"].as_array().map(Vec::len), Some(0));
+
+        let cli_human = Cli::try_parse_from(["broomie", "status"]).expect("parse");
+        let mut out_human = Vec::new();
+        execute_cli(cli_human, backend, &mut out_human)
+            .await
+            .expect("status human must degrade secondary probes gracefully");
+        let human = String::from_utf8(out_human).expect("utf8");
+        assert!(human.contains("broomie status"));
+        assert!(human.contains("Top Networked Processes (0):"));
+    }
+
+    #[tokio::test]
+    async fn wave3_uninstall_nonexistent_exits_cleanly_without_prompt() {
+        let backend = mock_backend();
+
+        let cli_human =
+            Cli::try_parse_from(["broomie", "uninstall", "nonexistent-app"]).expect("parse");
+        let mut out_human = Vec::new();
+        execute_cli_with_confirm(
+            cli_human,
+            backend.clone(),
+            &ConfirmPolicy::RefuseNonInteractive,
+            &mut out_human,
+        )
+        .await
+        .expect("uninstall nonexistent-app must exit cleanly without prompting");
+        let human = String::from_utf8(out_human).expect("utf8");
+        assert!(human.contains("No matching app or remnants found"));
+
+        let cli_json = Cli::try_parse_from(["broomie", "uninstall", "nonexistent-app", "--json"])
+            .expect("parse");
+        let mut out_json = Vec::new();
+        execute_cli_with_confirm(
+            cli_json,
+            backend,
+            &ConfirmPolicy::RefuseNonInteractive,
+            &mut out_json,
+        )
+        .await
+        .expect("uninstall nonexistent-app --json must exit cleanly");
+        let val: serde_json::Value = serde_json::from_slice(&out_json).expect("valid json");
+        assert_eq!(val["succeeded_count"], 0);
+        assert_eq!(val["outcomes"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[tokio::test]
+    async fn wave3_sentinel_run_zero_watch_dirs_surfaces_clear_error() {
+        let backend = mock_backend();
+        let cancel = CancellationToken::new();
+        let mut out = Vec::new();
+        let err = crate::commands::sentinel::run_sentinel_daemon_with_paths(
+            &backend,
+            Vec::new(),
+            cancel,
+            false,
+            true,
+            false,
+            &mut out,
+        )
+        .await
+        .expect_err("zero watchable directories must surface clear error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no watchable sentinel directories found"),
+            "unexpected error: {msg}"
+        );
+        let output = String::from_utf8(out).expect("utf8");
+        assert!(
+            !output.contains("Press Ctrl+C to stop"),
+            "must not print started banner when watcher cannot start: {output}"
+        );
     }
 }

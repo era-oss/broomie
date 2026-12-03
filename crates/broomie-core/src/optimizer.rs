@@ -4,11 +4,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use broomie_cleaners::dev::vm_compact::{VmDiskImage, VmDiskKind, discover_vm_disk_images};
+use broomie_monitor::{HardwareHealthSnapshot, sample_hardware_health};
 use broomie_platform::{
     ElevationPlan, OsKind, PlatformProfile, PrivilegeLevel, ProcessInspector, StandardPaths,
     SysProcessBackend,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::safety::SafetyGuard;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PROBE_OUTPUT_BYTES: usize = 512 * 1024;
@@ -159,6 +163,8 @@ impl OptimizationRegistry {
     /// Creates an [`OptimizationRegistry`] populated with all built-in cross-platform rules.
     pub fn with_builtins() -> Self {
         let mut reg = Self::new();
+        // Hardware health (cross-platform)
+        reg.register(Box::new(HardwareHealthRule));
         // Linux storage, filesystem, VM, journald, DNS, systemd & desktop rules
         reg.register(Box::new(FstrimTimerRule));
         reg.register(Box::new(FstrimNowRule));
@@ -166,6 +172,7 @@ impl OptimizationRegistry {
         reg.register(Box::new(LuksDiscardRule));
         reg.register(Box::new(VmDiscardAdvisoryRule));
         reg.register(Box::new(BtrfsHealthRule));
+        reg.register(Box::new(BtrfsSnapshotsAdvisoryRule));
         reg.register(Box::new(JournaldCapRule));
         reg.register(Box::new(LinuxDnsFlushRule));
         reg.register(Box::new(LinuxFailedSystemdUnitsRule));
@@ -179,7 +186,7 @@ impl OptimizationRegistry {
         reg.register(Box::new(MacosSqliteVacuumRule));
         reg.register(Box::new(MacosSpotlightOrphanRulesRule));
         reg.register(Box::new(MacosSystemDbsPruneRule));
-        // Windows safe rules
+        // Windows / macOS VM disk compaction & Windows safe rules
         reg.register(Box::new(WindowsTrimDisabledRule));
         reg.register(Box::new(WindowsDnsFlushRule));
         reg.register(Box::new(WindowsExplorerIconCacheRule));
@@ -1448,8 +1455,13 @@ impl OptimizationRule for BtrfsDiscardRule {
         let mut devices: Vec<(String, Vec<BtrfsMountInfo>)> = by_device.into_iter().collect();
         devices.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let block_devs = read_block_discard_info();
+
         let mut recs = Vec::new();
         for (idx, (device, mut entries)) in devices.into_iter().enumerate() {
+            if !block_devs.is_empty() && !backing_device_supports_discard(&device, &block_devs) {
+                continue;
+            }
             entries.sort_by(|a, b| {
                 let a_is_root = a.mount_point == "/";
                 let b_is_root = b.mount_point == "/";
@@ -1633,62 +1645,340 @@ impl OptimizationRule for VmDiscardAdvisoryRule {
             return Vec::new();
         };
         let block_devs = read_block_discard_info();
-        let discard_devs: Vec<&BlockDiscardInfo> = block_devs
-            .iter()
-            .filter(|d| d.discard_max_bytes > 0)
-            .collect();
-        if discard_devs.is_empty() {
+        evaluate_vm_discard_advisory(&hypervisor, &block_devs)
+            .into_iter()
+            .collect()
+    }
+}
+
+fn is_partition_of(dev_name: &str, parent_name: &str) -> bool {
+    let Some(suffix) = dev_name.strip_prefix(parent_name) else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return true;
+    }
+    if parent_name
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_digit())
+    {
+        let Some(part_num) = suffix.strip_prefix('p') else {
+            return false;
+        };
+        !part_num.is_empty() && part_num.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        suffix.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+fn backing_device_supports_discard(device: &str, block_devs: &[BlockDiscardInfo]) -> bool {
+    if block_devs.is_empty() {
+        return true;
+    }
+    let resolved = std::fs::canonicalize(device)
+        .ok()
+        .unwrap_or_else(|| PathBuf::from(device));
+    let dev_name = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(device);
+
+    if let Some(matched) = block_devs
+        .iter()
+        .find(|d| d.name == dev_name || is_partition_of(dev_name, &d.name))
+    {
+        return matched.discard_max_bytes > 0;
+    }
+
+    // Fallback when `/proc/mounts` device name cannot be mapped directly (e.g. `UUID=...`):
+    // allow only if at least one non-optical block device advertises discard capability.
+    block_devs
+        .iter()
+        .any(|d| !d.name.starts_with("sr") && d.discard_max_bytes > 0)
+}
+
+fn evaluate_vm_discard_advisory(
+    hypervisor: &str,
+    block_devs: &[BlockDiscardInfo],
+) -> Option<OptimizationRecommendation> {
+    let non_optical: Vec<&BlockDiscardInfo> = block_devs
+        .iter()
+        .filter(|d| !d.name.starts_with("sr"))
+        .collect();
+    if non_optical.is_empty() {
+        return None;
+    }
+
+    let missing_discard_devs: Vec<&BlockDiscardInfo> = non_optical
+        .iter()
+        .copied()
+        .filter(|d| d.discard_max_bytes == 0)
+        .collect();
+
+    let mut evidence: Vec<String> = vec![format!("Hypervisor detected: {hypervisor}")];
+    for dev in &non_optical {
+        evidence.push(format!(
+            "Disk /dev/{}: discard_max_bytes = {} bytes",
+            dev.name, dev.discard_max_bytes
+        ));
+    }
+
+    let severity = if missing_discard_devs.is_empty() {
+        OptimizationSeverity::Info
+    } else {
+        OptimizationSeverity::Critical
+    };
+    let root_cause = if missing_discard_devs.len() == non_optical.len() {
+        format!(
+            "Running inside a {hypervisor} VM guest where all virtual disks report `discard_max_bytes = 0` (discard/UNMAP disabled at the virtual controller)."
+        )
+    } else if !missing_discard_devs.is_empty() {
+        format!(
+            "Running inside a {hypervisor} VM guest with {} virtual disk(s) lacking discard/UNMAP support (`discard_max_bytes = 0`).",
+            missing_discard_devs.len()
+        )
+    } else {
+        format!("Running inside a {hypervisor} VM guest with discard-capable virtual disks.")
+    };
+
+    Some(OptimizationRecommendation {
+        id: "opt.storage.vm_discard_advisory".to_string(),
+        title: format!("Verify Thin-Pool Discard Chain in {hypervisor} Guest"),
+        category: OptimizationCategory::Virtualization,
+        severity,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause,
+            evidence,
+            why_it_matters: "Virtual disk space reclamation requires the full chain: guest discard (fstrim/discard=async) -> hypervisor virtual controller (discard=on / unmap) -> host thin pool. Missing discard on ANY virtual disk (e.g. scsi0/scsi1) or resizing virtual disks when the host pool is full can trigger guest `io-error` pauses.".to_string(),
+            expected_outcome: "Host hypervisor thin pool accurately reclaims deleted guest blocks across all attached root and secondary virtual disks.".to_string(),
+            rollback_note: Some("Read-only advisory; verify settings in your hypervisor management UI before modifying host storage.".to_string()),
+        },
+        action: OptimizationAction::Advisory {
+            manual_steps: vec![
+                "Verify the end-to-end chain: guest (`fstrim -av` / `discard=async`) -> hypervisor (`discard=on` / `unmap` on VirtIO SCSI) -> host thin pool (LVM-thin / ZFS / Ceph).".to_string(),
+                "Check ALL virtual disks attached to this VM — both the root disk (e.g. `scsi0`) and every secondary data disk (e.g. `scsi1` / `virtio1`).".to_string(),
+                "In Proxmox/QEMU, enable `Discard` (`discard=on`) and `SSD emulation` on VirtIO SCSI disks in VM Hardware settings, then run `sudo fstrim -av` inside the guest.".to_string(),
+                "CRITICAL: Do NOT resize or grow virtual disks while the host backing thin pool is full or showing `io-error`; reclaim/free host pool space first.".to_string(),
+            ],
+            docs_hint: Some("Hypervisor settings live on the host and cannot be modified from inside the guest.".to_string()),
+        },
+        reversible: true,
+    })
+}
+
+/// Evaluates NVMe/SSD S.M.A.R.T. wear/thermal/health and battery wear/cycle telemetry and returns
+/// an [`OptimizationRecommendation`] (`opt.hardware.health`, `Advisory`) if degradation or thermal
+/// stress is detected.
+pub fn evaluate_hardware_health_recommendation(
+    hw: &HardwareHealthSnapshot,
+) -> Option<OptimizationRecommendation> {
+    let mut findings = Vec::new();
+    let mut critical = false;
+
+    for disk in &hw.smart_disks {
+        let model_label = disk
+            .model
+            .as_deref()
+            .map(|m| format!(" ({m})"))
+            .unwrap_or_default();
+        if disk.healthy == Some(false) {
+            critical = true;
+            findings.push(format!(
+                "Disk {}{model_label}: S.M.A.R.T. health check FAILED",
+                disk.device
+            ));
+        }
+        if let Some(wear) = disk.wear_percent_used
+            && wear >= 80
+        {
+            if wear >= 90 {
+                critical = true;
+            }
+            findings.push(format!(
+                "Disk {}{model_label}: endurance wear at {wear}% used (>= 80%)",
+                disk.device
+            ));
+        }
+        if let Some(temp) = disk.temperature_celsius
+            && temp.is_finite()
+            && temp >= 70.0
+        {
+            if temp >= 80.0 {
+                critical = true;
+            }
+            findings.push(format!(
+                "Disk {}{model_label}: elevated temperature {temp:.1} °C (>= 70 °C)",
+                disk.device
+            ));
+        }
+    }
+
+    if let Some(battery) = &hw.battery
+        && battery.present
+    {
+        if let Some(health_pct) = battery.max_capacity_percent
+            && health_pct.is_finite()
+            && health_pct < 80.0
+        {
+            findings.push(format!(
+                "Battery: full-charge capacity degraded to {health_pct:.1}% (< 80%)"
+            ));
+        }
+        if let Some(cycles) = battery.cycle_count
+            && cycles >= 800
+        {
+            findings.push(format!(
+                "Battery: high cycle count ({cycles} cycles >= 800)"
+            ));
+        }
+    }
+
+    if findings.is_empty() {
+        return None;
+    }
+
+    let severity = if critical {
+        OptimizationSeverity::Critical
+    } else {
+        OptimizationSeverity::Warning
+    };
+
+    Some(OptimizationRecommendation {
+        id: "opt.hardware.health".to_string(),
+        title: "Inspect Hardware Storage S.M.A.R.T. & Battery Health Warnings".to_string(),
+        category: OptimizationCategory::System,
+        severity,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: "Hardware telemetry reported SSD S.M.A.R.T. wear/thermal/health warnings or battery degradation.".to_string(),
+            evidence: findings,
+            why_it_matters: "Failing or heavily worn NVMe/SSD drives risk sudden data loss, thermal throttling degrades I/O stability, and degraded batteries can cause unexpected power-offs or swelling.".to_string(),
+            expected_outcome: "Back up critical data immediately if S.M.A.R.T. wear or failure is flagged, improve cooling if drive temperature is >= 70 °C, and plan battery service when capacity drops below 80%.".to_string(),
+            rollback_note: Some("Read-only hardware health advisory; broomie never modifies firmware or hardware settings.".to_string()),
+        },
+        action: OptimizationAction::Advisory {
+            manual_steps: vec![
+                "Verify full backups of important user data before heavy disk writes or OS upgrades.".to_string(),
+                "Inspect detailed NVMe/S.M.A.R.T. counters (`sudo smartctl -a /dev/nvme0` or `sudo nvme smart-log /dev/nvme0` on Linux, Disk Utility / `system_profiler SPNVMeDataType` on macOS).".to_string(),
+                "If drive temperature is >= 70 °C, check airflow, heatsink contact, and dusty vents.".to_string(),
+                "For battery health < 80% or >= 800 cycles, review System Settings / power report (`powercfg /batteryreport` on Windows, `upower -i` on Linux, System Information -> Power on macOS).".to_string(),
+            ],
+            docs_hint: Some("Hardware health telemetry is read-only; consult vendor diagnostics for warranty replacement.".to_string()),
+        },
+        reversible: true,
+    })
+}
+
+struct HardwareHealthRule;
+
+impl OptimizationRule for HardwareHealthRule {
+    fn id(&self) -> &'static str {
+        "opt.hardware.health"
+    }
+
+    fn is_supported(&self, _profile: &PlatformProfile) -> bool {
+        true
+    }
+
+    fn inspect(&self, _ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let hw = sample_hardware_health();
+        evaluate_hardware_health_recommendation(&hw)
+            .into_iter()
+            .collect()
+    }
+}
+
+/// Evaluates whether a Btrfs root filesystem with Snapper or `/.snapshots` may be pinning
+/// deleted file extents across snapshots (`opt.storage.btrfs_snapshots`, strictly `Advisory`).
+pub fn evaluate_btrfs_snapshot_advisory(
+    root_is_btrfs: bool,
+    has_snapper_or_snapshots: bool,
+    snapshot_count: Option<usize>,
+) -> Option<OptimizationRecommendation> {
+    if !root_is_btrfs || !has_snapper_or_snapshots {
+        return None;
+    }
+
+    let mut evidence = vec![
+        "Root filesystem (/) is mounted as Btrfs".to_string(),
+        "Snapper tool or /.snapshots subvolume directory detected".to_string(),
+    ];
+    if let Some(count) = snapshot_count {
+        evidence.push(format!(
+            "Detected {count} snapshot entries under /.snapshots"
+        ));
+    }
+
+    Some(OptimizationRecommendation {
+        id: "opt.storage.btrfs_snapshots".to_string(),
+        title: "Inspect Btrfs / Snapper Snapshots Pinning Freed Disk Space".to_string(),
+        category: OptimizationCategory::Storage,
+        severity: OptimizationSeverity::Warning,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: "Btrfs Copy-on-Write snapshots (Snapper / /.snapshots) retain references to deleted file extents until older snapshots are pruned.".to_string(),
+            evidence,
+            why_it_matters: "After cleaning caches, containers, or build artifacts, physical Btrfs usage can stay high because existing snapshots still pin the old extents—preventing space reclamation and fstrim/thin-pool shrinkage.".to_string(),
+            expected_outcome: "Reviewing and pruning unneeded old snapshots releases pinned extents so Btrfs space and downstream TRIM/discard actually reclaim physical storage.".to_string(),
+            rollback_note: Some("Read-only advisory: broomie NEVER deletes Btrfs or Snapper snapshots automatically. Always keep at least one known-good recent snapshot before pruning.".to_string()),
+        },
+        action: OptimizationAction::Advisory {
+            manual_steps: vec![
+                "List Snapper snapshots read-only: `sudo snapper -c root list`".to_string(),
+                "List all Btrfs subvolumes/snapshots read-only: `sudo btrfs subvolume list /`".to_string(),
+                "Inspect real Btrfs chunk & unallocated usage read-only: `sudo btrfs filesystem usage -h /`".to_string(),
+                "If old snapshots are pinning freed space, prune only obsolete numbered snapshots manually with `sudo snapper -c root delete <id1>-<id2>` (never delete current/bootable snapshots).".to_string(),
+            ],
+            docs_hint: Some("Strictly advisory: snapshot pruning is left to the user to protect system rollback points.".to_string()),
+        },
+        reversible: true,
+    })
+}
+
+struct BtrfsSnapshotsAdvisoryRule;
+
+impl OptimizationRule for BtrfsSnapshotsAdvisoryRule {
+    fn id(&self) -> &'static str {
+        "opt.storage.btrfs_snapshots"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Linux(_))
+    }
+
+    fn inspect(&self, _ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let Ok(proc_mounts) = std::fs::read_to_string("/proc/mounts") else {
+            return Vec::new();
+        };
+        let root_is_btrfs = parse_proc_mounts(&proc_mounts)
+            .into_iter()
+            .any(|m| m.mount_point == "/" && m.fstype == "btrfs");
+        if !root_is_btrfs {
             return Vec::new();
         }
 
-        let missing_discard_devs: Vec<&BlockDiscardInfo> = block_devs
-            .iter()
-            .filter(|d| d.discard_max_bytes == 0 && !d.name.starts_with("sr"))
-            .collect();
-
-        let mut evidence: Vec<String> = vec![format!("Hypervisor detected: {hypervisor}")];
-        for dev in &block_devs {
-            if dev.name.starts_with("sr") {
-                continue;
-            }
-            evidence.push(format!(
-                "Disk /dev/{}: discard_max_bytes = {} bytes",
-                dev.name, dev.discard_max_bytes
-            ));
+        let snapshots_dir = Path::new("/.snapshots");
+        let has_snapper_or_snapshots = has_in_path("snapper") || snapshots_dir.exists();
+        if !has_snapper_or_snapshots {
+            return Vec::new();
         }
 
-        let severity = if missing_discard_devs.is_empty() {
-            OptimizationSeverity::Info
-        } else {
-            OptimizationSeverity::Critical
-        };
+        let snapshot_count = std::fs::read_dir(snapshots_dir).ok().map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+                })
+                .count()
+        });
 
-        vec![OptimizationRecommendation {
-            id: self.id().to_string(),
-            title: format!("Verify Thin-Pool Discard Chain in {hypervisor} Guest"),
-            category: OptimizationCategory::Virtualization,
-            severity,
-            risk: OptimizationRisk::Safe,
-            summary: OptimizationSummary {
-                root_cause: format!(
-                    "Running inside a {hypervisor} VM guest with discard-capable virtual disks."
-                ),
-                evidence,
-                why_it_matters: "Virtual disk space reclamation requires the full chain: guest discard (fstrim/discard=async) -> hypervisor virtual controller (discard=on / unmap) -> host thin pool. Missing discard on ANY secondary data disk (e.g. scsi1) or resizing virtual disks when the host pool is full can trigger guest `io-error` pauses.".to_string(),
-                expected_outcome: "Host hypervisor thin pool accurately reclaims deleted guest blocks across all attached root and secondary virtual disks.".to_string(),
-                rollback_note: Some("Read-only advisory; verify settings in your hypervisor management UI before modifying host storage.".to_string()),
-            },
-            action: OptimizationAction::Advisory {
-                manual_steps: vec![
-                    "Verify the end-to-end chain: guest (`fstrim -av` / `discard=async`) -> hypervisor (`discard=on` / `unmap` on VirtIO SCSI) -> host thin pool (LVM-thin / ZFS / Ceph).".to_string(),
-                    "Check ALL virtual disks attached to this VM — both the root disk (e.g. `scsi0`) and every secondary data disk (e.g. `scsi1` / `virtio1`).".to_string(),
-                    "In Proxmox/QEMU, enable `Discard` (`discard=on`) and `SSD emulation` on VirtIO SCSI disks in VM Hardware settings, then run `sudo fstrim -av` inside the guest.".to_string(),
-                    "CRITICAL: Do NOT resize or grow virtual disks while the host backing thin pool is full or showing `io-error`; reclaim/free host pool space first.".to_string(),
-                ],
-                docs_hint: Some("Hypervisor settings live on the host and cannot be modified from inside the guest.".to_string()),
-            },
-            reversible: true,
-        }]
+        evaluate_btrfs_snapshot_advisory(root_is_btrfs, has_snapper_or_snapshots, snapshot_count)
+            .into_iter()
+            .collect()
     }
 }
 
@@ -3037,40 +3327,6 @@ pub fn build_wsl_vhdx_recommendation(
     })
 }
 
-fn collect_vhdx_under_subdirs(parent: &Path, suffix: &str, out: &mut Vec<(PathBuf, u64)>) {
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let candidate = entry.path().join(suffix);
-        if let Ok(meta) = std::fs::symlink_metadata(&candidate)
-            && meta.is_file()
-            && !meta.file_type().is_symlink()
-        {
-            out.push((candidate, meta.len()));
-        }
-    }
-}
-
-fn collect_vhdx_in_dir(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("vhdx"))
-            && let Ok(meta) = std::fs::symlink_metadata(&path)
-            && meta.is_file()
-            && !meta.file_type().is_symlink()
-        {
-            out.push((path, meta.len()));
-        }
-    }
-}
-
 struct WslVhdxCompactRule;
 
 impl OptimizationRule for WslVhdxCompactRule {
@@ -3079,32 +3335,406 @@ impl OptimizationRule for WslVhdxCompactRule {
     }
 
     fn is_supported(&self, profile: &PlatformProfile) -> bool {
-        matches!(profile.os, OsKind::Windows { .. })
+        matches!(profile.os, OsKind::Windows { .. } | OsKind::MacOs { .. })
     }
 
     fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
-        let local_app_data = ctx
-            .paths
-            .expand_template("%LOCALAPPDATA%")
-            .unwrap_or_else(|| ctx.paths.home.join("AppData/Local"));
-
-        let mut vhdx_files = Vec::new();
-        collect_vhdx_under_subdirs(
-            &local_app_data.join("Packages"),
-            "LocalState/ext4.vhdx",
-            &mut vhdx_files,
-        );
-        collect_vhdx_under_subdirs(&local_app_data.join("wsl"), "ext4.vhdx", &mut vhdx_files);
-        collect_vhdx_in_dir(&local_app_data.join("Docker/wsl/data"), &mut vhdx_files);
-        collect_vhdx_in_dir(&local_app_data.join("Docker/wsl/disk"), &mut vhdx_files);
-
-        let wslconfig_path = ctx.paths.home.join(".wslconfig");
-        let sparse_enabled = std::fs::read_to_string(&wslconfig_path)
-            .ok()
-            .is_some_and(|c| parse_wslconfig_sparse_vhd(&c));
-
-        build_wsl_vhdx_recommendation(&vhdx_files, sparse_enabled)
+        let images = discover_vm_disk_images(ctx.paths);
+        build_vm_disk_compaction_recommendation(&images)
             .into_iter()
             .collect()
+    }
+}
+
+/// Builds the `opt.vm.wsl_vhdx_compact` advisory recommendation from discovered [`VmDiskImage`]s,
+/// gating on `physical_bytes >= 10 GiB` (comparing physical vs apparent size) and supporting
+/// both Windows `.vhdx` and macOS Docker `.raw` / OrbStack / Lima virtual disks.
+pub fn build_vm_disk_compaction_recommendation(
+    images: &[VmDiskImage],
+) -> Option<OptimizationRecommendation> {
+    let mut oversized: Vec<&VmDiskImage> = images
+        .iter()
+        .filter(|img| img.physical_bytes >= TEN_GIB)
+        .collect();
+    if oversized.is_empty() {
+        return None;
+    }
+
+    oversized.sort_by(|a, b| {
+        b.physical_bytes
+            .cmp(&a.physical_bytes)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let has_windows_vhdx = oversized.iter().any(|img| {
+        matches!(
+            img.kind,
+            VmDiskKind::Wsl2Vhdx | VmDiskKind::DockerDesktopVhdx
+        )
+    });
+    let has_macos_disk = oversized.iter().any(|img| {
+        matches!(
+            img.kind,
+            VmDiskKind::DockerDesktopRaw | VmDiskKind::OrbStackDisk | VmDiskKind::LimaDisk
+        )
+    });
+
+    let mut evidence: Vec<String> = oversized
+        .iter()
+        .map(|img| {
+            format!(
+                "{}: {} — physical: {}, apparent: {}",
+                img.label,
+                img.path.display(),
+                format_gib(img.physical_bytes),
+                format_gib(img.apparent_bytes)
+            )
+        })
+        .collect();
+
+    let sparse_state = oversized.iter().find_map(|img| img.sparse_vhd_enabled);
+    if has_windows_vhdx {
+        evidence.push(format!(
+            ".wslconfig sparseVhd: {}",
+            match sparse_state {
+                Some(true) => "true (sparse VHD enabled)",
+                Some(false) | None =>
+                    "false / unset (consider enabling sparseVhd=true in ~/.wslconfig)",
+            }
+        ));
+    }
+
+    let mut manual_steps = Vec::new();
+    if has_windows_vhdx {
+        manual_steps.push(
+            "1. Save all work inside WSL2 and Docker Desktop, then shut down WSL2: `wsl --shutdown`"
+                .to_string(),
+        );
+        for img in oversized
+            .iter()
+            .filter(|i| matches!(i.kind, VmDiskKind::Wsl2Vhdx | VmDiskKind::DockerDesktopVhdx))
+            .take(5)
+        {
+            manual_steps.push(format!(
+                "PowerShell (Admin, Hyper-V): `Optimize-VHD -Path \"{}\" -Mode Full`",
+                img.path.display()
+            ));
+            manual_steps.push(format!(
+                "Or diskpart (Admin): `select vdisk file=\"{}\"` -> `attach vdisk readonly` -> `compact vdisk` -> `detach vdisk`",
+                img.path.display()
+            ));
+        }
+        if sparse_state != Some(true) {
+            manual_steps.push(
+                "Enable sparse VHD auto-reclaim (WSL 2.0+): `wsl --manage <distro> --set-sparse true` (or add `sparseVhd=true` under `[wsl2]` in `%USERPROFILE%\\.wslconfig`)"
+                    .to_string(),
+            );
+        }
+    }
+    if has_macos_disk {
+        manual_steps.push(
+            "For Docker Desktop macOS (`Docker.raw`): inspect usage with `docker system df`, prune unused data with `docker system prune`, or adjust Virtual disk limit in Docker Desktop -> Settings -> Resources."
+                .to_string(),
+        );
+        manual_steps.push(
+            "For OrbStack / Lima: stop unused instances (`orb stop` / `limactl stop <name>`) before reclaiming or pruning guest images inside the VM."
+                .to_string(),
+        );
+    }
+
+    let title = if has_windows_vhdx && !has_macos_disk {
+        "Compact Oversized WSL2 / Docker .vhdx Virtual Disks".to_string()
+    } else if has_macos_disk && !has_windows_vhdx {
+        "Inspect Oversized Docker .raw / VM Virtual Disks".to_string()
+    } else {
+        "Compact Oversized WSL2 / Docker / VM Virtual Disks".to_string()
+    };
+
+    let rollback_note = if has_windows_vhdx {
+        "IMPORTANT: Running wsl --shutdown terminates ALL active WSL2 distributions and Docker Desktop containers. Save all work first; never run inside automated timers."
+    } else {
+        "Advisory-only: inspect running containers and VMs before pruning or compacting virtual disk images."
+    };
+
+    Some(OptimizationRecommendation {
+        id: "opt.vm.wsl_vhdx_compact".to_string(),
+        title,
+        category: OptimizationCategory::Virtualization,
+        severity: OptimizationSeverity::Warning,
+        risk: OptimizationRisk::Caution,
+        summary: OptimizationSummary {
+            root_cause: "Dynamic VM/container virtual disk images (.vhdx / Docker.raw / diffdisk) grow physically as data is written and rarely shrink automatically after guest deletions.".to_string(),
+            evidence,
+            why_it_matters: "Can trap 50–150+ GiB of reclaimed space on the host drive even when guest Linux reports free space.".to_string(),
+            expected_outcome: "Compacting or pruning virtual disk images reclaims unused physical blocks back to the host filesystem.".to_string(),
+            rollback_note: Some(rollback_note.to_string()),
+        },
+        action: OptimizationAction::Advisory {
+            manual_steps,
+            docs_hint: Some(
+                "Advisory-only so active VM or Docker Desktop sessions are never terminated without explicit user action."
+                    .to_string(),
+            ),
+        },
+        reversible: true,
+    })
+}
+
+/// Re-verifies at `ApplyOptimization` time that a target SQLite database for
+/// `opt.macos.sqlite_vacuum` has no active owning process, no active `-wal`/`-shm` activity,
+/// and passes [`SafetyGuard::validate_path`].
+pub(crate) fn verify_sqlite_vacuum_safe_at_apply(
+    db_path: &Path,
+    inspector: &dyn ProcessInspector,
+    guard: &SafetyGuard,
+) -> Result<(), String> {
+    guard
+        .validate_path(db_path, None)
+        .map_err(|err| format!("SQLite VACUUM target rejected by safety guard: {err}"))?;
+
+    let procs = inspector.list_processes().map_err(|err| {
+        format!("Process probe inconclusive (fail-closed) before SQLite VACUUM: {err}")
+    })?;
+
+    let path_lower = db_path.to_string_lossy().to_ascii_lowercase();
+    let mut owning_proc_names: Vec<&str> = Vec::new();
+    if path_lower.contains("safari") {
+        owning_proc_names.extend(["Safari", "com.apple.Safari"]);
+    }
+    if path_lower.contains("messages") || path_lower.ends_with("chat.db") {
+        owning_proc_names.extend(["Messages", "imagent"]);
+    }
+    if path_lower.contains("/mail/") || path_lower.ends_with("envelope index") {
+        owning_proc_names.push("Mail");
+    }
+
+    if let Some(running) = procs.iter().find(|p| {
+        owning_proc_names
+            .iter()
+            .any(|target| p.name.eq_ignore_ascii_case(target))
+    }) {
+        return Err(format!(
+            "Skipped SQLite VACUUM: owning application `{}` (PID {}) is currently running",
+            running.name, running.pid
+        ));
+    }
+
+    guard
+        .check_sqlite_wal_in_use(db_path, false)
+        .map_err(|err| format!("Skipped SQLite VACUUM: {err}"))?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use broomie_monitor::{BatteryHealth, DiskSmartHealth};
+    use broomie_platform::{MockProcessBackend, ProcessInfo, ProcessStatus};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn hardware_health_rule_fires_on_smart_wear_temp_failure_or_battery_degradation() {
+        let healthy = HardwareHealthSnapshot {
+            battery: Some(BatteryHealth {
+                present: true,
+                percent: Some(90.0),
+                charging: false,
+                cycle_count: Some(120),
+                max_capacity_percent: Some(94.0),
+                detail: "90%".to_string(),
+            }),
+            smart_disks: vec![DiskSmartHealth {
+                device: "/dev/nvme0".to_string(),
+                model: Some("Samsung 990 PRO".to_string()),
+                wear_percent_used: Some(5),
+                temperature_celsius: Some(42.0),
+                power_on_hours: Some(500),
+                data_units_written_tb: Some(12.0),
+                healthy: Some(true),
+                detail: "healthy".to_string(),
+            }],
+        };
+        assert!(evaluate_hardware_health_recommendation(&healthy).is_none());
+
+        let worn_and_hot = HardwareHealthSnapshot {
+            battery: Some(BatteryHealth {
+                present: true,
+                percent: Some(50.0),
+                charging: true,
+                cycle_count: Some(850),
+                max_capacity_percent: Some(74.5),
+                detail: "degraded".to_string(),
+            }),
+            smart_disks: vec![DiskSmartHealth {
+                device: "/dev/nvme0".to_string(),
+                model: Some("WD Black".to_string()),
+                wear_percent_used: Some(85),
+                temperature_celsius: Some(74.0),
+                power_on_hours: Some(9000),
+                data_units_written_tb: Some(400.0),
+                healthy: Some(false),
+                detail: "failing".to_string(),
+            }],
+        };
+        let rec = evaluate_hardware_health_recommendation(&worn_and_hot)
+            .expect("should recommend hardware inspection");
+        assert_eq!(rec.id, "opt.hardware.health");
+        assert_eq!(rec.severity, OptimizationSeverity::Critical);
+        assert!(matches!(rec.action, OptimizationAction::Advisory { .. }));
+        let ev = rec.summary.evidence.join("\n");
+        assert!(ev.contains("FAILED"));
+        assert!(ev.contains("85%"));
+        assert!(ev.contains("74.0"));
+        assert!(ev.contains("74.5%"));
+        assert!(ev.contains("850 cycles"));
+    }
+
+    #[test]
+    fn btrfs_snapshots_advisory_rule_fires_advisory_only_when_root_btrfs_and_snapshots_exist() {
+        assert!(evaluate_btrfs_snapshot_advisory(false, true, Some(10)).is_none());
+        assert!(evaluate_btrfs_snapshot_advisory(true, false, None).is_none());
+
+        let rec = evaluate_btrfs_snapshot_advisory(true, true, Some(14))
+            .expect("should emit btrfs snapshots advisory");
+        assert_eq!(rec.id, "opt.storage.btrfs_snapshots");
+        assert_eq!(rec.severity, OptimizationSeverity::Warning);
+        match &rec.action {
+            OptimizationAction::Advisory { manual_steps, .. } => {
+                let joined = manual_steps.join("\n");
+                assert!(joined.contains("sudo snapper -c root list"));
+                assert!(joined.contains("sudo btrfs subvolume list /"));
+                assert!(joined.contains("sudo btrfs filesystem usage -h /"));
+            }
+            other => panic!("expected Advisory action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vm_discard_advisory_fires_when_all_non_optical_disks_have_zero_discard_and_ignores_sr() {
+        let optical_only = vec![BlockDiscardInfo {
+            name: "sr0".to_string(),
+            discard_max_bytes: 0,
+        }];
+        assert!(evaluate_vm_discard_advisory("QEMU/KVM", &optical_only).is_none());
+
+        let all_zero = vec![
+            BlockDiscardInfo {
+                name: "sda".to_string(),
+                discard_max_bytes: 0,
+            },
+            BlockDiscardInfo {
+                name: "sr0".to_string(),
+                discard_max_bytes: 0,
+            },
+        ];
+        let rec = evaluate_vm_discard_advisory("Proxmox / QEMU-KVM", &all_zero)
+            .expect("must warn even when ALL disks have discard_max_bytes == 0");
+        assert_eq!(rec.severity, OptimizationSeverity::Critical);
+        assert!(rec.summary.root_cause.contains("discard_max_bytes = 0"));
+        assert!(!rec.summary.evidence.join("\n").contains("sr0"));
+    }
+
+    #[test]
+    fn btrfs_discard_backing_device_check_blocks_non_discard_devices() {
+        let block_devs = vec![
+            BlockDiscardInfo {
+                name: "sda".to_string(),
+                discard_max_bytes: 0,
+            },
+            BlockDiscardInfo {
+                name: "nvme0n1".to_string(),
+                discard_max_bytes: 4_194_304,
+            },
+        ];
+        assert!(!backing_device_supports_discard("/dev/sda1", &block_devs));
+        assert!(backing_device_supports_discard(
+            "/dev/nvme0n1p2",
+            &block_devs
+        ));
+        assert!(backing_device_supports_discard("/dev/sda1", &[]));
+    }
+
+    #[test]
+    fn vm_disk_compaction_compares_physical_vs_apparent_and_handles_docker_raw() {
+        let sparse_but_small = VmDiskImage {
+            id: "dev.vm_compact:1".to_string(),
+            kind: VmDiskKind::Wsl2Vhdx,
+            label: "WSL2 Virtual Disk (Ubuntu)".to_string(),
+            path: PathBuf::from(r"C:\wsl\ext4.vhdx"),
+            apparent_bytes: 64 * 1024 * 1024 * 1024,
+            physical_bytes: 2 * 1024 * 1024 * 1024,
+            sparse_vhd_enabled: Some(true),
+        };
+        assert!(build_vm_disk_compaction_recommendation(&[sparse_but_small]).is_none());
+
+        let docker_raw = VmDiskImage {
+            id: "dev.vm_compact:2".to_string(),
+            kind: VmDiskKind::DockerDesktopRaw,
+            label: "Docker Desktop macOS Disk (Docker.raw)".to_string(),
+            path: PathBuf::from(
+                "/Users/alice/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
+            ),
+            apparent_bytes: 64 * 1024 * 1024 * 1024,
+            physical_bytes: 28 * 1024 * 1024 * 1024,
+            sparse_vhd_enabled: None,
+        };
+        let rec = build_vm_disk_compaction_recommendation(&[docker_raw])
+            .expect("physical >= 10 GiB Docker.raw should trigger recommendation");
+        let ev = rec.summary.evidence.join("\n");
+        assert!(ev.contains("physical: 28.0 GiB"));
+        assert!(ev.contains("apparent: 64.0 GiB"));
+        assert!(ev.contains("Docker.raw"));
+    }
+
+    #[test]
+    fn sqlite_vacuum_apply_recheck_blocks_running_app_and_active_wal() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let db_path = home.join("Library/Safari/History.db");
+        std::fs::create_dir_all(db_path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&db_path, b"SQLite format 3\0").expect("write db");
+
+        let paths = StandardPaths::for_home(home);
+        let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+        // 1. Running Safari blocks apply
+        let safari_running = MockProcessBackend::new(
+            vec![ProcessInfo {
+                pid: 555,
+                ppid: Some(1),
+                pgid: Some(555),
+                name: "Safari".to_string(),
+                cmd: vec!["Safari".to_string()],
+                exe: None,
+                cwd: None,
+                status: ProcessStatus::Running,
+                cpu_percent: 1.0,
+                memory_bytes: 1024,
+                written_bytes: 0,
+                start_time_secs: 1,
+                run_time_secs: 10,
+                listening_ports: Vec::new(),
+            }],
+            9999,
+        );
+        let err_proc = verify_sqlite_vacuum_safe_at_apply(&db_path, &safari_running, &guard)
+            .expect_err("running Safari must block VACUUM at apply time");
+        assert!(err_proc.contains("Safari"));
+
+        // 2. Active recent -wal blocks apply even when app is idle
+        let idle = MockProcessBackend::default();
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        std::fs::write(&wal_path, vec![1u8; 64]).expect("write active wal");
+        let err_wal = verify_sqlite_vacuum_safe_at_apply(&db_path, &idle, &guard)
+            .expect_err("active WAL must block VACUUM at apply time");
+        assert!(err_wal.contains("WAL"));
+
+        // 3. Removing active WAL allows apply
+        std::fs::remove_file(&wal_path).expect("remove wal");
+        verify_sqlite_vacuum_safe_at_apply(&db_path, &idle, &guard)
+            .expect("idle app with no active WAL passes apply-time check");
     }
 }

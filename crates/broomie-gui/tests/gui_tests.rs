@@ -1449,6 +1449,11 @@ async fn media_duplicate_selection_and_clean_items_enforce_keep_one_copy_invaria
     let keep_path = report.groups[0].items[0].path.clone();
     let dup_path = report.groups[0].items[1].path.clone();
 
+    // Recommended [Keep] item MUST be refused even when no other copies are selected.
+    assert!(report.groups[0].items[0].is_recommended_keep);
+    assert!(!state.toggle_media_duplicate_selection(&keep_path));
+    assert!(!state.is_media_duplicate_selected(&keep_path));
+
     // Selecting one duplicate copy succeeds.
     assert!(state.toggle_media_duplicate_selection(&dup_path));
     assert!(state.is_media_duplicate_selected(&dup_path));
@@ -2356,4 +2361,68 @@ mod rune_headless_tests {
         rt.frame(0.0);
         assert_eq!(rt.state.status_message, "Uninstalling Sentinel service...");
     }
+
+    #[tokio::test]
+    async fn headless_rune_runtime_treemap_narrow_window_and_optimize_orphans_outdated() {
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend);
+        let mut state = adapter.initial_state();
+
+        adapter
+            .refresh_section(&mut state, GuiSection::Disk)
+            .await
+            .expect("refresh disk");
+        let mut rt_narrow = new_headless_runtime(state.clone(), (800.0, 900.0));
+        rt_narrow.frame(0.0);
+        assert!(rt_narrow.find("disk-treemap").is_some());
+        assert!(rt_narrow.find("disk-treemap-viewport").is_some());
+        assert!(rt_narrow.find("disk-treemap-canvas").is_some());
+
+        adapter
+            .refresh_section(&mut state, GuiSection::Optimize)
+            .await
+            .expect("refresh optimize");
+        adapter
+            .refresh_orphans_and_outdated(&mut state)
+            .await
+            .expect("refresh orphans and outdated");
+        assert!(!state.orphaned_app_data.is_empty());
+        assert!(state.outdated_report.is_some());
+
+        let mut rt_opt = new_headless_runtime(state, (1280.0, 960.0));
+        rt_opt.frame(0.0);
+        assert!(rt_opt.find("opt-orphans-outdated").is_some());
+        assert!(rt_opt.find("opt-scan-orphans-outdated-btn").is_some());
+        assert!(rt_opt.find("opt-orphan-0").is_some());
+        assert!(rt_opt.find("opt-outdated-0").is_some());
+
+        let (bx, by) = rt_opt
+            .find("opt-scan-orphans-outdated-btn")
+            .expect("opt-scan-orphans-outdated-btn");
+        rt_opt.pointer_down(bx, by);
+        rt_opt.pointer_up(bx, by);
+        rt_opt.frame(0.0);
+        assert_eq!(
+            rt_opt.state.status_message,
+            "Scanning orphaned app data and outdated packages..."
+        );
+    }
+}
+
+#[tokio::test]
+async fn adapter_refreshes_orphaned_app_data_and_outdated_packages() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+
+    adapter
+        .refresh_orphans_and_outdated(&mut state)
+        .await
+        .expect("refresh orphans and outdated");
+    assert!(!state.orphaned_app_data.is_empty());
+    let outdated = state
+        .outdated_report
+        .as_ref()
+        .expect("outdated report populated");
+    assert!(!outdated.packages.is_empty());
 }

@@ -27,6 +27,8 @@ pub const DOCKER_DANGLING_IMAGE_PRUNE_ID: &str = "dev.docker:docker_dangling_ima
 pub const DOCKER_CONTAINER_PRUNE_ID: &str = "dev.docker:docker_container_prune";
 /// Item ID for granular Docker unused volumes prune (`docker volume prune -f`).
 pub const DOCKER_VOLUME_PRUNE_ID: &str = "dev.docker:docker_volume_prune";
+/// Item ID for removing inactive Docker `buildx` builder instances (`docker buildx rm -f ...`).
+pub const DOCKER_BUILDX_INACTIVE_ID: &str = "dev.docker:docker_buildx_inactive";
 
 /// Item ID for full Podman system prune (`podman system prune -a -f`).
 pub const PODMAN_SYSTEM_PRUNE_ID: &str = "dev.docker:podman_system_prune";
@@ -200,6 +202,57 @@ pub fn parse_docker_system_df(output: &str) -> u64 {
     parse_docker_system_df_breakdown(output).total_bytes()
 }
 
+fn is_valid_buildx_builder_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Parses `docker buildx ls` tabular output and returns deduplicated, sorted inactive builder
+/// names (excluding the header row, indented node lines, `default`, and active `*` builders).
+pub fn parse_inactive_buildx_builders(output: &str) -> Vec<String> {
+    let mut builders = Vec::new();
+
+    for line in output.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        // Indented lines belong to builder nodes/endpoints, not top-level builders.
+        if line.chars().next().is_some_and(char::is_whitespace) {
+            continue;
+        }
+
+        let mut parts = line.split_whitespace();
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        let Some(second_col) = parts.next() else {
+            continue;
+        };
+
+        if raw_name.eq_ignore_ascii_case("NAME/NODE") || raw_name.eq_ignore_ascii_case("NAME") {
+            continue;
+        }
+        if raw_name.ends_with('*') || second_col == "*" {
+            continue;
+        }
+        if raw_name == "default" {
+            continue;
+        }
+        if is_valid_buildx_builder_name(raw_name) {
+            builders.push(raw_name.to_string());
+        }
+    }
+
+    builders.sort();
+    builders.dedup();
+    builders
+}
+
 /// Returns item IDs that are mutually exclusive with `selected_id` so UI selection never
 /// combines a full `system prune` with the granular prunes it already covers.
 ///
@@ -269,6 +322,24 @@ pub fn parse_human_size(raw: &str) -> u64 {
     };
 
     (val * multiplier).max(0.0) as u64
+}
+
+async fn probe_inactive_buildx_builders(
+    cancel: &CancellationToken,
+) -> Result<Vec<String>, CleanerError> {
+    let mut cmd = Command::new("docker");
+    cmd.args(["buildx", "ls"]).kill_on_drop(true);
+    let fut = cmd.output();
+
+    tokio::select! {
+        () = cancel.cancelled() => Err(CleanerError::Cancelled),
+        res = tokio::time::timeout(Duration::from_secs(3), fut) => match res {
+            Ok(Ok(out)) if out.status.success() => {
+                Ok(parse_inactive_buildx_builders(&String::from_utf8_lossy(&out.stdout)))
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
 }
 
 async fn probe_reclaimable_breakdown(
@@ -401,6 +472,43 @@ pub fn build_docker_items(breakdown: &DockerDfBreakdown) -> Vec<CleanItem> {
     ]
 }
 
+/// Builds a cleanup item that removes all detected inactive Docker `buildx` builders.
+pub fn build_inactive_buildx_item(builders: &[String]) -> Option<CleanItem> {
+    let valid: Vec<String> = builders
+        .iter()
+        .filter(|name| is_valid_buildx_builder_name(name) && name.as_str() != "default")
+        .cloned()
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+
+    let mut args = vec!["buildx".to_string(), "rm".to_string(), "-f".to_string()];
+    args.extend(valid.iter().cloned());
+
+    let listed = valid.join(", ");
+    let cmd_preview = valid.join(" ");
+    let mut item = make_cli_item(
+        "docker_buildx_inactive",
+        &format!("Docker Inactive Buildx Builders ({})", valid.len()),
+        PathBuf::from("/var/lib/docker"),
+        0,
+        RiskLevel::Moderate,
+        "docker",
+        &[],
+        &format!(
+            "Removes {} inactive Docker buildx builder(s): {listed}. Executes `docker buildx rm -f {cmd_preview}`.",
+            valid.len()
+        ),
+    );
+    item.file_count = valid.len() as u64;
+    item.method = CleanMethod::CliCommand {
+        program: "docker".to_string(),
+        args,
+    };
+    Some(item)
+}
+
 /// Builds the full-prune and granular Podman cleanup items for a parsed `podman system df` breakdown.
 pub fn build_podman_items(path: PathBuf, breakdown: &DockerDfBreakdown) -> Vec<CleanItem> {
     vec![
@@ -488,15 +596,22 @@ impl CleanerModule for DockerDevCleaner {
         let docker_root = PathBuf::from("/var/lib/docker");
         if ctx.profile.has_toolchain(DevToolchain::Docker)
             && !is_excluded(&docker_root, ctx.excludes)
-            && let Some(breakdown) = probe_reclaimable_breakdown("docker", cancel).await?
-            && breakdown.total_bytes() > 0
         {
-            total_bytes = total_bytes.saturating_add(breakdown.total_bytes());
-            items.extend(
-                build_docker_items(&breakdown)
-                    .into_iter()
-                    .filter(|item| item.size_bytes > 0),
-            );
+            if let Some(breakdown) = probe_reclaimable_breakdown("docker", cancel).await?
+                && breakdown.total_bytes() > 0
+            {
+                total_bytes = total_bytes.saturating_add(breakdown.total_bytes());
+                items.extend(
+                    build_docker_items(&breakdown)
+                        .into_iter()
+                        .filter(|item| item.size_bytes > 0),
+                );
+            }
+
+            let inactive_builders = probe_inactive_buildx_builders(cancel).await?;
+            if let Some(buildx_item) = build_inactive_buildx_item(&inactive_builders) {
+                items.push(buildx_item);
+            }
         }
 
         if cancel.is_cancelled() {

@@ -503,10 +503,14 @@ mod windows_mft {
     use std::path::Path;
 
     use tokio_util::sync::CancellationToken;
-    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_HANDLE_EOF, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType,
+        GetFileSizeEx, OPEN_EXISTING, OpenFileById,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{
@@ -553,6 +557,42 @@ mod windows_mft {
         }
         for child in &mut node.children {
             trim_tree_depth(child, depth + 1, max_depth);
+        }
+    }
+
+    fn query_file_size_by_id(volume_handle: HANDLE, raw_frn: u64) -> Option<u64> {
+        let desc = FILE_ID_DESCRIPTOR {
+            dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            Type: FileIdType,
+            Anonymous: FILE_ID_DESCRIPTOR_0 {
+                FileId: raw_frn as i64,
+            },
+        };
+        // SAFETY: `volume_handle` is a valid open NTFS volume handle, `desc` is a fully
+        // initialized `FILE_ID_DESCRIPTOR` with `dwSize` matching its byte size and
+        // `Type == FileIdType`, and `lpSecurityAttributes` is null as allowed by `OpenFileById`.
+        let file_handle = unsafe {
+            OpenFileById(
+                volume_handle,
+                &desc,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+        };
+        if file_handle == INVALID_HANDLE_VALUE || file_handle.is_null() {
+            return None;
+        }
+        let _file_guard = HandleGuard(file_handle);
+        let mut file_size: i64 = 0;
+        // SAFETY: `file_handle` is an open Win32 file handle guarded by `_file_guard` and
+        // `file_size` points to valid writable stack storage for `GetFileSizeEx`.
+        let ok = unsafe { GetFileSizeEx(file_handle, &mut file_size) };
+        if ok != 0 && file_size >= 0 {
+            Some(file_size as u64)
+        } else {
+            None
         }
     }
 
@@ -621,6 +661,7 @@ mod windows_mft {
         let mut aligned_buf = vec![0u64; 8192];
         let buf_bytes_len = (aligned_buf.len() * std::mem::size_of::<u64>()) as u32;
         let mut records: Vec<MftRecordEntry> = Vec::new();
+        let mut file_targets: Vec<(usize, u64)> = Vec::new();
         let mut saw_root = false;
 
         loop {
@@ -642,7 +683,21 @@ mod windows_mft {
                     std::ptr::null_mut(),
                 )
             };
-            if ok == 0 || returned <= 8 {
+            if ok == 0 {
+                // SAFETY: Calling `GetLastError` immediately after `DeviceIoControl` returns 0
+                // reads the calling thread's last-error slot and has no pointer preconditions.
+                let err = unsafe { GetLastError() };
+                if err == ERROR_HANDLE_EOF {
+                    break;
+                }
+                tracing::debug!(
+                    path = %root.display(),
+                    win32_error = err,
+                    "FSCTL_ENUM_USN_DATA failed; falling back to jwalk"
+                );
+                return None;
+            }
+            if returned <= 8 {
                 break;
             }
 
@@ -655,23 +710,31 @@ mod windows_mft {
             let next_frn = u64::from_le_bytes(buf[..8].try_into().ok()?);
             let mut offset = 8usize;
 
-            while offset + std::mem::size_of::<USN_RECORD_V2>() <= byte_len {
+            while offset
+                .checked_add(std::mem::size_of::<USN_RECORD_V2>())
+                .is_some_and(|end| end <= byte_len)
+            {
                 // SAFETY: `offset + size_of::<USN_RECORD_V2>() <= byte_len`, so reading an
                 // unaligned `USN_RECORD_V2` header is within `buf` bounds.
                 let usn_rec = unsafe {
                     std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<USN_RECORD_V2>())
                 };
                 let rec_len = usn_rec.RecordLength as usize;
-                if rec_len < std::mem::size_of::<USN_RECORD_V2>() || offset + rec_len > byte_len {
+                let Some(next_offset) = offset.checked_add(rec_len) else {
+                    break;
+                };
+                if rec_len < std::mem::size_of::<USN_RECORD_V2>() || next_offset > byte_len {
                     break;
                 }
 
                 if usn_rec.MajorVersion == 2 {
                     let name_offset = usn_rec.FileNameOffset as usize;
                     let name_bytes = usn_rec.FileNameLength as usize;
-                    if name_offset + name_bytes <= rec_len && name_bytes % 2 == 0 {
-                        let name_slice =
-                            &buf[offset + name_offset..offset + name_offset + name_bytes];
+                    if let Some(name_end) = name_offset.checked_add(name_bytes)
+                        && name_end <= rec_len
+                        && name_bytes % 2 == 0
+                    {
+                        let name_slice = &buf[offset + name_offset..offset + name_end];
                         let utf16: Vec<u16> = name_slice
                             .chunks_exact(2)
                             .map(|c| u16::from_le_bytes([c[0], c[1]]))
@@ -682,17 +745,22 @@ mod windows_mft {
                         if frn == NTFS_ROOT_FRN {
                             saw_root = true;
                         }
+                        let is_dir = (usn_rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                        let rec_idx = records.len();
                         records.push(MftRecordEntry {
                             file_ref_number: frn,
                             parent_file_ref_number: parent_frn,
                             name,
                             size_bytes: 0,
-                            is_dir: (usn_rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
+                            is_dir,
                         });
+                        if !is_dir {
+                            file_targets.push((rec_idx, usn_rec.FileReferenceNumber));
+                        }
                     }
                 }
 
-                offset += rec_len;
+                offset = next_offset;
             }
 
             if next_frn == enum_data.StartFileReferenceNumber {
@@ -703,6 +771,27 @@ mod windows_mft {
 
         if records.is_empty() {
             tracing::debug!(path = %root.display(), "FSCTL_ENUM_USN_DATA returned empty records; falling back");
+            return None;
+        }
+
+        let mut file_count = 0u64;
+        let mut total_resolved_bytes = 0u64;
+        for (idx, raw_frn) in file_targets {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            file_count = file_count.saturating_add(1);
+            if let Some(sz) = query_file_size_by_id(handle.0, raw_frn) {
+                records[idx].size_bytes = sz;
+                total_resolved_bytes = total_resolved_bytes.saturating_add(sz);
+            }
+        }
+        if file_count > 0 && total_resolved_bytes == 0 {
+            tracing::debug!(
+                path = %root.display(),
+                file_count,
+                "MFT file size resolution returned zero total bytes; falling back to jwalk"
+            );
             return None;
         }
 

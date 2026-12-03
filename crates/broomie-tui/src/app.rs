@@ -601,6 +601,12 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             hint: "?",
             action: Action::ToggleHelp,
         },
+        PaletteCommand {
+            id: "tools.sentinel_toggle",
+            label: tr(lang, "palette.sentinel_toggle"),
+            hint: "W",
+            action: Action::ToggleSentinelService,
+        },
     ]
 }
 
@@ -677,6 +683,7 @@ pub struct AppState {
     pub icon_set: IconSet,
     pub focus_pane: FocusPane,
     pub inspector_scroll: u16,
+    pub inspector_max_scroll: Option<u16>,
     pub config_dirty: bool,
     pub last_layout_tier: LayoutTier,
     pub last_terminal_width: u16,
@@ -699,6 +706,7 @@ pub struct AppState {
     pub command_palette: Option<CommandPaletteState>,
     pub show_help: bool,
     pub help_scroll: u16,
+    pub help_max_scroll: Option<u16>,
 
     pub resources: Option<ResourceSnapshot>,
     pub hardware_health: Option<HardwareHealthSnapshot>,
@@ -789,6 +797,7 @@ pub struct AppState {
     pub disk_media_dupes_list_state: ListState,
     pub hygiene_list_state: ListState,
     pub hygiene_body_area: Rect,
+    pub hygiene_row_map: Vec<usize>,
     pub radar_writers_table_state: TableState,
     pub radar_growth_table_state: TableState,
     pub radar_audit_table_state: TableState,
@@ -803,6 +812,7 @@ pub struct AppState {
     cleaner_scanned: bool,
     dev_scanned: bool,
     logs_loaded: bool,
+    sentinel_toggle_pending: bool,
     next_toast_id: u64,
 }
 
@@ -821,6 +831,7 @@ impl AppState {
             icon_set: config.icon_set,
             focus_pane: FocusPane::Master,
             inspector_scroll: 0,
+            inspector_max_scroll: None,
             config_dirty: false,
             last_layout_tier: LayoutTier::Compact,
             last_terminal_width: 80,
@@ -841,6 +852,7 @@ impl AppState {
             command_palette: None,
             show_help: false,
             help_scroll: 0,
+            help_max_scroll: None,
             resources: None,
             hardware_health: None,
             process_network: Vec::new(),
@@ -922,6 +934,7 @@ impl AppState {
             disk_media_dupes_list_state: ListState::default(),
             hygiene_list_state: ListState::default(),
             hygiene_body_area: Rect::default(),
+            hygiene_row_map: Vec::new(),
             radar_writers_table_state: TableState::default(),
             radar_growth_table_state: TableState::default(),
             radar_audit_table_state: TableState::default(),
@@ -935,7 +948,27 @@ impl AppState {
             cleaner_scanned: false,
             dev_scanned: false,
             logs_loaded: false,
+            sentinel_toggle_pending: false,
             next_toast_id: 1,
+        }
+    }
+
+    /// Returns `true` when the currently active tab/subview renders an interactive or scrollable
+    /// inspector/detail pane that [`Action::ToggleFocusPane`] (`w`) can focus.
+    pub fn active_view_has_inspector(&self) -> bool {
+        match self.active_tab {
+            TabId::Dashboard => false,
+            TabId::Cleaner
+            | TabId::DevCaches
+            | TabId::Disk
+            | TabId::Agents
+            | TabId::JunkRadar
+            | TabId::Logs => true,
+            TabId::Monitor => self.last_layout_tier == LayoutTier::Compact,
+            TabId::Tools => matches!(
+                self.tools_subview,
+                ToolsSubView::Apps | ToolsSubView::Optimize
+            ),
         }
     }
 
@@ -1881,7 +1914,7 @@ impl AppState {
         self.logs_selected = clamp_index(self.logs_selected, logs_len);
     }
 
-    /// Removes cleaned item IDs from `scan_summary` and `selected_item_ids`, recomputing totals.
+    /// Removes cleaned item IDs from `scan_summary`, `smart_care_report`, and `selected_item_ids`, recomputing totals.
     pub fn prune_cleaned_item_ids(&mut self, cleaned_ids: &[String]) {
         if cleaned_ids.is_empty() {
             return;
@@ -1900,6 +1933,19 @@ impl AppState {
                 compute_dedup_scan_totals(&summary.items, &self.selected_item_ids);
             summary.total_bytes = total_bytes;
             summary.selected_bytes = selected_bytes;
+        }
+        if let Some(report) = &mut self.smart_care_report {
+            report
+                .safe_clean_items
+                .retain(|item| !cleaned.contains(item.id.as_str()));
+            let all_safe_ids: HashSet<String> = report
+                .safe_clean_items
+                .iter()
+                .map(|i| i.id.clone())
+                .collect();
+            let (dedup_safe_bytes, _) =
+                compute_dedup_scan_totals(&report.safe_clean_items, &all_safe_ids);
+            report.safe_reclaimable_bytes = dedup_safe_bytes;
         }
         self.clamp_selections();
     }
@@ -1989,15 +2035,24 @@ impl AppState {
                 self.scan_summary = Some(summary);
                 self.clamp_selections();
 
-                self.set_banner(
-                    StatusLevel::Success,
-                    format!("Scan complete: {found_count} items found ({duration_ms} ms)"),
-                );
+                let msg = match self.language {
+                    Language::En => {
+                        format!("Scan complete: {found_count} items found ({duration_ms} ms)")
+                    }
+                    Language::Vi => {
+                        format!("Quét hoàn tất: tìm thấy {found_count} mục ({duration_ms} ms)")
+                    }
+                };
+                self.set_banner(StatusLevel::Success, msg);
             }
             CoreEvent::CleanProgress {
                 completed, total, ..
             } => {
-                self.start_busy(BusyOp::Clean, Some(format!("Clean {completed}/{total}")));
+                let msg = match self.language {
+                    Language::En => format!("Clean {completed}/{total}"),
+                    Language::Vi => format!("Đang dọn {completed}/{total}"),
+                };
+                self.start_busy(BusyOp::Clean, Some(msg));
             }
             CoreEvent::CleanCompleted(summary) => {
                 self.finish_busy(BusyOp::Clean);
@@ -2110,10 +2165,16 @@ impl AppState {
                         self.clamp_selections();
                     }
                 }
-                let msg = format!(
-                    "Cleaned {} items ({} skipped, {} failed)",
-                    summary.succeeded_count, summary.skipped_count, summary.failed_count
-                );
+                let msg = match self.language {
+                    Language::En => format!(
+                        "Cleaned {} items ({} skipped, {} failed)",
+                        summary.succeeded_count, summary.skipped_count, summary.failed_count
+                    ),
+                    Language::Vi => format!(
+                        "Đã dọn {} mục (bỏ qua {}, lỗi {})",
+                        summary.succeeded_count, summary.skipped_count, summary.failed_count
+                    ),
+                };
                 if summary.failed_count > 0 {
                     self.set_banner_only(StatusLevel::Error, msg.clone());
                     self.push_toast(StatusLevel::Error, "clean", msg);
@@ -2193,15 +2254,27 @@ impl AppState {
                 let reaped_str = format_pids_label(&report.reaped_pids);
                 let skipped_str = format_pids_label(&report.skipped_protected_pids);
                 if !report.failed.is_empty() {
-                    let msg = format!(
-                        "Reaped PIDs: {reaped_str} ({} failed, protected skipped: {skipped_str})",
-                        report.failed.len(),
-                    );
+                    let msg = match self.language {
+                        Language::En => format!(
+                            "Reaped PIDs: {reaped_str} ({} failed, protected skipped: {skipped_str})",
+                            report.failed.len(),
+                        ),
+                        Language::Vi => format!(
+                            "Đã xử lý PID: {reaped_str} ({} lỗi, giữ an toàn: {skipped_str})",
+                            report.failed.len(),
+                        ),
+                    };
                     self.set_banner_only(StatusLevel::Error, msg.clone());
                     self.push_toast(StatusLevel::Error, "agents", msg);
                 } else {
-                    let msg =
-                        format!("Reaped PIDs: {reaped_str} (protected skipped: {skipped_str})");
+                    let msg = match self.language {
+                        Language::En => {
+                            format!("Reaped PIDs: {reaped_str} (protected skipped: {skipped_str})")
+                        }
+                        Language::Vi => {
+                            format!("Đã xử lý PID: {reaped_str} (giữ an toàn: {skipped_str})")
+                        }
+                    };
                     self.set_banner_only(StatusLevel::Success, msg.clone());
                     self.push_toast(StatusLevel::Success, "agents", msg);
                 }
@@ -2257,10 +2330,11 @@ impl AppState {
             }
             CoreEvent::JunkSnapshotSaved { count } => {
                 self.finish_busy(BusyOp::Snapshot);
-                self.set_banner(
-                    StatusLevel::Success,
-                    format!("Captured {count} directory snapshots."),
-                );
+                let msg = match self.language {
+                    Language::En => format!("Captured {count} directory snapshots."),
+                    Language::Vi => format!("Đã chụp mốc {count} thư mục."),
+                };
+                self.set_banner(StatusLevel::Success, msg);
             }
             CoreEvent::JunkReportReady(report) => {
                 self.finish_busy(BusyOp::JunkReport);
@@ -2291,10 +2365,14 @@ impl AppState {
                 if let Some(entry) = self.startup_entries.iter_mut().find(|e| e.id == id) {
                     entry.enabled = enabled;
                 }
-                self.set_banner(
-                    StatusLevel::Success,
-                    format!("Startup entry {id} -> enabled={enabled}"),
-                );
+                let msg = match self.language {
+                    Language::En => format!("Startup entry {id} -> enabled={enabled}"),
+                    Language::Vi => format!(
+                        "Mục khởi động {id} -> {}",
+                        if enabled { "Đã bật" } else { "Đã tắt" }
+                    ),
+                };
+                self.set_banner(StatusLevel::Success, msg);
             }
             CoreEvent::UninstallerReady { apps, remnants } => {
                 self.finish_busy(BusyOp::ToolsApps);
@@ -2456,25 +2534,15 @@ impl AppState {
                         }
                     }
 
-                    if let Some(report) = &mut self.smart_care_report {
-                        if !cleaned_ids.is_empty() {
-                            report
-                                .safe_clean_items
-                                .retain(|item| !cleaned_ids.contains(&item.id));
-                        } else if res.clean_summary.outcomes.is_empty()
-                            && res.clean_summary.failed_count == 0
-                        {
-                            report.safe_clean_items.clear();
-                        }
-                        report.safe_reclaimable_bytes = report
-                            .safe_clean_items
-                            .iter()
-                            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
-                    }
-
                     if !cleaned_ids.is_empty() {
                         let id_vec: Vec<String> = cleaned_ids.into_iter().collect();
                         self.prune_cleaned_item_ids(&id_vec);
+                    } else if res.clean_summary.outcomes.is_empty()
+                        && res.clean_summary.failed_count == 0
+                        && let Some(report) = &mut self.smart_care_report
+                    {
+                        report.safe_clean_items.clear();
+                        report.safe_reclaimable_bytes = 0;
                     }
                 }
 
@@ -2632,6 +2700,22 @@ impl AppState {
             }
             CoreEvent::SentinelStatusReady(status) => {
                 self.finish_busy(BusyOp::SentinelStatus);
+                let was_toggle = std::mem::take(&mut self.sentinel_toggle_pending);
+                if was_toggle {
+                    let state_lbl = if status.service_installed {
+                        tr(self.language, "tools.sentinel_installed")
+                    } else {
+                        tr(self.language, "tools.sentinel_off")
+                    };
+                    let msg = format!(
+                        "{}: {} — {}",
+                        tr(self.language, "tools.sentinel_title"),
+                        state_lbl,
+                        tr(self.language, "tools.sentinel_readonly"),
+                    );
+                    self.set_banner_only(StatusLevel::Success, msg.clone());
+                    self.push_toast(StatusLevel::Success, "sentinel", msg);
+                }
                 self.sentinel_status = Some(status);
             }
             CoreEvent::ConfigUpdated(cfg) => {
@@ -2649,6 +2733,7 @@ impl AppState {
                 self.busy_ops.clear();
                 self.is_busy = false;
                 self.busy_label = None;
+                self.sentinel_toggle_pending = false;
                 self.handle_elevation_submit_error(&msg);
                 self.record_core_error(msg);
             }
@@ -2664,6 +2749,7 @@ impl AppState {
             Action::ToggleHelp => {
                 self.show_help = !self.show_help;
                 self.help_scroll = 0;
+                self.help_max_scroll = None;
             }
             Action::OpenCommandPalette => {
                 self.command_palette = Some(CommandPaletteState::for_language(self.language));
@@ -2675,52 +2761,66 @@ impl AppState {
                 self.active_tab = self.active_tab.next();
                 self.focus_pane = FocusPane::Master;
                 self.inspector_scroll = 0;
+                self.inspector_max_scroll = None;
                 effects.extend(self.effects_for_tab_entry());
             }
             Action::PrevTab => {
                 self.active_tab = self.active_tab.prev();
                 self.focus_pane = FocusPane::Master;
                 self.inspector_scroll = 0;
+                self.inspector_max_scroll = None;
                 effects.extend(self.effects_for_tab_entry());
             }
             Action::SelectTab(tab) => {
                 self.active_tab = tab;
                 self.focus_pane = FocusPane::Master;
                 self.inspector_scroll = 0;
+                self.inspector_max_scroll = None;
                 effects.extend(self.effects_for_tab_entry());
             }
             Action::CycleTheme => {
                 self.theme_kind = next_theme(self.theme_kind);
                 self.config.theme = self.theme_kind;
                 self.config_dirty = true;
-                self.set_banner(
-                    StatusLevel::Info,
-                    format!("Theme: {}", theme_name(self.theme_kind)),
-                );
+                let msg = match self.language {
+                    Language::En => format!("Theme: {}", theme_name(self.theme_kind)),
+                    Language::Vi => format!("Giao diện: {}", theme_name(self.theme_kind)),
+                };
+                self.set_banner(StatusLevel::Info, msg);
             }
             Action::CycleLanguage => {
                 self.language = next_language(self.language);
                 self.config.lang = self.language;
                 self.config_dirty = true;
-                self.set_banner(
-                    StatusLevel::Info,
-                    format!("Language: {}", language_name(self.language)),
-                );
+                let msg = match self.language {
+                    Language::En => format!("Language: {}", language_name(self.language)),
+                    Language::Vi => format!("Ngôn ngữ: {}", language_name(self.language)),
+                };
+                self.set_banner(StatusLevel::Info, msg);
             }
             Action::CycleIconSet => {
                 self.icon_set = next_icon_set(self.icon_set);
                 self.config.icon_set = self.icon_set;
                 self.config_dirty = true;
-                self.set_banner(
-                    StatusLevel::Info,
-                    format!("Icons: {}", icon_set_name(self.icon_set)),
-                );
+                let msg = match self.language {
+                    Language::En => format!("Icons: {}", icon_set_name(self.icon_set)),
+                    Language::Vi => format!("Biểu tượng: {}", icon_set_name(self.icon_set)),
+                };
+                self.set_banner(StatusLevel::Info, msg);
             }
             Action::ToggleFocusPane => {
+                if !self.active_view_has_inspector() {
+                    self.focus_pane = FocusPane::Master;
+                    self.inspector_scroll = 0;
+                    self.inspector_max_scroll = None;
+                    return effects;
+                }
                 self.focus_pane = match self.focus_pane {
                     FocusPane::Master => FocusPane::Inspector,
                     FocusPane::Inspector => FocusPane::Master,
                 };
+                self.inspector_scroll = 0;
+                self.inspector_max_scroll = None;
                 if self.focus_pane == FocusPane::Inspector
                     && self.active_tab == TabId::Disk
                     && self.disk_subview == DiskSubView::Duplicates
@@ -2772,6 +2872,7 @@ impl AppState {
                 } else if self.focus_pane == FocusPane::Inspector {
                     self.focus_pane = FocusPane::Master;
                     self.inspector_scroll = 0;
+                    self.inspector_max_scroll = None;
                 }
             }
             Action::InputEvent(key) => {
@@ -3228,12 +3329,19 @@ impl AppState {
                     .map(|(d, n)| (*d, (*n).clone()))
                 {
                     let reap = ReapAction::GracefulKill { pid: node.pid };
-                    self.confirm_modal = Some(ConfirmModal {
-                        title: tr(self.language, "modal.confirm_title").to_string(),
-                        message: format!(
+                    let message = match self.language {
+                        Language::En => format!(
                             "Send SIGTERM -> SIGKILL to agent `{}` (PID {})?",
                             node.name, node.pid
                         ),
+                        Language::Vi => format!(
+                            "Gửi SIGTERM -> SIGKILL tới agent `{}` (PID {})?",
+                            node.name, node.pid
+                        ),
+                    };
+                    self.confirm_modal = Some(ConfirmModal {
+                        title: tr(self.language, "modal.confirm_title").to_string(),
+                        message,
                         action: ConfirmAction::ReapAgent(reap),
                     });
                 }
@@ -3245,12 +3353,19 @@ impl AppState {
                     .map(|(d, n)| (*d, (*n).clone()))
                 {
                     let reap = ReapAction::ForceTreeKill { pid: node.pid };
-                    self.confirm_modal = Some(ConfirmModal {
-                        title: tr(self.language, "modal.confirm_title").to_string(),
-                        message: format!(
+                    let message = match self.language {
+                        Language::En => format!(
                             "Force tree-kill process group rooted at `{}` (PID {})?",
                             node.name, node.pid
                         ),
+                        Language::Vi => format!(
+                            "Buộc diệt toàn bộ cây tiến trình gốc `{}` (PID {})?",
+                            node.name, node.pid
+                        ),
+                    };
+                    self.confirm_modal = Some(ConfirmModal {
+                        title: tr(self.language, "modal.confirm_title").to_string(),
+                        message,
                         action: ConfirmAction::ReapAgent(reap),
                     });
                 }
@@ -3269,26 +3384,46 @@ impl AppState {
                             parent_pid,
                             force_parent_kill: false,
                         };
-                        self.confirm_modal = Some(ConfirmModal {
-                            title: tr(self.language, "modal.confirm_title").to_string(),
-                            message: format!(
+                        let message = match self.language {
+                            Language::En => format!(
                                 "Send SIGCHLD / reap parent PID {parent_pid} for zombie PID {}?",
                                 node.pid
                             ),
+                            Language::Vi => format!(
+                                "Gửi SIGCHLD / thu hồi tiến trình cha PID {parent_pid} cho zombie PID {}?",
+                                node.pid
+                            ),
+                        };
+                        self.confirm_modal = Some(ConfirmModal {
+                            title: tr(self.language, "modal.confirm_title").to_string(),
+                            message,
                             action: ConfirmAction::ReapAgent(reap),
                         });
                     } else {
-                        self.set_banner(
-                            StatusLevel::Warning,
-                            "Selected process is not a TrueZombie with known parent PID.",
-                        );
+                        let msg = match self.language {
+                            Language::En => {
+                                "Selected process is not a TrueZombie with known parent PID."
+                            }
+                            Language::Vi => {
+                                "Tiến trình đang chọn không phải TrueZombie có PID cha xác định."
+                            }
+                        };
+                        self.set_banner(StatusLevel::Warning, msg);
                     }
                 }
             }
             Action::ReapAllOrphans => {
+                let message = match self.language {
+                    Language::En => {
+                        "Reap all orphaned coding agent helpers and runaways?".to_string()
+                    }
+                    Language::Vi => {
+                        "Dọn tất cả tiến trình phụ Agent mồ côi và quá tải?".to_string()
+                    }
+                };
                 self.confirm_modal = Some(ConfirmModal {
                     title: tr(self.language, "modal.confirm_title").to_string(),
-                    message: "Reap all orphaned coding agent helpers and runaways?".to_string(),
+                    message,
                     action: ConfirmAction::ReapAgent(ReapAction::ReapAllOrphans { force: false }),
                 });
             }
@@ -3309,6 +3444,22 @@ impl AppState {
             Action::UninstallRadarTimer => {
                 self.start_busy(BusyOp::RadarTimer, None);
                 effects.push(TuiEffect::DispatchCore(CoreCommand::UninstallRadarTimer));
+            }
+            Action::ToggleSentinelService => {
+                let installed = self
+                    .sentinel_status
+                    .as_ref()
+                    .is_some_and(|s| s.service_installed);
+                self.sentinel_toggle_pending = true;
+                let label = tr(self.language, "status.sentinel_updating").to_string();
+                self.start_busy(BusyOp::SentinelStatus, Some(label));
+                if installed {
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::UninstallSentinelService,
+                    ));
+                } else {
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::InstallSentinelService));
+                }
             }
             Action::CycleLogFilter => {
                 self.log_filter = match self.log_filter {
@@ -3409,6 +3560,7 @@ impl AppState {
                     self.active_tab = target;
                     self.focus_pane = FocusPane::Master;
                     self.inspector_scroll = 0;
+                    self.inspector_max_scroll = None;
                     effects.extend(self.effects_for_tab_entry());
                 } else if let Some((sub_idx, _)) = self
                     .subview_bar_areas
@@ -3440,10 +3592,20 @@ impl AppState {
                 {
                     self.focus_pane = FocusPane::Inspector;
                     let rel = row.saturating_sub(self.hygiene_body_area.y) as usize;
-                    let idx = self.hygiene_list_state.offset().saturating_add(rel);
-                    let len = self.hygiene_display_len();
-                    if len > 0 {
-                        self.hygiene_selected = idx.min(len - 1);
+                    let item_offset = self.hygiene_list_state.offset();
+                    let base_visual_row = self
+                        .hygiene_row_map
+                        .iter()
+                        .position(|&idx| idx >= item_offset)
+                        .unwrap_or(self.hygiene_row_map.len());
+                    if let Some(&item_idx) = self
+                        .hygiene_row_map
+                        .get(base_visual_row.saturating_add(rel))
+                    {
+                        let len = self.hygiene_display_len();
+                        if len > 0 {
+                            self.hygiene_selected = item_idx.min(len - 1);
+                        }
                     }
                 } else if rect_contains(self.list_body_area, col, row) {
                     if self.active_tab == TabId::Agents {
@@ -3785,7 +3947,11 @@ impl AppState {
             if delta < 0 {
                 self.help_scroll = self.help_scroll.saturating_sub(delta.unsigned_abs() as u16);
             } else {
-                self.help_scroll = self.help_scroll.saturating_add(delta as u16);
+                let next = self.help_scroll.saturating_add(delta as u16);
+                self.help_scroll = match self.help_max_scroll {
+                    Some(max) => next.min(max),
+                    None => next,
+                };
             }
             return;
         }
@@ -3797,21 +3963,32 @@ impl AppState {
             return;
         }
         if self.focus_pane == FocusPane::Inspector {
-            if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::Duplicates {
+            if !self.active_view_has_inspector() {
+                self.focus_pane = FocusPane::Master;
+                self.inspector_scroll = 0;
+                self.inspector_max_scroll = None;
+            } else if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::Duplicates
+            {
                 let len = self.hygiene_display_len();
                 self.hygiene_selected = shift_index(self.hygiene_selected, delta, len);
                 return;
-            }
-            if delta < 0 {
-                self.inspector_scroll = self
-                    .inspector_scroll
-                    .saturating_sub(delta.unsigned_abs() as u16);
             } else {
-                self.inspector_scroll = self.inspector_scroll.saturating_add(delta as u16);
+                if delta < 0 {
+                    self.inspector_scroll = self
+                        .inspector_scroll
+                        .saturating_sub(delta.unsigned_abs() as u16);
+                } else {
+                    let next = self.inspector_scroll.saturating_add(delta as u16);
+                    self.inspector_scroll = match self.inspector_max_scroll {
+                        Some(max) => next.min(max),
+                        None => next,
+                    };
+                }
+                return;
             }
-            return;
         }
         self.inspector_scroll = 0;
+        self.inspector_max_scroll = None;
 
         match self.active_tab {
             TabId::Dashboard => {
@@ -3927,6 +4104,7 @@ impl AppState {
     fn select_subview_index(&mut self, idx: usize) -> Vec<TuiEffect> {
         self.focus_pane = FocusPane::Master;
         self.inspector_scroll = 0;
+        self.inspector_max_scroll = None;
         let mut effects = Vec::new();
         match self.active_tab {
             TabId::Disk => {
@@ -3985,6 +4163,7 @@ impl AppState {
 
     fn set_selection_index(&mut self, index: usize) {
         self.inspector_scroll = 0;
+        self.inspector_max_scroll = None;
         match self.active_tab {
             TabId::Cleaner => {
                 let len = self.cleaner_items().len();
@@ -4073,6 +4252,7 @@ impl AppState {
     fn switch_subview(&mut self, dir: isize) -> Vec<TuiEffect> {
         self.focus_pane = FocusPane::Master;
         self.inspector_scroll = 0;
+        self.inspector_max_scroll = None;
         let mut effects = Vec::new();
         match self.active_tab {
             TabId::Disk => {
@@ -4203,12 +4383,14 @@ impl AppState {
                         self.active_tab = TabId::Disk;
                         self.focus_pane = FocusPane::Master;
                         self.inspector_scroll = 0;
+                        self.inspector_max_scroll = None;
                         self.trigger_tab_scan()
                     }
                     4 => {
                         self.active_tab = TabId::Agents;
                         self.focus_pane = FocusPane::Master;
                         self.inspector_scroll = 0;
+                        self.inspector_max_scroll = None;
                         self.trigger_tab_scan()
                     }
                     _ => Vec::new(),
@@ -4405,10 +4587,14 @@ impl AppState {
                         .collect();
                     let total_hyg = self.hygiene_display_len();
                     let idx = clamp_index(self.hygiene_selected, total_hyg);
-                    if let Some(path) = entries.get(idx)
-                        && !self.selected_hygiene_paths.remove(path)
-                    {
-                        self.selected_hygiene_paths.insert(path.clone());
+                    if let Some(path) = entries.get(idx) {
+                        if !self.selected_hygiene_paths.remove(path) {
+                            self.selected_hygiene_paths.insert(path.clone());
+                        }
+                    } else if total_hyg > 0 {
+                        let msg = tr(self.language, "disk.hygiene_readonly_preview").to_string();
+                        self.set_banner_only(StatusLevel::Info, msg.clone());
+                        self.push_toast(StatusLevel::Info, "hygiene", msg);
                     }
                 } else if self.media_dupe_mode {
                     let rows = self.flattened_media_dupe_rows();
@@ -4723,10 +4909,11 @@ impl AppState {
             }
         }
         let added = self.selected_item_ids.len().saturating_sub(before);
-        self.set_banner(
-            StatusLevel::Success,
-            format!("Selected {added} safe/stale items."),
-        );
+        let msg = match self.language {
+            Language::En => format!("Selected {added} safe/stale items."),
+            Language::Vi => format!("Đã chọn {added} mục an toàn/cũ."),
+        };
+        self.set_banner(StatusLevel::Success, msg);
     }
 
     fn focused_clean_item(&self) -> Option<&CleanItem> {
@@ -5129,6 +5316,14 @@ pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
     let tier = LayoutTier::from_width(full.width);
     state.last_layout_tier = tier;
     state.last_terminal_width = full.width;
+    if state.focus_pane == FocusPane::Inspector && !state.active_view_has_inspector() {
+        state.focus_pane = FocusPane::Master;
+        state.inspector_scroll = 0;
+    }
+    state.inspector_max_scroll = None;
+    if !state.show_help {
+        state.help_max_scroll = None;
+    }
 
     // Paint base background
     frame.render_widget(
@@ -5139,6 +5334,7 @@ pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
     state.tab_bar_areas.clear();
     state.list_body_area = Rect::default();
     state.hygiene_body_area = Rect::default();
+    state.hygiene_row_map.clear();
     state.subview_bar_areas.clear();
     state.dashboard_action_areas.clear();
     state.disk_breadcrumb_areas.clear();
@@ -5571,7 +5767,7 @@ impl TaskKind {
             Self::ToolsOrphans => Some(BusyOp::ToolsOrphans),
             Self::ToolsOutdated => Some(BusyOp::ToolsOutdated),
             Self::ToolsStartup => Some(BusyOp::ToolsStartup),
-            Self::SentinelStatus => Some(BusyOp::SentinelStatus),
+            Self::SentinelStatus | Self::SentinelService => Some(BusyOp::SentinelStatus),
             Self::SentinelEvents => Some(BusyOp::SentinelEvents),
             Self::Uninstall => Some(BusyOp::Uninstall),
             Self::ScanOptimizations => Some(BusyOp::Optimizations),
@@ -5583,7 +5779,6 @@ impl TaskKind {
             | Self::HiddenSpaceInsights
             | Self::ElevatedAudit
             | Self::StartupToggle
-            | Self::SentinelService
             | Self::SaveConfig => None,
         }
     }

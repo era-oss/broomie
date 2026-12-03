@@ -539,8 +539,15 @@ fn collect_macos_app_bundles(dir: &Path, out: &mut Vec<InstalledApp>) {
         }
         let plist_path = path.join("Contents").join("Info.plist");
         if let Ok(content) = std::fs::read_to_string(&plist_path)
-            && let Some(app) = parse_macos_info_plist(&content, &path)
+            && let Some(mut app) = parse_macos_info_plist(&content, &path)
         {
+            let plist_display = extract_plist_string(&content, "CFBundleDisplayName");
+            if (plist_display.is_none()
+                || plist_has_localized_display_name(&content, plist_display.as_deref()))
+                && let Some(localized) = resolve_macos_localized_bundle_name(&path)
+            {
+                app.name = localized;
+            }
             out.push(app);
             continue;
         }
@@ -555,6 +562,64 @@ fn collect_macos_app_bundles(dir: &Path, out: &mut Vec<InstalledApp>) {
             });
         }
     }
+}
+
+fn plist_has_localized_display_name(content: &str, plist_display: Option<&str>) -> bool {
+    if let Some(val) = plist_display
+        && (val == "CFBundleDisplayName" || (val.starts_with("$(") && val.ends_with(')')))
+    {
+        return true;
+    }
+    let key_tag = "<key>LSHasLocalizedDisplayName</key>";
+    let Some(start) = content.find(key_tag) else {
+        return false;
+    };
+    let rest = skip_plist_ws_and_comments(&content[start + key_tag.len()..]);
+    rest.starts_with("<true/>") || rest.starts_with("<true />")
+}
+
+fn resolve_macos_localized_bundle_name(bundle_path: &Path) -> Option<String> {
+    let resources_dir = bundle_path.join("Contents").join("Resources");
+    if !resources_dir.is_dir() {
+        return None;
+    }
+
+    const PREFERRED_LPROJ: &[&str] = &["en.lproj", "Base.lproj", "English.lproj"];
+    for lproj in PREFERRED_LPROJ {
+        let strings_path = resources_dir.join(lproj).join("InfoPlist.strings");
+        if let Ok(bytes) = std::fs::read(&strings_path)
+            && let Some(name) = parse_info_plist_strings_name(&bytes)
+        {
+            return Some(name);
+        }
+    }
+
+    let Ok(entries) = std::fs::read_dir(&resources_dir) else {
+        return None;
+    };
+    let mut other_lprojs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.extension().and_then(|ext| ext.to_str()) == Some("lproj")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !PREFERRED_LPROJ.contains(&n))
+        })
+        .collect();
+    other_lprojs.sort();
+
+    for lproj_dir in other_lprojs {
+        let strings_path = lproj_dir.join("InfoPlist.strings");
+        if let Ok(bytes) = std::fs::read(&strings_path)
+            && let Some(name) = parse_info_plist_strings_name(&bytes)
+        {
+            return Some(name);
+        }
+    }
+
+    None
 }
 
 /// Parses a macOS XML `Info.plist` into an [`InstalledApp`].
@@ -632,6 +697,111 @@ fn collect_windows_uninstall_apps(out: &mut Vec<InstalledApp>) {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn expand_windows_env_vars(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open_idx) = rest.find('%') {
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + 1..];
+        let Some(close_idx) = after_open.find('%') else {
+            out.push('%');
+            out.push_str(after_open);
+            return out;
+        };
+
+        let var_name = &after_open[..close_idx];
+        let resolved = if var_name.is_empty() {
+            None
+        } else {
+            std::env::var(var_name).ok().or_else(|| {
+                std::env::vars()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(var_name))
+                    .map(|(_, v)| v)
+            })
+        };
+
+        if let Some(val) = resolved {
+            out.push_str(&val);
+        } else {
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+        }
+        rest = &after_open[close_idx + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_registry_string(
+    app_key: windows_sys::Win32::System::Registry::HKEY,
+    val_name: &str,
+) -> Option<String> {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{REG_EXPAND_SZ, REG_SZ, RegQueryValueExW};
+
+    const MAX_REG_U16_LEN: usize = 1024 * 1024;
+    let wide_val: Vec<u16> = val_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut data_buf = vec![0u16; 512];
+
+    for _ in 0..5 {
+        let mut val_type: u32 = 0;
+        let mut byte_len = (data_buf.len() * std::mem::size_of::<u16>()) as u32;
+        // SAFETY: `app_key` is an open registry key handle, `wide_val` is NUL-terminated UTF-16,
+        // `val_type` and `byte_len` are valid stack storage, and `data_buf` has `byte_len`
+        // writable bytes.
+        let rc = unsafe {
+            RegQueryValueExW(
+                app_key,
+                wide_val.as_ptr(),
+                std::ptr::null_mut(),
+                &mut val_type,
+                data_buf.as_mut_ptr().cast(),
+                &mut byte_len,
+            )
+        };
+        if rc == ERROR_MORE_DATA {
+            let needed_u16 = (byte_len as usize)
+                .div_ceil(std::mem::size_of::<u16>())
+                .max(data_buf.len().saturating_mul(2));
+            if needed_u16 > MAX_REG_U16_LEN {
+                return None;
+            }
+            data_buf.resize(needed_u16, 0);
+            continue;
+        }
+        if rc != ERROR_SUCCESS || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) {
+            return None;
+        }
+
+        let u16_len = (byte_len as usize) / std::mem::size_of::<u16>();
+        let bounded_len = u16_len.min(data_buf.len());
+        let trimmed_len = data_buf[..bounded_len]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(bounded_len);
+        let decoded = String::from_utf16_lossy(&data_buf[..trimmed_len]);
+        let expanded = if val_type == REG_EXPAND_SZ {
+            expand_windows_env_vars(&decoded)
+        } else {
+            decoded
+        };
+        return if expanded.is_empty() {
+            None
+        } else {
+            Some(expanded)
+        };
+    }
+
+    None
+}
+
 #[cfg(target_os = "windows")]
 fn read_windows_uninstall_hive(
     root: windows_sys::Win32::System::Registry::HKEY,
@@ -640,7 +810,7 @@ fn read_windows_uninstall_hive(
 ) {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
-        HKEY, KEY_READ, REG_SZ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+        HKEY, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
     };
 
     let wide_subkey: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
@@ -686,37 +856,10 @@ fn read_windows_uninstall_hive(
             continue;
         }
 
-        let query_str = |val_name: &str| -> Option<String> {
-            let wide_val: Vec<u16> = val_name.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut val_type: u32 = 0;
-            let mut data_buf = [0u16; 512];
-            let mut byte_len = (data_buf.len() * std::mem::size_of::<u16>()) as u32;
-            // SAFETY: `app_key` is open and `data_buf` size matches `byte_len`.
-            let rc = unsafe {
-                RegQueryValueExW(
-                    app_key,
-                    wide_val.as_ptr(),
-                    std::ptr::null_mut(),
-                    &mut val_type,
-                    data_buf.as_mut_ptr().cast(),
-                    &mut byte_len,
-                )
-            };
-            if rc != ERROR_SUCCESS || val_type != REG_SZ {
-                return None;
-            }
-            let u16_len = (byte_len as usize) / std::mem::size_of::<u16>();
-            let trimmed_len = data_buf[..u16_len.min(data_buf.len())]
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(u16_len.min(data_buf.len()));
-            let s = String::from_utf16_lossy(&data_buf[..trimmed_len]);
-            if s.is_empty() { None } else { Some(s) }
-        };
-
-        if let Some(display_name) = query_str("DisplayName") {
-            let version = query_str("DisplayVersion");
-            let install_path = query_str("InstallLocation").map(PathBuf::from);
+        if let Some(display_name) = query_windows_registry_string(app_key, "DisplayName") {
+            let version = query_windows_registry_string(app_key, "DisplayVersion");
+            let install_path =
+                query_windows_registry_string(app_key, "InstallLocation").map(PathBuf::from);
             out.push(InstalledApp {
                 name: display_name,
                 identifier: key_name,
@@ -2705,32 +2848,14 @@ pub fn find_orphaned_app_data(
     entries
 }
 
-fn extract_windows_executable_from_command(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let candidate = if let Some(rest) = trimmed.strip_prefix('"') {
-        rest.split('"').next().map(str::trim).unwrap_or_default()
-    } else if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
-        let end = idx + 4;
-        trimmed[..end].trim()
-    } else {
-        trimmed.split_whitespace().next().unwrap_or_default()
-    };
-
-    if candidate.is_empty() {
-        return None;
-    }
-
+fn is_windows_system_launcher(candidate: &str) -> bool {
     // Ignore generic Windows system launchers where the launcher path itself exists system-wide.
     let lower = candidate.to_ascii_lowercase();
     let file_name = Path::new(&lower)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(&lower);
-    if matches!(
+    matches!(
         file_name,
         "msiexec.exe"
             | "msiexec"
@@ -2743,7 +2868,72 @@ fn extract_windows_executable_from_command(raw: &str) -> Option<PathBuf> {
             | "regsvr32.exe"
             | "wscript.exe"
             | "cscript.exe"
-    ) {
+    )
+}
+
+fn strip_unquoted_cli_flags(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i].is_ascii_whitespace()
+            && let Some(&next) = bytes.get(i + 1)
+            && (next == b'/'
+                || (next == b'-' && bytes.get(i + 2).is_some_and(|b| !b.is_ascii_whitespace())))
+        {
+            return s[..i].trim_end();
+        }
+    }
+    s
+}
+
+fn extract_windows_executable_from_command(raw: &str) -> Option<PathBuf> {
+    const KNOWN_EXTENSIONS: &[&str] = &[".exe", ".dll", ".sys", ".bat", ".cmd", ".ico"];
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let candidate = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().map(str::trim).unwrap_or_default()
+    } else {
+        let first_token = trimmed.split_whitespace().next().unwrap_or_default();
+        if is_windows_system_launcher(first_token) {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let ext_end = KNOWN_EXTENSIONS
+            .iter()
+            .filter_map(|ext| {
+                let mut search_start = 0usize;
+                while let Some(rel) = lower[search_start..].find(ext) {
+                    let end = search_start + rel + ext.len();
+                    let next_byte = lower.as_bytes().get(end).copied();
+                    if matches!(next_byte, None | Some(b',') | Some(b'"'))
+                        || next_byte.is_some_and(|b| b.is_ascii_whitespace())
+                    {
+                        return Some(end);
+                    }
+                    search_start = end;
+                }
+                None
+            })
+            .min();
+
+        if let Some(end) = ext_end {
+            trimmed[..end].trim()
+        } else {
+            let comma_trimmed = trimmed.split(',').next().map(str::trim).unwrap_or_default();
+            if comma_trimmed.is_empty() {
+                ""
+            } else if Path::new(comma_trimmed).exists() {
+                comma_trimmed
+            } else {
+                strip_unquoted_cli_flags(comma_trimmed)
+            }
+        }
+    };
+
+    if candidate.is_empty() || is_windows_system_launcher(candidate) {
         return None;
     }
 
@@ -3481,4 +3671,144 @@ pub fn is_personal_user_data_remnant(path: &Path, kind: RemnantKind) -> bool {
     // General Application Support / ~/.local/share data directories (non-disposable) are
     // preserved under `--keep-data`.
     true
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn collect_macos_app_bundles_resolves_localized_info_plist_strings() {
+        let tmp = tempdir().unwrap();
+
+        // 1. Missing CFBundleDisplayName -> falls back to en.lproj/InfoPlist.strings
+        let app_en = tmp.path().join("InternalEn.app");
+        std::fs::create_dir_all(app_en.join("Contents/Resources/en.lproj")).unwrap();
+        std::fs::write(
+            app_en.join("Contents/Info.plist"),
+            r#"<plist><dict>
+                <key>CFBundleName</key><string>InternalEn</string>
+                <key>CFBundleIdentifier</key><string>com.example.en</string>
+                <key>CFBundleShortVersionString</key><string>1.2.3</string>
+            </dict></plist>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app_en.join("Contents/Resources/en.lproj/InfoPlist.strings"),
+            r#"/* Localized name */ "CFBundleDisplayName" = "Localized English App";"#,
+        )
+        .unwrap();
+
+        // 2. Base.lproj UTF-16LE with BOM fallback
+        let app_base = tmp.path().join("InternalBase.app");
+        std::fs::create_dir_all(app_base.join("Contents/Resources/Base.lproj")).unwrap();
+        std::fs::write(
+            app_base.join("Contents/Info.plist"),
+            r#"<plist><dict>
+                <key>CFBundleName</key><string>InternalBase</string>
+                <key>CFBundleIdentifier</key><string>com.example.base</string>
+            </dict></plist>"#,
+        )
+        .unwrap();
+        let strings_text = "\"CFBundleDisplayName\" = \"Base UTF16 App\";\n";
+        let mut utf16le = vec![0xFFu8, 0xFEu8];
+        for unit in strings_text.encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(
+            app_base.join("Contents/Resources/Base.lproj/InfoPlist.strings"),
+            utf16le,
+        )
+        .unwrap();
+
+        // 3. LSHasLocalizedDisplayName = <true/> overrides CFBundleDisplayName via English.lproj
+        let app_localized = tmp.path().join("LocalizedFlag.app");
+        std::fs::create_dir_all(app_localized.join("Contents/Resources/English.lproj")).unwrap();
+        std::fs::write(
+            app_localized.join("Contents/Info.plist"),
+            r#"<plist><dict>
+                <key>CFBundleDisplayName</key><string>PlaceholderName</string>
+                <key>CFBundleIdentifier</key><string>com.example.flag</string>
+                <key>LSHasLocalizedDisplayName</key><true/>
+            </dict></plist>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app_localized.join("Contents/Resources/English.lproj/InfoPlist.strings"),
+            r#""CFBundleDisplayName" = "Friendly App Name";"#,
+        )
+        .unwrap();
+
+        let mut apps = Vec::new();
+        collect_macos_app_bundles(tmp.path(), &mut apps);
+        apps.sort_by(|a, b| a.identifier.cmp(&b.identifier));
+
+        assert_eq!(apps.len(), 3);
+        assert_eq!(apps[0].identifier, "com.example.base");
+        assert_eq!(apps[0].name, "Base UTF16 App");
+        assert_eq!(apps[1].identifier, "com.example.en");
+        assert_eq!(apps[1].name, "Localized English App");
+        assert_eq!(apps[2].identifier, "com.example.flag");
+        assert_eq!(apps[2].name, "Friendly App Name");
+    }
+
+    #[test]
+    fn extract_windows_executable_handles_unquoted_spaces_and_extensions() {
+        assert_eq!(
+            extract_windows_executable_from_command(r#"C:\Program Files\My App\app.ico,0"#),
+            Some(PathBuf::from(r#"C:\Program Files\My App\app.ico"#))
+        );
+        assert_eq!(
+            extract_windows_executable_from_command(r#"C:\Program Files\My App\plugin.dll,1"#),
+            Some(PathBuf::from(r#"C:\Program Files\My App\plugin.dll"#))
+        );
+        assert_eq!(
+            extract_windows_executable_from_command(r#"C:\Program Files\My App\driver.sys"#),
+            Some(PathBuf::from(r#"C:\Program Files\My App\driver.sys"#))
+        );
+        assert_eq!(
+            extract_windows_executable_from_command(
+                r#"C:\Program Files\My App\uninstall.bat /quiet"#
+            ),
+            Some(PathBuf::from(r#"C:\Program Files\My App\uninstall.bat"#))
+        );
+        assert_eq!(
+            extract_windows_executable_from_command(
+                r#"C:\Program Files\My App\uninstall.cmd --silent"#
+            ),
+            Some(PathBuf::from(r#"C:\Program Files\My App\uninstall.cmd"#))
+        );
+        assert_eq!(
+            extract_windows_executable_from_command(r#"C:\Program Files\My App\launcher,0"#),
+            Some(PathBuf::from(r#"C:\Program Files\My App\launcher"#))
+        );
+        assert_eq!(
+            extract_windows_executable_from_command(r#"C:\Program Files\My App\launcher /S"#),
+            Some(PathBuf::from(r#"C:\Program Files\My App\launcher"#))
+        );
+        assert_eq!(
+            extract_windows_executable_from_command(r#"msiexec /X{1234-5678}"#),
+            None
+        );
+        assert_eq!(
+            extract_windows_executable_from_command(
+                r#"rundll32 C:\Program Files\My App\helper.dll,Entry"#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn expand_windows_env_vars_expands_case_insensitively_and_preserves_unknown() {
+        // `PATH` is always present in process environment on Linux/macOS/Windows.
+        let path_val = std::env::var("PATH").unwrap();
+        assert_eq!(
+            expand_windows_env_vars(r"%path%\bin;%BROOMIE_UNSET_ENV_VAR_XYZ%\sub;%unclosed"),
+            format!(r"{path_val}\bin;%BROOMIE_UNSET_ENV_VAR_XYZ%\sub;%unclosed")
+        );
+        assert_eq!(expand_windows_env_vars("no vars here"), "no vars here");
+        assert_eq!(expand_windows_env_vars("%%literal%%"), "%%literal%%");
+    }
 }

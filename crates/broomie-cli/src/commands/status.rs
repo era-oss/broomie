@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,12 +8,16 @@ use broomie_core::monitor::{
     AgentTreeSnapshot, HardwareHealthSnapshot, ProcessSocketSummary, ResourceSnapshot,
     SystemHealthScore, compute_health_score_with_hardware,
 };
-use broomie_core::{CoreBackend, CoreCommand, CoreEvent, UpdateCheckResult, check_github_release};
+use broomie_core::platform::PlatformProfile;
+use broomie_core::{
+    BroomieError, CoreBackend, CoreCommand, CoreEvent, UpdateApplyResult, UpdateCheckInfo,
+    UpdateCheckResult, apply_github_release_update, check_github_release,
+};
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{OutdatedArgs, StatusArgs, UpdateArgs};
-use crate::commands::run_command;
+use crate::commands::{ConfirmPolicy, run_command};
 use crate::output::{format_bytes, truncate, write_json};
 
 const MIN_WATCH_INTERVAL_SECS: u64 = 1;
@@ -99,13 +104,30 @@ async fn sample_status_once(backend: &Arc<dyn CoreBackend>) -> miette::Result<St
         })
         .ok_or_else(|| miette!("backend did not emit ResourceTick event"))?;
 
-    let hardware = hw_events?
-        .into_iter()
-        .find_map(|ev| match ev {
-            CoreEvent::HardwareHealthReady(snap) => Some(snap),
-            _ => None,
-        })
-        .ok_or_else(|| miette!("backend did not emit HardwareHealthReady event"))?;
+    let hardware = match hw_events {
+        Ok(events) => events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::HardwareHealthReady(snap) => Some(snap),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                tracing::debug!(
+                    "SampleHardwareHealth did not emit HardwareHealthReady; degrading to empty snapshot"
+                );
+                HardwareHealthSnapshot {
+                    battery: None,
+                    smart_disks: Vec::new(),
+                }
+            }),
+        Err(err) => {
+            tracing::debug!(%err, "SampleHardwareHealth probe failed; degrading to empty snapshot");
+            HardwareHealthSnapshot {
+                battery: None,
+                smart_disks: Vec::new(),
+            }
+        }
+    };
 
     let agents = agent_events?
         .into_iter()
@@ -115,13 +137,24 @@ async fn sample_status_once(backend: &Arc<dyn CoreBackend>) -> miette::Result<St
         })
         .ok_or_else(|| miette!("backend did not emit AgentTick event"))?;
 
-    let network = net_events?
-        .into_iter()
-        .find_map(|ev| match ev {
-            CoreEvent::ProcessNetworkReady(list) => Some(list),
-            _ => None,
-        })
-        .ok_or_else(|| miette!("backend did not emit ProcessNetworkReady event"))?;
+    let network = match net_events {
+        Ok(events) => events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::ProcessNetworkReady(list) => Some(list),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                tracing::debug!(
+                    "SampleProcessNetwork did not emit ProcessNetworkReady; degrading to empty list"
+                );
+                Vec::new()
+            }),
+        Err(err) => {
+            tracing::debug!(%err, "SampleProcessNetwork probe failed; degrading to empty list");
+            Vec::new()
+        }
+    };
 
     let agent_anomalies = agents.zombie_count + agents.orphan_count + agents.runaway_count;
     let health = compute_health_score_with_hardware(&resources, agent_anomalies, Some(&hardware));
@@ -292,24 +325,139 @@ fn write_status_human(
     Ok(())
 }
 
-/// Runs `broomie update [--check] [--repo OWNER/REPO] [--json]`.
+/// Runs `broomie update [--check] [--apply] [-y] [--repo OWNER/REPO] [--json]`.
 pub async fn run_update(
     args: UpdateArgs,
     backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    // Update currently performs a strictly read-only release check regardless of --check.
-    let _ = args.check;
+    run_update_with_handlers(
+        args,
+        backend,
+        confirm,
+        None,
+        check_github_release,
+        apply_github_release_update,
+        out,
+    )
+    .await
+}
+
+pub(crate) async fn run_update_with_handlers<C, A>(
+    args: UpdateArgs,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    exe_override: Option<PathBuf>,
+    check_fn: C,
+    apply_fn: A,
+    out: &mut dyn Write,
+) -> miette::Result<()>
+where
+    C: FnOnce(&str, &str, &PlatformProfile) -> Result<UpdateCheckInfo, BroomieError>
+        + Send
+        + 'static,
+    A: FnOnce(&UpdateCheckInfo, &Path) -> Result<UpdateApplyResult, BroomieError> + Send + 'static,
+{
+    if args.check && args.apply {
+        return Err(miette!("--check and --apply cannot be used together"));
+    }
+
     let repo = args.repo;
     let profile = backend.profile();
-    let result = tokio::task::spawn_blocking(move || {
-        check_github_release(&repo, env!("CARGO_PKG_VERSION"), &profile)
-    })
-    .await
-    .map_err(|e| miette!("update check task failed: {e}"))?
-    .map_err(miette::Report::new)?;
+    let info =
+        tokio::task::spawn_blocking(move || check_fn(&repo, env!("CARGO_PKG_VERSION"), &profile))
+            .await
+            .map_err(|e| miette!("update check task failed: {e}"))?
+            .map_err(miette::Report::new)?;
 
-    write_update_result(out, &result, args.json)
+    if args.check || !args.apply {
+        return write_update_result(out, &info, args.json);
+    }
+
+    if !info.update_available {
+        return write_update_result(out, &info, args.json);
+    }
+
+    let current_exe = match exe_override {
+        Some(path) => path,
+        None => std::env::current_exe().into_diagnostic()?,
+    };
+
+    if args.json {
+        write_update_apply_plan(&mut std::io::stderr(), &info, &current_exe)?;
+    } else {
+        write_update_apply_plan(out, &info, &current_exe)?;
+    }
+
+    if !args.yes {
+        let prompt = format!(
+            "Upgrade broomie {} -> {} with SHA-256 verification at {}?",
+            info.current_version,
+            info.latest_version,
+            current_exe.display()
+        );
+        if !confirm.confirm_action(&prompt, "self-update")? {
+            return Err(miette!("update aborted by user"));
+        }
+    }
+
+    let info_for_apply = info.clone();
+    let exe_for_apply = current_exe.clone();
+    let applied = tokio::task::spawn_blocking(move || apply_fn(&info_for_apply, &exe_for_apply))
+        .await
+        .map_err(|e| miette!("update apply task failed: {e}"))?
+        .map_err(miette::Report::new)?;
+
+    write_update_apply_result(out, &applied, args.json)
+}
+
+fn write_update_apply_plan(
+    out: &mut dyn Write,
+    info: &UpdateCheckInfo,
+    current_exe: &Path,
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "broomie update plan: {} -> {}",
+        info.current_version, info.latest_version
+    )
+    .into_diagnostic()?;
+    writeln!(out, "  Target binary: {}", current_exe.display()).into_diagnostic()?;
+    if let Some(asset_name) = &info.asset_name {
+        writeln!(out, "  Release asset: {asset_name}").into_diagnostic()?;
+    }
+    if let Some(asset_url) = &info.asset_url {
+        writeln!(out, "  Download URL:  {asset_url}").into_diagnostic()?;
+    }
+    writeln!(
+        out,
+        "  SHA-256 plan:  Verify digest from {} before atomic swap",
+        info.sha256_url.as_deref().unwrap_or("(unavailable)")
+    )
+    .into_diagnostic()?;
+    Ok(())
+}
+
+/// Renders an [`UpdateApplyResult`] as JSON or human-readable output.
+pub fn write_update_apply_result(
+    out: &mut dyn Write,
+    result: &UpdateApplyResult,
+    json: bool,
+) -> miette::Result<()> {
+    if json {
+        return write_json(out, result);
+    }
+
+    writeln!(out, "broomie update applied").into_diagnostic()?;
+    writeln!(out, "Previous version: {}", result.previous_version).into_diagnostic()?;
+    writeln!(out, "New version:      {}", result.new_version).into_diagnostic()?;
+    writeln!(out, "Binary path:      {}", result.binary_path.display()).into_diagnostic()?;
+    writeln!(out, "SHA-256 verified: {}", result.sha256_verified).into_diagnostic()?;
+    if let Some(backup) = &result.backup_path {
+        writeln!(out, "Backup path:      {}", backup.display()).into_diagnostic()?;
+    }
+    Ok(())
 }
 
 /// Renders an [`UpdateCheckResult`] as JSON or human-readable output.

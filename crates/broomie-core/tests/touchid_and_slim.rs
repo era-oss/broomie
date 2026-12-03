@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use broomie_core::platform::{ElevationTool, LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel};
 use broomie_core::{
     CPU_TYPE_ARM64, CPU_TYPE_X86_64, FAT_MAGIC, FAT_MAGIC_64, build_touchid_elevation_plan,
-    inspect_touchid_status_at, parse_macho_fat_slices, parse_pam_tid_enabled,
-    reclaimable_x86_64_bytes, render_sudo_local_with_tid, scan_universal_apps,
-    slim_binary_command_plan, slim_verification_description, slim_verify_codesign_command,
+    inspect_touchid_status_at, parse_macho_fat_slices, parse_macho_fat_slices_with_file_len,
+    parse_pam_tid_enabled, reclaimable_x86_64_bytes, render_sudo_local_with_tid,
+    scan_universal_apps, slim_binary_command_plan, slim_verification_description,
+    slim_verify_codesign_command,
 };
 use tempfile::TempDir;
 
@@ -176,6 +177,8 @@ fn slim_parses_fat32_and_fat64_macho_headers_safely() {
     assert!(parse_macho_fat_slices(&fat32[..12]).is_none());
     let java_class = [0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x3D, 0x00, 0x10];
     assert!(parse_macho_fat_slices(&java_class).is_none());
+    assert!(parse_macho_fat_slices_with_file_len(&fat32, 100).is_none());
+    assert!(parse_macho_fat_slices_with_file_len(&fat32, 2_523_136 + 2_100_000).is_some());
 }
 
 #[test]

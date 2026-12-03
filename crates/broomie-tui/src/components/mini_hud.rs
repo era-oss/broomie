@@ -7,8 +7,8 @@ use throbber_widgets_tui::{BRAILLE_SIX, Throbber, WhichUse};
 
 use crate::app::{AppState, DiskSubView, FocusPane, StatusLevel, TabId, ToolsSubView};
 use crate::components::widgets::{
-    Glyphs, format_bytes, format_compact_bytes, format_os_label, glyphs, health_grade_style,
-    icon_set_name,
+    Glyphs, LayoutTier, format_bytes, format_compact_bytes, format_os_label, glyphs,
+    health_grade_style, icon_set_name,
 };
 use crate::i18n::tr;
 use crate::theme::{ThemePalette, theme_name};
@@ -855,6 +855,8 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                 ("j/k", "key.scroll"),
                 ("w", "key.dupes"),
             ]
+        } else if state.active_tab == TabId::Monitor {
+            vec![("j/k", "key.scroll"), ("w", "key.procs")]
         } else {
             vec![("j/k", "key.scroll"), ("w", "key.master")]
         }
@@ -896,20 +898,33 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                 DiskSubView::Duplicates => vec![
                     ("m", "key.media_mode"),
                     ("Space", "key.select"),
-                    (if state.media_dupe_mode { "d" } else { "c" }, "key.trash"),
+                    ("c", "key.trash"),
                     ("w", "key.hygiene"),
                     ("s", "key.scan"),
                     ("Enter", "key.open"),
                     ("h/l", "key.subview"),
                 ],
             },
-            TabId::Monitor => vec![
-                ("o", "key.sort"),
-                ("j/k", "key.scroll"),
-                ("r", "key.refresh"),
-                ("/", "key.filter"),
-                ("Ctrl+P", "key.palette"),
-            ],
+            TabId::Monitor => {
+                if state.last_layout_tier == LayoutTier::Compact {
+                    vec![
+                        ("o", "key.sort"),
+                        ("w", "key.hw_net"),
+                        ("j/k", "key.scroll"),
+                        ("r", "key.refresh"),
+                        ("/", "key.filter"),
+                        ("Ctrl+P", "key.palette"),
+                    ]
+                } else {
+                    vec![
+                        ("o", "key.sort"),
+                        ("j/k", "key.scroll"),
+                        ("r", "key.refresh"),
+                        ("/", "key.filter"),
+                        ("Ctrl+P", "key.palette"),
+                    ]
+                }
+            }
             TabId::Agents => vec![
                 ("x", "key.kill"),
                 ("X", "key.force_tree"),
@@ -930,6 +945,7 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                 ToolsSubView::Apps => vec![
                     ("Enter", "key.clean"),
                     ("w", "key.inspector"),
+                    ("W", "key.sentinel"),
                     ("h/l", "key.subview"),
                     ("s", "key.refresh"),
                     ("/", "key.filter"),

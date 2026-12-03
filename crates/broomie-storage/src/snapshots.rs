@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
@@ -237,7 +237,7 @@ pub(crate) fn select_top_writers_since(
 
     let mut stmt = conn.prepare(
         "SELECT app_group, process_name,
-                COALESCE(SUM(bytes_written_delta), 0) AS total_written,
+                TOTAL(bytes_written_delta) AS total_written,
                 COALESCE(MAX(rate_bytes_per_sec), 0.0) AS peak_rate,
                 COUNT(*) AS sample_count
          FROM process_write_samples
@@ -250,14 +250,14 @@ pub(crate) fn select_top_writers_since(
     let rows = stmt.query_map(params![since_ms, limit_i64], |row| {
         let app_group: String = row.get(0)?;
         let process_name: String = row.get(1)?;
-        let total_i64: i64 = row.get(2)?;
+        let total_written_bytes = value_ref_to_u64(row.get_ref(2)?, 2, "total_written")?;
         let peak_rate_bytes_per_sec: f64 = row.get(3)?;
         let count_i64: i64 = row.get(4)?;
 
         Ok(ProcessWriteSummary {
             app_group,
             process_name,
-            total_written_bytes: u64::try_from(total_i64).unwrap_or(0),
+            total_written_bytes,
             peak_rate_bytes_per_sec,
             sample_count: u64::try_from(count_i64).unwrap_or(0),
         })
@@ -268,4 +268,109 @@ pub(crate) fn select_top_writers_since(
         out.push(row?);
     }
     Ok(out)
+}
+
+fn value_ref_to_u64(val: ValueRef<'_>, col_idx: usize, col_name: &str) -> rusqlite::Result<u64> {
+    match val {
+        ValueRef::Integer(v) => Ok(v.max(0) as u64),
+        ValueRef::Real(v) => Ok(v.max(0.0).min(u64::MAX as f64) as u64),
+        ValueRef::Null => Ok(0),
+        other => Err(rusqlite::Error::InvalidColumnType(
+            col_idx,
+            col_name.to_string(),
+            other.data_type(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+    use rusqlite::types::Type;
+
+    #[test]
+    fn value_ref_to_u64_handles_integer_real_and_null() {
+        assert_eq!(
+            value_ref_to_u64(ValueRef::Integer(-42), 2, "total_written").ok(),
+            Some(0)
+        );
+        assert_eq!(
+            value_ref_to_u64(ValueRef::Integer(12345), 2, "total_written").ok(),
+            Some(12345)
+        );
+        assert_eq!(
+            value_ref_to_u64(ValueRef::Real(9.5e18), 2, "total_written").ok(),
+            Some(9.5e18_f64 as u64)
+        );
+        assert_eq!(
+            value_ref_to_u64(ValueRef::Real(-10.0), 2, "total_written").ok(),
+            Some(0)
+        );
+        assert_eq!(
+            value_ref_to_u64(ValueRef::Real(f64::NAN), 2, "total_written").ok(),
+            Some(0)
+        );
+        assert_eq!(
+            value_ref_to_u64(ValueRef::Real(f64::INFINITY), 2, "total_written").ok(),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            value_ref_to_u64(ValueRef::Null, 2, "total_written").ok(),
+            Some(0)
+        );
+        assert!(matches!(
+            value_ref_to_u64(ValueRef::Text(b"bad"), 2, "total_written"),
+            Err(rusqlite::Error::InvalidColumnType(2, _, Type::Text))
+        ));
+    }
+
+    #[test]
+    fn select_top_writers_handles_sum_promoted_to_real() {
+        let mut conn = Connection::open_in_memory().unwrap_or_else(|e| panic!("open db: {e}"));
+        conn.execute_batch(
+            "CREATE TABLE process_write_samples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                captured_at_ms INTEGER NOT NULL,
+                pid INTEGER NOT NULL,
+                process_name TEXT NOT NULL,
+                app_group TEXT NOT NULL,
+                bytes_written_delta INTEGER NOT NULL,
+                rate_bytes_per_sec REAL NOT NULL
+            );",
+        )
+        .unwrap_or_else(|e| panic!("create schema: {e}"));
+
+        let now = Utc::now();
+        // Two samples each > i64::MAX / 2 so SUM(bytes_written_delta) exceeds i64::MAX
+        // and SQLite promotes the SUM result to REAL.
+        let half_plus = (i64::MAX as u64) / 2 + 1000;
+        let samples = vec![
+            ProcessWriteSample {
+                captured_at: now - Duration::minutes(5),
+                pid: 100,
+                process_name: "writer".to_string(),
+                app_group: "heavy".to_string(),
+                bytes_written_delta: half_plus,
+                rate_bytes_per_sec: 1000.0,
+            },
+            ProcessWriteSample {
+                captured_at: now - Duration::minutes(1),
+                pid: 100,
+                process_name: "writer".to_string(),
+                app_group: "heavy".to_string(),
+                bytes_written_delta: half_plus,
+                rate_bytes_per_sec: 2000.0,
+            },
+        ];
+        insert_process_write_samples(&mut conn, &samples)
+            .unwrap_or_else(|e| panic!("insert samples: {e}"));
+
+        let top = select_top_writers_since(&conn, now - Duration::hours(1), 5)
+            .unwrap_or_else(|e| panic!("select top writers: {e}"));
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].app_group, "heavy");
+        assert_eq!(top[0].sample_count, 2);
+        assert!(top[0].total_written_bytes > i64::MAX as u64);
+    }
 }

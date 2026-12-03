@@ -784,3 +784,94 @@ async fn phase_d_system_health_score_displays_across_dashboard_monitor_and_hud()
     let (_buf_crit, txt_crit) = draw_to_string(&mut state, 120, 35);
     assert!(txt_crit.contains(&format!("{}/100 (Critical)", crit_health.score)));
 }
+
+#[tokio::test]
+async fn wave3_visual_compact_monitor_hw_net_and_vi_localization_matrix() {
+    let (_backend, mut state) = populated_state_with(Arc::new(MockCoreBackend::new())).await;
+
+    // 1. 80x24 Monitor HW/Net detail toggle in EN and VI
+    state.active_tab = TabId::Monitor;
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        state.focus_pane = FocusPane::Master;
+        let (_buf_m, txt_m) = draw_to_string(&mut state, 80, 24);
+        let expected_keycap = match lang {
+            Language::En => "[w] HW/Net",
+            Language::Vi => "[w] HW/Mạng",
+        };
+        assert!(
+            txt_m.contains(expected_keycap),
+            "80x24 Monitor must show `{expected_keycap}`:\n{txt_m}"
+        );
+
+        state.apply_action(Action::ToggleFocusPane);
+        assert_eq!(state.focus_pane, FocusPane::Inspector);
+        let (_buf_i, txt_i) = draw_to_string(&mut state, 80, 24);
+        assert_no_debug_leaks(&txt_i, &format!("Monitor HW/Net 80x24 {lang:?}"));
+        match lang {
+            Language::En => assert!(txt_i.contains("Hardware Health & Battery")),
+            Language::Vi => assert!(txt_i.contains("Sức khỏe phần cứng & Pin")),
+        }
+    }
+
+    // 2. Vietnamese localized headers/pills across Tools, JunkRadar, Logs, Disk Hygiene, and ElevationModal
+    state.language = Language::Vi;
+    state.focus_pane = FocusPane::Master;
+
+    state.active_tab = TabId::Tools;
+    state.tools_subview = ToolsSubView::Apps;
+    let (_b_apps, txt_apps) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_apps.contains("Ứng dụng đã cài"));
+    assert!(txt_apps.contains("[W] Sentinel"));
+    assert_no_debug_leaks(&txt_apps, "VI Tools Apps");
+
+    state.tools_subview = ToolsSubView::Startup;
+    let (_b_st, txt_st) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_st.contains("Trạng thái"));
+    assert_no_debug_leaks(&txt_st, "VI Tools Startup");
+
+    state.tools_subview = ToolsSubView::Optimize;
+    let (_b_opt, txt_opt) = draw_to_string(&mut state, 140, 40);
+    assert!(
+        txt_opt.contains("[Khuyến nghị]")
+            || txt_opt.contains("[Tự động]")
+            || txt_opt.contains("[Admin]")
+    );
+    assert_no_debug_leaks(&txt_opt, "VI Tools Optimize");
+
+    state.active_tab = TabId::JunkRadar;
+    state.radar_subview = RadarSubView::Writers;
+    let (_b_rad, txt_rad) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_rad.contains("Hẹn giờ:"));
+    assert!(txt_rad.contains("Nhóm"));
+    assert_no_debug_leaks(&txt_rad, "VI JunkRadar");
+
+    state.active_tab = TabId::Logs;
+    let (_b_log, txt_log) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_log.contains("Mức") && txt_log.contains("Thông báo"));
+    assert_no_debug_leaks(&txt_log, "VI Logs");
+
+    state.active_tab = TabId::Disk;
+    state.disk_subview = DiskSubView::Duplicates;
+    let (_b_hyg, txt_hyg) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_hyg.contains("Thư mục rỗng"));
+    assert_no_debug_leaks(&txt_hyg, "VI Disk Hygiene");
+
+    let locked = state
+        .scan_summary
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .find(|i| i.requires_elevation.is_some())
+        .cloned()
+        .expect("mock scan has elevated item");
+    let plan = locked.requires_elevation.clone().unwrap();
+    state.elevation_modal = Some(ElevationModal::for_single(locked, plan, false));
+    let (_b_el, txt_el) = draw_to_string(&mut state, 120, 35);
+    assert!(txt_el.contains("[e] Nâng quyền & Chạy"));
+    assert!(txt_el.contains("[y] Chép lệnh"));
+    assert!(txt_el.contains("[Esc] Đóng"));
+    assert_no_debug_leaks(&txt_el, "VI ElevationModal");
+    state.elevation_modal = None;
+}

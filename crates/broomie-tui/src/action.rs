@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 
-use crate::app::{AppState, DiskSubView, FocusPane, TabId, ToolsSubView};
+use crate::app::{AppState, DiskSubView, TabId, ToolsSubView};
 
 /// Semantic actions driving the Elm/TEA update loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +33,7 @@ pub enum Action {
     TakeSnapshot,
     InstallRadarTimer,
     UninstallRadarTimer,
+    ToggleSentinelService,
     SaveConfig,
     Confirm,
     Cancel,
@@ -204,14 +205,6 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         }
         KeyCode::Char('f') if state.active_tab == TabId::Logs => Action::CycleLogFilter,
         KeyCode::Char('x') if state.active_tab == TabId::Logs => Action::ClearDiagnosticLogs,
-        KeyCode::Char('d')
-            if state.active_tab == TabId::Disk
-                && state.disk_subview == DiskSubView::Duplicates
-                && state.media_dupe_mode
-                && state.focus_pane == FocusPane::Master =>
-        {
-            Action::TriggerClean
-        }
         KeyCode::Char('d') => Action::DismissToasts,
         KeyCode::Char('b')
             if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::Tree =>
@@ -232,6 +225,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('L') => Action::CycleLanguage,
         KeyCode::Char('I') => Action::CycleIconSet,
         KeyCode::Char('w') => Action::ToggleFocusPane,
+        KeyCode::Char('W') if state.active_tab == TabId::Tools => Action::ToggleSentinelService,
         KeyCode::Char('S') => Action::SaveConfig,
         KeyCode::Char('o') if state.active_tab == TabId::Monitor => Action::SortProcesses,
 

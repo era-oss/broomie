@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use broomie_core::analyzer::{
     BrokenFilesReport, ConfigReference, DiskTreeNode, HiddenSpaceInsight, LargeFileEntry,
-    MediaDuplicateReport, MediaKind, OrphanedAppEntry, OutdatedReport, TreemapRect,
-    compute_squarified_treemap,
+    MediaDuplicateReport, MediaKind, OrphanedAppEntry, OutdatedReport, RemnantConfidence,
+    RemnantKind, TreemapRect, compute_squarified_treemap,
 };
 use broomie_core::cleaners::dev::docker::{
     conflicting_prune_item_ids, deduplicate_overlapping_prune_items,
@@ -13,17 +13,17 @@ use broomie_core::cleaners::{
     CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
 };
 use broomie_core::monitor::{
-    AgentNode, AgentState, AgentTreeSnapshot, HardwareHealthSnapshot, JunkReport,
+    AgentNode, AgentRole, AgentState, AgentTreeSnapshot, HardwareHealthSnapshot, JunkReport,
     ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus, SystemHealthScore,
     compute_health_score_with_hardware,
 };
-use broomie_core::platform::{ElevationPlan, OsKind, PlatformProfile, PrivilegeLevel};
+use broomie_core::platform::{ElevationPlan, LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel};
 use broomie_core::storage::SentinelEventRecord;
 use broomie_core::{
     BroomieConfig, CleanSummary, CoreBackend, CoreEvent, DeletionMode, DiagnosticCounts,
     DiagnosticEntry, DiagnosticLevel, OptimizationAction, OptimizationApplyResult,
-    OptimizationOutcome, OptimizationRecommendation, OptimizationReport, ScanProfile, ScanSummary,
-    SmartCareApplyResult, SmartCareReport,
+    OptimizationCategory, OptimizationOutcome, OptimizationRecommendation, OptimizationReport,
+    OptimizationRisk, ScanProfile, ScanSummary, SmartCareApplyResult, SmartCareReport,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -302,8 +302,8 @@ impl GuiState {
                 self.sync_scan_summary(merged);
                 if let Some(scan) = &self.scan_summary {
                     self.status_message = format!(
-                        "Scan complete ({:?}): {} items, {} reclaimable",
-                        scan.profile,
+                        "Scan complete ({}): {} items, {} reclaimable",
+                        format_scan_profile(scan.profile),
                         scan.items.len(),
                         format_bytes(scan.total_bytes)
                     );
@@ -353,8 +353,8 @@ impl GuiState {
                     );
                 }
                 self.status_message = format!(
-                    "Clean complete ({:?}): {} freed, {} succeeded, {} skipped, {} failed",
-                    summary.mode,
+                    "Clean complete ({}): {} freed, {} succeeded, {} skipped, {} failed",
+                    format_deletion_mode(summary.mode),
                     format_bytes(summary.freed_bytes),
                     summary.succeeded_count,
                     summary.skipped_count,
@@ -458,8 +458,9 @@ impl GuiState {
             }
             CoreEvent::ConfigUpdated(config) => {
                 self.status_message = format!(
-                    "Configuration saved (idle threshold {}d, profile {:?})",
-                    config.idle_days, config.default_profile
+                    "Configuration saved (idle threshold {}d, profile {})",
+                    config.idle_days,
+                    format_scan_profile(config.default_profile)
                 );
                 self.config = config;
                 self.busy = false;
@@ -640,8 +641,11 @@ impl GuiState {
                             "broomie_gui::optimize",
                             format!("Optimization '{}' failed: {}", res.title, res.detail),
                             Some(format!(
-                                "id={}\noutcome={:?}\ndry_run={}\ndetail={}",
-                                res.id, res.outcome, res.dry_run, res.detail
+                                "id={}\noutcome={}\ndry_run={}\ndetail={}",
+                                res.id,
+                                format_optimization_outcome(res.outcome),
+                                res.dry_run,
+                                res.detail
                             )),
                         );
                         self.push_diagnostic(entry, false);
@@ -654,8 +658,10 @@ impl GuiState {
                     }
                 }
                 self.status_message = format!(
-                    "Optimization {} ({:?}): {}",
-                    res.title, res.outcome, res.detail
+                    "Optimization {} ({}): {}",
+                    res.title,
+                    format_optimization_outcome(res.outcome),
+                    res.detail
                 );
                 self.last_opt_result = Some(res);
                 self.busy = false;
@@ -722,8 +728,8 @@ impl GuiState {
                     );
                 }
                 self.status_message = format!(
-                    "Smart Care applied ({:?}): {} freed, {} succeeded, {} skipped, {} failed • {health_label}",
-                    res.clean_summary.mode,
+                    "Smart Care applied ({}): {} freed, {} succeeded, {} skipped, {} failed • {health_label}",
+                    format_deletion_mode(res.clean_summary.mode),
                     format_bytes(res.clean_summary.freed_bytes),
                     res.clean_summary.succeeded_count,
                     res.skipped_non_safe_or_elevated,
@@ -770,8 +776,8 @@ impl GuiState {
                     );
                 }
                 self.status_message = format!(
-                    "Hygiene profile '{profile_name}' complete ({:?}): {} freed, {} succeeded, {} skipped, {} failed",
-                    summary.mode,
+                    "Hygiene profile '{profile_name}' complete ({}): {} freed, {} succeeded, {} skipped, {} failed",
+                    format_deletion_mode(summary.mode),
                     format_bytes(summary.freed_bytes),
                     summary.succeeded_count,
                     summary.skipped_count,
@@ -1230,10 +1236,12 @@ impl GuiState {
             .unwrap_or_default()
     }
 
-    /// Toggles selection of a perceptual media duplicate `path`, strictly enforcing the
-    /// keep-≥1-copy invariant per [`broomie_core::analyzer::MediaDuplicateGroup`].
+    /// Toggles selection of a perceptual media duplicate `path`, strictly protecting
+    /// recommended `[Keep]` items and enforcing the keep-≥1-copy invariant per
+    /// [`broomie_core::analyzer::MediaDuplicateGroup`].
     ///
-    /// Returns `false` and refuses selection if selecting `path` would leave zero unselected
+    /// Returns `false` and refuses selection if any matching item has
+    /// `is_recommended_keep == true`, if selecting `path` would leave zero unselected
     /// copies in any group containing `path`, or if `path` is not present in
     /// [`Self::media_duplicates`].
     pub fn toggle_media_duplicate_selection(&mut self, path: &Path) -> bool {
@@ -1245,7 +1253,10 @@ impl GuiState {
         };
         let mut found_in_group = false;
         for group in &report.groups {
-            if group.items.iter().any(|item| item.path == path) {
+            if let Some(target_item) = group.items.iter().find(|item| item.path == path) {
+                if target_item.is_recommended_keep {
+                    return false;
+                }
                 found_in_group = true;
                 let remaining_unselected = group
                     .items
@@ -1789,7 +1800,7 @@ fn push_agent_rows(node: &AgentNode, depth: usize, out: &mut Vec<FlatAgentRow>) 
         pid: node.pid,
         name: node.name.clone(),
         harness_id: node.harness_id.clone(),
-        role_label: format!("{:?}", node.role),
+        role_label: format_agent_role(node.role).to_string(),
         state: node.state,
         cpu_percent: node.cpu_percent,
         memory_bytes: node.memory_bytes,
@@ -1802,12 +1813,154 @@ fn push_agent_rows(node: &AgentNode, depth: usize, out: &mut Vec<FlatAgentRow>) 
     }
 }
 
-/// Formats an OS kind into a concise label.
+/// Formats an OS kind into a concise human-readable label.
 pub fn format_os(os: &OsKind) -> String {
     match os {
-        OsKind::Linux(distro) => format!("Linux ({distro:?})"),
-        OsKind::MacOs { version } => format!("macOS {version}"),
-        OsKind::Windows { build } => format!("Windows {build}"),
+        OsKind::Linux(distro) => match distro {
+            LinuxDistro::Arch => "Linux (Arch Linux)".to_string(),
+            LinuxDistro::Omarchy => "Linux (Omarchy)".to_string(),
+            LinuxDistro::Debian => "Linux (Debian)".to_string(),
+            LinuxDistro::Ubuntu => "Linux (Ubuntu)".to_string(),
+            LinuxDistro::Fedora => "Linux (Fedora)".to_string(),
+            LinuxDistro::NixOs => "Linux (NixOS)".to_string(),
+            LinuxDistro::OpenSuse => "Linux (openSUSE)".to_string(),
+            LinuxDistro::Alpine => "Linux (Alpine Linux)".to_string(),
+            LinuxDistro::Other(name) => format!("Linux ({name})"),
+        },
+        OsKind::MacOs { version } => {
+            if version.is_empty() {
+                "macOS".to_string()
+            } else {
+                format!("macOS {version}")
+            }
+        }
+        OsKind::Windows { build } => {
+            if build.is_empty() {
+                "Windows".to_string()
+            } else {
+                format!("Windows {build}")
+            }
+        }
+    }
+}
+
+/// Formats a [`PrivilegeLevel`] into a human-readable label.
+pub fn format_privilege_level(privilege: PrivilegeLevel) -> &'static str {
+    match privilege {
+        PrivilegeLevel::User => "Standard User",
+        PrivilegeLevel::Root => "Root (Elevated)",
+        PrivilegeLevel::Administrator => "Administrator",
+    }
+}
+
+/// Formats a [`ScanProfile`] into a human-readable label.
+pub fn format_scan_profile(profile: ScanProfile) -> &'static str {
+    match profile {
+        ScanProfile::Quick => "Quick",
+        ScanProfile::Dev => "Developer",
+        ScanProfile::Deep => "Deep",
+    }
+}
+
+/// Formats a [`DeletionMode`] into a human-readable label.
+pub fn format_deletion_mode(mode: DeletionMode) -> &'static str {
+    match mode {
+        DeletionMode::DryRun => "Dry Run",
+        DeletionMode::Trash => "Trash",
+        DeletionMode::Permanent => "Permanent",
+        DeletionMode::Shred => "Shred",
+    }
+}
+
+/// Formats a [`CleanerCategory`] into a human-readable label.
+pub fn format_cleaner_category(category: CleanerCategory) -> &'static str {
+    match category {
+        CleanerCategory::System => "System",
+        CleanerCategory::Browser => "Browser",
+        CleanerCategory::App => "Application",
+        CleanerCategory::DevGlobal => "Dev Toolchain",
+        CleanerCategory::DevProject => "Project Artifact",
+        CleanerCategory::Privacy => "Privacy",
+        CleanerCategory::AiAgent => "AI Agent",
+        CleanerCategory::Remnant => "App Remnant",
+        CleanerCategory::Duplicate => "Duplicate",
+        CleanerCategory::Disk => "Disk",
+    }
+}
+
+/// Formats a [`RiskLevel`] into a human-readable label.
+pub fn format_risk_level(risk: RiskLevel) -> &'static str {
+    match risk {
+        RiskLevel::Safe => "Safe",
+        RiskLevel::Moderate => "Moderate",
+        RiskLevel::Caution => "Caution",
+    }
+}
+
+/// Formats an [`AgentRole`] into a human-readable label.
+pub fn format_agent_role(role: AgentRole) -> &'static str {
+    match role {
+        AgentRole::Harness => "Agent Harness",
+        AgentRole::McpServer => "MCP Server",
+        AgentRole::HeadlessBrowser => "Headless Browser",
+        AgentRole::Lsp => "Language Server",
+        AgentRole::DevServer => "Dev Server",
+        AgentRole::Helper => "Helper",
+    }
+}
+
+/// Formats an [`OptimizationCategory`] into a human-readable label.
+pub fn format_optimization_category(category: OptimizationCategory) -> &'static str {
+    match category {
+        OptimizationCategory::Storage => "Storage",
+        OptimizationCategory::Filesystem => "Filesystem",
+        OptimizationCategory::Virtualization => "Virtualization",
+        OptimizationCategory::System => "System",
+        OptimizationCategory::Memory => "Memory",
+        OptimizationCategory::Container => "Container",
+        OptimizationCategory::Developer => "Developer",
+    }
+}
+
+/// Formats an [`OptimizationRisk`] into a human-readable label.
+pub fn format_optimization_risk(risk: OptimizationRisk) -> &'static str {
+    match risk {
+        OptimizationRisk::Safe => "Safe",
+        OptimizationRisk::Moderate => "Moderate",
+        OptimizationRisk::Caution => "Caution",
+    }
+}
+
+/// Formats an [`OptimizationOutcome`] into a human-readable label.
+pub fn format_optimization_outcome(outcome: OptimizationOutcome) -> &'static str {
+    match outcome {
+        OptimizationOutcome::Applied => "Applied",
+        OptimizationOutcome::DryRun => "Dry Run",
+        OptimizationOutcome::Unchanged => "Unchanged",
+        OptimizationOutcome::Skipped => "Skipped",
+        OptimizationOutcome::Unavailable => "Unavailable",
+        OptimizationOutcome::Attention => "Attention",
+        OptimizationOutcome::Failed => "Failed",
+    }
+}
+
+/// Formats a [`RemnantKind`] into a human-readable label.
+pub fn format_remnant_kind(kind: RemnantKind) -> &'static str {
+    match kind {
+        RemnantKind::Config => "Config",
+        RemnantKind::Cache => "Cache",
+        RemnantKind::Data => "Data",
+        RemnantKind::Log => "Log",
+        RemnantKind::LaunchAgent => "LaunchAgent",
+    }
+}
+
+/// Formats a [`RemnantConfidence`] into a human-readable label.
+pub fn format_remnant_confidence(confidence: RemnantConfidence) -> &'static str {
+    match confidence {
+        RemnantConfidence::Low => "Low",
+        RemnantConfidence::Medium => "Medium",
+        RemnantConfidence::High => "High",
     }
 }
 

@@ -435,9 +435,13 @@ impl Visit for DiagnosticFieldVisitor {
 fn is_sensitive_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     lower.contains("password")
+        || lower.contains("passphrase")
         || lower.contains("secret")
         || lower.contains("token")
         || lower.contains("credential")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("authorization")
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -701,7 +705,11 @@ mod tests {
             tracing::warn!(
                 target: "broomie_core::elevation",
                 password = "my-super-password",
+                ssh_passphrase = "my-ssh-passphrase",
                 api_token = "tok_live_999",
+                api_key = "key_live_123",
+                myApiKey = "key_live_456",
+                authorization = "Bearer secret_jwt",
                 client_Secret = "sec_abc",
                 sudo_credential = "cred_xyz",
                 user = "alice",
@@ -719,12 +727,20 @@ mod tests {
         assert_eq!(redacted.message, "authentication retry");
         let detail = redacted.detail.as_deref().expect("detail");
         assert!(detail.contains("password=[REDACTED]"));
+        assert!(detail.contains("ssh_passphrase=[REDACTED]"));
         assert!(detail.contains("api_token=[REDACTED]"));
+        assert!(detail.contains("api_key=[REDACTED]"));
+        assert!(detail.contains("myApiKey=[REDACTED]"));
+        assert!(detail.contains("authorization=[REDACTED]"));
         assert!(detail.contains("client_Secret=[REDACTED]"));
         assert!(detail.contains("sudo_credential=[REDACTED]"));
         assert!(detail.contains("user=alice"));
         assert!(!detail.contains("my-super-password"));
+        assert!(!detail.contains("my-ssh-passphrase"));
         assert!(!detail.contains("tok_live_999"));
+        assert!(!detail.contains("key_live_123"));
+        assert!(!detail.contains("key_live_456"));
+        assert!(!detail.contains("Bearer secret_jwt"));
         assert!(!detail.contains("sec_abc"));
         assert!(!detail.contains("cred_xyz"));
 

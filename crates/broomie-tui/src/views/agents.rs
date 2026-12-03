@@ -11,6 +11,7 @@ use crate::app::{AppState, FocusPane, agent_node_or_descendant_matches};
 use crate::components::widgets::{
     agent_state_badge, format_agent_role_label, format_bytes, format_compact_bytes,
     format_pids_label, format_ports_label, glyphs, render_inline_search_bar,
+    render_scrollable_paragraph,
 };
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
@@ -140,7 +141,7 @@ fn render_tree_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 fn render_inspector_pane(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &AppState,
+    state: &mut AppState,
     compact_back_hint: bool,
 ) {
     let palette = state.palette();
@@ -335,12 +336,14 @@ fn render_inspector_pane(
             )));
         }
 
-        frame.render_widget(
-            Paragraph::new(lines)
-                .scroll((state.inspector_scroll, 0))
-                .wrap(Wrap { trim: false }),
+        let max_scroll = render_scrollable_paragraph(
+            frame,
             detail_inner,
+            lines,
+            &mut state.inspector_scroll,
+            None,
         );
+        state.inspector_max_scroll = Some(max_scroll);
     } else {
         frame.render_widget(
             Paragraph::new(tr(state.language, "agents.empty"))
