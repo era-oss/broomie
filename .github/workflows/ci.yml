@@ -109,3 +109,16 @@ jobs:
           set -euo pipefail
           dist plan --tag=v0.0.0-ci --force-tag --output-format=json > dist-plan.json
           jq -e '([.releases[].app_name] | contains(["broomie-cli", "broomie-gui"]))' dist-plan.json
+          python3 - <<'PY'
+          import pathlib, tomllib
+          missing = []
+          for manifest in sorted(pathlib.Path("crates").glob("*/Cargo.toml")):
+              data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+              includes = data.get("package", {}).get("metadata", {}).get("dist", {}).get("include", [])
+              for rel in includes:
+                  target = (manifest.parent / rel).resolve()
+                  if not target.exists():
+                      missing.append(f"{manifest}: {rel} -> {target}")
+          if missing:
+              raise SystemExit("Missing cargo-dist include assets:\n" + "\n".join(missing))
+          PY

@@ -64,7 +64,10 @@ tempfile = { workspace = true }
 
 [package.metadata.dist]
 dist = true
-include = ["assets/linux/broomie.desktop", "assets/icons/broomie.svg"]
+include = [
+  "../../assets/linux/broomie.desktop",
+  "../../assets/icons/broomie.svg",
+]
 
 [package.metadata.wix]
 upgrade-guid = "8F3E4B2A-7C19-4D8E-9A5B-1C2D3E4F5A6B"
