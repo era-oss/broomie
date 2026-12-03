@@ -48,6 +48,9 @@ const FORBIDDEN_DEBUG_STRINGS: &[&str] = &[
     "LinuxXdgAutostart",
     "MacOsLaunchAgent",
     "WindowsRegistryRun",
+    "BackendMode::",
+    "BackendRuntimeInfo",
+    "Daemon {",
 ];
 
 fn buffer_to_string(buf: &Buffer) -> String {

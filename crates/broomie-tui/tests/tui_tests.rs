@@ -4344,7 +4344,7 @@ async fn tools_settings_start_with_system_render_and_toggle() {
         }
     }
 
-    // Pressing Enter in Settings toggles Start with System ON and emits toast
+    // Pressing Enter in Settings toggles Start with System ON (defaulting to AutoStartMode::Daemon) and emits toast
     state.language = Language::En;
     state.dismiss_toasts();
     let toggle_on_eff = state.apply_action(Action::EnterItem);
@@ -4352,7 +4352,7 @@ async fn tools_settings_start_with_system_render_and_toggle() {
         e,
         TuiEffect::DispatchCore(CoreCommand::SetAutoStart {
             enabled: true,
-            mode: AutoStartMode::Gui
+            mode: AutoStartMode::Daemon
         })
     )));
     for eff in toggle_on_eff {
@@ -4361,16 +4361,22 @@ async fn tools_settings_start_with_system_render_and_toggle() {
         }
     }
     assert!(state.auto_start_status.as_ref().unwrap().enabled);
+    assert_eq!(
+        state.auto_start_status.as_ref().unwrap().mode,
+        AutoStartMode::Daemon
+    );
     assert!(state.config.start_with_system);
     assert!(
         state
             .toasts
             .iter()
-            .any(|t| t.message.contains("Start with System: Enabled"))
+            .any(|t| t.message.contains("Start with System: Enabled")
+                && t.message.contains("Daemon (Background)"))
     );
 
     let (_buf_en_on, txt_en_on) = draw_to_string(&mut state, 80, 24);
     assert!(txt_en_on.contains("Enabled"));
+    assert!(txt_en_on.contains("Daemon (Background)"));
 
     // Command Palette "Toggle Start with System" dispatches SetAutoStart { enabled: false, .. }
     state.language = Language::Vi;
@@ -4387,7 +4393,7 @@ async fn tools_settings_start_with_system_render_and_toggle() {
         e,
         TuiEffect::DispatchCore(CoreCommand::SetAutoStart {
             enabled: false,
-            mode: AutoStartMode::Gui
+            mode: AutoStartMode::Daemon
         })
     )));
     for eff in palette_eff {
@@ -4401,6 +4407,197 @@ async fn tools_settings_start_with_system_render_and_toggle() {
         state
             .toasts
             .iter()
-            .any(|t| t.message.contains("Khởi động cùng hệ thống: Đang tắt"))
+            .any(|t| t.message.contains("Khởi động cùng hệ thống: Đang tắt")
+                && t.message.contains("Daemon (Chạy nền)"))
     );
+}
+
+#[tokio::test]
+async fn runtime_mode_badge_renders_daemon_and_standalone_across_viewports() {
+    use broomie_core::{BackendMode, BackendRuntimeInfo};
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.active_tab = TabId::Tools;
+    state.tools_subview = ToolsSubView::Settings;
+
+    // 1. Standalone mode in EN & VI at 80x24 and 130x38
+    state.runtime_info = BackendRuntimeInfo {
+        mode: BackendMode::Standalone,
+        build_id: "test-build".to_string(),
+    };
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        for (w, h) in [(80, 24), (130, 38)] {
+            let (_buf, txt) = draw_to_string(&mut state, w, h);
+            let expected = match lang {
+                Language::En => "Standalone",
+                Language::Vi => "Độc lập",
+            };
+            assert!(
+                txt.contains(expected),
+                "missing Standalone badge `{expected}` at {w}x{h}:\n{txt}"
+            );
+            assert!(!txt.contains("BackendMode::"));
+            assert!(!txt.contains("BackendRuntimeInfo"));
+        }
+    }
+
+    // 2. Daemon mode with 0 active jobs
+    state.runtime_info = BackendRuntimeInfo {
+        mode: BackendMode::Daemon {
+            pid: 4242,
+            uptime_secs: 90,
+            active_jobs: 0,
+            persistent: false,
+            socket_path: "/tmp/broomie-d2.sock".to_string(),
+        },
+        build_id: "test-build".to_string(),
+    };
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        for (w, h) in [(80, 24), (130, 38)] {
+            let (_buf, txt) = draw_to_string(&mut state, w, h);
+            assert!(
+                txt.contains("Daemon #4242"),
+                "missing Daemon #4242 badge at {w}x{h} {lang:?}:\n{txt}"
+            );
+            assert!(
+                txt.contains("/tmp/broomie-d2.sock"),
+                "missing daemon socket path in Settings footer at {w}x{h} {lang:?}:\n{txt}"
+            );
+            assert!(!txt.contains("0 jobs"));
+            assert!(!txt.contains("0 tác vụ"));
+            assert!(!txt.contains("BackendMode::"));
+            assert!(!txt.contains("BackendRuntimeInfo"));
+            assert!(!txt.contains("Daemon {"));
+        }
+    }
+
+    // 3. Daemon mode with active_jobs > 0 across 80x24 and 130x38 in EN & VI
+    state.runtime_info = BackendRuntimeInfo {
+        mode: BackendMode::Daemon {
+            pid: 4242,
+            uptime_secs: 120,
+            active_jobs: 3,
+            persistent: true,
+            socket_path: "/tmp/broomie-d2.sock".to_string(),
+        },
+        build_id: "test-build".to_string(),
+    };
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        for (w, h) in [(80, 24), (130, 38)] {
+            let (_buf, txt) = draw_to_string(&mut state, w, h);
+            assert!(
+                txt.contains("Daemon #4242"),
+                "missing Daemon #4242 at {w}x{h} {lang:?}:\n{txt}"
+            );
+            let expected_jobs = match lang {
+                Language::En => "• 3 jobs",
+                Language::Vi => "• 3 tác vụ",
+            };
+            assert!(
+                txt.contains(expected_jobs),
+                "missing `{expected_jobs}` at {w}x{h} {lang:?}:\n{txt}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn tools_settings_daemon_auto_start_and_idle_timeout_cycle_and_save() {
+    use broomie_core::AutoStartMode;
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.dismiss_toasts();
+    state.active_tab = TabId::Tools;
+    state.tools_subview = ToolsSubView::Settings;
+
+    // When auto_start_status is None, ToggleAutoStart defaults to AutoStartMode::Daemon
+    assert!(state.auto_start_status.is_none());
+    let eff_none = state.apply_action(Action::ToggleAutoStart);
+    assert!(eff_none.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SetAutoStart {
+            enabled: true,
+            mode: AutoStartMode::Daemon,
+        })
+    )));
+    state.apply_event(CoreEvent::AutoStartStatusReady(
+        broomie_core::AutoStartStatus {
+            enabled: false,
+            backend: broomie_core::AutoStartBackend::LinuxXdgAutostart,
+            mode: AutoStartMode::Daemon,
+            location: "/tmp/broomie.desktop".to_string(),
+            command: None,
+            detail: "ok".to_string(),
+        },
+    ));
+
+    // Row 9: Daemon Mode (Auto-Start) toggles On <-> Off via Enter / Space
+    assert!(state.config.daemon_auto_start);
+    state.settings_selected = 9;
+    let (_b0, txt_on) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_on.contains("Daemon Mode (Auto-Start)"));
+    assert!(txt_on.contains("On"));
+
+    state.apply_action(Action::EnterItem);
+    assert!(!state.config.daemon_auto_start);
+    assert!(state.config_dirty);
+    state.language = Language::Vi;
+    let (_b1, txt_vi_off) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_vi_off.contains("Chế độ Daemon (Tự bật)"));
+    assert!(txt_vi_off.contains("Tắt"));
+
+    state.apply_action(Action::ToggleSelect);
+    assert!(state.config.daemon_auto_start);
+
+    // Row 10: Daemon Idle Timeout cycles 300 -> 900 -> 0 (Persistent) -> 60 -> 300
+    state.language = Language::En;
+    state.settings_selected = 10;
+    assert_eq!(state.config.daemon_idle_timeout_secs, 300);
+
+    state.apply_action(Action::EnterItem);
+    assert_eq!(state.config.daemon_idle_timeout_secs, 900);
+    let (_b2, txt_900) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_900.contains("900s"));
+
+    state.apply_action(Action::ToggleSelect);
+    assert_eq!(state.config.daemon_idle_timeout_secs, 0);
+    let (_b3, txt_pers_en) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_pers_en.contains("0s (Persistent)"));
+    state.language = Language::Vi;
+    let (_b4, txt_pers_vi) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_pers_vi.contains("0s (Thường trực)"));
+
+    state.language = Language::En;
+    state.apply_action(Action::EnterItem);
+    assert_eq!(state.config.daemon_idle_timeout_secs, 60);
+    let (_b5, txt_60) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_60.contains("60s"));
+
+    state.apply_action(Action::EnterItem);
+    assert_eq!(state.config.daemon_idle_timeout_secs, 300);
+
+    // Toggle daemon_auto_start off and cycle timeout to 900, then SaveConfig
+    state.settings_selected = 9;
+    state.apply_action(Action::EnterItem);
+    state.settings_selected = 10;
+    state.apply_action(Action::EnterItem);
+    assert!(!state.config.daemon_auto_start);
+    assert_eq!(state.config.daemon_idle_timeout_secs, 900);
+
+    let save_eff = state.apply_action(Action::SaveConfig);
+    assert!(save_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SaveConfig(cfg))
+            if !cfg.daemon_auto_start && cfg.daemon_idle_timeout_secs == 900
+    )));
+    for eff in save_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(!state.config_dirty);
 }

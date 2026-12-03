@@ -32,12 +32,12 @@ use broomie_core::storage::{
     AuditRecord, DirGrowthRecord, ProcessWriteSummary, SentinelEventRecord,
 };
 use broomie_core::{
-    AutoStartMode, AutoStartStatus, BroomieConfig, BroomieError, CleanSummary, CoreBackend,
-    CoreCommand, CoreEvent, DeletionMode, DiagnosticCounts, DiagnosticEntry, DiagnosticLevel,
-    IconSet, Language, OptimizationAction, OptimizationOutcome, OptimizationRecommendation,
-    OptimizationReport, ScanProfile, ScanSummary, SmartCareApplyResult, SmartCareReport, ThemeKind,
-    clean_item_from_duplicate_path, clean_item_from_hygiene_path, format_bug_report,
-    global_diagnostics,
+    AutoStartMode, AutoStartStatus, BackendMode, BackendRuntimeInfo, BroomieConfig, BroomieError,
+    CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, DiagnosticCounts,
+    DiagnosticEntry, DiagnosticLevel, IconSet, Language, OptimizationAction, OptimizationOutcome,
+    OptimizationRecommendation, OptimizationReport, ScanProfile, ScanSummary, SmartCareApplyResult,
+    SmartCareReport, ThemeKind, clean_item_from_duplicate_path, clean_item_from_hygiene_path,
+    format_bug_report, global_diagnostics,
 };
 use chrono::Utc;
 use crossterm::cursor::{Hide, Show};
@@ -85,7 +85,7 @@ pub const LARGE_FILE_THRESHOLDS_MB: [u64; 4] = [50, 100, 500, 1024];
 const MAX_DIAGNOSTIC_LOGS: usize = 500;
 
 /// Number of settings entries in `8: Tools -> Settings`.
-pub const SETTINGS_COUNT: usize = 11;
+pub const SETTINGS_COUNT: usize = 13;
 
 /// Number of interactive Quick Actions on `1: Dashboard`.
 pub const DASHBOARD_ACTIONS_COUNT: usize = 5;
@@ -701,6 +701,7 @@ pub struct AppState {
     pub config: BroomieConfig,
     pub profile: PlatformProfile,
     pub paths: StandardPaths,
+    pub runtime_info: BackendRuntimeInfo,
 
     pub search_active: bool,
     pub search_input: Input,
@@ -851,6 +852,10 @@ impl AppState {
             config,
             profile,
             paths,
+            runtime_info: BackendRuntimeInfo {
+                mode: BackendMode::Standalone,
+                build_id: broomie_core::build_id().to_string(),
+            },
             search_active: false,
             search_input: Input::default(),
             throbber_state: ThrobberState::default(),
@@ -963,6 +968,12 @@ impl AppState {
             auto_start_toggle_pending: false,
             next_toast_id: 1,
         }
+    }
+
+    /// Overrides the active backend runtime metadata (e.g. when attached to a daemon).
+    pub fn with_runtime_info(mut self, runtime_info: BackendRuntimeInfo) -> Self {
+        self.runtime_info = runtime_info;
+        self
     }
 
     /// Returns `true` when the currently active tab/subview renders an interactive or scrollable
@@ -2752,7 +2763,7 @@ impl AppState {
                         tr(self.language, "tools.autostart_disabled")
                     };
                     let backend_lbl = format_autostart_backend_label(status.backend);
-                    let mode_lbl = format_autostart_mode_label(status.mode);
+                    let mode_lbl = format_autostart_mode_label(status.mode, self.language);
                     let msg = format!(
                         "{}: {} ({} · {})",
                         tr(self.language, "tools.start_with_system"),
@@ -4898,7 +4909,20 @@ impl AppState {
                 self.config_dirty = true;
             }
             8 => return self.toggle_auto_start(),
-            9 | 10 => {
+            9 => {
+                self.config.daemon_auto_start = !self.config.daemon_auto_start;
+                self.config_dirty = true;
+            }
+            10 => {
+                self.config.daemon_idle_timeout_secs = match self.config.daemon_idle_timeout_secs {
+                    60 => 300,
+                    300 => 900,
+                    900 => 0,
+                    _ => 60,
+                };
+                self.config_dirty = true;
+            }
+            11 | 12 => {
                 self.set_banner(
                     StatusLevel::Info,
                     tr(self.language, "status.settings_readonly"),
@@ -4914,16 +4938,19 @@ impl AppState {
             .auto_start_status
             .as_ref()
             .map_or(self.config.start_with_system, |s| s.enabled);
-        let current_mode = self
-            .auto_start_status
-            .as_ref()
-            .map_or(AutoStartMode::Gui, |s| s.mode);
+        let mode = if !currently_enabled {
+            AutoStartMode::Daemon
+        } else {
+            self.auto_start_status
+                .as_ref()
+                .map_or(AutoStartMode::Daemon, |s| s.mode)
+        };
         self.auto_start_toggle_pending = true;
         let label = tr(self.language, "status.autostart_updating").to_string();
         self.start_busy(BusyOp::AutoStartStatus, Some(label));
         vec![TuiEffect::DispatchCore(CoreCommand::SetAutoStart {
             enabled: !currently_enabled,
-            mode: current_mode,
+            mode,
         })]
     }
 
@@ -6057,7 +6084,8 @@ pub async fn run_tui(
         backend.config(),
         backend.paths(),
         initial_tab,
-    );
+    )
+    .with_runtime_info(backend.runtime_info());
 
     let (core_tx, mut core_rx) = mpsc::channel::<TaggedCoreMsg>(128);
     let (input_tx, mut input_rx) = mpsc::channel::<CrosstermEvent>(128);
@@ -6097,6 +6125,7 @@ pub async fn run_tui(
     let mut needs_redraw = true;
     while running {
         if needs_redraw {
+            state.runtime_info = backend.runtime_info();
             terminal.draw(|frame| render_app(frame, &mut state))?;
             needs_redraw = false;
         }

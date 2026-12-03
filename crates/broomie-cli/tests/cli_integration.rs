@@ -3,13 +3,19 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-fn broomie_cmd(home: &std::path::Path) -> Command {
+fn broomie_cmd_raw(home: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_broomie"));
     cmd.env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env("XDG_CACHE_HOME", home.join(".cache"))
         .env("XDG_STATE_HOME", home.join(".local/state"));
+    cmd
+}
+
+fn broomie_cmd(home: &std::path::Path) -> Command {
+    let mut cmd = broomie_cmd_raw(home);
+    cmd.env("BROOMIE_NO_DAEMON", "1");
     cmd
 }
 
@@ -98,7 +104,7 @@ fn binary_report_since_7d_formats() {
 fn binary_mcp_stdio_initialize_list_and_call() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let mut child = broomie_cmd(home.path())
+    let mut child = broomie_cmd_raw(home.path())
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -227,6 +233,14 @@ fn binary_mcp_stdio_initialize_list_and_call() {
     drop(stdin);
     let status = child.wait().expect("wait mcp");
     assert!(status.success());
+    assert!(
+        !home.path().join(".local/share/broomie").exists(),
+        "broomie mcp must never create local share/telemetry files"
+    );
+    assert!(
+        !home.path().join(".local/state/broomie").exists(),
+        "broomie mcp must never create state/log/daemon files"
+    );
 }
 
 #[test]
@@ -345,4 +359,275 @@ fn binary_clean_password_stdin_requires_yes_and_elevate_dry_run_skips_prompt() {
     );
     let parsed: Value = serde_json::from_slice(&dry_run.stdout).expect("pure valid JSON");
     assert_eq!(parsed["mode"], "DryRun");
+}
+
+fn daemon_endpoint_path(dir: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        dir.join("s/d.sock")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = dir;
+        std::path::PathBuf::from(format!(r"\\.\pipe\broomie-cli-test-{}", std::process::id()))
+    }
+}
+
+#[test]
+fn binary_daemon_schema_status_standalone_autostart_and_detach_rejection() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let sock_dir = tempfile::tempdir().expect("sock tempdir");
+    let sock_path = daemon_endpoint_path(sock_dir.path());
+
+    // 1. `broomie daemon schema --json`
+    let schema_out = broomie_cmd_raw(home.path())
+        .env("BROOMIE_DAEMON_SOCKET", &sock_path)
+        .args(["daemon", "schema", "--json"])
+        .output()
+        .expect("run daemon schema --json");
+    assert!(
+        schema_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&schema_out.stderr)
+    );
+    let schema: Value = serde_json::from_slice(&schema_out.stdout).expect("valid schema json");
+    assert_eq!(schema["protocol_version"], 1);
+    assert_eq!(schema["framing"], "ndjson");
+    assert!(schema["$defs"]["ClientFrame"].is_object());
+    assert!(schema["$defs"]["ServerFrame"].is_object());
+
+    // 2. `broomie daemon status --json` when not running -> running: false
+    let status_out = broomie_cmd_raw(home.path())
+        .env("BROOMIE_DAEMON_SOCKET", &sock_path)
+        .args(["daemon", "status", "--json"])
+        .output()
+        .expect("run daemon status --json");
+    assert!(
+        status_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_val: Value = serde_json::from_slice(&status_out.stdout).expect("valid status json");
+    assert_eq!(status_val["running"], false);
+    assert!(status_val["status"].is_null());
+
+    // 3. `broomie --standalone doctor --json`
+    let standalone_out = broomie_cmd_raw(home.path())
+        .env("BROOMIE_DAEMON_SOCKET", &sock_path)
+        .args(["--standalone", "doctor", "--json"])
+        .output()
+        .expect("run --standalone doctor --json");
+    assert!(
+        standalone_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&standalone_out.stderr)
+    );
+    let doctor_val: Value =
+        serde_json::from_slice(&standalone_out.stdout).expect("valid doctor json");
+    assert!(doctor_val["platform"]["arch"].as_str().is_some());
+    assert!(
+        !sock_path.exists(),
+        "--standalone must not spawn daemon socket"
+    );
+
+    // 4. `broomie autostart enable --json` defaults to Daemon mode
+    let autostart_out = broomie_cmd(home.path())
+        .args(["autostart", "enable", "--json"])
+        .output()
+        .expect("run autostart enable --json");
+    assert!(
+        autostart_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&autostart_out.stderr)
+    );
+    let autostart_val: Value =
+        serde_json::from_slice(&autostart_out.stdout).expect("valid autostart json");
+    assert_eq!(autostart_val["enabled"], true);
+    assert_eq!(autostart_val["mode"], "Daemon");
+    // Clean up autostart entry in isolated home.
+    let disable_out = broomie_cmd(home.path())
+        .args(["autostart", "disable", "--json"])
+        .output()
+        .expect("run autostart disable --json");
+    assert!(disable_out.status.success());
+
+    // 4b. `broomie daemon stop --json` when not running is idempotent
+    let stop_idle_out = broomie_cmd_raw(home.path())
+        .env("BROOMIE_DAEMON_SOCKET", &sock_path)
+        .args(["daemon", "stop", "--json"])
+        .output()
+        .expect("run daemon stop --json when not running");
+    assert!(stop_idle_out.status.success());
+    let stop_idle_val: Value =
+        serde_json::from_slice(&stop_idle_out.stdout).expect("valid stop json");
+    assert_eq!(stop_idle_val["running"], false);
+    assert_eq!(stop_idle_val["stopped"], false);
+
+    // 5. `broomie --standalone dupes --detach` rejected cleanly
+    let reject_out = broomie_cmd_raw(home.path())
+        .env("BROOMIE_DAEMON_SOCKET", &sock_path)
+        .args(["--standalone", "dupes", "--detach"])
+        .output()
+        .expect("run --standalone dupes --detach");
+    assert!(!reject_out.status.success());
+    let stderr = String::from_utf8_lossy(&reject_out.stderr);
+    assert!(
+        stderr.contains("--detach requires the background daemon"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn binary_daemon_e2e_start_detach_jobs_attach_and_stop() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let sock_dir = tempfile::tempdir().expect("sock tempdir");
+    let sock_path = daemon_endpoint_path(sock_dir.path());
+
+    // Seed synthetic duplicate files for `dupes --detach`.
+    let workspace = home.path().join("scan_target");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    let payload = vec![b'Z'; 4096];
+    std::fs::write(workspace.join("dup1.bin"), &payload).expect("write dup1");
+    std::fs::write(workspace.join("dup2.bin"), &payload).expect("write dup2");
+
+    struct StopGuard<'a> {
+        home: &'a std::path::Path,
+        sock: &'a std::path::Path,
+    }
+    impl Drop for StopGuard<'_> {
+        fn drop(&mut self) {
+            drop(
+                broomie_cmd_raw(self.home)
+                    .env("BROOMIE_DAEMON_SOCKET", self.sock)
+                    .args(["daemon", "stop", "--force", "--json"])
+                    .output(),
+            );
+        }
+    }
+    let _guard = StopGuard {
+        home: home.path(),
+        sock: &sock_path,
+    };
+
+    // 1. Start detached daemon (`--no-idle-exit --json`)
+    let start_out = broomie_cmd_raw(home.path())
+        .env("BROOMIE_DAEMON_SOCKET", &sock_path)
+        .args(["daemon", "start", "--no-idle-exit", "--json"])
+        .output()
+        .expect("run daemon start");
+    assert!(
+        start_out.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let start_val: Value = serde_json::from_slice(&start_out.stdout).expect("valid start json");
+    assert!(start_val["pid"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(start_val["persistent"], true);
+
+    // 2. Check `broomie daemon status --json` -> running: true
+    let status_out = broomie_cmd_raw(home.path())
+        .env("BROOMIE_DAEMON_SOCKET", &sock_path)
+        .args(["daemon", "status", "--json"])
+        .output()
+        .expect("run daemon status");
+    assert!(status_out.status.success());
+    let status_val: Value = serde_json::from_slice(&status_out.stdout).expect("valid status json");
+    assert_eq!(status_val["running"], true);
+    assert_eq!(status_val["status"]["pid"], start_val["pid"]);
+
+    // 3. Submit detached `dupes` job via `--detach --json`
+    let detach_out = broomie_cmd_raw(home.path())
+        .env("BROOMIE_DAEMON_SOCKET", &sock_path)
+        .args([
+            "dupes",
+            &workspace.to_string_lossy(),
+            "--min-size",
+            "1K",
+            "--detach",
+            "--json",
+        ])
+        .output()
+        .expect("run dupes --detach");
+    assert!(
+        detach_out.status.success(),
+        "dupes --detach failed: {}",
+        String::from_utf8_lossy(&detach_out.stderr)
+    );
+    let job_val: Value = serde_json::from_slice(&detach_out.stdout).expect("valid job json");
+    let job_id = job_val["job_id"]
+        .as_str()
+        .expect("job_id string")
+        .to_string();
+    assert!(job_id.starts_with("job-"));
+
+    // 4. List jobs via `broomie daemon jobs --json`
+    let jobs_out = broomie_cmd_raw(home.path())
+        .env("BROOMIE_DAEMON_SOCKET", &sock_path)
+        .args(["daemon", "jobs", "--json"])
+        .output()
+        .expect("run daemon jobs");
+    assert!(jobs_out.status.success());
+    let jobs_val: Value = serde_json::from_slice(&jobs_out.stdout).expect("valid jobs json");
+    let jobs_arr = jobs_val.as_array().expect("jobs array");
+    assert!(
+        jobs_arr.iter().any(|j| j["job_id"] == job_id),
+        "expected {job_id} in jobs list: {jobs_arr:?}"
+    );
+
+    // 5. Attach to the background job and verify final result
+    let attach_out = broomie_cmd_raw(home.path())
+        .env("BROOMIE_DAEMON_SOCKET", &sock_path)
+        .args(["daemon", "attach", &job_id, "--json"])
+        .output()
+        .expect("run daemon attach");
+    assert!(
+        attach_out.status.success(),
+        "daemon attach failed: {}",
+        String::from_utf8_lossy(&attach_out.stderr)
+    );
+    let attach_val: Value = serde_json::from_slice(&attach_out.stdout).expect("valid attach json");
+    assert_eq!(attach_val["detached"], false);
+    assert_eq!(attach_val["job"]["job_id"], job_id);
+    assert_eq!(attach_val["job"]["state"], "completed");
+    let events = attach_val["events"].as_array().expect("events array");
+    assert!(
+        events.iter().any(|ev| ev.get("DuplicatesReady").is_some()),
+        "expected DuplicatesReady in attached job events: {events:?}"
+    );
+
+    // 6. Stop daemon via `broomie daemon stop --json`
+    let stop_out = broomie_cmd_raw(home.path())
+        .env("BROOMIE_DAEMON_SOCKET", &sock_path)
+        .args(["daemon", "stop", "--json"])
+        .output()
+        .expect("run daemon stop");
+    assert!(
+        stop_out.status.success(),
+        "daemon stop failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let stop_val: Value = serde_json::from_slice(&stop_out.stdout).expect("valid stop json");
+    assert_eq!(stop_val["running"], true);
+    assert_eq!(stop_val["stopped"], true);
+    assert_eq!(stop_val["accepted"], true);
+
+    // 7. Verify daemon is no longer running (poll briefly for socket shutdown)
+    let mut stopped_cleanly = false;
+    for _ in 0..25 {
+        let after_out = broomie_cmd_raw(home.path())
+            .env("BROOMIE_DAEMON_SOCKET", &sock_path)
+            .args(["daemon", "status", "--json"])
+            .output()
+            .expect("run daemon status after stop");
+        if after_out.status.success() {
+            let after_val: Value =
+                serde_json::from_slice(&after_out.stdout).expect("valid status json");
+            if after_val["running"] == false {
+                stopped_cleanly = true;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(stopped_cleanly, "daemon should exit cleanly after stop");
 }

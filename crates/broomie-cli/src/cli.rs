@@ -14,6 +14,10 @@ use clap_complete::Shell;
     long_about = None
 )]
 pub struct Cli {
+    /// Bypass the background daemon and run directly in-process
+    #[arg(long, global = true)]
+    pub standalone: bool,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -71,6 +75,8 @@ pub enum Commands {
     History(HistoryArgs),
     /// Run the read-only MCP server over stdio (JSON-RPC 2.0)
     Mcp,
+    /// Manage or run the Broomie background daemon and detached jobs
+    Daemon(DaemonArgs),
     /// Generate shell completion scripts
     Completions(CompletionsArgs),
 }
@@ -172,6 +178,9 @@ pub struct ScanArgs {
     /// Scan profile scope
     #[arg(long, value_enum, default_value_t = ProfileArg::Quick)]
     pub profile: ProfileArg,
+    /// Submit the scan to the background daemon as a detached job and return immediately
+    #[arg(long)]
+    pub detach: bool,
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
@@ -320,6 +329,9 @@ pub struct AnalyzeArgs {
     /// Optional minimum file age in days
     #[arg(long)]
     pub age_days: Option<u64>,
+    /// Submit the disk scan to the background daemon as a detached job and return immediately
+    #[arg(long)]
+    pub detach: bool,
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
@@ -353,6 +365,9 @@ pub struct DupesArgs {
     /// Scan for files whose extension disagrees with their magic-byte signature
     #[arg(long)]
     pub bad_extensions: bool,
+    /// Submit the scan to the background daemon as a detached job and return immediately
+    #[arg(long)]
+    pub detach: bool,
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
@@ -525,6 +540,7 @@ pub enum StartupSubcommand {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum AutostartModeArg {
+    Daemon,
     Gui,
     Sentinel,
 }
@@ -532,6 +548,7 @@ pub enum AutostartModeArg {
 impl From<AutostartModeArg> for AutoStartMode {
     fn from(value: AutostartModeArg) -> Self {
         match value {
+            AutostartModeArg::Daemon => AutoStartMode::Daemon,
             AutostartModeArg::Gui => AutoStartMode::Gui,
             AutostartModeArg::Sentinel => AutoStartMode::Sentinel,
         }
@@ -555,7 +572,7 @@ pub enum AutostartSubcommand {
     /// Enable Broomie to start automatically on OS login
     Enable {
         /// Launch target mode
-        #[arg(long, value_enum, default_value_t = AutostartModeArg::Gui)]
+        #[arg(long, value_enum, default_value_t = AutostartModeArg::Daemon)]
         mode: AutostartModeArg,
         /// Output machine-readable JSON
         #[arg(long)]
@@ -679,6 +696,86 @@ pub struct HistoryArgs {
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub command: DaemonSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonSubcommand {
+    /// Run the Broomie IPC daemon in the foreground
+    Run {
+        /// Idle auto-exit timeout in seconds (defaults to config daemon_idle_timeout_secs)
+        #[arg(long, value_name = "SECS")]
+        idle_timeout: Option<u64>,
+        /// Keep daemon running persistently without idle exit
+        #[arg(long, conflicts_with = "idle_timeout")]
+        no_idle_exit: bool,
+        /// Embed the Sentinel Trash-Watcher loop inside the daemon (implies persistent)
+        #[arg(long)]
+        embed_sentinel: bool,
+    },
+    /// Spawn the detached background daemon if not already running
+    Start {
+        /// Idle auto-exit timeout in seconds (defaults to config daemon_idle_timeout_secs)
+        #[arg(long, value_name = "SECS")]
+        idle_timeout: Option<u64>,
+        /// Keep daemon running persistently without idle exit
+        #[arg(long, conflicts_with = "idle_timeout")]
+        no_idle_exit: bool,
+        /// Embed the Sentinel Trash-Watcher loop inside the daemon (implies persistent)
+        #[arg(long)]
+        embed_sentinel: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop the running background daemon
+    Stop {
+        /// Force shutdown even if background jobs or mutating tasks are active
+        #[arg(long)]
+        force: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect background daemon status and runtime diagnostics
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active and recently finished background jobs
+    Jobs {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Attach to a background job and stream its progress/result (Ctrl+C detaches cleanly)
+    Attach {
+        /// Background job ID (e.g., job-1)
+        job_id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a running background job by ID
+    Cancel {
+        /// Background job ID (e.g., job-1)
+        job_id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the self-describing JSON Schema for the daemon NDJSON IPC protocol
+    Schema {
+        /// Output machine-readable JSON (always JSON)
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]

@@ -806,12 +806,13 @@ pub fn format_autostart_backend_label(backend: AutoStartBackend) -> &'static str
     }
 }
 
-/// Human-readable label for [`AutoStartMode`] (zero `{:?}` leaks).
-pub fn format_autostart_mode_label(mode: AutoStartMode) -> &'static str {
-    match mode {
-        AutoStartMode::Daemon => "Daemon",
-        AutoStartMode::Gui => "GUI",
-        AutoStartMode::Sentinel => "Sentinel",
+/// Human-readable localized label for [`AutoStartMode`] (zero `{:?}` leaks).
+pub fn format_autostart_mode_label(mode: AutoStartMode, lang: Language) -> &'static str {
+    match (mode, lang) {
+        (AutoStartMode::Daemon, Language::En) => "Daemon (Background)",
+        (AutoStartMode::Daemon, Language::Vi) => "Daemon (Chạy nền)",
+        (AutoStartMode::Gui, _) => "GUI",
+        (AutoStartMode::Sentinel, _) => "Sentinel",
     }
 }
 

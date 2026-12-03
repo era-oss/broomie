@@ -5,8 +5,8 @@ use broomie_core::analyzer::LargeOldFilter;
 use broomie_core::cleaners::CleanItem;
 use broomie_core::platform::ElevationCredential;
 use broomie_core::{
-    AutoStartMode, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
-    OptimizationRecommendation, ScanProfile,
+    AutoStartMode, BackendRuntimeInfo, BroomieError, CoreBackend, CoreCommand, CoreEvent,
+    DeletionMode, OptimizationRecommendation, ScanProfile,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -28,6 +28,11 @@ impl GuiAdapter {
     /// Returns a reference to the underlying [`CoreBackend`].
     pub fn backend(&self) -> &Arc<dyn CoreBackend> {
         &self.backend
+    }
+
+    /// Returns the runtime metadata reported by the underlying [`CoreBackend`].
+    pub fn runtime_info(&self) -> BackendRuntimeInfo {
+        self.backend.runtime_info()
     }
 
     /// Builds an initial [`GuiState`] seeded with the backend's platform profile and config.

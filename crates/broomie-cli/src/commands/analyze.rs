@@ -11,6 +11,7 @@ use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{AnalyzeArgs, DupesArgs};
+use crate::commands::daemon::submit_detached_job;
 use crate::commands::run_command;
 use crate::output::{format_bytes, truncate, write_json};
 
@@ -41,11 +42,30 @@ fn resolve_target_path(path: Option<PathBuf>) -> PathBuf {
     path.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
+pub async fn run_analyze_detached(
+    args: AnalyzeArgs,
+    standalone: bool,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let root = resolve_target_path(args.path);
+    let label = format!("analyze {}", root.display());
+    let cmd = CoreCommand::ScanDisk {
+        root,
+        max_depth: Some(3),
+    };
+    submit_detached_job(standalone, label, cmd, args.json, out).await
+}
+
 pub async fn run_analyze(
     args: AnalyzeArgs,
     backend: &Arc<dyn CoreBackend>,
+    standalone: bool,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    if args.detach {
+        return run_analyze_detached(args, standalone, out).await;
+    }
+
     let root = resolve_target_path(args.path);
 
     let disk_events = run_command(
@@ -107,11 +127,63 @@ pub async fn run_analyze(
     write_analyze_human(out, &output, args.top, args.large)
 }
 
+pub async fn run_dupes_detached(
+    args: DupesArgs,
+    standalone: bool,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let root = resolve_target_path(args.path);
+    let run_media = args.media;
+    let run_broken = args.broken_files || args.bad_extensions;
+    let run_exact = (!run_media && !run_broken) || args.empty || args.broken_symlinks;
+
+    let mode_count = usize::from(run_exact) + usize::from(run_media) + usize::from(run_broken);
+    if mode_count > 1 {
+        return Err(miette!(
+            "--detach supports one scan mode per job (use exact/hygiene, --media, or --broken-files/--bad-extensions separately)"
+        ));
+    }
+
+    let (label, cmd) = if run_media {
+        (
+            format!("dupes --media {}", root.display()),
+            CoreCommand::FindMediaDuplicates {
+                root,
+                max_hamming_distance: args.max_distance.unwrap_or(6),
+                include_video: args.include_video,
+            },
+        )
+    } else if run_broken {
+        (
+            format!("dupes --broken-files {}", root.display()),
+            CoreCommand::ScanBrokenFiles {
+                root,
+                check_bad_extensions: args.bad_extensions,
+            },
+        )
+    } else {
+        (
+            format!("dupes {}", root.display()),
+            CoreCommand::FindDuplicates {
+                root,
+                min_size_bytes: args.min_size,
+                include_empty_broken: args.empty || args.broken_symlinks,
+            },
+        )
+    };
+    submit_detached_job(standalone, label, cmd, args.json, out).await
+}
+
 pub async fn run_dupes(
     args: DupesArgs,
     backend: &Arc<dyn CoreBackend>,
+    standalone: bool,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    if args.detach {
+        return run_dupes_detached(args, standalone, out).await;
+    }
+
     let root = resolve_target_path(args.path);
     let run_media = args.media;
     let run_broken = args.broken_files || args.bad_extensions;

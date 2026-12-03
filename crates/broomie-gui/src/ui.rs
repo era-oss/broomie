@@ -10,9 +10,9 @@ use broomie_core::monitor::{
 };
 use broomie_core::platform::{ElevationCredential, ElevationPassword, OsKind};
 use broomie_core::{
-    AutoStartBackend, AutoStartMode, CoreBackend, CoreEvent, DeletionMode, DiagnosticEntry,
-    DiagnosticLevel, OptimizationAction, OptimizationOutcome, OptimizationRecommendation,
-    OptimizationSeverity, format_bug_report, global_diagnostics,
+    AutoStartBackend, AutoStartMode, BackendMode, CoreBackend, CoreEvent, DeletionMode,
+    DiagnosticEntry, DiagnosticLevel, OptimizationAction, OptimizationOutcome,
+    OptimizationRecommendation, OptimizationSeverity, format_bug_report, global_diagnostics,
 };
 use rune::tok::{self, Theme, radius, type_};
 use rune::{
@@ -32,7 +32,8 @@ use crate::state::{
     format_bytes, format_cleaner_category, format_deletion_mode, format_optimization_category,
     format_optimization_outcome, format_optimization_risk, format_os, format_privilege_level,
     format_rate, format_remnant_confidence, format_remnant_kind, format_risk_level,
-    format_scan_profile, format_signed_bytes, now_epoch_ms,
+    format_runtime_mode_badge, format_scan_profile, format_signed_bytes,
+    next_autostart_toggle_target, now_epoch_ms,
 };
 
 enum GuiWorkerRequest {
@@ -141,6 +142,9 @@ fn apply_refresh_snapshot(gui: &mut GuiState, snapshot: GuiState, is_latest: boo
     }
     gui.profile = snapshot.profile;
     gui.config = snapshot.config;
+    if matches!(snapshot.runtime_info.mode, BackendMode::Daemon { .. }) {
+        gui.runtime_info = snapshot.runtime_info;
+    }
     if let Some(resources) = snapshot.resources {
         gui.resources = Some(resources);
     }
@@ -460,15 +464,11 @@ pub fn view_gui(state: &GuiState, _cx: &mut Cx<GuiState>) -> El {
                     "Scanning orphaned app data and outdated packages...".to_string();
             },
             on_toggle_autostart: |s: &mut GuiState| {
-                let enabled = s
-                    .auto_start_status
-                    .as_ref()
-                    .map(|st| st.enabled)
-                    .unwrap_or(s.config.start_with_system);
-                s.status_message = if enabled {
-                    "Disabling Start with System...".to_string()
-                } else {
+                let (next_enabled, _mode) = next_autostart_toggle_target(s);
+                s.status_message = if next_enabled {
                     "Enabling Start with System...".to_string()
+                } else {
+                    "Disabling Start with System...".to_string()
                 };
             },
         },
@@ -599,12 +599,14 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
                                 .await
                             {
                                 Ok(()) => {
+                                    next_state.runtime_info = adapter.runtime_info();
                                     next_state.busy = false;
                                     shadow_state = next_state;
                                     None
                                 }
                                 Err(GuiError::Cancelled) => continue,
                                 Err(err) => {
+                                    next_state.runtime_info = adapter.runtime_info();
                                     next_state.busy = false;
                                     let err_msg = err.to_string();
                                     next_state.status_message = format!("Error: {err_msg}");
@@ -1608,13 +1610,7 @@ fn view_app_state(state: &RuneAppState, _cx: &mut Cx<RuneAppState>) -> El {
                 }
             },
             on_toggle_autostart: |s: &mut RuneAppState| {
-                let enabled = s
-                    .gui
-                    .auto_start_status
-                    .as_ref()
-                    .map(|st| st.enabled)
-                    .unwrap_or(s.gui.config.start_with_system);
-                let next_enabled = !enabled;
+                let (next_enabled, mode) = next_autostart_toggle_target(&s.gui);
                 s.gui.busy = true;
                 s.gui.status_message = if next_enabled {
                     "Enabling Start with System...".to_string()
@@ -1623,7 +1619,7 @@ fn view_app_state(state: &RuneAppState, _cx: &mut Cx<RuneAppState>) -> El {
                 };
                 if let Err(msg) = s.coordinator.enqueue(GuiWorkerRequest::SetAutoStart {
                     enabled: next_enabled,
-                    mode: AutoStartMode::Gui,
+                    mode,
                 }) {
                     tracing::debug!(%msg, "gui command worker channel closed");
                     s.gui.busy = false;
@@ -1688,6 +1684,31 @@ fn render_sidebar<S: 'static>(
     accent: Color,
     on_nav: fn(GuiSection, &mut S),
 ) -> El {
+    let is_daemon = matches!(state.runtime_info.mode, BackendMode::Daemon { .. });
+    let runtime_label = format_runtime_mode_badge(&state.runtime_info.mode);
+    let runtime_pill = row()
+        .key("runtime-mode-pill")
+        .role("status")
+        .label(runtime_label.clone())
+        .min_h(22.0)
+        .px(8.0)
+        .py(3.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(if is_daemon {
+            accent.alpha(0.18)
+        } else {
+            t.card
+        })
+        .border(1.0, if is_daemon { accent } else { t.card_border })
+        .child(
+            text(runtime_label)
+                .key("runtime-mode-pill-label")
+                .font(type_::LABEL)
+                .color(if is_daemon { accent } else { t.text_secondary })
+                .wrap(),
+        );
+
     let brand = col()
         .key("sidebar-brand")
         .gap(4.0)
@@ -1708,7 +1729,8 @@ fn render_sidebar<S: 'static>(
             .font(type_::LABEL)
             .color(t.text_secondary)
             .wrap(),
-        );
+        )
+        .child(runtime_pill);
 
     let mut nav_list = col()
         .key("sidebar-nav")
@@ -6236,5 +6258,28 @@ mod tests {
         apply_refresh_snapshot(&mut gui, dashboard_snapshot, true);
         assert_eq!(gui.auto_start_status.as_ref(), Some(&disabled_status));
         assert!(!gui.config.start_with_system);
+    }
+
+    #[test]
+    fn refresh_snapshot_preserves_runtime_info() {
+        let backend = broomie_core::MockCoreBackend::new();
+        let mut gui = GuiState::from_backend(&backend);
+        let daemon_mode = BackendMode::Daemon {
+            pid: 4242,
+            uptime_secs: 15,
+            active_jobs: 1,
+            persistent: false,
+            socket_path: "/tmp/broomie-test.sock".to_string(),
+        };
+        gui.runtime_info.mode = daemon_mode.clone();
+
+        // A snapshot from a standalone mock backend must not overwrite daemon runtime_info.
+        let standalone_snapshot = GuiState::from_backend(&backend);
+        assert_eq!(
+            standalone_snapshot.runtime_info.mode,
+            BackendMode::Standalone
+        );
+        apply_refresh_snapshot(&mut gui, standalone_snapshot, true);
+        assert_eq!(gui.runtime_info.mode, daemon_mode);
     }
 }

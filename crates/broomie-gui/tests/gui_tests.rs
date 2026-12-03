@@ -17,14 +17,15 @@ use broomie_core::platform::{
     PrivilegeLevel, StandardPaths,
 };
 use broomie_core::{
-    AutoStartBackend, AutoStartMode, AutoStartStatus, BroomieConfig, BroomieError,
-    CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
-    DiagnosticEntry, DiagnosticLevel, MockCoreBackend, OptimizationApplyResult,
-    OptimizationOutcome, ScanProfile, ScanSummary,
+    AutoStartBackend, AutoStartMode, AutoStartStatus, BackendMode, BackendRuntimeInfo,
+    BroomieConfig, BroomieError, CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand,
+    CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, MockCoreBackend,
+    OptimizationApplyResult, OptimizationOutcome, ScanProfile, ScanSummary,
 };
 use broomie_gui::{
     GUI_LARGE_FILE_THRESHOLDS_MB, GuiAdapter, GuiCleanAction, GuiError, GuiLogFilter,
     GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToastLevel,
+    format_autostart_mode, format_runtime_mode_badge, next_autostart_toggle_target,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -2494,6 +2495,42 @@ mod rune_headless_tests {
         rt.frame(0.0);
         assert_eq!(rt.state.status_message, "Disabling Start with System...");
     }
+
+    #[tokio::test]
+    async fn headless_rune_runtime_renders_runtime_mode_pill() {
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend);
+        let state = adapter.initial_state();
+        assert_eq!(state.runtime_info.mode, BackendMode::Standalone);
+
+        let mut rt = new_headless_runtime(state, (1280.0, 960.0));
+        rt.frame(0.0);
+        assert!(rt.find("runtime-mode-pill").is_some());
+        let standalone_labels = collect_a11y_labels(&rt);
+        assert!(
+            standalone_labels.iter().any(|l| l == "Standalone"),
+            "expected Standalone runtime pill label: {standalone_labels:?}"
+        );
+
+        rt.update(|s, _tx| {
+            s.runtime_info.mode = BackendMode::Daemon {
+                pid: 9876,
+                uptime_secs: 42,
+                active_jobs: 2,
+                persistent: false,
+                socket_path: "/tmp/broomie.sock".to_string(),
+            };
+        });
+        rt.frame(0.0);
+        assert!(rt.find("runtime-mode-pill").is_some());
+        let daemon_labels = collect_a11y_labels(&rt);
+        assert!(
+            daemon_labels
+                .iter()
+                .any(|l| l == "Daemon • PID 9876 • 2 jobs"),
+            "expected Daemon runtime pill label: {daemon_labels:?}"
+        );
+    }
 }
 
 #[test]
@@ -2509,6 +2546,10 @@ fn apply_event_auto_start_status_ready_syncs_config_and_formats_cleanly() {
     assert_eq!(
         broomie_gui::state::format_autostart_backend(AutoStartBackend::WindowsRegistryRun),
         "Windows Registry Run"
+    );
+    assert_eq!(
+        broomie_gui::state::format_autostart_mode(AutoStartMode::Daemon),
+        "Daemon (Background)"
     );
     assert_eq!(
         broomie_gui::state::format_autostart_mode(AutoStartMode::Gui),
@@ -2618,4 +2659,135 @@ async fn adapter_refreshes_orphaned_app_data_and_outdated_packages() {
         .as_ref()
         .expect("outdated report populated");
     assert!(!outdated.packages.is_empty());
+}
+
+struct DaemonStubBackend {
+    inner: MockCoreBackend,
+    runtime: BackendRuntimeInfo,
+}
+
+impl CoreBackend for DaemonStubBackend {
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BroomieError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.execute(cmd, events, cancel)
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.inner.profile()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.inner.config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.inner.paths()
+    }
+
+    fn runtime_info(&self) -> BackendRuntimeInfo {
+        self.runtime.clone()
+    }
+}
+
+#[test]
+fn runtime_info_and_badge_formatters_cover_daemon_and_standalone() {
+    let standalone_backend = MockCoreBackend::new();
+    let standalone_state = GuiState::from_backend(&standalone_backend);
+    assert_eq!(standalone_state.runtime_info.mode, BackendMode::Standalone);
+    assert_eq!(
+        format_runtime_mode_badge(&standalone_state.runtime_info.mode),
+        "Standalone"
+    );
+
+    let daemon_info = BackendRuntimeInfo {
+        mode: BackendMode::Daemon {
+            pid: 4242,
+            uptime_secs: 120,
+            active_jobs: 0,
+            persistent: true,
+            socket_path: "/run/user/1000/broomie/daemon.sock".to_string(),
+        },
+        build_id: "test-build".to_string(),
+    };
+    let daemon_backend: Arc<dyn CoreBackend> = Arc::new(DaemonStubBackend {
+        inner: MockCoreBackend::new(),
+        runtime: daemon_info.clone(),
+    });
+    let adapter = GuiAdapter::new(daemon_backend);
+    let mut daemon_state = adapter.initial_state();
+    assert_eq!(adapter.runtime_info(), daemon_info);
+    assert_eq!(daemon_state.runtime_info, daemon_info);
+    assert_eq!(
+        format_runtime_mode_badge(&daemon_state.runtime_info.mode),
+        "Daemon • PID 4242"
+    );
+
+    let one_job = BackendMode::Daemon {
+        pid: 4242,
+        uptime_secs: 125,
+        active_jobs: 1,
+        persistent: false,
+        socket_path: "/run/user/1000/broomie/daemon.sock".to_string(),
+    };
+    assert_eq!(
+        format_runtime_mode_badge(&one_job),
+        "Daemon • PID 4242 • 1 job"
+    );
+
+    let multi_jobs = BackendMode::Daemon {
+        pid: 4242,
+        uptime_secs: 130,
+        active_jobs: 3,
+        persistent: false,
+        socket_path: "/run/user/1000/broomie/daemon.sock".to_string(),
+    };
+    assert_eq!(
+        format_runtime_mode_badge(&multi_jobs),
+        "Daemon • PID 4242 • 3 jobs"
+    );
+
+    assert_eq!(
+        format_autostart_mode(AutoStartMode::Daemon),
+        "Daemon (Background)"
+    );
+
+    // Enabling autostart from disabled defaults to AutoStartMode::Daemon.
+    assert_eq!(
+        next_autostart_toggle_target(&daemon_state),
+        (true, AutoStartMode::Daemon)
+    );
+    daemon_state.auto_start_status = Some(AutoStartStatus {
+        enabled: false,
+        mode: AutoStartMode::Gui,
+        backend: AutoStartBackend::LinuxXdgAutostart,
+        command: None,
+        location: "/tmp/broomie.desktop".to_string(),
+        detail: "Disabled".to_string(),
+    });
+    assert_eq!(
+        next_autostart_toggle_target(&daemon_state),
+        (true, AutoStartMode::Daemon)
+    );
+
+    // Disabling an enabled autostart preserves the existing mode.
+    daemon_state.auto_start_status = Some(AutoStartStatus {
+        enabled: true,
+        mode: AutoStartMode::Sentinel,
+        backend: AutoStartBackend::LinuxXdgAutostart,
+        command: Some("/usr/bin/broomie sentinel run".to_string()),
+        location: "/tmp/broomie.desktop".to_string(),
+        detail: "Enabled".to_string(),
+    });
+    assert_eq!(
+        next_autostart_toggle_target(&daemon_state),
+        (false, AutoStartMode::Sentinel)
+    );
 }

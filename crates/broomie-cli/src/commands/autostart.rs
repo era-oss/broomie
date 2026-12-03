@@ -69,7 +69,7 @@ fn format_backend(backend: AutoStartBackend) -> &'static str {
 
 fn format_mode(mode: AutoStartMode) -> &'static str {
     match mode {
-        AutoStartMode::Daemon => "Daemon",
+        AutoStartMode::Daemon => "Daemon (Background)",
         AutoStartMode::Gui => "GUI",
         AutoStartMode::Sentinel => "Sentinel",
     }

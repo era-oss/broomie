@@ -6,6 +6,7 @@ use std::fs::OpenOptions;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use broomie_core::daemon::{ClientKind, connect_or_fallback, init_startup_exe};
 use broomie_core::platform::StandardPaths;
 use broomie_core::{RealCoreBackend, TracingDiagnosticLayer};
 use clap::{CommandFactory, Parser};
@@ -14,7 +15,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
 use crate::cli::{Cli, Commands};
-use crate::commands::execute_cli;
+use crate::commands::{execute_cli, execute_detached_scan};
 
 fn init_tracing(paths: Option<&StandardPaths>, stderr_only: bool) {
     let diag_layer = TracingDiagnosticLayer::global();
@@ -70,6 +71,7 @@ fn try_open_log_file(log_path: &Path) -> Option<std::fs::File> {
 
 #[tokio::main]
 async fn main() -> miette::Result<()> {
+    init_startup_exe();
     let cli = Cli::parse();
 
     if let Some(Commands::Completions(args)) = cli.command {
@@ -87,12 +89,33 @@ async fn main() -> miette::Result<()> {
     };
     init_tracing(paths.as_ref(), is_mcp);
 
-    let backend: Arc<dyn broomie_core::CoreBackend> = if is_mcp {
-        Arc::new(RealCoreBackend::new_read_only().into_diagnostic()?)
-    } else {
-        Arc::new(RealCoreBackend::new().into_diagnostic()?)
-    };
     let mut stdout = std::io::stdout();
+
+    if is_mcp {
+        let backend: Arc<dyn broomie_core::CoreBackend> =
+            Arc::new(RealCoreBackend::new_read_only().into_diagnostic()?);
+        return execute_cli(cli, backend, &mut stdout).await;
+    }
+
+    if let Some(Commands::Daemon(daemon_args)) = cli.command {
+        return commands::daemon::run_daemon_command(daemon_args, &mut stdout).await;
+    }
+
+    let is_detached_scan = matches!(&cli.command, Some(Commands::Analyze(a)) if a.detach)
+        || matches!(&cli.command, Some(Commands::Dupes(a)) if a.detach)
+        || matches!(&cli.command, Some(Commands::Scan(a)) if a.detach);
+    if is_detached_scan {
+        return execute_detached_scan(cli, &mut stdout).await;
+    }
+
+    let client_kind = if matches!(cli.command, None | Some(Commands::Monitor)) {
+        ClientKind::Tui
+    } else {
+        ClientKind::Cli
+    };
+    let backend = connect_or_fallback(cli.standalone, client_kind)
+        .await
+        .into_diagnostic()?;
     execute_cli(cli, backend, &mut stdout).await
 }
 
@@ -3715,7 +3738,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn autostart_enable_defaults_to_gui_mode() {
+    async fn autostart_enable_defaults_to_daemon_mode() {
         let backend = mock_backend();
 
         let cli_enable =
@@ -3727,9 +3750,17 @@ mod tests {
 
         let val: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
         assert_eq!(val["enabled"], true);
-        assert_eq!(val["mode"], "Gui");
-        assert_eq!(val["command"], "/usr/bin/broomie-gui");
+        assert_eq!(val["mode"], "Daemon");
+        assert_eq!(val["command"], "/usr/bin/broomie daemon run --no-idle-exit");
         assert!(backend.config().start_with_system);
+
+        let cli_human = Cli::try_parse_from(["broomie", "autostart", "enable"]).expect("parse");
+        let mut out_human = Vec::new();
+        execute_cli(cli_human, backend, &mut out_human)
+            .await
+            .expect("autostart enable human");
+        let text = String::from_utf8(out_human).expect("utf8");
+        assert!(text.contains("Mode:     Daemon (Background)"));
     }
 
     #[tokio::test]
@@ -3807,5 +3838,91 @@ mod tests {
         let win_text = String::from_utf8(out_win).expect("utf8");
         assert!(win_text.contains("Backend:  Windows Registry Run"));
         assert!(win_text.contains("Mode:     Sentinel"));
+    }
+
+    #[tokio::test]
+    async fn daemon_schema_and_detach_standalone_rejection_unit() {
+        let backend = mock_backend();
+
+        let cli_schema =
+            Cli::try_parse_from(["broomie", "daemon", "schema", "--json"]).expect("parse schema");
+        let mut out_schema = Vec::new();
+        execute_cli(cli_schema, backend.clone(), &mut out_schema)
+            .await
+            .expect("daemon schema --json");
+        let schema_val: serde_json::Value =
+            serde_json::from_slice(&out_schema).expect("valid schema json");
+        assert_eq!(schema_val["protocol_version"], 1);
+        assert_eq!(schema_val["framing"], "ndjson");
+        assert!(schema_val["$defs"]["DaemonStatusInfo"].is_object());
+
+        for argv in [
+            vec!["broomie", "--standalone", "dupes", "--detach"],
+            vec!["broomie", "--standalone", "analyze", "--detach"],
+            vec!["broomie", "--standalone", "scan", "--detach"],
+        ] {
+            let cli_detach = Cli::try_parse_from(&argv).expect("parse detach");
+            assert!(cli_detach.standalone);
+            let mut out = Vec::new();
+            let err = execute_cli(cli_detach, backend.clone(), &mut out)
+                .await
+                .expect_err("--detach with --standalone must error");
+            assert!(
+                err.to_string()
+                    .contains("--detach requires the background daemon"),
+                "unexpected error for {argv:?}: {err}"
+            );
+        }
+
+        // Verify all daemon subcommands parse cleanly.
+        assert!(matches!(
+            Cli::try_parse_from([
+                "broomie",
+                "daemon",
+                "run",
+                "--idle-timeout",
+                "60",
+                "--embed-sentinel"
+            ])
+            .expect("parse daemon run")
+            .command,
+            Some(Commands::Daemon(_))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["broomie", "daemon", "start", "--no-idle-exit", "--json"])
+                .expect("parse daemon start")
+                .command,
+            Some(Commands::Daemon(_))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["broomie", "daemon", "stop", "--force", "--json"])
+                .expect("parse daemon stop")
+                .command,
+            Some(Commands::Daemon(_))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["broomie", "daemon", "status", "--json"])
+                .expect("parse daemon status")
+                .command,
+            Some(Commands::Daemon(_))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["broomie", "daemon", "jobs", "--json"])
+                .expect("parse daemon jobs")
+                .command,
+            Some(Commands::Daemon(_))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["broomie", "daemon", "attach", "job-1", "--json"])
+                .expect("parse daemon attach")
+                .command,
+            Some(Commands::Daemon(_))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["broomie", "daemon", "cancel", "job-1", "--json"])
+                .expect("parse daemon cancel")
+                .command,
+            Some(Commands::Daemon(_))
+        ));
     }
 }

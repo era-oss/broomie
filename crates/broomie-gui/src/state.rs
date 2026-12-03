@@ -20,11 +20,11 @@ use broomie_core::monitor::{
 use broomie_core::platform::{ElevationPlan, LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel};
 use broomie_core::storage::SentinelEventRecord;
 use broomie_core::{
-    AutoStartBackend, AutoStartMode, AutoStartStatus, BroomieConfig, CleanSummary, CoreBackend,
-    CoreEvent, DeletionMode, DiagnosticCounts, DiagnosticEntry, DiagnosticLevel,
-    OptimizationAction, OptimizationApplyResult, OptimizationCategory, OptimizationOutcome,
-    OptimizationRecommendation, OptimizationReport, OptimizationRisk, ScanProfile, ScanSummary,
-    SmartCareApplyResult, SmartCareReport,
+    AutoStartBackend, AutoStartMode, AutoStartStatus, BackendMode, BackendRuntimeInfo,
+    BroomieConfig, CleanSummary, CoreBackend, CoreEvent, DeletionMode, DiagnosticCounts,
+    DiagnosticEntry, DiagnosticLevel, OptimizationAction, OptimizationApplyResult,
+    OptimizationCategory, OptimizationOutcome, OptimizationRecommendation, OptimizationReport,
+    OptimizationRisk, ScanProfile, ScanSummary, SmartCareApplyResult, SmartCareReport,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -188,6 +188,7 @@ pub struct GuiState {
     pub section: GuiSection,
     pub profile: PlatformProfile,
     pub config: BroomieConfig,
+    pub runtime_info: BackendRuntimeInfo,
     pub scan_summary: Option<ScanSummary>,
     pub clean_summary: Option<CleanSummary>,
     pub selected_clean_ids: BTreeSet<String>,
@@ -236,6 +237,10 @@ impl GuiState {
             section: GuiSection::Dashboard,
             profile,
             config,
+            runtime_info: BackendRuntimeInfo {
+                mode: BackendMode::Standalone,
+                build_id: broomie_core::daemon::build_id().to_string(),
+            },
             scan_summary: None,
             clean_summary: None,
             selected_clean_ids: BTreeSet::new(),
@@ -280,7 +285,9 @@ impl GuiState {
 
     /// Creates an initial [`GuiState`] from an existing [`CoreBackend`].
     pub fn from_backend(backend: &dyn CoreBackend) -> Self {
-        Self::new(backend.profile(), backend.config())
+        let mut state = Self::new(backend.profile(), backend.config());
+        state.runtime_info = backend.runtime_info();
+        state
     }
 
     /// Applies a single [`CoreEvent`] emitted by [`CoreBackend::execute`] to this state.
@@ -2056,8 +2063,43 @@ pub fn format_autostart_backend(backend: AutoStartBackend) -> &'static str {
 /// Formats an [`AutoStartMode`] into a human-readable launch mode label.
 pub fn format_autostart_mode(mode: AutoStartMode) -> &'static str {
     match mode {
-        AutoStartMode::Daemon => "Background Daemon",
+        AutoStartMode::Daemon => "Daemon (Background)",
         AutoStartMode::Gui => "Desktop App",
         AutoStartMode::Sentinel => "Sentinel Watcher",
     }
+}
+
+/// Formats a [`BackendMode`] into a compact human-readable runtime mode badge label.
+pub fn format_runtime_mode_badge(mode: &BackendMode) -> String {
+    match mode {
+        BackendMode::Standalone => "Standalone".to_string(),
+        BackendMode::Daemon {
+            pid, active_jobs, ..
+        } => {
+            if *active_jobs == 0 {
+                format!("Daemon • PID {pid}")
+            } else {
+                let job_word = if *active_jobs == 1 { "job" } else { "jobs" };
+                format!("Daemon • PID {pid} • {active_jobs} {job_word}")
+            }
+        }
+    }
+}
+
+/// Computes the `(enabled, mode)` arguments for toggling OS login auto-start from `state`.
+///
+/// Enabling from a disabled state defaults to [`AutoStartMode::Daemon`]; disabling preserves the
+/// currently configured mode when known.
+pub fn next_autostart_toggle_target(state: &GuiState) -> (bool, AutoStartMode) {
+    let enabled = state
+        .auto_start_status
+        .as_ref()
+        .map(|st| st.enabled)
+        .unwrap_or(state.config.start_with_system);
+    let next_enabled = !enabled;
+    let mode = match &state.auto_start_status {
+        Some(st) if st.enabled => st.mode,
+        _ => AutoStartMode::Daemon,
+    };
+    (next_enabled, mode)
 }

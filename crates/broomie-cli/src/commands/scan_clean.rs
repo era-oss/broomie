@@ -19,6 +19,7 @@ use miette::{IntoDiagnostic, miette};
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{CleanArgs, DevArgs, InstallersArgs, ScanArgs};
+use crate::commands::daemon::submit_detached_job;
 use crate::commands::{ConfirmPolicy, PasswordPolicy, run_command, run_command_core};
 use crate::output::{format_bytes, truncate, write_json};
 
@@ -41,22 +42,40 @@ fn categories_for_profile(profile: ScanProfile) -> Option<Vec<CleanerCategory>> 
     }
 }
 
-pub async fn run_scan(
+pub async fn run_scan_detached(
     args: ScanArgs,
-    backend: &Arc<dyn CoreBackend>,
+    standalone: bool,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     let profile: ScanProfile = args.profile.into();
-    let events = run_command(
-        backend,
-        CoreCommand::ScanCleaners {
-            profile,
-            filter: None,
-            idle_days_override: None,
-            include_recent_projects: false,
-        },
-    )
-    .await?;
+    let cmd = CoreCommand::ScanCleaners {
+        profile,
+        filter: None,
+        idle_days_override: None,
+        include_recent_projects: false,
+    };
+    let label = format!("scan ({profile:?})");
+    submit_detached_job(standalone, label, cmd, args.json, out).await
+}
+
+pub async fn run_scan(
+    args: ScanArgs,
+    backend: &Arc<dyn CoreBackend>,
+    standalone: bool,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    if args.detach {
+        return run_scan_detached(args, standalone, out).await;
+    }
+
+    let profile: ScanProfile = args.profile.into();
+    let cmd = CoreCommand::ScanCleaners {
+        profile,
+        filter: None,
+        idle_days_override: None,
+        include_recent_projects: false,
+    };
+    let events = run_command(backend, cmd).await?;
 
     let summary = extract_scan_summary(events)?;
     if args.json {

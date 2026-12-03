@@ -1,3 +1,4 @@
+use broomie_core::BackendMode;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -38,6 +39,32 @@ fn tab_short_key(tab: TabId) -> &'static str {
         TabId::JunkRadar => "tab.short.junk_radar",
         TabId::Tools => "tab.short.tools",
         TabId::Logs => "tab.short.logs",
+    }
+}
+
+fn runtime_badge_text_and_style(
+    state: &AppState,
+    palette: &ThemePalette,
+    include_jobs: bool,
+) -> (String, Style) {
+    match &state.runtime_info.mode {
+        BackendMode::Daemon {
+            pid, active_jobs, ..
+        } => {
+            let label = if include_jobs && *active_jobs > 0 {
+                format!(
+                    " Daemon #{pid} • {active_jobs} {} ",
+                    tr(state.language, "hud.jobs")
+                )
+            } else {
+                format!(" Daemon #{pid} ")
+            };
+            (label, palette.pill_success_style())
+        }
+        BackendMode::Standalone => (
+            format!(" {} ", tr(state.language, "hud.mode_standalone")),
+            palette.elevated_surface_style(),
+        ),
     }
 }
 
@@ -283,6 +310,59 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
     }
 
+    // Runtime mode badge below tabs (when vertical space permits)
+    let mut badge_y = inner.y.saturating_add(3 + TabId::ALL.len() as u16);
+    if badge_y + 1 < max_tab_y {
+        let sep = "─".repeat(inner.width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(sep, palette.subtle_border_style()))),
+            Rect::new(inner.x, badge_y, inner.width, 1),
+        );
+        badge_y = badge_y.saturating_add(1);
+    }
+    if badge_y < max_tab_y {
+        let (full_badge, badge_style) = runtime_badge_text_and_style(state, &palette, true);
+        let full_w = Span::raw(full_badge.as_str()).width();
+        let avail_w = (inner.width as usize).saturating_sub(1);
+        if full_w <= avail_w {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(full_badge, badge_style),
+                ])),
+                Rect::new(inner.x, badge_y, inner.width, 1),
+            );
+        } else {
+            let (compact_badge, badge_style) = runtime_badge_text_and_style(state, &palette, false);
+            let compact_trimmed = truncate_to_width(&compact_badge, avail_w);
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(compact_trimmed, badge_style),
+                ])),
+                Rect::new(inner.x, badge_y, inner.width, 1),
+            );
+            if let BackendMode::Daemon { active_jobs, .. } = &state.runtime_info.mode
+                && *active_jobs > 0
+                && badge_y + 1 < max_tab_y
+            {
+                let jobs_line = truncate_to_width(
+                    &format!("  • {active_jobs} {}", tr(state.language, "hud.jobs")),
+                    inner.width as usize,
+                );
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        jobs_line,
+                        Style::default()
+                            .fg(palette.info)
+                            .add_modifier(Modifier::BOLD),
+                    ))),
+                    Rect::new(inner.x, badge_y + 1, inner.width, 1),
+                );
+            }
+        }
+    }
+
     // Bottom rail status: theme, language, icon set (+ dirty marker if unsaved)
     if inner.height >= 14 {
         let bottom_y = inner.bottom().saturating_sub(1);
@@ -342,27 +422,61 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
     };
 
     if let Some(top_row) = top_row_opt {
-        let right_w = 24u16.min(top_row.width / 2);
+        let idle_ready =
+            !state.search_active && !state.is_busy && state.search_input.value().is_empty();
+        let ready_text = tr(state.language, "status.ready");
+        let status_w = if idle_ready {
+            (Span::raw(ready_text).width() as u16).min(top_row.width / 3)
+        } else {
+            20u16.min(top_row.width / 3)
+        };
+        let avail_after_status = top_row.width.saturating_sub(status_w + 1);
+        let (full_badge, badge_style) = runtime_badge_text_and_style(state, &palette, true);
+        let full_badge_w = Span::raw(full_badge.as_str()).width() as u16;
+        let badge_text = if full_badge_w + 18 <= avail_after_status {
+            full_badge
+        } else {
+            runtime_badge_text_and_style(state, &palette, false).0
+        };
+        let badge_w = (Span::raw(badge_text.as_str()).width() as u16)
+            .min(avail_after_status.saturating_sub(10));
+
         let top_cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(10), Constraint::Length(right_w)])
+            .constraints([
+                Constraint::Min(9),
+                Constraint::Length(badge_w),
+                Constraint::Length(1),
+                Constraint::Length(status_w),
+            ])
             .split(top_row);
 
-        let brand_line = Line::from(vec![
-            Span::styled(" broomie ", palette.pill_accent_style()),
-            Span::raw(" "),
-            Span::styled(
-                format!(
-                    "{} ({}) · {}",
-                    format_os_label(&state.profile.os),
-                    state.profile.arch,
-                    theme_name(state.theme_kind)
-                ),
-                palette.muted_style(),
+        let info_avail = top_cols[0].width.saturating_sub(11) as usize;
+        let info_text = truncate_to_width(
+            &format!(
+                "{} ({}) · {}",
+                format_os_label(&state.profile.os),
+                state.profile.arch,
+                theme_name(state.theme_kind)
             ),
-        ]);
-        frame.render_widget(Paragraph::new(brand_line), top_cols[0]);
+            info_avail,
+        );
+        let mut brand_spans = vec![Span::styled(" broomie ", palette.pill_accent_style())];
+        if !info_text.is_empty() {
+            brand_spans.push(Span::raw(" "));
+            brand_spans.push(Span::styled(info_text, palette.muted_style()));
+        }
+        frame.render_widget(Paragraph::new(Line::from(brand_spans)), top_cols[0]);
 
+        if top_cols[1].width > 0 {
+            let badge_trimmed = truncate_to_width(&badge_text, top_cols[1].width as usize);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(badge_trimmed, badge_style))),
+                top_cols[1],
+            );
+        }
+
+        let status_area = top_cols[3];
         if state.search_active {
             let filter_text = format!("{} /{}_", g.search, state.search_input.value());
             frame.render_widget(
@@ -372,7 +486,7 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
                         .fg(palette.warning)
                         .add_modifier(Modifier::BOLD),
                 ))),
-                top_cols[1],
+                status_area,
             );
         } else if state.is_busy {
             let label = state
@@ -389,22 +503,19 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
                 )
                 .throbber_set(BRAILLE_SIX)
                 .use_type(WhichUse::Spin);
-            frame.render_stateful_widget(throbber, top_cols[1], &mut state.throbber_state);
+            frame.render_stateful_widget(throbber, status_area, &mut state.throbber_state);
         } else if !state.search_input.value().is_empty() {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     format!("{} /{}", g.search, state.search_input.value()),
                     Style::default().fg(palette.info),
                 ))),
-                top_cols[1],
+                status_area,
             );
         } else {
             frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    tr(state.language, "status.ready"),
-                    palette.muted_style(),
-                ))),
-                top_cols[1],
+                Paragraph::new(Line::from(Span::styled(ready_text, palette.muted_style()))),
+                status_area,
             );
         }
     }

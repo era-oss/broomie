@@ -1,6 +1,6 @@
 use broomie_core::analyzer::{RemnantConfidence, official_uninstaller_warning};
 use broomie_core::platform::PrivilegeLevel;
-use broomie_core::{AutoStartMode, OptimizationAction, OptimizationSeverity};
+use broomie_core::{AutoStartMode, BackendMode, OptimizationAction, OptimizationSeverity};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -794,13 +794,19 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         inner
     };
 
-    let (list_rect, detail_rect) = if list_area.height >= SETTINGS_COUNT as u16 + 3 {
+    let (list_rect, detail_rect) = if list_area.height >= SETTINGS_COUNT as u16 + 4 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(SETTINGS_COUNT as u16),
-                Constraint::Min(3),
+                Constraint::Min(4),
             ])
+            .split(list_area);
+        (chunks[0], Some(chunks[1]))
+    } else if list_area.height >= 12 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(8), Constraint::Length(4)])
             .split(list_area);
         (chunks[0], Some(chunks[1]))
     } else {
@@ -808,7 +814,13 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     };
 
     state.list_body_area = list_rect;
-    let key_w = if list_rect.width < 58 { 24 } else { 34 };
+    let key_w = if list_rect.width < 58 {
+        24
+    } else if list_rect.width < 90 {
+        30
+    } else {
+        34
+    };
     let simple_row = |k: &str, v: String| -> ListItem<'_> {
         ListItem::new(Line::from(vec![
             Span::styled(format!("{k:<key_w$}: "), palette.muted_style()),
@@ -825,13 +837,13 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         Some(status) => (
             status.enabled,
             format_autostart_backend_label(status.backend),
-            format_autostart_mode_label(status.mode),
+            format_autostart_mode_label(status.mode, state.language),
             Some(status.location.as_str()),
         ),
         None => (
             state.config.start_with_system,
             format_default_autostart_backend_label(&state.profile.os),
-            format_autostart_mode_label(AutoStartMode::Gui),
+            format_autostart_mode_label(AutoStartMode::Daemon, state.language),
             None,
         ),
     };
@@ -856,7 +868,7 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         ),
         Span::styled(format!(" {as_badge_lbl} "), as_badge_style),
         Span::styled(
-            format!("  {as_backend} · {as_mode}"),
+            format!("  {as_mode} · {as_backend}"),
             Style::default()
                 .fg(palette.accent)
                 .add_modifier(Modifier::BOLD),
@@ -908,6 +920,22 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             ),
         ),
         ListItem::new(Line::from(autostart_spans)),
+        simple_row(
+            tr(state.language, "tools.daemon_auto_start"),
+            if state.config.daemon_auto_start {
+                tr(state.language, "tools.on").to_string()
+            } else {
+                tr(state.language, "tools.off").to_string()
+            },
+        ),
+        simple_row(
+            tr(state.language, "tools.daemon_idle_timeout"),
+            if state.config.daemon_idle_timeout_secs == 0 {
+                tr(state.language, "tools.daemon_timeout_persistent").to_string()
+            } else {
+                format!("{}s", state.config.daemon_idle_timeout_secs)
+            },
+        ),
         simple_row(
             tr(state.language, "tools.excludes"),
             if state.config.excludes.is_empty() {
@@ -969,6 +997,44 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 palette.muted_style(),
             )));
         }
+        let runtime_line = match &state.runtime_info.mode {
+            BackendMode::Daemon {
+                pid,
+                active_jobs,
+                socket_path,
+                ..
+            } => {
+                let mut spans = vec![
+                    Span::styled(
+                        format!("{}: ", tr(state.language, "tools.runtime_label")),
+                        palette.muted_style(),
+                    ),
+                    Span::styled(format!(" Daemon #{pid} "), palette.pill_success_style()),
+                ];
+                if *active_jobs > 0 {
+                    spans.push(Span::styled(
+                        format!(" • {active_jobs} {}", tr(state.language, "hud.jobs")),
+                        Style::default().fg(palette.info),
+                    ));
+                }
+                spans.push(Span::styled(
+                    format!(" · {socket_path}"),
+                    Style::default().fg(palette.fg),
+                ));
+                Line::from(spans)
+            }
+            BackendMode::Standalone => Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "tools.runtime_label")),
+                    palette.muted_style(),
+                ),
+                Span::styled(
+                    format!(" {} ", tr(state.language, "hud.mode_standalone")),
+                    palette.elevated_surface_style(),
+                ),
+            ]),
+        };
+        detail_lines.push(runtime_line);
         frame.render_widget(
             Paragraph::new(detail_lines)
                 .wrap(Wrap { trim: false })

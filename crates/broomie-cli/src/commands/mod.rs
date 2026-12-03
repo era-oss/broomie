@@ -2,6 +2,7 @@ pub mod agents;
 pub mod analyze;
 pub mod autostart;
 pub mod care;
+pub mod daemon;
 pub mod doctor;
 pub mod history;
 pub mod optimize;
@@ -374,6 +375,17 @@ fn read_password_from_stdin() -> miette::Result<ElevationPassword> {
     Ok(ElevationPassword::new(password))
 }
 
+/// Dispatches a detached scan (`analyze --detach`, `dupes --detach`, `scan --detach`) without constructing a fallback local backend.
+pub async fn execute_detached_scan(cli: Cli, out: &mut dyn Write) -> miette::Result<()> {
+    let standalone = cli.standalone;
+    match cli.command {
+        Some(Commands::Scan(args)) => scan_clean::run_scan_detached(args, standalone, out).await,
+        Some(Commands::Analyze(args)) => analyze::run_analyze_detached(args, standalone, out).await,
+        Some(Commands::Dupes(args)) => analyze::run_dupes_detached(args, standalone, out).await,
+        _ => Err(miette!("command does not support --detach")),
+    }
+}
+
 /// Dispatches parsed CLI arguments against `backend`, writing output to `out`.
 pub async fn execute_cli(
     cli: Cli,
@@ -409,6 +421,7 @@ pub async fn execute_cli_with_policies(
     password: &PasswordPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    let standalone = cli.standalone;
     match cli.command {
         None => broomie_tui::run_tui(backend, None)
             .await
@@ -419,6 +432,7 @@ pub async fn execute_cli_with_policies(
         Some(Commands::Mcp) => broomie_mcp::run_stdio_server(backend)
             .await
             .map_err(|e| miette!("{e}")),
+        Some(Commands::Daemon(args)) => daemon::run_daemon_command(args, out).await,
         Some(Commands::Completions(args)) => {
             let mut cmd = Cli::command();
             clap_complete::generate(args.shell, &mut cmd, "broomie", out);
@@ -427,7 +441,7 @@ pub async fn execute_cli_with_policies(
         Some(Commands::Care(args)) => care::run_care(args, &backend, confirm, out).await,
         Some(Commands::Hygiene(args)) => care::run_hygiene(args, &backend, out).await,
         Some(Commands::Doctor(args)) => doctor::run(args, &backend, out).await,
-        Some(Commands::Scan(args)) => scan_clean::run_scan(args, &backend, out).await,
+        Some(Commands::Scan(args)) => scan_clean::run_scan(args, &backend, standalone, out).await,
         Some(Commands::Clean(args)) => {
             scan_clean::run_clean(args, &backend, confirm, password, out).await
         }
@@ -445,8 +459,10 @@ pub async fn execute_cli_with_policies(
                 Arc::new(SystemElevationRunner);
             slim::run_slim_with_policies(args, &backend, confirm, password, &runner, out).await
         }
-        Some(Commands::Analyze(args)) => analyze::run_analyze(args, &backend, out).await,
-        Some(Commands::Dupes(args)) => analyze::run_dupes(args, &backend, out).await,
+        Some(Commands::Analyze(args)) => {
+            analyze::run_analyze(args, &backend, standalone, out).await
+        }
+        Some(Commands::Dupes(args)) => analyze::run_dupes(args, &backend, standalone, out).await,
         Some(Commands::Agents(args)) => agents::run(args, &backend, confirm, out).await,
         Some(Commands::Report(args)) => radar::run_report(args, &backend, out).await,
         Some(Commands::Radar(args)) => radar::run_radar(args, &backend, out).await,

@@ -4,13 +4,19 @@ use std::process::{Command, Stdio};
 use broomie_core::platform::PlatformProfile;
 use serde_json::Value;
 
-fn broomie_cmd(home: &std::path::Path) -> Command {
+fn broomie_cmd_raw(home: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_broomie"));
     cmd.env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env("XDG_CACHE_HOME", home.join(".cache"))
         .env("XDG_STATE_HOME", home.join(".local/state"));
+    cmd
+}
+
+fn broomie_cmd(home: &std::path::Path) -> Command {
+    let mut cmd = broomie_cmd_raw(home);
+    cmd.env("BROOMIE_NO_DAEMON", "1");
     cmd
 }
 
@@ -46,6 +52,7 @@ fn doctor_json_emits_pure_json_even_with_trace_logging_and_unwritable_state_dir(
         .env("XDG_DATA_HOME", home.path().join(".local/share"))
         .env("XDG_CACHE_HOME", home.path().join(".cache"))
         .env("XDG_STATE_HOME", &blocked_state)
+        .env("BROOMIE_NO_DAEMON", "1")
         .env("RUST_LOG", "debug")
         .args(["doctor", "--json"])
         .output()
@@ -220,7 +227,7 @@ fn mcp_binary_is_strictly_read_only_and_creates_no_db_or_log_files() {
     let telemetry_db = home.path().join(".local/share/broomie/telemetry.db");
     let log_file = home.path().join(".local/state/broomie/broomie.log");
 
-    let mut child = broomie_cmd(home.path())
+    let mut child = broomie_cmd_raw(home.path())
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

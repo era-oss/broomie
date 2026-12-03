@@ -16,11 +16,16 @@ Cross-platform Rust system & developer-cache cleaner, real-time resource monitor
   - **Exact & Perceptual Media Deduplication**: 2-phase BLAKE3 exact duplicate finder plus **Perceptual Image/Audio/Video Deduplication** (`broomie dupes --media --max-distance <N> --include-video`) with SQLite `media_hashes` persistent caching, `[Keep]` best-quality protection + keep-≥1-copy guard, and optional external `ffmpeg` CLI in `PATH` with zero GPL linking.
   - **Broken File & Bad-Extension Detector**: `broomie dupes --broken-files --bad-extensions` for structural PNG/JPEG/ZIP/PDF verification and `infer` magic-byte extension mismatch detection, alongside empty dir & broken symlink hygiene and large/old file discovery.
   - **App Uninstaller, Utilities & Optimization Engine**: Interactive disk tree (`ncdu`-style) with **Hidden-Space Insights**, deep app uninstaller with official uninstaller warnings, `--keep-data` preservation, `--orphans` confidence-tagged leftover detection, & post-uninstall config-reference scanning, **Outdated App Hub** (`broomie outdated`), **GitHub release self-updater** (`broomie update [--check] [--apply]` with mandatory SHA-256 verification and atomic binary swap/rollback), startup manager, macOS utilities (`broomie touchid` for `pam_tid.so`, hardened `broomie slim [--apply --password-stdin]` for Universal `arm64` binary slimming with `ditto --clone` + `xattr` + Trash backup & automatic rollback on `lipo`/`codesign` failure), and a **cross-platform System Optimization Engine** (`broomie optimize` / `broomie optimize apply`, including hardware NVMe S.M.A.R.T. & battery health advisory `opt.hardware.health`, strictly read-only Btrfs/Snapper snapshot space-pinning advisory `opt.storage.btrfs_snapshots` that never deletes snapshots, and WSL2/Docker `.vhdx` compaction advisories) with root-cause/evidence summaries and consent-gated execution.
-- **OS-Native Start with System**: Opt-in login auto-start (`broomie autostart [status|enable --mode gui|sentinel|disable]`, TUI `8: Tools -> Settings` & Command Palette, and Rune GUI Dashboard `Start with System` card) using native per-user OS mechanisms:
+- **On-Demand Daemon & Detached Background Jobs**: CLI, TUI, and Rune GUI connect to a shared per-user background daemon by default (auto-spawns on first use for warm telemetry and shared SQLite access, and auto-exits after `300s` idle by default — configurable via `daemon_auto_start`, `daemon_idle_timeout_secs`, and `daemon_embed_sentinel` in `config.toml`; opt out anytime with `--standalone` or `BROOMIE_NO_DAEMON=1`).
+  - Manage or inspect the daemon with `broomie daemon [start|stop|status|jobs|attach|cancel|schema|run]`, including `--idle-timeout <SECS>`, `--no-idle-exit` persistent mode, and `--embed-sentinel`.
+  - Offload heavy scans with `--detach` (`broomie analyze --detach`, `broomie dupes --detach`, `broomie scan --detach`), then list, stream, or stop them with `broomie daemon jobs`, `broomie daemon attach <JOB_ID>` (`Ctrl+C` detaches cleanly without killing the background job, while `Ctrl+C` continues cancelling foreground commands), and `broomie daemon cancel <JOB_ID>`.
+  - Live `Daemon` / `Standalone` runtime badges appear in both the TUI HUD and Rune GUI sidebar, alongside interactive Daemon auto-start and idle-timeout controls in TUI `8: Tools -> Settings`.
+  - **IPC & Isolation Security**: Unix socket directories use `0700` permissions with `0600` sockets and `peer_cred()` UID checks; Windows Named Pipes enforce per-user SDDL ACLs with `PIPE_REJECT_REMOTE_CLIENTS`; privilege elevation stays strictly local (passwords never traverse IPC); and `broomie mcp` runs strictly isolated read-only (never spawns or connects to the daemon).
+- **OS-Native Start with System**: Opt-in login auto-start (`broomie autostart [status|enable --mode daemon|gui|sentinel|disable]`, defaulting `enable` to `--mode daemon` for a persistent background daemon on login while keeping `--mode gui` and `--mode sentinel` available; also configurable in TUI `8: Tools -> Settings` & Command Palette and Rune GUI Dashboard `Start with System` card) using native per-user OS mechanisms:
   - **Linux**: XDG Autostart (`$XDG_CONFIG_HOME/autostart/broomie.desktop`)
   - **macOS**: Per-user LaunchAgent (`~/Library/LaunchAgents/com.broomie.autostart.plist`)
   - **Windows**: Per-user Registry `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`Broomie`)
-- **Safe Read-Only MCP Server**: `broomie mcp` over stdio JSON-RPC exposing 9 strictly read-only tools: `broomie_system_health` (with 0–100 `health_score`, `hidden_space_insights`, `hardware_health`, `process_network`, `sentinel_status`, `recent_sentinel_events`, and read-only `auto_start` status), `broomie_scan_junk`, `broomie_list_agents`, `broomie_junk_report`, `find_large_files`, `scan_optimizations`, `broomie_smart_care`, `scan_media_duplicates`, and `scan_broken_files`.
+- **Safe Read-Only MCP Server**: `broomie mcp` over stdio JSON-RPC (strictly isolated read-only, never spawns or connects to the daemon) exposing 9 strictly read-only tools: `broomie_system_health` (with 0–100 `health_score`, `hidden_space_insights`, `hardware_health`, `process_network`, `sentinel_status`, `recent_sentinel_events`, and read-only `auto_start` status), `broomie_scan_junk`, `broomie_list_agents`, `broomie_junk_report`, `find_large_files`, `scan_optimizations`, `broomie_smart_care`, `scan_media_duplicates`, and `scan_broken_files`.
 
 ## Workspace Crates
 
@@ -79,7 +84,21 @@ broomie dupes ~/Pictures --media --max-distance 6 --include-video
 broomie dupes ~/Downloads --broken-files --bad-extensions
 broomie sentinel status
 broomie sentinel events
+# On-demand daemon & detached background scans
+broomie daemon status
+broomie daemon start --no-idle-exit
+broomie analyze . --detach
+broomie dupes ~/Pictures --detach
+broomie scan --profile dev --detach
+broomie daemon jobs
+broomie daemon attach <JOB_ID>
+broomie daemon cancel <JOB_ID>
+broomie daemon schema
+broomie daemon stop
+broomie --standalone doctor
+
 broomie autostart status
+broomie autostart enable
 broomie autostart enable --mode gui
 broomie autostart enable --mode sentinel
 broomie autostart disable
