@@ -1,32 +1,25 @@
 min_version: 2.0.0
 
-# Every commit and push must pass build, lint, test and formatting.
-# Commands live in mise.toml so hooks, local runs and CI share one definition.
+# Commits run fast non-mutating formatting and typo checks on staged/changed files;
+# pushes run full lint and tests. Commands live in mise.toml so hooks, local runs and CI share one definition.
 
 pre-commit:
   jobs:
-    # Rewrites sources in place and re-stages only hunks that were already staged.
     - name: format
-      stage_fixed: true
-      run: mise run fmt
-    - <<: &build
-        name: build
-        run: mise run build
-    - <<: &lint
-        name: lint
-        run: mise run lint
-    - <<: &test
-        name: test
-        run: mise run test
+      run: mise run fmt-check
+    - name: typos
+      glob: "*.{rs,toml,md,yml,yaml,sh,ps1}"
+      run: typos {staged_files}
 
-# Pushes verify formatting instead of rewriting it: nothing may be staged after a commit.
+# Pushes verify formatting, clippy/typos lint, and full workspace + headless GUI tests.
 pre-push:
   jobs:
     - name: format
       run: mise run fmt-check
-    - <<: *build
-    - <<: *lint
-    - <<: *test
+    - name: lint
+      run: mise run lint
+    - name: test
+      run: mise run test
 
 # A pull or merge can change mise tools, Rust components or Cargo manifests.
 post-merge:

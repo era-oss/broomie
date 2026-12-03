@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    emit_progress, expand_glob_path, is_excluded, is_protected_cleaner_target, make_item_id,
-    measure_path, run_blocking_scan,
+    emit_progress, expand_glob_path, is_excluded, is_protected_cleaner_target, is_real_dir,
+    make_item_id, measure_path, run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -93,6 +93,12 @@ const MACOS_SKIPPED_CACHE_NAMES: &[&str] = &[
     "mise",
     "llama.cpp",
     "mlx",
+    "orca",
+    "node",
+    "bazel",
+    "nix",
+    "mamba",
+    "micromamba",
 ];
 
 const MACOS_SKIPPED_CACHE_PREFIXES: &[&str] = &[
@@ -104,6 +110,55 @@ const MACOS_SKIPPED_CACHE_PREFIXES: &[&str] = &[
     "com.paloaltonetworks.",
     "com.cisco.",
 ];
+
+const MACOS_SKIPPED_LOG_NAMES: &[&str] = &[
+    "JetBrains",
+    "OneDrive",
+    "com.microsoft.OneDrive",
+    "com.microsoft.OneDriveUpdater",
+    "Zed",
+    "dev.zed.Zed",
+    "VMware",
+    "VMware Fusion",
+    "com.vmware.fusion",
+    "CrowdStrike",
+    "SentinelOne",
+    "Jamf",
+    "ESET",
+    "GlobalProtect",
+    "Cisco",
+];
+
+const MACOS_SKIPPED_LOG_PREFIXES: &[&str] = &[
+    "com.apple.",
+    "com.jetbrains.",
+    "com.microsoft.onedrive",
+    "dev.zed.",
+    "com.vmware.",
+    "com.crowdstrike.",
+    "com.sentinelone.",
+    "com.jamf.",
+    "com.eset.",
+    "com.paloaltonetworks.",
+    "com.cisco.",
+];
+
+/// Returns `true` if a `~/Library/Logs/<name>` entry must be skipped by `system.macos`.
+pub fn should_skip_macos_library_log(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("dev.orbstack") {
+        return true;
+    }
+    if MACOS_SKIPPED_LOG_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    MACOS_SKIPPED_LOG_NAMES
+        .iter()
+        .any(|skipped| skipped.eq_ignore_ascii_case(name))
+}
 
 /// Returns `true` if a `~/Library/Caches/<name>` entry must be skipped by `system.macos`.
 pub fn should_skip_macos_library_cache(name: &str) -> bool {
@@ -161,12 +216,18 @@ pub fn collect_macos_candidates(
 
     // ~/Library/Logs
     if let Some(logs_dir) = paths.expand_template("~/Library/Logs")
-        && logs_dir.is_dir()
+        && is_real_dir(&logs_dir)
         && let Ok(entries) = std::fs::read_dir(&logs_dir)
     {
         for entry in entries.flatten() {
             let path = entry.path();
+            if !std::fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink()) {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
+            if should_skip_macos_library_log(&name) {
+                continue;
+            }
             let is_diag = name == "DiagnosticReports";
             candidates.push(MacosCandidate {
                 id_suffix: format!("log:{name}"),
@@ -186,8 +247,8 @@ pub fn collect_macos_candidates(
     }
 
     // Homebrew cache
-    if let Some(brew_cache) = paths.expand_template("~/Library/Caches/Homebrew")
-        && (profile.has_pkg_manager(PackageManager::Brew) || brew_cache.exists())
+    if profile.has_pkg_manager(PackageManager::Brew)
+        && let Some(brew_cache) = paths.expand_template("~/Library/Caches/Homebrew")
     {
         candidates.push(MacosCandidate {
             id_suffix: "brew".to_string(),

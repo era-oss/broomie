@@ -160,5 +160,5 @@ cmd_patterns = [
 [[helpers]]
 id = "agent.helper"
 role = "Helper"
-process_names = ["agent-helper", "sandbox-exec", "bubblewrap", "bwrap"]
+process_names = ["agent-helper"]
 cmd_patterns = ["agent-helper", "pty-host", "tool-runner"]

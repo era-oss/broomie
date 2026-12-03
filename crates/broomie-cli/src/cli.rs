@@ -907,6 +907,9 @@ pub struct RecoverTrashArgs {
     /// Preview restore operations without writing files
     #[arg(long)]
     pub dry_run: bool,
+    /// Skip interactive confirmation prompt when restoring
+    #[arg(short = 'y', long)]
+    pub yes: bool,
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
@@ -952,6 +955,9 @@ pub enum RecoverSnapshotsSubcommand {
         /// Preview restore operations without writing files
         #[arg(long)]
         dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -1008,6 +1014,9 @@ pub struct RecoverExportArgs {
     /// Preview export without writing files
     #[arg(long)]
     pub dry_run: bool,
+    /// Skip interactive confirmation prompt
+    #[arg(short = 'y', long)]
+    pub yes: bool,
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
@@ -1026,6 +1035,15 @@ pub struct RecoverImageArgs {
     /// Explicitly allow imaging when backing physical drive relationship is Unknown (SameDrive remains blocked)
     #[arg(long)]
     pub allow_unknown_dest: bool,
+    /// Overwrite an existing destination .img file without --map resume
+    #[arg(long)]
+    pub force: bool,
+    /// Preview disk imaging plan without creating or modifying files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt
+    #[arg(short = 'y', long)]
+    pub yes: bool,
     /// Submit the disk imaging job to the background daemon and return immediately
     #[arg(long)]
     pub detach: bool,
@@ -1069,6 +1087,12 @@ pub enum RecoverSessionsSubcommand {
     Delete {
         /// Recovery session ID
         session_id: String,
+        /// Preview session deletion without modifying saved sessions
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,

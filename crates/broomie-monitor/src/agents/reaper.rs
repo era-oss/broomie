@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use broomie_platform::process::compute_protected_ancestors;
 use broomie_platform::{ProcessInfo, ProcessInspector, ProcessSignaler, ProcessStatus, SignalKind};
 use serde::{Deserialize, Serialize};
 
@@ -83,18 +84,12 @@ impl AgentReaper {
         signaler: &dyn ProcessSignaler,
         dry_run: bool,
     ) -> Result<ReapReport, MonitorError> {
-        let mut protected: HashSet<u32> = inspector.protected_ancestor_pids().into_iter().collect();
-        protected.insert(0);
-        protected.insert(1);
-        protected.insert(inspector.current_pid());
+        let initial_procs = inspector.list_processes()?;
+        let mut protected = compute_protected_set(inspector, &initial_procs);
 
         let node_map = flatten_nodes(&snapshot.roots);
-        let live_procs: HashMap<u32, ProcessInfo> = inspector
-            .list_processes()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| (p.pid, p))
-            .collect();
+        let live_procs: HashMap<u32, ProcessInfo> =
+            initial_procs.into_iter().map(|p| (p.pid, p)).collect();
         let mut report = ReapReport {
             dry_run,
             ..Default::default()
@@ -102,7 +97,10 @@ impl AgentReaper {
 
         match *action {
             ReapAction::GracefulKill { pid } => {
-                if protected.contains(&pid) {
+                let is_critical = live_procs
+                    .get(&pid)
+                    .is_some_and(is_critical_session_process);
+                if protected.contains(&pid) || is_critical {
                     report.skipped_protected_pids.push(pid);
                     return Ok(report);
                 }
@@ -121,20 +119,28 @@ impl AgentReaper {
                 if dry_run {
                     return Ok(report);
                 }
-                if !verify_snapshot_identity(pid, node_map.get(&pid).copied(), live_procs.get(&pid))
-                {
+                let Some(live_proc) =
+                    verify_process_identity(node_map.get(&pid).copied(), live_procs.get(&pid))
+                else {
                     report.failed.push((
                         pid,
                         "process exited or PID was reused before signal delivery".to_string(),
                     ));
                     return Ok(report);
+                };
+                if is_critical_session_process(live_proc) {
+                    report.skipped_protected_pids.push(pid);
+                    return Ok(report);
                 }
-                let expected_start = live_procs.get(&pid).map(|p| p.start_time_secs);
-                self.graceful_terminate_pid(pid, expected_start, inspector, signaler, &mut report);
+                let expected = Some((live_proc.name.clone(), live_proc.start_time_secs));
+                self.graceful_terminate_pid(pid, expected, inspector, signaler, &mut report);
             }
 
             ReapAction::ForceTreeKill { pid } => {
-                if protected.contains(&pid) {
+                let is_critical = live_procs
+                    .get(&pid)
+                    .is_some_and(is_critical_session_process);
+                if protected.contains(&pid) || is_critical {
                     report.skipped_protected_pids.push(pid);
                     return Ok(report);
                 }
@@ -156,16 +162,21 @@ impl AgentReaper {
                     vec![pid]
                 };
 
-                for target in subtree_pids {
-                    if protected.contains(&target) {
-                        report.skipped_protected_pids.push(target);
-                    } else if let Some(node) = node_map.get(&target)
+                let mut has_protected_descendant = false;
+                for target in &subtree_pids {
+                    let target_critical = live_procs
+                        .get(target)
+                        .is_some_and(is_critical_session_process);
+                    if protected.contains(target) || target_critical {
+                        report.skipped_protected_pids.push(*target);
+                        has_protected_descendant = true;
+                    } else if let Some(node) = node_map.get(target)
                         && node.state == AgentState::TrueZombie
                     {
                         // Never send SIGKILL to a zombie PID itself.
                         continue;
                     } else {
-                        report.attempted_pids.push(target);
+                        report.attempted_pids.push(*target);
                     }
                 }
 
@@ -173,12 +184,25 @@ impl AgentReaper {
                     return Ok(report);
                 }
 
-                if !verify_snapshot_identity(pid, node_map.get(&pid).copied(), live_procs.get(&pid))
-                {
+                if has_protected_descendant {
+                    report.failed.push((
+                        pid,
+                        "subtree contains a protected or critical session process".to_string(),
+                    ));
+                    return Ok(report);
+                }
+
+                let Some(live_proc) =
+                    verify_process_identity(node_map.get(&pid).copied(), live_procs.get(&pid))
+                else {
                     report.failed.push((
                         pid,
                         "process exited or PID was reused before signal delivery".to_string(),
                     ));
+                    return Ok(report);
+                };
+                if is_critical_session_process(live_proc) {
+                    report.skipped_protected_pids.push(pid);
                     return Ok(report);
                 }
 
@@ -201,7 +225,7 @@ impl AgentReaper {
                 parent_pid,
                 force_parent_kill,
             } => {
-                if parent_pid <= 1 {
+                if parent_pid <= 1 || protected.contains(&parent_pid) {
                     report.skipped_protected_pids.push(parent_pid);
                     return Ok(report);
                 }
@@ -209,10 +233,15 @@ impl AgentReaper {
                 let parent_is_critical = live_procs
                     .get(&parent_pid)
                     .is_some_and(is_critical_session_process);
-                if force_parent_kill && (protected.contains(&parent_pid) || parent_is_critical) {
-                    // Send SIGCHLD first if allowed, but never kill a protected or critical session parent.
+                if force_parent_kill && parent_is_critical {
+                    // Send SIGCHLD first if allowed, but never kill a critical session parent.
                     report.skipped_protected_pids.push(parent_pid);
                     if !dry_run
+                        && verify_process_identity(
+                            node_map.get(&parent_pid).copied(),
+                            live_procs.get(&parent_pid),
+                        )
+                        .is_some()
                         && let Err(err) = signaler.send_signal(parent_pid, SignalKind::SigChld)
                     {
                         tracing::debug!(
@@ -229,6 +258,40 @@ impl AgentReaper {
                     return Ok(report);
                 }
 
+                let Some(parent_live) = verify_process_identity(
+                    node_map.get(&parent_pid).copied(),
+                    live_procs.get(&parent_pid),
+                ) else {
+                    report.failed.push((
+                        parent_pid,
+                        "parent process exited or PID was reused before signal delivery"
+                            .to_string(),
+                    ));
+                    return Ok(report);
+                };
+                let Some(zombie_live) = verify_process_identity(
+                    node_map.get(&zombie_pid).copied(),
+                    live_procs.get(&zombie_pid),
+                ) else {
+                    report.failed.push((
+                        zombie_pid,
+                        "zombie process exited or PID was reused before signal delivery"
+                            .to_string(),
+                    ));
+                    return Ok(report);
+                };
+                if zombie_live.status != ProcessStatus::Zombie
+                    || zombie_live.ppid != Some(parent_pid)
+                {
+                    report.failed.push((
+                        zombie_pid,
+                        "target is not a zombie child of parent_pid".to_string(),
+                    ));
+                    return Ok(report);
+                }
+                let parent_expected = (parent_live.name.clone(), parent_live.start_time_secs);
+                let zombie_expected = (zombie_live.name.clone(), zombie_live.start_time_secs);
+
                 // Step 1: Notify parent with SIGCHLD so well-behaved parents can waitpid().
                 if let Err(err) = signaler.send_signal(parent_pid, SignalKind::SigChld) {
                     report.failed.push((parent_pid, err.to_string()));
@@ -240,24 +303,63 @@ impl AgentReaper {
                     return Ok(report);
                 }
 
-                // Step 2: Check briefly if zombie cleared after SIGCHLD; if still present, kill parent.
+                // Step 2: Check briefly if zombie cleared after SIGCHLD; if still present as a
+                // zombie child of parent_pid, re-verify parent identity and terminate parent.
                 let brief_wait = self.grace_period.min(Duration::from_millis(50));
                 if !brief_wait.is_zero() {
                     std::thread::sleep(brief_wait);
                 }
 
-                if inspector.is_process_alive(zombie_pid) {
-                    let expected_start = live_procs.get(&parent_pid).map(|p| p.start_time_secs);
-                    self.graceful_terminate_pid(
-                        parent_pid,
-                        expected_start,
-                        inspector,
-                        signaler,
-                        &mut report,
-                    );
-                } else {
+                let fresh_list = inspector.list_processes()?;
+                let fresh_protected = compute_protected_set(inspector, &fresh_list);
+                let fresh_procs: HashMap<u32, ProcessInfo> =
+                    fresh_list.into_iter().map(|p| (p.pid, p)).collect();
+
+                let zombie_still_present = fresh_procs.get(&zombie_pid).is_some_and(|z| {
+                    z.status == ProcessStatus::Zombie
+                        && z.ppid == Some(parent_pid)
+                        && matches_expected_identity(
+                            Some((&zombie_expected.0, zombie_expected.1)),
+                            z,
+                        )
+                });
+
+                if !zombie_still_present {
                     report.reaped_pids.push(parent_pid);
+                    return Ok(report);
                 }
+
+                if fresh_protected.contains(&parent_pid) {
+                    report.skipped_protected_pids.push(parent_pid);
+                    return Ok(report);
+                }
+
+                let Some(fresh_parent) = fresh_procs.get(&parent_pid) else {
+                    report.reaped_pids.push(parent_pid);
+                    return Ok(report);
+                };
+                if !matches_expected_identity(
+                    Some((&parent_expected.0, parent_expected.1)),
+                    fresh_parent,
+                ) {
+                    report.failed.push((
+                        parent_pid,
+                        "parent PID was reused before escalation".to_string(),
+                    ));
+                    return Ok(report);
+                }
+                if is_critical_session_process(fresh_parent) {
+                    report.skipped_protected_pids.push(parent_pid);
+                    return Ok(report);
+                }
+
+                self.graceful_terminate_pid(
+                    parent_pid,
+                    Some(parent_expected),
+                    inspector,
+                    signaler,
+                    &mut report,
+                );
             }
 
             ReapAction::ReapAllOrphans { force } => {
@@ -265,11 +367,21 @@ impl AgentReaper {
                 collect_orphan_pids(&snapshot.roots, &mut orphan_pids);
 
                 let mut seen = HashSet::new();
+                let mut current_procs = live_procs;
+                let mut need_refresh = false;
                 for pid in orphan_pids {
                     if !seen.insert(pid) {
                         continue;
                     }
-                    if protected.contains(&pid) {
+                    if !dry_run && need_refresh {
+                        let fresh_list = inspector.list_processes()?;
+                        protected = compute_protected_set(inspector, &fresh_list);
+                        current_procs = fresh_list.into_iter().map(|p| (p.pid, p)).collect();
+                    }
+                    let is_critical = current_procs
+                        .get(&pid)
+                        .is_some_and(is_critical_session_process);
+                    if protected.contains(&pid) || is_critical {
                         report.skipped_protected_pids.push(pid);
                         continue;
                     }
@@ -278,17 +390,22 @@ impl AgentReaper {
                         continue;
                     }
 
-                    if !verify_snapshot_identity(
-                        pid,
+                    let Some(live_proc) = verify_process_identity(
                         node_map.get(&pid).copied(),
-                        live_procs.get(&pid),
-                    ) {
+                        current_procs.get(&pid),
+                    ) else {
                         report.failed.push((
                             pid,
                             "process exited or PID was reused before signal delivery".to_string(),
                         ));
                         continue;
+                    };
+                    if is_critical_session_process(live_proc) {
+                        report.skipped_protected_pids.push(pid);
+                        continue;
                     }
+                    let expected = (live_proc.name.clone(), live_proc.start_time_secs);
+                    need_refresh = true;
 
                     if force {
                         match signaler.terminate_tree(pid, true) {
@@ -302,10 +419,9 @@ impl AgentReaper {
                             Err(err) => report.failed.push((pid, err.to_string())),
                         }
                     } else {
-                        let expected_start = live_procs.get(&pid).map(|p| p.start_time_secs);
                         self.graceful_terminate_pid(
                             pid,
-                            expected_start,
+                            Some(expected),
                             inspector,
                             signaler,
                             &mut report,
@@ -321,11 +437,15 @@ impl AgentReaper {
     fn graceful_terminate_pid(
         &self,
         pid: u32,
-        expected_start_time: Option<u64>,
+        expected_identity: Option<(String, u64)>,
         inspector: &dyn ProcessInspector,
         signaler: &dyn ProcessSignaler,
         report: &mut ReapReport,
     ) {
+        let expected_ref = expected_identity
+            .as_ref()
+            .map(|(name, start)| (name.as_str(), *start));
+
         if let Err(err) = signaler.send_signal(pid, SignalKind::SigTerm) {
             report.failed.push((pid, err.to_string()));
             return;
@@ -338,14 +458,12 @@ impl AgentReaper {
 
         let deadline = Instant::now() + self.grace_period;
         let poll_step = Duration::from_millis(25);
-        let mut checked_zombie = false;
         while Instant::now() < deadline {
             if !inspector.is_process_alive(pid) {
                 report.reaped_pids.push(pid);
                 return;
             }
-            if !checked_zombie && let Ok(procs) = inspector.list_processes() {
-                checked_zombie = true;
+            if let Ok(procs) = inspector.list_processes() {
                 match procs.into_iter().find(|p| p.pid == pid) {
                     None => {
                         report.reaped_pids.push(pid);
@@ -355,8 +473,12 @@ impl AgentReaper {
                         report.reaped_pids.push(pid);
                         return;
                     }
-                    Some(p) if is_pid_reused(expected_start_time, p.start_time_secs) => {
+                    Some(p) if !matches_expected_identity(expected_ref, &p) => {
                         report.reaped_pids.push(pid);
+                        return;
+                    }
+                    Some(p) if is_critical_session_process(&p) => {
+                        report.skipped_protected_pids.push(pid);
                         return;
                     }
                     Some(_) => {}
@@ -372,23 +494,35 @@ impl AgentReaper {
         }
 
         // Re-verify process identity and zombie state right before escalating to SIGKILL
-        // so a recycled PID or newly-exited zombie is never killed/stalled.
-        if let Ok(procs) = inspector.list_processes() {
-            match procs.into_iter().find(|p| p.pid == pid) {
-                None => {
-                    report.reaped_pids.push(pid);
-                    return;
-                }
-                Some(p) if p.status == ProcessStatus::Zombie => {
-                    report.reaped_pids.push(pid);
-                    return;
-                }
-                Some(p) if is_pid_reused(expected_start_time, p.start_time_secs) => {
-                    report.reaped_pids.push(pid);
-                    return;
-                }
-                Some(_) => {}
+        // so a recycled PID or newly-exited zombie is never killed/stalled. Fail closed on error.
+        let procs = match inspector.list_processes() {
+            Ok(p) => p,
+            Err(err) => {
+                report.failed.push((
+                    pid,
+                    format!("failed to re-verify process identity before SIGKILL: {err}"),
+                ));
+                return;
             }
+        };
+        match procs.into_iter().find(|p| p.pid == pid) {
+            None => {
+                report.reaped_pids.push(pid);
+                return;
+            }
+            Some(p) if p.status == ProcessStatus::Zombie => {
+                report.reaped_pids.push(pid);
+                return;
+            }
+            Some(p) if !matches_expected_identity(expected_ref, &p) => {
+                report.reaped_pids.push(pid);
+                return;
+            }
+            Some(p) if is_critical_session_process(&p) => {
+                report.skipped_protected_pids.push(pid);
+                return;
+            }
+            Some(_) => {}
         }
 
         match signaler.send_signal(pid, SignalKind::SigKill) {
@@ -398,25 +532,43 @@ impl AgentReaper {
     }
 }
 
-fn verify_snapshot_identity(
-    pid: u32,
+fn compute_protected_set(inspector: &dyn ProcessInspector, procs: &[ProcessInfo]) -> HashSet<u32> {
+    let self_pid = inspector.current_pid();
+    let mut protected: HashSet<u32> = inspector.protected_ancestor_pids().into_iter().collect();
+    protected.extend(compute_protected_ancestors(self_pid, procs));
+    protected.insert(0);
+    protected.insert(1);
+    protected.insert(self_pid);
+    protected
+}
+
+fn verify_process_identity<'a>(
     node: Option<&AgentNode>,
-    live: Option<&ProcessInfo>,
-) -> bool {
-    let Some(live_proc) = live else {
-        // If list_processes failed or wasn't populated, let signaler handle ESRCH.
-        return node.is_none();
-    };
-    let _ = pid;
+    live: Option<&'a ProcessInfo>,
+) -> Option<&'a ProcessInfo> {
+    let live_proc = live?;
     if let Some(n) = node {
         if !n.name.is_empty() && !live_proc.name.eq_ignore_ascii_case(&n.name) {
-            return false;
+            return None;
+        }
+        if is_pid_reused(Some(n.start_time_secs), live_proc.start_time_secs) {
+            return None;
         }
         if n.ppid.is_some() && live_proc.ppid != n.ppid {
-            return false;
+            return None;
         }
     }
-    true
+    Some(live_proc)
+}
+
+fn matches_expected_identity(expected: Option<(&str, u64)>, live: &ProcessInfo) -> bool {
+    let Some((expected_name, expected_start)) = expected else {
+        return true;
+    };
+    if !expected_name.is_empty() && !live.name.eq_ignore_ascii_case(expected_name) {
+        return false;
+    }
+    !is_pid_reused(Some(expected_start), live.start_time_secs)
 }
 
 fn is_pid_reused(expected_start: Option<u64>, current_start: u64) -> bool {

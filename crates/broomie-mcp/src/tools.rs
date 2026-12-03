@@ -1103,6 +1103,7 @@ mod tests {
             cpu_percent: 1.0,
             memory_bytes: 1024,
             age_secs: 60,
+            start_time_secs: 1_700_000_000,
             children,
         }
     }

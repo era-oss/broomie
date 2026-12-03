@@ -379,7 +379,7 @@ async fn home_project_scanner_detects_kondo_polyglot_game_engines_and_caution_ve
         excludes: &[],
         whitelist_domains: &[],
         scan_home_projects: true,
-        include_recent_projects: true,
+        include_recent_projects: false,
         progress_tx: None,
     };
 
@@ -850,4 +850,240 @@ async fn unity_and_unreal_build_processes_protect_game_project_artifacts() {
 fn macos_skip_list_includes_llama_cpp_and_mlx() {
     assert!(should_skip_macos_library_cache("llama.cpp"));
     assert!(should_skip_macos_library_cache("mlx"));
+    for name in ["orca", "node", "bazel", "nix", "mamba", "micromamba"] {
+        assert!(
+            should_skip_macos_library_cache(name),
+            "MACOS_SKIPPED_CACHE_NAMES must include {name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn data03_and_bug04_symlink_sqlite_temp_macos_logs_and_rayon_rust_sweep() {
+    use broomie_cleaners::fs_util::{expand_glob_path, measure_path};
+    use broomie_cleaners::system::CommonSystemCleaner;
+    use broomie_cleaners::system::macos::{
+        collect_macos_candidates, should_skip_macos_library_log,
+    };
+    use broomie_cleaners::system::windows::collect_windows_candidates;
+    use broomie_cleaners::{
+        cargo_sweep_items_for_target_with_cancel, execute_sqlite_domain_prune,
+        execute_sqlite_vacuum, load_rules,
+    };
+    use rusqlite::Connection;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let paths = StandardPaths::for_home(root.to_path_buf());
+
+    // 1. Symlink safety in expand_glob_path, measure_path, load_rules, and HomeProjectScanner
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = root.join("outside_secret");
+        write_bytes(&outside.join("cache2/secret.bin"), b"secret");
+        let link_profile = root.join("profiles/sym_profile");
+        fs::create_dir_all(root.join("profiles")).unwrap();
+        symlink(&outside, &link_profile).unwrap();
+
+        let real_profile = root.join("profiles/real_profile");
+        write_bytes(&real_profile.join("cache2/ok.bin"), b"ok");
+
+        let matched = expand_glob_path(&root.join("profiles/*/cache2")).unwrap();
+        assert_eq!(matched, vec![real_profile.join("cache2")]);
+
+        let literal_through_sym = expand_glob_path(&link_profile.join("cache2")).unwrap();
+        assert!(
+            literal_through_sym.is_empty(),
+            "literal path through symlink must be rejected: {literal_through_sym:?}"
+        );
+
+        let sym_root = root.join("sym_measure_root");
+        symlink(&outside, &sym_root).unwrap();
+        assert_eq!(
+            measure_path(&sym_root, &CancellationToken::new()).unwrap(),
+            (0, 0)
+        );
+
+        // User rules skip symlinked TOML files
+        let user_rules = paths.broomie_user_rules_dir();
+        fs::create_dir_all(&user_rules).unwrap();
+        let outside_toml = root.join("outside_rule.toml");
+        write_bytes(
+            &outside_toml,
+            b"id = \"custom.symlink_rule\"\nname = \"Sym\"\ndescription = \"d\"\ncategory = \"App\"\nrisk = \"Safe\"\n",
+        );
+        symlink(&outside_toml, user_rules.join("sym.toml")).unwrap();
+        let rules = load_rules(&paths).unwrap();
+        assert!(!rules.iter().any(|r| r.id == "custom.symlink_rule"));
+    }
+
+    // 2. SQLite cleaners reject symlinks and fail closed on WAL/lock contention
+    let db_path = root.join("browser_history.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT); INSERT INTO urls (url) VALUES ('https://evil.test/a');",
+        )
+        .unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let db_sym = root.join("sym_history.sqlite");
+        std::os::unix::fs::symlink(&db_path, &db_sym).unwrap();
+        assert!(execute_sqlite_vacuum(&db_sym).is_err());
+        assert!(execute_sqlite_domain_prune(&db_sym, &["urls".to_string()], &[]).is_err());
+    }
+    {
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker
+            .execute_batch(
+                "BEGIN IMMEDIATE; INSERT INTO urls (url) VALUES ('https://locked.test/b');",
+            )
+            .unwrap();
+        let prune_res = execute_sqlite_domain_prune(&db_path, &["urls".to_string()], &[]);
+        assert!(
+            prune_res.is_err(),
+            "WAL/write lock contention must abort execute_sqlite_domain_prune before DELETE"
+        );
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        let count: i64 = blocker
+            .query_row("SELECT COUNT(*) FROM urls", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            count, 1,
+            "original row must remain intact after aborted prune"
+        );
+    }
+
+    // 3. Temp cleanup: <24h temp files are skipped; Windows does not duplicate %TEMP% in CommonSystemCleaner
+    write_bytes(&paths.temp_dir.join("fresh_item.tmp"), b"fresh");
+    let old_temp = paths.temp_dir.join("stale_item.tmp");
+    write_bytes(&old_temp, b"stale");
+    set_age_days(&old_temp, 2);
+
+    let linux_profile = fake_profile(OsKind::Linux(LinuxDistro::Arch));
+    let inspector = MockProcessBackend::new(Vec::new(), 1);
+    let linux_ctx = ScanContext {
+        profile: &linux_profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: false,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+    let common_items = CommonSystemCleaner
+        .scan(&linux_ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        !common_items
+            .iter()
+            .any(|i| i.path.ends_with("fresh_item.tmp"))
+    );
+    assert!(common_items.iter().any(|i| i.path == old_temp));
+
+    let win_profile = fake_profile(OsKind::Windows {
+        build: "26100".to_string(),
+    });
+    let win_ctx = ScanContext {
+        profile: &win_profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: false,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+    let win_common = CommonSystemCleaner
+        .scan(&win_ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        !win_common.iter().any(|i| i.path == old_temp),
+        "CommonSystemCleaner must not scan %TEMP% on Windows"
+    );
+    let win_cands = collect_windows_candidates(&win_profile, &paths);
+    assert!(
+        !win_cands
+            .iter()
+            .any(|c| c.id_suffix == "temp:fresh_item.tmp")
+    );
+    assert!(
+        win_cands
+            .iter()
+            .any(|c| c.id_suffix == "temp:stale_item.tmp")
+    );
+
+    // 4. macOS Logs skip list and brew gating
+    assert!(should_skip_macos_library_log("JetBrains"));
+    assert!(should_skip_macos_library_log("OneDrive"));
+    assert!(should_skip_macos_library_log("Zed"));
+    assert!(should_skip_macos_library_log("VMware Fusion"));
+    write_bytes(&root.join("Library/Logs/JetBrains/idea.log"), b"log");
+    write_bytes(&root.join("Library/Logs/OneDrive/od.log"), b"log");
+    write_bytes(&root.join("Library/Logs/Zed/zed.log"), b"log");
+    write_bytes(&root.join("Library/Logs/VMware/vm.log"), b"log");
+    write_bytes(&root.join("Library/Logs/NormalApp/app.log"), b"log");
+    write_bytes(&root.join("Library/Caches/Homebrew/pkg.tar.gz"), b"brew");
+
+    let mut mac_no_brew = fake_profile(OsKind::MacOs {
+        version: "15.2".to_string(),
+    });
+    mac_no_brew.package_managers.clear();
+    let mac_cands = collect_macos_candidates(&mac_no_brew, &paths);
+    assert!(!mac_cands.iter().any(|c| c.id_suffix == "brew"));
+    assert!(!mac_cands.iter().any(|c| c.id_suffix == "log:JetBrains"));
+    assert!(!mac_cands.iter().any(|c| c.id_suffix == "log:OneDrive"));
+    assert!(!mac_cands.iter().any(|c| c.id_suffix == "log:Zed"));
+    assert!(!mac_cands.iter().any(|c| c.id_suffix == "log:VMware"));
+    assert!(mac_cands.iter().any(|c| c.id_suffix == "log:NormalApp"));
+
+    // 5. BUG-04: Rust sweep cancellation, non-overlapping target/ when selected_by_default=true,
+    //    and multi-project parallel Rayon scan without jwalk deadlock.
+    let multi_root = root.join("rayon_rust_ws");
+    for idx in 0..24 {
+        let proj = multi_root.join(format!("crate_{idx:02}"));
+        write_bytes(&proj.join("Cargo.toml"), b"[package]\nname=\"c\"\n");
+        let old_dep = proj.join("target/debug/deps/libold.rlib");
+        write_bytes(&old_dep, b"old");
+        set_old_dir_tree(&proj);
+        set_age_days(&old_dep, 45);
+        set_age_days(&proj.join("Cargo.toml"), 45);
+    }
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        cargo_sweep_items_for_target_with_cancel(&multi_root.join("crate_00"), 30, &cancelled),
+        Err(broomie_cleaners::CleanerError::Cancelled)
+    ));
+
+    let scan_ctx = ScanContext {
+        profile: &linux_profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: true,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+    let parallel_items = HomeProjectScanner::with_root(&multi_root)
+        .scan(&scan_ctx, &CancellationToken::new())
+        .await
+        .expect("parallel HomeProjectScanner must not deadlock in Rayon");
+    assert_eq!(parallel_items.len(), 24);
+    assert!(
+        parallel_items
+            .iter()
+            .all(|i| i.cleaner_id == "dev.projects" && i.selected_by_default),
+        "stale target/ selected for full deletion must not emit overlapping dev.rust.sweep items"
+    );
 }

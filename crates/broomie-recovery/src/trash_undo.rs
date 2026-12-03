@@ -3,10 +3,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
+use tempfile::Builder;
 
 use crate::model::{
     AuditDeletionRef, AuditUndoSession, ConflictPolicy, RecoveryError, RecoveryExportItemResult,
@@ -959,12 +960,37 @@ fn restore_single_trash_item(
     dry_run: bool,
     forbidden_prefixes: &[PathBuf],
 ) -> Result<RecoveryExportItemResult, RecoveryError> {
-    if !item.trash_path.exists() {
-        return Err(RecoveryError::NotFound(format!(
-            "trashed payload missing: {}",
-            item.trash_path.display()
-        )));
-    }
+    restore_single_trash_item_with_space(
+        item,
+        custom_dest,
+        conflict_policy,
+        dry_run,
+        forbidden_prefixes,
+        available_space_bytes,
+    )
+}
+
+fn restore_single_trash_item_with_space<F>(
+    item: &TrashItem,
+    custom_dest: Option<&Path>,
+    conflict_policy: ConflictPolicy,
+    dry_run: bool,
+    forbidden_prefixes: &[PathBuf],
+    space_probe: F,
+) -> Result<RecoveryExportItemResult, RecoveryError>
+where
+    F: FnOnce(&Path) -> Result<u64, RecoveryError>,
+{
+    let meta = fs::symlink_metadata(&item.trash_path).map_err(|err| {
+        if err.kind() == ErrorKind::NotFound {
+            RecoveryError::NotFound(format!(
+                "trashed payload missing: {}",
+                item.trash_path.display()
+            ))
+        } else {
+            RecoveryError::Io(err)
+        }
+    })?;
 
     let raw_target = if let Some(dir) = custom_dest {
         dir.join(portable_name(&item.name))
@@ -1003,21 +1029,6 @@ fn restore_single_trash_item(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| portable_name(&item.name));
 
-    let final_target = resolve_target_path(target_parent, &base_name, conflict_policy)?;
-    let Some(final_target) = final_target else {
-        return Ok(RecoveryExportItemResult {
-            candidate_id: None,
-            label: item.name.clone(),
-            source_desc: item.trash_path.display().to_string(),
-            destination: Some(target),
-            bytes_written: 0,
-            skipped: true,
-            dry_run,
-            error: None,
-        });
-    };
-
-    let meta = fs::symlink_metadata(&item.trash_path)?;
     let bytes_est = if meta.is_dir() {
         item.size_bytes
             .max(dir_size_bounded(&item.trash_path, 4096))
@@ -1026,6 +1037,19 @@ fn restore_single_trash_item(
     };
 
     if dry_run {
+        let final_target = resolve_target_path(target_parent, &base_name, conflict_policy)?;
+        let Some(final_target) = final_target else {
+            return Ok(RecoveryExportItemResult {
+                candidate_id: None,
+                label: item.name.clone(),
+                source_desc: item.trash_path.display().to_string(),
+                destination: Some(target),
+                bytes_written: 0,
+                skipped: true,
+                dry_run: true,
+                error: None,
+            });
+        };
         return Ok(RecoveryExportItemResult {
             candidate_id: None,
             label: item.name.clone(),
@@ -1039,7 +1063,24 @@ fn restore_single_trash_item(
     }
 
     fs::create_dir_all(target_parent)?;
-    if let Ok(avail) = available_space_bytes(target_parent)
+
+    // Attempt same-filesystem atomic no-clobber move BEFORE checking free space so zero-space
+    // same-FS restores succeed even on low-free-space drives.
+    if let Some(outcome) = try_move_same_fs_noclobber(
+        &item.trash_path,
+        target_parent,
+        &base_name,
+        meta.is_dir(),
+        conflict_policy,
+    )? {
+        return finish_restore_outcome(item, outcome, bytes_est, true);
+    }
+
+    if matches!(conflict_policy, ConflictPolicy::Skip) && path_exists_nofollow(&target) {
+        return finish_restore_outcome(item, MoveOutcome::Skipped(target), bytes_est, false);
+    }
+
+    if let Ok(avail) = space_probe(target_parent)
         && avail < bytes_est
     {
         return Err(RecoveryError::InsufficientSpace {
@@ -1048,30 +1089,78 @@ fn restore_single_trash_item(
         });
     }
 
-    let restored_path = if meta.is_dir() {
-        move_dir_noclobber(&item.trash_path, &final_target, conflict_policy)?
+    let (outcome, payload_fully_moved) = if meta.is_dir() {
+        move_dir_cross_fs_noclobber(&item.trash_path, target_parent, &base_name, conflict_policy)?
     } else {
-        move_file_noclobber(&item.trash_path, target_parent, &base_name, conflict_policy)?
+        let outcome = move_file_cross_fs_noclobber(
+            &item.trash_path,
+            target_parent,
+            &base_name,
+            conflict_policy,
+        )?;
+        let moved = matches!(outcome, MoveOutcome::Moved(_));
+        (outcome, moved)
     };
 
-    // Clean up corresponding metadata file (`.trashinfo` or `$I`) only after payload succeeds.
-    if let Some(meta_path) = &item.metadata_path
-        && meta_path.exists()
-        && let Err(err) = fs::remove_file(meta_path)
-    {
-        tracing::debug!(path = %meta_path.display(), error = %err, "failed to remove trash metadata");
-    }
+    finish_restore_outcome(item, outcome, bytes_est, payload_fully_moved)
+}
 
-    Ok(RecoveryExportItemResult {
-        candidate_id: None,
-        label: item.name.clone(),
-        source_desc: item.trash_path.display().to_string(),
-        destination: Some(restored_path),
-        bytes_written: bytes_est,
-        skipped: false,
-        dry_run: false,
-        error: None,
-    })
+fn finish_restore_outcome(
+    item: &TrashItem,
+    outcome: MoveOutcome,
+    bytes_est: u64,
+    payload_fully_moved: bool,
+) -> Result<RecoveryExportItemResult, RecoveryError> {
+    match outcome {
+        MoveOutcome::Skipped(existing_path) => Ok(RecoveryExportItemResult {
+            candidate_id: None,
+            label: item.name.clone(),
+            source_desc: item.trash_path.display().to_string(),
+            destination: Some(existing_path),
+            bytes_written: 0,
+            skipped: true,
+            dry_run: false,
+            error: None,
+        }),
+        MoveOutcome::Moved(restored_path) => {
+            // Clean up corresponding metadata file (`.trashinfo` or `$I`) only if the trashed
+            // payload was completely moved out of trash.
+            if payload_fully_moved
+                && !path_exists_nofollow(&item.trash_path)
+                && let Some(meta_path) = &item.metadata_path
+                && meta_path.exists()
+                && let Err(err) = fs::remove_file(meta_path)
+            {
+                tracing::debug!(path = %meta_path.display(), error = %err, "failed to remove trash metadata");
+            }
+            Ok(RecoveryExportItemResult {
+                candidate_id: None,
+                label: item.name.clone(),
+                source_desc: item.trash_path.display().to_string(),
+                destination: Some(restored_path),
+                bytes_written: bytes_est,
+                skipped: false,
+                dry_run: false,
+                error: None,
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MoveOutcome {
+    Moved(PathBuf),
+    Skipped(PathBuf),
+}
+
+enum SameFsAttempt {
+    Moved,
+    TargetExists,
+    FallbackCrossOrCopy,
+}
+
+fn path_exists_nofollow(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
 }
 
 fn resolve_target_path(
@@ -1080,7 +1169,7 @@ fn resolve_target_path(
     policy: ConflictPolicy,
 ) -> Result<Option<PathBuf>, RecoveryError> {
     let candidate = parent.join(base_name);
-    if !candidate.exists() {
+    if !path_exists_nofollow(&candidate) {
         return Ok(Some(candidate));
     }
     match policy {
@@ -1088,15 +1177,130 @@ fn resolve_target_path(
         ConflictPolicy::Rename => {
             for attempt in 1..=10_000u32 {
                 let alt = parent.join(numbered_filename(base_name, attempt));
-                if !alt.exists() {
+                if !path_exists_nofollow(&alt) {
                     return Ok(Some(alt));
                 }
             }
             Err(RecoveryError::Io(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
+                ErrorKind::AlreadyExists,
                 format!("too many existing files named {base_name}"),
             )))
         }
+    }
+}
+
+fn try_move_same_fs_noclobber(
+    src: &Path,
+    dest_dir: &Path,
+    base_name: &str,
+    is_dir: bool,
+    policy: ConflictPolicy,
+) -> Result<Option<MoveOutcome>, RecoveryError> {
+    for attempt in 0..=10_000u32 {
+        let candidate = dest_dir.join(numbered_filename(base_name, attempt));
+        match try_atomic_same_fs_single(src, dest_dir, &candidate, is_dir)? {
+            SameFsAttempt::Moved => return Ok(Some(MoveOutcome::Moved(candidate))),
+            SameFsAttempt::TargetExists => match policy {
+                ConflictPolicy::Skip => return Ok(Some(MoveOutcome::Skipped(candidate))),
+                ConflictPolicy::Rename => continue,
+            },
+            SameFsAttempt::FallbackCrossOrCopy => return Ok(None),
+        }
+    }
+
+    Err(RecoveryError::Io(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        format!("too many existing files named {base_name}"),
+    )))
+}
+
+fn try_atomic_same_fs_single(
+    src: &Path,
+    dest_dir: &Path,
+    candidate: &Path,
+    is_dir: bool,
+) -> Result<SameFsAttempt, RecoveryError> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let _ = dest_dir;
+        match nix::fcntl::renameat2(
+            nix::fcntl::AT_FDCWD,
+            src,
+            nix::fcntl::AT_FDCWD,
+            candidate,
+            nix::fcntl::RenameFlags::RENAME_NOREPLACE,
+        ) {
+            Ok(()) => Ok(SameFsAttempt::Moved),
+            Err(nix::errno::Errno::EEXIST) => Ok(SameFsAttempt::TargetExists),
+            Err(nix::errno::Errno::EXDEV) => Ok(SameFsAttempt::FallbackCrossOrCopy),
+            Err(
+                nix::errno::Errno::ENOSYS
+                | nix::errno::Errno::EINVAL
+                | nix::errno::Errno::EOPNOTSUPP,
+            ) => {
+                if !is_dir {
+                    hard_link_then_unlink(src, candidate)
+                } else {
+                    Ok(SameFsAttempt::FallbackCrossOrCopy)
+                }
+            }
+            Err(err) => Err(RecoveryError::Io(std::io::Error::from_raw_os_error(
+                err as i32,
+            ))),
+        }
+    }
+
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        if !is_dir {
+            hard_link_then_unlink(src, candidate)
+        } else if same_filesystem_dev(src, dest_dir) {
+            if path_exists_nofollow(candidate) {
+                return Ok(SameFsAttempt::TargetExists);
+            }
+            match fs::rename(src, candidate) {
+                Ok(()) => Ok(SameFsAttempt::Moved),
+                Err(_) if path_exists_nofollow(candidate) => Ok(SameFsAttempt::TargetExists),
+                Err(_) => Ok(SameFsAttempt::FallbackCrossOrCopy),
+            }
+        } else {
+            let _ = candidate;
+            Ok(SameFsAttempt::FallbackCrossOrCopy)
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn same_filesystem_dev(src: &Path, dest_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(sm), Ok(dm)) = (fs::symlink_metadata(src), fs::metadata(dest_dir)) {
+            return sm.dev() != 0 && sm.dev() == dm.dev();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src, dest_dir);
+        false
+    }
+}
+
+fn hard_link_then_unlink(src: &Path, candidate: &Path) -> Result<SameFsAttempt, RecoveryError> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Ok(SameFsAttempt::FallbackCrossOrCopy);
+    }
+
+    match fs::hard_link(src, candidate) {
+        Ok(()) => {
+            fs::remove_file(src)?;
+            Ok(SameFsAttempt::Moved)
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(SameFsAttempt::TargetExists),
+        Err(err) if err.kind() == ErrorKind::NotFound => Err(RecoveryError::Io(err)),
+        Err(_) => Ok(SameFsAttempt::FallbackCrossOrCopy),
     }
 }
 
@@ -1105,72 +1309,213 @@ fn move_file_noclobber(
     dest_dir: &Path,
     base_name: &str,
     policy: ConflictPolicy,
-) -> Result<PathBuf, RecoveryError> {
-    if let Some(target) = resolve_target_path(dest_dir, base_name, policy)?
-        && fs::rename(src, &target).is_ok()
-    {
-        return Ok(target);
+) -> Result<MoveOutcome, RecoveryError> {
+    if let Some(outcome) = try_move_same_fs_noclobber(src, dest_dir, base_name, false, policy)? {
+        return Ok(outcome);
+    }
+    move_file_cross_fs_noclobber(src, dest_dir, base_name, policy)
+}
+
+fn move_file_cross_fs_noclobber(
+    src: &Path,
+    dest_dir: &Path,
+    base_name: &str,
+    policy: ConflictPolicy,
+) -> Result<MoveOutcome, RecoveryError> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return move_symlink_noclobber(src, dest_dir, base_name, policy);
     }
 
-    // Cross-filesystem fallback: atomic no-clobber copy + verify + unlink source.
-    let copied = write_atomic_noclobber(dest_dir, base_name, |out_file| {
-        let mut in_file = fs::File::open(src)?;
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = in_file.read(&mut buf)?;
-            if n == 0 {
-                break;
+    match policy {
+        ConflictPolicy::Skip => {
+            let safe_name = portable_name(base_name);
+            let candidate = dest_dir.join(&safe_name);
+            if path_exists_nofollow(&candidate) {
+                return Ok(MoveOutcome::Skipped(candidate));
             }
-            out_file.write_all(&buf[..n])?;
+            fs::create_dir_all(dest_dir)?;
+            let mut builder = Builder::new();
+            builder.prefix(".broomie-rec-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            let mut tmp = builder.tempfile_in(dest_dir)?;
+            {
+                let mut in_file = fs::File::open(src)?;
+                std::io::copy(&mut in_file, tmp.as_file_mut())?;
+                tmp.as_file().sync_all()?;
+            }
+            match tmp.persist_noclobber(&candidate) {
+                Ok(_file) => {
+                    fs::remove_file(src)?;
+                    Ok(MoveOutcome::Moved(candidate))
+                }
+                Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
+                    Ok(MoveOutcome::Skipped(candidate))
+                }
+                Err(err) => Err(RecoveryError::Io(err.error)),
+            }
         }
-        Ok(())
-    })?;
-    fs::remove_file(src)?;
-    Ok(copied)
+        ConflictPolicy::Rename => {
+            let copied = write_atomic_noclobber(dest_dir, base_name, |out_file| {
+                let mut in_file = fs::File::open(src)?;
+                std::io::copy(&mut in_file, out_file)?;
+                Ok(())
+            })?;
+            fs::remove_file(src)?;
+            Ok(MoveOutcome::Moved(copied))
+        }
+    }
+}
+
+fn move_symlink_noclobber(
+    src: &Path,
+    dest_dir: &Path,
+    base_name: &str,
+    policy: ConflictPolicy,
+) -> Result<MoveOutcome, RecoveryError> {
+    let link_target = fs::read_link(src)?;
+    fs::create_dir_all(dest_dir)?;
+
+    for attempt in 0..=10_000u32 {
+        let candidate = dest_dir.join(numbered_filename(base_name, attempt));
+        match create_symlink_noclobber(src, &link_target, &candidate) {
+            Ok(()) => {
+                fs::remove_file(src)?;
+                return Ok(MoveOutcome::Moved(candidate));
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => match policy {
+                ConflictPolicy::Skip => return Ok(MoveOutcome::Skipped(candidate)),
+                ConflictPolicy::Rename => continue,
+            },
+            Err(err) => return Err(RecoveryError::Io(err)),
+        }
+    }
+
+    Err(RecoveryError::Io(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        format!("too many existing symlinks named {base_name}"),
+    )))
+}
+
+fn create_symlink_noclobber(
+    src: &Path,
+    link_target: &Path,
+    candidate: &Path,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = src;
+        std::os::unix::fs::symlink(link_target, candidate)
+    }
+    #[cfg(windows)]
+    {
+        if fs::metadata(src).is_ok_and(|m| m.is_dir()) {
+            std::os::windows::fs::symlink_dir(link_target, candidate)
+        } else {
+            std::os::windows::fs::symlink_file(link_target, candidate)
+        }
+    }
 }
 
 fn move_dir_noclobber(
     src: &Path,
-    target: &Path,
+    dest_dir: &Path,
+    base_name: &str,
     policy: ConflictPolicy,
-) -> Result<PathBuf, RecoveryError> {
-    if !target.exists() && fs::rename(src, target).is_ok() {
-        return Ok(target.to_path_buf());
+) -> Result<(MoveOutcome, bool), RecoveryError> {
+    if let Some(outcome) = try_move_same_fs_noclobber(src, dest_dir, base_name, true, policy)? {
+        let moved = matches!(outcome, MoveOutcome::Moved(_));
+        return Ok((outcome, moved));
     }
-    // Cross-filesystem directory copy + unlink.
-    copy_dir_recursive(src, target, policy)?;
-    fs::remove_dir_all(src)?;
-    Ok(target.to_path_buf())
+    move_dir_cross_fs_noclobber(src, dest_dir, base_name, policy)
 }
 
-fn copy_dir_recursive(
+fn move_dir_cross_fs_noclobber(
+    src: &Path,
+    dest_dir: &Path,
+    base_name: &str,
+    policy: ConflictPolicy,
+) -> Result<(MoveOutcome, bool), RecoveryError> {
+    fs::create_dir_all(dest_dir)?;
+
+    let mut target_dir: Option<PathBuf> = None;
+    for attempt in 0..=10_000u32 {
+        let candidate = dest_dir.join(numbered_filename(base_name, attempt));
+        if path_exists_nofollow(&candidate) {
+            match policy {
+                ConflictPolicy::Skip => return Ok((MoveOutcome::Skipped(candidate), false)),
+                ConflictPolicy::Rename => continue,
+            }
+        }
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                target_dir = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => match policy {
+                ConflictPolicy::Skip => return Ok((MoveOutcome::Skipped(candidate), false)),
+                ConflictPolicy::Rename => continue,
+            },
+            Err(err) => return Err(RecoveryError::Io(err)),
+        }
+    }
+
+    let Some(final_target) = target_dir else {
+        return Err(RecoveryError::Io(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!("too many existing directories named {base_name}"),
+        )));
+    };
+
+    let all_moved = move_dir_contents_noclobber(src, &final_target, policy)?;
+    let removed_src = if all_moved {
+        fs::remove_dir(src).is_ok()
+    } else {
+        false
+    };
+    Ok((MoveOutcome::Moved(final_target), removed_src))
+}
+
+fn move_dir_contents_noclobber(
     src: &Path,
     dest: &Path,
     policy: ConflictPolicy,
-) -> Result<(), RecoveryError> {
-    fs::create_dir_all(dest)?;
+) -> Result<bool, RecoveryError> {
+    let mut all_moved = true;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
         let name = portable_name(&entry.file_name().to_string_lossy());
-        if meta.is_dir() {
-            copy_dir_recursive(&path, &dest.join(name), policy)?;
-        } else if meta.is_file() {
-            if matches!(policy, ConflictPolicy::Skip) && dest.join(&name).exists() {
-                continue;
+        if meta.file_type().is_symlink() {
+            match move_symlink_noclobber(&path, dest, &name, policy) {
+                Ok(MoveOutcome::Moved(_)) => {}
+                Ok(MoveOutcome::Skipped(_)) | Err(_) => {
+                    // Never discard an unmoved symlink from `src`.
+                    all_moved = false;
+                }
             }
-            write_atomic_noclobber(dest, &name, |out| {
-                let mut f = fs::File::open(&path)?;
-                std::io::copy(&mut f, out)?;
-                Ok(())
-            })?;
+        } else if meta.is_dir() {
+            let (outcome, sub_removed) = move_dir_noclobber(&path, dest, &name, policy)?;
+            if !matches!(outcome, MoveOutcome::Moved(_)) || !sub_removed {
+                all_moved = false;
+            }
+        } else if meta.is_file() {
+            match move_file_noclobber(&path, dest, &name, policy)? {
+                MoveOutcome::Moved(_) => {}
+                MoveOutcome::Skipped(_) => {
+                    all_moved = false;
+                }
+            }
+        } else {
+            all_moved = false;
         }
     }
-    Ok(())
+    Ok(all_moved)
 }
 
 fn dir_size_bounded(dir: &Path, max_entries: usize) -> u64 {
@@ -1221,4 +1566,127 @@ fn read_arr8(bytes: &[u8], off: usize) -> Result<[u8; 8], RecoveryError> {
     Ok([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn same_fs_atomic_restore_succeeds_with_zero_available_space() -> TestResult {
+        let tmp = TempDir::new()?;
+        let trash_dir = tmp.path().join("Trash");
+        let files_dir = trash_dir.join("files");
+        let info_dir = trash_dir.join("info");
+        fs::create_dir_all(&files_dir)?;
+        fs::create_dir_all(&info_dir)?;
+
+        let dest_dir = tmp.path().join("dest");
+        fs::create_dir_all(&dest_dir)?;
+
+        let payload_path = files_dir.join("big.bin");
+        fs::write(&payload_path, vec![0xAB; 8192])?;
+        let meta_path = info_dir.join("big.bin.trashinfo");
+        fs::write(&meta_path, "[Trash Info]\nPath=/tmp/big.bin\n")?;
+
+        let item = TrashItem {
+            id: "test:big".to_string(),
+            name: "big.bin".to_string(),
+            trash_path: payload_path.clone(),
+            metadata_path: Some(meta_path.clone()),
+            original_path: Some(dest_dir.join("big.bin")),
+            deleted_at: None,
+            size_bytes: 8192,
+            is_dir: false,
+            source_trash_dir: trash_dir,
+        };
+
+        let res = restore_single_trash_item_with_space(
+            &item,
+            Some(&dest_dir),
+            ConflictPolicy::Rename,
+            false,
+            &[],
+            |_| Ok(0),
+        )?;
+        assert!(!res.skipped);
+        assert_eq!(res.destination, Some(dest_dir.join("big.bin")));
+        assert_eq!(fs::read(dest_dir.join("big.bin"))?.len(), 8192);
+        assert!(!path_exists_nofollow(&payload_path));
+        assert!(!meta_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn cross_fs_file_skip_does_not_clobber_or_delete_source() -> TestResult {
+        let tmp = TempDir::new()?;
+        let src_dir = tmp.path().join("src");
+        let dest_dir = tmp.path().join("dest");
+        fs::create_dir_all(&src_dir)?;
+        fs::create_dir_all(&dest_dir)?;
+
+        let src_file = src_dir.join("doc.txt");
+        fs::write(&src_file, b"from-trash")?;
+        let existing = dest_dir.join("doc.txt");
+        fs::write(&existing, b"keep-existing")?;
+
+        let outcome =
+            move_file_cross_fs_noclobber(&src_file, &dest_dir, "doc.txt", ConflictPolicy::Skip)?;
+        assert_eq!(outcome, MoveOutcome::Skipped(existing.clone()));
+        assert_eq!(fs::read(&existing)?, b"keep-existing");
+        assert_eq!(fs::read(&src_file)?, b"from-trash");
+        assert!(!dest_dir.join("doc (1).txt").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_fs_dir_preserves_symlinks_and_unmoved_skip_entries() -> TestResult {
+        let tmp = TempDir::new()?;
+        let src_parent = tmp.path().join("trash_files");
+        let dest_parent = tmp.path().join("restore_dest");
+        fs::create_dir_all(&src_parent)?;
+        fs::create_dir_all(&dest_parent)?;
+
+        // Case 1: Directory containing regular file + dangling symlink moves both cleanly.
+        let src_dir = src_parent.join("proj");
+        fs::create_dir_all(&src_dir)?;
+        fs::write(src_dir.join("readme.txt"), b"hello")?;
+        std::os::unix::fs::symlink("/nonexistent/target", src_dir.join("dangling"))?;
+
+        let (outcome, fully_removed) =
+            move_dir_cross_fs_noclobber(&src_dir, &dest_parent, "proj", ConflictPolicy::Rename)?;
+        assert_eq!(outcome, MoveOutcome::Moved(dest_parent.join("proj")));
+        assert!(fully_removed);
+        assert!(!src_dir.exists());
+        assert_eq!(fs::read(dest_parent.join("proj/readme.txt"))?, b"hello");
+        assert_eq!(
+            fs::read_link(dest_parent.join("proj/dangling"))?,
+            PathBuf::from("/nonexistent/target")
+        );
+
+        // Case 2: Two files whose portable_name collides under ConflictPolicy::Skip must NOT
+        // trigger `remove_dir_all` and destroy the unmoved child in `src`.
+        let collide_dir = src_parent.join("collide");
+        fs::create_dir_all(&collide_dir)?;
+        fs::write(collide_dir.join("a:b.txt"), b"one")?;
+        fs::write(collide_dir.join("a?b.txt"), b"two")?;
+
+        let (outcome2, fully_removed2) = move_dir_cross_fs_noclobber(
+            &collide_dir,
+            &dest_parent,
+            "collide",
+            ConflictPolicy::Skip,
+        )?;
+        assert_eq!(outcome2, MoveOutcome::Moved(dest_parent.join("collide")));
+        assert!(!fully_removed2);
+        assert!(collide_dir.is_dir());
+        assert_eq!(fs::read_dir(&collide_dir)?.count(), 1);
+        assert_eq!(fs::read_dir(dest_parent.join("collide"))?.count(), 1);
+
+        Ok(())
+    }
 }

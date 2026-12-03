@@ -862,8 +862,12 @@ async fn restore_trash_items_and_safety_guard_reject_protected_target_paths() ->
     )?;
 
     let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    #[cfg(unix)]
+    let os_protected_target = Path::new("/etc/broomie_restore_test");
+    #[cfg(windows)]
+    let os_protected_target = Path::new(r"C:\Windows\System32\broomie_restore_test");
     assert!(matches!(
-        guard.validate_recovery_target(Path::new("/etc/broomie_restore_test")),
+        guard.validate_recovery_target(os_protected_target),
         Err(SafetyError::ProtectedPath { .. })
     ));
     assert!(matches!(
@@ -894,11 +898,15 @@ async fn restore_trash_items_and_safety_guard_reject_protected_target_paths() ->
     }
 
     // RestoreTrashItems via CoreCommand must reject protected dest_dir with SafetyViolation.
+    #[cfg(unix)]
+    let os_protected_restore_dir = PathBuf::from("/etc/broomie_protected_restore");
+    #[cfg(windows)]
+    let os_protected_restore_dir = PathBuf::from(r"C:\Windows\System32\broomie_protected_restore");
     let res = dispatch(
         &backend,
         CoreCommand::RestoreTrashItems {
             item_ids: vec!["nonexistent-id".to_string()],
-            dest_dir: Some(PathBuf::from("/etc/broomie_protected_restore")),
+            dest_dir: Some(os_protected_restore_dir),
             conflict_policy: ConflictPolicy::Rename,
             dry_run: false,
         },

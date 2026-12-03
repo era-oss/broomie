@@ -7,12 +7,12 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use broomie_platform::{OsKind, PlatformProfile, StandardPaths, SupportStatus};
 use chrono::{DateTime, Utc};
-use jwalk::WalkDir;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    emit_progress, is_excluded, is_protected_cleaner_target, make_item_id, run_blocking_scan,
+    emit_progress, is_excluded, is_protected_cleaner_target, is_real_dir, make_item_id,
+    run_blocking_scan, serial_walk_dir,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -294,14 +294,13 @@ impl CleanerModule for InstallerCleaner {
                 if cancel_bg.is_cancelled() {
                     return Err(CleanerError::Cancelled);
                 }
-                if is_excluded(&scan_dir, &excludes) {
+                if !is_real_dir(&scan_dir) || is_excluded(&scan_dir, &excludes) {
                     continue;
                 }
 
-                for entry in WalkDir::new(&scan_dir)
+                for entry in serial_walk_dir(&scan_dir)
                     .min_depth(1)
                     .max_depth(2)
-                    .follow_links(false)
                     .skip_hidden(true)
                     .into_iter()
                     .flatten()

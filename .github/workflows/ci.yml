@@ -56,6 +56,9 @@ jobs:
       - name: Clippy (all targets)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Clippy headless GUI (--no-default-features)
+        run: cargo clippy -p broomie-gui --no-default-features --all-targets -- -D warnings
+
       - name: Run tests
         run: cargo test --workspace --locked
 

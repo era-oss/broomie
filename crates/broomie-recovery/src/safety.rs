@@ -3,7 +3,7 @@
 //! Includes `portable_name` sanitization adapted from `sudo-py-dev/reclaim` (MIT).
 
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -247,15 +247,28 @@ pub fn validate_safe_restore_target(
         if let Ok(meta) = std::fs::symlink_metadata(cursor) {
             if meta.file_type().is_symlink() {
                 // Verify where this symlink resolves so symlinked system dirs cannot be abused.
-                let canon_link =
-                    std::fs::canonicalize(cursor).map_err(|e| RecoveryError::UnsafeTargetPath {
-                        path: normalized.clone(),
-                        reason: format!("unresolvable symlink in target path: {e}"),
-                    })?;
-                check_against_forbidden(&canon_link, &resolved_forbidden)?;
+                match std::fs::canonicalize(cursor) {
+                    Ok(canon_link) => {
+                        check_against_forbidden(&canon_link, &resolved_forbidden)?;
+                        existing_ancestor = Some(cursor.to_path_buf());
+                        break;
+                    }
+                    Err(e) => {
+                        // Reject unresolvable intermediate symlinks; at the exact leaf, fall back
+                        // to validating its parent directory so no-clobber Skip/Rename can handle
+                        // an existing dangling symlink safely.
+                        if !tail_segments.is_empty() {
+                            return Err(RecoveryError::UnsafeTargetPath {
+                                path: normalized.clone(),
+                                reason: format!("unresolvable symlink in target path: {e}"),
+                            });
+                        }
+                    }
+                }
+            } else {
+                existing_ancestor = Some(cursor.to_path_buf());
+                break;
             }
-            existing_ancestor = Some(cursor.to_path_buf());
-            break;
         }
 
         match (cursor.file_name(), cursor.parent()) {
@@ -484,6 +497,7 @@ fn find_existing_ancestor(path: &Path) -> Option<PathBuf> {
 fn sync_dir_best_effort(dir: &Path) {
     #[cfg(unix)]
     {
+        use std::fs::OpenOptions;
         if let Ok(f) = OpenOptions::new().read(true).open(dir)
             && let Err(err) = f.sync_all()
         {

@@ -988,9 +988,13 @@ async fn upgraded_dev_and_system_cleaners_emit_expected_methods() {
         CleanMethod::CliCommand {
             program: "find".to_string(),
             args: vec![
+                "-P".to_string(),
                 mac_tmp.path().join(".Trash").to_string_lossy().into_owned(),
                 "-mindepth".to_string(),
                 "1".to_string(),
+                "!".to_string(),
+                "-name".to_string(),
+                ".localized".to_string(),
                 "-delete".to_string(),
             ],
         }

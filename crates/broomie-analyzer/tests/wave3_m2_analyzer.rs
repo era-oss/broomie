@@ -5,10 +5,11 @@ use std::time::{Duration, SystemTime};
 
 use broomie_analyzer::{
     AppSource, InstalledApp, OutdatedPackage, OutdatedReport, RemnantConfidence, RemnantKind,
-    WindowsEntryKind, WindowsUninstallEntry, collect_outdated_packages, find_orphaned_app_data,
-    find_orphaned_windows_entries, is_personal_user_data_remnant, parse_brew_outdated_json,
-    parse_flatpak_updates, parse_info_plist_strings_name, parse_mise_outdated_json,
-    parse_pacman_qu, parse_windows_uninstall_entries, parse_winget_upgrade,
+    WindowsEntryKind, WindowsUninstallEntry, collect_outdated_packages, find_app_remnants,
+    find_orphaned_app_data, find_orphaned_windows_entries, is_personal_user_data_remnant,
+    list_installed_apps, parse_brew_outdated_json, parse_flatpak_updates,
+    parse_info_plist_strings_name, parse_mise_outdated_json, parse_pacman_qu,
+    parse_windows_uninstall_entries, parse_winget_upgrade,
 };
 use broomie_platform::{LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths};
 use tempfile::tempdir;
@@ -631,4 +632,114 @@ fn collect_outdated_packages_honors_cancellation_and_serializes_report() {
         panic!("deserialize OutdatedReport failed");
     };
     assert_eq!(decoded, sample);
+}
+
+#[test]
+fn data01_uninstaller_safety_allowlist_windows_paths_macos_depth2_and_stale_fail_safe() {
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path();
+    let paths = StandardPaths::for_home(home.to_path_buf());
+
+    // 1. Windows %LOCALAPPDATA% Programs/Packages and macOS ByHost/MobileSync are allowlisted.
+    write_bytes(&home.join("AppData/Local/Programs/MyApp/app.exe"), b"exe");
+    write_bytes(&home.join("AppData/Local/Packages/Pkg_123/db"), b"pkg");
+    let win_profile = synthetic_profile(OsKind::Windows {
+        build: "26100".to_string(),
+    });
+    let win_orphans = find_orphaned_app_data(&win_profile, &paths, &[]);
+    assert!(
+        win_orphans.is_empty(),
+        "Programs/Packages in LOCALAPPDATA must never be flagged as orphans: {win_orphans:?}"
+    );
+
+    write_bytes(
+        &home.join("Library/Preferences/ByHost/com.apple.window.plist"),
+        b"plist",
+    );
+    write_bytes(
+        &home.join("Library/Application Support/MobileSync/Backup/data"),
+        b"backup",
+    );
+    let mac_profile = synthetic_profile(OsKind::MacOs {
+        version: "15.2".to_string(),
+    });
+    let mac_orphans = find_orphaned_app_data(&mac_profile, &paths, &[]);
+    assert!(
+        !mac_orphans.iter().any(|e| matches!(
+            e.app_guess.to_ascii_lowercase().as_str(),
+            "byhost" | "mobilesync"
+        )),
+        "ByHost/MobileSync must never be flagged as orphans: {mac_orphans:?}"
+    );
+    let mac_remnants = find_app_remnants(&paths, &[], None).expect("remnants");
+    assert!(
+        !mac_remnants.iter().any(|r| {
+            r.path.ends_with("Preferences/ByHost")
+                || r.path.ends_with("Application Support/MobileSync")
+                || r.path.ends_with("AppData/Local/Programs")
+                || r.path.ends_with("AppData/Local/Packages")
+        }),
+        "find_app_remnants must skip ByHost/MobileSync/Programs/Packages"
+    );
+
+    // 2. Windows launchers and protected SystemRoot/\??\System32 paths are not flagged missing.
+    let win_tsv = "\
+RegistryKey\tDisplayName\tInstallLocation\tExecutablePath\tUninstallString\tKind\n\
+HKLM\\Uninstall\\MsiApp\tMsi App\t\t\tmsiexec /X{1111-2222}\tUninstall\n\
+HKLM\\Uninstall\\RundllApp\tRundll App\t\t\trundll32.exe advpack.dll,LaunchINFSection\tUninstall\n\
+HKLM\\Uninstall\\CmdApp\tCmd App\t\t\tcmd.exe /c echo bye\tUninstall\n\
+HKLM\\SYSTEM\\Services\\SysRootSvc\tSysRoot Service\t\t%SystemRoot%\\System32\\svchost.exe\t\tService\n\
+HKLM\\SYSTEM\\Services\\KernelSysRoot\tKernel SysRoot\t\t\\SystemRoot\\System32\\drivers\\disk.sys\t\tService\n\
+HKLM\\SYSTEM\\Services\\NtDevicePath\tNT Path Svc\t\t\\??\\C:\\Windows\\System32\\csrss.exe\t\tService\n\
+HKLM\\SYSTEM\\Services\\RelSys32\tRel Sys32 Svc\t\tSystem32\\drivers\\null.sys\t\tService\n\
+CustomApp\tmsiexec /X{9999-8888}\n";
+    let parsed = parse_windows_uninstall_entries(win_tsv);
+    assert_eq!(parsed.len(), 8);
+    let win_entries_orphaned = find_orphaned_windows_entries(&parsed);
+    assert!(
+        win_entries_orphaned.is_empty(),
+        "Windows system launchers and SystemRoot/\\??\\/System32 paths must not be flagged: {win_entries_orphaned:?}"
+    );
+
+    // 3. Stale check fails safe (Medium, selected_by_default = false) when depth > 3 or > 512 entries.
+    let deep_dir = home.join(".config/DeepActiveApp");
+    let deep_file = deep_dir.join("a/b/c/d/fresh.txt");
+    write_bytes(&deep_file, b"deep");
+    backdate_file(&deep_file, 60);
+
+    let many_dir = home.join(".config/ManyFilesApp");
+    for i in 0..520 {
+        let f = many_dir.join(format!("f_{i:03}.dat"));
+        write_bytes(&f, b"x");
+        backdate_file(&f, 60);
+    }
+
+    let linux_profile = synthetic_profile(OsKind::Linux(LinuxDistro::Arch));
+    let linux_orphans = find_orphaned_app_data(&linux_profile, &paths, &[]);
+    for app in ["DeepActiveApp", "ManyFilesApp"] {
+        let entry = linux_orphans
+            .iter()
+            .find(|e| e.app_guess == app)
+            .unwrap_or_else(|| panic!("expected {app} in linux_orphans"));
+        assert_eq!(
+            entry.confidence,
+            RemnantConfidence::Medium,
+            "{app} hitting depth/entry cap must fail safe to Medium"
+        );
+        assert!(!entry.selected_by_default);
+    }
+
+    // 4. macOS ~/Applications depth-2 vendor subfolder bundle discovery.
+    let vendor_app = home.join("Applications/VendorSuite/NestedTool.app");
+    write_bytes(
+        &vendor_app.join("Contents/Info.plist"),
+        b"<plist><dict><key>CFBundleName</key><string>NestedTool</string><key>CFBundleIdentifier</key><string>com.vendor.nestedtool</string></dict></plist>",
+    );
+    let installed_mac = list_installed_apps(&mac_profile, &paths).expect("list mac apps");
+    assert!(
+        installed_mac
+            .iter()
+            .any(|a| a.identifier == "com.vendor.nestedtool"),
+        "expected depth-2 vendor subfolder .app to be discovered: {installed_mac:?}"
+    );
 }

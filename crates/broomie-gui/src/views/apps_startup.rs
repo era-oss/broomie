@@ -557,12 +557,6 @@ fn render_orphans<S: GuiHost>(
         .gap(8.0)
         .flex_wrap()
         .center_y()
-        .child(deletion_mode_bar(
-            theme,
-            lang,
-            state.deletion_mode,
-            dispatch,
-        ))
         .child(neutral_badge(
             theme,
             format!(

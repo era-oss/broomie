@@ -1,5 +1,7 @@
 use std::fmt;
-use std::io::{ErrorKind, IsTerminal, Read, Write};
+#[cfg(unix)]
+use std::io::Write;
+use std::io::{ErrorKind, IsTerminal, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,6 +12,7 @@ use zeroize::Zeroizing;
 use crate::detect::{ElevationTool, PlatformProfile};
 
 const MAX_CAPTURED_STDERR_BYTES: usize = 8 * 1024;
+#[cfg(unix)]
 const SUDO_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Zeroizing wrapper for a sudo/elevation password that never serializes or leaks via `Debug`/`Display`.
@@ -157,13 +160,13 @@ impl ElevationPlan {
                 let prog_b64 = base64_encode(program.as_bytes());
                 let ps_cmd = if args.is_empty() {
                     format!(
-                        "$p=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{prog_b64}'));Start-Process -FilePath $p -Verb RunAs -Wait"
+                        "$ErrorActionPreference='Stop';$p=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{prog_b64}'));$proc=Start-Process -FilePath $p -Verb RunAs -Wait -PassThru;if($null -eq $proc -or $null -eq $proc.ExitCode){{exit 1}};exit $proc.ExitCode"
                     )
                 } else {
                     let arg_line = win32_join_args(&program, args);
                     let args_b64 = base64_encode(arg_line.as_bytes());
                     format!(
-                        "$p=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{prog_b64}'));$a=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{args_b64}'));Start-Process -FilePath $p -ArgumentList $a -Verb RunAs -Wait"
+                        "$ErrorActionPreference='Stop';$p=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{prog_b64}'));$a=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{args_b64}'));$proc=Start-Process -FilePath $p -ArgumentList $a -Verb RunAs -Wait -PassThru;if($null -eq $proc -or $null -eq $proc.ExitCode){{exit 1}};exit $proc.ExitCode"
                     )
                 };
                 let encoded = encode_powershell_utf16le(&ps_cmd);
@@ -212,6 +215,25 @@ impl ElevationPlan {
         full_args.push("-S".to_string());
         full_args.push("-p".to_string());
         full_args.push(String::new());
+        full_args.push("--".to_string());
+        full_args.push(program.to_string());
+        full_args.extend(args.iter().cloned());
+        Some(("sudo".to_string(), full_args))
+    }
+
+    /// Builds a non-interactive `sudo -n -- <target_program> <target_args...>` command so
+    /// passwords are never piped to the elevated target process's stdin.
+    pub fn sudo_noninteractive_command(&self) -> Option<(String, Vec<String>)> {
+        if !self.supports_password_stdin && self.tool != ElevationTool::Sudo {
+            return None;
+        }
+        let (program, args) = self.target_command()?;
+        if program.is_empty() || program.contains('\0') || args.iter().any(|arg| arg.contains('\0'))
+        {
+            return None;
+        }
+        let mut full_args = Vec::with_capacity(3 + args.len());
+        full_args.push("-n".to_string());
         full_args.push("--".to_string());
         full_args.push(program.to_string());
         full_args.extend(args.iter().cloned());
@@ -318,14 +340,12 @@ impl ElevationRunner for SystemElevationRunner {
         timeout: Duration,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> ElevationExecOutcome {
-        if password.expose().contains('\0') {
-            return ElevationExecOutcome::AuthFailed(
-                "password cannot contain NUL bytes".to_string(),
-            );
+        if let Some(err) = validate_password_chars(password) {
+            return err;
         }
         #[cfg(unix)]
         {
-            let args = ["-S", "-p", "", "-v"];
+            let args = ["-S", "-k", "-p", "", "-v"];
             run_sudo_stdin(&args, password, timeout, is_cancelled)
         }
         #[cfg(not(unix))]
@@ -346,14 +366,12 @@ impl ElevationRunner for SystemElevationRunner {
     ) -> ElevationExecOutcome {
         match credential {
             ElevationCredential::Password(password) => {
-                if password.expose().contains('\0') {
-                    return ElevationExecOutcome::AuthFailed(
-                        "password cannot contain NUL bytes".to_string(),
-                    );
+                if let Some(err) = validate_password_chars(password) {
+                    return err;
                 }
                 #[cfg(unix)]
                 {
-                    let Some((program, args)) = plan.sudo_stdin_command() else {
+                    let Some((program, args)) = plan.sudo_noninteractive_command() else {
                         return ElevationExecOutcome::Failed(
                             "elevation plan does not support password-stdin execution".to_string(),
                         );
@@ -364,7 +382,21 @@ impl ElevationRunner for SystemElevationRunner {
                         ));
                     }
                     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    run_sudo_stdin(&arg_refs, password, timeout, is_cancelled)
+                    match run_sudo_noninteractive(&arg_refs, timeout, is_cancelled) {
+                        ElevationExecOutcome::AuthFailed(auth_msg) => {
+                            if password.is_empty() {
+                                return ElevationExecOutcome::AuthFailed(auth_msg);
+                            }
+                            let val_args = ["-S", "-k", "-p", "", "-v"];
+                            match run_sudo_stdin(&val_args, password, timeout, is_cancelled) {
+                                ElevationExecOutcome::Succeeded => {
+                                    run_sudo_noninteractive(&arg_refs, timeout, is_cancelled)
+                                }
+                                other => other,
+                            }
+                        }
+                        other => other,
+                    }
                 }
                 #[cfg(not(unix))]
                 {
@@ -376,6 +408,64 @@ impl ElevationRunner for SystemElevationRunner {
             }
             ElevationCredential::NativePrompt => run_native_prompt(plan, timeout, is_cancelled),
         }
+    }
+}
+
+fn validate_password_chars(password: &ElevationPassword) -> Option<ElevationExecOutcome> {
+    if password.expose().contains(['\0', '\n', '\r']) {
+        Some(ElevationExecOutcome::AuthFailed(
+            "password cannot contain NUL or newline characters".to_string(),
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn run_sudo_noninteractive(
+    args: &[&str],
+    timeout: Duration,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> ElevationExecOutcome {
+    if is_cancelled() {
+        return ElevationExecOutcome::Failed("cancelled".to_string());
+    }
+
+    let mut child = match Command::new("sudo")
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            return ElevationExecOutcome::Failed(format!("failed to spawn sudo: {err}"));
+        }
+    };
+
+    let (wait_res, stderr_bytes) =
+        wait_child_with_bounded_stderr(&mut child, timeout, is_cancelled);
+    let status = match wait_res {
+        Ok(status) => status,
+        Err(msg) => return ElevationExecOutcome::Failed(msg),
+    };
+
+    if status.success() {
+        return ElevationExecOutcome::Succeeded;
+    }
+
+    let raw_stderr = String::from_utf8_lossy(&stderr_bytes);
+    let sanitized = sanitize_stderr(
+        &raw_stderr,
+        "",
+        &format!("sudo exited with status {status}"),
+    );
+    if is_sudo_auth_failure(&sanitized) {
+        ElevationExecOutcome::AuthFailed(sanitized)
+    } else {
+        ElevationExecOutcome::Failed(sanitized)
     }
 }
 
@@ -578,6 +668,7 @@ fn terminate_child(child: &mut Child) {
     }
 }
 
+#[cfg(any(unix, test))]
 fn sanitize_stderr(raw: &str, secret: &str, fallback: &str) -> String {
     let redacted = if secret.is_empty() {
         raw.to_string()
@@ -592,6 +683,7 @@ fn sanitize_stderr(raw: &str, secret: &str, fallback: &str) -> String {
     }
 }
 
+#[cfg(any(unix, test))]
 fn is_sudo_auth_failure(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     const PATTERNS: &[&str] = &[
@@ -725,10 +817,8 @@ impl MockElevationRunner {
         state: &MockElevationState,
         password: &ElevationPassword,
     ) -> ElevationExecOutcome {
-        if password.expose().contains('\0') {
-            return ElevationExecOutcome::AuthFailed(
-                "password cannot contain NUL bytes".to_string(),
-            );
+        if let Some(err) = validate_password_chars(password) {
+            return err;
         }
         match &state.expected_password {
             Some(expected) => {
@@ -877,7 +967,15 @@ fn win32_join_args(program: &str, args: &[&str]) -> String {
     if (prog_name.eq_ignore_ascii_case("cmd") || prog_name.eq_ignore_ascii_case("cmd.exe"))
         && args.first().is_some_and(|a| a.eq_ignore_ascii_case("/c"))
     {
-        return args.join(" ");
+        let rest: Vec<String> = args[1..].iter().map(|a| win32_quote_cmd_arg(a)).collect();
+        if rest.is_empty() {
+            return args[0].to_string();
+        }
+        let joined = rest.join(" ");
+        if joined.starts_with('"') && joined.ends_with('"') {
+            return format!("{} \"{joined}\"", args[0]);
+        }
+        return format!("{} {joined}", args[0]);
     }
     args.iter()
         .map(|a| win32_quote_arg(a))
@@ -885,10 +983,28 @@ fn win32_join_args(program: &str, args: &[&str]) -> String {
         .join(" ")
 }
 
+fn win32_quote_cmd_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg.chars().any(|c| {
+            matches!(
+                c,
+                ' ' | '\t' | '"' | '&' | '|' | '<' | '>' | '(' | ')' | '^' | ';' | ','
+            )
+        })
+    {
+        return arg.to_string();
+    }
+    win32_quote_arg_force(arg)
+}
+
 fn win32_quote_arg(arg: &str) -> String {
     if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
         return arg.to_string();
     }
+    win32_quote_arg_force(arg)
+}
+
+fn win32_quote_arg_force(arg: &str) -> String {
     let mut out = String::with_capacity(arg.len() + 2);
     out.push('"');
     let mut backslashes = 0usize;
@@ -1042,7 +1158,24 @@ mod tests {
 
         let decoded_ps = decode_utf16le_base64(&win_plan.args[2]);
         assert!(decoded_ps.contains("Start-Process"));
-        assert!(decoded_ps.contains("-Verb RunAs -Wait"));
+        assert!(decoded_ps.contains("-Verb RunAs -Wait -PassThru"));
+        assert!(decoded_ps.contains("exit $proc.ExitCode"));
+
+        // Verify `cmd /c` arguments are properly quoted instead of raw-joined.
+        let cmd_c_joined = win32_join_args(
+            "cmd.exe",
+            &["/c", "del", r"C:\Program Files\My App\temp.log", "a&calc"],
+        );
+        assert!(cmd_c_joined.contains(r#""C:\Program Files\My App\temp.log""#));
+        assert!(cmd_c_joined.contains(r#""a&calc""#));
+        let cmd_c_quoted_exe = win32_join_args(
+            "cmd",
+            &["/c", r"C:\Program Files\tool.exe", r"C:\My Docs\file"],
+        );
+        assert_eq!(
+            cmd_c_quoted_exe,
+            r#"/c ""C:\Program Files\tool.exe" "C:\My Docs\file"""#
+        );
 
         // Verify spaces and Unicode smart quotes cannot inject into PowerShell or split Win32 args
         let spaced_plan = ElevationPlan::for_command(
@@ -1366,11 +1499,13 @@ mod tests {
         assert!(sanitized.contains("[REDACTED]"));
 
         let sys = SystemElevationRunner;
-        let nul_pwd = ElevationPassword::new("abc\0def".to_string());
-        assert!(matches!(
-            sys.validate_password(&nul_pwd, Duration::from_secs(1), &|| false),
-            ElevationExecOutcome::AuthFailed(_)
-        ));
+        for bad_pw in ["abc\0def", "abc\ndef", "abc\rdef"] {
+            let bad = ElevationPassword::new(bad_pw.to_string());
+            assert!(matches!(
+                sys.validate_password(&bad, Duration::from_secs(1), &|| false),
+                ElevationExecOutcome::AuthFailed(_)
+            ));
+        }
 
         let linux = fake_profile(
             OsKind::Linux(LinuxDistro::Arch),
@@ -1379,6 +1514,30 @@ mod tests {
         let plan =
             ElevationPlan::for_command(&linux, "journalctl", &["--vacuum-time=7d"], "Vacuum")
                 .expect("plan");
+        assert_eq!(
+            plan.sudo_noninteractive_command(),
+            Some((
+                "sudo".to_string(),
+                vec![
+                    "-n".to_string(),
+                    "--".to_string(),
+                    "journalctl".to_string(),
+                    "--vacuum-time=7d".to_string(),
+                ]
+            ))
+        );
+        for bad_pw in ["abc\0def", "abc\ndef", "abc\rdef"] {
+            let bad = ElevationPassword::new(bad_pw.to_string());
+            assert!(matches!(
+                sys.execute(
+                    &plan,
+                    &ElevationCredential::Password(bad),
+                    Duration::from_secs(1),
+                    &|| false
+                ),
+                ElevationExecOutcome::AuthFailed(_)
+            ));
+        }
         let mock = MockElevationRunner::new()
             .with_expected_password("correct-horse")
             .with_fail_predicate(|p| p.target_program == "failing-cmd");

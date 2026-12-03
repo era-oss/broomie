@@ -34,7 +34,8 @@ pub use project_scan::HomeProjectScanner;
 pub use python::PythonDevCleaner;
 pub use rust::{
     CargoSweepCandidate, DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS, RustDevCleaner,
-    cargo_sweep_items_for_target, scan_cargo_sweep_candidates,
+    cargo_sweep_items_for_target, cargo_sweep_items_for_target_with_cancel,
+    scan_cargo_sweep_candidates,
 };
 pub use vm_compact::{
     VmDiskImage, VmDiskKind, discover_vm_disk_images, parse_wslconfig_sparse_vhd,

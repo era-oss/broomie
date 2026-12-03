@@ -390,6 +390,186 @@ fn tier1_audit_undo_correlation_dry_run_and_live_restore() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn tier1_trash_restore_skip_and_noclobber_preserve_existing_and_trash_source() -> TestResult {
+    let tmp = TempDir::new()?;
+    let trash_dir = tmp.path().join("Trash");
+    fs::create_dir_all(trash_dir.join("info"))?;
+    fs::create_dir_all(trash_dir.join("files"))?;
+
+    let restore_home = tmp.path().join("restore_home");
+    fs::create_dir_all(&restore_home)?;
+
+    // Existing file & directory at destination
+    let orig_file = restore_home.join("report.txt");
+    fs::write(&orig_file, b"existing-report")?;
+    let orig_dir = restore_home.join("folder");
+    fs::create_dir_all(&orig_dir)?;
+    fs::write(orig_dir.join("keep.txt"), b"keep-dir-content")?;
+
+    // Trashed file & directory with the same names
+    fs::write(
+        trash_dir.join("files").join("report.txt"),
+        b"trashed-report",
+    )?;
+    fs::write(
+        trash_dir.join("info").join("report.txt.trashinfo"),
+        format!("[Trash Info]\nPath={}\n", orig_file.display()),
+    )?;
+
+    fs::create_dir_all(trash_dir.join("files").join("folder"))?;
+    fs::write(
+        trash_dir.join("files").join("folder").join("old.txt"),
+        b"trashed-dir-content",
+    )?;
+    fs::write(
+        trash_dir.join("info").join("folder.trashinfo"),
+        format!("[Trash Info]\nPath={}\n", orig_dir.display()),
+    )?;
+
+    let items = list_linux_trash_in_dir(&trash_dir)?;
+    assert_eq!(items.len(), 2);
+
+    // ConflictPolicy::Skip must NOT overwrite, must NOT rename, and must NOT delete trash payload/metadata.
+    let skip_sum = restore_trash_items(&items, None, ConflictPolicy::Skip, false, &[])?;
+    assert_eq!(skip_sum.skipped, 2);
+    assert_eq!(skip_sum.succeeded, 0);
+    assert_eq!(skip_sum.failed, 0);
+    assert_eq!(fs::read(&orig_file)?, b"existing-report");
+    assert_eq!(fs::read(orig_dir.join("keep.txt"))?, b"keep-dir-content");
+    assert!(!restore_home.join("report (1).txt").exists());
+    assert!(!restore_home.join("folder (1)").exists());
+    assert_eq!(
+        fs::read(trash_dir.join("files").join("report.txt"))?,
+        b"trashed-report"
+    );
+    assert!(trash_dir.join("info").join("report.txt.trashinfo").exists());
+    assert!(
+        trash_dir
+            .join("files")
+            .join("folder")
+            .join("old.txt")
+            .exists()
+    );
+    assert!(trash_dir.join("info").join("folder.trashinfo").exists());
+
+    // ConflictPolicy::Rename restores side-by-side without clobbering originals.
+    let rename_sum = restore_trash_items(&items, None, ConflictPolicy::Rename, false, &[])?;
+    assert_eq!(rename_sum.succeeded, 2);
+    assert_eq!(rename_sum.skipped, 0);
+    assert_eq!(rename_sum.failed, 0);
+    assert_eq!(fs::read(&orig_file)?, b"existing-report");
+    assert_eq!(
+        fs::read(restore_home.join("report (1).txt"))?,
+        b"trashed-report"
+    );
+    assert_eq!(fs::read(orig_dir.join("keep.txt"))?, b"keep-dir-content");
+    assert_eq!(
+        fs::read(restore_home.join("folder (1)").join("old.txt"))?,
+        b"trashed-dir-content"
+    );
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn tier1_trash_restore_dangling_symlink_and_symlink_dir_noclobber() -> TestResult {
+    let tmp = TempDir::new()?;
+    let trash_dir = tmp.path().join("Trash");
+    fs::create_dir_all(trash_dir.join("info"))?;
+    fs::create_dir_all(trash_dir.join("files"))?;
+
+    let restore_home = tmp.path().join("restore_home");
+    fs::create_dir_all(&restore_home)?;
+
+    // Trashed dangling symlink
+    let trashed_link = trash_dir.join("files").join("broken.lnk");
+    std::os::unix::fs::symlink("/nonexistent/target/file", &trashed_link)?;
+    let orig_link = restore_home.join("broken.lnk");
+    fs::write(
+        trash_dir.join("info").join("broken.lnk.trashinfo"),
+        format!("[Trash Info]\nPath={}\n", orig_link.display()),
+    )?;
+
+    // Trashed directory containing a regular file and a dangling symlink
+    let trashed_dir = trash_dir.join("files").join("bundle");
+    fs::create_dir_all(&trashed_dir)?;
+    fs::write(trashed_dir.join("data.txt"), b"bundle-data")?;
+    std::os::unix::fs::symlink("/nonexistent/bundle_target", trashed_dir.join("inner_link"))?;
+    let orig_dir = restore_home.join("bundle");
+    fs::write(
+        trash_dir.join("info").join("bundle.trashinfo"),
+        format!("[Trash Info]\nPath={}\n", orig_dir.display()),
+    )?;
+
+    // Pre-create a dangling symlink at `orig_link` to verify Skip/Rename do not clobber dangling links!
+    std::os::unix::fs::symlink("/existing/dangling", &orig_link)?;
+
+    let items = list_linux_trash_in_dir(&trash_dir)?;
+    let link_item = items
+        .iter()
+        .find(|i| i.name == "broken.lnk")
+        .ok_or("missing broken.lnk trash item")?;
+    let dir_item = items
+        .iter()
+        .find(|i| i.name == "bundle")
+        .ok_or("missing bundle trash item")?;
+
+    // Skip must detect the existing dangling symlink at destination and NOT clobber or delete trash.
+    let skip_link = restore_trash_items(
+        std::slice::from_ref(link_item),
+        None,
+        ConflictPolicy::Skip,
+        false,
+        &[],
+    )?;
+    assert_eq!(skip_link.skipped, 1);
+    assert_eq!(
+        fs::read_link(&orig_link)?,
+        PathBuf::from("/existing/dangling")
+    );
+    assert_eq!(
+        fs::read_link(&trashed_link)?,
+        PathBuf::from("/nonexistent/target/file")
+    );
+
+    // Rename must restore dangling symlink as `broken (1).lnk` without failing with NotFound.
+    let rename_link = restore_trash_items(
+        std::slice::from_ref(link_item),
+        None,
+        ConflictPolicy::Rename,
+        false,
+        &[],
+    )?;
+    assert_eq!(rename_link.succeeded, 1);
+    assert_eq!(
+        fs::read_link(&orig_link)?,
+        PathBuf::from("/existing/dangling")
+    );
+    assert_eq!(
+        fs::read_link(restore_home.join("broken (1).lnk"))?,
+        PathBuf::from("/nonexistent/target/file")
+    );
+
+    // Restoring directory preserves both regular file and dangling symlink.
+    let dir_res = restore_trash_items(
+        std::slice::from_ref(dir_item),
+        None,
+        ConflictPolicy::Rename,
+        false,
+        &[],
+    )?;
+    assert_eq!(dir_res.succeeded, 1);
+    assert_eq!(fs::read(orig_dir.join("data.txt"))?, b"bundle-data");
+    assert_eq!(
+        fs::read_link(orig_dir.join("inner_link"))?,
+        PathBuf::from("/nonexistent/bundle_target")
+    );
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Tier 2 Tests: Snapshots Discovery, Browse Traversal Guard, Copy-Out Restore
 // ---------------------------------------------------------------------------

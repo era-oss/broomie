@@ -485,7 +485,7 @@ impl DaemonListener {
 
         #[cfg(target_os = "windows")]
         {
-            let sddl = windows_platform::build_pipe_sddl();
+            let sddl = windows_platform::build_pipe_sddl()?;
             let first = windows_platform::create_pipe_instance(&endpoint.socket_path, &sddl, true)?;
             Ok(Self {
                 pipe_path: endpoint.socket_path.clone(),
@@ -506,14 +506,19 @@ impl DaemonListener {
 
         #[cfg(target_os = "windows")]
         {
-            let server = self.next_server.take().ok_or_else(|| {
-                BroomieError::Other("named pipe listener has no pending instance".to_string())
-            })?;
-            server.connect().await?;
+            self.next_server
+                .as_ref()
+                .ok_or_else(|| {
+                    BroomieError::Other("named pipe listener has no pending instance".to_string())
+                })?
+                .connect()
+                .await?;
             let replacement =
                 windows_platform::create_pipe_instance(&self.pipe_path, &self.sddl, false)?;
-            self.next_server = Some(replacement);
-            Ok(DaemonStream::PipeServer(server))
+            let connected = self.next_server.replace(replacement).ok_or_else(|| {
+                BroomieError::Other("named pipe listener lost pending instance".to_string())
+            })?;
+            Ok(DaemonStream::PipeServer(connected))
         }
     }
 
@@ -570,6 +575,12 @@ pub async fn connect_stream(endpoint: &DaemonEndpoint) -> Result<DaemonStream, s
             ));
         }
         let stream = tokio::net::UnixStream::connect(&endpoint.socket_path).await?;
+        if let Err(err) = verify_peer_uid(&stream) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                err.to_string(),
+            ));
+        }
         Ok(DaemonStream::Unix(stream))
     }
 
@@ -659,15 +670,17 @@ mod windows_platform {
     use std::path::Path;
     use std::time::Duration;
 
-    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+    use tokio::net::windows::named_pipe::{
+        ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+    };
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HLOCAL, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1,
+        GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_ELEVATION,
-        TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+        GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, SECURITY_IDENTIFICATION,
@@ -723,42 +736,13 @@ mod windows_platform {
             .collect()
     }
 
-    fn current_user_sid_string() -> Option<String> {
-        let mut token: HANDLE = std::ptr::null_mut();
-        // SAFETY: `GetCurrentProcess()` returns a pseudo-handle and `token` receives the opened handle.
-        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
-        if ok == 0 || token.is_null() {
+    fn sid_to_string(sid: PSID) -> Option<String> {
+        if sid.is_null() {
             return None;
         }
-        let _guard = HandleGuard(token);
-
-        let mut needed: u32 = 0;
-        // SAFETY: Querying required buffer length for `TokenUser` with null buffer.
-        unsafe {
-            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
-        }
-        if needed == 0 {
-            return None;
-        }
-        let mut buf = vec![0u8; needed as usize];
-        // SAFETY: `buf` has `needed` bytes allocated for `TOKEN_USER`.
-        let ok = unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                buf.as_mut_ptr().cast::<c_void>(),
-                needed,
-                &mut needed,
-            )
-        };
-        if ok == 0 {
-            return None;
-        }
-        // SAFETY: `GetTokenInformation(TokenUser)` populated `TOKEN_USER` at the start of `buf`.
-        let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
         let mut sid_wide: *mut u16 = std::ptr::null_mut();
-        // SAFETY: `token_user.User.Sid` is a valid SID pointer within `buf` for the duration of this call.
-        let conv = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wide) };
+        // SAFETY: `sid` is a valid non-null SID pointer for the duration of this call.
+        let conv = unsafe { ConvertSidToStringSidW(sid, &mut sid_wide) };
         if conv == 0 || sid_wide.is_null() {
             return None;
         }
@@ -772,6 +756,47 @@ mod windows_platform {
             let slice = std::slice::from_raw_parts(sid_wide, len);
             Some(String::from_utf16_lossy(slice))
         }
+    }
+
+    fn current_user_sid_string() -> Option<String> {
+        const _: () = assert!(std::mem::align_of::<u64>() >= std::mem::align_of::<TOKEN_USER>());
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: `GetCurrentProcess()` returns a pseudo-handle and `token` receives the opened handle.
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if ok == 0 || token.is_null() {
+            return None;
+        }
+        let _guard = HandleGuard(token);
+
+        let mut needed: u32 = 0;
+        // SAFETY: Querying required buffer length for `TokenUser` with null buffer.
+        unsafe {
+            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        }
+        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return None;
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+        let mut returned: u32 = 0;
+        // SAFETY: `buf` is 8-byte aligned and has at least `needed` bytes allocated for `TOKEN_USER`.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf_bytes as u32,
+                &mut returned,
+            )
+        };
+        if ok == 0 || (returned as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return None;
+        }
+        // SAFETY: `buf` is `u64`-aligned (>= `align_of::<TOKEN_USER>()`), has `>= size_of::<TOKEN_USER>()`
+        // bytes, and `GetTokenInformation(TokenUser)` populated `TOKEN_USER` at the start of `buf`.
+        let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+        sid_to_string(token_user.User.Sid)
     }
 
     fn is_process_elevated() -> bool {
@@ -797,10 +822,16 @@ mod windows_platform {
         ok != 0 && elevation.TokenIsElevated != 0
     }
 
-    pub fn build_pipe_sddl() -> String {
-        let sid = current_user_sid_string().unwrap_or_else(|| "CO".to_string());
+    pub fn build_pipe_sddl() -> Result<String, BroomieError> {
+        let sid = current_user_sid_string().ok_or_else(|| {
+            BroomieError::Other(
+                "failed to resolve current user SID for named pipe security descriptor".to_string(),
+            )
+        })?;
         let integrity = if is_process_elevated() { "HI" } else { "ME" };
-        format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NRNW;;;{integrity})")
+        Ok(format!(
+            "D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NRNW;;;{integrity})"
+        ))
     }
 
     pub fn create_pipe_instance(
@@ -846,6 +877,54 @@ mod windows_platform {
         Ok(server)
     }
 
+    fn verify_pipe_owner(client: &NamedPipeClient) -> Result<(), std::io::Error> {
+        let expected_sid = current_user_sid_string().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "failed to resolve current user SID for pipe owner verification",
+            )
+        })?;
+        let handle = client.as_raw_handle() as HANDLE;
+        let mut owner_sid: PSID = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `handle` is an open named pipe client handle; `GetSecurityInfo` writes `owner_sid`
+        // pointing inside the `LocalAlloc`-allocated `sd` which is freed by `LocalAllocGuard`.
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        let _sd_guard = LocalAllocGuard(sd);
+        if status != 0 || owner_sid.is_null() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("failed to query named pipe owner SID (error {status})"),
+            ));
+        }
+        let actual_sid = sid_to_string(owner_sid).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "failed to convert named pipe owner SID to string",
+            )
+        })?;
+        if actual_sid != expected_sid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "rejected daemon named pipe owned by SID {actual_sid} (expected {expected_sid})"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn connect_named_pipe(pipe_path: &Path) -> Result<DaemonStream, std::io::Error> {
         const ERROR_PIPE_BUSY: i32 = 231;
         let mut opts = ClientOptions::new();
@@ -853,7 +932,10 @@ mod windows_platform {
 
         for attempt in 0..8u32 {
             match opts.open(pipe_path) {
-                Ok(client) => return Ok(DaemonStream::PipeClient(client)),
+                Ok(client) => {
+                    verify_pipe_owner(&client)?;
+                    return Ok(DaemonStream::PipeClient(client));
+                }
                 Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < 7 => {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }

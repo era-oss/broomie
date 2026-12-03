@@ -1078,3 +1078,209 @@ fn elevated_clean_mixed_batch_dry_run_active_guard_and_midbatch_failures() {
     ));
     assert_eq!(mid_auth_runner.executed_commands().len(), 1);
 }
+
+#[test]
+fn sec04_hardlink_shred_preserves_target_and_multihop_dangling_symlinks_rejected() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_root = home.join(".cache/sec04");
+    let keep_dir = tmp.path().join("keep");
+    std::fs::create_dir_all(&cache_root).expect("mkdir cache");
+    std::fs::create_dir_all(&keep_dir).expect("mkdir keep");
+
+    let keep_file = keep_dir.join("precious.txt");
+    let linked_cache_file = cache_root.join("hardlink.tmp");
+    std::fs::write(&keep_file, b"PRECIOUS-HARDLINK-CONTENT").expect("write keep");
+    std::fs::hard_link(&keep_file, &linked_cache_file).expect("hard_link");
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    // Shredding a hardlinked file must unlink ONLY and NEVER overwrite the shared inode.
+    let item = make_file_item(
+        "hardlink-shred",
+        linked_cache_file.clone(),
+        Some(cache_root.clone()),
+        25,
+    );
+    let summary = guard
+        .execute_clean(
+            &[item],
+            DeletionMode::Shred,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("shred unlinks hardlink safely");
+    assert_eq!(summary.succeeded_count, 1);
+    assert!(!linked_cache_file.exists());
+    assert_eq!(
+        std::fs::read(&keep_file).expect("read keep"),
+        b"PRECIOUS-HARDLINK-CONTENT"
+    );
+
+    // Windows \\.\ device path normalization is blocked.
+    assert!(guard.is_protected_path(Path::new(r"\\.\C:\Windows\System32\drivers\etc\hosts")));
+    assert!(guard.is_protected_path(Path::new(r"\\.\C:\")));
+    #[cfg(windows)]
+    assert!(guard.is_protected_path(Path::new(r"\\.\UNC\server\share\.git\config")));
+    #[cfg(not(windows))]
+    assert!(guard.is_protected_path(Path::new("//./UNC/server/share/.git/config")));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // Multi-hop dangling symlink into /etc must fail with ProtectedPath.
+        let hop2 = cache_root.join("hop2");
+        let hop1 = cache_root.join("hop1");
+        symlink(Path::new("/etc/nonexistent_sec04_probe"), &hop2).expect("hop2");
+        symlink(&hop2, &hop1).expect("hop1");
+        let err = guard
+            .validate_path(&hop1, Some(&cache_root))
+            .expect_err("multi-hop dangling symlink to /etc must be rejected");
+        assert!(matches!(err, SafetyError::ProtectedPath { .. }));
+
+        // Symlink cycle must fail cleanly with InvalidPath rather than hanging.
+        let cyc_a = cache_root.join("cyc_a");
+        let cyc_b = cache_root.join("cyc_b");
+        symlink(&cyc_b, &cyc_a).expect("cyc_a");
+        symlink(&cyc_a, &cyc_b).expect("cyc_b");
+        let loop_err = guard
+            .validate_path(&cyc_a, Some(&cache_root))
+            .expect_err("symlink loop must be rejected");
+        assert!(matches!(loop_err, SafetyError::InvalidPath { .. }));
+
+        // Symlinked parent directory staying inside allowed_root (macOS /tmp -> private/tmp model)
+        // must succeed in Permanent/Shred, while symlinked parent escaping allowed_root fails.
+        let real_sub = cache_root.join("private_sub");
+        let alias_sub = cache_root.join("tmp_alias");
+        std::fs::create_dir_all(&real_sub).expect("mkdir real_sub");
+        symlink(&real_sub, &alias_sub).expect("alias_sub");
+        let alias_target = alias_sub.join("cleanable.bin");
+        std::fs::write(&alias_target, b"alias-cleanable").expect("write alias_target");
+        let alias_item = make_file_item(
+            "alias-parent",
+            alias_target.clone(),
+            Some(cache_root.clone()),
+            15,
+        );
+        let alias_sum = guard
+            .execute_clean(
+                &[alias_item],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect("contained symlinked parent should succeed");
+        assert_eq!(alias_sum.succeeded_count, 1);
+        assert!(!alias_target.exists());
+    }
+}
+
+#[test]
+fn sec04_elevated_clean_refuses_trash_mode_and_plan_path_mismatch() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_dir = home.join(".cache/elev_sec04");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir");
+    let safe_file = cache_dir.join("safe.tmp");
+    std::fs::write(&safe_file, b"safe").expect("write safe");
+
+    let paths = StandardPaths::for_home(home);
+    let profile = fake_user_profile();
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    // 1. DeletionMode::Trash must refuse destructive elevated commands fail-closed.
+    let elev_cmd = CleanItem {
+        id: "elev.trash.refuse".to_string(),
+        cleaner_id: "system.linux".to_string(),
+        label: "Journal".to_string(),
+        path: PathBuf::from("/var/log/journal"),
+        allowed_root: None,
+        size_bytes: 1024,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "journalctl".to_string(),
+            args: vec!["--vacuum-time=7d".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: ElevationPlan::for_command(
+            &profile,
+            "journalctl",
+            &["--vacuum-time=7d"],
+            "Vacuum journal",
+        ),
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+    let trash_runner = MockElevationRunner::new().with_passwordless(true);
+    let trash_sum = guard
+        .execute_clean_elevated_with_progress(
+            &[elev_cmd],
+            DeletionMode::Trash,
+            false,
+            &ElevationCredential::NativePrompt,
+            &trash_runner,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .expect("trash refusal completes batch");
+    assert_eq!(trash_sum.succeeded_count, 0);
+    assert_eq!(trash_sum.failed_count, 1);
+    assert!(trash_runner.executed_commands().is_empty());
+
+    // 2. Tampered ElevationPlan targeting /etc/passwd while item.path is safe must fail closed.
+    let tampered = CleanItem {
+        id: "elev.tampered".to_string(),
+        cleaner_id: "test".to_string(),
+        label: "Tampered".to_string(),
+        path: safe_file.clone(),
+        allowed_root: Some(cache_dir),
+        size_bytes: 4,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: ElevationPlan::for_command(
+            &profile,
+            "rm",
+            &["-f", "/etc/passwd"],
+            "Tampered delete",
+        ),
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+    let tampered_runner = MockElevationRunner::new().with_passwordless(true);
+    let tampered_res = guard.execute_clean_elevated_with_progress(
+        &[tampered],
+        DeletionMode::Permanent,
+        false,
+        &ElevationCredential::NativePrompt,
+        &tampered_runner,
+        &inspector,
+        None,
+        &CancellationToken::new(),
+        None,
+    );
+    assert!(matches!(
+        tampered_res,
+        Err(BroomieError::SafetyViolation(
+            SafetyError::ProtectedPath { .. }
+        ))
+    ));
+    assert!(tampered_runner.executed_commands().is_empty());
+    assert!(safe_file.exists());
+}

@@ -106,7 +106,8 @@ pub fn load_rules(paths: &StandardPaths) -> Result<Vec<RuleDefinition>, CleanerE
     }
 
     let user_dir = paths.broomie_user_rules_dir();
-    if user_dir.is_dir() {
+    if std::fs::symlink_metadata(&user_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
         let mut user_files = collect_user_rule_toml_files(&user_dir)?;
         user_files.sort();
 
@@ -123,13 +124,25 @@ pub fn load_rules(paths: &StandardPaths) -> Result<Vec<RuleDefinition>, CleanerE
 
 fn collect_user_rule_toml_files(root: &Path) -> Result<Vec<PathBuf>, CleanerError> {
     let mut files = Vec::new();
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return Ok(files);
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Ok(files);
+    }
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir)?.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 stack.push(path);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("toml") {
+            } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("toml") {
                 // `signatures.toml` (at rules/ or rules/agents/) belongs to broomie-monitor.
                 if path.file_name().and_then(|n| n.to_str()) == Some("signatures.toml") {
                     continue;

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use broomie_platform::{PlatformProfile, SupportStatus};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
@@ -86,10 +86,12 @@ const VACUUM_GROUPS: &[VacuumTargetGroup<'_>] = &[
 pub struct SqliteVacuumCleaner;
 
 pub(crate) fn db_and_wal_size(path: &Path) -> std::io::Result<u64> {
-    let mut total = std::fs::metadata(path)?.len();
+    let mut total = std::fs::symlink_metadata(path)?.len();
     let mut wal_os = path.as_os_str().to_os_string();
     wal_os.push("-wal");
-    if let Ok(wal_meta) = std::fs::metadata(Path::new(&wal_os)) {
+    if let Ok(wal_meta) = std::fs::symlink_metadata(Path::new(&wal_os))
+        && !wal_meta.file_type().is_symlink()
+    {
         total = total.saturating_add(wal_meta.len());
     }
     Ok(total)
@@ -112,16 +114,20 @@ pub(crate) fn checkpoint_and_vacuum(conn: &Connection, path: &Path) -> Result<()
 
 /// Compacts a SQLite database in place using `VACUUM` and returns reclaimed bytes.
 pub fn execute_sqlite_vacuum(path: &Path) -> Result<u64, CleanerError> {
-    if !path.is_file() {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(CleanerError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("SQLite database not found: {}", path.display()),
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to vacuum symlink or non-regular file: {}",
+                path.display()
+            ),
         )));
     }
 
     let before_size = db_and_wal_size(path)?;
     {
-        let conn = Connection::open(path)?;
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         checkpoint_and_vacuum(&conn, path)?;
     }
@@ -187,15 +193,16 @@ impl CleanerModule for SqliteVacuumCleaner {
                         if cancel_bg.is_cancelled() {
                             return Err(CleanerError::Cancelled);
                         }
-                        if !path.is_file()
+                        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink()
+                            || !meta.is_file()
                             || !seen.insert(path.clone())
                             || is_excluded(&path, &excludes)
                         {
                             continue;
                         }
-                        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                            continue;
-                        };
                         let size_bytes = meta.len();
                         if size_bytes == 0 {
                             continue;

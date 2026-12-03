@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use broomie_platform::{PlatformProfile, SupportStatus};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
@@ -122,10 +122,14 @@ pub fn execute_sqlite_domain_prune(
     tables: &[String],
     whitelist_domains: &[String],
 ) -> Result<u64, CleanerError> {
-    if !path.is_file() {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(CleanerError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("SQLite database not found: {}", path.display()),
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to prune symlink or non-regular file: {}",
+                path.display()
+            ),
         )));
     }
 
@@ -137,9 +141,22 @@ pub fn execute_sqlite_domain_prune(
         .collect();
 
     {
-        let mut conn = Connection::open(path)?;
+        let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        let tx = conn.transaction()?;
+
+        // Fail closed before starting or committing DELETE statements if another connection holds a WAL lock.
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        if busy != 0 {
+            return Err(CleanerError::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "SQLite WAL checkpoint blocked by another connection on {}",
+                    path.display()
+                ),
+            )));
+        }
+
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         for table in tables {
             if !table_exists(&tx, table)? {
@@ -500,15 +517,16 @@ impl CleanerModule for BrowserPrivacyCleaner {
                         if cancel_bg.is_cancelled() {
                             return Err(CleanerError::Cancelled);
                         }
-                        if !path.is_file()
+                        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink()
+                            || !meta.is_file()
                             || !seen.insert(path.clone())
                             || is_excluded(&path, &excludes)
                         {
                             continue;
                         }
-                        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                            continue;
-                        };
                         let size_bytes = meta.len();
                         if size_bytes == 0 {
                             continue;

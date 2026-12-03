@@ -7,8 +7,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    emit_progress, is_excluded, is_protected_cleaner_target, make_item_id, measure_path,
-    run_blocking_scan,
+    MIN_TEMP_ENTRY_AGE, emit_progress, is_excluded, is_protected_cleaner_target, is_real_dir,
+    is_temp_entry_aged_at_least, make_item_id, measure_path, run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -28,26 +28,47 @@ pub struct CommonCandidate {
 
 /// Collects pure candidate paths for [`CommonSystemCleaner`] from [`StandardPaths`].
 pub fn collect_common_candidates(paths: &StandardPaths) -> Vec<CommonCandidate> {
+    collect_common_candidates_inner(paths, true)
+}
+
+/// Collects pure candidate paths for [`CommonSystemCleaner`] scoped by [`PlatformProfile`].
+///
+/// On Windows, `%TEMP%` is handled exclusively by [`crate::system::WindowsSystemCleaner`]
+/// so `%TEMP%` is not scanned twice and `%TEMP%\chocolatey` stays deduplicated.
+pub fn collect_common_candidates_for_profile(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+) -> Vec<CommonCandidate> {
+    let include_temp = !matches!(profile.os, OsKind::Windows { .. });
+    collect_common_candidates_inner(paths, include_temp)
+}
+
+fn collect_common_candidates_inner(
+    paths: &StandardPaths,
+    include_temp: bool,
+) -> Vec<CommonCandidate> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
 
-    // 1. User temp entries
-    for entry_path in collect_safe_temp_entries(&paths.temp_dir) {
-        if seen.insert(entry_path.clone()) {
-            candidates.push(CommonCandidate {
-                label: "User Temporary Files".to_string(),
-                allowed_root: Some(paths.temp_dir.clone()),
-                path: entry_path,
-                risk: RiskLevel::Safe,
-                notes: None,
-            });
+    // 1. User temp entries (skipped on Windows where WindowsSystemCleaner owns %TEMP%)
+    if include_temp {
+        for entry_path in collect_safe_temp_entries(&paths.temp_dir) {
+            if seen.insert(entry_path.clone()) {
+                candidates.push(CommonCandidate {
+                    label: "User Temporary Files".to_string(),
+                    allowed_root: Some(paths.temp_dir.clone()),
+                    path: entry_path,
+                    risk: RiskLevel::Safe,
+                    notes: None,
+                });
+            }
         }
     }
 
     // 2. Thumbnail caches
     for tmpl in ["$XDG_CACHE_HOME/thumbnails", "~/.cache/thumbnails"] {
         if let Some(p) = paths.expand_template(tmpl)
-            && std::fs::symlink_metadata(&p).is_ok()
+            && std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink())
             && seen.insert(p.clone())
         {
             candidates.push(CommonCandidate {
@@ -63,7 +84,7 @@ pub fn collect_common_candidates(paths: &StandardPaths) -> Vec<CommonCandidate> 
     // 3. Fontconfig cache
     for tmpl in ["$XDG_CACHE_HOME/fontconfig", "~/.cache/fontconfig"] {
         if let Some(p) = paths.expand_template(tmpl)
-            && std::fs::symlink_metadata(&p).is_ok()
+            && std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink())
             && seen.insert(p.clone())
         {
             candidates.push(CommonCandidate {
@@ -124,12 +145,38 @@ fn dir_contains_socket_or_fifo(dir: &Path) -> bool {
     false
 }
 
+#[cfg(unix)]
+fn current_unix_uid() -> Option<u32> {
+    static UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *UID.get_or_init(|| {
+        let out = std::process::Command::new("id").arg("-u").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok()
+    })
+}
+
 fn collect_safe_temp_entries(temp_dir: &Path) -> Vec<PathBuf> {
-    if !temp_dir.is_dir() {
+    if !is_real_dir(temp_dir) {
         return Vec::new();
     }
 
     let is_shared_tmp = is_shared_tmp_dir(temp_dir);
+    #[cfg(unix)]
+    let current_uid = if is_shared_tmp {
+        let Some(uid) = current_unix_uid() else {
+            // Fail closed on shared /tmp if current UID cannot be verified.
+            return Vec::new();
+        };
+        Some(uid)
+    } else {
+        None
+    };
+
     let Ok(entries) = std::fs::read_dir(temp_dir) else {
         return Vec::new();
     };
@@ -159,18 +206,30 @@ fn collect_safe_temp_entries(temp_dir: &Path) -> Vec<PathBuf> {
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
 
-        // Never pick sockets/FIFOs/devices.
+        // Never pick sockets/FIFOs/devices, and verify ownership on shared /tmp.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::FileTypeExt;
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
             let ft = meta.file_type();
             if ft.is_socket() || ft.is_fifo() || ft.is_block_device() || ft.is_char_device() {
+                continue;
+            }
+            if let Some(uid) = current_uid
+                && meta.uid() != uid
+            {
                 continue;
             }
         }
 
         if meta.is_dir() && dir_contains_socket_or_fifo(&path) {
+            continue;
+        }
+
+        if !is_temp_entry_aged_at_least(&path, &meta, MIN_TEMP_ENTRY_AGE) {
             continue;
         }
 
@@ -222,7 +281,7 @@ impl CleanerModule for CommonSystemCleaner {
         let cancel_bg = cancel.clone();
 
         let (items, total_files, total_bytes) = run_blocking_scan(move || {
-            let candidates = collect_common_candidates(&paths);
+            let candidates = collect_common_candidates_for_profile(&profile, &paths);
             let mut items = Vec::new();
             let mut total_files = 0u64;
             let mut total_bytes = 0u64;
@@ -301,7 +360,7 @@ fn collect_empty_trash_items(
                 if cancel.is_cancelled() {
                     return Err(CleanerError::Cancelled);
                 }
-                if !trash_dir.is_dir()
+                if !is_real_dir(&trash_dir)
                     || !seen.insert(trash_dir.clone())
                     || is_excluded(&trash_dir, excludes)
                 {
@@ -313,7 +372,7 @@ fn collect_empty_trash_items(
                 let mut total_files = 0u64;
                 for sub in ["files", "info", "expunged"] {
                     let sub_path = trash_dir.join(sub);
-                    if sub_path.is_dir() {
+                    if is_real_dir(&sub_path) {
                         let (b, f) = measure_path(&sub_path, cancel)?;
                         total_bytes = total_bytes.saturating_add(b);
                         total_files = total_files.saturating_add(f);
@@ -324,10 +383,8 @@ fn collect_empty_trash_items(
                     continue;
                 }
 
-                let mut args: Vec<String> = subdirs
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect();
+                let mut args = vec!["-P".to_string()];
+                args.extend(subdirs.iter().map(|p| p.to_string_lossy().into_owned()));
                 args.extend([
                     "-mindepth".to_string(),
                     "1".to_string(),
@@ -373,7 +430,7 @@ fn collect_empty_trash_items(
                 if cancel.is_cancelled() {
                     return Err(CleanerError::Cancelled);
                 }
-                if !trash_dir.is_dir()
+                if !is_real_dir(&trash_dir)
                     || !seen.insert(trash_dir.clone())
                     || is_excluded(&trash_dir, excludes)
                 {
@@ -411,9 +468,13 @@ fn collect_empty_trash_items(
                     method: CleanMethod::CliCommand {
                         program: "find".to_string(),
                         args: vec![
+                            "-P".to_string(),
                             trash_dir.to_string_lossy().into_owned(),
                             "-mindepth".to_string(),
                             "1".to_string(),
+                            "!".to_string(),
+                            "-name".to_string(),
+                            ".localized".to_string(),
                             "-delete".to_string(),
                         ],
                     },

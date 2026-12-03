@@ -247,6 +247,10 @@ pub enum ConfirmAction {
     RecoveryDeleteSession {
         session_id: String,
     },
+    RecoveryCreateImage {
+        source_path: PathBuf,
+        dest_img_path: PathBuf,
+    },
 }
 
 /// Flattened visual row in `4: Disk -> Duplicates`.
@@ -3728,6 +3732,21 @@ impl AppState {
                                 CoreCommand::DeleteRecoverySession { session_id },
                             ));
                         }
+                        ConfirmAction::RecoveryCreateImage {
+                            source_path,
+                            dest_img_path,
+                        } => {
+                            self.start_busy(
+                                BusyOp::RecoveryImage,
+                                Some(tr(self.language, "recovery.status.imaging").to_string()),
+                            );
+                            effects.push(TuiEffect::DispatchCore(CoreCommand::CreateDiskImage {
+                                source_path,
+                                dest_img_path,
+                                resume_map_path: None,
+                                allow_unknown_destination: false,
+                            }));
+                        }
                     }
                 }
             }
@@ -4458,19 +4477,27 @@ impl AppState {
                     ))
                     .cloned()
                 {
-                    let dest_img_path = self
-                        .recovery_export_dest
-                        .join(format!("{}.img", drive.id.replace('/', "_")));
-                    self.start_busy(
-                        BusyOp::RecoveryImage,
-                        Some(tr(self.language, "recovery.status.imaging").to_string()),
-                    );
-                    effects.push(TuiEffect::DispatchCore(CoreCommand::CreateDiskImage {
-                        source_path: drive.device_path,
-                        dest_img_path,
-                        resume_map_path: None,
-                        allow_unknown_destination: false,
-                    }));
+                    let stem = sanitize_drive_image_stem(&drive.id);
+                    let dest_img_path = self.recovery_export_dest.join(format!("{stem}.img"));
+                    self.confirm_modal = Some(ConfirmModal {
+                        title: tr(self.language, "recovery.imaging.create").to_string(),
+                        message: match self.language {
+                            Language::En => format!(
+                                "Create disk image of `{}` at `{}`?",
+                                drive.device_path.display(),
+                                dest_img_path.display()
+                            ),
+                            Language::Vi => format!(
+                                "Tạo ảnh đĩa của `{}` tại `{}`?",
+                                drive.device_path.display(),
+                                dest_img_path.display()
+                            ),
+                        },
+                        action: ConfirmAction::RecoveryCreateImage {
+                            source_path: drive.device_path,
+                            dest_img_path,
+                        },
+                    });
                 } else {
                     self.start_busy(BusyOp::RecoveryDrives, None);
                     effects.push(TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives));
@@ -7716,7 +7743,116 @@ pub async fn run_tui(
     Ok(())
 }
 
+/// Sanitizes a drive ID into a cross-platform filename stem for `.img` outputs.
+pub fn sanitize_drive_image_stem(drive_id: &str) -> String {
+    let mut out = String::with_capacity(drive_id.len());
+    let mut prev_underscore = false;
+    for ch in drive_id.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            if ch == '_' {
+                if !prev_underscore && !out.is_empty() {
+                    out.push('_');
+                    prev_underscore = true;
+                }
+            } else {
+                out.push(ch);
+                prev_underscore = false;
+            }
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "drive".to_string()
+    } else {
+        out
+    }
+}
+
 /// Returns the default initial [`PathBuf`] used when scanning disk spaces.
 pub fn default_disk_root(paths: &StandardPaths) -> PathBuf {
     paths.home.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use broomie_core::MockCoreBackend;
+    use broomie_core::recovery::{DriveEntry, EncryptionStatus, PartitionScheme};
+
+    use super::*;
+
+    #[test]
+    fn sanitize_drive_image_stem_handles_windows_and_special_ids() {
+        assert_eq!(sanitize_drive_image_stem("D:"), "D");
+        assert_eq!(sanitize_drive_image_stem("C:\\"), "C");
+        assert_eq!(sanitize_drive_image_stem("/dev/nvme0n1p2"), "dev_nvme0n1p2");
+        assert_eq!(sanitize_drive_image_stem("disk-1_p2"), "disk-1_p2");
+        assert_eq!(sanitize_drive_image_stem("___"), "drive");
+        assert_eq!(sanitize_drive_image_stem(":::"), "drive");
+        assert_eq!(sanitize_drive_image_stem(""), "drive");
+    }
+
+    #[test]
+    fn recovery_create_image_gates_behind_confirm_modal_with_sanitized_path() {
+        let backend = MockCoreBackend::new();
+        let mut state = AppState::new(
+            backend.profile(),
+            backend.config(),
+            backend.paths(),
+            Some(TabId::Recovery),
+        );
+        state.recovery_subview = RecoverySubView::SessionsImaging;
+        state.recovery_export_dest = PathBuf::from("/tmp/recovery-out");
+        state.recovery_drives = vec![DriveEntry {
+            id: "D:".to_string(),
+            name: "Data Drive".to_string(),
+            device_path: PathBuf::from("\\\\.\\D:"),
+            mount_points: vec![PathBuf::from("D:\\")],
+            total_bytes: 1024 * 1024,
+            sector_size: 512,
+            filesystem: Some("NTFS".to_string()),
+            removable: true,
+            is_ssd: Some(false),
+            is_system_volume: false,
+            encryption: EncryptionStatus::Unencrypted,
+            scheme: PartitionScheme::Gpt,
+        }];
+        state.recovery_drive_selected = 0;
+
+        let effects = state.apply_action(Action::RecoveryCreateImage);
+        assert!(
+            effects.is_empty(),
+            "Action::RecoveryCreateImage must not dispatch CreateDiskImage before confirmation"
+        );
+        let modal = state
+            .confirm_modal
+            .as_ref()
+            .expect("ConfirmModal should be opened");
+        assert!(modal.message.contains("\\\\.\\D:"));
+        assert!(modal.message.contains("D.img"));
+        assert!(!modal.message.contains("D:.img"));
+        assert_eq!(
+            modal.action,
+            ConfirmAction::RecoveryCreateImage {
+                source_path: PathBuf::from("\\\\.\\D:"),
+                dest_img_path: PathBuf::from("/tmp/recovery-out/D.img"),
+            }
+        );
+
+        let confirmed = state.apply_action(Action::Confirm);
+        assert!(state.confirm_modal.is_none());
+        assert!(confirmed.iter().any(|eff| matches!(
+            eff,
+            TuiEffect::DispatchCore(CoreCommand::CreateDiskImage {
+                source_path,
+                dest_img_path,
+                ..
+            }) if source_path == &PathBuf::from("\\\\.\\D:")
+                && dest_img_path == &PathBuf::from("/tmp/recovery-out/D.img")
+        )));
+    }
 }

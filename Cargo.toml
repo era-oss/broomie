@@ -95,6 +95,9 @@ notify = "9.0.0"
 infer = "0.22.0"
 crc32fast = "1.5.6"
 flate2 = "1.1.11"
+lzma-rust2 = "0.26.0"
+tar = { version = "0.4.46", default-features = false }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 # Errors & observability
 tracing = "0.1.44"

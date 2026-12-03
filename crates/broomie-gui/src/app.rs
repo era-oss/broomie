@@ -1380,6 +1380,64 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
     }
 }
 
+fn handle_request_clean_media_duplicates(gui: &mut GuiState) {
+    let mode = DeletionMode::Trash;
+    match gui.begin_clean_media_duplicates(mode) {
+        GuiCleanAction::NothingSelected => {
+            gui.status_message = "No media duplicates selected".to_string();
+        }
+        GuiCleanAction::NeedsElevation => {
+            gui.status_message = "Administrator elevation required".to_string();
+        }
+        GuiCleanAction::Ready(items) => {
+            gui.status_message = format!("Ready to trash {} media duplicate(s)", items.len());
+            gui.confirm_modal = Some(confirm_modal_for_clean(
+                gui,
+                items.clone(),
+                mode,
+                GuiConfirmAction::CleanMediaDuplicates { items, mode },
+            ));
+        }
+    }
+}
+
+fn selected_orphan_clean_items(gui: &GuiState) -> Vec<CleanItem> {
+    gui.orphaned_app_data
+        .iter()
+        .filter(|o| gui.selected_orphan_ids.contains(&o.id))
+        .map(|o| broomie_core::cleaners::CleanItem {
+            id: format!("orphan:{}", o.id),
+            cleaner_id: "uninstaller.orphan".to_string(),
+            label: format!("Orphan ({}): {}", o.app_guess, o.path.display()),
+            path: o.path.clone(),
+            allowed_root: o.path.parent().map(std::path::Path::to_path_buf),
+            size_bytes: o.size_bytes,
+            file_count: 1,
+            category: broomie_core::cleaners::CleanerCategory::Remnant,
+            risk: broomie_core::cleaners::RiskLevel::Moderate,
+            method: broomie_core::cleaners::CleanMethod::FileDelete,
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: Some(o.reason.clone()),
+        })
+        .collect()
+}
+
+fn handle_request_clean_orphans(gui: &mut GuiState) {
+    let items = selected_orphan_clean_items(gui);
+    let mode = DeletionMode::Trash;
+    if !items.is_empty() {
+        gui.confirm_modal = Some(confirm_modal_for_clean(
+            gui,
+            items.clone(),
+            mode,
+            GuiConfirmAction::CleanOrphans { items, mode },
+        ));
+    }
+}
+
 pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiAction) {
     apply_shared_sync_action(gui, &action);
     match action {
@@ -1429,25 +1487,10 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
             }
         }
         GuiAction::RequestCleanMediaDuplicates => {
-            let mode = DeletionMode::Trash;
-            match gui.begin_clean_media_duplicates(mode) {
-                GuiCleanAction::NothingSelected => {
-                    gui.status_message = "No media duplicates selected".to_string();
-                }
-                GuiCleanAction::NeedsElevation => {
-                    gui.status_message = "Administrator elevation required".to_string();
-                }
-                GuiCleanAction::Ready(items) => {
-                    gui.status_message =
-                        format!("Ready to trash {} media duplicate(s)", items.len());
-                    gui.confirm_modal = Some(confirm_modal_for_clean(
-                        gui,
-                        items.clone(),
-                        mode,
-                        GuiConfirmAction::CleanMediaDuplicates { items, mode },
-                    ));
-                }
-            }
+            handle_request_clean_media_duplicates(gui);
+        }
+        GuiAction::RequestCleanOrphans => {
+            handle_request_clean_orphans(gui);
         }
         GuiAction::ConfirmPendingOptimization => match gui.confirm_pending_optimization() {
             GuiOptimizeConfirmOutcome::NonePending => {
@@ -1466,6 +1509,12 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
         } => {
             tx.copy(payload);
             gui.status_message = toast_message;
+        }
+        GuiAction::ScanDiskRoot => {
+            gui.status_message = "Scanning disk usage...".to_string();
+        }
+        GuiAction::ScanExactDuplicates => {
+            gui.status_message = "Scanning duplicates & hygiene...".to_string();
         }
         GuiAction::SmartCareScan => {
             gui.status_message = "Running Smart Care scan...".to_string();
@@ -2161,16 +2210,7 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
             );
         }
         GuiAction::RequestCleanMediaDuplicates => {
-            let items = s.gui.selected_media_clean_items();
-            let mode = s.gui.deletion_mode;
-            if !items.is_empty() {
-                s.gui.confirm_modal = Some(confirm_modal_for_clean(
-                    &s.gui,
-                    items.clone(),
-                    mode,
-                    GuiConfirmAction::CleanMediaDuplicates { items, mode },
-                ));
-            }
+            handle_request_clean_media_duplicates(&mut s.gui);
         }
         GuiAction::ScanBrokenFiles => {
             let root = if s.gui.disk_root.as_os_str().is_empty() {
@@ -2331,38 +2371,7 @@ fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
             );
         }
         GuiAction::RequestCleanOrphans => {
-            let items: Vec<CleanItem> = s
-                .gui
-                .orphaned_app_data
-                .iter()
-                .filter(|o| s.gui.selected_orphan_ids.contains(&o.id))
-                .map(|o| broomie_core::cleaners::CleanItem {
-                    id: format!("orphan:{}", o.id),
-                    cleaner_id: "uninstaller.orphan".to_string(),
-                    label: format!("Orphan ({}): {}", o.app_guess, o.path.display()),
-                    path: o.path.clone(),
-                    allowed_root: o.path.parent().map(std::path::Path::to_path_buf),
-                    size_bytes: o.size_bytes,
-                    file_count: 1,
-                    category: broomie_core::cleaners::CleanerCategory::Remnant,
-                    risk: broomie_core::cleaners::RiskLevel::Moderate,
-                    method: broomie_core::cleaners::CleanMethod::FileDelete,
-                    selected_by_default: false,
-                    requires_elevation: None,
-                    active_pids: Vec::new(),
-                    activity: None,
-                    notes: Some(o.reason.clone()),
-                })
-                .collect();
-            let mode = s.gui.deletion_mode;
-            if !items.is_empty() {
-                s.gui.confirm_modal = Some(confirm_modal_for_clean(
-                    &s.gui,
-                    items.clone(),
-                    mode,
-                    GuiConfirmAction::CleanOrphans { items, mode },
-                ));
-            }
+            handle_request_clean_orphans(&mut s.gui);
         }
         GuiAction::SetStartupEnabled { id, enabled } => {
             if let Some(entry) = s.gui.startup_entries.iter().find(|e| e.id == id).cloned() {
@@ -3592,4 +3601,133 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
 
     app.run();
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use broomie_core::MockCoreBackend;
+    use broomie_core::analyzer::{
+        MediaDuplicateGroup, MediaDuplicateReport, MediaItem, MediaKind, OrphanedAppEntry,
+        RemnantConfidence, RemnantKind,
+    };
+    use broomie_core::platform::PrivilegeLevel;
+
+    use super::*;
+    use crate::state::DiskSubView;
+
+    #[test]
+    fn disk_hygiene_scan_button_dispatches_scan_exact_duplicates() {
+        let backend = MockCoreBackend::new();
+        let mut state = GuiState::new(backend.profile(), backend.config());
+        state.section = GuiSection::Disk;
+        state.disk_subview = DiskSubView::Duplicates;
+
+        let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+        rt.frame(0.0);
+
+        let (bx, by) = rt
+            .find("disk-hygiene-scan-btn")
+            .expect("disk-hygiene-scan-btn");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.0);
+
+        assert_eq!(rt.state.status_message, "Scanning duplicates & hygiene...");
+    }
+
+    #[test]
+    fn media_duplicates_and_orphans_strictly_enforce_trash_mode() {
+        let backend = MockCoreBackend::new();
+        let mut state = GuiState::new(backend.profile(), backend.config());
+        state.deletion_mode = DeletionMode::Permanent;
+
+        let media_keep = PathBuf::from("/tmp/photo_keep.jpg");
+        let media_drop = PathBuf::from("/tmp/photo_drop.jpg");
+        state.media_duplicates = Some(MediaDuplicateReport {
+            scanned_images: 2,
+            scanned_audio: 0,
+            scanned_video: 0,
+            cache_hits: 0,
+            video_skipped_no_ffmpeg: false,
+            groups: vec![MediaDuplicateGroup {
+                group_key: "grp-1".to_string(),
+                kind: MediaKind::Image,
+                max_hamming_distance: 2,
+                wasted_bytes: 1024,
+                items: vec![
+                    MediaItem {
+                        path: media_keep,
+                        kind: MediaKind::Image,
+                        size_bytes: 1024,
+                        width: Some(100),
+                        height: Some(100),
+                        bitrate: None,
+                        duration_ms: None,
+                        is_lossless: false,
+                        dhash: Some(1),
+                        audio_key: None,
+                        is_recommended_keep: true,
+                    },
+                    MediaItem {
+                        path: media_drop.clone(),
+                        kind: MediaKind::Image,
+                        size_bytes: 1024,
+                        width: Some(100),
+                        height: Some(100),
+                        bitrate: None,
+                        duration_ms: None,
+                        is_lossless: false,
+                        dhash: Some(3),
+                        audio_key: None,
+                        is_recommended_keep: false,
+                    },
+                ],
+            }],
+            total_wasted_bytes: 1024,
+        });
+        state.selected_media_paths.insert(media_drop);
+
+        handle_request_clean_media_duplicates(&mut state);
+        let media_modal = state.confirm_modal.take().expect("media confirm modal");
+        assert_eq!(media_modal.mode, Some(DeletionMode::Trash));
+        assert!(!media_modal.is_danger);
+        assert!(matches!(
+            media_modal.action,
+            GuiConfirmAction::CleanMediaDuplicates {
+                mode: DeletionMode::Trash,
+                ..
+            }
+        ));
+
+        state.deletion_mode = DeletionMode::Shred;
+        state.orphaned_app_data = vec![OrphanedAppEntry {
+            id: "orphan-1".to_string(),
+            app_guess: "OldApp".to_string(),
+            path: PathBuf::from("/tmp/OldApp"),
+            size_bytes: 2048,
+            kind: RemnantKind::Cache,
+            confidence: RemnantConfidence::High,
+            reason: "Stale app data".to_string(),
+            selected_by_default: false,
+        }];
+        state.selected_orphan_ids.insert("orphan-1".to_string());
+
+        handle_request_clean_orphans(&mut state);
+        let orphan_modal = state.confirm_modal.take().expect("orphan confirm modal");
+        assert_eq!(orphan_modal.mode, Some(DeletionMode::Trash));
+        assert!(!orphan_modal.is_danger);
+        assert!(matches!(
+            orphan_modal.action,
+            GuiConfirmAction::CleanOrphans {
+                mode: DeletionMode::Trash,
+                ..
+            }
+        ));
+
+        // Verify media clean still respects PrivilegeLevel::User elevation routing
+        state.profile.privilege = PrivilegeLevel::User;
+        assert!(state.elevation_prompt.is_none());
+        handle_request_clean_media_duplicates(&mut state);
+        assert!(state.confirm_modal.is_some());
+    }
 }

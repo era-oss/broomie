@@ -678,7 +678,9 @@ async fn system_and_dev_cleaners_and_registry_filters_work() {
     let paths = StandardPaths::for_home(tmp.path().to_path_buf());
 
     // Common system caches
-    write_bytes(&paths.temp_dir.join("scratch.tmp"), b"tmp");
+    let scratch_tmp = paths.temp_dir.join("scratch.tmp");
+    write_bytes(&scratch_tmp, b"tmp");
+    set_old_mtime(&scratch_tmp);
     write_bytes(&paths.home.join(".cache/thumbnails/normal/a.png"), b"png");
     write_bytes(&paths.home.join(".cache/fontconfig/cache-1"), b"font");
     write_bytes(
@@ -1252,8 +1254,11 @@ risk = "Safe"
     assert!(!mac_ids.contains(&"cache:Google"));
 
     // 3. Windows %TEMP%/chocolatey not duplicated; Admin delivery_optimization/windows_update use CliCommand
-    write_bytes(&paths.temp_dir.join("chocolatey/pkg.nupkg"), b"choco");
-    write_bytes(&paths.temp_dir.join("other.tmp"), b"tmp");
+    let choco_pkg = paths.temp_dir.join("chocolatey/pkg.nupkg");
+    let other_tmp = paths.temp_dir.join("other.tmp");
+    write_bytes(&choco_pkg, b"choco");
+    write_bytes(&other_tmp, b"tmp");
+    set_old_mtime(&other_tmp);
     let mut win_admin = fake_profile(OsKind::Windows {
         build: "26100".to_string(),
     });

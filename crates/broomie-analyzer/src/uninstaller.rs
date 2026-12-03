@@ -172,7 +172,7 @@ pub fn list_installed_apps(
         OsKind::Linux(_) => {
             collect_linux_desktop_apps(paths, &mut apps);
             if profile.has_pkg_manager(PackageManager::Pacman)
-                && let Some(out) = run_command_optional("pacman", &["-Qi"])
+                && let Some(out) = run_command_optional_c_locale("pacman", &["-Qi"])
             {
                 apps.extend(parse_pacman_qi(&out));
             }
@@ -207,6 +207,7 @@ pub fn list_installed_apps(
         }
         OsKind::MacOs { .. } => {
             collect_macos_app_bundles(Path::new("/Applications"), &mut apps);
+            collect_macos_app_bundles(Path::new("/System/Applications"), &mut apps);
             collect_macos_app_bundles(&paths.home.join("Applications"), &mut apps);
             if profile.has_pkg_manager(PackageManager::Brew) {
                 if let Some(out) = run_command_optional("brew", &["list", "--versions"]) {
@@ -242,7 +243,24 @@ pub fn list_installed_apps(
 }
 
 fn run_command_optional(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
+    run_command_optional_with_env(program, args, &[])
+}
+
+fn run_command_optional_c_locale(program: &str, args: &[&str]) -> Option<String> {
+    run_command_optional_with_env(program, args, &[("LC_ALL", "C")])
+}
+
+fn run_command_optional_with_env(
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         tracing::debug!(program, status = ?output.status.code(), "app query command exited non-zero");
         return None;
@@ -529,16 +547,31 @@ pub fn parse_brew_versions(output: &str) -> Vec<InstalledApp> {
 }
 
 fn collect_macos_app_bundles(dir: &Path, out: &mut Vec<InstalledApp>) {
+    collect_macos_app_bundles_depth(dir, 1, 2, out);
+}
+
+fn collect_macos_app_bundles_depth(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<InstalledApp>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("app") {
+            if depth < max_depth
+                && std::fs::symlink_metadata(&path)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            {
+                collect_macos_app_bundles_depth(&path, depth + 1, max_depth, out);
+            }
             continue;
         }
         let plist_path = path.join("Contents").join("Info.plist");
-        if let Ok(content) = std::fs::read_to_string(&plist_path)
+        if let Some(content) = read_info_plist_as_xml(&plist_path)
             && let Some(mut app) = parse_macos_info_plist(&content, &path)
         {
             let plist_display = extract_plist_string(&content, "CFBundleDisplayName");
@@ -562,6 +595,28 @@ fn collect_macos_app_bundles(dir: &Path, out: &mut Vec<InstalledApp>) {
             });
         }
     }
+}
+
+fn read_info_plist_as_xml(path: &Path) -> Option<String> {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        return Some(text);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.starts_with(b"bplist") {
+        #[cfg(target_os = "macos")]
+        {
+            let output = Command::new("plutil")
+                .args(["-convert", "xml1", "-o", "-"])
+                .arg(path)
+                .output()
+                .ok()?;
+            if output.status.success() {
+                return String::from_utf8(output.stdout).ok();
+            }
+        }
+        return None;
+    }
+    None
 }
 
 fn plist_has_localized_display_name(content: &str, plist_display: Option<&str>) -> bool {
@@ -1026,49 +1081,72 @@ fn build_installed_token_set(installed: &[InstalledApp]) -> HashSet<String> {
     set
 }
 
+const SYSTEM_OR_SELF_ALLOWLIST_EXACT: &[&str] = &[
+    // Self & OS/XDG/Windows/macOS infrastructure
+    "broomie",
+    "io.broomie.broomie",
+    "autostart",
+    "systemd",
+    "dbus",
+    "dbus-1",
+    "fontconfig",
+    "dconf",
+    "pulse",
+    "pipewire",
+    "wireplumber",
+    "gtk-2.0",
+    "gtk-3.0",
+    "gtk-4.0",
+    "qt5ct",
+    "qt6ct",
+    "menus",
+    "applications",
+    "icons",
+    "themes",
+    "mime",
+    "mimeapps.list",
+    "user-dirs.dirs",
+    "user-dirs.locale",
+    "xorg",
+    "wayland",
+    "mesa_shader_cache",
+    "mesa_shader_cache_sf",
+    "keyrings",
+    "gvfs",
+    "gvfs-metadata",
+    "xdg-desktop-portal",
+    "trash",
+    "recently-used.xbel",
+    "flatpak",
+    "snap",
+    "nix",
+    "nixpkgs",
+    "home-manager",
+    ".ds_store",
+    ".localized",
+    "localized",
+    ".globalpreferences",
+    "globalpreferences",
+    "pbs",
+    "loginwindow",
+    "byhost",
+    "crashreporter",
+    "diagnostics",
+    "mobilesync",
+    "mobilebackups",
+    "programs",
+    "packages",
+    "apple",
+    "microsoft",
+    "gnupg",
+    "ssh",
+    "git",
+];
+
 fn is_system_or_self_entry(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "broomie"
-            | "io.broomie.broomie"
-            | "autostart"
-            | "systemd"
-            | "trash"
-            | "fontconfig"
-            | "dconf"
-            | "pulse"
-            | "pipewire"
-            | "gtk-3.0"
-            | "gtk-4.0"
-            | "qt5ct"
-            | "qt6ct"
-            | "menus"
-            | "applications"
-            | "icons"
-            | "themes"
-            | "mime"
-            | "mimeapps.list"
-            | "user-dirs.dirs"
-            | "user-dirs.locale"
-            | "microsoft"
-            | "apple"
-            | "dbus"
-            | "dbus-1"
-            | "xorg"
-            | "wayland"
-            | "mesa_shader_cache"
-            | "mesa_shader_cache_sf"
-            | "keyrings"
-            | "gvfs"
-            | "wireplumber"
-            | "xdg-desktop-portal"
-            | "gnupg"
-            | "ssh"
-            | "git"
-            | ".ds_store"
-            | ".localized"
-    ) || lower.starts_with("com.apple.")
+    let lower = name.trim().to_ascii_lowercase();
+    SYSTEM_OR_SELF_ALLOWLIST_EXACT.contains(&lower.as_str())
+        || lower.starts_with("com.apple.")
         || lower.starts_with("group.com.apple.")
         || lower.contains(".com.apple.")
 }
@@ -2078,58 +2156,11 @@ pub fn find_app_remnants(
 }
 
 const ORPHAN_ALLOWLIST_EXACT: &[&str] = &[
-    // Self & OS/XDG infrastructure
-    "broomie",
-    "io.broomie.broomie",
-    "autostart",
-    "systemd",
-    "dbus",
-    "dbus-1",
-    "fontconfig",
-    "dconf",
-    "pulse",
-    "pipewire",
-    "wireplumber",
-    "gtk-2.0",
-    "gtk-3.0",
-    "gtk-4.0",
-    "qt5ct",
-    "qt6ct",
-    "menus",
-    "applications",
-    "icons",
-    "themes",
-    "mime",
-    "mimeapps.list",
-    "user-dirs.dirs",
-    "user-dirs.locale",
-    "xorg",
-    "wayland",
-    "mesa_shader_cache",
-    "mesa_shader_cache_sf",
-    "keyrings",
-    "gvfs",
-    "gvfs-metadata",
-    "xdg-desktop-portal",
-    "trash",
-    "recently-used.xbel",
-    "flatpak",
-    "snap",
-    "nix",
-    "nixpkgs",
-    "home-manager",
-    ".ds_store",
-    ".localized",
-    "localized",
-    ".globalpreferences",
-    "globalpreferences",
-    "pbs",
-    "loginwindow",
+    // Windows %LOCALAPPDATA% system containers (also covered via SYSTEM_OR_SELF_ALLOWLIST_EXACT)
+    "programs",
+    "packages",
     "byhost",
-    "crashreporter",
-    "diagnostics",
     "mobilesync",
-    "mobilebackups",
     // Desktop environments & compositors
     "gnome",
     "kde",
@@ -2145,8 +2176,6 @@ const ORPHAN_ALLOWLIST_EXACT: &[&str] = &[
     "waybar",
     "i3",
     // Shared OS & major umbrella vendors
-    "apple",
-    "microsoft",
     "adobe",
     "google",
     "mozilla",
@@ -2159,9 +2188,6 @@ const ORPHAN_ALLOWLIST_EXACT: &[&str] = &[
     "vulkan",
     "mesa",
     // Toolchains, runtimes & core CLI tools
-    "git",
-    "ssh",
-    "gnupg",
     "gpg",
     "cargo",
     "rustup",
@@ -2238,7 +2264,10 @@ fn is_orphaned_data_allowlisted(raw_name: &str) -> bool {
     let without_dot = lower.strip_prefix('.').unwrap_or(&lower);
     let stem = strip_bundle_entry_suffix(without_dot).to_ascii_lowercase();
 
-    if ORPHAN_ALLOWLIST_EXACT.contains(&lower.as_str())
+    if SYSTEM_OR_SELF_ALLOWLIST_EXACT.contains(&lower.as_str())
+        || SYSTEM_OR_SELF_ALLOWLIST_EXACT.contains(&without_dot)
+        || SYSTEM_OR_SELF_ALLOWLIST_EXACT.contains(&stem.as_str())
+        || ORPHAN_ALLOWLIST_EXACT.contains(&lower.as_str())
         || ORPHAN_ALLOWLIST_EXACT.contains(&without_dot)
         || ORPHAN_ALLOWLIST_EXACT.contains(&stem.as_str())
     {
@@ -2575,19 +2604,26 @@ fn is_entry_stale_over_days(path: &Path, days: u64) -> bool {
             .is_some_and(|age| age > threshold);
     }
 
-    // For directories, check the newest file mtime inside (bounded), falling back to the
-    // directory's own mtime when empty. If any file was modified within `days`, it is not stale.
+    // For directories, check the newest file mtime inside (bounded). Fail safe (`false`)
+    // whenever `max_depth(3)` or the 512-entry cap is hit, or an entry cannot be read,
+    // so active directories with deep or numerous files are never falsely marked stale/High.
     let mut newest_file_mtime: Option<SystemTime> = None;
+    let mut visited = 0usize;
     for entry in WalkDir::new(path)
-        .max_depth(3)
+        .max_depth(4)
         .skip_hidden(false)
         .follow_links(false)
-        .into_iter()
-        .take(512)
     {
+        visited += 1;
+        if visited > 512 {
+            return false;
+        }
         let Ok(e) = entry else {
-            continue;
+            return false;
         };
+        if e.depth() > 3 {
+            return false;
+        }
         if e.file_type().is_file()
             && let Ok(m) = e.metadata()
             && let Ok(mod_t) = m.modified()
@@ -3054,7 +3090,6 @@ pub fn parse_windows_uninstall_entries(tsv: &str) -> Vec<WindowsUninstallEntry> 
                 let exe_path = raw_exe
                     .as_deref()
                     .and_then(extract_windows_executable_from_command)
-                    .or_else(|| raw_exe.map(PathBuf::from))
                     .or_else(|| {
                         uninstall_str
                             .as_deref()
@@ -3074,8 +3109,7 @@ pub fn parse_windows_uninstall_entries(tsv: &str) -> Vec<WindowsUninstallEntry> 
                         let raw_cmd = non_empty_opt(Some(cols[1]));
                         let exe = raw_cmd
                             .as_deref()
-                            .and_then(extract_windows_executable_from_command)
-                            .or_else(|| raw_cmd.as_deref().map(PathBuf::from));
+                            .and_then(extract_windows_executable_from_command);
                         let kind = infer_windows_entry_kind(name, None);
                         (name.to_string(), name.to_string(), None, exe, raw_cmd, kind)
                     }
@@ -3091,8 +3125,7 @@ pub fn parse_windows_uninstall_entries(tsv: &str) -> Vec<WindowsUninstallEntry> 
                             let name = if c1.is_empty() { c0 } else { c1 };
                             let exe = c2
                                 .as_deref()
-                                .and_then(extract_windows_executable_from_command)
-                                .or_else(|| c2.as_deref().map(PathBuf::from));
+                                .and_then(extract_windows_executable_from_command);
                             let kind = infer_windows_entry_kind(c0, None);
                             (c0.to_string(), name.to_string(), None, exe, c2, kind)
                         } else {
@@ -3102,8 +3135,7 @@ pub fn parse_windows_uninstall_entries(tsv: &str) -> Vec<WindowsUninstallEntry> 
                             let install_loc = non_empty_opt(Some(c1)).map(PathBuf::from);
                             let exe = c2
                                 .as_deref()
-                                .and_then(extract_windows_executable_from_command)
-                                .or_else(|| c2.as_deref().map(PathBuf::from));
+                                .and_then(extract_windows_executable_from_command);
                             let kind = infer_windows_entry_kind(c0, None);
                             (c0.to_string(), c0.to_string(), install_loc, exe, c2, kind)
                         }
@@ -3118,8 +3150,7 @@ pub fn parse_windows_uninstall_entries(tsv: &str) -> Vec<WindowsUninstallEntry> 
                         let raw_cmd = non_empty_opt(Some(cols[3]));
                         let exe = raw_cmd
                             .as_deref()
-                            .and_then(extract_windows_executable_from_command)
-                            .or_else(|| raw_cmd.as_deref().map(PathBuf::from));
+                            .and_then(extract_windows_executable_from_command);
                         let kind = infer_windows_entry_kind(key, None);
                         (key.to_string(), name, install_loc, exe, raw_cmd, kind)
                     }
@@ -3135,7 +3166,6 @@ pub fn parse_windows_uninstall_entries(tsv: &str) -> Vec<WindowsUninstallEntry> 
                         let exe = raw_exe
                             .as_deref()
                             .and_then(extract_windows_executable_from_command)
-                            .or_else(|| raw_exe.map(PathBuf::from))
                             .or_else(|| {
                                 uninstall_str
                                     .as_deref()
@@ -3162,11 +3192,32 @@ pub fn parse_windows_uninstall_entries(tsv: &str) -> Vec<WindowsUninstallEntry> 
 }
 
 fn is_protected_windows_path(path: &Path) -> bool {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    lower.contains("\\windows\\system32")
-        || lower.contains("\\windows\\syswow64")
-        || lower.contains("\\windows\\winsxs")
-        || lower.starts_with("c:\\windows\\")
+    let expanded = expand_windows_env_vars(&path.to_string_lossy());
+    let norm = expanded.trim().replace('/', "\\").to_ascii_lowercase();
+    let trimmed = norm
+        .strip_prefix(r"\??\")
+        .or_else(|| norm.strip_prefix(r"\\?\"))
+        .unwrap_or(&norm);
+
+    let has_drive_windows_prefix = trimmed.len() >= 11
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && trimmed[2..].starts_with("\\windows\\");
+
+    trimmed.contains("\\windows\\system32")
+        || trimmed.contains("\\windows\\syswow64")
+        || trimmed.contains("\\windows\\winsxs")
+        || trimmed.starts_with("c:\\windows\\")
+        || has_drive_windows_prefix
+        || trimmed.starts_with("%systemroot%\\")
+        || trimmed.starts_with("%windir%\\")
+        || trimmed.starts_with("\\systemroot\\")
+        || trimmed == "system32"
+        || trimmed.starts_with("system32\\")
+        || trimmed == "syswow64"
+        || trimmed.starts_with("syswow64\\")
+        || trimmed == "winsxs"
+        || trimmed.starts_with("winsxs\\")
 }
 
 /// Inspects parsed Windows Uninstall keys, Services, and Scheduled Tasks and returns entries
@@ -3196,6 +3247,10 @@ pub fn find_orphaned_windows_entries(entries: &[WindowsUninstallEntry]) -> Vec<O
         if resolved_exe
             .as_deref()
             .is_some_and(is_protected_windows_path)
+            || entry
+                .install_location
+                .as_deref()
+                .is_some_and(is_protected_windows_path)
         {
             continue;
         }

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use broomie_platform::{
@@ -20,7 +22,7 @@ use crate::system::MacosSystemCleaner;
 #[cfg(target_os = "windows")]
 use crate::system::WindowsSystemCleaner;
 use crate::system::{CommonSystemCleaner, InstallerCleaner, MailAttachmentsCleaner};
-use crate::traits::{CleanItem, CleanerModule, ScanContext, ScanFilter};
+use crate::traits::{CleanItem, CleanMethod, CleanerModule, ScanContext, ScanFilter};
 
 /// Registry of built-in and rule-driven [`CleanerModule`] implementations.
 #[derive(Default)]
@@ -144,6 +146,7 @@ impl CleanerRegistry {
             progress_tx: ctx.progress_tx.clone(),
         };
         let mut all_items = Vec::new();
+        let mut seen_file_delete_paths: HashSet<PathBuf> = HashSet::new();
 
         for module in selected {
             if cancel.is_cancelled() {
@@ -156,6 +159,10 @@ impl CleanerRegistry {
             if let Some(ids) = &filter.only_ids {
                 items.retain(|item| ids.contains(&item.cleaner_id) || ids.contains(&item.id));
             }
+            items.retain(|item| {
+                !matches!(item.method, CleanMethod::FileDelete)
+                    || seen_file_delete_paths.insert(item.path.clone())
+            });
             all_items.extend(items);
         }
 

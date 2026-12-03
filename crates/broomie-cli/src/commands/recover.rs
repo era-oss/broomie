@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use broomie_core::recovery::{
@@ -57,6 +57,90 @@ pub struct RecoverSessionShowOutput {
 pub struct RecoverSessionDeletedOutput {
     pub session_id: String,
     pub deleted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverImageDryRunOutput {
+    pub dry_run: bool,
+    pub source_path: PathBuf,
+    pub image_path: PathBuf,
+    pub map_path: PathBuf,
+    pub resume: bool,
+    pub force: bool,
+    pub allow_unknown_destination: bool,
+}
+
+const EXPORT_LOAD_PAGE_SIZE: usize = 500;
+
+/// Resolves relative CLI paths against the current working directory and lexically normalizes
+/// `.` / `..` components so core safety checks never reject `./out` or `../out`.
+fn resolve_cwd_path(path: PathBuf) -> miette::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Ok(path);
+    }
+    let joined = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir().into_diagnostic()?.join(path)
+    };
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                } else if !matches!(stack.last(), Some(Component::RootDir)) {
+                    stack.push(comp);
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    Ok(stack.into_iter().collect())
+}
+
+fn default_image_map_path(image_path: &Path) -> PathBuf {
+    let mut os = image_path.as_os_str().to_os_string();
+    os.push(".map");
+    PathBuf::from(os)
+}
+
+fn check_image_overwrite_guard(
+    out_path: &Path,
+    map_path: Option<&Path>,
+    force: bool,
+) -> miette::Result<()> {
+    if map_path.is_none() && !force && std::fs::symlink_metadata(out_path).is_ok() {
+        return Err(miette!(
+            "refusing to overwrite existing output image `{}` without --force or --map resume",
+            out_path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn write_image_dry_run_output(
+    plan: &RecoverImageDryRunOutput,
+    json: bool,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    if json {
+        return write_json(out, plan);
+    }
+    writeln!(
+        out,
+        "[DRY-RUN] Would create disk image: {} -> {} (map: {}, resume: {}, force: {})",
+        plan.source_path.display(),
+        plan.image_path.display(),
+        plan.map_path.display(),
+        plan.resume,
+        plan.force,
+    )
+    .into_diagnostic()?;
+    Ok(())
 }
 
 pub async fn run_recover_detached(
@@ -64,13 +148,23 @@ pub async fn run_recover_detached(
     standalone: bool,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    run_recover_detached_with_confirm(args, standalone, &ConfirmPolicy::Interactive, out).await
+}
+
+async fn run_recover_detached_with_confirm(
+    args: RecoverArgs,
+    standalone: bool,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
     match args.command {
         RecoverSubcommand::Scan(scan_args) => {
+            let source_path = resolve_cwd_path(scan_args.source)?;
             let categories: Vec<MediaCategory> =
                 scan_args.types.into_iter().map(Into::into).collect();
-            let label = format!("recover scan {}", scan_args.source.display());
+            let label = format!("recover scan {}", source_path.display());
             let cmd = CoreCommand::StartRecoveryScan {
-                source_path: scan_args.source,
+                source_path,
                 mode: scan_args.mode.into(),
                 categories,
                 resume_session_id: scan_args.resume,
@@ -78,11 +172,51 @@ pub async fn run_recover_detached(
             submit_detached_job(standalone, label, cmd, scan_args.json, out).await
         }
         RecoverSubcommand::Image(img_args) => {
-            let label = format!("recover image {}", img_args.source.display());
+            let source_path = resolve_cwd_path(img_args.source)?;
+            let out_path = resolve_cwd_path(img_args.out)?;
+            let map_path = img_args.map.map(resolve_cwd_path).transpose()?;
+
+            check_image_overwrite_guard(&out_path, map_path.as_deref(), img_args.force)?;
+
+            if img_args.dry_run {
+                let effective_map = map_path
+                    .clone()
+                    .unwrap_or_else(|| default_image_map_path(&out_path));
+                let plan = RecoverImageDryRunOutput {
+                    dry_run: true,
+                    source_path,
+                    image_path: out_path,
+                    map_path: effective_map,
+                    resume: map_path.is_some(),
+                    force: img_args.force,
+                    allow_unknown_destination: img_args.allow_unknown_dest,
+                };
+                return write_image_dry_run_output(&plan, img_args.json, out);
+            }
+
+            if !img_args.yes {
+                let note = if map_path.is_some() {
+                    " (resuming with map)"
+                } else if img_args.force {
+                    " (--force overwrite)"
+                } else {
+                    ""
+                };
+                let prompt = format!(
+                    "Create disk image `{}` -> `{}`{note}?",
+                    source_path.display(),
+                    out_path.display()
+                );
+                if !confirm.confirm_action(&prompt, "disk image")? {
+                    return Err(miette!("disk image aborted by user"));
+                }
+            }
+
+            let label = format!("recover image {}", source_path.display());
             let cmd = CoreCommand::CreateDiskImage {
-                source_path: img_args.source,
-                dest_img_path: img_args.out,
-                resume_map_path: img_args.map,
+                source_path,
+                dest_img_path: out_path,
+                resume_map_path: map_path,
                 allow_unknown_destination: img_args.allow_unknown_dest,
             };
             submit_detached_job(standalone, label, cmd, img_args.json, out).await
@@ -100,7 +234,7 @@ pub async fn run_recover(
 ) -> miette::Result<()> {
     match args.command {
         RecoverSubcommand::Undo(a) => run_undo(a, backend, confirm, out).await,
-        RecoverSubcommand::Trash(a) => run_trash(a, backend, out).await,
+        RecoverSubcommand::Trash(a) => run_trash(a, backend, confirm, out).await,
         RecoverSubcommand::Snapshots(a) => match a.command {
             RecoverSnapshotsSubcommand::List { json } => {
                 run_snapshots_list(json, backend, out).await
@@ -116,14 +250,26 @@ pub async fn run_recover(
                 dest,
                 conflict,
                 dry_run,
+                yes,
                 json,
             } => {
+                let dest_dir = resolve_cwd_path(dest)?;
+                if !dry_run && !yes {
+                    let prompt = format!(
+                        "Restore {} path(s) from snapshot `{snapshot_id}` to `{}`?",
+                        rel_paths.len(),
+                        dest_dir.display()
+                    );
+                    if !confirm.confirm_action(&prompt, "snapshot restore")? {
+                        return Err(miette!("snapshot restore aborted by user"));
+                    }
+                }
                 let events = run_command(
                     backend,
                     CoreCommand::RestoreSnapshotItems {
                         snapshot_id,
                         rel_paths,
-                        dest_dir: dest,
+                        dest_dir,
                         conflict_policy: conflict.into(),
                         dry_run,
                     },
@@ -139,30 +285,32 @@ pub async fn run_recover(
         RecoverSubcommand::Drives(a) => run_drives(a, backend, out).await,
         RecoverSubcommand::Scan(a) => {
             if a.detach {
-                return run_recover_detached(
+                return run_recover_detached_with_confirm(
                     RecoverArgs {
                         command: RecoverSubcommand::Scan(a),
                     },
                     standalone,
+                    confirm,
                     out,
                 )
                 .await;
             }
             run_scan(a, backend, out).await
         }
-        RecoverSubcommand::Export(a) => run_export(a, backend, out).await,
+        RecoverSubcommand::Export(a) => run_export(a, backend, confirm, out).await,
         RecoverSubcommand::Image(a) => {
             if a.detach {
-                return run_recover_detached(
+                return run_recover_detached_with_confirm(
                     RecoverArgs {
                         command: RecoverSubcommand::Image(a),
                     },
                     standalone,
+                    confirm,
                     out,
                 )
                 .await;
             }
-            run_image(a, backend, out).await
+            run_image(a, backend, confirm, out).await
         }
         RecoverSubcommand::Sessions(a) => match a.command {
             RecoverSessionsSubcommand::List { limit, json } => {
@@ -184,9 +332,12 @@ pub async fn run_recover(
                 )
                 .await
             }
-            RecoverSessionsSubcommand::Delete { session_id, json } => {
-                run_sessions_delete(session_id, json, backend, out).await
-            }
+            RecoverSessionsSubcommand::Delete {
+                session_id,
+                dry_run,
+                yes,
+                json,
+            } => run_sessions_delete(session_id, dry_run, yes, json, backend, confirm, out).await,
         },
     }
 }
@@ -288,14 +439,26 @@ async fn run_undo(
 async fn run_trash(
     args: RecoverTrashArgs,
     backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if !args.restore.is_empty() {
+        let dest_dir = args.dest.map(resolve_cwd_path).transpose()?;
+        if !args.dry_run && !args.yes {
+            let dest_note = dest_dir
+                .as_ref()
+                .map(|d| format!(" to `{}`", d.display()))
+                .unwrap_or_default();
+            let prompt = format!("Restore {} Trash item(s){dest_note}?", args.restore.len());
+            if !confirm.confirm_action(&prompt, "trash restore")? {
+                return Err(miette!("trash restore aborted by user"));
+            }
+        }
         let events = run_command(
             backend,
             CoreCommand::RestoreTrashItems {
                 item_ids: args.restore,
-                dest_dir: args.dest,
+                dest_dir,
                 conflict_policy: args.conflict.into(),
                 dry_run: args.dry_run,
             },
@@ -477,6 +640,7 @@ async fn run_drives(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if let Some(source_path) = args.inspect {
+        let source_path = resolve_cwd_path(source_path)?;
         let events =
             run_command(backend, CoreCommand::InspectRecoverySource { source_path }).await?;
         let inspection: DriveInspection = events
@@ -577,11 +741,12 @@ async fn run_scan(
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    let source_path = resolve_cwd_path(args.source)?;
     let categories: Vec<MediaCategory> = args.types.into_iter().map(Into::into).collect();
     let events = run_command(
         backend,
         CoreCommand::StartRecoveryScan {
-            source_path: args.source,
+            source_path,
             mode: args.mode.into(),
             categories,
             resume_session_id: args.resume,
@@ -650,40 +815,65 @@ async fn run_scan(
 async fn run_export(
     args: RecoverExportArgs,
     backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    let dest_dir = resolve_cwd_path(args.dest)?;
     let candidate_ids = if args.ids.is_empty() {
-        let load_events = run_command(
-            backend,
-            CoreCommand::LoadRecoverySession {
-                session_id: args.session_id.clone(),
-                category: None,
-                recoverability: None,
-                search: None,
-                limit: 10_000,
-                offset: 0,
-            },
-        )
-        .await?;
-        load_events
-            .into_iter()
-            .find_map(|ev| match ev {
-                CoreEvent::RecoverySessionLoaded { candidates, .. } => {
-                    Some(candidates.into_iter().map(|c| c.id).collect::<Vec<_>>())
-                }
-                _ => None,
-            })
-            .unwrap_or_default()
+        let mut all_ids = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let load_events = run_command(
+                backend,
+                CoreCommand::LoadRecoverySession {
+                    session_id: args.session_id.clone(),
+                    category: None,
+                    recoverability: None,
+                    search: None,
+                    limit: EXPORT_LOAD_PAGE_SIZE,
+                    offset,
+                },
+            )
+            .await?;
+            let page_ids: Vec<u64> = load_events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::RecoverySessionLoaded { candidates, .. } => {
+                        Some(candidates.into_iter().map(|c| c.id).collect())
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit RecoverySessionLoaded event"))?;
+            let count = page_ids.len();
+            all_ids.extend(page_ids);
+            if count < EXPORT_LOAD_PAGE_SIZE {
+                break;
+            }
+            offset = offset.saturating_add(EXPORT_LOAD_PAGE_SIZE);
+        }
+        all_ids
     } else {
         args.ids
     };
+
+    if !args.dry_run && !args.yes {
+        let prompt = format!(
+            "Export {} recovery candidate(s) from session `{}` to `{}`?",
+            candidate_ids.len(),
+            args.session_id,
+            dest_dir.display()
+        );
+        if !confirm.confirm_action(&prompt, "recovery export")? {
+            return Err(miette!("recovery export aborted by user"));
+        }
+    }
 
     let events = run_command(
         backend,
         CoreCommand::ExportRecoveryCandidates {
             session_id: args.session_id,
             candidate_ids,
-            dest_dir: args.dest,
+            dest_dir,
             conflict_policy: args.conflict.into(),
             allow_unknown_destination: args.allow_unknown_dest,
             dry_run: args.dry_run,
@@ -700,14 +890,55 @@ async fn run_export(
 async fn run_image(
     args: RecoverImageArgs,
     backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    let source_path = resolve_cwd_path(args.source)?;
+    let out_path = resolve_cwd_path(args.out)?;
+    let map_path = args.map.map(resolve_cwd_path).transpose()?;
+
+    check_image_overwrite_guard(&out_path, map_path.as_deref(), args.force)?;
+
+    if args.dry_run {
+        let effective_map = map_path
+            .clone()
+            .unwrap_or_else(|| default_image_map_path(&out_path));
+        let plan = RecoverImageDryRunOutput {
+            dry_run: true,
+            source_path,
+            image_path: out_path,
+            map_path: effective_map,
+            resume: map_path.is_some(),
+            force: args.force,
+            allow_unknown_destination: args.allow_unknown_dest,
+        };
+        return write_image_dry_run_output(&plan, args.json, out);
+    }
+
+    if !args.yes {
+        let note = if map_path.is_some() {
+            " (resuming with map)"
+        } else if args.force {
+            " (--force overwrite)"
+        } else {
+            ""
+        };
+        let prompt = format!(
+            "Create disk image `{}` -> `{}`{note}?",
+            source_path.display(),
+            out_path.display()
+        );
+        if !confirm.confirm_action(&prompt, "disk image")? {
+            return Err(miette!("disk image aborted by user"));
+        }
+    }
+
     let events = run_command(
         backend,
         CoreCommand::CreateDiskImage {
-            source_path: args.source,
-            dest_img_path: args.out,
-            resume_map_path: args.map,
+            source_path,
+            dest_img_path: out_path,
+            resume_map_path: map_path,
             allow_unknown_destination: args.allow_unknown_dest,
         },
     )
@@ -862,10 +1093,37 @@ async fn run_sessions_show(
 
 async fn run_sessions_delete(
     session_id: String,
+    dry_run: bool,
+    yes: bool,
     json: bool,
     backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    if dry_run {
+        let payload = RecoverSessionDeletedOutput {
+            session_id: session_id.clone(),
+            deleted: false,
+            dry_run: true,
+        };
+        if json {
+            return write_json(out, &payload);
+        }
+        writeln!(
+            out,
+            "[DRY-RUN] Would delete recovery session '{session_id}'."
+        )
+        .into_diagnostic()?;
+        return Ok(());
+    }
+
+    if !yes {
+        let prompt = format!("Delete saved recovery session `{session_id}`?");
+        if !confirm.confirm_action(&prompt, "recovery session delete")? {
+            return Err(miette!("recovery session delete aborted by user"));
+        }
+    }
+
     let events = run_command(backend, CoreCommand::DeleteRecoverySession { session_id }).await?;
     let payload = events
         .into_iter()
@@ -876,6 +1134,7 @@ async fn run_sessions_delete(
             } => Some(RecoverSessionDeletedOutput {
                 session_id,
                 deleted,
+                dry_run: false,
             }),
             _ => None,
         })
@@ -976,5 +1235,370 @@ fn format_recoverability(rec: Recoverability) -> String {
         Recoverability::Overwritten => "Overwritten".to_string(),
         Recoverability::TrimSuspected => "TRIM?".to_string(),
         Recoverability::Unverified => "Unverified".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use broomie_core::platform::{PlatformProfile, StandardPaths};
+    use broomie_core::recovery::{
+        RecoveryCandidate, RecoveryExportSummary, RecoveryTier, ValidationLevel,
+    };
+    use broomie_core::{BroomieConfig, BroomieError, RecoverySessionSummary};
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::cli::{ConflictPolicyArg, RecoverExportArgs, RecoverImageArgs};
+
+    type RecordedImagePaths = Arc<Mutex<Option<(PathBuf, PathBuf, Option<PathBuf>)>>>;
+
+    struct ExportTestBackend {
+        total_candidates: usize,
+        omit_session_loaded: bool,
+        seen_exported_ids: Arc<Mutex<Vec<u64>>>,
+        seen_dest: Arc<Mutex<Option<PathBuf>>>,
+        seen_image_paths: RecordedImagePaths,
+    }
+
+    impl CoreBackend for ExportTestBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            _cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let total = self.total_candidates;
+            let omit = self.omit_session_loaded;
+            let seen_ids = self.seen_exported_ids.clone();
+            let seen_dest = self.seen_dest.clone();
+            let seen_image_paths = self.seen_image_paths.clone();
+            Box::pin(async move {
+                match cmd {
+                    CoreCommand::LoadRecoverySession {
+                        session_id,
+                        limit,
+                        offset,
+                        ..
+                    } => {
+                        if omit {
+                            return Ok(());
+                        }
+                        let start = offset.min(total);
+                        let end = start.saturating_add(limit).min(total);
+                        let candidates = (start..end)
+                            .map(|idx| RecoveryCandidate {
+                                id: (idx + 1) as u64,
+                                tier: RecoveryTier::RawCarving,
+                                kind: "PNG".to_string(),
+                                category: MediaCategory::Image,
+                                extension: "png".to_string(),
+                                original_name: Some(format!("file_{idx}.png")),
+                                virtual_path: None,
+                                offset: (idx as u64) * 4096,
+                                extents: Vec::new(),
+                                size_bytes: 512,
+                                validation: ValidationLevel::Validated,
+                                recoverability: Recoverability::High,
+                                timestamps: Default::default(),
+                                resident_data: None,
+                            })
+                            .collect();
+                        events
+                            .send(CoreEvent::RecoverySessionLoaded {
+                                session: RecoverySessionSummary {
+                                    id: session_id,
+                                    source_path: "/dev/null".to_string(),
+                                    source_kind: "Image".to_string(),
+                                    filesystem: "ext4".to_string(),
+                                    scan_mode: "UnusedOnly".to_string(),
+                                    tier_mask: 1,
+                                    total_bytes: 0,
+                                    scanned_bytes: 0,
+                                    status: "Completed".to_string(),
+                                    bad_ranges: Vec::new(),
+                                    candidate_count: total as u64,
+                                    created_at_ms: 1,
+                                    updated_at_ms: 1,
+                                },
+                                candidates,
+                                virtual_tree: Vec::new(),
+                            })
+                            .await
+                            .map_err(|e| BroomieError::Other(e.to_string()))?;
+                    }
+                    CoreCommand::ExportRecoveryCandidates {
+                        candidate_ids,
+                        dest_dir,
+                        dry_run,
+                        ..
+                    } => {
+                        let count = candidate_ids.len();
+                        if let Ok(mut g) = seen_ids.lock() {
+                            *g = candidate_ids;
+                        }
+                        if let Ok(mut g) = seen_dest.lock() {
+                            *g = Some(dest_dir);
+                        }
+                        events
+                            .send(CoreEvent::RecoveryExportCompleted(RecoveryExportSummary {
+                                total_requested: count,
+                                succeeded: count,
+                                skipped: 0,
+                                failed: 0,
+                                bytes_written: 0,
+                                dry_run,
+                                items: Vec::new(),
+                            }))
+                            .await
+                            .map_err(|e| BroomieError::Other(e.to_string()))?;
+                    }
+                    CoreCommand::CreateDiskImage {
+                        source_path,
+                        dest_img_path,
+                        resume_map_path,
+                        ..
+                    } => {
+                        if let Ok(mut g) = seen_image_paths.lock() {
+                            *g = Some((
+                                source_path.clone(),
+                                dest_img_path.clone(),
+                                resume_map_path.clone(),
+                            ));
+                        }
+                        events
+                            .send(CoreEvent::DiskImageCompleted(DiskImageSummary {
+                                source_path,
+                                image_path: dest_img_path.clone(),
+                                map_path: resume_map_path
+                                    .unwrap_or_else(|| default_image_map_path(&dest_img_path)),
+                                total_bytes: 4096,
+                                bytes_written: 4096,
+                                bytes_unreadable: 0,
+                                bad_ranges: Vec::new(),
+                                completed: true,
+                                cancelled: false,
+                            }))
+                            .await
+                            .map_err(|e| BroomieError::Other(e.to_string()))?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+        }
+
+        fn profile(&self) -> PlatformProfile {
+            PlatformProfile::detect()
+        }
+
+        fn config(&self) -> BroomieConfig {
+            BroomieConfig::default()
+        }
+
+        fn paths(&self) -> StandardPaths {
+            StandardPaths::for_home(PathBuf::from("/tmp"))
+        }
+    }
+
+    #[test]
+    fn resolve_cwd_path_resolves_relative_and_parent_segments() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let rel = resolve_cwd_path(PathBuf::from("./out/../final.img")).expect("resolve");
+        assert!(rel.is_absolute());
+        assert_eq!(rel, cwd.join("final.img"));
+    }
+
+    #[tokio::test]
+    async fn export_paginates_all_candidates_and_resolves_relative_dest() {
+        let seen_ids = Arc::new(Mutex::new(Vec::new()));
+        let seen_dest = Arc::new(Mutex::new(None));
+        let backend: Arc<dyn CoreBackend> = Arc::new(ExportTestBackend {
+            total_candidates: EXPORT_LOAD_PAGE_SIZE + 123,
+            omit_session_loaded: false,
+            seen_exported_ids: seen_ids.clone(),
+            seen_dest: seen_dest.clone(),
+            seen_image_paths: Arc::new(Mutex::new(None)),
+        });
+
+        let mut out = Vec::new();
+        run_export(
+            RecoverExportArgs {
+                session_id: "sess-1".to_string(),
+                dest: PathBuf::from("./relative-export-dest"),
+                ids: Vec::new(),
+                conflict: ConflictPolicyArg::Rename,
+                allow_unknown_dest: false,
+                dry_run: false,
+                yes: true,
+                json: true,
+            },
+            &backend,
+            &ConfirmPolicy::RefuseNonInteractive,
+            &mut out,
+        )
+        .await
+        .expect("paginated export");
+
+        let exported = seen_ids.lock().expect("ids").clone();
+        assert_eq!(exported.len(), EXPORT_LOAD_PAGE_SIZE + 123);
+        assert_eq!(exported.first().copied(), Some(1));
+        assert_eq!(
+            exported.last().copied(),
+            Some((EXPORT_LOAD_PAGE_SIZE + 123) as u64)
+        );
+        let dest = seen_dest.lock().expect("dest").clone().expect("dest set");
+        assert!(dest.is_absolute());
+        assert!(dest.ends_with("relative-export-dest"));
+    }
+
+    #[tokio::test]
+    async fn export_errors_when_recovery_session_loaded_missing() {
+        let backend: Arc<dyn CoreBackend> = Arc::new(ExportTestBackend {
+            total_candidates: 0,
+            omit_session_loaded: true,
+            seen_exported_ids: Arc::new(Mutex::new(Vec::new())),
+            seen_dest: Arc::new(Mutex::new(None)),
+            seen_image_paths: Arc::new(Mutex::new(None)),
+        });
+        let mut out = Vec::new();
+        let err = run_export(
+            RecoverExportArgs {
+                session_id: "sess-missing".to_string(),
+                dest: PathBuf::from("/tmp/export"),
+                ids: Vec::new(),
+                conflict: ConflictPolicyArg::Rename,
+                allow_unknown_dest: false,
+                dry_run: true,
+                yes: false,
+                json: true,
+            },
+            &backend,
+            &ConfirmPolicy::AlwaysYes,
+            &mut out,
+        )
+        .await
+        .expect_err("missing RecoverySessionLoaded must fail");
+        assert!(err.to_string().contains("RecoverySessionLoaded"));
+    }
+
+    #[tokio::test]
+    async fn image_overwrite_guard_confirmation_and_dry_run() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let existing_out = tmp.path().join("disk.img");
+        std::fs::write(&existing_out, b"existing").expect("write existing");
+        let seen_image_paths = Arc::new(Mutex::new(None));
+        let backend: Arc<dyn CoreBackend> = Arc::new(ExportTestBackend {
+            total_candidates: 0,
+            omit_session_loaded: false,
+            seen_exported_ids: Arc::new(Mutex::new(Vec::new())),
+            seen_dest: Arc::new(Mutex::new(None)),
+            seen_image_paths: seen_image_paths.clone(),
+        });
+
+        // 1. Existing --out without --map or --force fails
+        let mut out = Vec::new();
+        let err = run_image(
+            RecoverImageArgs {
+                source: PathBuf::from("./src.img"),
+                out: existing_out.clone(),
+                map: None,
+                allow_unknown_dest: false,
+                force: false,
+                dry_run: false,
+                yes: true,
+                detach: false,
+                json: false,
+            },
+            &backend,
+            &ConfirmPolicy::AlwaysYes,
+            &mut out,
+        )
+        .await
+        .expect_err("existing --out without --force or --map must fail");
+        assert!(err.to_string().contains("refusing to overwrite"));
+
+        // 2. Non-interactive without --yes or --dry-run refuses even with --force
+        let fresh_out = tmp.path().join("fresh.img");
+        let err_confirm = run_image(
+            RecoverImageArgs {
+                source: PathBuf::from("./src.img"),
+                out: fresh_out.clone(),
+                map: None,
+                allow_unknown_dest: false,
+                force: false,
+                dry_run: false,
+                yes: false,
+                detach: false,
+                json: false,
+            },
+            &backend,
+            &ConfirmPolicy::RefuseNonInteractive,
+            &mut out,
+        )
+        .await
+        .expect_err("non-interactive without --yes must refuse");
+        assert!(err_confirm.to_string().contains("refusing non-interactive"));
+
+        // 3. --dry-run succeeds without dispatching CreateDiskImage
+        let mut dry_out = Vec::new();
+        run_image(
+            RecoverImageArgs {
+                source: PathBuf::from("./src.img"),
+                out: fresh_out.clone(),
+                map: None,
+                allow_unknown_dest: false,
+                force: false,
+                dry_run: true,
+                yes: false,
+                detach: false,
+                json: true,
+            },
+            &backend,
+            &ConfirmPolicy::RefuseNonInteractive,
+            &mut dry_out,
+        )
+        .await
+        .expect("dry-run image");
+        let dry_val: serde_json::Value = serde_json::from_slice(&dry_out).expect("dry json");
+        assert_eq!(dry_val["dry_run"], true);
+        assert!(seen_image_paths.lock().expect("lock").is_none());
+
+        // 4. --map resume allows existing --out and resolves relative paths
+        let mut resume_out = Vec::new();
+        run_image(
+            RecoverImageArgs {
+                source: PathBuf::from("./src.img"),
+                out: existing_out.clone(),
+                map: Some(PathBuf::from("./resume.map")),
+                allow_unknown_dest: false,
+                force: false,
+                dry_run: false,
+                yes: true,
+                detach: false,
+                json: true,
+            },
+            &backend,
+            &ConfirmPolicy::RefuseNonInteractive,
+            &mut resume_out,
+        )
+        .await
+        .expect("resume image");
+        let (src, dst, map) = seen_image_paths
+            .lock()
+            .expect("lock")
+            .clone()
+            .expect("CreateDiskImage dispatched");
+        assert!(src.is_absolute());
+        assert_eq!(dst, existing_out);
+        assert!(map.expect("map").is_absolute());
     }
 }

@@ -3,6 +3,7 @@
 //!
 //! Adapted from `sudo-py-dev/reclaim` (`drives/*`, `partition.rs`) under the MIT License.
 
+#[cfg(target_os = "linux")]
 pub mod linux;
 pub mod macos;
 pub mod partition;

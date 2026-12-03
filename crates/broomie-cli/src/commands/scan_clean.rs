@@ -1,12 +1,11 @@
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use broomie_core::cleaners::dev::docker::deduplicate_overlapping_prune_items;
 use broomie_core::cleaners::{
-    CleanItem, CleanerCategory, ProjectActivityStatus, RiskLevel, ScanFilter,
-    cargo_sweep_items_for_target, scan_external_volume,
+    CleanItem, CleanerCategory, ProjectActivityStatus, RiskLevel, ScanFilter, scan_external_volume,
 };
 use broomie_core::platform::{
     ElevationCredential, ElevationPassword, PlatformProfile, PrivilegeLevel,
@@ -444,44 +443,17 @@ pub async fn run_dev(
             filter: None,
             idle_days_override: args.idle_days,
             include_recent_projects: args.all || sweep_days.is_some(),
-            sweep_days: None,
+            sweep_days,
         },
     )
     .await?;
 
     let mut summary = extract_scan_summary(scan_events)?;
 
-    if let Some(max_age_days) = sweep_days {
-        let rust_roots = detect_rust_project_roots(&summary.items);
-        if !args.all {
-            summary
-                .items
-                .retain(|i| !matches!(i.activity, Some(ProjectActivityStatus::Recent { .. })));
-        }
-
-        if !rust_roots.is_empty() {
-            let sweep_items = tokio::task::spawn_blocking(move || {
-                let mut collected = Vec::new();
-                for root in rust_roots {
-                    collected.extend(cargo_sweep_items_for_target(&root, max_age_days));
-                }
-                collected
-            })
-            .await
-            .into_diagnostic()?;
-
-            let mut seen: HashSet<(String, PathBuf)> = summary
-                .items
-                .iter()
-                .map(|i| (i.id.clone(), i.path.clone()))
-                .collect();
-            for item in sweep_items {
-                if seen.insert((item.id.clone(), item.path.clone())) {
-                    summary.items.push(item);
-                }
-            }
-        }
-
+    if sweep_days.is_some() && !args.all {
+        summary
+            .items
+            .retain(|i| !matches!(i.activity, Some(ProjectActivityStatus::Recent { .. })));
         summary.total_bytes = summary
             .items
             .iter()
@@ -520,6 +492,7 @@ pub async fn run_dev(
             i.selected_by_default
                 || (sweep_days.is_some()
                     && i.cleaner_id == "dev.rust.sweep"
+                    && i.active_pids.is_empty()
                     && !i
                         .allowed_root
                         .as_ref()
@@ -558,34 +531,6 @@ pub async fn run_dev(
     }
 
     write_clean_human(out, &clean_summary)
-}
-
-fn detect_rust_project_roots(items: &[CleanItem]) -> Vec<PathBuf> {
-    let mut seen = HashSet::new();
-    let mut roots = Vec::new();
-
-    for item in items {
-        if item.category != CleanerCategory::DevProject {
-            continue;
-        }
-        let mut candidates: Vec<&Path> = Vec::new();
-        if item.path.file_name().and_then(|n| n.to_str()) == Some("target")
-            && let Some(parent) = item.path.parent()
-        {
-            candidates.push(parent);
-        }
-        if let Some(ref allowed) = item.allowed_root {
-            candidates.push(allowed.as_path());
-        }
-        for root in candidates {
-            if root.join("Cargo.toml").is_file() && seen.insert(root.to_path_buf()) {
-                roots.push(root.to_path_buf());
-            }
-        }
-    }
-
-    roots.sort();
-    roots
 }
 
 pub async fn run_installers(

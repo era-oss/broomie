@@ -8,7 +8,10 @@ use broomie_platform::{
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
-use crate::fs_util::{emit_progress, is_excluded, make_item_id, measure_path, run_blocking_scan};
+use crate::fs_util::{
+    MIN_TEMP_ENTRY_AGE, emit_progress, is_excluded, is_protected_cleaner_target, is_real_dir,
+    is_temp_entry_aged_at_least, make_item_id, measure_path, run_blocking_scan,
+};
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
 };
@@ -43,11 +46,20 @@ pub fn collect_windows_candidates(
 
     // %TEMP%
     if let Some(temp_root) = paths.expand_template("%TEMP%")
-        && temp_root.is_dir()
+        && is_real_dir(&temp_root)
         && let Ok(entries) = std::fs::read_dir(&temp_root)
     {
         for entry in entries.flatten() {
             let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if !is_temp_entry_aged_at_least(&p, &meta, MIN_TEMP_ENTRY_AGE) {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
             // Chocolatey temp cache is emitted separately when PackageManager::Choco is present.
             if profile.has_pkg_manager(PackageManager::Choco)
@@ -70,7 +82,7 @@ pub fn collect_windows_candidates(
 
     // %LOCALAPPDATA%/CrashDumps
     if let Some(crash_dumps) = paths.expand_template("%LOCALAPPDATA%/CrashDumps")
-        && crash_dumps.exists()
+        && std::fs::symlink_metadata(&crash_dumps).is_ok_and(|m| !m.file_type().is_symlink())
     {
         candidates.push(WindowsCandidate {
             id_suffix: "crashdumps".to_string(),
@@ -93,7 +105,7 @@ pub fn collect_windows_candidates(
         .join("DeliveryOptimization")
         .join("Cache");
     if delivery_opt.exists() {
-        let ps_script = "Get-ChildItem -LiteralPath (Join-Path $env:WINDIR 'SoftwareDistribution\\DeliveryOptimization\\Cache') -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue";
+        let ps_script = "Get-ChildItem -LiteralPath (Join-Path $env:WINDIR 'SoftwareDistribution\\DeliveryOptimization\\Cache') -Force -ErrorAction Stop | Remove-Item -Recurse -Force -ErrorAction Stop";
         let elevation = if needs_elev {
             ElevationPlan::for_command(
                 profile,
@@ -129,7 +141,7 @@ pub fn collect_windows_candidates(
     // Windows Update Download Cache
     let wu_download = windir.join("SoftwareDistribution").join("Download");
     if wu_download.exists() {
-        let ps_script = "Stop-Service -Name wuauserv -Force -ErrorAction SilentlyContinue; Get-ChildItem -LiteralPath (Join-Path $env:WINDIR 'SoftwareDistribution\\Download') -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue; Start-Service -Name wuauserv -ErrorAction SilentlyContinue";
+        let ps_script = "Stop-Service -Name wuauserv -Force -ErrorAction Stop; try { Get-ChildItem -LiteralPath (Join-Path $env:WINDIR 'SoftwareDistribution\\Download') -Force -ErrorAction Stop | Remove-Item -Recurse -Force -ErrorAction Stop } finally { Start-Service -Name wuauserv }";
         let elevation = if needs_elev {
             ElevationPlan::for_command(
                 profile,
@@ -264,14 +276,26 @@ impl CleanerModule for WindowsSystemCleaner {
                 if cancel_bg.is_cancelled() {
                     return Err(CleanerError::Cancelled);
                 }
-                if is_excluded(&cand.path, &excludes) {
+                if is_excluded(&cand.path, &excludes)
+                    || (matches!(cand.method, CleanMethod::FileDelete)
+                        && is_protected_cleaner_target(&cand.path))
+                {
                     continue;
                 }
 
                 let (size_bytes, file_count) = measure_path(&cand.path, &cancel_bg)?;
-                if size_bytes == 0 && file_count == 0 {
+                let permission_gated =
+                    cand.requires_elevation.is_some() && std::fs::read_dir(&cand.path).is_err();
+
+                if size_bytes == 0 && file_count == 0 && !permission_gated {
                     continue;
                 }
+
+                let file_count = if file_count == 0 && permission_gated {
+                    1
+                } else {
+                    file_count
+                };
 
                 total_files = total_files.saturating_add(file_count);
                 total_bytes = total_bytes.saturating_add(size_bytes);

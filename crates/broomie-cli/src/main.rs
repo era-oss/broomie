@@ -2232,6 +2232,7 @@ mod tests {
             paths: StandardPaths,
             profile: PlatformProfile,
             items: Vec<broomie_core::cleaners::CleanItem>,
+            seen_sweep_days: std::sync::Arc<std::sync::Mutex<Option<Option<u64>>>>,
         }
 
         impl CoreBackend for RustSweepMockBackend {
@@ -2251,9 +2252,30 @@ mod tests {
                 'life0: 'async_trait,
                 Self: 'async_trait,
             {
-                let items = self.items.clone();
+                let mut items = self.items.clone();
+                let seen_sweep_days = self.seen_sweep_days.clone();
                 Box::pin(async move {
-                    if let CoreCommand::ScanCleaners { profile, .. } = cmd {
+                    if let CoreCommand::ScanCleaners {
+                        profile,
+                        sweep_days,
+                        ..
+                    } = cmd
+                    {
+                        if let Ok(mut guard) = seen_sweep_days.lock() {
+                            *guard = Some(sweep_days);
+                        }
+                        if let Some(max_age_days) = sweep_days {
+                            for item in self.items.iter() {
+                                if let Some(root) = &item.allowed_root {
+                                    items.extend(
+                                        broomie_core::cleaners::cargo_sweep_items_for_target(
+                                            root,
+                                            max_age_days,
+                                        ),
+                                    );
+                                }
+                            }
+                        }
                         let total_bytes = items.iter().fold(0u64, |acc, i| acc + i.size_bytes);
                         let selected_bytes = items
                             .iter()
@@ -2306,8 +2328,9 @@ mod tests {
             notes: None,
         };
 
+        let seen_sweep_days = std::sync::Arc::new(std::sync::Mutex::new(None));
         let sweep_backend: Arc<dyn CoreBackend> = Arc::new(RustSweepMockBackend {
-            paths: StandardPaths::for_home(home),
+            paths: StandardPaths::for_home(home.clone()),
             profile: PlatformProfile {
                 os: OsKind::Linux(broomie_core::platform::LinuxDistro::Arch),
                 arch: "x86_64".to_string(),
@@ -2321,6 +2344,7 @@ mod tests {
                 elevation_tools: Vec::new(),
             },
             items: vec![recent_item],
+            seen_sweep_days: seen_sweep_days.clone(),
         });
 
         let days_str = broomie_core::cleaners::DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS.to_string();
@@ -2330,6 +2354,13 @@ mod tests {
         execute_cli(cli_dev, sweep_backend, &mut out_dev)
             .await
             .expect("dev --sweep-days --json");
+        assert_eq!(
+            *seen_sweep_days.lock().expect("lock sweep_days"),
+            Some(Some(
+                broomie_core::cleaners::DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS
+            )),
+            "run_dev must forward sweep_days directly to CoreCommand::ScanCleaners"
+        );
         let val_dev: serde_json::Value = serde_json::from_slice(&out_dev).expect("valid json");
         let items = val_dev["items"].as_array().expect("items array");
         assert!(
@@ -2343,6 +2374,37 @@ mod tests {
                 .iter()
                 .any(|i| i["id"] == "dev.projects:my-rust-crate"),
             "recent whole target/ item should not be included when --all is omitted"
+        );
+
+        // Verify RealCoreBackend enforces config.excludes on --sweep-days (no CLI bypass)
+        let mut excluded_cfg = BroomieConfig::default();
+        excluded_cfg
+            .excludes
+            .push(proj.to_string_lossy().into_owned());
+        let real_backend: Arc<dyn CoreBackend> = Arc::new(
+            broomie_core::RealCoreBackend::with_context(
+                PlatformProfile::detect(),
+                StandardPaths::for_home(home),
+                excluded_cfg,
+                None,
+            )
+            .expect("RealCoreBackend"),
+        );
+        let cli_real = Cli::try_parse_from(["broomie", "dev", "--sweep-days", &days_str, "--json"])
+            .expect("parse real dev --sweep-days");
+        let mut out_real = Vec::new();
+        execute_cli(cli_real, real_backend, &mut out_real)
+            .await
+            .expect("real dev --sweep-days --json");
+        let val_real: serde_json::Value = serde_json::from_slice(&out_real).expect("real json");
+        let real_items = val_real["items"].as_array().expect("real items array");
+        assert!(
+            !real_items.iter().any(|i| {
+                i["path"]
+                    .as_str()
+                    .is_some_and(|p| p.starts_with(proj.to_string_lossy().as_ref()))
+            }),
+            "excluded project must not emit dev.rust.sweep items: {real_items:?}"
         );
     }
 
@@ -4541,6 +4603,7 @@ mod tests {
             "/dev/sdb",
             "--out",
             "/tmp/sdb.img",
+            "--yes",
             "--json",
         ])
         .unwrap_or_else(|e| panic!("parse image: {e}"));
@@ -4586,6 +4649,7 @@ mod tests {
             "sessions",
             "delete",
             "mock-recovery-session-1",
+            "--yes",
             "--json",
         ])
         .unwrap_or_else(|e| panic!("parse sdel: {e}"));

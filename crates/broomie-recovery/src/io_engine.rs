@@ -71,11 +71,10 @@ impl SourceFile {
         let file = open_source_readonly(path)?;
         let meta = file.metadata()?;
         let mut size_bytes = meta.len();
-        let mut sector_size = 512u32;
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            use std::os::unix::fs::FileTypeExt;
             if meta.file_type().is_block_device() || size_bytes == 0 {
                 let mut cloned = file.try_clone()?;
                 if let Ok(end) = cloned.seek(SeekFrom::End(0))
@@ -83,28 +82,32 @@ impl SourceFile {
                 {
                     size_bytes = end;
                 }
-                #[cfg(target_os = "linux")]
-                {
-                    let rdev = meta.rdev();
-                    let maj = nix::sys::stat::major(rdev);
-                    let min = nix::sys::stat::minor(rdev);
-                    let sys_base = Path::new("/sys/dev/block").join(format!("{maj}:{min}"));
-                    if size_bytes == 0
-                        && let Ok(s) = std::fs::read_to_string(sys_base.join("size"))
-                        && let Ok(sectors) = s.trim().parse::<u64>()
-                    {
-                        size_bytes = sectors.saturating_mul(512);
-                    }
-                    if let Ok(s) =
-                        std::fs::read_to_string(sys_base.join("queue/logical_block_size"))
-                        && let Ok(bs) = s.trim().parse::<u32>()
-                        && bs >= 512
-                    {
-                        sector_size = bs.min(MAX_SECTOR_SIZE);
-                    }
-                }
             }
         }
+
+        #[cfg(target_os = "linux")]
+        let sector_size = {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            if meta.file_type().is_block_device() || size_bytes == 0 {
+                let rdev = meta.rdev();
+                let maj = nix::sys::stat::major(rdev);
+                let min = nix::sys::stat::minor(rdev);
+                let sys_base = Path::new("/sys/dev/block").join(format!("{maj}:{min}"));
+                if size_bytes == 0
+                    && let Ok(s) = std::fs::read_to_string(sys_base.join("size"))
+                    && let Ok(sectors) = s.trim().parse::<u64>()
+                {
+                    size_bytes = sectors.saturating_mul(512);
+                }
+                std::fs::read_to_string(sys_base.join("queue/logical_block_size"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .filter(|&bs| bs >= 512)
+                    .map_or(512, |bs| bs.min(MAX_SECTOR_SIZE))
+            } else {
+                512
+            }
+        };
 
         #[cfg(windows)]
         {
@@ -117,6 +120,9 @@ impl SourceFile {
                 }
             }
         }
+
+        #[cfg(not(target_os = "linux"))]
+        let sector_size = 512u32;
 
         Ok(Self {
             file,

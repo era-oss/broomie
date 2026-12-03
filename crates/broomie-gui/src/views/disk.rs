@@ -835,7 +835,7 @@ fn render_dupes_hygiene<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ScanDiskRoot);
+            dispatch(s, tx, GuiAction::ScanExactDuplicates);
         })
         .build(k)
         .key("disk-hygiene-scan-btn");

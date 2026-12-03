@@ -13,7 +13,9 @@ use rayon::prelude::*;
 use tokio_util::sync::CancellationToken;
 
 use crate::dev::go::has_go_cache_readme_signature;
-use crate::dev::rust::{DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS, cargo_sweep_items_for_target};
+use crate::dev::rust::{
+    DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS, cargo_sweep_items_for_target_with_cancel,
+};
 use crate::error::CleanerError;
 use crate::fs_util::{
     is_excluded, is_protected_cleaner_target, list_processes_blocking_safe, make_item_id,
@@ -208,7 +210,7 @@ impl CleanerModule for HomeProjectScanner {
             .root_override
             .clone()
             .unwrap_or_else(|| ctx.paths.home.clone());
-        if !scan_root.is_dir() {
+        if !is_real_dir(&scan_root) {
             return Ok(Vec::new());
         }
 
@@ -227,7 +229,7 @@ impl CleanerModule for HomeProjectScanner {
                     return Err(CleanerError::Cancelled);
                 }
                 let wt_root = scan_root.join(wt_rel);
-                if wt_root.is_dir() && !is_excluded(&wt_root, &excludes) {
+                if is_real_dir(&wt_root) && !is_excluded(&wt_root, &excludes) {
                     artifacts.extend(collect_project_artifacts(&wt_root, &excludes, &cancel_bg)?);
                 }
             }
@@ -352,11 +354,12 @@ impl CleanerModule for HomeProjectScanner {
                         notes,
                     }];
 
-                    if art.is_rust_target {
-                        for mut sweep_item in cargo_sweep_items_for_target(
+                    if art.is_rust_target && !selected_by_default {
+                        for mut sweep_item in cargo_sweep_items_for_target_with_cancel(
                             &art.project_dir,
                             DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS,
-                        ) {
+                            &cancel_bg,
+                        )? {
                             if is_excluded(&sweep_item.path, &excludes)
                                 || is_protected_cleaner_target(&sweep_item.path)
                             {
@@ -402,6 +405,10 @@ fn collect_project_artifacts(
     excludes: &[String],
     cancel: &CancellationToken,
 ) -> Result<Vec<DetectedArtifact>, CleanerError> {
+    if !is_real_dir(root) {
+        return Ok(Vec::new());
+    }
+
     let collected: Arc<Mutex<Vec<DetectedArtifact>>> = Arc::new(Mutex::new(Vec::new()));
     let collected_cb = Arc::clone(&collected);
     let excludes_owned: Vec<String> = excludes.to_vec();
@@ -723,6 +730,17 @@ fn collect_project_artifacts(
             return Err(CleanerError::Cancelled);
         }
         if let Err(err) = entry {
+            if err.is_busy() {
+                tracing::warn!(
+                    path = %root.display(),
+                    error = %err,
+                    "jwalk busy timeout during project artifact scan"
+                );
+                return Err(CleanerError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    err.to_string(),
+                )));
+            }
             tracing::debug!(error = %err, "skipping unreadable project entry");
         }
     }

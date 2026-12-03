@@ -103,10 +103,9 @@ impl StandardPaths {
             if cfg!(target_os = "macos") {
                 trash_dirs.push(home.join(".Trash"));
             } else if cfg!(target_os = "windows") {
-                let sys_drive = env::var_os("SystemDrive")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(r"C:\"));
-                trash_dirs.push(sys_drive.join("$Recycle.Bin"));
+                trash_dirs.push(windows_recycle_bin_dir(
+                    env::var_os("SystemDrive").as_deref(),
+                ));
             }
 
             Ok(Self {
@@ -293,6 +292,19 @@ fn has_unresolved_var(s: &str) -> bool {
     false
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
+fn windows_recycle_bin_dir(system_drive: Option<&std::ffi::OsStr>) -> PathBuf {
+    let mut base = system_drive
+        .map(|s| s.to_string_lossy().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| r"C:\".to_string());
+    if !base.ends_with(['\\', '/']) {
+        base.push('\\');
+    }
+    base.push_str("$Recycle.Bin");
+    PathBuf::from(base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,6 +419,28 @@ mod tests {
         assert_eq!(
             paths.expand_template("$XDG_STATE_HOME/nvim"),
             Some(home.join(".local/state/nvim"))
+        );
+    }
+
+    #[test]
+    fn windows_recycle_bin_dir_formats_drive_without_trailing_slash() {
+        use std::ffi::OsStr;
+
+        assert_eq!(
+            windows_recycle_bin_dir(Some(OsStr::new("C:"))),
+            PathBuf::from(r"C:\$Recycle.Bin")
+        );
+        assert_eq!(
+            windows_recycle_bin_dir(Some(OsStr::new(r"C:\"))),
+            PathBuf::from(r"C:\$Recycle.Bin")
+        );
+        assert_eq!(
+            windows_recycle_bin_dir(Some(OsStr::new("D:"))),
+            PathBuf::from(r"D:\$Recycle.Bin")
+        );
+        assert_eq!(
+            windows_recycle_bin_dir(None),
+            PathBuf::from(r"C:\$Recycle.Bin")
         );
     }
 }

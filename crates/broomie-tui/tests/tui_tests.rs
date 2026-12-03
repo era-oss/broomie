@@ -470,6 +470,7 @@ async fn key_and_mouse_actions_drive_state_and_headless_clipboard_fallback() {
             cpu_percent: 0.0,
             memory_bytes: 0,
             age_secs: 30,
+            start_time_secs: 1_700_000_000,
             children: Vec::new(),
         }],
         total_agents: 1,
@@ -2601,6 +2602,7 @@ async fn phase_c_agents_preserve_collapsed_state_and_zero_debug_leaks() {
         cpu_percent: 2.0,
         memory_bytes: 64 * 1024 * 1024,
         age_secs: 10,
+        start_time_secs: 1_700_000_000,
         children: vec![AgentNode {
             pid: 5001,
             ppid: Some(5000),
@@ -2617,6 +2619,7 @@ async fn phase_c_agents_preserve_collapsed_state_and_zero_debug_leaks() {
             cpu_percent: 0.5,
             memory_bytes: 16 * 1024 * 1024,
             age_secs: 5,
+            start_time_secs: 1_700_000_005,
             children: Vec::new(),
         }],
     });

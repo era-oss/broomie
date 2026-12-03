@@ -414,7 +414,16 @@ fn classifier_detects_reused_parent_pid_and_non_systemd_subreapers() {
     older_orphan.start_time_secs = 1_700_000_000;
 
     let tini = make_proc(260, Some(1), Some(260), "tini");
-    let tini_orphan = make_proc(460, Some(260), Some(460), "rust-analyzer");
+    let mut tini_orphan = make_proc(460, Some(260), Some(460), "rust-analyzer");
+    tini_orphan.cwd = Some(PathBuf::from("/tmp/.claude/worktrees/feat-x"));
+
+    let standalone_lsp = make_proc(461, Some(1), Some(461), "rust-analyzer");
+    let standalone_vite = make_proc(462, Some(1), Some(462), "vite");
+    let mut systemd_user = make_proc(270, Some(1), Some(270), "systemd");
+    systemd_user.cmd = vec!["systemd".into(), "--user".into()];
+    let systemd_mcp = make_proc(463, Some(270), Some(463), "mcp-server");
+    let launchd = make_proc(280, None, Some(280), "launchd");
+    let launchd_mcp = make_proc(464, Some(280), Some(464), "mcp-server");
 
     let procs = vec![
         make_proc(1, None, Some(1), "systemd"),
@@ -423,6 +432,12 @@ fn classifier_detects_reused_parent_pid_and_non_systemd_subreapers() {
         older_orphan,
         tini,
         tini_orphan,
+        standalone_lsp,
+        standalone_vite,
+        systemd_user,
+        systemd_mcp,
+        launchd,
+        launchd_mcp,
     ];
     let backend = MockProcessBackend::new(procs, 300);
     let sigs = AgentSignatures::default();
@@ -433,6 +448,15 @@ fn classifier_detects_reused_parent_pid_and_non_systemd_subreapers() {
 
     let tini_node = snap.roots.iter().find(|n| n.pid == 460).unwrap();
     assert_eq!(tini_node.state, AgentState::OrphanedHelper);
+
+    for pid in [461, 462, 463, 464] {
+        let node = snap.roots.iter().find(|n| n.pid == pid).unwrap();
+        assert_eq!(
+            node.state,
+            AgentState::Active,
+            "PID {pid} without coding-agent provenance must not be marked OrphanedHelper"
+        );
+    }
 }
 
 #[test]
@@ -532,6 +556,263 @@ fn reaper_protects_non_ancestor_session_parents_and_handles_pid_reuse_and_zombie
     assert!(reuse_rep.reaped_pids.contains(&900));
     assert_eq!(
         *reuse_backend.signals.lock().unwrap(),
+        vec![SignalKind::SigTerm]
+    );
+}
+
+#[test]
+fn data02_sandbox_provenance_fail_closed_reaper_and_linux_zombie_check() {
+    use broomie_platform::{PlatformError, ProcessSignaler};
+    use std::sync::Mutex;
+
+    // 1. Generic OS sandbox binaries without harness ancestor or agent cmdline provenance are ignored,
+    //    while bwrap under a harness or with explicit agent cmdline provenance IS included.
+    let sigs = AgentSignatures::default();
+    let mut flatpak_bwrap = make_proc(710, Some(1), Some(710), "bwrap");
+    flatpak_bwrap.cmd = vec![
+        "bwrap".into(),
+        "--ro-bind".into(),
+        "/usr".into(),
+        "/usr".into(),
+    ];
+    assert_eq!(sigs.match_process(&flatpak_bwrap), None);
+
+    let mut plain_sandbox = make_proc(711, Some(1), Some(711), "sandbox-exec");
+    plain_sandbox.cmd = vec!["sandbox-exec".into(), "-p".into(), "(version 1)".into()];
+    assert_eq!(sigs.match_process(&plain_sandbox), None);
+
+    let mut agent_bwrap = make_proc(712, Some(1), Some(712), "bwrap");
+    agent_bwrap.cmd = vec![
+        "bwrap".into(),
+        "--ro-bind".into(),
+        "/tmp/.claude/worktrees/feat".into(),
+        "/work".into(),
+        "sh".into(),
+    ];
+    assert_eq!(
+        sigs.match_process(&agent_bwrap),
+        Some(("agent.helper".to_string(), AgentRole::Helper))
+    );
+
+    let mut wrapped_claude_bwrap = make_proc(715, Some(1), Some(715), "bwrap");
+    wrapped_claude_bwrap.cmd = vec![
+        "bwrap".into(),
+        "--ro-bind".into(),
+        "/usr".into(),
+        "/usr".into(),
+        "claude-code".into(),
+    ];
+    assert!(sigs.match_process(&wrapped_claude_bwrap).is_some());
+
+    let harness_parent = make_proc(713, Some(1), Some(713), "claude");
+    let harness_child_bwrap = make_proc(714, Some(713), Some(713), "bwrap");
+    let sandbox_backend = MockProcessBackend::new(
+        vec![
+            make_proc(1, None, Some(1), "systemd"),
+            make_proc(300, Some(1), Some(300), "broomie"),
+            flatpak_bwrap,
+            harness_parent,
+            harness_child_bwrap,
+        ],
+        300,
+    );
+    let sandbox_snap =
+        scan_agent_tree(&sandbox_backend, &sigs, &ClassifierThresholds::default()).unwrap();
+    let claude_root = sandbox_snap.roots.iter().find(|n| n.pid == 713).unwrap();
+    assert!(claude_root.children.iter().any(|c| c.pid == 714));
+    assert!(!sandbox_snap.roots.iter().any(|n| n.pid == 710));
+
+    // 2. Reaper fails closed when list_processes() returns Err.
+    struct FailingInspector;
+    impl ProcessInspector for FailingInspector {
+        fn list_processes(&self) -> Result<Vec<ProcessInfo>, PlatformError> {
+            Err(PlatformError::System("proc unavailable".into()))
+        }
+        fn is_process_alive(&self, _pid: u32) -> bool {
+            true
+        }
+        fn current_pid(&self) -> u32 {
+            300
+        }
+        fn protected_ancestor_pids(&self) -> Vec<u32> {
+            vec![0, 1, 300]
+        }
+    }
+    impl ProcessSignaler for FailingInspector {
+        fn send_signal(&self, _pid: u32, _signal: SignalKind) -> Result<(), PlatformError> {
+            panic!("must never signal when list_processes fails");
+        }
+        fn send_signal_pgid(&self, _pgid: u32, _signal: SignalKind) -> Result<(), PlatformError> {
+            panic!("must never signal when list_processes fails");
+        }
+        fn terminate_tree(&self, _root_pid: u32, _force: bool) -> Result<Vec<u32>, PlatformError> {
+            panic!("must never terminate_tree when list_processes fails");
+        }
+    }
+    let reaper = AgentReaper::new(Duration::from_millis(10));
+    assert!(
+        reaper
+            .execute(
+                &ReapAction::GracefulKill { pid: 500 },
+                &sandbox_snap,
+                &FailingInspector,
+                &FailingInspector,
+                false
+            )
+            .is_err()
+    );
+
+    // 3. Enforce is_critical_session_process on GracefulKill and ForceTreeKill too.
+    let crit_procs = vec![
+        make_proc(1, None, Some(1), "systemd"),
+        make_proc(300, Some(1), Some(300), "broomie"),
+        make_proc(810, Some(1), Some(810), "bash"),
+    ];
+    let crit_backend = MockProcessBackend::new(crit_procs, 300);
+    let crit_snap =
+        scan_agent_tree(&crit_backend, &sigs, &ClassifierThresholds::default()).unwrap();
+    let gk_crit = reaper
+        .execute(
+            &ReapAction::GracefulKill { pid: 810 },
+            &crit_snap,
+            &crit_backend,
+            &crit_backend,
+            false,
+        )
+        .unwrap();
+    assert!(gk_crit.skipped_protected_pids.contains(&810));
+    let fk_crit = reaper
+        .execute(
+            &ReapAction::ForceTreeKill { pid: 810 },
+            &crit_snap,
+            &crit_backend,
+            &crit_backend,
+            false,
+        )
+        .unwrap();
+    assert!(fk_crit.skipped_protected_pids.contains(&810));
+    assert!(crit_backend.recorded_signals().is_empty());
+
+    // 4. Linux ReapZombieParent: is_process_alive(zombie_pid) == false for zombies (Z),
+    //    yet list_processes() still reports the zombie child -> must still terminate parent when force_parent_kill=true.
+    struct LinuxZombieBackend {
+        signals: Mutex<Vec<(u32, SignalKind)>>,
+    }
+    impl ProcessInspector for LinuxZombieBackend {
+        fn list_processes(&self) -> Result<Vec<ProcessInfo>, PlatformError> {
+            let mut z = make_proc(402, Some(400), Some(400), "chrome-headless");
+            z.status = ProcessStatus::Zombie;
+            Ok(vec![
+                make_proc(1, None, Some(1), "systemd"),
+                make_proc(300, Some(1), Some(300), "broomie"),
+                make_proc(400, Some(1), Some(400), "claude"),
+                z,
+            ])
+        }
+        fn is_process_alive(&self, pid: u32) -> bool {
+            // Linux /proc check returns false for zombie 402!
+            pid != 402
+        }
+        fn current_pid(&self) -> u32 {
+            300
+        }
+        fn protected_ancestor_pids(&self) -> Vec<u32> {
+            vec![0, 1, 300]
+        }
+    }
+    impl ProcessSignaler for LinuxZombieBackend {
+        fn send_signal(&self, pid: u32, signal: SignalKind) -> Result<(), PlatformError> {
+            self.signals.lock().unwrap().push((pid, signal));
+            Ok(())
+        }
+        fn send_signal_pgid(&self, _pgid: u32, _signal: SignalKind) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn terminate_tree(&self, _root_pid: u32, _force: bool) -> Result<Vec<u32>, PlatformError> {
+            Ok(Vec::new())
+        }
+    }
+    let lz_backend = LinuxZombieBackend {
+        signals: Mutex::new(Vec::new()),
+    };
+    let lz_snap = scan_agent_tree(&lz_backend, &sigs, &ClassifierThresholds::default()).unwrap();
+    let lz_reaper = AgentReaper::new(Duration::from_millis(20));
+    let lz_rep = lz_reaper
+        .execute(
+            &ReapAction::ReapZombieParent {
+                zombie_pid: 402,
+                parent_pid: 400,
+                force_parent_kill: true,
+            },
+            &lz_snap,
+            &lz_backend,
+            &lz_backend,
+            false,
+        )
+        .unwrap();
+    assert!(lz_rep.reaped_pids.contains(&400));
+    let sigs_sent = lz_backend.signals.lock().unwrap();
+    assert!(
+        sigs_sent.contains(&(400, SignalKind::SigTerm)),
+        "parent 400 must receive SigTerm when zombie 402 remains in list_processes even if is_process_alive(402)==false: {sigs_sent:?}"
+    );
+
+    // 5. graceful_terminate_pid re-checks zombie state on subsequent polls (not only t=0ms)
+    //    and returns without escalating to SIGKILL once child becomes Zombie at poll #2.
+    struct DelayedZombieBackend {
+        polls: Mutex<u32>,
+        signals: Mutex<Vec<SignalKind>>,
+    }
+    impl ProcessInspector for DelayedZombieBackend {
+        fn list_processes(&self) -> Result<Vec<ProcessInfo>, PlatformError> {
+            let mut polls = self.polls.lock().unwrap();
+            *polls += 1;
+            let mut p = make_proc(950, Some(1), Some(950), "mcp-server");
+            if *polls >= 3 {
+                p.status = ProcessStatus::Zombie;
+            }
+            Ok(vec![make_proc(1, None, Some(1), "systemd"), p])
+        }
+        fn is_process_alive(&self, _pid: u32) -> bool {
+            true
+        }
+        fn current_pid(&self) -> u32 {
+            300
+        }
+        fn protected_ancestor_pids(&self) -> Vec<u32> {
+            vec![0, 1, 300]
+        }
+    }
+    impl ProcessSignaler for DelayedZombieBackend {
+        fn send_signal(&self, _pid: u32, signal: SignalKind) -> Result<(), PlatformError> {
+            self.signals.lock().unwrap().push(signal);
+            Ok(())
+        }
+        fn send_signal_pgid(&self, _pgid: u32, _signal: SignalKind) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn terminate_tree(&self, _root_pid: u32, _force: bool) -> Result<Vec<u32>, PlatformError> {
+            Ok(Vec::new())
+        }
+    }
+    let dz_backend = DelayedZombieBackend {
+        polls: Mutex::new(0),
+        signals: Mutex::new(Vec::new()),
+    };
+    let dz_snap = scan_agent_tree(&dz_backend, &sigs, &ClassifierThresholds::default()).unwrap();
+    let dz_reaper = AgentReaper::new(Duration::from_millis(120));
+    let dz_rep = dz_reaper
+        .execute(
+            &ReapAction::GracefulKill { pid: 950 },
+            &dz_snap,
+            &dz_backend,
+            &dz_backend,
+            false,
+        )
+        .unwrap();
+    assert!(dz_rep.reaped_pids.contains(&950));
+    assert_eq!(
+        *dz_backend.signals.lock().unwrap(),
         vec![SignalKind::SigTerm]
     );
 }

@@ -275,3 +275,111 @@ fn mcp_binary_is_strictly_read_only_and_creates_no_db_or_log_files() {
         "broomie mcp must never create broomie.log on disk"
     );
 }
+
+#[test]
+fn non_interactive_recover_destructive_subcommands_fail_closed_and_guard_overwrite() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let work = tempfile::tempdir().expect("workdir");
+    let existing_img = work.path().join("existing.img");
+    std::fs::write(&existing_img, b"keep-existing-image").expect("write existing image");
+
+    for args in [
+        vec!["recover", "image", "/dev/null", "--out", "./fresh.img"],
+        vec!["recover", "sessions", "delete", "missing-session"],
+        vec![
+            "recover",
+            "export",
+            "missing-session",
+            "--dest",
+            "./export-dir",
+            "--ids",
+            "1",
+        ],
+        vec![
+            "recover",
+            "trash",
+            "--restore",
+            "trash-item-1",
+            "--dest",
+            "./restore-dir",
+        ],
+        vec![
+            "recover",
+            "snapshots",
+            "restore",
+            "snapper:1",
+            "notes.txt",
+            "--dest",
+            "./snap-dir",
+        ],
+    ] {
+        let out = broomie_cmd(home.path())
+            .current_dir(work.path())
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run recover command");
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for `{args:?}` without -y/--dry-run"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("refusing non-interactive"),
+            "expected non-interactive refusal for `{args:?}`, got stderr: {stderr}"
+        );
+    }
+
+    // Existing --out refuses overwrite even with --yes when neither --force nor --map is given
+    let overwrite_out = broomie_cmd(home.path())
+        .current_dir(work.path())
+        .args([
+            "recover",
+            "image",
+            "/dev/null",
+            "--out",
+            "./existing.img",
+            "--yes",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run recover image overwrite");
+    assert!(!overwrite_out.status.success());
+    let overwrite_stderr = String::from_utf8_lossy(&overwrite_out.stderr);
+    assert!(
+        overwrite_stderr.contains("refusing to overwrite"),
+        "expected overwrite guard, got: {overwrite_stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&existing_img).expect("read preserved image"),
+        b"keep-existing-image"
+    );
+
+    // Relative --out with --dry-run resolves against CWD cleanly without writing
+    let dry_out = broomie_cmd(home.path())
+        .current_dir(work.path())
+        .args([
+            "recover",
+            "image",
+            "/dev/null",
+            "--out",
+            "./planned.img",
+            "--dry-run",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run recover image dry-run");
+    assert!(
+        dry_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&dry_out.stdout).expect("valid dry-run json");
+    assert_eq!(parsed["dry_run"], true);
+    assert_eq!(
+        parsed["image_path"].as_str(),
+        work.path().join("planned.img").to_str()
+    );
+    assert!(!work.path().join("planned.img").exists());
+}

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use broomie_platform::ProcessInfo;
 use globset::{Glob, GlobBuilder};
@@ -10,11 +11,86 @@ use tokio_util::sync::CancellationToken;
 use crate::error::CleanerError;
 use crate::traits::{CleanerProgress, ScanContext};
 
+pub(crate) const MIN_TEMP_ENTRY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Creates a serial `jwalk::WalkDir` (safe inside `rayon::into_par_iter()` without deadlocking).
+pub(crate) fn serial_walk_dir(path: &Path) -> WalkDir {
+    WalkDir::new(path)
+        .parallelism(jwalk::Parallelism::Serial)
+        .follow_links(false)
+        .skip_hidden(false)
+}
+
+/// Returns `true` if `path` exists as a non-symlink directory.
+pub(crate) fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+}
+
+/// Returns `true` if `path` is a non-symlink file/directory strictly older than `min_age`
+/// (fail-closed: returns `false` if mtime is unavailable, in the future, or bounded walk hits cap).
+pub(crate) fn is_temp_entry_aged_at_least(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    min_age: Duration,
+) -> bool {
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    let now = SystemTime::now();
+    let Ok(root_mtime) = meta.modified() else {
+        return false;
+    };
+    let Ok(root_age) = now.duration_since(root_mtime) else {
+        return false;
+    };
+    if root_age < min_age {
+        return false;
+    }
+    if !meta.is_dir() {
+        return true;
+    }
+
+    let mut visited = 0usize;
+    for entry_res in serial_walk_dir(path).max_depth(4) {
+        visited += 1;
+        if visited > 512 {
+            return false;
+        }
+        let Ok(entry) = entry_res else {
+            return false;
+        };
+        if entry.depth() > 3 || entry.file_type().is_symlink() {
+            return false;
+        }
+        if entry.depth() == 0 {
+            continue;
+        }
+        let Ok(emeta) = entry.metadata() else {
+            return false;
+        };
+        let Ok(mtime) = emeta.modified() else {
+            return false;
+        };
+        let Ok(age) = now.duration_since(mtime) else {
+            return false;
+        };
+        if age < min_age {
+            return false;
+        }
+    }
+    true
+}
+
 /// Measures total apparent bytes and file count for `path` without following symlinks.
 pub fn measure_path(path: &Path, cancel: &CancellationToken) -> Result<(u64, u64), CleanerError> {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return Ok((0, 0));
     };
+
+    if meta.file_type().is_symlink() {
+        return Ok((0, 0));
+    }
 
     if !meta.is_dir() {
         return Ok((meta.len(), 1));
@@ -23,15 +99,32 @@ pub fn measure_path(path: &Path, cancel: &CancellationToken) -> Result<(u64, u64
     let mut total_bytes: u64 = 0;
     let mut file_count: u64 = 0;
 
-    for entry in WalkDir::new(path)
-        .follow_links(false)
-        .skip_hidden(false)
-        .into_iter()
-        .flatten()
-    {
+    for entry_res in serial_walk_dir(path) {
         if cancel.is_cancelled() {
             return Err(CleanerError::Cancelled);
         }
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                if err.is_busy() {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "jwalk busy timeout during directory measurement"
+                    );
+                    return Err(CleanerError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        err.to_string(),
+                    )));
+                }
+                tracing::debug!(
+                    path = %path.display(),
+                    error = %err,
+                    "skipping unreadable entry during measure_path"
+                );
+                continue;
+            }
+        };
         let ft = entry.file_type();
         if ft.is_file() || ft.is_symlink() {
             file_count += 1;
@@ -42,6 +135,48 @@ pub fn measure_path(path: &Path, cancel: &CancellationToken) -> Result<(u64, u64
     }
 
     Ok((total_bytes, file_count))
+}
+
+fn is_allowed_step_non_symlink(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    if meta.file_type().is_symlink() && matches!(path.to_str(), Some("/tmp" | "/var" | "/etc")) {
+        return true;
+    }
+    !meta.file_type().is_symlink()
+}
+
+fn path_has_no_symlinks(path: &Path) -> bool {
+    let mut acc = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => acc.push(p.as_os_str()),
+            Component::RootDir => acc.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {
+                if acc.as_os_str().is_empty() {
+                    acc.push(".");
+                }
+            }
+            Component::ParentDir => {
+                acc.push("..");
+                if !is_allowed_step_non_symlink(&acc) {
+                    return false;
+                }
+            }
+            Component::Normal(seg) => {
+                if acc.as_os_str().is_empty() {
+                    acc.push(".");
+                }
+                acc.push(seg);
+                if !is_allowed_step_non_symlink(&acc) {
+                    return false;
+                }
+            }
+        }
+    }
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink())
 }
 
 /// Expands an already-template-expanded path that may contain glob wildcards (`*`, `?`, `[...]`).
@@ -62,7 +197,7 @@ pub fn expand_glob_path_with_cancel(
     let text = expanded.to_string_lossy();
     let glob_check_text = strip_windows_verbatim_prefix(&text);
     if !has_glob_meta(glob_check_text) {
-        return if std::fs::symlink_metadata(expanded).is_ok() {
+        return if path_has_no_symlinks(expanded) {
             Ok(vec![expanded.to_path_buf()])
         } else {
             Ok(Vec::new())
@@ -120,13 +255,22 @@ pub fn expand_glob_path_with_cancel(
                     let matcher = Glob::new(&seg_str)?.compile_matcher();
                     let mut next_roots = Vec::new();
                     for root in roots {
+                        if !is_allowed_step_non_symlink(&root) {
+                            continue;
+                        }
                         let Ok(entries) = std::fs::read_dir(&root) else {
                             continue;
                         };
                         for entry in entries.flatten() {
+                            let entry_path = entry.path();
+                            if !std::fs::symlink_metadata(&entry_path)
+                                .is_ok_and(|m| !m.file_type().is_symlink())
+                            {
+                                continue;
+                            }
                             let name = entry.file_name();
                             if matcher.is_match(name.to_string_lossy().as_ref()) {
-                                next_roots.push(entry.path());
+                                next_roots.push(entry_path);
                             }
                         }
                     }
@@ -135,7 +279,7 @@ pub fn expand_glob_path_with_cancel(
                     let mut next_roots = Vec::new();
                     for root in roots {
                         let candidate = root.join(seg);
-                        if std::fs::symlink_metadata(&candidate).is_ok() {
+                        if is_allowed_step_non_symlink(&candidate) {
                             next_roots.push(candidate);
                         }
                     }
@@ -148,7 +292,10 @@ pub fn expand_glob_path_with_cancel(
         }
     }
 
-    let unique: BTreeSet<PathBuf> = roots.into_iter().collect();
+    let unique: BTreeSet<PathBuf> = roots
+        .into_iter()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink()))
+        .collect();
     Ok(unique.into_iter().collect())
 }
 
@@ -166,7 +313,7 @@ fn expand_recursive_glob(
     if prefix.as_os_str().is_empty() {
         prefix.push(".");
     }
-    if std::fs::symlink_metadata(&prefix).is_err() {
+    if !path_has_no_symlinks(&prefix) || !std::fs::metadata(&prefix).is_ok_and(|m| m.is_dir()) {
         return Ok(Vec::new());
     }
 
@@ -174,14 +321,34 @@ fn expand_recursive_glob(
     let matcher = Glob::new(&normalized)?.compile_matcher();
     let mut results = BTreeSet::new();
 
-    for entry in WalkDir::new(&prefix)
-        .follow_links(false)
-        .skip_hidden(false)
-        .into_iter()
-        .flatten()
-    {
+    for entry_res in serial_walk_dir(&prefix) {
         if cancel.is_cancelled() {
             return Err(CleanerError::Cancelled);
+        }
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                if err.is_busy() {
+                    tracing::warn!(
+                        path = %prefix.display(),
+                        error = %err,
+                        "jwalk busy timeout during recursive glob expansion"
+                    );
+                    return Err(CleanerError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        err.to_string(),
+                    )));
+                }
+                tracing::debug!(
+                    path = %prefix.display(),
+                    error = %err,
+                    "skipping unreadable entry during recursive glob expansion"
+                );
+                continue;
+            }
+        };
+        if entry.file_type().is_symlink() {
+            continue;
         }
         let p = entry.path();
         let p_norm = p.to_string_lossy().replace('\\', "/");

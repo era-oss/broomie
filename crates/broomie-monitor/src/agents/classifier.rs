@@ -61,9 +61,13 @@ pub(crate) fn classify_process(
         );
     }
 
+    let requires_provenance = matches!(role, AgentRole::Lsp | AgentRole::DevServer)
+        || is_service_manager_parent(proc, procs_by_pid);
+
     if role != AgentRole::Harness
         && !has_live_harness_ancestor
         && is_orphaned(proc, procs_by_pid, live_pids)
+        && (!requires_provenance || has_coding_agent_provenance(proc, procs_by_pid))
     {
         let reason = match proc.ppid {
             None => "Helper has no parent PID".to_string(),
@@ -139,6 +143,152 @@ fn is_orphaned(
             false
         }
     }
+}
+
+fn is_service_manager_parent(
+    proc: &ProcessInfo,
+    procs_by_pid: &HashMap<u32, &ProcessInfo>,
+) -> bool {
+    let Some(ppid) = proc.ppid else {
+        return false;
+    };
+    let Some(parent) = procs_by_pid.get(&ppid) else {
+        return false;
+    };
+    if !is_valid_parent_link(proc, parent) {
+        return false;
+    }
+    let name_lower = parent.name.to_ascii_lowercase();
+    let base = name_lower.strip_suffix(".exe").unwrap_or(&name_lower);
+    if base == "launchd" {
+        return true;
+    }
+    base == "systemd" && parent.cmd.iter().any(|arg| arg == "--user")
+}
+
+fn has_coding_agent_provenance(
+    proc: &ProcessInfo,
+    procs_by_pid: &HashMap<u32, &ProcessInfo>,
+) -> bool {
+    if process_has_agent_markers(proc) {
+        return true;
+    }
+
+    // Also check valid non-service-manager ancestors in case an agent helper chain exists.
+    let mut visited = HashSet::new();
+    visited.insert(proc.pid);
+    let mut child = proc;
+    let mut cur = proc.ppid;
+    while let Some(ppid) = cur {
+        if ppid <= 1 || !visited.insert(ppid) {
+            break;
+        }
+        let Some(parent) = procs_by_pid.get(&ppid).copied() else {
+            break;
+        };
+        if !is_valid_parent_link(child, parent) {
+            break;
+        }
+        if is_subreaper_service_manager(parent) || is_service_manager_parent(child, procs_by_pid) {
+            break;
+        }
+        if process_has_agent_markers(parent) {
+            return true;
+        }
+        child = parent;
+        cur = parent.ppid;
+    }
+
+    false
+}
+
+fn process_has_agent_markers(proc: &ProcessInfo) -> bool {
+    const AGENT_PATH_MARKERS: &[&str] = &[
+        "/.claude/",
+        "/.codex/",
+        "/.cursor/",
+        "/.opencode/",
+        "/.gemini/",
+        "/.antigravity/",
+        "/.windsurf/",
+        "/.aider/",
+        "/.goose/",
+        "/.cline/",
+        "/.roo/",
+        "/.orca/",
+        ".claude/worktrees",
+        ".codex/worktrees",
+    ];
+    const AGENT_CMD_MARKERS: &[&str] = &[
+        "claude-code",
+        "@anthropic-ai/claude-code",
+        "@openai/codex",
+        "codex-cli",
+        "opencode-ai",
+        "@google/gemini-cli",
+        "gemini-cli",
+        "antigravity-agent",
+        "cursor-agent",
+        "goose-cli",
+        "cline-core",
+        "roo-code",
+        "copilot-agent",
+        "orca-agent",
+        "orca-worker",
+        "agent-helper",
+        "claude_",
+        "codex_",
+        "opencode_",
+        "gemini_",
+        "antigravity_",
+        "cursor_agent",
+        "windsurf_",
+        "aider_",
+        "goose_",
+        "cline_",
+        "orca_",
+    ];
+
+    if let Some(ref cwd) = proc.cwd {
+        let cwd_norm = cwd
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if AGENT_PATH_MARKERS
+            .iter()
+            .any(|m| cwd_norm.contains(m) || cwd_norm.ends_with(m.trim_end_matches('/')))
+        {
+            return true;
+        }
+    }
+
+    if let Some(ref exe) = proc.exe {
+        let exe_norm = exe
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if AGENT_PATH_MARKERS.iter().any(|m| exe_norm.contains(m))
+            || AGENT_CMD_MARKERS.iter().any(|m| exe_norm.contains(m))
+        {
+            return true;
+        }
+    }
+
+    if !proc.cmd.is_empty() {
+        let cmd_joined = proc
+            .cmd
+            .iter()
+            .map(|s| s.replace('\\', "/").to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if AGENT_PATH_MARKERS.iter().any(|m| cmd_joined.contains(m))
+            || AGENT_CMD_MARKERS.iter().any(|m| cmd_joined.contains(m))
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn is_subreaper_service_manager(parent: &ProcessInfo) -> bool {

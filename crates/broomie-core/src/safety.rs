@@ -10,8 +10,8 @@ use broomie_cleaners::{
     execute_sqlite_domain_prune, execute_sqlite_vacuum,
 };
 use broomie_platform::{
-    ElevationCredential, ElevationExecOutcome, ElevationRunner, PrivilegeLevel, ProcessInspector,
-    StandardPaths,
+    ElevationCredential, ElevationExecOutcome, ElevationPlan, ElevationRunner, ElevationTool,
+    PrivilegeLevel, ProcessInspector, StandardPaths,
 };
 use broomie_storage::{AuditRecord, StorageDb};
 use chrono::Utc;
@@ -198,12 +198,7 @@ impl SafetyGuard {
         for comp in path.components() {
             if let Component::Normal(seg) = comp {
                 let s = seg.to_string_lossy();
-                if s.eq_ignore_ascii_case(".git")
-                    || s.eq_ignore_ascii_case(".env")
-                    || (s.len() >= 5
-                        && s.get(..5)
-                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env.")))
-                {
+                if is_protected_component_name(&s, cfg!(windows)) {
                     return true;
                 }
             }
@@ -212,7 +207,10 @@ impl SafetyGuard {
     }
 
     fn matches_protected_roots(&self, path: &Path) -> bool {
-        self.matches_protected_roots_inner(path, cfg!(target_os = "macos"))
+        self.matches_protected_roots_inner(
+            path,
+            cfg!(any(target_os = "macos", target_os = "windows")),
+        )
     }
 
     fn matches_protected_roots_inner(&self, path: &Path, case_insensitive_prefixes: bool) -> bool {
@@ -643,9 +641,15 @@ impl SafetyGuard {
             && items.iter().any(|item| item.requires_elevation.is_some());
 
         if mode != DeletionMode::DryRun
+            && mode != DeletionMode::Trash
             && has_elevated_items
             && let ElevationCredential::Password(pwd) = credential
         {
+            if pwd.expose().contains(['\0', '\n', '\r']) {
+                return Err(BroomieError::ElevationAuthFailed(
+                    "password cannot contain NUL or newline characters".to_string(),
+                ));
+            }
             let skip_validate = pwd.is_empty() && runner.has_cached_or_nopasswd_sudo();
             if !skip_validate {
                 let is_cancelled = || cancel.is_cancelled();
@@ -692,9 +696,64 @@ impl SafetyGuard {
                     continue;
                 }
 
-                if matches!(item.method, CleanMethod::FileDelete)
+                let needs_path_validation = matches!(
+                    item.method,
+                    CleanMethod::FileDelete
+                        | CleanMethod::SqliteVacuum
+                        | CleanMethod::SqliteDomainPrune { .. }
+                );
+                if needs_path_validation
                     && let Err(err) = self.validate_path(&item.path, item.allowed_root.as_deref())
                 {
+                    let err_msg = err.to_string();
+                    self.record_item_audit_with_mode_label(
+                        storage,
+                        &batch.session_id,
+                        item,
+                        item.size_bytes,
+                        if mode == DeletionMode::DryRun {
+                            "DryRun"
+                        } else {
+                            "Elevated"
+                        },
+                        "Failed",
+                        Some(err_msg.clone()),
+                    )?;
+                    if matches!(
+                        err,
+                        SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }
+                    ) {
+                        return Err(BroomieError::SafetyViolation(err));
+                    }
+                    batch.push_failed(item, err_msg);
+                    if let Some(cb) = progress_cb {
+                        cb(idx + 1, total, batch.freed_bytes);
+                    }
+                    continue;
+                }
+
+                if matches!(
+                    item.method,
+                    CleanMethod::SqliteVacuum | CleanMethod::SqliteDomainPrune { .. }
+                ) && let Err(err) = self.check_sqlite_wal_in_use(&item.path, allow_active)
+                {
+                    let err_msg = err.to_string();
+                    self.record_item_audit(
+                        storage,
+                        &batch.session_id,
+                        item,
+                        mode,
+                        "Skipped",
+                        Some(err_msg.clone()),
+                    )?;
+                    batch.push_skipped(item, err_msg);
+                    if let Some(cb) = progress_cb {
+                        cb(idx + 1, total, batch.freed_bytes);
+                    }
+                    continue;
+                }
+
+                if let Err(err) = self.validate_elevated_plan(item, plan) {
                     let err_msg = err.to_string();
                     self.record_item_audit_with_mode_label(
                         storage,
@@ -725,6 +784,24 @@ impl SafetyGuard {
                 if mode == DeletionMode::DryRun {
                     self.record_item_audit(storage, &batch.session_id, item, mode, "DryRun", None)?;
                     batch.push_succeeded(item, "DryRun".to_string(), item.size_bytes);
+                    if let Some(cb) = progress_cb {
+                        cb(idx + 1, total, batch.freed_bytes);
+                    }
+                    continue;
+                }
+
+                if mode == DeletionMode::Trash {
+                    let msg = "Refused elevated destructive command in Trash mode; re-run with Permanent or Shred deletion mode".to_string();
+                    self.record_item_audit_with_mode_label(
+                        storage,
+                        &batch.session_id,
+                        item,
+                        item.size_bytes,
+                        "Elevated",
+                        "Failed",
+                        Some(msg.clone()),
+                    )?;
+                    batch.push_failed(item, msg);
                     if let Some(cb) = progress_cb {
                         cb(idx + 1, total, batch.freed_bytes);
                     }
@@ -1135,21 +1212,42 @@ impl SafetyGuard {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let parent_meta =
-            std::fs::symlink_metadata(parent_path).map_err(|source| SafetyError::Io {
+        let canon_parent =
+            std::fs::canonicalize(parent_path).map_err(|source| SafetyError::Io {
                 path: parent_path.to_path_buf(),
+                source,
+            })?;
+        if let Some(root) = allowed_root {
+            let canon_root = canonicalize_or_lexical(root);
+            if !canon_parent.starts_with(&canon_root) {
+                return Err(SafetyError::SymlinkEscape {
+                    path: target.to_path_buf(),
+                    target: canon_parent,
+                    allowed_root: canon_root,
+                });
+            }
+        }
+        let resolved_leaf = canon_parent.join(file_name);
+        if self.is_protected_path(&resolved_leaf) {
+            return Err(SafetyError::ProtectedPath {
+                path: resolved_leaf,
+                reason: "target resolves into a protected path".to_string(),
+            });
+        }
+        let parent_meta =
+            std::fs::symlink_metadata(&canon_parent).map_err(|source| SafetyError::Io {
+                path: canon_parent.clone(),
                 source,
             })?;
         if parent_meta.file_type().is_symlink() {
             return Err(SafetyError::SymlinkEscape {
                 path: target.to_path_buf(),
-                target: resolve_symlink_target(parent_path)
-                    .unwrap_or_else(|_| parent_path.to_path_buf()),
+                target: resolve_symlink_target(&canon_parent).unwrap_or(canon_parent),
                 allowed_root: allowed_root.unwrap_or(parent_path).to_path_buf(),
             });
         }
         let parent_dir = Dir::open(
-            parent_path,
+            &canon_parent,
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
@@ -1158,7 +1256,7 @@ impl SafetyGuard {
             source: std::io::Error::from(err),
         })?;
         let fd_stat = fstat(parent_dir.as_fd()).map_err(|err| SafetyError::Io {
-            path: parent_path.to_path_buf(),
+            path: canon_parent,
             source: std::io::Error::from(err),
         })?;
         #[allow(clippy::unnecessary_cast)]
@@ -1181,6 +1279,7 @@ impl SafetyGuard {
         let kind = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
 
         if kind == SFlag::S_IFLNK {
+            self.validate_path(&resolved_leaf, allowed_root)?;
             return unlinkat(parent_dir.as_fd(), file_name, UnlinkatFlags::NoRemoveDir).map_err(
                 |err| SafetyError::Io {
                     path: target.to_path_buf(),
@@ -1421,6 +1520,137 @@ impl SafetyGuard {
             path: dir.to_path_buf(),
             source,
         })
+    }
+
+    fn validate_elevated_plan(
+        &self,
+        item: &CleanItem,
+        plan: &ElevationPlan,
+    ) -> Result<(), SafetyError> {
+        let Some((target_prog, target_args)) = plan.target_command() else {
+            return Err(SafetyError::InvalidPath {
+                path: item.path.clone(),
+                reason: "elevation plan missing target command".to_string(),
+            });
+        };
+        if matches!(plan.tool, ElevationTool::Sudo | ElevationTool::Pkexec)
+            && (plan.args.first().map(String::as_str) != Some(target_prog)
+                || plan.args.get(1..) != Some(target_args))
+        {
+            return Err(SafetyError::InvalidPath {
+                path: item.path.clone(),
+                reason: "elevation plan outer command does not match target command".to_string(),
+            });
+        }
+
+        let prog_stem = target_prog
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(target_prog)
+            .to_ascii_lowercase();
+        let is_shell = matches!(
+            prog_stem.as_str(),
+            "sh" | "bash" | "zsh" | "dash" | "fish" | "cmd" | "cmd.exe"
+        );
+        let is_destructive_file_cmd =
+            matches!(prog_stem.as_str(), "rm" | "rmdir" | "unlink" | "shred");
+
+        let check_non_item_path_arg = |arg: &str| -> Result<(), SafetyError> {
+            let arg_path = Path::new(arg);
+            if arg_path != item.path && self.is_protected_path(arg_path) {
+                return Err(SafetyError::ProtectedPath {
+                    path: arg_path.to_path_buf(),
+                    reason: "elevation plan references protected path".to_string(),
+                });
+            }
+            Ok(())
+        };
+
+        let check_bound_path_args = |args_to_check: &[String],
+                                     require_at_least_one: bool|
+         -> Result<(), SafetyError> {
+            let mut seen_match = false;
+            let mut after_double_dash = false;
+            for arg in args_to_check {
+                if !after_double_dash && arg == "--" {
+                    after_double_dash = true;
+                    continue;
+                }
+                if !after_double_dash && arg.starts_with('-') {
+                    continue;
+                }
+                let arg_path = Path::new(arg);
+                if self.is_protected_path(arg_path) {
+                    return Err(SafetyError::ProtectedPath {
+                        path: arg_path.to_path_buf(),
+                        reason: "elevation plan targets protected path".to_string(),
+                    });
+                }
+                if !elevated_paths_match(arg_path, &item.path) {
+                    return Err(SafetyError::SymlinkEscape {
+                        path: arg_path.to_path_buf(),
+                        target: arg_path.to_path_buf(),
+                        allowed_root: item.path.clone(),
+                    });
+                }
+                seen_match = true;
+            }
+            if require_at_least_one && !seen_match {
+                return Err(SafetyError::InvalidPath {
+                    path: item.path.clone(),
+                    reason: "elevation plan target args missing validated item.path".to_string(),
+                });
+            }
+            Ok(())
+        };
+
+        match &item.method {
+            CleanMethod::FileDelete => {
+                if is_shell || matches!(prog_stem.as_str(), "powershell" | "pwsh") {
+                    return Err(SafetyError::InvalidPath {
+                        path: item.path.clone(),
+                        reason: "elevation FileDelete cannot execute arbitrary shell interpreter"
+                            .to_string(),
+                    });
+                }
+                check_bound_path_args(target_args, true)?;
+            }
+            CleanMethod::SqliteVacuum | CleanMethod::SqliteDomainPrune { .. } => {
+                check_bound_path_args(target_args, false)?;
+            }
+            CleanMethod::CliCommand { program, args } => {
+                if target_prog != program || target_args != args.as_slice() {
+                    return Err(SafetyError::InvalidPath {
+                        path: item.path.clone(),
+                        reason: "elevation plan command does not match CleanMethod::CliCommand"
+                            .to_string(),
+                    });
+                }
+                if is_destructive_file_cmd {
+                    check_bound_path_args(target_args, true)?;
+                } else if prog_stem == "find" {
+                    let leading_paths: Vec<String> = target_args
+                        .iter()
+                        .take_while(|a| !a.starts_with('-') && *a != "(" && *a != "!")
+                        .cloned()
+                        .collect();
+                    check_bound_path_args(&leading_paths, true)?;
+                } else {
+                    for arg in target_args {
+                        let looks_like_path = arg.starts_with('/')
+                            || arg.starts_with("\\\\")
+                            || (arg.len() >= 3
+                                && arg.as_bytes()[0].is_ascii_alphabetic()
+                                && arg.as_bytes()[1] == b':');
+                        if looks_like_path {
+                            check_non_item_path_arg(arg)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -1734,6 +1964,15 @@ fn shred_open_file(mut file: std::fs::File, path: &Path) -> Result<(), SafetyErr
             reason: "cannot shred non-regular file".to_string(),
         });
     }
+    let nlink = file_link_count(&file, &meta, path)?;
+    if nlink > 1 {
+        tracing::warn!(
+            path = %path.display(),
+            nlink,
+            "refusing in-place shred of hardlinked file; unlinking only"
+        );
+        return Ok(());
+    }
     let len = meta.len();
 
     if len > 0 {
@@ -1768,24 +2007,108 @@ fn shred_open_file(mut file: std::fs::File, path: &Path) -> Result<(), SafetyErr
     Ok(())
 }
 
+fn file_link_count(
+    file: &std::fs::File,
+    meta: &std::fs::Metadata,
+    path: &Path,
+) -> Result<u64, SafetyError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = (file, path);
+        Ok(meta.nlink())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let _ = meta;
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain POD struct and zero-initialization is valid.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `file` is an open file handle and `info` points to a valid output buffer.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+        if ok == 0 {
+            return Err(SafetyError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        Ok(u64::from(info.nNumberOfLinks))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, meta, path);
+        Ok(1)
+    }
+}
+
+fn elevated_paths_match(a: &Path, b: &Path) -> bool {
+    a == b || canonicalize_or_lexical(a) == canonicalize_or_lexical(b)
+}
+
+fn is_protected_component_name(name: &str, strip_win_trailing: bool) -> bool {
+    let s = if strip_win_trailing {
+        name.trim_end_matches(['.', ' '])
+    } else {
+        name
+    };
+    s.eq_ignore_ascii_case(".git")
+        || s.eq_ignore_ascii_case(".env")
+        || (s.len() >= 5
+            && s.get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env.")))
+}
+
 fn resolve_symlink_target(symlink_path: &Path) -> Result<PathBuf, SafetyError> {
     if let Ok(canon) = std::fs::canonicalize(symlink_path) {
         return Ok(canon);
     }
-    let raw_target = std::fs::read_link(symlink_path).map_err(|source| SafetyError::Io {
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let mut visited = std::collections::HashSet::new();
+    let mut current = symlink_path.to_path_buf();
+
+    for _ in 0..MAX_SYMLINK_HOPS {
+        if let Ok(canon) = std::fs::canonicalize(&current) {
+            return Ok(canon);
+        }
+        let visit_key = canonicalize_with_existing_prefix(&current);
+        if !visited.insert(visit_key) {
+            return Err(SafetyError::InvalidPath {
+                path: symlink_path.to_path_buf(),
+                reason: "symlink loop detected while resolving target".to_string(),
+            });
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let raw_target =
+                    std::fs::read_link(&current).map_err(|source| SafetyError::Io {
+                        path: current.clone(),
+                        source,
+                    })?;
+                let combined = if raw_target.is_absolute() {
+                    raw_target
+                } else {
+                    let parent = current
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    canonicalize_with_existing_prefix(parent).join(raw_target)
+                };
+                current = canonicalize_with_existing_prefix(&combined);
+            }
+            Ok(_) | Err(_) => {
+                return Ok(canonicalize_with_existing_prefix(&current));
+            }
+        }
+    }
+
+    Err(SafetyError::InvalidPath {
         path: symlink_path.to_path_buf(),
-        source,
-    })?;
-    let combined = if raw_target.is_absolute() {
-        raw_target
-    } else {
-        let parent = symlink_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        canonicalize_with_existing_prefix(parent).join(raw_target)
-    };
-    Ok(canonicalize_with_existing_prefix(&combined))
+        reason: format!("too many levels of symbolic links (>{MAX_SYMLINK_HOPS})"),
+    })
 }
 
 fn canonicalize_or_lexical(path: &Path) -> PathBuf {
@@ -1854,9 +2177,14 @@ fn normalize_slashes_lower(path: &Path) -> String {
     let raw = if let Some(rest) = raw_owned
         .strip_prefix("//?/UNC/")
         .or_else(|| raw_owned.strip_prefix("//?/unc/"))
+        .or_else(|| raw_owned.strip_prefix("//./UNC/"))
+        .or_else(|| raw_owned.strip_prefix("//./unc/"))
     {
         format!("//{rest}")
-    } else if let Some(rest) = raw_owned.strip_prefix("//?/") {
+    } else if let Some(rest) = raw_owned
+        .strip_prefix("//?/")
+        .or_else(|| raw_owned.strip_prefix("//./"))
+    {
         rest.to_string()
     } else {
         raw_owned
@@ -2112,6 +2440,13 @@ mod tests {
         // Non-matching prefix sharing substring must NOT be blocked.
         assert!(!guard.matches_protected_roots_inner(Path::new("/etcetera/app.conf"), true));
         assert!(!guard.matches_protected_roots_inner(Path::new("/systemic/cache"), true));
+
+        // Windows trailing dot/space protected component rules.
+        assert!(is_protected_component_name(".git.", true));
+        assert!(is_protected_component_name(".GIT ", true));
+        assert!(is_protected_component_name(".env ", true));
+        assert!(is_protected_component_name(".env.local.", true));
+        assert!(!is_protected_component_name(".git.", false));
     }
 
     #[test]

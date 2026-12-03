@@ -181,8 +181,63 @@ impl AgentSignatures {
             }
         }
 
+        // Generic OS sandbox wrappers (bwrap, bubblewrap, sandbox-exec) are only matched
+        // globally when their command line shows explicit coding-agent provenance; otherwise
+        // they are included only when descended from a matched coding-agent harness.
+        if is_generic_sandbox_binary(&names)
+            && let Some(harness_id) = self.match_sandbox_agent_provenance(&cmd_lower)
+        {
+            return Some((harness_id, AgentRole::Helper));
+        }
+
         None
     }
+
+    fn match_sandbox_agent_provenance(&self, cmd_lower: &[String]) -> Option<String> {
+        if cmd_lower.is_empty() {
+            return None;
+        }
+        let cmd_joined = cmd_lower.join(" ");
+        for harness in &self.harnesses {
+            if matches_rule(&[], cmd_lower, &[], &harness.cmd_patterns) {
+                return Some(harness.id.clone());
+            }
+            for pname in &harness.process_names {
+                let p_lower = pname.trim().to_ascii_lowercase();
+                if p_lower.len() >= 3 && matches_cmd_pattern(cmd_lower, &cmd_joined, &p_lower) {
+                    return Some(harness.id.clone());
+                }
+            }
+        }
+        const SANDBOX_AGENT_MARKERS: &[&str] = &[
+            "claude_",
+            "codex_",
+            "opencode_",
+            "gemini_",
+            "antigravity_",
+            "cursor_agent",
+            "orca_",
+            "/.claude/",
+            "/.codex/",
+            "/.opencode/",
+            "/.cursor/",
+            "/.gemini/",
+            "agent-helper",
+        ];
+        if SANDBOX_AGENT_MARKERS
+            .iter()
+            .any(|marker| cmd_joined.contains(marker))
+        {
+            return Some("agent.helper".to_string());
+        }
+        None
+    }
+}
+
+fn is_generic_sandbox_binary(proc_names: &[String]) -> bool {
+    proc_names
+        .iter()
+        .any(|n| matches!(n.as_str(), "bwrap" | "bubblewrap" | "sandbox-exec"))
 }
 
 fn candidate_names(proc: &ProcessInfo) -> Vec<String> {

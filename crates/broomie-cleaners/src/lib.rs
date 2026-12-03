@@ -15,7 +15,7 @@ pub use dev::HomeProjectScanner;
 pub use dev::jvm_mobile::{SimulatorDeviceInfo, parse_simulator_device_plist};
 pub use dev::rust::{
     CargoSweepCandidate, DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS, cargo_sweep_items_for_target,
-    scan_cargo_sweep_candidates,
+    cargo_sweep_items_for_target_with_cancel, scan_cargo_sweep_candidates,
 };
 pub use dev::vm_compact::{
     VmDiskImage, VmDiskKind, discover_vm_disk_images, parse_wslconfig_sparse_vhd,

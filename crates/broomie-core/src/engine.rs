@@ -3293,6 +3293,7 @@ impl MockCoreBackend {
                     cpu_percent: 6.4,
                     memory_bytes: 290 * 1024 * 1024,
                     age_secs: 900,
+                    start_time_secs: 1_700_000_000,
                     children: vec![AgentNode {
                         pid: 3188,
                         ppid: Some(3110),
@@ -3309,6 +3310,7 @@ impl MockCoreBackend {
                         cpu_percent: 0.4,
                         memory_bytes: 48 * 1024 * 1024,
                         age_secs: 890,
+                        start_time_secs: 1_700_000_010,
                         children: Vec::new(),
                     }],
                 },
@@ -3328,6 +3330,7 @@ impl MockCoreBackend {
                     cpu_percent: 1.2,
                     memory_bytes: 410 * 1024 * 1024,
                     age_secs: 4200,
+                    start_time_secs: 1_699_996_000,
                     children: Vec::new(),
                 },
                 AgentNode {
@@ -3346,6 +3349,7 @@ impl MockCoreBackend {
                     cpu_percent: 97.5,
                     memory_bytes: 1_500 * 1024 * 1024,
                     age_secs: 640,
+                    start_time_secs: 1_700_000_260,
                     children: Vec::new(),
                 },
             ],
@@ -5117,6 +5121,18 @@ fn execute_optimization_command(
         && privilege == PrivilegeLevel::User
     {
         if let ElevationCredential::Password(pwd) = credential {
+            if pwd.expose().contains(['\0', '\n', '\r']) {
+                let msg = "password cannot contain NUL or newline characters".to_string();
+                record_real_optimization_audit(
+                    storage,
+                    &recommendation.id,
+                    &cmd_display,
+                    recommendation.risk,
+                    "Failed",
+                    Some(msg.clone()),
+                )?;
+                return Err(BroomieError::ElevationAuthFailed(msg));
+            }
             let skip_validate = pwd.is_empty() && elevation_runner.has_cached_or_nopasswd_sudo();
             if !skip_validate {
                 let is_cancelled = || cancel.is_cancelled();

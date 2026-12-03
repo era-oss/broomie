@@ -42,6 +42,9 @@ pub struct AgentNode {
     pub memory_bytes: u64,
     /// Elapsed runtime in seconds.
     pub age_secs: u64,
+    /// Process start timestamp in Unix epoch seconds (used for PID-reuse validation).
+    #[serde(default)]
+    pub start_time_secs: u64,
     /// Child agent/helper nodes grouped under this process.
     pub children: Vec<AgentNode>,
 }
@@ -206,6 +209,7 @@ pub fn scan_agent_tree(
                 cpu_percent: proc.cpu_percent,
                 memory_bytes: proc.memory_bytes,
                 age_secs: proc.run_time_secs,
+                start_time_secs: proc.start_time_secs,
                 children: Vec::new(),
             },
         );

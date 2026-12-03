@@ -60,9 +60,10 @@ cargo build -p broomie-gui --no-default-features --locked
 """
 
 [tasks.lint]
-description = "Run clippy and typo linting"
+description = "Run clippy (workspace + headless GUI) and typo linting"
 run = """
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p broomie-gui --no-default-features --all-targets -- -D warnings
 typos
 """
 

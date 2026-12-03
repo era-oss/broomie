@@ -30,8 +30,14 @@ const UPDATE_CHECK_CACHE_FILENAME: &str = "update_check_cache.json";
 const MAX_NOTES_EXCERPT_CHARS: usize = 512;
 const GITHUB_API_TIMEOUT: Duration = Duration::from_secs(12);
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
-const ARCHIVE_EXTRACT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_UPDATE_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
+const ALLOWED_UPDATE_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "codeload.github.com",
+];
 
 /// Release artifact package target for dual CLI + GUI self-update matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -318,10 +324,11 @@ fn is_checksum_or_signature_asset(name_lower: &str) -> bool {
 
 fn is_archive_asset(name_lower: &str) -> bool {
     name_lower.ends_with(".tar.xz")
+        || name_lower.ends_with(".txz")
         || name_lower.ends_with(".tar.gz")
         || name_lower.ends_with(".tgz")
+        || name_lower.ends_with(".tar")
         || name_lower.ends_with(".zip")
-        || name_lower.ends_with(".tar.zst")
 }
 
 fn is_installer_script(name_lower: &str) -> bool {
@@ -776,8 +783,14 @@ pub fn check_github_release_for_package(
 ) -> Result<UpdateCheckResult, BroomieError> {
     let slug = validate_github_repo_slug(repo)?;
     let url = format!("https://api.github.com/repos/{slug}/releases/latest");
+    validate_https_url(&url, "release API")?;
     let args = vec![
         "-fsSL".to_string(),
+        "--proto".to_string(),
+        "=https".to_string(),
+        "--proto-redir".to_string(),
+        "=https".to_string(),
+        "--globoff".to_string(),
         "--max-time".to_string(),
         "10".to_string(),
         "-H".to_string(),
@@ -963,12 +976,26 @@ where
 
 fn validate_https_url(url: &str, label: &str) -> Result<(), BroomieError> {
     let trimmed = url.trim();
-    if trimmed.is_empty()
-        || !trimmed.starts_with("https://")
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(BroomieError::Other(format!(
             "invalid or non-HTTPS {label} URL"
+        )));
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(BroomieError::Other(format!(
+            "invalid or non-HTTPS {label} URL"
+        )));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return Err(BroomieError::Other(format!(
+            "invalid {label} URL authority"
+        )));
+    }
+    let host_lower = authority.to_ascii_lowercase();
+    if !ALLOWED_UPDATE_HOSTS.contains(&host_lower.as_str()) {
+        return Err(BroomieError::Other(format!(
+            "refusing {label} URL host `{host_lower}` outside GitHub allowlist"
         )));
     }
     Ok(())
@@ -1073,11 +1100,20 @@ fn read_bounded_bytes(pipe: Option<impl Read>, max_bytes: usize) -> (Vec<u8>, bo
 }
 
 fn has_unsafe_archive_path(entry_path: &str) -> bool {
+    if entry_path.chars().any(char::is_control) {
+        return true;
+    }
     let trimmed = entry_path.trim();
     if trimmed.is_empty()
-        || trimmed.contains('\0')
         || trimmed.starts_with('/')
         || trimmed.starts_with('\\')
+        || trimmed.starts_with('-')
+    {
+        return true;
+    }
+    if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
     {
         return true;
     }
@@ -1101,9 +1137,9 @@ fn entry_matches_binary_name(entry_path: &str, expected_bin_name: &str) -> bool 
     file_name == expected_bin_name || file_name == format!("{expected_bin_name}.exe")
 }
 
-/// Validates and extracts `expected_bin_name` from a release archive (`.tar.gz`, `.tgz`,
-/// `.tar.xz`, `.tar.zst`, `.tar`, `.zip`) or raw binary payload, rejecting any `..` path
-/// traversal or absolute-path archive entries.
+/// Validates and extracts `expected_bin_name` in-process using pure-Rust decoders from a
+/// release archive (`.tar.gz`, `.tgz`, `.tar.xz`, `.txz`, `.tar`, `.zip`) or raw binary payload,
+/// rejecting `..` traversal, absolute/control/leading-`-` paths, symlinks/hardlinks, and zip bombs.
 pub fn extract_binary_from_archive_bytes(
     archive_bytes: &[u8],
     asset_name: &str,
@@ -1116,177 +1152,190 @@ pub fn extract_binary_from_archive_bytes(
     }
 
     let lower = asset_name.trim().to_ascii_lowercase();
-    let is_tar = lower.ends_with(".tar.gz")
-        || lower.ends_with(".tgz")
-        || lower.ends_with(".tar.xz")
-        || lower.ends_with(".tar.zst")
-        || lower.ends_with(".tar");
-    let is_zip = lower.ends_with(".zip");
-
-    if !is_tar && !is_zip {
-        return Ok(archive_bytes.to_vec());
+    if lower.ends_with(".tar.zst") {
+        return Err(BroomieError::Other(format!(
+            "unsupported archive format for `{asset_name}`"
+        )));
+    }
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        let decoder = flate2::read::MultiGzDecoder::new(archive_bytes);
+        return extract_tar_binary(decoder, asset_name, expected_bin_name);
+    }
+    if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        let decoder = lzma_rust2::XzReader::new(archive_bytes, true);
+        return extract_tar_binary(decoder, asset_name, expected_bin_name);
+    }
+    if lower.ends_with(".tar") {
+        return extract_tar_binary(
+            std::io::Cursor::new(archive_bytes),
+            asset_name,
+            expected_bin_name,
+        );
+    }
+    if lower.ends_with(".zip") {
+        return extract_zip_binary(archive_bytes, asset_name, expected_bin_name);
     }
 
-    let mut tmp = tempfile::NamedTempFile::new()?;
-    tmp.write_all(archive_bytes)?;
-    tmp.flush()?;
-    let archive_path = tmp.path().to_string_lossy().into_owned();
-
-    if is_tar {
-        let flag = if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-            Some("-z")
-        } else if lower.ends_with(".tar.xz") {
-            Some("-J")
-        } else if lower.ends_with(".tar.zst") {
-            Some("--zstd")
-        } else {
-            None
-        };
-
-        let mut list_args: Vec<&str> = Vec::new();
-        if let Some(f) = flag {
-            list_args.push(f);
-        }
-        list_args.extend(["-tf", &archive_path]);
-        let list_raw = run_bounded_binary_command(
-            "tar",
-            &list_args,
-            ARCHIVE_EXTRACT_TIMEOUT,
-            4 * 1024 * 1024,
-        )?;
-        let list_str = String::from_utf8_lossy(&list_raw);
-
-        let mut matched_entry: Option<String> = None;
-        for raw_line in list_str.lines() {
-            let line = raw_line.trim_end_matches('\r');
-            if line.is_empty() {
-                continue;
-            }
-            if has_unsafe_archive_path(line) {
-                return Err(BroomieError::Other(format!(
-                    "refusing update archive with unsafe path entry `{line}`"
-                )));
-            }
-            if matched_entry.is_none() && entry_matches_binary_name(line, expected_bin_name) {
-                matched_entry = Some(line.to_string());
-            }
-        }
-
-        let target_entry = matched_entry.ok_or_else(|| {
-            BroomieError::NotFound(format!(
-                "binary `{expected_bin_name}` not found in archive `{asset_name}`"
-            ))
-        })?;
-
-        let mut extract_args: Vec<&str> = Vec::new();
-        if let Some(f) = flag {
-            extract_args.push(f);
-        }
-        extract_args.extend(["-xOf", &archive_path, &target_entry]);
-        let bin_bytes = run_bounded_binary_command(
-            "tar",
-            &extract_args,
-            ARCHIVE_EXTRACT_TIMEOUT,
-            MAX_UPDATE_ARCHIVE_BYTES,
-        )?;
-        if bin_bytes.is_empty() {
-            return Err(BroomieError::Other(format!(
-                "extracted binary `{target_entry}` is empty"
-            )));
-        }
-        return Ok(bin_bytes);
-    }
-
-    // `.zip` extraction: try `tar` (bsdtar on Windows/macOS) or `unzip` on Unix.
-    extract_zip_binary(&archive_path, asset_name, expected_bin_name)
+    Ok(archive_bytes.to_vec())
 }
 
-fn extract_zip_binary(
-    archive_path: &str,
+fn extract_tar_binary<R: Read>(
+    reader: R,
     asset_name: &str,
     expected_bin_name: &str,
 ) -> Result<Vec<u8>, BroomieError> {
-    if let Ok(list_raw) = run_bounded_binary_command(
-        "unzip",
-        &["-Z1", archive_path],
-        ARCHIVE_EXTRACT_TIMEOUT,
-        4 * 1024 * 1024,
-    ) {
-        let list_str = String::from_utf8_lossy(&list_raw);
-        let mut matched_entry: Option<String> = None;
-        for raw_line in list_str.lines() {
-            let line = raw_line.trim_end_matches('\r');
-            if line.is_empty() {
-                continue;
-            }
-            if has_unsafe_archive_path(line) {
+    let max_bytes = MAX_UPDATE_ARCHIVE_BYTES as u64;
+    let limited = reader.take(max_bytes + 1);
+    let mut archive = tar::Archive::new(limited);
+    let mut extracted: Option<Vec<u8>> = None;
+
+    {
+        let entries = archive.entries().map_err(|e| {
+            BroomieError::Other(format!("failed to read tar archive `{asset_name}`: {e}"))
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| {
+                BroomieError::Other(format!(
+                    "failed to read tar entry in `{asset_name}` (or archive exceeded {MAX_UPDATE_ARCHIVE_BYTES} byte limit): {e}"
+                ))
+            })?;
+            let path_str = entry
+                .path()
+                .map_err(|e| {
+                    BroomieError::Other(format!(
+                        "invalid path in update archive `{asset_name}`: {e}"
+                    ))
+                })?
+                .to_string_lossy()
+                .into_owned();
+            if has_unsafe_archive_path(&path_str) {
                 return Err(BroomieError::Other(format!(
-                    "refusing zip archive with unsafe path entry `{line}`"
+                    "refusing update archive with unsafe path entry `{path_str}`"
                 )));
             }
-            if matched_entry.is_none() && entry_matches_binary_name(line, expected_bin_name) {
-                matched_entry = Some(line.to_string());
+            let entry_type = entry.header().entry_type();
+            if entry_type.is_symlink() || entry_type.is_hard_link() {
+                return Err(BroomieError::Other(format!(
+                    "refusing update archive containing link entry `{path_str}`"
+                )));
+            }
+            if extracted.is_none()
+                && entry_type.is_file()
+                && entry_matches_binary_name(&path_str, expected_bin_name)
+            {
+                let mut buf = Vec::new();
+                entry
+                    .take(max_bytes + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| {
+                        BroomieError::Other(format!(
+                            "failed to extract `{path_str}` from `{asset_name}`: {e}"
+                        ))
+                    })?;
+                if buf.len() > MAX_UPDATE_ARCHIVE_BYTES {
+                    return Err(BroomieError::Other(format!(
+                        "extracted binary `{path_str}` exceeds {MAX_UPDATE_ARCHIVE_BYTES} byte limit"
+                    )));
+                }
+                if buf.is_empty() {
+                    return Err(BroomieError::Other(format!(
+                        "extracted binary `{path_str}` is empty"
+                    )));
+                }
+                extracted = Some(buf);
             }
         }
-        let target_entry = matched_entry.ok_or_else(|| {
-            BroomieError::NotFound(format!(
-                "binary `{expected_bin_name}` not found in archive `{asset_name}`"
-            ))
-        })?;
-        let bin_bytes = run_bounded_binary_command(
-            "unzip",
-            &["-p", archive_path, &target_entry],
-            ARCHIVE_EXTRACT_TIMEOUT,
-            MAX_UPDATE_ARCHIVE_BYTES,
-        )?;
-        if bin_bytes.is_empty() {
-            return Err(BroomieError::Other(format!(
-                "extracted binary `{target_entry}` is empty"
-            )));
-        }
-        return Ok(bin_bytes);
     }
 
-    // Fallback: `tar` (`bsdtar` on Windows 10+ and macOS supports `.zip`).
-    let list_raw = run_bounded_binary_command(
-        "tar",
-        &["-tf", archive_path],
-        ARCHIVE_EXTRACT_TIMEOUT,
-        4 * 1024 * 1024,
-    )?;
-    let list_str = String::from_utf8_lossy(&list_raw);
-    let mut matched_entry: Option<String> = None;
-    for raw_line in list_str.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        if has_unsafe_archive_path(line) {
+    if archive.into_inner().limit() == 0 {
+        return Err(BroomieError::Other(format!(
+            "decompressed update archive `{asset_name}` exceeds {MAX_UPDATE_ARCHIVE_BYTES} byte limit"
+        )));
+    }
+
+    extracted.ok_or_else(|| {
+        BroomieError::NotFound(format!(
+            "binary `{expected_bin_name}` not found in archive `{asset_name}`"
+        ))
+    })
+}
+
+fn extract_zip_binary(
+    archive_bytes: &[u8],
+    asset_name: &str,
+    expected_bin_name: &str,
+) -> Result<Vec<u8>, BroomieError> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(archive_bytes)).map_err(|e| {
+        BroomieError::Other(format!("failed to open zip archive `{asset_name}`: {e}"))
+    })?;
+    let max_bytes = MAX_UPDATE_ARCHIVE_BYTES as u64;
+    let mut matched_index: Option<usize> = None;
+
+    for idx in 0..archive.len() {
+        let file = archive.by_index(idx).map_err(|e| {
+            BroomieError::Other(format!("failed to read zip entry in `{asset_name}`: {e}"))
+        })?;
+        let name = file
+            .name()
+            .map_err(|e| {
+                BroomieError::Other(format!("invalid zip entry name in `{asset_name}`: {e}"))
+            })?
+            .into_owned();
+        if has_unsafe_archive_path(&name) {
             return Err(BroomieError::Other(format!(
-                "refusing zip archive with unsafe path entry `{line}`"
+                "refusing zip archive with unsafe path entry `{name}`"
             )));
         }
-        if matched_entry.is_none() && entry_matches_binary_name(line, expected_bin_name) {
-            matched_entry = Some(line.to_string());
+        if file.is_symlink() {
+            return Err(BroomieError::Other(format!(
+                "refusing zip archive containing symlink entry `{name}`"
+            )));
+        }
+        if matched_index.is_none()
+            && file.is_file()
+            && entry_matches_binary_name(&name, expected_bin_name)
+        {
+            matched_index = Some(idx);
         }
     }
-    let target_entry = matched_entry.ok_or_else(|| {
+
+    let target_idx = matched_index.ok_or_else(|| {
         BroomieError::NotFound(format!(
             "binary `{expected_bin_name}` not found in archive `{asset_name}`"
         ))
     })?;
-    let bin_bytes = run_bounded_binary_command(
-        "tar",
-        &["-xOf", archive_path, &target_entry],
-        ARCHIVE_EXTRACT_TIMEOUT,
-        MAX_UPDATE_ARCHIVE_BYTES,
-    )?;
-    if bin_bytes.is_empty() {
+
+    let file = archive.by_index(target_idx).map_err(|e| {
+        BroomieError::Other(format!("failed to read zip entry in `{asset_name}`: {e}"))
+    })?;
+    let target_name = file
+        .name()
+        .map_err(|e| BroomieError::Other(format!("invalid zip entry name in `{asset_name}`: {e}")))?
+        .into_owned();
+    if file.size() > max_bytes {
         return Err(BroomieError::Other(format!(
-            "extracted binary `{target_entry}` is empty"
+            "extracted binary `{target_name}` exceeds {MAX_UPDATE_ARCHIVE_BYTES} byte limit"
         )));
     }
-    Ok(bin_bytes)
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            BroomieError::Other(format!(
+                "failed to extract `{target_name}` from `{asset_name}`: {e}"
+            ))
+        })?;
+    if buf.len() > MAX_UPDATE_ARCHIVE_BYTES {
+        return Err(BroomieError::Other(format!(
+            "extracted binary `{target_name}` exceeds {MAX_UPDATE_ARCHIVE_BYTES} byte limit"
+        )));
+    }
+    if buf.is_empty() {
+        return Err(BroomieError::Other(format!(
+            "extracted binary `{target_name}` is empty"
+        )));
+    }
+    Ok(buf)
 }
 
 fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -1296,7 +1345,7 @@ fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Atomically replaces `current_exe` with `new_binary_bytes` using `<exe>.old` backup and
-/// `<exe>.new` staging, automatically rolling back from `<exe>.old` if the final swap fails.
+/// randomized `tempfile::NamedTempFile` staging, rolling back cleanly on swap failure.
 pub fn atomic_swap_binary_with_rollback(
     new_binary_bytes: &[u8],
     current_exe: &Path,
@@ -1321,58 +1370,90 @@ where
     }
 
     let orig_meta = std::fs::symlink_metadata(current_exe)?;
-    let new_path = append_path_suffix(current_exe, ".new");
+    if orig_meta.file_type().is_symlink() {
+        return Err(BroomieError::Other(format!(
+            "refusing to replace symlinked executable `{}`",
+            current_exe.display()
+        )));
+    }
+    if !orig_meta.file_type().is_file() {
+        return Err(BroomieError::Other(format!(
+            "target executable `{}` is not a regular file",
+            current_exe.display()
+        )));
+    }
+
+    let parent = current_exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let backup_path = append_path_suffix(current_exe, ".old");
 
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&new_path)?;
-        file.write_all(new_binary_bytes)?;
-        file.sync_all()?;
-    }
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(new_binary_bytes)?;
+    staged.as_file().sync_all()?;
+    let staged_path = staged.into_temp_path();
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = orig_meta.permissions().mode() | 0o755;
-        std::fs::set_permissions(&new_path, std::fs::Permissions::from_mode(mode))?;
+        let mode = (orig_meta.permissions().mode() & 0o755) | 0o755;
+        std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
     {
-        let _ = std::fs::set_permissions(&new_path, orig_meta.permissions());
+        let _ = std::fs::set_permissions(&staged_path, orig_meta.permissions());
     }
 
-    if backup_path.exists()
+    if std::fs::symlink_metadata(&backup_path).is_ok()
         && let Err(err) = std::fs::remove_file(&backup_path)
     {
         tracing::debug!(%err, path = %backup_path.display(), "failed removing stale .old backup");
     }
 
-    if let Err(err) = std::fs::rename(current_exe, &backup_path) {
-        if let Err(rm_err) = std::fs::remove_file(&new_path) {
-            tracing::debug!(%rm_err, path = %new_path.display(), "failed cleaning up staged .new binary");
+    #[cfg(unix)]
+    {
+        if std::fs::hard_link(current_exe, &backup_path).is_err() {
+            std::fs::copy(current_exe, &backup_path)?;
         }
-        return Err(BroomieError::Io(err));
+
+        if let Err(err) = rename_fn(&staged_path, current_exe) {
+            if let Err(rm_err) = std::fs::remove_file(&backup_path) {
+                tracing::debug!(%rm_err, path = %backup_path.display(), "failed removing .old backup after failed swap");
+            }
+            return Err(BroomieError::Other(format!(
+                "failed to swap new binary into {} (rolled back from {}): {err}",
+                current_exe.display(),
+                backup_path.display()
+            )));
+        }
+
+        if let Err(err) = staged_path.keep() {
+            tracing::debug!(%err, "failed keeping renamed staged binary path");
+        }
+        Ok(Some(backup_path))
     }
 
-    if let Err(err) = rename_fn(&new_path, current_exe) {
-        if let Err(rb_err) = std::fs::rename(&backup_path, current_exe) {
-            tracing::error!(%rb_err, path = %current_exe.display(), "rollback from .old binary failed");
-        }
-        if let Err(rm_err) = std::fs::remove_file(&new_path) {
-            tracing::debug!(%rm_err, path = %new_path.display(), "failed cleaning up staged .new binary");
-        }
-        return Err(BroomieError::Other(format!(
-            "failed to swap new binary into {} (rolled back from {}): {err}",
-            current_exe.display(),
-            backup_path.display()
-        )));
-    }
+    #[cfg(not(unix))]
+    {
+        std::fs::rename(current_exe, &backup_path)?;
 
-    Ok(Some(backup_path))
+        if let Err(err) = rename_fn(&staged_path, current_exe) {
+            if let Err(rb_err) = std::fs::rename(&backup_path, current_exe) {
+                tracing::error!(%rb_err, path = %current_exe.display(), "rollback from .old binary failed");
+            }
+            return Err(BroomieError::Other(format!(
+                "failed to swap new binary into {} (rolled back from {}): {err}",
+                current_exe.display(),
+                backup_path.display()
+            )));
+        }
+
+        if let Err(err) = staged_path.keep() {
+            tracing::debug!(%err, "failed keeping renamed staged binary path");
+        }
+        Ok(Some(backup_path))
+    }
 }
 
 /// Downloads, SHA-256-verifies, extracts, and atomically installs an update described by `info`
@@ -1448,6 +1529,11 @@ pub fn apply_github_release_update_for_package(
         "curl",
         &[
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--globoff",
             "--max-time",
             "30",
             "-H",
@@ -1468,6 +1554,11 @@ pub fn apply_github_release_update_for_package(
         "curl",
         &[
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--globoff",
             "--max-time",
             "115",
             "-H",
@@ -1807,11 +1898,138 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *dist/broomie-x
             .expect("direct binary");
         assert_eq!(direct, b"RAW_BIN_V2");
 
-        // Path traversal check helper rejects `..` and absolute paths.
+        // Path traversal check helper rejects `..`, absolute paths, control chars, and leading `-`.
         assert!(has_unsafe_archive_path("../broomie"));
         assert!(has_unsafe_archive_path("foo/../../broomie"));
         assert!(has_unsafe_archive_path("/usr/bin/broomie"));
+        assert!(has_unsafe_archive_path("-rf"));
+        assert!(has_unsafe_archive_path("foo\nbar"));
+        assert!(has_unsafe_archive_path("C:\\evil\\broomie"));
         assert!(!has_unsafe_archive_path("./broomie-dist/broomie"));
+    }
+
+    #[test]
+    fn pure_rust_extract_supports_tar_xz_tar_and_zip_and_rejects_symlinks_and_host_spoof() {
+        // 1. Build a raw .tar in memory.
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            let payload = b"ELF_TAR_V3";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "dist/broomie", &payload[..])
+                .expect("append tar");
+            builder.finish().expect("finish tar");
+        }
+        assert_eq!(
+            extract_binary_from_archive_bytes(&tar_buf, "broomie.tar", "broomie")
+                .expect("extract .tar"),
+            b"ELF_TAR_V3"
+        );
+
+        // 2. Compress that tar with pure-Rust XZ (`lzma-rust2`).
+        let mut xz_buf = Vec::new();
+        {
+            let mut xz = lzma_rust2::XzWriter::new(&mut xz_buf, lzma_rust2::XzOptions::default())
+                .expect("xz writer");
+            xz.write_all(&tar_buf).expect("write xz");
+            xz.finish().expect("finish xz");
+        }
+        assert_eq!(
+            extract_binary_from_archive_bytes(&xz_buf, "broomie.tar.xz", "broomie")
+                .expect("extract .tar.xz"),
+            b"ELF_TAR_V3"
+        );
+
+        // 3. Reject tar archive containing a symlink entry even alongside a valid binary.
+        let mut sym_tar = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut sym_tar);
+            let payload = b"ELF_TAR_V3";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "broomie", &payload[..])
+                .expect("append bin");
+
+            let mut sym_hdr = tar::Header::new_gnu();
+            sym_hdr.set_entry_type(tar::EntryType::Symlink);
+            sym_hdr.set_size(0);
+            sym_hdr.set_mode(0o777);
+            sym_hdr.set_link_name("/etc/passwd").expect("set link name");
+            sym_hdr.set_cksum();
+            builder
+                .append_data(&mut sym_hdr, "evil_link", &[][..])
+                .expect("append symlink");
+            builder.finish().expect("finish sym tar");
+        }
+        let sym_err = extract_binary_from_archive_bytes(&sym_tar, "sym.tar", "broomie")
+            .expect_err("symlink entry in tar must be rejected");
+        assert!(sym_err.to_string().contains("link entry"));
+
+        // 4. Build and extract a pure-Rust .zip archive.
+        let mut zip_cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut zip_cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer
+                .start_file("pkg/broomie.exe", options)
+                .expect("start zip file");
+            writer.write_all(b"PE_ZIP_V4").expect("write zip file");
+            writer.finish().expect("finish zip");
+        }
+        let zip_bytes = zip_cursor.into_inner();
+        assert_eq!(
+            extract_binary_from_archive_bytes(&zip_bytes, "broomie.zip", "broomie")
+                .expect("extract .zip"),
+            b"PE_ZIP_V4"
+        );
+
+        // 5. Reject symlink entry inside zip archive.
+        let mut sym_zip_cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut sym_zip_cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored)
+                .unix_permissions(0o120_777);
+            writer
+                .add_symlink("evil_sym", "/etc/passwd", options)
+                .expect("add zip symlink");
+            writer.finish().expect("finish sym zip");
+        }
+        let sym_zip_err =
+            extract_binary_from_archive_bytes(&sym_zip_cursor.into_inner(), "sym.zip", "broomie")
+                .expect_err("zip symlink must be rejected");
+        assert!(sym_zip_err.to_string().contains("symlink"));
+
+        // 6. Validate GitHub HTTPS host allowlist.
+        for ok in [
+            "https://api.github.com/repos/era-oss/broomie/releases/latest",
+            "https://github.com/era-oss/broomie/releases/download/v0.2.0/broomie.tar.xz",
+            "https://objects.githubusercontent.com/github-production-release-asset/123",
+            "https://release-assets.githubusercontent.com/assets/123",
+            "https://codeload.github.com/era-oss/broomie/tar.gz/v0.2.0",
+        ] {
+            validate_https_url(ok, "test").expect("allowed github host");
+        }
+        for bad in [
+            "http://github.com/era-oss/broomie",
+            "https://example.invalid/broomie.tar.gz",
+            "https://github.com@evil.com/broomie.tar.gz",
+            "https://github.com:8443/era-oss/broomie",
+            "https://evil.github.com.attacker.tld/a",
+        ] {
+            assert!(
+                validate_https_url(bad, "test").is_err(),
+                "expected URL rejection for {bad}"
+            );
+        }
     }
 
     #[test]
@@ -1846,6 +2064,29 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *dist/broomie-x
             std::fs::read(&backup).expect("read backup"),
             b"OLD_BINARY_V1"
         );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            // Even if existing binary had 0o777, swapped binary permissions are clamped to 0o755.
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o777))
+                .expect("chmod 0o777");
+            atomic_swap_binary_with_rollback(b"NEW_BINARY_V3", &exe).expect("swap v3");
+            let mode = std::fs::symlink_metadata(&exe)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755);
+
+            // Symlinked current_exe must be refused.
+            let link_exe = tmp.path().join("broomie-link");
+            symlink(&exe, &link_exe).expect("symlink exe");
+            let sym_err = atomic_swap_binary_with_rollback(b"NEW_BINARY_V4", &link_exe)
+                .expect_err("symlinked exe swap must fail");
+            assert!(sym_err.to_string().contains("symlinked"));
+        }
     }
 
     #[test]
