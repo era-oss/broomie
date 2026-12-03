@@ -51,7 +51,9 @@ pub use diagnostics::{
     DiagnosticLogStore, TracingDiagnosticLayer, format_bug_report, global_diagnostics,
     read_recent_log_file, record_diagnostic,
 };
-pub use engine::{MockCoreBackend, RealCoreBackend};
+#[cfg(any(test, feature = "test-support"))]
+pub use engine::MockCoreBackend;
+pub use engine::RealCoreBackend;
 pub use error::{BroomieError, SafetyError};
 pub use events::{
     BackendMode, BackendRuntimeInfo, CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand,

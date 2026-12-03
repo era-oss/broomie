@@ -133,7 +133,11 @@ pub fn render_sidebar<S: GuiHost>(
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .icon(&glyphs::SEARCH)
-        .shortcut("Ctrl+P")
+        .shortcut(if cfg!(target_os = "macos") {
+            "Cmd+P"
+        } else {
+            "Ctrl+P"
+        })
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ToggleCommandPalette);
         })
@@ -142,7 +146,7 @@ pub fn render_sidebar<S: GuiHost>(
         .w_full();
 
     let mut sb = Sidebar::new()
-        .label("Navigation")
+        .label(tr(lang, "gui.palette.cat_navigation"))
         .header(brand_header)
         .header(palette_btn);
 

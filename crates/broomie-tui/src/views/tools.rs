@@ -11,11 +11,12 @@ use ratatui::widgets::{
 
 use crate::app::{AppState, FocusPane, SETTINGS_COUNT, ToolsSubView};
 use crate::components::widgets::{
-    format_app_source_label, format_autostart_backend_label, format_autostart_mode_label,
-    format_bytes, format_default_autostart_backend_label, format_optimization_category_label,
-    format_optimization_risk_label, format_optimization_severity_tag, format_profile_label,
-    format_remnant_kind_label, format_startup_backend_label, glyphs, icon_set_name,
-    render_inline_search_bar, render_scrollable_paragraph, render_subview_strip,
+    display_width, format_app_source_label, format_autostart_backend_label,
+    format_autostart_mode_label, format_bytes, format_default_autostart_backend_label,
+    format_optimization_category_label, format_optimization_risk_label,
+    format_optimization_severity_tag, format_profile_label, format_remnant_kind_label,
+    format_startup_backend_label, glyphs, icon_set_name, render_inline_search_bar,
+    render_scrollable_paragraph, render_subview_strip, truncate_display,
 };
 use crate::i18n::{language_name, tr};
 use crate::theme::theme_name;
@@ -1117,14 +1118,14 @@ fn render_optimize_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
                     palette.pill_success_style(),
                 ),
             };
-            let fixed_w = sev_tag.chars().count()
+            let fixed_w = display_width(sev_tag)
                 + 1
-                + cat_lbl.chars().count()
+                + display_width(cat_lbl)
                 + 3
-                + pill_text.chars().count()
+                + display_width(&pill_text)
                 + 1;
             let title_avail = content_w.saturating_sub(fixed_w).max(8);
-            let title_trim = truncate_chars(&rec.title, title_avail);
+            let title_trim = truncate_display(&rec.title, title_avail);
             ListItem::new(Line::from(vec![
                 Span::styled(sev_tag, sev_style),
                 Span::raw(" "),
@@ -1432,19 +1433,4 @@ fn render_optimize_inspector(
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
     state.inspector_max_scroll = Some(max_scroll);
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
 }

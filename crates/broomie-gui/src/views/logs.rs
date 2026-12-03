@@ -35,18 +35,23 @@ pub fn render<S: GuiHost>(
         .center_y()
         .child(
             text(format!(
-                "{} errors • {} warnings • {} info ({} shown)",
+                "{} {} • {} {} • {} {} ({} {})",
                 counts.errors,
+                tr(lang, "gui.logs.summary_errors"),
                 counts.warnings,
+                tr(lang, "gui.logs.summary_warnings"),
                 counts.infos,
-                entries.len()
+                tr(lang, "gui.logs.summary_info"),
+                entries.len(),
+                tr(lang, "gui.logs.summary_shown"),
             ))
             .font(k.ty.small_medium)
             .color(k.c.text_muted),
         )
         .child(
             Button::new(format!(
-                "All ({})",
+                "{} ({})",
+                tr(lang, "logs.filter_all"),
                 counts.errors + counts.warnings + counts.infos
             ))
             .variant(if state.log_filter == GuiLogFilter::All {
@@ -62,32 +67,40 @@ pub fn render<S: GuiHost>(
             .key("log-filter-all"),
         )
         .child(
-            Button::new(format!("Errors ({})", counts.errors))
-                .variant(if state.log_filter == GuiLogFilter::Errors {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetLogFilter(GuiLogFilter::Errors));
-                })
-                .build(k)
-                .key("log-filter-errors"),
+            Button::new(format!(
+                "{} ({})",
+                tr(lang, "logs.filter_errors"),
+                counts.errors
+            ))
+            .variant(if state.log_filter == GuiLogFilter::Errors {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetLogFilter(GuiLogFilter::Errors));
+            })
+            .build(k)
+            .key("log-filter-errors"),
         )
         .child(
-            Button::new(format!("Warnings ({})", counts.warnings))
-                .variant(if state.log_filter == GuiLogFilter::Warnings {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetLogFilter(GuiLogFilter::Warnings));
-                })
-                .build(k)
-                .key("log-filter-warnings"),
+            Button::new(format!(
+                "{} ({})",
+                tr(lang, "logs.filter_warnings"),
+                counts.warnings
+            ))
+            .variant(if state.log_filter == GuiLogFilter::Warnings {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetLogFilter(GuiLogFilter::Warnings));
+            })
+            .build(k)
+            .key("log-filter-warnings"),
         )
         .child(
             Button::new(tr(lang, "gui.logs.reload"))
@@ -113,7 +126,11 @@ pub fn render<S: GuiHost>(
     if !state.search_query.trim().is_empty() {
         toolbar = toolbar.child(neutral_badge(
             theme,
-            format!("Filter: \"{}\"", state.search_query.trim()),
+            format!(
+                "{}: \"{}\"",
+                tr(lang, "gui.logs.filter_label"),
+                state.search_query.trim()
+            ),
         ));
     }
 
@@ -136,7 +153,7 @@ pub fn render<S: GuiHost>(
             theme,
             "logs-empty",
             tr(lang, "nav.section.logs"),
-            "No diagnostic logs match the current filter.",
+            tr(lang, "gui.logs.empty"),
         ));
     } else {
         for (offset, entry) in entries[start..end].iter().enumerate() {
@@ -247,18 +264,33 @@ pub fn render<S: GuiHost>(
             ],
             col()
                 .gap(8.0)
-                .child(kv_row(theme, "Level", entry.level.as_str(), true))
                 .child(kv_row(
                     theme,
-                    "Timestamp",
+                    tr(lang, "logs.col_level"),
+                    entry.level.as_str(),
+                    true,
+                ))
+                .child(kv_row(
+                    theme,
+                    tr(lang, "radar.field_timestamp"),
                     entry.timestamp.to_rfc3339(),
                     true,
                 ))
-                .child(kv_row(theme, "Source", &entry.source, true))
-                .child(kv_row(theme, "Message", &entry.message, false))
                 .child(kv_row(
                     theme,
-                    "Detail",
+                    tr(lang, "logs.col_source"),
+                    &entry.source,
+                    true,
+                ))
+                .child(kv_row(
+                    theme,
+                    tr(lang, "logs.col_message"),
+                    &entry.message,
+                    false,
+                ))
+                .child(kv_row(
+                    theme,
+                    tr(lang, "logs.field_detail"),
                     entry.detail.as_deref().unwrap_or("—"),
                     true,
                 ))
@@ -284,8 +316,8 @@ pub fn render<S: GuiHost>(
         empty_state(
             theme,
             "log-detail-panel",
-            "Diagnostic Inspector",
-            "Select a diagnostic record to view full details and copy a Markdown bug report.",
+            tr(lang, "logs.detail_title"),
+            tr(lang, "gui.logs.inspector_empty"),
         )
     };
 

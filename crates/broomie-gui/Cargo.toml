@@ -34,7 +34,12 @@ rune = { workspace = true, features = [
 rune-kit = { workspace = true, optional = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = [
+  "rt-multi-thread",
+  "macros",
+  "sync",
+  "time",
+] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -54,10 +59,12 @@ rune = { workspace = true, features = ["metal-backend"], optional = true }
 winresource = { workspace = true }
 
 [dev-dependencies]
+broomie-core = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
 
 [package.metadata.dist]
 dist = true
+include = ["assets/linux/broomie.desktop", "assets/icons/broomie.svg"]
 
 [package.metadata.wix]
 upgrade-guid = "8F3E4B2A-7C19-4D8E-9A5B-1C2D3E4F5A6B"

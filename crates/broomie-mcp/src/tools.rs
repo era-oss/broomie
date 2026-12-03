@@ -355,7 +355,7 @@ async fn handle_system_health(
             events
                 .into_iter()
                 .find_map(|ev| match ev {
-                    CoreEvent::PlatformDetected(profile) => Some(profile),
+                    CoreEvent::PlatformDetected(profile) => Some(*profile),
                     _ => None,
                 })
                 .unwrap_or_else(|| backend.profile()),
@@ -367,7 +367,7 @@ async fn handle_system_health(
         events
             .into_iter()
             .find_map(|ev| match ev {
-                CoreEvent::ResourceTick(snap) => Some(snap),
+                CoreEvent::ResourceTick(snap) => Some(*snap),
                 _ => None,
             })
             .ok_or(McpError::MissingEvent("ResourceTick"))
@@ -952,7 +952,7 @@ async fn handle_smart_care(
     let report: SmartCareReport = events
         .into_iter()
         .find_map(|ev| match ev {
-            CoreEvent::SmartCareReady(report) => Some(report),
+            CoreEvent::SmartCareReady(report) => Some(*report),
             _ => None,
         })
         .ok_or(McpError::MissingEvent("SmartCareReady"))?;

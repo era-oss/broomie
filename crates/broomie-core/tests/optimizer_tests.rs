@@ -473,7 +473,7 @@ async fn mock_core_backend_scan_and_apply_optimizations() {
     let adv_evs = dispatch(
         &mock,
         CoreCommand::ApplyOptimization {
-            recommendation: advisory_rec,
+            recommendation: Box::new(advisory_rec),
             dry_run: false,
             credential: ElevationCredential::NativePrompt,
         },
@@ -488,7 +488,7 @@ async fn mock_core_backend_scan_and_apply_optimizations() {
     let dry_evs = dispatch(
         &mock,
         CoreCommand::ApplyOptimization {
-            recommendation: elevated_rec.clone(),
+            recommendation: Box::new(elevated_rec.clone()),
             dry_run: true,
             credential: ElevationCredential::Password(ElevationPassword::new("wrong".to_string())),
         },
@@ -504,7 +504,7 @@ async fn mock_core_backend_scan_and_apply_optimizations() {
     let err = mock
         .execute(
             CoreCommand::ApplyOptimization {
-                recommendation: elevated_rec.clone(),
+                recommendation: Box::new(elevated_rec.clone()),
                 dry_run: false,
                 credential: ElevationCredential::Password(ElevationPassword::new(
                     "wrong".to_string(),
@@ -525,7 +525,7 @@ async fn mock_core_backend_scan_and_apply_optimizations() {
     let ok_elev_evs = dispatch(
         &mock,
         CoreCommand::ApplyOptimization {
-            recommendation: elevated_rec,
+            recommendation: Box::new(elevated_rec),
             dry_run: false,
             credential: ElevationCredential::Password(ElevationPassword::new(secret.to_string())),
         },
@@ -540,7 +540,7 @@ async fn mock_core_backend_scan_and_apply_optimizations() {
     let ok_user_evs = dispatch(
         &mock,
         CoreCommand::ApplyOptimization {
-            recommendation: user_rec,
+            recommendation: Box::new(user_rec),
             dry_run: false,
             credential: ElevationCredential::NativePrompt,
         },
@@ -636,7 +636,7 @@ async fn real_core_backend_apply_optimization_with_mock_elevation_runner_and_rea
 
     // JSON serialization of ApplyOptimization omits password
     let cmd_json = serde_json::to_string(&CoreCommand::ApplyOptimization {
-        recommendation: elevated_rec.clone(),
+        recommendation: Box::new(elevated_rec.clone()),
         dry_run: false,
         credential: ElevationCredential::Password(ElevationPassword::new(secret.to_string())),
     })
@@ -647,7 +647,7 @@ async fn real_core_backend_apply_optimization_with_mock_elevation_runner_and_rea
     let dry_evs = dispatch(
         &backend,
         CoreCommand::ApplyOptimization {
-            recommendation: elevated_rec.clone(),
+            recommendation: Box::new(elevated_rec.clone()),
             dry_run: true,
             credential: ElevationCredential::Password(ElevationPassword::new("bad".to_string())),
         },
@@ -664,7 +664,7 @@ async fn real_core_backend_apply_optimization_with_mock_elevation_runner_and_rea
     let adv_evs = dispatch(
         &backend,
         CoreCommand::ApplyOptimization {
-            recommendation: advisory_rec,
+            recommendation: Box::new(advisory_rec),
             dry_run: false,
             credential: ElevationCredential::NativePrompt,
         },
@@ -682,7 +682,7 @@ async fn real_core_backend_apply_optimization_with_mock_elevation_runner_and_rea
     let bad_res = backend
         .execute(
             CoreCommand::ApplyOptimization {
-                recommendation: elevated_rec.clone(),
+                recommendation: Box::new(elevated_rec.clone()),
                 dry_run: false,
                 credential: ElevationCredential::Password(ElevationPassword::new(
                     "wrong-pw".to_string(),
@@ -705,7 +705,7 @@ async fn real_core_backend_apply_optimization_with_mock_elevation_runner_and_rea
     let ok_evs = dispatch(
         &backend,
         CoreCommand::ApplyOptimization {
-            recommendation: elevated_rec.clone(),
+            recommendation: Box::new(elevated_rec.clone()),
             dry_run: false,
             credential: ElevationCredential::Password(ElevationPassword::new(secret.to_string())),
         },
@@ -764,7 +764,7 @@ async fn real_core_backend_apply_optimization_with_mock_elevation_runner_and_rea
     let ro_err = ro_backend
         .execute(
             CoreCommand::ApplyOptimization {
-                recommendation: elevated_rec,
+                recommendation: Box::new(elevated_rec),
                 dry_run: false,
                 credential: ElevationCredential::NativePrompt,
             },
@@ -810,7 +810,7 @@ async fn real_core_backend_non_elevated_command_and_failure_audit() {
     let nul_evs = dispatch(
         &backend,
         CoreCommand::ApplyOptimization {
-            recommendation: nul_rec,
+            recommendation: Box::new(nul_rec),
             dry_run: false,
             credential: ElevationCredential::NativePrompt,
         },
@@ -846,7 +846,7 @@ async fn real_core_backend_non_elevated_command_and_failure_audit() {
     let missing_evs = dispatch(
         &backend,
         CoreCommand::ApplyOptimization {
-            recommendation: missing_rec,
+            recommendation: Box::new(missing_rec),
             dry_run: false,
             credential: ElevationCredential::NativePrompt,
         },

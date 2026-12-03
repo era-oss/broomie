@@ -13,12 +13,12 @@
 
 1. **Protected Path Blocklist**: Unconditionally rejects `/`, `/bin`, `/sbin`, `/usr`, `/etc`, `/lib`, `/lib64`, `/boot`, `/dev`, `/proc`, `/sys`, `/System`, `C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)`, `$HOME` itself, `~/.ssh`, `~/.gnupg`, `~/.aws`, and any path containing `.git`, `.env`, or `.env.*`.
 2. **Symlink Escape Guard**: Uses `symlink_metadata()` before touching targets; rejects symlinks pointing outside `allowed_root` or into protected paths, and walks recursive deletions without following directory symlinks.
-3. **Active-Process Guard**: Checks running processes (`ProcessInspector`) to block auto-cleaning active browser profiles, IDEs, SQLite databases, or running build workspaces unless explicitly overridden.
-4. **SQLite Audit Log**: Every executed or skipped item is recorded in `telemetry.db` (`audit_logs`) with session ID, timestamp, cleaner ID, path, size, mode, risk level, outcome, and optional error message.
+3. **Active-Process & SQLite WAL Guards**: Uses tri-state process probing (`ProcessInspector`) — failing closed (`ProcessProbeInconclusive`) when probes cannot determine whether guarded processes are running — and checks companion `<db>-wal`/`<db>-shm` modification timestamps (`SqliteWalActive`, 5s window) to block auto-cleaning or vacuuming active browser profiles, IDEs, SQLite databases, or running build workspaces unless explicitly overridden.
+4. **SQLite Audit Trail**: Every executed or skipped item is recorded in `telemetry.db` (`SCHEMA_V4`, `audit_logs`) with session ID, timestamp, cleaner ID, path, size, mode, risk level, outcome, and optional error message. Read-only inspection paths use `StorageDb::open_read_only` (`query_only = ON`).
 
 ## 3. Least-Privilege & Per-Action Elevation
 
-`broomie` never runs the TUI or CLI as root/Administrator by default. Items requiring elevated privileges are scanned read-only and tagged with an `ElevationPlan` (`pkexec`/`sudo` on Linux, `osascript`/`sudo` on macOS, UAC on Windows, or a copyable command). Unprivileged batches skip elevation-required items cleanly rather than failing the whole run.
+`broomie` never runs the TUI or CLI as root/Administrator by default. Items requiring elevated privileges are scanned read-only and tagged with an `ElevationPlan` (`pkexec`/`sudo` on Linux, `osascript`/`sudo` on macOS, UAC on Windows, or a copyable command). Unprivileged batches skip elevation-required items cleanly rather than failing the whole run. In mixed elevated batches (`execute_clean_elevated_with_progress`), supplied passwords (`ElevationPassword`, `Zeroize`d in memory and redacted in `Debug`) are validated once before mutating any normal or elevated item, and diagnostic log layers (`TracingDiagnosticLayer`) redact sensitive field keys (`password`, `secret`, `token`, `credential`).
 
 ## 4. Coding Agent Reaper Self-Protection
 
@@ -54,4 +54,8 @@ Data recovery is fail-closed by design so inspecting or exporting lost files can
 5. **Hardware, SSD TRIM & Encryption Guardrails**:
    - **SSD TRIM Transparency**: Detects SSD/non-rotational drives and warns upfront before Tier 3/4 scans that OS `TRIM`/`UNMAP` discards zero out freed blocks permanently; flags all-zero freed candidate payloads as `Recoverability::TrimSuspected`.
    - **Locked Encryption Gate**: Detects `EncryptionStatus::{Luks, BitLocker, FileVault}` headers and blocks raw/metadata scanning (`RecoveryError::EncryptedVolume`) until the user unlocks the volume and scans the decrypted device.
-   - **Carved `Unverified` & Scan-Mode Guardrails**: Defaults Tier 4 carving to `ScanMode::UnusedOnly` (never silently falling back to `FullRaw`), and tags unvalidated signature hits as `Recoverability::Unverified` / `ValidationLevel::Unverified` with explicit warnings to inspect before opening or executing.
+   - **Carved `Unverified` & Scan-Mode Guardrails**: Defaults Tier 4 carving to `ScanMode::UnusedOnly` (never silently falling back to `FullRaw`), persists `last_scanned_offset` in `SCHEMA_V4` `recovery_sessions` for deterministic resume, and tags unvalidated signature hits as `Recoverability::Unverified` / `ValidationLevel::Unverified` with explicit warnings to inspect before opening or executing.
+
+## 6. Verified Self-Update Guardrails
+
+- `broomie update` checks GitHub Releases, requires a matching release SHA-256 asset (`verify_sha256_bytes` using pure-Rust FIPS 180-4 SHA-256), rejects archive entries containing `..` traversal, absolute/control/leading-`-` paths, symlinks/hardlinks, or zip bombs, and refuses to replace a symlinked executable before performing an atomic binary swap with rollback.

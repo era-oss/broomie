@@ -131,7 +131,7 @@ fn render_summary_toolbar<S: GuiHost>(
                 .key("agents-anomalies-checkbox"),
         )
         .child(
-            Button::new("Dry-Run Orphans")
+            Button::new(tr(lang, "gui.agents.dry_run_orphans"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(orphans == 0)
@@ -194,7 +194,7 @@ fn render_agent_tree_list<S: GuiHost>(
             theme,
             "agents-empty",
             tr(lang, "agents.title"),
-            tr(lang, "agents.empty"),
+            tr(lang, "gui.agents.empty"),
         ));
         return table_col;
     }
@@ -325,7 +325,7 @@ fn render_inspector_column<S: GuiHost>(
             theme,
             "agent-inspector-empty",
             tr(lang, "agents.detail"),
-            tr(lang, "agents.empty"),
+            tr(lang, "gui.agents.empty"),
         ));
     }
     if let Some(report) = &state.last_reap {
@@ -352,7 +352,9 @@ fn render_selected_inspector<S: GuiHost>(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "—".to_string());
     let git_str = match &node.git_branch {
-        Some(branch) if node.is_git_worktree => format!("{branch} (linked worktree)"),
+        Some(branch) if node.is_git_worktree => {
+            format!("{branch} ({})", tr(lang, "gui.agents.linked_worktree"))
+        }
         Some(branch) => branch.clone(),
         None => "—".to_string(),
     };
@@ -431,7 +433,7 @@ fn render_selected_inspector<S: GuiHost>(
     }
 
     actions = actions.child(
-        Button::new("Dry-Run Signal")
+        Button::new(tr(lang, "gui.agents.dry_run_signal"))
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -453,7 +455,11 @@ fn render_selected_inspector<S: GuiHost>(
         theme,
         "agent-inspector",
         format!("{} (PID {pid})", node.name),
-        Some(format!("Harness: {}", node.harness_id)),
+        Some(format!(
+            "{}: {}",
+            tr(lang, "gui.agents.field_harness"),
+            node.harness_id
+        )),
         Some(state_color),
         Some(&glyphs::FILE_CODE),
         vec![status_pill(
@@ -526,29 +532,34 @@ fn render_selected_inspector<S: GuiHost>(
 fn render_last_reap_card(theme: &BroomieTheme, lang: Language, report: &ReapReport) -> El {
     let k = &theme.kit;
     let mode_tag = if report.dry_run {
-        "Dry-Run"
+        tr(lang, "gui.opt.dry_run")
     } else {
-        "Executed"
+        tr(lang, "gui.agents.executed")
     };
     let mut body = col()
         .w_full()
         .gap(6.0)
-        .child(kv_row(theme, "Mode", mode_tag, false))
         .child(kv_row(
             theme,
-            "Attempted PIDs",
+            tr(lang, "gui.modal.confirm_mode"),
+            mode_tag,
+            false,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "gui.agents.attempted_pids"),
             format_pid_list(&report.attempted_pids),
             true,
         ))
         .child(kv_row(
             theme,
-            "Reaped PIDs",
+            tr(lang, "gui.agents.reaped_pids"),
             format_pid_list(&report.reaped_pids),
             true,
         ))
         .child(kv_row(
             theme,
-            "Protected Skipped",
+            tr(lang, "gui.agents.protected_skipped"),
             format_pid_list(&report.skipped_protected_pids),
             true,
         ));

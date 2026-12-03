@@ -1,0 +1,758 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use broomie_analyzer::find_empty_and_broken;
+use broomie_cleaners::dev::docker::{
+    DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
+};
+use broomie_cleaners::{
+    CleanItem, CleanerCategory, CleanerProgress, ProjectActivityStatus, ScanContext, ScanFilter,
+    cargo_sweep_items_for_target, scan_external_volume,
+};
+use broomie_monitor::OsTimerCommandRunner;
+use broomie_platform::ElevationCredential;
+use broomie_storage::AuditRecord;
+use chrono::Utc;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{DeletionMode, ScanProfile};
+use crate::error::BroomieError;
+use crate::events::{CleanSummary, CoreEvent, ScanSummary};
+use crate::hygiene::{
+    hygiene_timer_status, install_hygiene_timer_with_runner, select_hygiene_items,
+    uninstall_hygiene_timer, validate_hygiene_profile_name,
+};
+use crate::optimizer::{OptimizationRegistry, OptimizeContext};
+use crate::smart_care::{SmartCareApplyResult, SmartCareReport, filter_smart_care_safe_items};
+
+use super::RealCoreBackend;
+
+impl RealCoreBackend {
+    pub(super) fn scan_params(
+        profile: ScanProfile,
+        filter: Option<ScanFilter>,
+    ) -> (ScanFilter, bool) {
+        match filter {
+            Some(f) => {
+                let scan_home = profile != ScanProfile::Quick
+                    || f.categories
+                        .as_ref()
+                        .is_none_or(|cats| cats.contains(&CleanerCategory::DevProject));
+                (f, scan_home)
+            }
+            None => match profile {
+                ScanProfile::Quick => (
+                    ScanFilter {
+                        categories: Some(vec![
+                            CleanerCategory::System,
+                            CleanerCategory::Browser,
+                            CleanerCategory::App,
+                            CleanerCategory::Privacy,
+                        ]),
+                        only_ids: None,
+                        include_elevation_locked: true,
+                    },
+                    false,
+                ),
+                ScanProfile::Dev => (
+                    ScanFilter {
+                        categories: Some(vec![
+                            CleanerCategory::DevGlobal,
+                            CleanerCategory::DevProject,
+                            CleanerCategory::AiAgent,
+                        ]),
+                        only_ids: None,
+                        include_elevation_locked: false,
+                    },
+                    true,
+                ),
+                ScanProfile::Deep => (
+                    ScanFilter {
+                        categories: None,
+                        only_ids: None,
+                        include_elevation_locked: true,
+                    },
+                    true,
+                ),
+            },
+        }
+    }
+
+    pub(super) async fn run_clean_with_progress(
+        &self,
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+        allow_active: bool,
+        events: &mpsc::Sender<CoreEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<CleanSummary, BroomieError> {
+        let guard = self.guard.clone();
+        let inspector = self.inspector.clone();
+        let storage = self.storage.clone();
+        let cancel_bg = cancel.clone();
+        let events_bg = events.clone();
+
+        tokio::task::spawn_blocking(move || {
+            guard.execute_clean_with_progress(
+                &items,
+                mode,
+                allow_active,
+                inspector.as_ref(),
+                storage.as_deref(),
+                &cancel_bg,
+                Some(&|completed, total, freed_bytes| {
+                    if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
+                        completed,
+                        total,
+                        freed_bytes,
+                    }) {
+                        tracing::trace!(%err, "clean progress event dropped");
+                    }
+                }),
+            )
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("clean task join error: {e}")))?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn cmd_scan_cleaners(
+        &self,
+        profile: ScanProfile,
+        filter: Option<ScanFilter>,
+        idle_days_override: Option<u64>,
+        include_recent_projects: bool,
+        sweep_days: Option<u64>,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        let started = Instant::now();
+        let cfg = self.read_config();
+        let idle_days = idle_days_override.unwrap_or(cfg.idle_days);
+        let (effective_filter, scan_home_projects) = Self::scan_params(profile, filter);
+
+        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<CleanerProgress>();
+        let events_fwd = events.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(prog) = prog_rx.recv().await {
+                if events_fwd
+                    .send(CoreEvent::ScanProgress {
+                        module_id: prog.module_id,
+                        scanned_files: prog.scanned_files,
+                        found_bytes: prog.found_bytes,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let mut items = {
+            let ctx = ScanContext {
+                profile: &self.profile,
+                paths: &self.paths,
+                inspector: self.inspector.as_ref(),
+                idle_days_threshold: idle_days,
+                excludes: &cfg.excludes,
+                whitelist_domains: &cfg.whitelist_domains,
+                scan_home_projects,
+                include_recent_projects,
+                progress_tx: Some(prog_tx),
+            };
+            self.registry
+                .scan_all(&ctx, &effective_filter, &cancel)
+                .await?
+        };
+
+        if let Err(err) = forwarder.await {
+            tracing::debug!(%err, "scan progress forwarder ended unexpectedly");
+        }
+
+        if let Some(max_age_days) = sweep_days {
+            let rust_roots = collect_rust_roots_with_active_pids(&items);
+            items.retain(|i| i.cleaner_id != "dev.rust.sweep");
+            if !rust_roots.is_empty() {
+                let guard = self.guard.clone();
+                let excludes = cfg.excludes.clone();
+                let sweep_items = tokio::task::spawn_blocking(move || {
+                    let mut collected = Vec::new();
+                    for (root, active_pids) in rust_roots {
+                        for mut sweep_item in cargo_sweep_items_for_target(&root, max_age_days) {
+                            if guard.is_protected_path(&sweep_item.path)
+                                || is_path_excluded(&sweep_item.path, &excludes)
+                            {
+                                continue;
+                            }
+                            if !active_pids.is_empty() {
+                                sweep_item.active_pids = active_pids.clone();
+                                sweep_item.selected_by_default = false;
+                                sweep_item.activity = Some(ProjectActivityStatus::Active {
+                                    pids: active_pids.clone(),
+                                });
+                                let note = format!(
+                                    "Active build process detected (PIDs: {:?})",
+                                    active_pids
+                                );
+                                sweep_item.notes = Some(match sweep_item.notes {
+                                    Some(existing) => format!("{existing}; {note}"),
+                                    None => note,
+                                });
+                            }
+                            collected.push(sweep_item);
+                        }
+                    }
+                    collected
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("cargo sweep task join error: {e}")))?;
+
+                let mut seen: HashSet<(String, PathBuf)> = items
+                    .iter()
+                    .map(|i| (i.id.clone(), i.path.clone()))
+                    .collect();
+                for sweep_item in sweep_items {
+                    if seen.insert((sweep_item.id.clone(), sweep_item.path.clone())) {
+                        items.push(sweep_item);
+                    }
+                }
+            }
+        }
+
+        let (total_bytes, selected_bytes) = compute_scan_totals(&items);
+        let duration_ms = started.elapsed().as_millis() as u64;
+
+        Self::emit(
+            &events,
+            CoreEvent::ScanCompleted(ScanSummary {
+                profile,
+                items,
+                total_bytes,
+                selected_bytes,
+                duration_ms,
+            }),
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_clean_items(
+        &self,
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+        allow_active: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        let summary = self
+            .run_clean_with_progress(items, mode, allow_active, &events, &cancel)
+            .await?;
+        Self::emit(&events, CoreEvent::CleanCompleted(summary)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_clean_items_elevated(
+        &self,
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+        allow_active: bool,
+        credential: ElevationCredential,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+
+        let guard = self.guard.clone();
+        let elevation_runner = self.elevation_runner.clone();
+        let inspector = self.inspector.clone();
+        let storage = self.storage.clone();
+        let cancel_bg = cancel.clone();
+        let events_bg = events.clone();
+
+        let res = tokio::task::spawn_blocking(move || {
+            guard.execute_clean_elevated_with_progress(
+                &items,
+                mode,
+                allow_active,
+                &credential,
+                elevation_runner.as_ref(),
+                inspector.as_ref(),
+                storage.as_deref(),
+                &cancel_bg,
+                Some(&|completed, total, freed_bytes| {
+                    if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
+                        completed,
+                        total,
+                        freed_bytes,
+                    }) {
+                        tracing::trace!(%err, "clean progress event dropped");
+                    }
+                }),
+            )
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("elevated clean task join error: {e}")))?;
+
+        match res {
+            Ok(summary) => {
+                Self::emit(&events, CoreEvent::CleanCompleted(summary)).await;
+                Ok(())
+            }
+            Err(BroomieError::ElevationAuthFailed(msg)) => {
+                Self::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone())).await;
+                Err(BroomieError::ElevationAuthFailed(msg))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) async fn cmd_record_elevated_audit(
+        &self,
+        item: CleanItem,
+        outcome: String,
+        error: Option<String>,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        if let Some(db) = self.storage.clone() {
+            tokio::task::spawn_blocking(move || -> Result<(), BroomieError> {
+                let record = AuditRecord {
+                    id: None,
+                    session_id: format!("elevated-{}", Utc::now().timestamp_millis()),
+                    timestamp: Utc::now(),
+                    cleaner_id: item.cleaner_id,
+                    path: item.path.to_string_lossy().into_owned(),
+                    size_bytes: item.size_bytes,
+                    deletion_mode: "Elevated".to_string(),
+                    risk_level: format!("{:?}", item.risk),
+                    outcome,
+                    error_msg: error,
+                };
+                db.record_audit(&record)?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("audit task join error: {e}")))??;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn cmd_run_smart_care_scan(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        let started = Instant::now();
+        let cfg = self.read_config();
+        let (pre_health, agent_anomalies) = self.sample_health_and_anomalies().await;
+
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        let effective_filter = ScanFilter {
+            categories: None,
+            only_ids: None,
+            include_elevation_locked: true,
+        };
+        let all_items = {
+            let ctx = ScanContext {
+                profile: &self.profile,
+                paths: &self.paths,
+                inspector: self.inspector.as_ref(),
+                idle_days_threshold: cfg.idle_days,
+                excludes: &cfg.excludes,
+                whitelist_domains: &cfg.whitelist_domains,
+                scan_home_projects: false,
+                include_recent_projects: false,
+                progress_tx: None,
+            };
+            self.registry
+                .scan_all(&ctx, &effective_filter, &cancel)
+                .await?
+        };
+        let (safe_clean_items, skipped_non_safe_count) = filter_smart_care_safe_items(&all_items);
+        let (safe_reclaimable_bytes, _) = compute_scan_totals(&safe_clean_items);
+
+        let profile_for_opt = self.profile.clone();
+        let paths_for_opt = self.paths.clone();
+        let optimizations = tokio::task::spawn_blocking(move || {
+            let ctx = OptimizeContext {
+                profile: &profile_for_opt,
+                paths: &paths_for_opt,
+            };
+            OptimizationRegistry::with_builtins().scan(&ctx)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("smart care opt join error: {e}")))?;
+
+        let cache_dir = self.paths.cache_dir.clone();
+        let cancel_hyg = cancel.clone();
+        let hygiene_count = tokio::task::spawn_blocking(move || {
+            if !cache_dir.is_dir() {
+                return Ok(0usize);
+            }
+            match find_empty_and_broken(&cache_dir, &cancel_hyg) {
+                Ok(hyg) => Ok(hyg.empty_dirs.len() + hyg.broken_symlinks.len()),
+                Err(broomie_analyzer::AnalyzerError::Cancelled) => Err(BroomieError::Cancelled),
+                Err(err) => {
+                    tracing::debug!(%err, "smart care hygiene check unavailable");
+                    Ok(0)
+                }
+            }
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("smart care hygiene join error: {e}")))??;
+
+        let duration_ms = started.elapsed().as_millis() as u64;
+        Self::emit(
+            &events,
+            CoreEvent::SmartCareReady(Box::new(SmartCareReport {
+                pre_health,
+                safe_clean_items,
+                safe_reclaimable_bytes,
+                skipped_non_safe_count,
+                optimizations,
+                agent_anomalies,
+                hygiene_count,
+                duration_ms,
+            })),
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_apply_smart_care_safe(
+        &self,
+        items: Vec<CleanItem>,
+        dry_run: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        let (safe_items, skipped_non_safe_or_elevated) = filter_smart_care_safe_items(&items);
+        let mode = if dry_run {
+            DeletionMode::DryRun
+        } else {
+            DeletionMode::Trash
+        };
+        let clean_summary = self
+            .run_clean_with_progress(safe_items, mode, false, &events, &cancel)
+            .await?;
+        let (post_health, _) = self.sample_health_and_anomalies().await;
+        Self::emit(
+            &events,
+            CoreEvent::SmartCareApplied(Box::new(SmartCareApplyResult {
+                clean_summary,
+                skipped_non_safe_or_elevated,
+                post_health,
+                dry_run,
+            })),
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_run_hygiene_profile(
+        &self,
+        profile_name: String,
+        dry_run: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        validate_hygiene_profile_name(&profile_name)?;
+        let cfg = self.read_config();
+        let hygiene_profile = cfg
+            .hygiene_profiles
+            .iter()
+            .find(|p| p.name == profile_name)
+            .cloned()
+            .ok_or_else(|| {
+                BroomieError::NotFound(format!("hygiene profile `{profile_name}` not found"))
+            })?;
+
+        if !hygiene_profile.enabled && !dry_run {
+            return Err(BroomieError::Other(format!(
+                "hygiene profile `{profile_name}` is disabled; enable it in config (`enabled = true`) or pass `dry_run = true` to simulate"
+            )));
+        }
+
+        let scan_home_projects = hygiene_profile
+            .categories
+            .contains(&CleanerCategory::DevProject);
+        let filter = ScanFilter {
+            categories: Some(hygiene_profile.categories.clone()),
+            only_ids: None,
+            include_elevation_locked: false,
+        };
+        let scanned = {
+            let ctx = ScanContext {
+                profile: &self.profile,
+                paths: &self.paths,
+                inspector: self.inspector.as_ref(),
+                idle_days_threshold: cfg.idle_days,
+                excludes: &cfg.excludes,
+                whitelist_domains: &cfg.whitelist_domains,
+                scan_home_projects,
+                include_recent_projects: false,
+                progress_tx: None,
+            };
+            self.registry.scan_all(&ctx, &filter, &cancel).await?
+        };
+        let selected = select_hygiene_items(&scanned, &hygiene_profile);
+        let mode = if dry_run || hygiene_profile.dry_run_only {
+            DeletionMode::DryRun
+        } else {
+            DeletionMode::Trash
+        };
+        let summary = self
+            .run_clean_with_progress(selected, mode, false, &events, &cancel)
+            .await?;
+        Self::emit(
+            &events,
+            CoreEvent::HygieneProfileCompleted {
+                profile_name,
+                summary,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_hygiene_timer_status(
+        &self,
+        profile_name: String,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        let name_for_task = profile_name.clone();
+        let status = tokio::task::spawn_blocking(move || {
+            hygiene_timer_status(&profile, &paths, &name_for_task)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("hygiene timer status join error: {e}")))??;
+        Self::emit(
+            &events,
+            CoreEvent::HygieneTimerUpdated {
+                profile_name,
+                status,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_install_hygiene_timer(
+        &self,
+        profile_name: String,
+        interval_hours: Option<u64>,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        validate_hygiene_profile_name(&profile_name)?;
+        let cfg = self.read_config();
+        let hours = match interval_hours {
+            Some(h) => h,
+            None => cfg
+                .hygiene_profiles
+                .iter()
+                .find(|p| p.name == profile_name)
+                .map(|p| p.interval_hours)
+                .ok_or_else(|| {
+                    BroomieError::NotFound(format!("hygiene profile `{profile_name}` not found"))
+                })?,
+        };
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        let name_for_task = profile_name.clone();
+        let exe = resolve_cli_exe_or_current();
+        let status = tokio::task::spawn_blocking(move || {
+            install_hygiene_timer_with_runner(
+                &profile,
+                &paths,
+                &name_for_task,
+                hours,
+                &exe,
+                &OsTimerCommandRunner,
+            )
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("install hygiene timer join error: {e}")))??;
+        Self::emit(
+            &events,
+            CoreEvent::HygieneTimerUpdated {
+                profile_name,
+                status,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_uninstall_hygiene_timer(
+        &self,
+        profile_name: String,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        let name_for_task = profile_name.clone();
+        let status = tokio::task::spawn_blocking(move || {
+            uninstall_hygiene_timer(&profile, &paths, &name_for_task)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("uninstall hygiene timer join error: {e}")))??;
+        Self::emit(
+            &events,
+            CoreEvent::HygieneTimerUpdated {
+                profile_name,
+                status,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_scan_external_volume(
+        &self,
+        root: PathBuf,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        let started = Instant::now();
+        let root_for_task = root.clone();
+        let cancel_bg = cancel.clone();
+        let items =
+            tokio::task::spawn_blocking(move || scan_external_volume(&root_for_task, &cancel_bg))
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("external volume scan join error: {e}"))
+                })??;
+        let total_bytes = items
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        let duration_ms = started.elapsed().as_millis() as u64;
+        Self::emit(
+            &events,
+            CoreEvent::ExternalVolumeScanned {
+                root,
+                items,
+                total_bytes,
+                duration_ms,
+            },
+        )
+        .await;
+        Ok(())
+    }
+}
+
+fn resolve_cli_exe_or_current() -> PathBuf {
+    let current = crate::daemon::startup_exe();
+    if current
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("broomie-gui"))
+        && let Ok(cli) = crate::daemon::resolve_daemon_spawn_exe_with(
+            crate::daemon::ClientKind::Gui,
+            None,
+            &current,
+            std::env::var_os("PATH").as_deref(),
+        )
+    {
+        return cli;
+    }
+    current
+}
+
+fn collect_rust_roots_with_active_pids(items: &[CleanItem]) -> Vec<(PathBuf, Vec<u32>)> {
+    let mut active_by_root: HashMap<PathBuf, Vec<u32>> = HashMap::new();
+    let mut roots = HashSet::new();
+
+    for item in items {
+        if item.category != CleanerCategory::DevProject {
+            continue;
+        }
+        let mut candidates: Vec<&Path> = Vec::new();
+        if item.path.file_name().and_then(|n| n.to_str()) == Some("target")
+            && let Some(parent) = item.path.parent()
+        {
+            candidates.push(parent);
+        }
+        if let Some(ref allowed) = item.allowed_root {
+            candidates.push(allowed.as_path());
+        }
+        for root in candidates {
+            if root.join("Cargo.toml").is_file() {
+                let root_buf = root.to_path_buf();
+                roots.insert(root_buf.clone());
+                if !item.active_pids.is_empty() {
+                    let entry = active_by_root.entry(root_buf).or_default();
+                    for &pid in &item.active_pids {
+                        if !entry.contains(&pid) {
+                            entry.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<(PathBuf, Vec<u32>)> = roots
+        .into_iter()
+        .map(|root| {
+            let pids = active_by_root.remove(&root).unwrap_or_default();
+            (root, pids)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn is_path_excluded(path: &Path, excludes: &[String]) -> bool {
+    let path_str = path.to_string_lossy();
+    excludes.iter().any(|pattern| {
+        let trimmed = pattern.trim();
+        !trimmed.is_empty() && (path.starts_with(Path::new(trimmed)) || path_str.contains(trimmed))
+    })
+}
+
+pub(super) fn compute_scan_totals(items: &[CleanItem]) -> (u64, u64) {
+    let mut covered_ids: HashSet<&str> = HashSet::new();
+    for full_id in [DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID] {
+        if items.iter().any(|i| i.id == full_id) {
+            for &id in conflicting_prune_item_ids(full_id) {
+                covered_ids.insert(id);
+            }
+        }
+    }
+
+    let total_bytes = items
+        .iter()
+        .filter(|i| !covered_ids.contains(i.id.as_str()))
+        .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+    let selected_bytes = items
+        .iter()
+        .filter(|i| i.selected_by_default && !covered_ids.contains(i.id.as_str()))
+        .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+    (total_bytes, selected_bytes)
+}

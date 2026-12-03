@@ -386,7 +386,7 @@ impl GuiAdapter {
         self.dispatch_command_cancellable(
             state,
             CoreCommand::ApplyOptimization {
-                recommendation,
+                recommendation: Box::new(recommendation),
                 dry_run,
                 credential,
             },

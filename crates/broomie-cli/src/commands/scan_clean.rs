@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::cli::{CleanArgs, DevArgs, InstallersArgs, ScanArgs};
 use crate::commands::daemon::submit_detached_job;
 use crate::commands::{ConfirmPolicy, CtrlCGuard, PasswordPolicy, run_command, run_command_core};
-use crate::output::{format_bytes, truncate, write_json};
+use crate::output::{format_bytes, pad_display, truncate, write_json};
 
 const MAX_AUTH_ATTEMPTS: usize = 3;
 
@@ -744,13 +744,13 @@ fn write_scan_human(
         };
         writeln!(
             out,
-            "{:<3} {:<30} {:<11} {:<8} {:>10}  {:<18}  {}",
+            "{:<3} {} {:<11} {:<8} {:>10}  {}  {}",
             sel,
-            truncate(&item.id, 30),
+            pad_display(&item.id, 30),
             format!("{:?}", item.category),
             format!("{:?}", item.risk),
             format_bytes(item.size_bytes),
-            truncate(&activity_badge(item), 18),
+            pad_display(&activity_badge(item), 18),
             item.path.display()
         )
         .into_diagnostic()?;

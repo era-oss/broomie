@@ -124,9 +124,9 @@ fn render_top_bar<S: GuiHost>(
             bar = bar.child(spacer()).child(status_pill(
                 theme,
                 if installed {
-                    "Sentinel: Installed"
+                    tr(lang, "gui.radar.sentinel_installed")
                 } else {
-                    "Sentinel: Off"
+                    tr(lang, "gui.radar.sentinel_off")
                 },
                 if installed {
                     k.c.success.fg
@@ -173,7 +173,7 @@ fn render_writers_growth<S: GuiHost>(
                 theme,
                 "radar-empty",
                 tr(lang, "nav.section.radar"),
-                tr(lang, "radar.empty_report"),
+                tr(lang, "gui.radar.empty_report"),
             ));
     };
 
@@ -187,7 +187,7 @@ fn render_writers_growth<S: GuiHost>(
     let mut writers_col = col().w_full().gap(6.0);
     if report.top_writers.is_empty() {
         writers_col = writers_col.child(
-            text("No disk writer samples recorded in this window.")
+            text(tr(lang, "gui.radar.no_writers"))
                 .font(k.ty.small)
                 .color(k.c.text_muted),
         );
@@ -199,10 +199,11 @@ fn render_writers_growth<S: GuiHost>(
                     .key(format!("writer-{i}"))
                     .role("group")
                     .label(format!(
-                        "{} ({}) — {} written • peak {}",
+                        "{} ({}) — {} • {} {}",
                         w.process_name,
                         w.app_group,
                         format_bytes(w.total_written_bytes),
+                        tr(lang, "gui.radar.peak_label"),
                         format_rate(w.peak_rate_bytes_per_sec)
                     ))
                     .w_full()
@@ -228,8 +229,9 @@ fn render_writers_growth<S: GuiHost>(
                             .child(spacer())
                             .child(
                                 text(format!(
-                                    "{} • peak {}",
+                                    "{} • {} {}",
                                     format_bytes(w.total_written_bytes),
+                                    tr(lang, "gui.radar.peak_label"),
                                     format_rate(w.peak_rate_bytes_per_sec)
                                 ))
                                 .font(k.ty.mono)
@@ -238,7 +240,11 @@ fn render_writers_growth<S: GuiHost>(
                     )
                     .child(
                         Progress::new(Some(peak_frac))
-                            .label(format!("{} samples", w.sample_count))
+                            .label(format!(
+                                "{} {}",
+                                w.sample_count,
+                                tr(lang, "gui.radar.samples_label")
+                            ))
                             .build(k),
                     ),
             );
@@ -259,7 +265,7 @@ fn render_writers_growth<S: GuiHost>(
     let mut growth_col = col().w_full().gap(6.0);
     if report.dir_growth.is_empty() {
         growth_col = growth_col.child(
-            text(tr(lang, "radar.empty_growth"))
+            text(tr(lang, "gui.radar.empty_growth"))
                 .font(k.ty.small)
                 .color(k.c.text_muted),
         );
@@ -414,8 +420,8 @@ fn render_timer_card<S: GuiHost>(
                         .radar_timer
                         .as_ref()
                         .and_then(|t| t.interval_minutes)
-                        .map(|m| format!("Every {m}m"))
-                        .unwrap_or_else(|| "Periodic snapshot schedule".to_string()),
+                        .map(|m| format!("{} {m}m", tr(lang, "gui.radar.every_mins")))
+                        .unwrap_or_else(|| tr(lang, "gui.radar.periodic_schedule").to_string()),
                 )
                 .font(k.ty.small)
                 .color(k.c.text_muted),
@@ -428,7 +434,7 @@ fn render_timer_card<S: GuiHost>(
     {
         body = body.child(kv_row(
             theme,
-            "Unit / Plist",
+            tr(lang, "gui.radar.unit_plist"),
             unit.display().to_string(),
             true,
         ));
@@ -458,13 +464,13 @@ fn render_radar_inspector(theme: &BroomieTheme, lang: Language, report: &JunkRep
         ))
         .child(kv_row(
             theme,
-            "Window Start",
+            tr(lang, "radar.field_window_start"),
             report.since.format("%Y-%m-%d %H:%M UTC").to_string(),
             true,
         ))
         .child(kv_row(
             theme,
-            "Net Growth",
+            tr(lang, "radar.col_delta"),
             format_signed_bytes(report.total_growth_bytes),
             true,
         ));
@@ -473,13 +479,13 @@ fn render_radar_inspector(theme: &BroomieTheme, lang: Language, report: &JunkRep
         body = body
             .child(kv_row(
                 theme,
-                "Top Writer",
+                tr(lang, "gui.radar.top_writer"),
                 format!("{} ({})", top_writer.process_name, top_writer.app_group),
                 false,
             ))
             .child(kv_row(
                 theme,
-                "Written / Peak",
+                tr(lang, "gui.radar.written_peak"),
                 format!(
                     "{} • {}",
                     format_bytes(top_writer.total_written_bytes),
@@ -490,7 +496,12 @@ fn render_radar_inspector(theme: &BroomieTheme, lang: Language, report: &JunkRep
     }
     if let Some(top_dir) = report.dir_growth.first() {
         body = body
-            .child(kv_row(theme, "Fastest Dir", &top_dir.dir_path, true))
+            .child(kv_row(
+                theme,
+                tr(lang, "gui.radar.fastest_dir"),
+                &top_dir.dir_path,
+                true,
+            ))
             .child(kv_row(
                 theme,
                 tr(lang, "radar.field_captured"),
@@ -549,18 +560,26 @@ fn render_sentinel<S: GuiHost>(
         .as_ref()
         .map(|s| {
             format!(
-                "{} • Status: {} • {}",
+                "{} • {}: {} • {}",
                 s.backend,
+                tr(lang, "gui.radar.status_prefix"),
                 if s.service_installed {
-                    "Installed"
+                    tr(lang, "gui.radar.status_installed")
                 } else {
-                    "Off"
+                    tr(lang, "gui.radar.status_off")
                 },
                 s.detail
             )
         })
-        .unwrap_or_else(|| "Status: Off".to_string());
+        .unwrap_or_else(|| {
+            format!(
+                "{}: {}",
+                tr(lang, "gui.radar.status_prefix"),
+                tr(lang, "gui.radar.status_off")
+            )
+        });
 
+    let sentinel_note = tr(lang, "gui.radar.sentinel_readonly_note");
     let mut status_box = col()
         .w_full()
         .gap(8.0)
@@ -568,7 +587,7 @@ fn render_sentinel<S: GuiHost>(
             row()
                 .key("sentinel-notice")
                 .role("note")
-                .label("Read-only detector: notifies on uninstalled apps, never auto-deletes")
+                .label(sentinel_note)
                 .w_full()
                 .padding(10.0)
                 .gap(8.0)
@@ -576,7 +595,7 @@ fn render_sentinel<S: GuiHost>(
                 .fill(k.c.info.bg)
                 .border(1.0, k.c.info.border)
                 .child(
-                    text("Read-only detector: notifies on uninstalled apps, never auto-deletes")
+                    text(sentinel_note)
                         .font(k.ty.small_medium)
                         .color(k.c.info.fg)
                         .wrap(),
@@ -595,7 +614,7 @@ fn render_sentinel<S: GuiHost>(
         if let Some(unit) = &st.unit_path {
             status_box = status_box.child(kv_row(
                 theme,
-                "Service Unit",
+                tr(lang, "gui.radar.service_unit"),
                 unit.display().to_string(),
                 true,
             ));
@@ -609,13 +628,18 @@ fn render_sentinel<S: GuiHost>(
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        status_box = status_box.child(kv_row(theme, "Watch Paths", watch_list, true));
+        status_box = status_box.child(kv_row(
+            theme,
+            tr(lang, "gui.radar.watch_paths"),
+            watch_list,
+            true,
+        ));
     }
 
     let mut events_col = col().key("sentinel-events").w_full().gap(6.0);
     if state.sentinel_events.is_empty() {
         events_col = events_col.child(
-            text("No Sentinel uninstall triggers recorded yet.")
+            text(tr(lang, "gui.radar.sentinel_empty"))
                 .font(k.ty.small)
                 .color(k.c.text_muted),
         );
@@ -630,7 +654,7 @@ fn render_sentinel<S: GuiHost>(
     section_card(
         theme,
         "sentinel-watcher",
-        "Sentinel Trash-Watcher",
+        tr(lang, "gui.radar.sentinel_title"),
         None,
         Some(k.c.info.fg),
         Some(&glyphs::EYE),
@@ -654,7 +678,7 @@ fn render_sentinel_event_row<S: GuiHost>(
     if ev.acknowledged {
         actions = actions.child(status_pill(
             theme,
-            "Acknowledged",
+            tr(lang, "gui.radar.sentinel_acknowledged"),
             k.c.success.fg,
             k.c.success.bg,
             k.c.success.border,
@@ -691,9 +715,10 @@ fn render_sentinel_event_row<S: GuiHost>(
         .key(format!("sentinel-event-{idx}"))
         .role("group")
         .label(format!(
-            "{} • {} remnant(s) • {}",
+            "{} • {} {} • {}",
             ev.app_name,
             ev.remnant_count,
+            tr(lang, "gui.radar.remnants_unit"),
             format_bytes(ev.remnant_bytes)
         ))
         .w_full()
@@ -724,9 +749,10 @@ fn render_sentinel_event_row<S: GuiHost>(
                 )
                 .child(
                     text(format!(
-                        "{} • {} remnant(s) • {}",
+                        "{} • {} {} • {}",
                         ev.trigger_path,
                         ev.remnant_count,
+                        tr(lang, "gui.radar.remnants_unit"),
                         format_bytes(ev.remnant_bytes)
                     ))
                     .font(k.ty.small)
@@ -744,15 +770,16 @@ fn render_audit<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
+    let all_label = tr(lang, "gui.cleaner.cat_all");
     let modes: [(&str, Option<&str>); 5] = [
-        ("All", None),
+        (all_label, None),
         ("DryRun", Some("DryRun")),
         ("Trash", Some("Trash")),
         ("Permanent", Some("Permanent")),
         ("Shred", Some("Shred")),
     ];
     let outcomes: [(&str, Option<&str>); 6] = [
-        ("All", None),
+        (all_label, None),
         ("Trashed", Some("Trashed")),
         ("Deleted", Some("Deleted")),
         ("DryRun", Some("DryRun")),
@@ -823,7 +850,7 @@ fn render_audit<S: GuiHost>(
                 theme,
                 "audit-empty",
                 tr(lang, "radar.audit"),
-                "No clean audit records match the current filter.",
+                tr(lang, "gui.radar.audit_empty"),
             ));
     }
 
@@ -916,7 +943,7 @@ fn render_audit<S: GuiHost>(
             theme,
             "audit-inspector-empty",
             tr(lang, "radar.inspector_title"),
-            "Select an audit record to inspect.",
+            tr(lang, "gui.radar.audit_select_hint"),
         ),
     };
 
@@ -957,7 +984,12 @@ fn render_audit_inspector<S: GuiHost>(
             rec.timestamp.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
             true,
         ))
-        .child(kv_row(theme, "Cleaner", &rec.cleaner_id, true))
+        .child(kv_row(
+            theme,
+            tr(lang, "radar.col_cleaner"),
+            &rec.cleaner_id,
+            true,
+        ))
         .child(kv_row(
             theme,
             tr(lang, "gui.radar.audit_filter_mode"),
@@ -976,7 +1008,12 @@ fn render_audit_inspector<S: GuiHost>(
             &rec.outcome,
             false,
         ))
-        .child(kv_row(theme, "Size", format_bytes(rec.size_bytes), true))
+        .child(kv_row(
+            theme,
+            tr(lang, "radar.col_size"),
+            format_bytes(rec.size_bytes),
+            true,
+        ))
         .child(kv_row(
             theme,
             tr(lang, "radar.field_session"),
@@ -992,7 +1029,7 @@ fn render_audit_inspector<S: GuiHost>(
             theme,
             "audit-full-path-copy",
             &rec.path,
-            "Path copied to clipboard",
+            tr(lang, "gui.radar.path_copied"),
             dispatch,
         ));
 

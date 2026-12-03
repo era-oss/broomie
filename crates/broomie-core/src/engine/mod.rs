@@ -1,0 +1,512 @@
+use std::sync::{Arc, Mutex, RwLock};
+
+use async_trait::async_trait;
+use broomie_cleaners::CleanerRegistry;
+use broomie_monitor::{IoTracker, ResourceSnapshot};
+use broomie_platform::{
+    ElevationRunner, PlatformProfile, ProcessInspector, ProcessSignaler, StandardPaths,
+    SysProcessBackend, SystemElevationRunner,
+};
+use broomie_storage::StorageDb;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::BroomieConfig;
+use crate::error::BroomieError;
+use crate::events::{CoreBackend, CoreCommand, CoreEvent};
+use crate::recovery_bridge::execute_real_recovery_command;
+use crate::safety::SafetyGuard;
+
+mod disk;
+#[cfg(any(test, feature = "test-support"))]
+pub mod mock;
+mod monitor_agents;
+mod scan_clean;
+mod tools_optimize;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use mock::MockCoreBackend;
+
+pub(super) type MonitorReq = tokio::sync::oneshot::Sender<Result<ResourceSnapshot, BroomieError>>;
+
+/// Production [`CoreBackend`] wiring `broomie-platform`, `broomie-storage`, `broomie-cleaners`,
+/// `broomie-monitor`, `broomie-analyzer`, and [`SafetyGuard`].
+pub struct RealCoreBackend {
+    pub(super) profile: PlatformProfile,
+    pub(super) paths: StandardPaths,
+    pub(super) config: RwLock<BroomieConfig>,
+    pub(super) config_save_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(super) storage: Option<Arc<StorageDb>>,
+    pub(super) read_only: bool,
+    pub(super) registry: Arc<CleanerRegistry>,
+    pub(super) monitor_tx: Mutex<Option<std::sync::mpsc::Sender<MonitorReq>>>,
+    pub(super) io_tracker: Arc<Mutex<IoTracker>>,
+    pub(super) inspector: Arc<dyn ProcessInspector>,
+    pub(super) signaler: Arc<dyn ProcessSignaler>,
+    pub(super) elevation_runner: Arc<dyn ElevationRunner>,
+    pub(super) guard: SafetyGuard,
+}
+
+impl RealCoreBackend {
+    /// Initializes a live [`RealCoreBackend`] using resolved OS paths, detected platform profile,
+    /// persisted `config.toml`, and `telemetry.db`.
+    pub fn new() -> Result<Self, BroomieError> {
+        let paths = StandardPaths::resolve()?;
+        let profile = PlatformProfile::detect();
+        let config = BroomieConfig::load_or_default(&paths)?;
+        let storage = StorageDb::open(&paths.broomie_telemetry_db())?;
+        Self::with_context(profile, paths, config, Some(storage))
+    }
+
+    /// Initializes a strict read-only [`RealCoreBackend`] (for `broomie mcp`) that never creates
+    /// or writes to `telemetry.db` or records process write samples.
+    pub fn new_read_only() -> Result<Self, BroomieError> {
+        let paths = StandardPaths::resolve()?;
+        Self::new_read_only_with_paths(paths)
+    }
+
+    /// Initializes a strict read-only [`RealCoreBackend`] using explicit [`StandardPaths`]
+    /// (never creates or writes to `telemetry.db` or records process write samples).
+    pub fn new_read_only_with_paths(paths: StandardPaths) -> Result<Self, BroomieError> {
+        let profile = PlatformProfile::detect();
+        let config = BroomieConfig::load_or_default(&paths)?;
+        let storage = StorageDb::open_read_only(&paths.broomie_telemetry_db())?;
+        Ok(Self::with_context(profile, paths, config, storage)?.with_read_only(true))
+    }
+
+    /// Constructs a [`RealCoreBackend`] with explicit context (useful for isolated tests).
+    pub fn with_context(
+        profile: PlatformProfile,
+        paths: StandardPaths,
+        config: BroomieConfig,
+        storage: Option<StorageDb>,
+    ) -> Result<Self, BroomieError> {
+        let registry = Arc::new(CleanerRegistry::with_builtins(&paths)?);
+        let guard = SafetyGuard::new(&paths, profile.privilege);
+        let sys = Arc::new(SysProcessBackend::new());
+        Ok(Self {
+            profile,
+            paths,
+            config: RwLock::new(config),
+            config_save_lock: Arc::new(tokio::sync::Mutex::new(())),
+            storage: storage.map(Arc::new),
+            read_only: false,
+            registry,
+            monitor_tx: Mutex::new(None),
+            io_tracker: Arc::new(Mutex::new(IoTracker::new())),
+            inspector: sys.clone(),
+            signaler: sys,
+            elevation_runner: Arc::new(SystemElevationRunner),
+            guard,
+        })
+    }
+
+    /// Marks this backend as read-only, disabling telemetry writes on `SampleResources`.
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Overrides the elevation runner (e.g. with [`broomie_platform::MockElevationRunner`]).
+    pub fn with_elevation_runner(mut self, runner: Arc<dyn ElevationRunner>) -> Self {
+        self.elevation_runner = runner;
+        self
+    }
+
+    /// Overrides the process inspector and signaler (e.g. with [`broomie_platform::MockProcessBackend`]).
+    pub fn with_process_backends(
+        mut self,
+        inspector: Arc<dyn ProcessInspector>,
+        signaler: Arc<dyn ProcessSignaler>,
+    ) -> Self {
+        self.inspector = inspector;
+        self.signaler = signaler;
+        self
+    }
+
+    /// Returns a reference to the backing [`StorageDb`], if configured.
+    pub fn storage(&self) -> Option<&StorageDb> {
+        self.storage.as_deref()
+    }
+
+    /// Returns a cloned handle to the writable backing [`StorageDb`], if configured and not read-only.
+    pub(crate) fn storage_arc(&self) -> Option<Arc<StorageDb>> {
+        if self.read_only {
+            None
+        } else {
+            self.storage.clone()
+        }
+    }
+
+    /// Returns a reference to the [`SafetyGuard`].
+    pub fn safety_guard(&self) -> &SafetyGuard {
+        &self.guard
+    }
+
+    pub(super) fn read_config(&self) -> BroomieConfig {
+        self.config.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub(super) fn write_config(&self, new_cfg: BroomieConfig) {
+        if let Ok(mut guard) = self.config.write() {
+            *guard = new_cfg;
+        }
+    }
+
+    pub(super) async fn emit(events: &mpsc::Sender<CoreEvent>, event: CoreEvent) {
+        if let Err(err) = events.send(event).await {
+            tracing::debug!(%err, "core event receiver dropped");
+        }
+    }
+}
+
+#[async_trait]
+impl CoreBackend for RealCoreBackend {
+    async fn execute(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        match cmd {
+            CoreCommand::DetectPlatform => {
+                Self::emit(
+                    &events,
+                    CoreEvent::PlatformDetected(Box::new(self.profile.clone())),
+                )
+                .await;
+                Ok(())
+            }
+
+            CoreCommand::ScanCleaners {
+                profile,
+                filter,
+                idle_days_override,
+                include_recent_projects,
+                sweep_days,
+            } => {
+                self.cmd_scan_cleaners(
+                    profile,
+                    filter,
+                    idle_days_override,
+                    include_recent_projects,
+                    sweep_days,
+                    events,
+                    cancel,
+                )
+                .await
+            }
+
+            CoreCommand::CleanItems {
+                items,
+                mode,
+                allow_active,
+            } => {
+                self.cmd_clean_items(items, mode, allow_active, events, cancel)
+                    .await
+            }
+
+            CoreCommand::CleanItemsElevated {
+                items,
+                mode,
+                allow_active,
+                credential,
+            } => {
+                self.cmd_clean_items_elevated(items, mode, allow_active, credential, events, cancel)
+                    .await
+            }
+
+            CoreCommand::RecordElevatedAudit {
+                item,
+                outcome,
+                error,
+            } => self.cmd_record_elevated_audit(*item, outcome, error).await,
+
+            CoreCommand::SampleResources => self.cmd_sample_resources(events).await,
+            CoreCommand::ScanAgents => self.cmd_scan_agents(events).await,
+            CoreCommand::ReapAgents { action, dry_run } => {
+                self.cmd_reap_agents(action, dry_run, events).await
+            }
+
+            CoreCommand::ScanDisk { root, max_depth } => {
+                self.cmd_scan_disk(root, max_depth, events, cancel).await
+            }
+            CoreCommand::ListHiddenSpaceInsights => {
+                self.cmd_list_hidden_space_insights(events).await
+            }
+            CoreCommand::FindLargeOld { root, filter } => {
+                self.cmd_find_large_old(root, filter, events, cancel).await
+            }
+            CoreCommand::FindDuplicates {
+                root,
+                min_size_bytes,
+                include_empty_broken,
+            } => {
+                self.cmd_find_duplicates(root, min_size_bytes, include_empty_broken, events, cancel)
+                    .await
+            }
+            CoreCommand::FindMediaDuplicates {
+                root,
+                max_hamming_distance,
+                include_video,
+            } => {
+                self.cmd_find_media_duplicates(
+                    root,
+                    max_hamming_distance,
+                    include_video,
+                    events,
+                    cancel,
+                )
+                .await
+            }
+            CoreCommand::ScanBrokenFiles {
+                root,
+                check_bad_extensions,
+            } => {
+                self.cmd_scan_broken_files(root, check_bad_extensions, events, cancel)
+                    .await
+            }
+
+            CoreCommand::ListSentinelEvents { limit } => {
+                self.cmd_list_sentinel_events(limit, events).await
+            }
+            CoreCommand::SentinelStatus => self.cmd_sentinel_status(events).await,
+            CoreCommand::InstallSentinelService => self.cmd_install_sentinel_service(events).await,
+            CoreCommand::UninstallSentinelService => {
+                self.cmd_uninstall_sentinel_service(events).await
+            }
+            CoreCommand::TakeJunkSnapshot => self.cmd_take_junk_snapshot(events).await,
+            CoreCommand::GenerateJunkReport { since_hours } => {
+                self.cmd_generate_junk_report(since_hours, events).await
+            }
+            CoreCommand::InstallRadarTimer { interval_minutes } => {
+                self.cmd_install_radar_timer(interval_minutes, events).await
+            }
+            CoreCommand::UninstallRadarTimer => self.cmd_uninstall_radar_timer(events).await,
+            CoreCommand::ListAuditLogs { limit } => self.cmd_list_audit_logs(limit, events).await,
+            CoreCommand::ListDiagnosticLogs { limit } => {
+                self.cmd_list_diagnostic_logs(limit, events).await
+            }
+
+            CoreCommand::ListStartup => self.cmd_list_startup(events).await,
+            CoreCommand::SetStartupEnabled { entry, enabled } => {
+                self.cmd_set_startup_enabled(entry, enabled, events).await
+            }
+            CoreCommand::GetAutoStartStatus => self.cmd_get_autostart_status(events).await,
+            CoreCommand::SetAutoStart { enabled, mode } => {
+                self.cmd_set_autostart(enabled, mode, events).await
+            }
+            CoreCommand::ListInstalledApps => self.cmd_list_installed_apps(events).await,
+            CoreCommand::FindAppRemnants { app_filter } => {
+                self.cmd_find_app_remnants(app_filter, events).await
+            }
+            CoreCommand::UninstallApp {
+                app_identifier,
+                remnants_only,
+                mode,
+                keep_data,
+            } => {
+                self.cmd_uninstall_app(
+                    app_identifier,
+                    remnants_only,
+                    mode,
+                    keep_data,
+                    events,
+                    cancel,
+                )
+                .await
+            }
+            CoreCommand::ScanOrphanedAppData => {
+                self.cmd_scan_orphaned_app_data(events, cancel).await
+            }
+            CoreCommand::ScanOutdatedPackages => {
+                self.cmd_scan_outdated_packages(events, cancel).await
+            }
+            CoreCommand::SampleHardwareHealth => {
+                self.cmd_sample_hardware_health(events, cancel).await
+            }
+            CoreCommand::SampleProcessNetwork { top } => {
+                self.cmd_sample_process_network(top, events, cancel).await
+            }
+            CoreCommand::ScanOptimizations => self.cmd_scan_optimizations(events).await,
+            CoreCommand::ApplyOptimization {
+                recommendation,
+                dry_run,
+                credential,
+            } => {
+                self.cmd_apply_optimization(*recommendation, dry_run, credential, events, cancel)
+                    .await
+            }
+
+            CoreCommand::RunSmartCareScan => self.cmd_run_smart_care_scan(events, cancel).await,
+            CoreCommand::ApplySmartCareSafe { items, dry_run } => {
+                self.cmd_apply_smart_care_safe(items, dry_run, events, cancel)
+                    .await
+            }
+            CoreCommand::RunHygieneProfile {
+                profile_name,
+                dry_run,
+            } => {
+                self.cmd_run_hygiene_profile(profile_name, dry_run, events, cancel)
+                    .await
+            }
+            CoreCommand::RadarTimerStatus => self.cmd_radar_timer_status(events).await,
+            CoreCommand::AcknowledgeSentinelEvent { id } => {
+                self.cmd_acknowledge_sentinel_event(id, events).await
+            }
+            CoreCommand::HygieneTimerStatus { profile_name } => {
+                self.cmd_hygiene_timer_status(profile_name, events).await
+            }
+            CoreCommand::InstallHygieneTimer {
+                profile_name,
+                interval_hours,
+            } => {
+                self.cmd_install_hygiene_timer(profile_name, interval_hours, events)
+                    .await
+            }
+            CoreCommand::UninstallHygieneTimer { profile_name } => {
+                self.cmd_uninstall_hygiene_timer(profile_name, events).await
+            }
+            CoreCommand::ScanExternalVolume { root } => {
+                self.cmd_scan_external_volume(root, events, cancel).await
+            }
+            CoreCommand::CheckUpdate {
+                repo,
+                target_package,
+                force,
+            } => {
+                self.cmd_check_update(repo, target_package, force, events)
+                    .await
+            }
+            CoreCommand::ApplyUpdate {
+                repo,
+                target_package,
+            } => self.cmd_apply_update(repo, target_package, events).await,
+            CoreCommand::GetTouchIdStatus => self.cmd_get_touchid_status(events).await,
+            CoreCommand::SetTouchId {
+                enabled,
+                dry_run,
+                credential,
+            } => {
+                self.cmd_set_touchid(enabled, dry_run, credential, events, cancel)
+                    .await
+            }
+            CoreCommand::ScanUniversalApps { root } => {
+                self.cmd_scan_universal_apps(root, events).await
+            }
+            CoreCommand::SlimUniversalApps {
+                paths: bundle_paths,
+                dry_run,
+                credential,
+            } => {
+                self.cmd_slim_universal_apps(bundle_paths, dry_run, credential, events, cancel)
+                    .await
+            }
+
+            CoreCommand::SaveConfig(new_cfg) => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                let _save_guard = self.config_save_lock.lock().await;
+                let paths = self.paths.clone();
+                let cfg_to_save = new_cfg.clone();
+                tokio::task::spawn_blocking(move || cfg_to_save.save(&paths))
+                    .await
+                    .map_err(|e| BroomieError::Other(format!("save config join error: {e}")))??;
+                self.write_config(new_cfg.clone());
+                Self::emit(&events, CoreEvent::ConfigUpdated(new_cfg)).await;
+                Ok(())
+            }
+
+            cmd @ (CoreCommand::ScanTrashAndAuditUndo
+            | CoreCommand::RestoreTrashItems { .. }
+            | CoreCommand::ListSnapshots
+            | CoreCommand::BrowseSnapshotDir { .. }
+            | CoreCommand::RestoreSnapshotItems { .. }
+            | CoreCommand::ListRecoveryDrives
+            | CoreCommand::InspectRecoverySource { .. }
+            | CoreCommand::ReadRecoverySourceHex { .. }
+            | CoreCommand::CheckRecoveryDestination { .. }
+            | CoreCommand::StartRecoveryScan { .. }
+            | CoreCommand::CreateDiskImage { .. }
+            | CoreCommand::PreviewRecoveryCandidate { .. }
+            | CoreCommand::ExportRecoveryCandidates { .. }
+            | CoreCommand::ListRecoverySessions { .. }
+            | CoreCommand::LoadRecoverySession { .. }
+            | CoreCommand::DeleteRecoverySession { .. }) => {
+                execute_real_recovery_command(
+                    cmd,
+                    self.storage.clone(),
+                    self.read_only,
+                    &self.guard,
+                    &events,
+                    &cancel,
+                )
+                .await
+            }
+        }
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.profile.clone()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.read_config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.paths.clone()
+    }
+
+    fn has_passwordless_elevation(&self) -> bool {
+        self.elevation_runner.has_cached_or_nopasswd_sudo()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use broomie_cleaners::dev::docker::{
+        DockerDfBreakdown, build_docker_items, build_podman_items,
+    };
+
+    use super::monitor_agents::safe_since_timestamp;
+    use super::scan_clean::compute_scan_totals;
+
+    #[test]
+    fn compute_scan_totals_deduplicates_docker_and_podman_full_and_granular() {
+        let docker_bd = DockerDfBreakdown {
+            images_bytes: 1_000,
+            containers_bytes: 200,
+            volumes_bytes: 500,
+            build_cache_bytes: 300,
+            other_bytes: 50,
+        };
+        let podman_bd = DockerDfBreakdown {
+            images_bytes: 800,
+            containers_bytes: 100,
+            volumes_bytes: 400,
+            build_cache_bytes: 0,
+            other_bytes: 0,
+        };
+
+        let mut items = build_docker_items(&docker_bd);
+        items.extend(build_podman_items(PathBuf::from("/tmp/podman"), &podman_bd));
+
+        let (total, _selected) = compute_scan_totals(&items);
+        assert_eq!(total, docker_bd.total_bytes() + podman_bd.total_bytes());
+    }
+
+    #[test]
+    fn safe_since_timestamp_clamps_extreme_hours_without_panicking() {
+        let _ = safe_since_timestamp(i64::MAX);
+        let _ = safe_since_timestamp(i64::MIN);
+        let _ = safe_since_timestamp(0);
+    }
+}

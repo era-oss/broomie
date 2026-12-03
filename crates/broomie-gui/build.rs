@@ -1,6 +1,8 @@
 //! Embeds the Broomie Windows icon resource into `broomie-gui.exe`.
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+
     #[cfg(target_os = "windows")]
     {
         println!("cargo:rerun-if-changed=../../assets/icons/broomie.ico");

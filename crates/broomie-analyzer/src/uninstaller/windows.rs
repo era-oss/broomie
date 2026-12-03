@@ -1,0 +1,734 @@
+use std::path::{Path, PathBuf};
+
+use broomie_platform::StandardPaths;
+
+#[cfg(target_os = "windows")]
+use super::AppSource;
+use super::{
+    InstalledApp, OrphanedAppEntry, RemnantConfidence, RemnantKind, WindowsEntryKind,
+    WindowsUninstallEntry, entry_size_bytes, is_real_home,
+    orphans::{is_orphaned_data_allowlisted, make_orphan_id},
+};
+
+#[cfg(target_os = "windows")]
+pub(super) fn collect_windows_uninstall_apps(out: &mut Vec<InstalledApp>) {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    let subkeys = [
+        (
+            HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        ),
+    ];
+
+    for (root, subkey) in subkeys {
+        read_windows_uninstall_hive(root, subkey, out);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn collect_windows_uninstall_apps(_out: &mut Vec<InstalledApp>) {}
+
+pub(super) fn windows_remnant_candidates(
+    paths: &StandardPaths,
+) -> Vec<(PathBuf, RemnantKind, bool, bool)> {
+    vec![
+        (
+            paths.home.join("AppData").join("Roaming"),
+            RemnantKind::Config,
+            false,
+            false,
+        ),
+        (
+            paths.home.join("AppData").join("Local"),
+            RemnantKind::Cache,
+            false,
+            false,
+        ),
+        (
+            paths.home.join("AppData").join("LocalLow"),
+            RemnantKind::Data,
+            false,
+            false,
+        ),
+    ]
+}
+
+pub(super) fn windows_orphan_candidates(
+    paths: &StandardPaths,
+) -> Vec<(PathBuf, RemnantKind, bool)> {
+    let mut candidates = Vec::new();
+    if is_real_home(&paths.home) {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            candidates.push((PathBuf::from(appdata), RemnantKind::Config, false));
+        }
+        if let Some(localappdata) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push((PathBuf::from(localappdata), RemnantKind::Cache, false));
+        }
+    }
+    candidates.push((
+        paths.home.join("AppData").join("Roaming"),
+        RemnantKind::Config,
+        false,
+    ));
+    candidates.push((
+        paths.home.join("AppData").join("Local"),
+        RemnantKind::Cache,
+        false,
+    ));
+    candidates
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn expand_windows_env_vars(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open_idx) = rest.find('%') {
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + 1..];
+        let Some(close_idx) = after_open.find('%') else {
+            out.push('%');
+            out.push_str(after_open);
+            return out;
+        };
+
+        let var_name = &after_open[..close_idx];
+        let resolved = if var_name.is_empty() {
+            None
+        } else {
+            std::env::var(var_name).ok().or_else(|| {
+                std::env::vars()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(var_name))
+                    .map(|(_, v)| v)
+            })
+        };
+
+        if let Some(val) = resolved {
+            out.push_str(&val);
+        } else {
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+        }
+        rest = &after_open[close_idx + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_registry_string(
+    app_key: windows_sys::Win32::System::Registry::HKEY,
+    val_name: &str,
+) -> Option<String> {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{REG_EXPAND_SZ, REG_SZ, RegQueryValueExW};
+
+    const MAX_REG_U16_LEN: usize = 1024 * 1024;
+    let wide_val: Vec<u16> = val_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut data_buf = vec![0u16; 512];
+
+    for _ in 0..5 {
+        let mut val_type: u32 = 0;
+        let mut byte_len = (data_buf.len() * std::mem::size_of::<u16>()) as u32;
+        // SAFETY: `app_key` is an open registry key handle, `wide_val` is NUL-terminated UTF-16,
+        // `val_type` and `byte_len` are valid stack storage, and `data_buf` has `byte_len`
+        // writable bytes.
+        let rc = unsafe {
+            RegQueryValueExW(
+                app_key,
+                wide_val.as_ptr(),
+                std::ptr::null_mut(),
+                &mut val_type,
+                data_buf.as_mut_ptr().cast(),
+                &mut byte_len,
+            )
+        };
+        if rc == ERROR_MORE_DATA {
+            let needed_u16 = (byte_len as usize)
+                .div_ceil(std::mem::size_of::<u16>())
+                .max(data_buf.len().saturating_mul(2));
+            if needed_u16 > MAX_REG_U16_LEN {
+                return None;
+            }
+            data_buf.resize(needed_u16, 0);
+            continue;
+        }
+        if rc != ERROR_SUCCESS || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) {
+            return None;
+        }
+
+        let u16_len = (byte_len as usize) / std::mem::size_of::<u16>();
+        let bounded_len = u16_len.min(data_buf.len());
+        let trimmed_len = data_buf[..bounded_len]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(bounded_len);
+        let decoded = String::from_utf16_lossy(&data_buf[..trimmed_len]);
+        let expanded = if val_type == REG_EXPAND_SZ {
+            expand_windows_env_vars(&decoded)
+        } else {
+            decoded
+        };
+        return if expanded.is_empty() {
+            None
+        } else {
+            Some(expanded)
+        };
+    }
+
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_uninstall_hive(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    out: &mut Vec<InstalledApp>,
+) {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
+    };
+
+    let wide_subkey: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hive_handle: HKEY = std::ptr::null_mut();
+    // SAFETY: `wide_subkey` is null-terminated UTF-16 and `hive_handle` receives the opened key.
+    let status =
+        unsafe { RegOpenKeyExW(root, wide_subkey.as_ptr(), 0, KEY_READ, &mut hive_handle) };
+    if status != ERROR_SUCCESS || hive_handle.is_null() {
+        return;
+    }
+
+    let mut idx: u32 = 0;
+    loop {
+        let mut name_buf = [0u16; 256];
+        let mut name_len = name_buf.len() as u32;
+        // SAFETY: `hive_handle` is valid and `name_buf`/`name_len` are writable buffers.
+        let enum_status = unsafe {
+            RegEnumKeyExW(
+                hive_handle,
+                idx,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if enum_status != ERROR_SUCCESS {
+            break;
+        }
+        idx = idx.saturating_add(1);
+
+        let key_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        let mut child_buf: Vec<u16> = name_buf[..name_len as usize].to_vec();
+        child_buf.push(0);
+
+        let mut app_key: HKEY = std::ptr::null_mut();
+        // SAFETY: `hive_handle` is open and `child_buf` is null-terminated UTF-16.
+        let open_child =
+            unsafe { RegOpenKeyExW(hive_handle, child_buf.as_ptr(), 0, KEY_READ, &mut app_key) };
+        if open_child != ERROR_SUCCESS || app_key.is_null() {
+            continue;
+        }
+
+        if let Some(display_name) = query_windows_registry_string(app_key, "DisplayName") {
+            let version = query_windows_registry_string(app_key, "DisplayVersion");
+            let install_path =
+                query_windows_registry_string(app_key, "InstallLocation").map(PathBuf::from);
+            out.push(InstalledApp {
+                name: display_name,
+                identifier: key_name,
+                version,
+                install_path,
+                estimated_size_bytes: None,
+                source: AppSource::WindowsUninstall,
+            });
+        }
+
+        // SAFETY: `app_key` was opened via `RegOpenKeyExW`.
+        unsafe {
+            RegCloseKey(app_key);
+        }
+    }
+
+    // SAFETY: `hive_handle` was opened via `RegOpenKeyExW`.
+    unsafe {
+        RegCloseKey(hive_handle);
+    }
+}
+
+fn is_windows_system_launcher(candidate: &str) -> bool {
+    // Ignore generic Windows system launchers where the launcher path itself exists system-wide.
+    let lower = candidate.to_ascii_lowercase();
+    let file_name = Path::new(&lower)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&lower);
+    matches!(
+        file_name,
+        "msiexec.exe"
+            | "msiexec"
+            | "rundll32.exe"
+            | "rundll32"
+            | "cmd.exe"
+            | "cmd"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "regsvr32.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+    )
+}
+
+fn strip_unquoted_cli_flags(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i].is_ascii_whitespace()
+            && let Some(&next) = bytes.get(i + 1)
+            && (next == b'/'
+                || (next == b'-' && bytes.get(i + 2).is_some_and(|b| !b.is_ascii_whitespace())))
+        {
+            return s[..i].trim_end();
+        }
+    }
+    s
+}
+
+pub(super) fn extract_windows_executable_from_command(raw: &str) -> Option<PathBuf> {
+    const KNOWN_EXTENSIONS: &[&str] = &[".exe", ".dll", ".sys", ".bat", ".cmd", ".ico"];
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let candidate = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().map(str::trim).unwrap_or_default()
+    } else {
+        let first_token = trimmed.split_whitespace().next().unwrap_or_default();
+        if is_windows_system_launcher(first_token) {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let ext_end = KNOWN_EXTENSIONS
+            .iter()
+            .filter_map(|ext| {
+                let mut search_start = 0usize;
+                while let Some(rel) = lower[search_start..].find(ext) {
+                    let end = search_start + rel + ext.len();
+                    let next_byte = lower.as_bytes().get(end).copied();
+                    if matches!(next_byte, None | Some(b',') | Some(b'"'))
+                        || next_byte.is_some_and(|b| b.is_ascii_whitespace())
+                    {
+                        return Some(end);
+                    }
+                    search_start = end;
+                }
+                None
+            })
+            .min();
+
+        if let Some(end) = ext_end {
+            trimmed[..end].trim()
+        } else {
+            let comma_trimmed = trimmed.split(',').next().map(str::trim).unwrap_or_default();
+            if comma_trimmed.is_empty() {
+                ""
+            } else if Path::new(comma_trimmed).exists() {
+                comma_trimmed
+            } else {
+                strip_unquoted_cli_flags(comma_trimmed)
+            }
+        }
+    };
+
+    if candidate.is_empty() || is_windows_system_launcher(candidate) {
+        return None;
+    }
+
+    // Only treat as a filesystem path if it looks like a path (drive letter, UNC, or slash).
+    if candidate.contains('\\') || candidate.contains('/') || candidate.contains(':') {
+        Some(PathBuf::from(candidate))
+    } else {
+        None
+    }
+}
+
+fn infer_windows_entry_kind(registry_key: &str, raw_kind: Option<&str>) -> WindowsEntryKind {
+    if let Some(k) = raw_kind {
+        let kl = k.trim().to_ascii_lowercase();
+        if kl.contains("service") {
+            return WindowsEntryKind::Service;
+        }
+        if kl.contains("task") || kl.contains("sched") {
+            return WindowsEntryKind::ScheduledTask;
+        }
+        if kl.contains("uninstall") || kl.contains("registry") {
+            return WindowsEntryKind::UninstallKey;
+        }
+    }
+
+    let key_lower = registry_key.to_ascii_lowercase();
+    if key_lower.contains("\\services\\") || key_lower.starts_with("service:") {
+        WindowsEntryKind::Service
+    } else if key_lower.starts_with("task:")
+        || key_lower.contains("\\taskcache\\")
+        || key_lower.contains("scheduledtask")
+        || key_lower.contains("scheduled task")
+    {
+        WindowsEntryKind::ScheduledTask
+    } else {
+        WindowsEntryKind::UninstallKey
+    }
+}
+
+fn non_empty_opt(s: Option<&str>) -> Option<String> {
+    s.map(str::trim)
+        .filter(|v| !v.is_empty() && *v != "-")
+        .map(str::to_string)
+}
+
+/// Parses TSV output representing Windows Uninstall registry keys, Services, or Scheduled Tasks
+/// into [`WindowsUninstallEntry`] structs.
+///
+/// Supports both headered TSV (matching column names like `Key`, `DisplayName`, `InstallLocation`,
+/// `ExecutablePath`, `UninstallString`, `Kind`) and headerless 2–6 column TSV rows.
+pub fn parse_windows_uninstall_entries(tsv: &str) -> Vec<WindowsUninstallEntry> {
+    let mut entries = Vec::new();
+    let mut header_cols: Option<Vec<String>> = None;
+
+    for raw_line in tsv.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+
+        let cols: Vec<&str> = line.split('\t').collect();
+        if header_cols.is_none() && entries.is_empty() {
+            let lower_cols: Vec<String> =
+                cols.iter().map(|c| c.trim().to_ascii_lowercase()).collect();
+            let looks_like_header = lower_cols.iter().any(|c| {
+                matches!(
+                    c.as_str(),
+                    "displayname"
+                        | "display_name"
+                        | "registrykey"
+                        | "registry_key"
+                        | "installlocation"
+                        | "install_location"
+                        | "executablepath"
+                        | "executable_path"
+                        | "uninstallstring"
+                        | "uninstall_string"
+                        | "imagepath"
+                )
+            });
+            if looks_like_header {
+                header_cols = Some(lower_cols);
+                continue;
+            }
+        }
+
+        let (registry_key, display_name, install_location, executable_path, uninstall_string, kind) =
+            if let Some(ref headers) = header_cols {
+                let get_col = |names: &[&str]| -> Option<String> {
+                    for (idx, h) in headers.iter().enumerate() {
+                        if names.contains(&h.as_str()) {
+                            return non_empty_opt(cols.get(idx).copied());
+                        }
+                    }
+                    None
+                };
+
+                let key = get_col(&["registrykey", "registry_key", "key", "id", "task"])
+                    .unwrap_or_default();
+                let name = get_col(&["displayname", "display_name", "name"])
+                    .unwrap_or_else(|| key.clone());
+                if name.is_empty() {
+                    continue;
+                }
+                let key = if key.is_empty() { name.clone() } else { key };
+                let install_loc = get_col(&["installlocation", "install_location", "installdir"])
+                    .map(PathBuf::from);
+                let uninstall_str =
+                    get_col(&["uninstallstring", "uninstall_string", "command", "action"]);
+                let raw_exe = get_col(&[
+                    "executablepath",
+                    "executable_path",
+                    "exepath",
+                    "imagepath",
+                    "displayicon",
+                    "path",
+                ]);
+                let exe_path = raw_exe
+                    .as_deref()
+                    .and_then(extract_windows_executable_from_command)
+                    .or_else(|| {
+                        uninstall_str
+                            .as_deref()
+                            .and_then(extract_windows_executable_from_command)
+                    });
+                let raw_kind = get_col(&["kind", "type", "entrykind"]);
+                let kind = infer_windows_entry_kind(&key, raw_kind.as_deref());
+                (key, name, install_loc, exe_path, uninstall_str, kind)
+            } else {
+                match cols.len() {
+                    0 | 1 => continue,
+                    2 => {
+                        let name = cols[0].trim();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let raw_cmd = non_empty_opt(Some(cols[1]));
+                        let exe = raw_cmd
+                            .as_deref()
+                            .and_then(extract_windows_executable_from_command);
+                        let kind = infer_windows_entry_kind(name, None);
+                        (name.to_string(), name.to_string(), None, exe, raw_cmd, kind)
+                    }
+                    3 => {
+                        let c0 = cols[0].trim();
+                        let c1 = cols[1].trim();
+                        let c2 = non_empty_opt(Some(cols[2]));
+                        let c0_is_key = c0.to_ascii_uppercase().starts_with("HK")
+                            || c0.contains('\\')
+                            || c0.to_ascii_lowercase().starts_with("service:")
+                            || c0.to_ascii_lowercase().starts_with("task:");
+                        if c0_is_key {
+                            let name = if c1.is_empty() { c0 } else { c1 };
+                            let exe = c2
+                                .as_deref()
+                                .and_then(extract_windows_executable_from_command);
+                            let kind = infer_windows_entry_kind(c0, None);
+                            (c0.to_string(), name.to_string(), None, exe, c2, kind)
+                        } else {
+                            if c0.is_empty() {
+                                continue;
+                            }
+                            let install_loc = non_empty_opt(Some(c1)).map(PathBuf::from);
+                            let exe = c2
+                                .as_deref()
+                                .and_then(extract_windows_executable_from_command);
+                            let kind = infer_windows_entry_kind(c0, None);
+                            (c0.to_string(), c0.to_string(), install_loc, exe, c2, kind)
+                        }
+                    }
+                    4 => {
+                        let key = cols[0].trim();
+                        let name = non_empty_opt(Some(cols[1])).unwrap_or_else(|| key.to_string());
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let install_loc = non_empty_opt(Some(cols[2])).map(PathBuf::from);
+                        let raw_cmd = non_empty_opt(Some(cols[3]));
+                        let exe = raw_cmd
+                            .as_deref()
+                            .and_then(extract_windows_executable_from_command);
+                        let kind = infer_windows_entry_kind(key, None);
+                        (key.to_string(), name, install_loc, exe, raw_cmd, kind)
+                    }
+                    _ => {
+                        let key = cols[0].trim();
+                        let name = non_empty_opt(Some(cols[1])).unwrap_or_else(|| key.to_string());
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let install_loc = non_empty_opt(Some(cols[2])).map(PathBuf::from);
+                        let raw_exe = non_empty_opt(Some(cols[3]));
+                        let uninstall_str = non_empty_opt(cols.get(4).copied());
+                        let exe = raw_exe
+                            .as_deref()
+                            .and_then(extract_windows_executable_from_command)
+                            .or_else(|| {
+                                uninstall_str
+                                    .as_deref()
+                                    .and_then(extract_windows_executable_from_command)
+                            });
+                        let raw_kind = non_empty_opt(cols.get(5).copied());
+                        let kind = infer_windows_entry_kind(key, raw_kind.as_deref());
+                        (key.to_string(), name, install_loc, exe, uninstall_str, kind)
+                    }
+                }
+            };
+
+        entries.push(WindowsUninstallEntry {
+            registry_key,
+            display_name,
+            install_location,
+            executable_path,
+            uninstall_string,
+            kind,
+        });
+    }
+
+    entries
+}
+
+fn is_protected_windows_path(path: &Path) -> bool {
+    let expanded = expand_windows_env_vars(&path.to_string_lossy());
+    let norm = expanded.trim().replace('/', "\\").to_ascii_lowercase();
+    let trimmed = norm
+        .strip_prefix(r"\??\")
+        .or_else(|| norm.strip_prefix(r"\\?\"))
+        .unwrap_or(&norm);
+
+    let has_drive_windows_prefix = trimmed.len() >= 11
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && trimmed[2..].starts_with("\\windows\\");
+
+    trimmed.contains("\\windows\\system32")
+        || trimmed.contains("\\windows\\syswow64")
+        || trimmed.contains("\\windows\\winsxs")
+        || trimmed.starts_with("c:\\windows\\")
+        || has_drive_windows_prefix
+        || trimmed.starts_with("%systemroot%\\")
+        || trimmed.starts_with("%windir%\\")
+        || trimmed.starts_with("\\systemroot\\")
+        || trimmed == "system32"
+        || trimmed.starts_with("system32\\")
+        || trimmed == "syswow64"
+        || trimmed.starts_with("syswow64\\")
+        || trimmed == "winsxs"
+        || trimmed.starts_with("winsxs\\")
+}
+
+/// Inspects parsed Windows Uninstall keys, Services, and Scheduled Tasks and returns entries
+/// whose target executable (or install location) no longer exists on disk.
+///
+/// - `High` (`selected_by_default = true`): target executable is missing on disk and no install
+///   directory exists on disk.
+/// - `Medium` (`selected_by_default = false`): target executable is missing while the install
+///   directory still exists (partial uninstall), or only `install_location` is missing.
+pub fn find_orphaned_windows_entries(entries: &[WindowsUninstallEntry]) -> Vec<OrphanedAppEntry> {
+    let mut orphaned = Vec::new();
+
+    for entry in entries {
+        if is_orphaned_data_allowlisted(&entry.display_name)
+            || is_orphaned_data_allowlisted(&entry.registry_key)
+        {
+            continue;
+        }
+
+        let resolved_exe = entry.executable_path.clone().or_else(|| {
+            entry
+                .uninstall_string
+                .as_deref()
+                .and_then(extract_windows_executable_from_command)
+        });
+
+        if resolved_exe
+            .as_deref()
+            .is_some_and(is_protected_windows_path)
+            || entry
+                .install_location
+                .as_deref()
+                .is_some_and(is_protected_windows_path)
+        {
+            continue;
+        }
+
+        let exe_exists = resolved_exe.as_deref().map(Path::exists);
+        // If the executable exists on disk, the app/service/task is still present.
+        if exe_exists == Some(true) {
+            continue;
+        }
+
+        let install_loc_exists = entry.install_location.as_deref().map(Path::exists);
+        let exe_missing = exe_exists == Some(false);
+        let install_exists = install_loc_exists == Some(true);
+        let install_missing = install_loc_exists == Some(false);
+
+        // If no executable was resolved and install_location exists (or is absent), skip.
+        if resolved_exe.is_none() && !install_missing {
+            continue;
+        }
+
+        let (confidence, reason) = match (exe_missing, install_exists, install_missing) {
+            (true, false, _) => (
+                RemnantConfidence::High,
+                match entry.kind {
+                    WindowsEntryKind::UninstallKey => {
+                        "Uninstall registry entry points to a missing executable and no install directory remains"
+                    }
+                    WindowsEntryKind::Service => {
+                        "Windows Service ImagePath points to a missing executable on disk"
+                    }
+                    WindowsEntryKind::ScheduledTask => {
+                        "Windows Scheduled Task action points to a missing executable on disk"
+                    }
+                }
+                .to_string(),
+            ),
+            (true, true, _) => (
+                RemnantConfidence::Medium,
+                "Target executable is missing on disk, but install directory still exists"
+                    .to_string(),
+            ),
+            (false, false, true) => (
+                RemnantConfidence::Medium,
+                "Windows Uninstall entry install location no longer exists on disk".to_string(),
+            ),
+            _ => continue,
+        };
+
+        let remnant_kind = match entry.kind {
+            WindowsEntryKind::UninstallKey => RemnantKind::Config,
+            WindowsEntryKind::Service | WindowsEntryKind::ScheduledTask => RemnantKind::LaunchAgent,
+        };
+
+        let target_path = resolved_exe
+            .or_else(|| entry.install_location.clone())
+            .unwrap_or_else(|| PathBuf::from(&entry.registry_key));
+
+        let size_bytes = if install_exists {
+            entry
+                .install_location
+                .as_deref()
+                .map(entry_size_bytes)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let id = make_orphan_id(
+            remnant_kind,
+            &format!("{}:{}", entry.registry_key, target_path.to_string_lossy()),
+        );
+
+        orphaned.push(OrphanedAppEntry {
+            id,
+            app_guess: entry.display_name.clone(),
+            path: target_path,
+            size_bytes,
+            kind: remnant_kind,
+            confidence,
+            reason,
+            selected_by_default: confidence == RemnantConfidence::High,
+        });
+    }
+
+    orphaned.sort_by(|a, b| {
+        b.confidence
+            .cmp(&a.confidence)
+            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    orphaned
+}

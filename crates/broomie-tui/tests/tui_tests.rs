@@ -3162,31 +3162,33 @@ async fn m1_dashboard_smart_care_scan_confirm_apply_and_hygiene_toasts() {
         duration_ms: 10,
     });
     let first_safe = &initial_report.safe_clean_items[0];
-    state.apply_event(CoreEvent::SmartCareApplied(SmartCareApplyResult {
-        clean_summary: CleanSummary {
-            session_id: "sc-test".to_string(),
-            mode: DeletionMode::Trash,
-            freed_bytes: 4 * 1024 * 1024,
-            succeeded_count: initial_report.safe_clean_items.len(),
-            failed_count: 0,
-            skipped_count: 2,
-            outcomes: vec![CleanItemOutcome {
-                item_id: first_safe.id.clone(),
-                path: first_safe.path.clone(),
-                size_bytes: first_safe.size_bytes,
-                outcome: "Trashed".to_string(),
-                error: None,
-            }],
+    state.apply_event(CoreEvent::SmartCareApplied(Box::new(
+        SmartCareApplyResult {
+            clean_summary: CleanSummary {
+                session_id: "sc-test".to_string(),
+                mode: DeletionMode::Trash,
+                freed_bytes: 4 * 1024 * 1024,
+                succeeded_count: initial_report.safe_clean_items.len(),
+                failed_count: 0,
+                skipped_count: 2,
+                outcomes: vec![CleanItemOutcome {
+                    item_id: first_safe.id.clone(),
+                    path: first_safe.path.clone(),
+                    size_bytes: first_safe.size_bytes,
+                    outcome: "Trashed".to_string(),
+                    error: None,
+                }],
+            },
+            skipped_non_safe_or_elevated: 2,
+            post_health: Some(SystemHealthScore {
+                score: 89,
+                grade: HealthGrade::Healthy,
+                factors: Vec::new(),
+                warnings: Vec::new(),
+            }),
+            dry_run: false,
         },
-        skipped_non_safe_or_elevated: 2,
-        post_health: Some(SystemHealthScore {
-            score: 89,
-            grade: HealthGrade::Healthy,
-            factors: Vec::new(),
-            warnings: Vec::new(),
-        }),
-        dry_run: false,
-    }));
+    )));
     let sc_toast = state
         .toasts
         .iter()
@@ -4135,7 +4137,7 @@ async fn wave3_clean_completed_prunes_smart_care_and_sentinel_toggle_and_scroll_
     state.dismiss_toasts();
 
     // 1. CleanCompleted prunes smart_care_report.safe_clean_items & recomputes safe_reclaimable_bytes
-    state.apply_event(CoreEvent::SmartCareReady(SmartCareReport {
+    state.apply_event(CoreEvent::SmartCareReady(Box::new(SmartCareReport {
         pre_health: None,
         safe_clean_items: vec![
             CleanItem {
@@ -4183,7 +4185,7 @@ async fn wave3_clean_completed_prunes_smart_care_and_sentinel_toggle_and_scroll_
         agent_anomalies: 0,
         hygiene_count: 0,
         duration_ms: 5,
-    }));
+    })));
     state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
         session_id: "s-prune".to_string(),
         mode: DeletionMode::Trash,
@@ -4670,7 +4672,7 @@ async fn update_tab_navigation_cache_toast_minihud_badge_and_apply_confirm() {
     };
     state.dismiss_toasts();
     assert!(!state.update_notified);
-    state.apply_event(CoreEvent::UpdateCheckReady(sample_check.clone()));
+    state.apply_event(CoreEvent::UpdateCheckReady(Box::new(sample_check.clone())));
     assert!(state.update_notified);
     assert_eq!(state.toasts.len(), 1);
     assert_eq!(state.toasts[0].level, StatusLevel::Info);
@@ -4678,7 +4680,7 @@ async fn update_tab_navigation_cache_toast_minihud_badge_and_apply_confirm() {
 
     // Second identical check must NOT emit a duplicate toast
     state.dismiss_toasts();
-    state.apply_event(CoreEvent::UpdateCheckReady(sample_check.clone()));
+    state.apply_event(CoreEvent::UpdateCheckReady(Box::new(sample_check.clone())));
     assert!(state.toasts.is_empty());
 
     // Mini-HUD / Top Chrome shows `⬆ v0.9.0 [0]` at both 80x24 and 130x38
@@ -4718,7 +4720,7 @@ async fn update_tab_navigation_cache_toast_minihud_badge_and_apply_confirm() {
     )));
     let mut cached_res = sample_check.clone();
     cached_res.from_cache = true;
-    state.apply_event(CoreEvent::UpdateCheckReady(cached_res));
+    state.apply_event(CoreEvent::UpdateCheckReady(Box::new(cached_res)));
     assert!(state.update_cooldown_notice);
     assert!(
         state
@@ -5234,15 +5236,15 @@ async fn recovery_candidate_upsert_o1_dedup_and_single_copy_completed() {
 
     state.apply_event(CoreEvent::RecoveryCandidateFound {
         session_id: "tui-s1".to_string(),
-        candidate: make(1, "img1.png"),
+        candidate: Box::new(make(1, "img1.png")),
     });
     state.apply_event(CoreEvent::RecoveryCandidateFound {
         session_id: "tui-s1".to_string(),
-        candidate: make(2, "img2.png"),
+        candidate: Box::new(make(2, "img2.png")),
     });
     state.apply_event(CoreEvent::RecoveryCandidateFound {
         session_id: "tui-s1".to_string(),
-        candidate: make(1, "img1_updated.png"),
+        candidate: Box::new(make(1, "img1_updated.png")),
     });
 
     assert_eq!(state.recovery_candidates.len(), 2);
@@ -5253,7 +5255,7 @@ async fn recovery_candidate_upsert_o1_dedup_and_single_copy_completed() {
 
     state.apply_event(CoreEvent::RecoveryScanCompleted {
         session_id: "tui-s1".to_string(),
-        summary: RecoveryScanSummary {
+        summary: Box::new(RecoveryScanSummary {
             source_path: PathBuf::from("/dev/loop2"),
             source_kind: RecoverySourceKind::Volume,
             filesystem: "ext4".to_string(),
@@ -5265,7 +5267,7 @@ async fn recovery_candidate_upsert_o1_dedup_and_single_copy_completed() {
             bad_ranges: Vec::new(),
             warnings: Vec::new(),
             cancelled: false,
-        },
+        }),
         virtual_tree: Vec::new(),
     });
 
@@ -5295,7 +5297,7 @@ async fn dirty_flagged_clamp_selections_skips_clean_and_background_ticks() {
     // 2s ResourceTick while on Dashboard marks dirty without clamping all 11 tabs
     let res_snap = state.resources.clone().unwrap();
     state.monitor_selected = 999;
-    state.apply_event(CoreEvent::ResourceTick(res_snap));
+    state.apply_event(CoreEvent::ResourceTick(Box::new(res_snap)));
     assert!(state.selection_dirty);
     assert_eq!(state.selection_clamp_runs, runs_before);
 

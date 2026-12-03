@@ -8,10 +8,10 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 
 use crate::app::AppState;
 use crate::components::widgets::{
-    LayoutTier, format_bytes, format_category_label, format_compact_bytes,
+    LayoutTier, display_width, format_bytes, format_category_label, format_compact_bytes,
     format_health_grade_label, format_mode_label, format_os_label, format_privilege_label,
     format_profile_label, format_rate, fractional_bar, glyphs, health_grade_style,
-    render_sparkline_card,
+    render_sparkline_card, truncate_display,
 };
 use crate::i18n::tr;
 
@@ -158,7 +158,7 @@ fn render_disk_overview(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         format_privilege_label(state.profile.privilege, state.language)
     );
     lines.push(Line::from(Span::styled(
-        truncate_chars(&sys_line, inner.width as usize),
+        truncate_display(&sys_line, inner.width as usize),
         palette.muted_style(),
     )));
 
@@ -184,7 +184,7 @@ fn render_disk_overview(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Style::default().fg(palette.warning)
             };
             let warn_text =
-                truncate_chars(&format!("{} {first_warn}", g.warn), inner.width as usize);
+                truncate_display(&format!("{} {first_warn}", g.warn), inner.width as usize);
             lines.push(Line::from(Span::styled(warn_text, warn_style)));
         }
     }
@@ -219,7 +219,7 @@ fn render_disk_overview(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
             let mount = disk.mount_point.display().to_string();
             let mount_w = if inner.width >= 44 { 10 } else { 6 };
-            let mount_trim = truncate_chars(&mount, mount_w);
+            let mount_trim = truncate_display(&mount, mount_w);
             let size_info = if inner.width >= 48 {
                 format!(
                     "{} free / {}",
@@ -270,7 +270,7 @@ fn render_disk_overview(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Style::default().fg(palette.success)
             };
             lines.push(Line::from(Span::styled(
-                truncate_chars(&care_line, inner.width as usize),
+                truncate_display(&care_line, inner.width as usize),
                 style,
             )));
         } else if let Some(report) = &state.smart_care_report {
@@ -284,7 +284,7 @@ fn render_disk_overview(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 tr(state.language, "dash.smart_care_kept"),
             );
             lines.push(Line::from(Span::styled(
-                truncate_chars(&care_line, inner.width as usize),
+                truncate_display(&care_line, inner.width as usize),
                 Style::default().fg(palette.info),
             )));
         }
@@ -447,7 +447,7 @@ fn render_reclaimable_summary(frame: &mut Frame<'_>, area: Rect, state: &AppStat
     for (label, bytes, color) in display_buckets.into_iter().take(remaining_rows) {
         let ratio = (bytes as f64 / max_cat as f64).clamp(0.0, 1.0);
         let bar = fractional_bar(ratio, bar_w, state.icon_set);
-        let lbl = truncate_chars(label, label_w);
+        let lbl = truncate_display(label, label_w);
         lines.push(Line::from(vec![
             Span::styled(format!("{lbl:<label_w$} "), palette.muted_style()),
             Span::styled(bar, Style::default().fg(color)),
@@ -612,7 +612,7 @@ fn render_agent_health_card(frame: &mut Frame<'_>, area: Rect, state: &AppState)
         state.profile.package_managers.len()
     );
     lines.push(Line::from(Span::styled(
-        truncate_chars(&env_line, inner.width as usize),
+        truncate_display(&env_line, inner.width as usize),
         palette.muted_style(),
     )));
 
@@ -626,7 +626,7 @@ fn render_agent_health_card(frame: &mut Frame<'_>, area: Rect, state: &AppState)
             clean.skipped_count
         );
         lines.push(Line::from(Span::styled(
-            truncate_chars(&clean_line, inner.width as usize),
+            truncate_display(&clean_line, inner.width as usize),
             Style::default().fg(palette.success),
         )));
     }
@@ -676,14 +676,14 @@ fn render_quick_actions_card(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
         } else {
             "  ".to_string()
         };
-        let tag_w = tag.chars().count();
-        let prefix_w = prefix.chars().count();
+        let tag_w = display_width(tag);
+        let prefix_w = display_width(&prefix);
         let avail_label = (inner.width as usize)
             .saturating_sub(prefix_w)
             .saturating_sub(tag_w + 2);
-        let label_trim = truncate_chars(label, avail_label);
+        let label_trim = truncate_display(label, avail_label);
         let pad = (inner.width as usize)
-            .saturating_sub(prefix_w + label_trim.chars().count() + tag_w + 1);
+            .saturating_sub(prefix_w + display_width(&label_trim) + tag_w + 1);
 
         let row_style = if is_sel {
             palette.highlight_style()
@@ -729,7 +729,7 @@ fn render_quick_actions_card(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
         let row_rect = Rect::new(inner.x, next_y, inner.width, 1);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                truncate_chars(&summary, inner.width as usize),
+                truncate_display(&summary, inner.width as usize),
                 line_style,
             ))),
             row_rect,
@@ -770,25 +770,10 @@ fn render_quick_actions_card(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
         let row_rect = Rect::new(inner.x, next_y, inner.width, 1);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                truncate_chars(&result_line, inner.width as usize),
+                truncate_display(&result_line, inner.width as usize),
                 line_style,
             ))),
             row_rect,
         );
     }
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
 }

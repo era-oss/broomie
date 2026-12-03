@@ -11,7 +11,7 @@ use crate::app::{
 };
 use crate::components::widgets::{
     Glyphs, LayoutTier, format_bytes, format_compact_bytes, format_os_label, glyphs,
-    health_grade_style, icon_set_name,
+    health_grade_style, icon_set_name, truncate_display,
 };
 use crate::i18n::tr;
 use crate::theme::{ThemePalette, theme_name};
@@ -104,22 +104,6 @@ fn runtime_badge_text_and_style(
     }
 }
 
-fn truncate_to_width(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_string();
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
-}
-
 /// Renders the vertical Hybrid Left Rail sidebar (used when terminal width `>= 120` cols).
 pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     state.tab_bar_areas.clear();
@@ -163,7 +147,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             .clone()
             .unwrap_or_else(|| tr(state.language, "status.scanning").to_string());
         let throbber = Throbber::default()
-            .label(truncate_to_width(
+            .label(truncate_display(
                 &label,
                 brand_cols[1].width.saturating_sub(3) as usize,
             ))
@@ -180,7 +164,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
 
     // Row 1: OS + arch subtitle (clean human label, no {:?})
     if inner.height >= 2 {
-        let os_line = truncate_to_width(
+        let os_line = truncate_display(
             &format!(
                 " {} · {}",
                 format_os_label(&state.profile.os),
@@ -326,7 +310,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         let avail_label = (inner.width as usize)
             .saturating_sub(prefix_w)
             .saturating_sub(badge_w);
-        let label_trimmed = truncate_to_width(label, avail_label);
+        let label_trimmed = truncate_display(label, avail_label);
         let label_w = Span::raw(label_trimmed.as_str()).width();
         let pad_w = (inner.width as usize).saturating_sub(prefix_w + label_w + badge_w);
 
@@ -393,7 +377,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             badge_y = badge_y.saturating_add(1);
         } else {
             let (compact_badge, badge_style) = runtime_badge_text_and_style(state, &palette, false);
-            let compact_trimmed = truncate_to_width(&compact_badge, avail_w);
+            let compact_trimmed = truncate_display(&compact_badge, avail_w);
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::raw(" "),
@@ -406,7 +390,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                 && *active_jobs > 0
                 && badge_y < max_tab_y
             {
-                let jobs_line = truncate_to_width(
+                let jobs_line = truncate_display(
                     &format!("  • {active_jobs} {}", tr(state.language, "hud.jobs")),
                     inner.width as usize,
                 );
@@ -425,7 +409,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         if let Some(upd_pill) = update_available_pill(state)
             && badge_y < max_tab_y
         {
-            let pill_trimmed = truncate_to_width(&upd_pill, avail_w);
+            let pill_trimmed = truncate_display(&upd_pill, avail_w);
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::raw(" "),
@@ -444,7 +428,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             broomie_core::Language::Vi => "VI",
         };
         let dirty = if state.config_dirty { "*" } else { "" };
-        let status_text = truncate_to_width(
+        let status_text = truncate_display(
             &format!(
                 " {} · {}{} · {}",
                 theme_name(state.theme_kind),
@@ -460,7 +444,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         );
 
         if inner.height >= 15 && (state.search_active || !state.search_input.value().is_empty()) {
-            let search_line = truncate_to_width(
+            let search_line = truncate_display(
                 &format!(" {} /{}", g.search, state.search_input.value()),
                 inner.width as usize,
             );
@@ -544,7 +528,7 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         };
 
         let info_avail = top_cols[0].width.saturating_sub(11) as usize;
-        let info_text = truncate_to_width(
+        let info_text = truncate_display(
             &format!(
                 "{} ({}) · {}",
                 format_os_label(&state.profile.os),
@@ -573,7 +557,7 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         };
 
         if badge_col.width > 0 {
-            let badge_trimmed = truncate_to_width(&badge_text, badge_col.width as usize);
+            let badge_trimmed = truncate_display(&badge_text, badge_col.width as usize);
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(badge_trimmed, badge_style))),
                 badge_col,

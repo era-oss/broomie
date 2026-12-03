@@ -66,7 +66,6 @@ pub struct DaemonStatusInfo {
 /// Client-to-daemon NDJSON frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[allow(clippy::large_enum_variant)]
 pub enum ClientFrame {
     Hello {
         protocol_version: u32,
@@ -76,7 +75,7 @@ pub enum ClientFrame {
     },
     Execute {
         req_id: u64,
-        cmd: CoreCommand,
+        cmd: Box<CoreCommand>,
     },
     Cancel {
         req_id: u64,
@@ -84,7 +83,7 @@ pub enum ClientFrame {
     SubmitJob {
         req_id: u64,
         label: String,
-        cmd: CoreCommand,
+        cmd: Box<CoreCommand>,
     },
     ListJobs {
         req_id: u64,
@@ -110,7 +109,6 @@ pub enum ClientFrame {
 /// Daemon-to-client NDJSON frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[allow(clippy::large_enum_variant)]
 pub enum ServerFrame {
     Welcome {
         protocol_version: u32,
@@ -123,14 +121,14 @@ pub enum ServerFrame {
         active_jobs: usize,
         active_mutating_tasks: usize,
         socket_path: String,
-        profile: PlatformProfile,
-        config: BroomieConfig,
-        paths: StandardPaths,
+        profile: Box<PlatformProfile>,
+        config: Box<BroomieConfig>,
+        paths: Box<StandardPaths>,
         passwordless_elevation: bool,
     },
     Event {
         req_id: u64,
-        event: CoreEvent,
+        event: Box<CoreEvent>,
     },
     CommandDone {
         req_id: u64,
@@ -148,7 +146,7 @@ pub enum ServerFrame {
     JobEvent {
         req_id: u64,
         job_id: String,
-        event: CoreEvent,
+        event: Box<CoreEvent>,
     },
     JobDone {
         req_id: u64,

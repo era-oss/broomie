@@ -488,7 +488,7 @@ async fn real_core_backend_isolated_end_to_end_flows() {
     dispatch(
         &backend,
         CoreCommand::RecordElevatedAudit {
-            item: target_item,
+            item: Box::new(target_item),
             outcome: "Deleted".to_string(),
             error: None,
         },
@@ -830,7 +830,7 @@ async fn read_only_backend_fails_closed_for_all_mutating_commands_with_zero_side
         (
             "RecordElevatedAudit",
             CoreCommand::RecordElevatedAudit {
-                item: sample_item.clone(),
+                item: Box::new(sample_item.clone()),
                 outcome: "Deleted".to_string(),
                 error: None,
             },
@@ -877,7 +877,7 @@ async fn read_only_backend_fails_closed_for_all_mutating_commands_with_zero_side
         (
             "ApplyOptimization",
             CoreCommand::ApplyOptimization {
-                recommendation: opt_rec,
+                recommendation: Box::new(opt_rec),
                 dry_run: false,
                 credential: ElevationCredential::NativePrompt,
             },

@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 
-use broomie_core::Language;
-use broomie_i18n::{ALL_KEYS, language_name, next_language, tr};
+use broomie_i18n::{ALL_KEYS, Language, language_name, next_language, tr};
 
 #[test]
 fn all_keys_are_unique_and_have_non_empty_en_and_vi_translations() {

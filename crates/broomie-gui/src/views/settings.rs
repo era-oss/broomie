@@ -241,15 +241,23 @@ pub fn render<S: GuiHost>(
     );
 
     // 2. Scanning & Safety
-    let profile_labels = ["Quick", "Developer", "Deep"];
+    let profile_labels = [
+        tr(lang, "settings.profile_quick"),
+        tr(lang, "settings.profile_dev"),
+        tr(lang, "settings.profile_deep"),
+    ];
     let prof_idx = ALL_PROFILES
         .iter()
         .position(|&p| p == draft.default_profile);
 
     let mut idle_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
-        text(format!("idle_days = {}d", draft.idle_days))
-            .font(k.ty.ui_medium)
-            .color(k.c.text_base),
+        text(format!(
+            "{}: {}d",
+            tr(lang, "settings.idle_days_label"),
+            draft.idle_days
+        ))
+        .font(k.ty.ui_medium)
+        .color(k.c.text_base),
     );
     for &days in &[7u64, 14, 30, 60] {
         idle_row = idle_row.child(
@@ -467,9 +475,13 @@ pub fn render<S: GuiHost>(
 
     // 3. Agents & Junk Radar Thresholds
     let mut cpu_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
-        text(format!("Runaway CPU: {:.0}%", draft.runaway_cpu_percent))
-            .font(k.ty.ui_medium)
-            .color(k.c.text_base),
+        text(format!(
+            "{}: {:.0}%",
+            tr(lang, "settings.runaway_cpu_label"),
+            draft.runaway_cpu_percent
+        ))
+        .font(k.ty.ui_medium)
+        .color(k.c.text_base),
     );
     for &pct in &[75.0f32, 85.0, 90.0, 95.0] {
         let active = (draft.runaway_cpu_percent - pct).abs() < 0.5;
@@ -494,9 +506,13 @@ pub fn render<S: GuiHost>(
     );
 
     let mut rss_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
-        text(format!("Runaway RAM: {} MiB", draft.runaway_rss_mb))
-            .font(k.ty.ui_medium)
-            .color(k.c.text_base),
+        text(format!(
+            "{}: {} MiB",
+            tr(lang, "settings.runaway_ram_label"),
+            draft.runaway_rss_mb
+        ))
+        .font(k.ty.ui_medium)
+        .color(k.c.text_base),
     );
     for &mb in &[1024u64, 2048, 4096, 8192] {
         rss_row = rss_row.child(
@@ -520,9 +536,13 @@ pub fn render<S: GuiHost>(
     );
 
     let mut radar_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
-        text(format!("Radar Interval: {}m", draft.radar_interval_minutes))
-            .font(k.ty.ui_medium)
-            .color(k.c.text_base),
+        text(format!(
+            "{}: {}m",
+            tr(lang, "settings.radar_interval_label"),
+            draft.radar_interval_minutes
+        ))
+        .font(k.ty.ui_medium)
+        .color(k.c.text_base),
     );
     for &mins in &[15u64, 30, 60, 120] {
         radar_row = radar_row.child(
@@ -565,7 +585,7 @@ pub fn render<S: GuiHost>(
         (60u64, "60s"),
         (300, "300s"),
         (900, "900s"),
-        (0, "Persistent (0s)"),
+        (0, tr(lang, "settings.timeout_persistent")),
     ];
     let mut timeout_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
         text(tr(lang, "settings.daemon_idle_timeout_desc"))
@@ -645,7 +665,7 @@ pub fn render<S: GuiHost>(
         autostart_box = autostart_box
             .child(kv_row(
                 theme,
-                "Mechanism",
+                tr(lang, "settings.autostart_mechanism"),
                 format!(
                     "{} ({})",
                     format_autostart_backend(st.backend),
@@ -653,7 +673,12 @@ pub fn render<S: GuiHost>(
                 ),
                 false,
             ))
-            .child(kv_row(theme, "Location", &st.location, true));
+            .child(kv_row(
+                theme,
+                tr(lang, "tools.autostart_location_label"),
+                &st.location,
+                true,
+            ));
     }
 
     let daemon_tray_card = section_card(
@@ -668,7 +693,7 @@ pub fn render<S: GuiHost>(
             .gap(10.0)
             .child(
                 Switch::new(draft.daemon_auto_start)
-                    .label("Daemon Auto-Start")
+                    .label(tr(lang, "settings.daemon_auto_start"))
                     .description(tr(lang, "settings.daemon_auto_start_desc"))
                     .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleDaemonAutoStart);
@@ -702,7 +727,7 @@ pub fn render<S: GuiHost>(
     let is_daemon = matches!(state.runtime_info.mode, BackendMode::Daemon { .. });
     let mut daemon_ctrl_col = col().w_full().gap(6.0).child(kv_row(
         theme,
-        "Mode",
+        tr(lang, "gui.modal.confirm_mode"),
         format_runtime_mode_badge(&state.runtime_info.mode),
         false,
     ));
@@ -710,27 +735,42 @@ pub fn render<S: GuiHost>(
         daemon_ctrl_col = daemon_ctrl_col
             .child(kv_row(
                 theme,
-                "Daemon PID / Uptime",
-                format!("PID {} • {}s uptime", info.pid, info.uptime_secs),
-                true,
-            ))
-            .child(kv_row(
-                theme,
-                "Clients & Jobs",
+                tr(lang, "settings.daemon_pid_uptime"),
                 format!(
-                    "{} client(s) • {} active / {} total jobs",
-                    info.connected_clients, info.active_jobs, info.total_jobs
+                    "PID {} • {}s {}",
+                    info.pid,
+                    info.uptime_secs,
+                    tr(lang, "settings.uptime_unit")
                 ),
                 true,
             ))
-            .child(kv_row(theme, "Socket", &info.socket_path, true))
             .child(kv_row(
                 theme,
-                "Warm Telemetry",
+                tr(lang, "settings.daemon_clients_jobs"),
+                format!(
+                    "{} {} • {} {} / {} {}",
+                    info.connected_clients,
+                    tr(lang, "settings.clients_unit"),
+                    info.active_jobs,
+                    tr(lang, "settings.active_unit"),
+                    info.total_jobs,
+                    tr(lang, "settings.total_jobs_unit")
+                ),
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "settings.daemon_socket"),
+                &info.socket_path,
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "settings.daemon_warm_telemetry"),
                 if info.warm_telemetry_ready {
-                    "Ready"
+                    tr(lang, "settings.warm_ready")
                 } else {
-                    "Warming"
+                    tr(lang, "settings.warm_warming")
                 },
                 false,
             ));
@@ -745,16 +785,24 @@ pub fn render<S: GuiHost>(
         daemon_ctrl_col = daemon_ctrl_col
             .child(kv_row(
                 theme,
-                "PID / Uptime / Active",
-                format!("PID {pid} • {uptime_secs}s • {active_jobs} active jobs"),
+                tr(lang, "settings.daemon_pid_uptime_active"),
+                format!(
+                    "PID {pid} • {uptime_secs}s • {active_jobs} {}",
+                    tr(lang, "settings.active_unit")
+                ),
                 true,
             ))
-            .child(kv_row(theme, "Socket", socket_path, true));
+            .child(kv_row(
+                theme,
+                tr(lang, "settings.daemon_socket"),
+                socket_path,
+                true,
+            ));
     }
     let daemon_control_card = section_card(
         theme,
         "settings-daemon-control",
-        "Live Daemon Control",
+        tr(lang, "settings.sec_daemon_control"),
         None,
         Some(if is_daemon {
             k.c.success.fg
@@ -818,16 +866,16 @@ pub fn render<S: GuiHost>(
         ))
         .child(kv_row(
             theme,
-            "License",
+            tr(lang, "settings.about_license"),
             "GPL-3.0-only (Broomie Contributors)",
             false,
         ))
         .child(kv_row(
             theme,
-            "Packaging",
+            tr(lang, "settings.about_packaging"),
             match state.update_packaging {
-                InstallPackaging::StandaloneBinary => "Standalone Binary",
-                InstallPackaging::PackagedBundle => "Packaged Bundle (.app / .AppImage / .msi)",
+                InstallPackaging::StandaloneBinary => tr(lang, "settings.packaging_standalone"),
+                InstallPackaging::PackagedBundle => tr(lang, "settings.packaging_bundle"),
             },
             false,
         ));
@@ -847,14 +895,14 @@ pub fn render<S: GuiHost>(
                     },
                 ))
                 .child(
-                    text(tr(lang, "update.open_tab_hint"))
+                    text(tr(lang, "gui.update.open_tab_hint"))
                         .font(k.ty.small)
                         .color(k.c.text_muted),
                 ),
         );
     } else {
         about_col = about_col.child(
-            text(tr(lang, "update.open_tab_hint"))
+            text(tr(lang, "gui.update.open_tab_hint"))
                 .font(k.ty.small)
                 .color(k.c.text_muted),
         );
@@ -864,7 +912,7 @@ pub fn render<S: GuiHost>(
         theme,
         "settings-about",
         tr(lang, "settings.sec_about"),
-        Some(tr(lang, "update.open_tab_hint").to_string()),
+        Some(tr(lang, "gui.update.open_tab_hint").to_string()),
         None,
         Some(&glyphs::SPARKLE),
         open_update_actions,

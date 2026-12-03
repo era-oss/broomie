@@ -4,7 +4,7 @@
 
 ## Option 1: Declarative TOML Rule
 
-Browser and application cache rules live under `rules/browsers/*.toml` and `rules/apps/*.toml`, and user overrides live in `~/.config/broomie/rules/` (or OS-native config dir).
+Browser, application, and coding-agent cache rules live under `rules/browsers/*.toml`, `rules/apps/*.toml`, and `rules/agents/*.toml`, and user overrides live in `~/.config/broomie/rules/` (or OS-native config dir).
 
 ```toml
 id = "browser.firefox"
@@ -27,10 +27,11 @@ risk = "Safe"
 
 ### Path Template Variables
 
-`StandardPaths::expand_template` expands:
-- `~` / `$HOME`
-- `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_CACHE_HOME`, `$XDG_STATE_HOME`
-- `%APPDATA%`, `%LOCALAPPDATA%`, `%TEMP%`, `%USERPROFILE%`
+`StandardPaths::expand_template` expands (and rejects unresolved `$VAR` / `%VAR%` tokens):
+- `~` / `$HOME` / `${HOME}`
+- `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_CACHE_HOME`, `$XDG_STATE_HOME` (and braced `${...}` forms)
+- `$TMPDIR` / `${TMPDIR}`
+- `%APPDATA%`, `%LOCALAPPDATA%`, `%TEMP%`, `%TMP%`, `%USERPROFILE%`
 
 ## Option 2: Rust `CleanerModule`
 

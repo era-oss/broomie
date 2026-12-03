@@ -832,9 +832,9 @@ async fn handle_client_connection(
         active_jobs: state.jobs.active_jobs(),
         active_mutating_tasks: state.active_mutating_tasks.load(Ordering::SeqCst),
         socket_path: state.config.endpoint.socket_path.display().to_string(),
-        profile: state.backend.profile(),
-        config: state.backend.config(),
-        paths: state.backend.paths(),
+        profile: Box::new(state.backend.profile()),
+        config: Box::new(state.backend.config()),
+        paths: Box::new(state.backend.paths()),
         passwordless_elevation,
     };
     write_frame(&mut write_half, &welcome).await?;
@@ -911,7 +911,7 @@ async fn handle_client_connection(
                     let res = execute_command_on_server(
                         &req_state,
                         req_id,
-                        cmd,
+                        *cmd,
                         req_out.clone(),
                         req_cancel,
                     )
@@ -959,7 +959,7 @@ async fn handle_client_connection(
                     .submit(
                         Arc::clone(&state.backend),
                         label,
-                        cmd,
+                        *cmd,
                         state.shutdown.clone(),
                     )
                     .await
@@ -1081,7 +1081,7 @@ async fn execute_command_on_server(
                 out_tx
                     .send(ServerFrame::Event {
                         req_id,
-                        event: CoreEvent::ResourceTick(snap),
+                        event: Box::new(CoreEvent::ResourceTick(Box::new(snap))),
                     })
                     .await,
             );
@@ -1093,7 +1093,7 @@ async fn execute_command_on_server(
                 out_tx
                     .send(ServerFrame::Event {
                         req_id,
-                        event: CoreEvent::HardwareHealthReady(snap),
+                        event: Box::new(CoreEvent::HardwareHealthReady(snap)),
                     })
                     .await,
             );
@@ -1105,7 +1105,10 @@ async fn execute_command_on_server(
             let fwd_handle = tokio::spawn(async move {
                 while let Some(event) = ev_rx.recv().await {
                     if fwd_out
-                        .send(ServerFrame::Event { req_id, event })
+                        .send(ServerFrame::Event {
+                            req_id,
+                            event: Box::new(event),
+                        })
                         .await
                         .is_err()
                     {
@@ -1160,7 +1163,7 @@ async fn stream_attached_job(
             .send(ServerFrame::JobEvent {
                 req_id,
                 job_id: job_id.to_string(),
-                event,
+                event: Box::new(event),
             })
             .await
             .is_err()
@@ -1209,7 +1212,7 @@ async fn stream_attached_job(
                             .send(ServerFrame::JobEvent {
                                 req_id,
                                 job_id: job_id.to_string(),
-                                event,
+                                event: Box::new(event),
                             })
                             .await
                             .is_err()

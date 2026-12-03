@@ -7,7 +7,7 @@ use miette::{IntoDiagnostic, miette};
 
 use crate::cli::HistoryArgs;
 use crate::commands::run_command;
-use crate::output::{format_bytes, truncate, write_json};
+use crate::output::{format_bytes, pad_display, write_json};
 
 /// Runs `broomie history` to display recent cleaning and optimization audit logs.
 pub async fn run(
@@ -65,12 +65,12 @@ fn write_history_human(
             .unwrap_or_default();
         writeln!(
             out,
-            "{:<20} {:<10} {:<9} {:>10}  {:<28}  {}{}",
+            "{:<20} {} {} {:>10}  {}  {}{}",
             ts,
-            truncate(&record.deletion_mode, 10),
-            truncate(&record.outcome, 9),
+            pad_display(&record.deletion_mode, 10),
+            pad_display(&record.outcome, 9),
             format_bytes(record.size_bytes),
-            truncate(&record.cleaner_id, 28),
+            pad_display(&record.cleaner_id, 28),
             record.path,
             err_suffix
         )

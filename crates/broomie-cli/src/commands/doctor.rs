@@ -31,7 +31,7 @@ pub async fn run(
     let platform = events
         .into_iter()
         .find_map(|ev| match ev {
-            CoreEvent::PlatformDetected(profile) => Some(profile),
+            CoreEvent::PlatformDetected(profile) => Some(*profile),
             _ => None,
         })
         .unwrap_or_else(|| backend.profile());

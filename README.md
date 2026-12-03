@@ -24,7 +24,7 @@ Broomie pairs a single UI-agnostic Rust core (`broomie-core`) with four speciali
 
 | Interface | Binary | Built With | Highlights |
 | :--- | :--- | :--- | :--- |
-| **Desktop GUI** | `broomie-gui` | `anomalyco/rune` + `rune-kit` | GPU-accelerated native app · 5-group sidebar incl. 4-tier `Recovery` · Space Lens treemap · live charts · 7 themes · EN/VI · opt-in System Tray |
+| **Desktop GUI** | `broomie-gui` | `anomalyco/rune` + `rune-kit` | GPU-accelerated native app · 5-group, 13-section sidebar incl. 4-tier `Recovery` & `Update` · Space Lens treemap · live charts · 7 themes · EN/VI · opt-in System Tray |
 | **Terminal UI** | `broomie` | `ratatui` + `crossterm` | Hybrid Rail TUI with `Recovery` tab · Vim & mouse nav · `80×24` compact Monitor · command palette · `dust`-style bar tree · 7 themes · EN/VI |
 | **CLI** | `broomie <cmd>` | `clap` | 28 subcommands (incl. `broomie recover`) · `--json` output · `--dry-run` · `--elevate` / `--password-stdin` · `--detach` background jobs · shell completions |
 | **MCP Server** | `broomie mcp` | stdio JSON-RPC 2.0 | 11 strictly read-only inspection, health & recovery-discovery tools · isolated from daemon · safe for AI assistants |
@@ -35,12 +35,12 @@ Broomie pairs a single UI-agnostic Rust core (`broomie-core`) with four speciali
 
 `broomie-gui` delivers full feature parity with the CLI and core engine in an adaptive native desktop window (client-side `WindowTitlebar` on macOS, Windows, and GNOME CSD; native server-side decorations on Hyprland, Sway, KDE, and X11):
 
-- **5 Sidebar Groups (incl. `Recovery`)**:
+- **5 Sidebar Groups, 13 Sections (incl. `Recovery` & `Update`)**:
   - **Overview**: `Dashboard` (0–100 Health Score radial gauge, Smart Care 1-Click card, live KPIs, Start with System card)
   - **Cleanup**: `Cleaner` (System, Browser, App, Privacy, Installers, External Volume picker, Export Report) · `Dev Caches` (Global toolchains & AI caches, `$HOME` artifacts, Rust `cargo sweep`)
   - **Storage**: `Disk & Space Lens` (Interactive Squarified Treemap with click drill-down, Large/Old files, Exact & Perceptual Media Dupes, Broken Files & Bad Extensions) · `Recovery` (4 sub-tabs: `Trash & Undo`, `Snapshots`, `Deep Scan & Carving` with Virtual Tree / Type List & Live Preview, `Drive Check & Imaging` with MBR/GPT, `.img` + `.map`, saved sessions & Sector Hex Viewer)
   - **Live**: `Monitor` (2s live CPU & Network `LineChart`, per-core bars, SMART/Battery, sortable Top Processes, active TCP/UDP sockets) · `Coding Agents` (harness tree & reaper) · `Junk Radar & Sentinel` (disk writers, directory growth, read-only Sentinel events, SQLite audit logs)
-  - **System**: `Apps & Startup` (uninstaller, config references, full Orphans & Outdated lists, Startup Manager) · `Optimize & Utilities` (24-rule optimizer, Auto-Hygiene timers, System Doctor, macOS Touch ID & Universal App Slimmer) · `Settings` (live theme/language switching, exclusions, daemon/tray controls, self-update) · `Error Logs` (unread badge & Copy Bug Report)
+  - **System**: `Apps & Startup` (uninstaller, config references, full Orphans & Outdated lists, Startup Manager) · `Optimize & Utilities` (24-rule optimizer, Auto-Hygiene timers, System Doctor, macOS Touch ID & Universal App Slimmer) · `Settings` (live theme/language switching, exclusions, daemon/tray controls) · `Update` (verified GitHub release self-updater) · `Error Logs` (unread badge & Copy Bug Report)
 - **Safety & Background Ergonomics**:
   - Supports all **4 deletion modes** (`Dry-Run`, `Trash` default, `Permanent`, `Shred`) with unified `ConfirmModal` dialogs, irreversible red danger checkboxes, and automatic reset back to `Trash` after destructive runs.
   - Non-blocking multi-slot `GuiTaskManager` + **Daemon Background Jobs Drawer** (`Run in Background`, attach, cancel) and **Command Palette** (`Ctrl+P`).
@@ -64,14 +64,14 @@ Broomie pairs a single UI-agnostic Rust core (`broomie-core`) with four speciali
 
 ### Disk Space Lens, Deduplication & Integrity
 - **Space Lens & Nested Tree**: Squarified treemap in `broomie-gui`, `dust`-style nested proportional bar tree (`b` in TUI `Disk`), interactive `ncdu`-style tree with **Hidden-Space Insights**, and a **Windows NTFS `$MFT` fast scanner** (`FSCTL_ENUM_USN_DATA` when elevated, with automatic `jwalk` fallback).
-- **Exact & Perceptual Media Deduplication**: 2-phase BLAKE3 exact matching plus perceptual image/audio/video deduplication (`broomie dupes --media --max-distance <N> --include-video`) with persistent SQLite `media_hashes` caching, `[Keep]` best-quality protection + keep-≥1-copy invariant, and optional external `ffmpeg` CLI support (zero GPL linking).
+- **Exact & Perceptual Media Deduplication**: 2-phase BLAKE3 exact matching plus perceptual image/audio/video deduplication (`broomie dupes --media --max-distance <N> --include-video`) with persistent SQLite `media_hashes` caching, `[Keep]` best-quality protection + keep-≥1-copy invariant, and optional external `ffmpeg` CLI support.
 - **Broken File & Bad-Extension Detector**: `broomie dupes --broken-files --bad-extensions` validates PNG/JPEG/ZIP/PDF structure and detects `infer` magic-byte extension mismatches, alongside empty directory and broken symlink cleanup.
 
 ### 4-Tier Data Recovery & Disk Imaging
 - **Tier 1 — Trash & Broomie Audit-Log 1-Click Undo**: Correlates `telemetry.db` (`audit_logs`) cleanup sessions with live OS Trash entries for 1-click batch undo; natively parses Linux FreeDesktop `.trashinfo`, Windows `$Recycle.Bin` `$I`/`$R` (v1 + v2), and macOS `~/.Trash` + `.DS_Store` (`ptbL`/`ptbN`) Put-Back metadata.
 - **Tier 2 — Read-Only CoW Snapshots & Shadow Copies**: Discovers, browses, and safely restores files from read-only point-in-time snapshots across Btrfs / Snapper / Timeshift, ZFS (`.zfs/snapshot`), macOS APFS Time Machine local snapshots (`tmutil`), and Windows Volume Shadow Copies (VSS).
 - **Tier 3 — Filesystem Metadata Undelete**: Elevated read-only metadata recovery for NTFS (`$MFT` + `$Bitmap`), FAT12/16/32 (LFN checksum recovery), exFAT, ext2/3/4 (JBD2 journal & freed indirect block maps), and HFS+ — reconstructing a cycle-safe **Virtual Directory Tree** (`[Orphaned Files]` fallback) with per-file **Recoverability Scores** (`High`, `Partial`, `Overwritten`, `TrimSuspected`, `Unverified`).
-- **Tier 4 — Unused-Space Carving & Byte-to-Byte Disk Imaging**: Safe-by-default `UnusedOnly` signature carving (explicit `FullRaw` opt-in), structural validators (PNG, JPEG, GIF, WebP, BMP, HEIF/HEIC, TIFF/Camera RAW `CR2`/`NEF`/`ARW`/`DNG`, PDF, ZIP/ZIP64, GZIP, TAR, 7z, MP4/MOV, WAV, AVI, MKV/WebM, Ogg, SQLite), byte-to-byte `.img` + `.map` bad-sector resume imaging, independent-handle live preview (32 MiB cap, PNG thumbnail / text / hex), and SQLite `SCHEMA_V3` session persistence (`Pause`/`Resume`).
+- **Tier 4 — Unused-Space Carving & Byte-to-Byte Disk Imaging**: Safe-by-default `UnusedOnly` signature carving (explicit `FullRaw` opt-in), structural validators (PNG, JPEG, GIF, WebP, BMP, HEIF/HEIC, TIFF/Camera RAW `CR2`/`NEF`/`ARW`/`DNG`, PDF, ZIP/ZIP64, GZIP, TAR, 7z, MP4/MOV, WAV, AVI, MKV/WebM, Ogg, SQLite), byte-to-byte `.img` + `.map` bad-sector resume imaging, independent-handle live preview (32 MiB cap, PNG thumbnail / text / hex), and SQLite `SCHEMA_V4` session persistence (`Pause`/`Resume`).
 - **Recovery Frontends**: Full 4-sub-tab **Recovery** view in `broomie-gui`, **Recovery** tab in `broomie` TUI, `broomie recover` CLI (with `--detach` daemon jobs), and 2 strictly read-only MCP discovery tools (`broomie_list_trash`, `broomie_list_snapshots`).
 
 ### Live Monitor, Coding Agents, Junk Radar & Sentinel
@@ -141,7 +141,7 @@ Download native desktop packages directly from [GitHub Releases](https://github.
 | :--- | :--- | :--- | :--- |
 | **macOS** | Apple Silicon (`aarch64`), Intel (`x86_64`) | `broomie-gui-<tag>-<target>.dmg` (`Broomie.app`) | Bundles sibling `broomie` CLI. Ad-hoc signed by default; if Gatekeeper blocks first launch, run:<br/>`xattr -dr com.apple.quarantine /Applications/Broomie.app` |
 | **Linux** | `x86_64`, `aarch64` | `broomie-gui-<tag>-<target>.AppImage` | Includes `broomie.desktop`, icon, and sibling `broomie` CLI (`chmod +x` and run) |
-| **Windows** | `x86_64` | `broomie-gui-<tag>-x86_64-pc-windows-msvc.msi` | Standard Windows Installer package (`broomie-gui.exe`) |
+| **Windows** | `x86_64` | `broomie-gui-x86_64-pc-windows-msvc.msi` | Standard Windows Installer package (`broomie-gui.exe`) |
 
 ### Build from Source
 
@@ -159,7 +159,7 @@ sudo apt-get update && sudo apt-get install -y --no-install-recommends \
 Then build either or both binaries:
 
 ```bash
-# Lightweight CLI + 9-tab TUI
+# Lightweight CLI + 11-tab TUI
 cargo build --release -p broomie-cli
 
 # Native GPU Desktop GUI
@@ -173,7 +173,7 @@ cargo build --release -p broomie-gui
 ## Quick Start
 
 ```bash
-# Launch the 9-tab TUI (default) or Desktop GUI
+# Launch the 11-tab TUI (default) or Desktop GUI
 broomie
 broomie-gui
 ```
@@ -215,8 +215,8 @@ broomie uninstall <APP> --keep-data --dry-run       # Preview app removal preser
 
 ```bash
 broomie status --json --watch                       # Live telemetry, SMART/Battery & sockets
-broomie agents                                      # Inspect coding-agent process trees
-broomie report --window 7d                          # Generate Junk Radar report
+broomie agents list                                 # Inspect coding-agent process trees
+broomie report --since 7d                           # Generate Junk Radar report
 broomie sentinel status                             # Inspect read-only Sentinel Trash-Watcher
 broomie sentinel events                             # List recorded filesystem events
 broomie outdated                                    # Check package managers for updates
@@ -295,7 +295,7 @@ Broomie is structured as an acyclic 12-crate Cargo workspace (Rust Edition 2024,
 | Crate | Layer | Responsibility |
 | :--- | :--- | :--- |
 | [`broomie-platform`](crates/broomie-platform) | Layer 0 | OS/distro/toolchain detection, `StandardPaths`, `ElevationPlan`, process inspection & signaling |
-| [`broomie-storage`](crates/broomie-storage) | Layer 0 | Bundled SQLite (`rusqlite`) `SCHEMA_V3` audit log, Junk Radar snapshots, `media_hashes` cache, Sentinel events, `recovery_sessions` & `recovery_candidates` |
+| [`broomie-storage`](crates/broomie-storage) | Layer 0 | Bundled SQLite (`rusqlite`) `SCHEMA_V4` audit log, Junk Radar snapshots, `media_hashes` cache, Sentinel events, `recovery_sessions` & `recovery_candidates` |
 | [`broomie-cleaners`](crates/broomie-cleaners) | Layer 1 | `CleanerModule` trait, `CleanerRegistry`, TOML rule engine, system/dev/privacy cleaners |
 | [`broomie-monitor`](crates/broomie-monitor) | Layer 1 | Resource telemetry, `SystemHealthScore`, Coding Agent Reaper, Junk Radar, Sentinel Trash-Watcher |
 | [`broomie-analyzer`](crates/broomie-analyzer) | Layer 1 | Disk space tree (with Windows NTFS `$MFT` fast path), squarified treemap, large/old files, BLAKE3 & perceptual media dupes, broken files / bad extensions, remnants, startup entries |

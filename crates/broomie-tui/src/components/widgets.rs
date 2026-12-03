@@ -978,3 +978,65 @@ pub fn render_scrollable_paragraph(
     frame.render_widget(para, area);
     max_scroll
 }
+
+/// Returns the terminal display column width of `s` using `unicode-width`.
+pub(crate) fn display_width(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
+/// Truncates `s` to at most `max_width` display columns, appending `'…'` when shortened.
+pub(crate) fn truncate_display(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if display_width(s) <= max_width {
+        return s.to_string();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let budget = max_width - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{display_width, truncate_display};
+
+    #[test]
+    fn truncate_display_handles_vietnamese_cjk_and_emoji_widths() {
+        assert_eq!(truncate_display("hello", 0), "");
+        assert_eq!(truncate_display("hello", 1), "…");
+        assert_eq!(truncate_display("dọn dẹp rác", 5), "dọn …");
+
+        // Decomposed Vietnamese combining dot below (`o\u{0323}` = width 1)
+        let nfd = "do\u{0323}n de\u{0323}p";
+        assert_eq!(display_width(nfd), 7);
+        assert_eq!(truncate_display(nfd, 7), nfd);
+        let trunc_nfd = truncate_display(nfd, 4);
+        assert_eq!(trunc_nfd, "do\u{0323}n…");
+        assert!(display_width(&trunc_nfd) <= 4);
+
+        // CJK wide characters (each 2 columns)
+        let cjk = "日本語テスト";
+        assert_eq!(display_width(cjk), 12);
+        assert_eq!(truncate_display(cjk, 5), "日本…");
+        assert_eq!(truncate_display(cjk, 2), "…");
+
+        // Emoji (width 2) mixed with ASCII
+        let emoji = "🧹broomie";
+        assert_eq!(truncate_display(emoji, 4), "🧹b…");
+        assert!(display_width(&truncate_display(emoji, 4)) <= 4);
+    }
+}

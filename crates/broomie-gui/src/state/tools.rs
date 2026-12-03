@@ -181,7 +181,7 @@ impl GuiState {
 
         if requires_elevation.is_some() && self.profile.privilege == PrivilegeLevel::User {
             self.elevation_prompt = Some(GuiElevationPrompt {
-                target: ElevationTarget::Optimize(rec.clone()),
+                target: ElevationTarget::Optimize(Box::new(rec.clone())),
                 items: Vec::new(),
                 elevated_items: Vec::new(),
                 optimization: Some(rec),
@@ -193,7 +193,7 @@ impl GuiState {
             });
             GuiOptimizeConfirmOutcome::NeedsElevation
         } else {
-            GuiOptimizeConfirmOutcome::Ready(rec)
+            GuiOptimizeConfirmOutcome::Ready(Box::new(rec))
         }
     }
 

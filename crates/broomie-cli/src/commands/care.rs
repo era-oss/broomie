@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{CareArgs, HygieneArgs, HygieneSubcommand};
 use crate::commands::{ConfirmPolicy, run_command};
-use crate::output::{format_bytes, truncate, write_json};
+use crate::output::{format_bytes, pad_display, truncate, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CareApplyOutput {
@@ -158,7 +158,7 @@ fn extract_smart_care_report(events: Vec<CoreEvent>) -> miette::Result<SmartCare
     events
         .into_iter()
         .find_map(|ev| match ev {
-            CoreEvent::SmartCareReady(report) => Some(report),
+            CoreEvent::SmartCareReady(report) => Some(*report),
             _ => None,
         })
         .ok_or_else(|| miette!("backend did not emit SmartCareReady event"))
@@ -168,7 +168,7 @@ fn extract_smart_care_apply_result(events: Vec<CoreEvent>) -> miette::Result<Sma
     events
         .into_iter()
         .find_map(|ev| match ev {
-            CoreEvent::SmartCareApplied(result) => Some(result),
+            CoreEvent::SmartCareApplied(result) => Some(*result),
             _ => None,
         })
         .ok_or_else(|| miette!("backend did not emit SmartCareApplied event"))
@@ -235,8 +235,8 @@ fn write_care_scan_human(out: &mut dyn Write, report: &SmartCareReport) -> miett
         for item in &report.safe_clean_items {
             writeln!(
                 out,
-                "{:<30} {:<11} {:>10}  {}",
-                truncate(&item.id, 30),
+                "{} {:<11} {:>10}  {}",
+                pad_display(&item.id, 30),
                 format!("{:?}", item.category),
                 format_bytes(item.size_bytes),
                 item.path.display()
@@ -339,8 +339,8 @@ fn write_hygiene_list_human(
             .join(", ");
         writeln!(
             out,
-            "{:<16} {:<7} {:>7}h  {:<12} {:>10}  {}",
-            truncate(&p.name, 16),
+            "{} {:<7} {:>7}h  {:<12} {:>10}  {}",
+            pad_display(&p.name, 16),
             p.enabled,
             p.interval_hours,
             p.dry_run_only,

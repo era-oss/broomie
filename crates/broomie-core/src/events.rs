@@ -87,7 +87,6 @@ pub struct RecoverySessionSummary {
 
 /// Commands dispatched by UI/CLI/MCP frontends to a [`CoreBackend`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum CoreCommand {
     DetectPlatform,
     ScanCleaners {
@@ -111,7 +110,7 @@ pub enum CoreCommand {
         credential: ElevationCredential,
     },
     RecordElevatedAudit {
-        item: CleanItem,
+        item: Box<CleanItem>,
         outcome: String,
         error: Option<String>,
     },
@@ -193,7 +192,7 @@ pub enum CoreCommand {
     },
     ScanOptimizations,
     ApplyOptimization {
-        recommendation: OptimizationRecommendation,
+        recommendation: Box<OptimizationRecommendation>,
         dry_run: bool,
         #[serde(skip)]
         credential: ElevationCredential,
@@ -325,9 +324,8 @@ pub enum CoreCommand {
 
 /// Asynchronous events emitted by a [`CoreBackend`] in response to [`CoreCommand`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum CoreEvent {
-    PlatformDetected(PlatformProfile),
+    PlatformDetected(Box<PlatformProfile>),
     ScanProgress {
         module_id: String,
         scanned_files: u64,
@@ -341,7 +339,7 @@ pub enum CoreEvent {
     },
     CleanCompleted(CleanSummary),
     ElevationAuthFailed(String),
-    ResourceTick(ResourceSnapshot),
+    ResourceTick(Box<ResourceSnapshot>),
     AgentTick(AgentTreeSnapshot),
     AgentsReaped(ReapReport),
     DiskTreeReady(DiskTreeNode),
@@ -383,8 +381,8 @@ pub enum CoreEvent {
     ProcessNetworkReady(Vec<ProcessSocketSummary>),
     OptimizationsReady(OptimizationReport),
     OptimizationApplied(OptimizationApplyResult),
-    SmartCareReady(SmartCareReport),
-    SmartCareApplied(SmartCareApplyResult),
+    SmartCareReady(Box<SmartCareReport>),
+    SmartCareApplied(Box<SmartCareApplyResult>),
     HygieneProfileCompleted {
         profile_name: String,
         summary: CleanSummary,
@@ -402,7 +400,7 @@ pub enum CoreEvent {
         total_bytes: u64,
         duration_ms: u64,
     },
-    UpdateCheckReady(UpdateCheckResult),
+    UpdateCheckReady(Box<UpdateCheckResult>),
     UpdateApplied(UpdateApplyResult),
     TouchIdStatusReady(TouchIdStatus),
     TouchIdUpdated {
@@ -423,7 +421,7 @@ pub enum CoreEvent {
         entries: Vec<SnapshotEntry>,
     },
     RecoveryDrivesReady(Vec<DriveEntry>),
-    DriveInspectionReady(DriveInspection),
+    DriveInspectionReady(Box<DriveInspection>),
     RecoverySourceHexReady {
         source_path: PathBuf,
         offset: u64,
@@ -440,11 +438,11 @@ pub enum CoreEvent {
     },
     RecoveryCandidateFound {
         session_id: String,
-        candidate: RecoveryCandidate,
+        candidate: Box<RecoveryCandidate>,
     },
     RecoveryScanCompleted {
         session_id: String,
-        summary: RecoveryScanSummary,
+        summary: Box<RecoveryScanSummary>,
         virtual_tree: Vec<VirtualTreeNode>,
     },
     DiskImageProgress(DiskImageProgress),
@@ -457,7 +455,7 @@ pub enum CoreEvent {
     RecoveryExportCompleted(RecoveryExportSummary),
     RecoverySessionsReady(Vec<RecoverySessionSummary>),
     RecoverySessionLoaded {
-        session: RecoverySessionSummary,
+        session: Box<RecoverySessionSummary>,
         candidates: Vec<RecoveryCandidate>,
         virtual_tree: Vec<VirtualTreeNode>,
     },
@@ -493,7 +491,7 @@ pub trait DaemonControl: Send + Sync {
     ) -> Result<(bool, String), BroomieError>;
 }
 
-/// UI-agnostic async execution contract implemented by [`crate::RealCoreBackend`] and [`crate::MockCoreBackend`].
+/// UI-agnostic async execution contract implemented by [`crate::RealCoreBackend`] and `MockCoreBackend`.
 #[async_trait]
 pub trait CoreBackend: Send + Sync {
     async fn execute(

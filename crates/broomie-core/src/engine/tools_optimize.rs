@@ -1,0 +1,1466 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use broomie_analyzer::{
+    AppRemnant, AppSource, ConfigReference, InstalledApp, OrphanedAppEntry, OutdatedReport,
+    StartupEntry, collect_outdated_packages, find_app_remnants, find_orphaned_app_data,
+    is_personal_user_data_remnant, list_installed_apps, list_startup_entries,
+    official_uninstaller_warning, scan_config_references, set_startup_enabled,
+};
+use broomie_cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+use broomie_platform::{
+    ElevationCredential, ElevationExecOutcome, ElevationPlan, ElevationRunner, OsKind,
+    PlatformProfile, PrivilegeLevel, ProcessInspector, StandardPaths,
+};
+use broomie_storage::{AuditRecord, StorageDb};
+use chrono::Utc;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::autostart::{AutoStartMode, autostart_status, set_autostart};
+use crate::config::DeletionMode;
+use crate::error::BroomieError;
+use crate::events::{CleanItemOutcome, CleanSummary, CoreEvent};
+use crate::optimizer::{
+    OptimizationAction, OptimizationApplyResult, OptimizationOutcome, OptimizationRecommendation,
+    OptimizationRegistry, OptimizationRisk, OptimizeContext, verify_sqlite_vacuum_safe_at_apply,
+};
+use crate::safety::{
+    DEFAULT_CLI_TIMEOUT, ELEVATION_TIMEOUT, ELEVATION_VALIDATE_TIMEOUT, SafetyGuard,
+    clean_item_from_remnant, run_bounded_cli_command,
+};
+use crate::slim::{
+    SlimExecutionOutcome, build_slim_execution_plan, execute_bundle_slim_with_runner,
+    scan_universal_apps,
+};
+use crate::touchid::{
+    TouchIdStatus, build_touchid_elevation_plan, inspect_touchid_status, render_sudo_local_with_tid,
+};
+use crate::update::{
+    UpdateApplyResult, UpdatePackage, apply_github_release_update_for_package,
+    check_github_release_cached, check_github_release_for_package,
+};
+
+use super::RealCoreBackend;
+
+impl RealCoreBackend {
+    pub(super) async fn cmd_list_startup(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        let entries =
+            tokio::task::spawn_blocking(move || -> Result<Vec<StartupEntry>, BroomieError> {
+                Ok(list_startup_entries(&profile, &paths)?)
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("list startup join error: {e}")))??;
+        Self::emit(&events, CoreEvent::StartupListReady(entries)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_set_startup_enabled(
+        &self,
+        entry: StartupEntry,
+        enabled: bool,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        let entry_id = entry.id.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), BroomieError> {
+            set_startup_enabled(&entry, enabled)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("set startup join error: {e}")))??;
+        Self::emit(
+            &events,
+            CoreEvent::StartupUpdated {
+                id: entry_id,
+                enabled,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_get_autostart_status(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        let status = tokio::task::spawn_blocking(move || autostart_status(&profile, &paths))
+            .await
+            .map_err(|e| BroomieError::Other(format!("get autostart status join error: {e}")))??;
+        Self::emit(&events, CoreEvent::AutoStartStatusReady(status)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_set_autostart(
+        &self,
+        enabled: bool,
+        mode: AutoStartMode,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        let status = tokio::task::spawn_blocking(move || {
+            let current_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("broomie"));
+            set_autostart(&profile, &paths, &current_exe, enabled, mode)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("set autostart join error: {e}")))??;
+
+        {
+            let _save_guard = self.config_save_lock.lock().await;
+            let mut cfg = self.read_config();
+            if cfg.start_with_system != status.enabled {
+                cfg.start_with_system = status.enabled;
+                self.write_config(cfg.clone());
+                let paths = self.paths.clone();
+                let save_res = tokio::task::spawn_blocking(move || cfg.save(&paths))
+                    .await
+                    .map_err(|e| BroomieError::Other(format!("save config join error: {e}")))
+                    .and_then(|res| res);
+                if let Err(err) = save_res {
+                    tracing::warn!(
+                        %err,
+                        "failed to persist start_with_system config after autostart update"
+                    );
+                }
+            }
+        }
+
+        Self::emit(&events, CoreEvent::AutoStartStatusReady(status)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_list_installed_apps(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        let apps =
+            tokio::task::spawn_blocking(move || -> Result<Vec<InstalledApp>, BroomieError> {
+                Ok(list_installed_apps(&profile, &paths)?)
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("list apps join error: {e}")))??;
+        Self::emit(
+            &events,
+            CoreEvent::UninstallerReady {
+                apps,
+                remnants: Vec::new(),
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_find_app_remnants(
+        &self,
+        app_filter: Option<String>,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        let (apps, remnants) = tokio::task::spawn_blocking(
+            move || -> Result<(Vec<InstalledApp>, Vec<AppRemnant>), BroomieError> {
+                let apps = list_installed_apps(&profile, &paths)?;
+                let remnants = find_app_remnants(&paths, &apps, app_filter.as_deref())?;
+                Ok((apps, remnants))
+            },
+        )
+        .await
+        .map_err(|e| BroomieError::Other(format!("find remnants join error: {e}")))??;
+        Self::emit(&events, CoreEvent::UninstallerReady { apps, remnants }).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_uninstall_app(
+        &self,
+        app_identifier: String,
+        remnants_only: bool,
+        mode: DeletionMode,
+        keep_data: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        let guard = self.guard.clone();
+        let inspector = self.inspector.clone();
+        let storage = self.storage.clone();
+        let cancel_bg = cancel.clone();
+        let events_bg = events.clone();
+        let app_id_for_task = app_identifier.clone();
+
+        let (summary, refs, official_warning) = tokio::task::spawn_blocking(
+            move || -> Result<(CleanSummary, Vec<ConfigReference>, Option<String>), BroomieError> {
+                let apps = list_installed_apps(&profile, &paths)?;
+                let matched_app = apps.iter().find(|a| {
+                    a.identifier.eq_ignore_ascii_case(&app_id_for_task)
+                        || a.name.eq_ignore_ascii_case(&app_id_for_task)
+                });
+                let official_warning = matched_app
+                    .and_then(|app| official_uninstaller_warning(&app.name, Some(&app.identifier)))
+                    .or_else(|| {
+                        official_uninstaller_warning(&app_id_for_task, Some(&app_id_for_task))
+                    })
+                    .map(str::to_string);
+
+                let mut tokens = vec![app_id_for_task.clone()];
+                if let Some(app) = matched_app {
+                    if !tokens.iter().any(|t| t.eq_ignore_ascii_case(&app.name)) {
+                        tokens.push(app.name.clone());
+                    }
+                    if !tokens
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&app.identifier))
+                    {
+                        tokens.push(app.identifier.clone());
+                    }
+                    if let Some(stem) = app
+                        .install_path
+                        .as_ref()
+                        .and_then(|p| p.file_stem())
+                        .and_then(|s| s.to_str())
+                        && !tokens.iter().any(|t| t.eq_ignore_ascii_case(stem))
+                    {
+                        tokens.push(stem.to_string());
+                    }
+                }
+
+                if let Some(ref warning) = official_warning
+                    && !remnants_only
+                    && mode != DeletionMode::DryRun
+                {
+                    let target_path = matched_app
+                        .and_then(|a| a.install_path.clone())
+                        .unwrap_or_else(|| PathBuf::from(&app_id_for_task));
+                    let session_id = format!("uninstall-refused-{}", Utc::now().timestamp_millis());
+                    if let Some(db) = storage.as_deref() {
+                        let record = AuditRecord {
+                            id: None,
+                            session_id: session_id.clone(),
+                            timestamp: Utc::now(),
+                            cleaner_id: "uninstaller.app".to_string(),
+                            path: target_path.to_string_lossy().into_owned(),
+                            size_bytes: 0,
+                            deletion_mode: format!("{mode:?}"),
+                            risk_level: "Caution".to_string(),
+                            outcome: "Skipped".to_string(),
+                            error_msg: Some(warning.clone()),
+                        };
+                        db.record_audit(&record)?;
+                    }
+                    let summary = CleanSummary {
+                        session_id,
+                        mode,
+                        freed_bytes: 0,
+                        succeeded_count: 0,
+                        failed_count: 0,
+                        skipped_count: 1,
+                        outcomes: vec![CleanItemOutcome {
+                            item_id: format!("app.official_uninstaller:{app_id_for_task}"),
+                            path: target_path,
+                            size_bytes: 0,
+                            outcome: "Skipped".to_string(),
+                            error: Some(warning.clone()),
+                        }],
+                    };
+                    let refs = scan_config_references(&paths.home, &tokens);
+                    return Ok((summary, refs, official_warning));
+                }
+
+                let remnants = find_app_remnants(&paths, &apps, Some(app_id_for_task.as_str()))?;
+                let filtered_remnants: Vec<AppRemnant> = if keep_data {
+                    remnants
+                        .into_iter()
+                        .filter(|r| !is_personal_user_data_remnant(&r.path, r.kind))
+                        .collect()
+                } else {
+                    remnants
+                };
+
+                let mut items: Vec<CleanItem> = filtered_remnants
+                    .iter()
+                    .map(clean_item_from_remnant)
+                    .collect();
+
+                if !remnants_only
+                    && let Some(app) = matched_app
+                    && let Some(app_item) = build_app_uninstall_item(app, &profile, &paths)
+                {
+                    items.push(app_item);
+                }
+
+                let summary = guard.execute_clean_with_progress(
+                    &items,
+                    mode,
+                    false,
+                    inspector.as_ref(),
+                    storage.as_deref(),
+                    &cancel_bg,
+                    Some(&|completed, total, freed_bytes| {
+                        if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
+                            completed,
+                            total,
+                            freed_bytes,
+                        }) {
+                            tracing::trace!(%err, "clean progress event dropped");
+                        }
+                    }),
+                )?;
+                let refs = scan_config_references(&paths.home, &tokens);
+                Ok((summary, refs, official_warning))
+            },
+        )
+        .await
+        .map_err(|e| BroomieError::Other(format!("uninstall task join error: {e}")))??;
+
+        Self::emit(&events, CoreEvent::CleanCompleted(summary)).await;
+        Self::emit(
+            &events,
+            CoreEvent::UninstallConfigRefsReady {
+                app_identifier,
+                refs,
+                official_warning,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_scan_orphaned_app_data(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        let entries =
+            tokio::task::spawn_blocking(move || -> Result<Vec<OrphanedAppEntry>, BroomieError> {
+                let apps = list_installed_apps(&profile, &paths)?;
+                Ok(find_orphaned_app_data(&profile, &paths, &apps))
+            })
+            .await
+            .map_err(|e| {
+                BroomieError::Other(format!("scan orphaned app data join error: {e}"))
+            })??;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::OrphanedAppDataReady(entries)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_scan_outdated_packages(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let profile = self.profile.clone();
+        let cancel_bg = cancel.clone();
+        let report: OutdatedReport =
+            tokio::task::spawn_blocking(move || collect_outdated_packages(&profile, &cancel_bg))
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("scan outdated packages join error: {e}"))
+                })?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::OutdatedPackagesReady(report)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_scan_optimizations(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            let ctx = OptimizeContext {
+                profile: &profile,
+                paths: &paths,
+            };
+            OptimizationRegistry::with_builtins().scan(&ctx)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("optimization scan join error: {e}")))?;
+        Self::emit(&events, CoreEvent::OptimizationsReady(report)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_apply_optimization(
+        &self,
+        recommendation: OptimizationRecommendation,
+        dry_run: bool,
+        credential: ElevationCredential,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+
+        if matches!(recommendation.action, OptimizationAction::Advisory { .. }) {
+            let result = OptimizationApplyResult {
+                id: recommendation.id,
+                title: recommendation.title,
+                outcome: OptimizationOutcome::Attention,
+                detail: "Advisory optimization requires manual steps; not executed automatically."
+                    .to_string(),
+                dry_run,
+            };
+            Self::emit(&events, CoreEvent::OptimizationApplied(result)).await;
+            return Ok(());
+        }
+
+        let profile = self.profile.clone();
+        let storage = self.storage.clone();
+        let elevation_runner = self.elevation_runner.clone();
+        let inspector = self.inspector.clone();
+        let guard = self.guard.clone();
+        let cancel_bg = cancel.clone();
+
+        let res = tokio::task::spawn_blocking(
+            move || -> Result<OptimizationApplyResult, BroomieError> {
+                execute_optimization_command(
+                    &recommendation,
+                    dry_run,
+                    &credential,
+                    profile.privilege,
+                    elevation_runner.as_ref(),
+                    inspector.as_ref(),
+                    &guard,
+                    storage.as_deref(),
+                    &cancel_bg,
+                )
+            },
+        )
+        .await
+        .map_err(|e| BroomieError::Other(format!("apply optimization join error: {e}")))?;
+
+        match res {
+            Ok(result) => {
+                Self::emit(&events, CoreEvent::OptimizationApplied(result)).await;
+                Ok(())
+            }
+            Err(BroomieError::ElevationAuthFailed(msg)) => {
+                Self::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone())).await;
+                Err(BroomieError::ElevationAuthFailed(msg))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) async fn cmd_check_update(
+        &self,
+        repo: String,
+        target_package: UpdatePackage,
+        force: bool,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let paths = self.paths.clone();
+        let profile = self.profile.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            check_github_release_cached(
+                &paths,
+                &repo,
+                env!("CARGO_PKG_VERSION"),
+                &profile,
+                target_package,
+                force,
+            )
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("update check join error: {e}")))??;
+        Self::emit(&events, CoreEvent::UpdateCheckReady(Box::new(result))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_apply_update(
+        &self,
+        repo: String,
+        target_package: UpdatePackage,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        let profile = self.profile.clone();
+        let result =
+            tokio::task::spawn_blocking(move || -> Result<UpdateApplyResult, BroomieError> {
+                let check = check_github_release_for_package(
+                    &repo,
+                    env!("CARGO_PKG_VERSION"),
+                    &profile,
+                    target_package,
+                )?;
+                let target_exe = resolve_target_binary_for_package(target_package)?;
+                apply_github_release_update_for_package(&check, &target_exe, target_package)
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("update apply join error: {e}")))??;
+        Self::emit(&events, CoreEvent::UpdateApplied(result)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_get_touchid_status(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let profile = self.profile.clone();
+        let status = tokio::task::spawn_blocking(move || inspect_touchid_status(&profile))
+            .await
+            .map_err(|e| BroomieError::Other(format!("touchid status join error: {e}")))?;
+        Self::emit(&events, CoreEvent::TouchIdStatusReady(status)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_set_touchid(
+        &self,
+        enabled: bool,
+        dry_run: bool,
+        credential: ElevationCredential,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only && !dry_run {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        let profile = self.profile.clone();
+        let elevation_runner = self.elevation_runner.clone();
+        let storage = self.storage.clone();
+        let cancel_bg = cancel.clone();
+
+        let res = tokio::task::spawn_blocking(
+            move || -> Result<(TouchIdStatus, String), BroomieError> {
+                if !matches!(profile.os, OsKind::MacOs { .. }) {
+                    let status = inspect_touchid_status(&profile);
+                    return Ok((
+                        status,
+                        "Touch ID for sudo is only supported on macOS.".to_string(),
+                    ));
+                }
+
+                let sudo_local = Path::new("/etc/pam.d/sudo_local");
+                let existing = std::fs::read_to_string(sudo_local).ok();
+                let rendered = render_sudo_local_with_tid(existing.as_deref(), enabled);
+                let plan = build_touchid_elevation_plan(&profile, enabled, &rendered).ok_or_else(
+                    || BroomieError::Other("unable to build Touch ID elevation plan".to_string()),
+                )?;
+
+                if dry_run {
+                    let status = inspect_touchid_status(&profile);
+                    let action = if enabled { "enable" } else { "disable" };
+                    return Ok((
+                        status,
+                        format!(
+                            "Dry-run: would {action} Touch ID in /etc/pam.d/sudo_local via `{}`",
+                            plan.display_command()
+                        ),
+                    ));
+                }
+
+                let outcome = if profile.privilege == PrivilegeLevel::User {
+                    elevation_runner.execute(&plan, &credential, ELEVATION_TIMEOUT, &|| {
+                        cancel_bg.is_cancelled()
+                    })
+                } else {
+                    elevation_runner.execute(
+                        &plan,
+                        &ElevationCredential::NativePrompt,
+                        ELEVATION_TIMEOUT,
+                        &|| cancel_bg.is_cancelled(),
+                    )
+                };
+
+                match outcome {
+                    ElevationExecOutcome::Succeeded => {
+                        let status = inspect_touchid_status(&profile);
+                        let action = if enabled { "Enabled" } else { "Disabled" };
+                        if let Some(db) = storage.as_deref() {
+                            let record = AuditRecord {
+                                id: None,
+                                session_id: format!("touchid-{}", Utc::now().timestamp_millis()),
+                                timestamp: Utc::now(),
+                                cleaner_id: "system.touchid".to_string(),
+                                path: "/etc/pam.d/sudo_local".to_string(),
+                                size_bytes: 0,
+                                deletion_mode: "Elevated".to_string(),
+                                risk_level: "Moderate".to_string(),
+                                outcome: "Applied".to_string(),
+                                error_msg: None,
+                            };
+                            if let Err(err) = db.record_audit(&record) {
+                                tracing::debug!(%err, "failed to record touchid audit");
+                            }
+                        }
+                        Ok((
+                            status,
+                            format!("{action} Touch ID for sudo in /etc/pam.d/sudo_local"),
+                        ))
+                    }
+                    ElevationExecOutcome::AuthFailed(msg) => {
+                        Err(BroomieError::ElevationAuthFailed(msg))
+                    }
+                    ElevationExecOutcome::Failed(msg) => Err(BroomieError::Other(format!(
+                        "failed to update Touch ID for sudo: {msg}"
+                    ))),
+                }
+            },
+        )
+        .await
+        .map_err(|e| BroomieError::Other(format!("set touchid join error: {e}")))?;
+
+        match res {
+            Ok((status, detail)) => {
+                Self::emit(
+                    &events,
+                    CoreEvent::TouchIdUpdated {
+                        status,
+                        dry_run,
+                        detail,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            Err(BroomieError::ElevationAuthFailed(msg)) => {
+                Self::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone())).await;
+                Err(BroomieError::ElevationAuthFailed(msg))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) async fn cmd_scan_universal_apps(
+        &self,
+        root: Option<PathBuf>,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        let candidates = tokio::task::spawn_blocking(move || {
+            let (search_roots, single_bundle) = match root {
+                Some(p) if p.extension().and_then(|e| e.to_str()) == Some("app") => {
+                    let parent = p
+                        .parent()
+                        .filter(|par| !par.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf();
+                    (vec![parent], Some(p))
+                }
+                Some(p) => (vec![p], None),
+                None => (
+                    vec![
+                        PathBuf::from("/Applications"),
+                        paths.home.join("Applications"),
+                    ],
+                    None,
+                ),
+            };
+            let mut found = scan_universal_apps(&search_roots, &profile);
+            if let Some(target_bundle) = single_bundle {
+                let canon_target = std::fs::canonicalize(&target_bundle).ok();
+                found.retain(|c| {
+                    c.bundle_path == target_bundle
+                        || canon_target.as_ref().is_some_and(|ct| {
+                            std::fs::canonicalize(&c.bundle_path).ok().as_ref() == Some(ct)
+                        })
+                });
+            }
+            found
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("scan universal apps join error: {e}")))?;
+        Self::emit(&events, CoreEvent::SlimCandidatesReady(candidates)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_slim_universal_apps(
+        &self,
+        bundle_paths: Vec<PathBuf>,
+        dry_run: bool,
+        credential: ElevationCredential,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only && !dry_run {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        let profile = self.profile.clone();
+        let std_paths = self.paths.clone();
+        let elevation_runner = self.elevation_runner.clone();
+        let cancel_bg = cancel.clone();
+
+        let res = tokio::task::spawn_blocking(
+            move || -> Result<Vec<SlimExecutionOutcome>, BroomieError> {
+                let is_macos_arm64 = matches!(profile.os, OsKind::MacOs { .. })
+                    && matches!(
+                        profile.arch.to_ascii_lowercase().as_str(),
+                        "aarch64" | "arm64"
+                    );
+                if !is_macos_arm64 {
+                    return Err(BroomieError::Other(
+                        "Universal binary slimming is only supported on Apple Silicon (macOS arm64)"
+                            .to_string(),
+                    ));
+                }
+
+                let mut outcomes = Vec::with_capacity(bundle_paths.len());
+                for bundle_path in bundle_paths {
+                    let parent = bundle_path
+                        .parent()
+                        .filter(|par| !par.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf();
+                    let canon_target = std::fs::canonicalize(&bundle_path).ok();
+                    let found = scan_universal_apps(&[parent], &profile);
+                    let Some(candidate) = found.into_iter().find(|c| {
+                        c.bundle_path == bundle_path
+                            || canon_target.as_ref().is_some_and(|ct| {
+                                std::fs::canonicalize(&c.bundle_path).ok().as_ref() == Some(ct)
+                            })
+                    }) else {
+                        outcomes.push(SlimExecutionOutcome {
+                            backup_path: PathBuf::from(format!(
+                                "{}.broomie-backup",
+                                bundle_path.display()
+                            )),
+                            bundle_path,
+                            binaries_slimmed: 0,
+                            rolled_back: false,
+                            backup_trashed: false,
+                            error: Some("universal app bundle candidate not found".to_string()),
+                        });
+                        continue;
+                    };
+
+                    if let Some(reason) = candidate.skipped_reason {
+                        outcomes.push(SlimExecutionOutcome {
+                            backup_path: PathBuf::from(format!(
+                                "{}.broomie-backup",
+                                candidate.bundle_path.display()
+                            )),
+                            bundle_path: candidate.bundle_path,
+                            binaries_slimmed: 0,
+                            rolled_back: false,
+                            backup_trashed: false,
+                            error: Some(reason),
+                        });
+                        continue;
+                    }
+
+                    let owner_is_current =
+                        is_bundle_owned_by_current_user(&candidate.bundle_path, &std_paths);
+                    let plan = build_slim_execution_plan(&candidate, &profile, owner_is_current);
+
+                    if dry_run {
+                        outcomes.push(SlimExecutionOutcome {
+                            bundle_path: plan.bundle_path,
+                            backup_path: plan.backup_path,
+                            binaries_slimmed: 0,
+                            rolled_back: false,
+                            backup_trashed: false,
+                            error: None,
+                        });
+                        continue;
+                    }
+
+                    if plan.requires_elevation {
+                        let Some(ref elev_plan) = plan.elevation_plan else {
+                            outcomes.push(SlimExecutionOutcome {
+                                bundle_path: plan.bundle_path,
+                                backup_path: plan.backup_path,
+                                binaries_slimmed: 0,
+                                rolled_back: false,
+                                backup_trashed: false,
+                                error: Some(
+                                    "root-owned bundle requires elevation, but no ElevationPlan could be built"
+                                        .to_string(),
+                                ),
+                            });
+                            continue;
+                        };
+                        match elevation_runner.execute(
+                            elev_plan,
+                            &credential,
+                            Duration::from_secs(120),
+                            &|| cancel_bg.is_cancelled(),
+                        ) {
+                            ElevationExecOutcome::Succeeded => {
+                                outcomes.push(SlimExecutionOutcome {
+                                    bundle_path: plan.bundle_path,
+                                    backup_path: plan.backup_path,
+                                    binaries_slimmed: plan.lipo_steps.len(),
+                                    rolled_back: false,
+                                    backup_trashed: false,
+                                    error: None,
+                                });
+                            }
+                            ElevationExecOutcome::AuthFailed(msg) => {
+                                return Err(BroomieError::ElevationAuthFailed(msg));
+                            }
+                            ElevationExecOutcome::Failed(msg) => {
+                                outcomes.push(SlimExecutionOutcome {
+                                    bundle_path: plan.bundle_path,
+                                    backup_path: plan.backup_path,
+                                    binaries_slimmed: 0,
+                                    rolled_back: false,
+                                    backup_trashed: false,
+                                    error: Some(msg),
+                                });
+                            }
+                        }
+                    } else {
+                        let outcome = execute_bundle_slim_with_runner(&plan, |prog, args| {
+                            match std::process::Command::new(prog).args(args).output() {
+                                Ok(out) if out.status.success() => Ok(()),
+                                Ok(out) => {
+                                    let stderr =
+                                        String::from_utf8_lossy(&out.stderr).trim().to_string();
+                                    if stderr.is_empty() {
+                                        Err(format!("{prog} exited with status {}", out.status))
+                                    } else {
+                                        Err(stderr)
+                                    }
+                                }
+                                Err(err) => Err(format!("failed to execute {prog}: {err}")),
+                            }
+                        });
+                        outcomes.push(outcome);
+                    }
+                }
+
+                Ok(outcomes)
+            },
+        )
+        .await
+        .map_err(|e| BroomieError::Other(format!("slim apps join error: {e}")))?;
+
+        match res {
+            Ok(outcomes) => {
+                Self::emit(&events, CoreEvent::SlimApplied(outcomes)).await;
+                Ok(())
+            }
+            Err(BroomieError::ElevationAuthFailed(msg)) => {
+                Self::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone())).await;
+                Err(BroomieError::ElevationAuthFailed(msg))
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn resolve_target_binary_for_package(package: UpdatePackage) -> Result<PathBuf, BroomieError> {
+    let bin_name = package.binary_name();
+    let expected_exe_name = if cfg!(windows) {
+        format!("{bin_name}.exe")
+    } else {
+        bin_name.to_string()
+    };
+    let current = crate::daemon::startup_exe();
+    if current
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case(bin_name))
+    {
+        return Ok(current);
+    }
+    if let Some(parent) = current.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let sibling = parent.join(&expected_exe_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(&expected_exe_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(BroomieError::NotFound(format!(
+        "could not locate `{expected_exe_name}` executable for self-update"
+    )))
+}
+
+fn is_bundle_owned_by_current_user(bundle_path: &Path, _paths: &StandardPaths) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = std::fs::metadata(bundle_path) else {
+            return !bundle_path.starts_with("/Applications");
+        };
+        meta.uid() == nix::unistd::geteuid().as_raw()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = bundle_path;
+        true
+    }
+}
+
+fn is_brew_cask(identifier: &str, install_path: Option<&Path>) -> bool {
+    if let Some(path) = install_path {
+        let raw = path.to_string_lossy();
+        if raw.contains("Caskroom") || path.extension().is_some_and(|e| e == "app") {
+            return true;
+        }
+    }
+    if Path::new("/opt/homebrew/Caskroom")
+        .join(identifier)
+        .is_dir()
+        || Path::new("/usr/local/Caskroom").join(identifier).is_dir()
+    {
+        return true;
+    }
+    std::process::Command::new("brew")
+        .args(["list", "--cask", identifier])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn build_app_uninstall_item(
+    app: &InstalledApp,
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+) -> Option<CleanItem> {
+    let needs_elev = profile.privilege == PrivilegeLevel::User;
+    match app.source {
+        AppSource::MacAppBundle => {
+            let install_path = app.install_path.as_ref()?;
+            Some(CleanItem {
+                id: format!("app.bundle:{}", app.identifier),
+                cleaner_id: "uninstaller.app".to_string(),
+                label: format!("Uninstall Application: {}", app.name),
+                path: install_path.clone(),
+                allowed_root: install_path.parent().map(Path::to_path_buf),
+                size_bytes: app.estimated_size_bytes.unwrap_or(0),
+                file_count: 1,
+                category: CleanerCategory::Remnant,
+                risk: RiskLevel::Caution,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: Some("Removes macOS .app bundle".to_string()),
+            })
+        }
+        AppSource::Other => {
+            let install_path = app.install_path.as_ref()?;
+            if !install_path.starts_with(&paths.home) {
+                return None;
+            }
+            Some(CleanItem {
+                id: format!("app.desktop:{}", app.identifier),
+                cleaner_id: "uninstaller.app".to_string(),
+                label: format!("Remove Desktop Entry: {}", app.name),
+                path: install_path.clone(),
+                allowed_root: install_path.parent().map(Path::to_path_buf),
+                size_bytes: app.estimated_size_bytes.unwrap_or(0),
+                file_count: 1,
+                category: CleanerCategory::Remnant,
+                risk: RiskLevel::Moderate,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            })
+        }
+        AppSource::Flatpak => Some(CleanItem {
+            id: format!("app.flatpak:{}", app.identifier),
+            cleaner_id: "uninstaller.app".to_string(),
+            label: format!("Flatpak Uninstall: {}", app.name),
+            path: paths.home.join(".local/share/flatpak"),
+            allowed_root: None,
+            size_bytes: app.estimated_size_bytes.unwrap_or(0),
+            file_count: 1,
+            category: CleanerCategory::Remnant,
+            risk: RiskLevel::Caution,
+            method: CleanMethod::CliCommand {
+                program: "flatpak".to_string(),
+                args: vec![
+                    "uninstall".to_string(),
+                    "-y".to_string(),
+                    app.identifier.clone(),
+                ],
+            },
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: Some(format!("Runs flatpak uninstall -y {}", app.identifier)),
+        }),
+        AppSource::Brew => {
+            let is_cask = matches!(profile.os, OsKind::MacOs { .. })
+                && is_brew_cask(&app.identifier, app.install_path.as_deref());
+            let args = if is_cask {
+                vec![
+                    "uninstall".to_string(),
+                    "--cask".to_string(),
+                    app.identifier.clone(),
+                ]
+            } else {
+                vec!["uninstall".to_string(), app.identifier.clone()]
+            };
+            let note = if is_cask {
+                format!("Runs brew uninstall --cask {}", app.identifier)
+            } else {
+                format!("Runs brew uninstall {}", app.identifier)
+            };
+            Some(CleanItem {
+                id: format!("app.brew:{}", app.identifier),
+                cleaner_id: "uninstaller.app".to_string(),
+                label: format!("Homebrew Uninstall: {}", app.name),
+                path: paths.home.join("Library/Caches/Homebrew"),
+                allowed_root: None,
+                size_bytes: app.estimated_size_bytes.unwrap_or(0),
+                file_count: 1,
+                category: CleanerCategory::Remnant,
+                risk: RiskLevel::Caution,
+                method: CleanMethod::CliCommand {
+                    program: "brew".to_string(),
+                    args,
+                },
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: Some(note),
+            })
+        }
+        AppSource::Pacman => {
+            let elevation = if needs_elev {
+                ElevationPlan::for_command(
+                    profile,
+                    "pacman",
+                    &["-Rs", "--noconfirm", &app.identifier],
+                    format!("Uninstall package {}", app.identifier),
+                )
+            } else {
+                None
+            };
+            Some(CleanItem {
+                id: format!("app.pacman:{}", app.identifier),
+                cleaner_id: "uninstaller.app".to_string(),
+                label: format!("Pacman Uninstall: {}", app.name),
+                path: PathBuf::from("/var/lib/pacman"),
+                allowed_root: None,
+                size_bytes: app.estimated_size_bytes.unwrap_or(0),
+                file_count: 1,
+                category: CleanerCategory::Remnant,
+                risk: RiskLevel::Caution,
+                method: CleanMethod::CliCommand {
+                    program: "pacman".to_string(),
+                    args: vec![
+                        "-Rs".to_string(),
+                        "--noconfirm".to_string(),
+                        app.identifier.clone(),
+                    ],
+                },
+                selected_by_default: false,
+                requires_elevation: elevation,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: Some(format!("Runs pacman -Rs --noconfirm {}", app.identifier)),
+            })
+        }
+        AppSource::Apt => {
+            let elevation = if needs_elev {
+                ElevationPlan::for_command(
+                    profile,
+                    "apt-get",
+                    &["remove", "-y", &app.identifier],
+                    format!("Uninstall package {}", app.identifier),
+                )
+            } else {
+                None
+            };
+            Some(CleanItem {
+                id: format!("app.apt:{}", app.identifier),
+                cleaner_id: "uninstaller.app".to_string(),
+                label: format!("APT Uninstall: {}", app.name),
+                path: PathBuf::from("/var/lib/dpkg"),
+                allowed_root: None,
+                size_bytes: app.estimated_size_bytes.unwrap_or(0),
+                file_count: 1,
+                category: CleanerCategory::Remnant,
+                risk: RiskLevel::Caution,
+                method: CleanMethod::CliCommand {
+                    program: "apt-get".to_string(),
+                    args: vec![
+                        "remove".to_string(),
+                        "-y".to_string(),
+                        app.identifier.clone(),
+                    ],
+                },
+                selected_by_default: false,
+                requires_elevation: elevation,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: Some(format!("Runs apt-get remove -y {}", app.identifier)),
+            })
+        }
+        AppSource::Dnf => {
+            let elevation = if needs_elev {
+                ElevationPlan::for_command(
+                    profile,
+                    "dnf",
+                    &["remove", "-y", &app.identifier],
+                    format!("Uninstall package {}", app.identifier),
+                )
+            } else {
+                None
+            };
+            Some(CleanItem {
+                id: format!("app.dnf:{}", app.identifier),
+                cleaner_id: "uninstaller.app".to_string(),
+                label: format!("DNF Uninstall: {}", app.name),
+                path: PathBuf::from("/var/lib/dnf"),
+                allowed_root: None,
+                size_bytes: app.estimated_size_bytes.unwrap_or(0),
+                file_count: 1,
+                category: CleanerCategory::Remnant,
+                risk: RiskLevel::Caution,
+                method: CleanMethod::CliCommand {
+                    program: "dnf".to_string(),
+                    args: vec![
+                        "remove".to_string(),
+                        "-y".to_string(),
+                        app.identifier.clone(),
+                    ],
+                },
+                selected_by_default: false,
+                requires_elevation: elevation,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: Some(format!("Runs dnf remove -y {}", app.identifier)),
+            })
+        }
+        AppSource::WindowsUninstall => None,
+    }
+}
+
+pub(super) fn optimization_risk_str(risk: OptimizationRisk) -> &'static str {
+    match risk {
+        OptimizationRisk::Safe => "Safe",
+        OptimizationRisk::Moderate => "Moderate",
+        OptimizationRisk::Caution => "Caution",
+    }
+}
+
+pub(super) fn format_optimization_command(program: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        program.to_string()
+    } else {
+        format!("{program} {}", args.join(" "))
+    }
+}
+
+fn record_real_optimization_audit(
+    storage: Option<&StorageDb>,
+    rule_id: &str,
+    command_display: &str,
+    risk: OptimizationRisk,
+    outcome: &str,
+    error_msg: Option<String>,
+) -> Result<(), BroomieError> {
+    let Some(db) = storage else {
+        return Ok(());
+    };
+    let record = AuditRecord {
+        id: None,
+        session_id: format!("opt-{}", Utc::now().timestamp_millis()),
+        timestamp: Utc::now(),
+        cleaner_id: rule_id.to_string(),
+        path: command_display.to_string(),
+        size_bytes: 0,
+        deletion_mode: "Optimize".to_string(),
+        risk_level: optimization_risk_str(risk).to_string(),
+        outcome: outcome.to_string(),
+        error_msg,
+    };
+    db.record_audit(&record)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_optimization_command(
+    recommendation: &OptimizationRecommendation,
+    dry_run: bool,
+    credential: &ElevationCredential,
+    privilege: PrivilegeLevel,
+    elevation_runner: &dyn ElevationRunner,
+    inspector: &dyn ProcessInspector,
+    guard: &SafetyGuard,
+    storage: Option<&StorageDb>,
+    cancel: &CancellationToken,
+) -> Result<OptimizationApplyResult, BroomieError> {
+    if cancel.is_cancelled() {
+        return Err(BroomieError::Cancelled);
+    }
+
+    let OptimizationAction::Command {
+        program,
+        args,
+        requires_elevation,
+    } = &recommendation.action
+    else {
+        return Ok(OptimizationApplyResult {
+            id: recommendation.id.clone(),
+            title: recommendation.title.clone(),
+            outcome: OptimizationOutcome::Attention,
+            detail: "Advisory optimization requires manual steps; not executed automatically."
+                .to_string(),
+            dry_run,
+        });
+    };
+
+    let cmd_display = format_optimization_command(program, args);
+
+    if dry_run {
+        record_real_optimization_audit(
+            storage,
+            &recommendation.id,
+            &cmd_display,
+            recommendation.risk,
+            "DryRun",
+            None,
+        )?;
+        return Ok(OptimizationApplyResult {
+            id: recommendation.id.clone(),
+            title: recommendation.title.clone(),
+            outcome: OptimizationOutcome::DryRun,
+            detail: format!("Dry-run: would execute `{cmd_display}`"),
+            dry_run: true,
+        });
+    }
+
+    if program.is_empty() || program.contains('\0') || args.iter().any(|a| a.contains('\0')) {
+        let msg = "invalid optimization command or NUL byte in argument".to_string();
+        record_real_optimization_audit(
+            storage,
+            &recommendation.id,
+            &cmd_display,
+            recommendation.risk,
+            "Failed",
+            Some(msg.clone()),
+        )?;
+        return Ok(OptimizationApplyResult {
+            id: recommendation.id.clone(),
+            title: recommendation.title.clone(),
+            outcome: OptimizationOutcome::Failed,
+            detail: msg,
+            dry_run: false,
+        });
+    }
+
+    if (recommendation.id == "opt.macos.sqlite_vacuum"
+        || recommendation.id.starts_with("opt.macos.sqlite_vacuum:"))
+        && program == "sqlite3"
+        && let Some(db_arg) = args.first()
+        && let Err(reason) = verify_sqlite_vacuum_safe_at_apply(Path::new(db_arg), inspector, guard)
+    {
+        record_real_optimization_audit(
+            storage,
+            &recommendation.id,
+            &cmd_display,
+            recommendation.risk,
+            "Skipped",
+            Some(reason.clone()),
+        )?;
+        return Ok(OptimizationApplyResult {
+            id: recommendation.id.clone(),
+            title: recommendation.title.clone(),
+            outcome: OptimizationOutcome::Skipped,
+            detail: reason,
+            dry_run: false,
+        });
+    }
+
+    if let Some(plan) = requires_elevation
+        && privilege == PrivilegeLevel::User
+    {
+        if let ElevationCredential::Password(pwd) = credential {
+            if pwd.expose().contains(['\0', '\n', '\r']) {
+                let msg = "password cannot contain NUL or newline characters".to_string();
+                record_real_optimization_audit(
+                    storage,
+                    &recommendation.id,
+                    &cmd_display,
+                    recommendation.risk,
+                    "Failed",
+                    Some(msg.clone()),
+                )?;
+                return Err(BroomieError::ElevationAuthFailed(msg));
+            }
+            let skip_validate = pwd.is_empty() && elevation_runner.has_cached_or_nopasswd_sudo();
+            if !skip_validate {
+                let is_cancelled = || cancel.is_cancelled();
+                match elevation_runner.validate_password(
+                    pwd,
+                    ELEVATION_VALIDATE_TIMEOUT,
+                    &is_cancelled,
+                ) {
+                    ElevationExecOutcome::Succeeded => {}
+                    ElevationExecOutcome::AuthFailed(msg) => {
+                        record_real_optimization_audit(
+                            storage,
+                            &recommendation.id,
+                            &cmd_display,
+                            recommendation.risk,
+                            "Failed",
+                            Some(msg.clone()),
+                        )?;
+                        return Err(BroomieError::ElevationAuthFailed(msg));
+                    }
+                    ElevationExecOutcome::Failed(msg) => {
+                        if cancel.is_cancelled() {
+                            return Err(BroomieError::Cancelled);
+                        }
+                        record_real_optimization_audit(
+                            storage,
+                            &recommendation.id,
+                            &cmd_display,
+                            recommendation.risk,
+                            "Failed",
+                            Some(msg.clone()),
+                        )?;
+                        return Err(BroomieError::Other(msg));
+                    }
+                }
+            }
+        }
+
+        let is_cancelled = || cancel.is_cancelled();
+        return match elevation_runner.execute(plan, credential, ELEVATION_TIMEOUT, &is_cancelled) {
+            ElevationExecOutcome::Succeeded => {
+                record_real_optimization_audit(
+                    storage,
+                    &recommendation.id,
+                    &cmd_display,
+                    recommendation.risk,
+                    "Applied",
+                    None,
+                )?;
+                Ok(OptimizationApplyResult {
+                    id: recommendation.id.clone(),
+                    title: recommendation.title.clone(),
+                    outcome: OptimizationOutcome::Applied,
+                    detail: format!("Applied elevated command `{cmd_display}`"),
+                    dry_run: false,
+                })
+            }
+            ElevationExecOutcome::AuthFailed(msg) => {
+                record_real_optimization_audit(
+                    storage,
+                    &recommendation.id,
+                    &cmd_display,
+                    recommendation.risk,
+                    "Failed",
+                    Some(msg.clone()),
+                )?;
+                Err(BroomieError::ElevationAuthFailed(msg))
+            }
+            ElevationExecOutcome::Failed(msg) => {
+                if cancel.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                record_real_optimization_audit(
+                    storage,
+                    &recommendation.id,
+                    &cmd_display,
+                    recommendation.risk,
+                    "Failed",
+                    Some(msg.clone()),
+                )?;
+                Ok(OptimizationApplyResult {
+                    id: recommendation.id.clone(),
+                    title: recommendation.title.clone(),
+                    outcome: OptimizationOutcome::Failed,
+                    detail: msg,
+                    dry_run: false,
+                })
+            }
+        };
+    }
+
+    match run_bounded_cli_command(program, args, DEFAULT_CLI_TIMEOUT, None, cancel) {
+        Ok(stdout) => {
+            record_real_optimization_audit(
+                storage,
+                &recommendation.id,
+                &cmd_display,
+                recommendation.risk,
+                "Applied",
+                None,
+            )?;
+            let detail = if stdout.is_empty() {
+                format!("Applied `{cmd_display}`")
+            } else {
+                format!("Applied `{cmd_display}`: {stdout}")
+            };
+            Ok(OptimizationApplyResult {
+                id: recommendation.id.clone(),
+                title: recommendation.title.clone(),
+                outcome: OptimizationOutcome::Applied,
+                detail,
+                dry_run: false,
+            })
+        }
+        Err(BroomieError::Cancelled) => Err(BroomieError::Cancelled),
+        Err(err) => {
+            let msg = err.to_string();
+            record_real_optimization_audit(
+                storage,
+                &recommendation.id,
+                &cmd_display,
+                recommendation.risk,
+                "Failed",
+                Some(msg.clone()),
+            )?;
+            Ok(OptimizationApplyResult {
+                id: recommendation.id.clone(),
+                title: recommendation.title.clone(),
+                outcome: OptimizationOutcome::Failed,
+                detail: msg,
+                dry_run: false,
+            })
+        }
+    }
+}

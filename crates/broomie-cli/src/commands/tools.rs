@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{StartupArgs, StartupSubcommand, UninstallArgs};
 use crate::commands::{ConfirmPolicy, run_command};
-use crate::output::{format_bytes, truncate, write_json};
+use crate::output::{format_bytes, pad_display, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartupUpdatedOutput {
@@ -355,10 +355,10 @@ fn write_startup_human(out: &mut dyn Write, entries: &[StartupEntry]) -> miette:
     for entry in entries {
         writeln!(
             out,
-            "{:<8} {:<24} {:<22} {:<16} {}",
+            "{:<8} {} {} {:<16} {}",
             if entry.enabled { "enabled" } else { "disabled" },
-            truncate(&entry.id, 24),
-            truncate(&entry.name, 22),
+            pad_display(&entry.id, 24),
+            pad_display(&entry.name, 22),
             format!("{:?}", entry.backend),
             entry.command
         )
@@ -388,9 +388,9 @@ fn write_uninstaller_list_human(
                 .unwrap_or_else(|| "-".to_string());
             writeln!(
                 out,
-                "{:<26} {:<24} {:<12} {:<10} {}",
-                truncate(&app.name, 26),
-                truncate(&app.identifier, 24),
+                "{} {} {:<12} {:<10} {}",
+                pad_display(&app.name, 26),
+                pad_display(&app.identifier, 24),
                 format!("{:?}", app.source),
                 size,
                 app.version.as_deref().unwrap_or("-")
@@ -408,8 +408,8 @@ fn write_uninstaller_list_human(
         for rem in &output.remnants {
             writeln!(
                 out,
-                "{:<20} {:<12} {:>10}  {}",
-                truncate(&rem.app_name, 20),
+                "{} {:<12} {:>10}  {}",
+                pad_display(&rem.app_name, 20),
                 format!("{:?}", rem.kind),
                 format_bytes(rem.size_bytes),
                 rem.path.display()
@@ -457,12 +457,12 @@ fn write_orphaned_app_data_human(
     for entry in entries {
         writeln!(
             out,
-            "{:<10} {:<20} {:<12} {:>10}  {:<36}  {}",
+            "{:<10} {} {:<12} {:>10}  {}  {}",
             format_confidence_tag(entry.confidence),
-            truncate(&entry.app_guess, 20),
+            pad_display(&entry.app_guess, 20),
             format!("{:?}", entry.kind),
             format_bytes(entry.size_bytes),
-            truncate(&entry.path.display().to_string(), 36),
+            pad_display(&entry.path.display().to_string(), 36),
             entry.reason
         )
         .into_diagnostic()?;

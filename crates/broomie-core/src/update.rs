@@ -391,7 +391,12 @@ fn is_target_package_sha256_asset(
 fn is_manifest_checksum_name(name_lower: &str) -> bool {
     matches!(
         name_lower,
-        "sha256sum.txt" | "sha256sums.txt" | "sha256sums" | "checksums.txt" | "sha256.txt"
+        "sha256sum.txt"
+            | "sha256sums.txt"
+            | "sha256sums"
+            | "checksums.txt"
+            | "sha256.txt"
+            | "sha256.sum"
     )
 }
 
@@ -2701,6 +2706,32 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *dist/broomie-x
                 t0 + ChronoDuration::seconds(10)
             )
             .is_some()
+        );
+    }
+
+    #[test]
+    fn parse_github_release_json_matches_cargo_dist_sha256_sum_manifest() {
+        let json = r###"{
+            "tag_name": "v0.7.0",
+            "html_url": "https://github.com/era-oss/broomie/releases/tag/v0.7.0",
+            "assets": [
+                {
+                    "name": "broomie-cli-x86_64-unknown-linux-gnu.tar.xz",
+                    "browser_download_url": "https://example.invalid/broomie-cli-x86_64-unknown-linux-gnu.tar.xz"
+                },
+                {
+                    "name": "sha256.sum",
+                    "browser_download_url": "https://example.invalid/sha256.sum"
+                }
+            ]
+        }"###;
+
+        let res = parse_github_release_json(json, "0.6.0", "x86_64-unknown-linux-gnu")
+            .expect("should parse release json");
+        assert!(is_manifest_checksum_name("sha256.sum"));
+        assert_eq!(
+            res.sha256_url.as_deref(),
+            Some("https://example.invalid/sha256.sum")
         );
     }
 }

@@ -106,7 +106,7 @@ async fn run_apply(
                 let events = run_command(
                     backend,
                     CoreCommand::ApplyOptimization {
-                        recommendation: rec.clone(),
+                        recommendation: Box::new(rec.clone()),
                         dry_run: false,
                         credential: ElevationCredential::NativePrompt,
                     },
@@ -168,7 +168,7 @@ async fn run_apply(
                 run_command(
                     backend,
                     CoreCommand::ApplyOptimization {
-                        recommendation: rec.clone(),
+                        recommendation: Box::new(rec.clone()),
                         dry_run: false,
                         credential: ElevationCredential::NativePrompt,
                     },
@@ -217,7 +217,7 @@ async fn execute_elevated_optimization(
         return run_command(
             backend,
             CoreCommand::ApplyOptimization {
-                recommendation,
+                recommendation: Box::new(recommendation),
                 dry_run: false,
                 credential: ElevationCredential::NativePrompt,
             },
@@ -234,7 +234,7 @@ async fn execute_elevated_optimization(
         return run_command_core(
             backend,
             CoreCommand::ApplyOptimization {
-                recommendation,
+                recommendation: Box::new(recommendation),
                 dry_run: false,
                 credential: ElevationCredential::Password(pwd),
             },
@@ -247,7 +247,7 @@ async fn execute_elevated_optimization(
         match run_command_core(
             backend,
             CoreCommand::ApplyOptimization {
-                recommendation: recommendation.clone(),
+                recommendation: Box::new(recommendation.clone()),
                 dry_run: false,
                 credential: ElevationCredential::Password(ElevationPassword::new(String::new())),
             },
@@ -277,7 +277,7 @@ async fn execute_elevated_optimization(
             match run_command_core(
                 backend,
                 CoreCommand::ApplyOptimization {
-                    recommendation: recommendation.clone(),
+                    recommendation: Box::new(recommendation.clone()),
                     dry_run: false,
                     credential: ElevationCredential::Password(pwd),
                 },

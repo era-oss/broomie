@@ -648,6 +648,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "unicode-width 0.2.3",
  "zeroize",
 ]
 
@@ -658,6 +659,7 @@ dependencies = [
  "async-trait",
  "broomie-analyzer",
  "broomie-cleaners",
+ "broomie-i18n",
  "broomie-monitor",
  "broomie-platform",
  "broomie-recovery",
@@ -709,7 +711,7 @@ dependencies = [
 name = "broomie-i18n"
 version = "0.2.0"
 dependencies = [
- "broomie-core",
+ "serde",
 ]
 
 [[package]]
@@ -733,7 +735,6 @@ dependencies = [
  "broomie-platform",
  "broomie-storage",
  "chrono",
- "nix 0.32.0",
  "notify",
  "serde",
  "serde_json",
@@ -776,7 +777,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "tokio",
  "tokio-util",
  "tracing",
  "windows-sys 0.101.0",
@@ -813,6 +813,7 @@ dependencies = [
  "tracing",
  "tui-input",
  "tui-tree-widget",
+ "unicode-width 0.2.3",
  "zeroize",
 ]
 
@@ -4461,15 +4462,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rune-highlights"
-version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=3845da27466cc649437e1543cb51b8ec115df99c#3845da27466cc649437e1543cb51b8ec115df99c"
-dependencies = [
- "unicode-ident",
- "wasmparser",
-]
-
-[[package]]
 name = "rune-image"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=3845da27466cc649437e1543cb51b8ec115df99c#3845da27466cc649437e1543cb51b8ec115df99c"
@@ -4494,7 +4486,6 @@ source = "git+https://github.com/anomalyco/rune?rev=3845da27466cc649437e1543cb51
 dependencies = [
  "icu_normalizer",
  "rune",
- "rune-highlights",
  "rune-motion",
  "unicode-segmentation",
 ]
@@ -5372,7 +5363,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -5804,16 +5794,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "wasmparser"
-version = "0.245.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f08c9adee0428b7bddf3890fc27e015ac4b761cc608c822667102b8bfd6995e"
-dependencies = [
- "bitflags 2.13.2",
- "indexmap",
 ]
 
 [[package]]

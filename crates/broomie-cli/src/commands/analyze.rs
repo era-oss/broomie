@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::cli::{AnalyzeArgs, DupesArgs};
 use crate::commands::daemon::submit_detached_job;
 use crate::commands::run_command;
-use crate::output::{format_bytes, truncate, write_json};
+use crate::output::{format_bytes, pad_display, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyzeOutput {
@@ -360,9 +360,9 @@ fn write_analyze_human(
         for insight in &output.hidden_space_insights {
             writeln!(
                 out,
-                "{:>12}  {:<24}  {}",
+                "{:>12}  {}  {}",
                 format_bytes(insight.size_bytes),
-                truncate(&insight.label, 24),
+                pad_display(&insight.label, 24),
                 insight.path.display()
             )
             .into_diagnostic()?;

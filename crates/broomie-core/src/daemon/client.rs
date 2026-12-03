@@ -182,7 +182,14 @@ impl DaemonControl for DaemonRpcControl {
     ) -> Result<BackgroundJobInfo, BroomieError> {
         let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
         match self
-            .single_rpc(ClientFrame::SubmitJob { req_id, label, cmd }, req_id)
+            .single_rpc(
+                ClientFrame::SubmitJob {
+                    req_id,
+                    label,
+                    cmd: Box::new(cmd),
+                },
+                req_id,
+            )
             .await?
         {
             ServerFrame::JobSubmitted { job, .. } => {
@@ -420,9 +427,9 @@ impl DaemonCoreBackend {
             persistent,
             socket_path,
             active_jobs,
-            profile,
-            config,
-            paths,
+            profile: *profile,
+            config: *config,
+            paths: *paths,
             passwordless_elevation,
         };
 
@@ -594,7 +601,7 @@ impl DaemonCoreBackend {
                     if let Err(err) = self
                         .send_execute_over_ipc(
                             CoreCommand::RecordElevatedAudit {
-                                item: item.clone(),
+                                item: Box::new(item.clone()),
                                 outcome: outcome.outcome,
                                 error: outcome.error,
                             },
@@ -656,7 +663,10 @@ impl DaemonCoreBackend {
         if let Err(err) = self
             .control
             .write_tx
-            .send(ClientFrame::Execute { req_id, cmd })
+            .send(ClientFrame::Execute {
+                req_id,
+                cmd: Box::new(cmd),
+            })
             .await
         {
             self.control.pending.lock().await.remove(&req_id);
@@ -853,7 +863,7 @@ async fn dispatch_server_frame(
 ) {
     match frame {
         ServerFrame::Event { req_id, event } => {
-            if let CoreEvent::ConfigUpdated(ref new_cfg) = event
+            if let CoreEvent::ConfigUpdated(ref new_cfg) = *event
                 && let Ok(mut w) = config_lock.write()
             {
                 *w = new_cfg.clone();
@@ -866,7 +876,7 @@ async fn dispatch_server_frame(
                 }
             };
             if let Some(tx) = sender {
-                drop(tx.send(event));
+                drop(tx.send(*event));
             }
         }
         ServerFrame::CommandDone { req_id, ok, error } => {
@@ -906,7 +916,7 @@ async fn dispatch_server_frame(
                 }
             };
             if let Some(tx) = sender {
-                drop(tx.send(event));
+                drop(tx.send(*event));
             }
         }
         ServerFrame::JobDone { req_id, job } => {

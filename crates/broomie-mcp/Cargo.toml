@@ -15,9 +15,17 @@ broomie-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = [
+  "rt",
+  "macros",
+  "sync",
+  "time",
+  "io-util",
+  "io-std",
+] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+broomie-core = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }

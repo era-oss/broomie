@@ -8,16 +8,20 @@ use std::time::{Duration, Instant, SystemTime};
 use broomie_recovery::drives::{detect_encryption_from_header, detect_partition_scheme};
 use broomie_recovery::fs_meta::dir_tree::build_virtual_tree;
 use broomie_recovery::{
-    AuditDeletionRef, AuditUndoSession, DestinationCheck, DiskImageProgress, DiskImageSummary,
-    DriveEntry, DriveInspection, EncryptionStatus, Extent, MediaCategory, PreviewKind,
-    PreviewPayload, ReadAt, Recoverability, RecoveryCandidate, RecoveryError,
-    RecoveryExportItemResult, RecoveryExportSummary, RecoveryScanConfig, RecoveryScanProgress,
+    AuditDeletionRef, AuditUndoSession, DiskImageSummary, DriveEntry, DriveInspection,
+    EncryptionStatus, Extent, MediaCategory, PreviewPayload, ReadAt, Recoverability,
+    RecoveryCandidate, RecoveryError, RecoveryExportSummary, RecoveryScanConfig,
     RecoveryScanSummary, RecoverySourceKind, RecoveryTier, RecoveryTimestamps, ScanCategories,
-    ScanMode, SnapshotEntry, SnapshotInfo, SnapshotProvider, SourceFile, TrashItem,
-    ValidationLevel, VirtualTreeNode, browse_snapshot_dir, check_destination,
-    correlate_audit_undo_sessions, create_disk_image, export_candidates_from_path, inspect_source,
-    list_drives, list_snapshots, list_trash_items, portable_name, preview_candidate_from_path,
-    restore_snapshot_items, restore_trash_items, scan_source,
+    ScanMode, SnapshotEntry, SnapshotInfo, SourceFile, TrashItem, ValidationLevel, VirtualTreeNode,
+    browse_snapshot_dir, check_destination, correlate_audit_undo_sessions, create_disk_image,
+    export_candidates_from_path, inspect_source, list_drives, list_snapshots, list_trash_items,
+    portable_name, preview_candidate_from_path, restore_snapshot_items, restore_trash_items,
+    scan_source,
+};
+#[cfg(any(test, feature = "test-support"))]
+use broomie_recovery::{
+    DestinationCheck, DiskImageProgress, PreviewKind, RecoveryExportItemResult,
+    RecoveryScanProgress, SnapshotProvider,
 };
 use broomie_storage::{
     RecoveryCandidateFilter, RecoveryCandidateRecord, RecoverySessionRecord, StorageDb,
@@ -398,7 +402,11 @@ pub(crate) async fn execute_real_recovery_command(
                     .map_err(|e| {
                         BroomieError::Other(format!("inspect source join error: {e}"))
                     })??;
-            emit_event(events, CoreEvent::DriveInspectionReady(inspection)).await;
+            emit_event(
+                events,
+                CoreEvent::DriveInspectionReady(Box::new(inspection)),
+            )
+            .await;
             Ok(())
         }
 
@@ -523,7 +531,7 @@ pub(crate) async fn execute_real_recovery_command(
                 events,
                 CoreEvent::RecoveryScanCompleted {
                     session_id,
-                    summary,
+                    summary: Box::new(summary),
                     virtual_tree,
                 },
             )
@@ -777,7 +785,7 @@ pub(crate) async fn execute_real_recovery_command(
             emit_event(
                 events,
                 CoreEvent::RecoverySessionLoaded {
-                    session,
+                    session: Box::new(session),
                     candidates,
                     virtual_tree,
                 },
@@ -1185,7 +1193,7 @@ fn flush_candidate_batch(
             events,
             CoreEvent::RecoveryCandidateFound {
                 session_id: session_id.to_string(),
-                candidate,
+                candidate: Box::new(candidate),
             },
             cancel,
         ) {
@@ -1493,6 +1501,7 @@ fn recoverability_from_parts(s: &str, intact_pct: Option<u8>) -> Recoverability 
 }
 
 /// Executes recovery-domain [`CoreCommand`] variants with deterministic mock fixtures.
+#[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn execute_mock_recovery_command(
     cmd: CoreCommand,
@@ -1713,7 +1722,11 @@ pub(crate) async fn execute_mock_recovery_command(
                 warnings: Vec::new(),
                 free_bytes_estimate: Some(32 * 1024 * 1024),
             };
-            emit_event(events, CoreEvent::DriveInspectionReady(inspection)).await;
+            emit_event(
+                events,
+                CoreEvent::DriveInspectionReady(Box::new(inspection)),
+            )
+            .await;
             Ok(())
         }
 
@@ -1785,7 +1798,7 @@ pub(crate) async fn execute_mock_recovery_command(
                     events,
                     CoreEvent::RecoveryCandidateFound {
                         session_id: session_id.clone(),
-                        candidate: cand.clone(),
+                        candidate: Box::new(cand.clone()),
                     },
                 )
                 .await;
@@ -1811,7 +1824,7 @@ pub(crate) async fn execute_mock_recovery_command(
                 events,
                 CoreEvent::RecoveryScanCompleted {
                     session_id,
-                    summary,
+                    summary: Box::new(summary),
                     virtual_tree,
                 },
             )
@@ -1948,7 +1961,7 @@ pub(crate) async fn execute_mock_recovery_command(
             emit_event(
                 events,
                 CoreEvent::RecoverySessionLoaded {
-                    session,
+                    session: Box::new(session),
                     candidates,
                     virtual_tree,
                 },
@@ -1975,6 +1988,7 @@ pub(crate) async fn execute_mock_recovery_command(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn mock_drive_entries() -> Vec<DriveEntry> {
     vec![
         DriveEntry {
@@ -2008,6 +2022,7 @@ fn mock_drive_entries() -> Vec<DriveEntry> {
     ]
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn mock_candidates() -> Vec<RecoveryCandidate> {
     vec![
         RecoveryCandidate {
@@ -2048,6 +2063,7 @@ fn mock_candidates() -> Vec<RecoveryCandidate> {
     ]
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn mock_session_summary(session_id: &str) -> RecoverySessionSummary {
     let now_ms = Utc::now().timestamp_millis();
     RecoverySessionSummary {

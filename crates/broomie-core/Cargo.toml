@@ -10,10 +10,14 @@ description = "UI-agnostic async engine, SafetyGuard, configuration, and Command
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 async-trait = { workspace = true }
 broomie-analyzer = { workspace = true }
 broomie-cleaners = { workspace = true }
+broomie-i18n = { workspace = true }
 broomie-monitor = { workspace = true }
 broomie-platform = { workspace = true }
 broomie-recovery = { workspace = true }
@@ -28,7 +32,15 @@ serde_json = { workspace = true }
 tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = [
+  "rt",
+  "macros",
+  "sync",
+  "time",
+  "net",
+  "io-util",
+  "signal",
+] }
 tokio-util = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }

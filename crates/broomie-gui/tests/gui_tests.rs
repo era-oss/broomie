@@ -1027,7 +1027,7 @@ async fn optimize_explicit_consent_advisory_and_elevation_password_flow() {
         GuiOptimizeAction::NeedsConfirmation
     );
     let user_rec = match state.confirm_pending_optimization() {
-        GuiOptimizeConfirmOutcome::Ready(rec) => rec,
+        GuiOptimizeConfirmOutcome::Ready(rec) => *rec,
         other => panic!("expected Ready for non-elevated command, got {other:?}"),
     };
     assert!(state.elevation_prompt.is_none());
@@ -3735,7 +3735,7 @@ fn state_handles_phase0_events_confirm_modal_reset_toast_ttl_and_log_clear_fence
         Some(PathBuf::from("/Volumes/USB"))
     );
 
-    state.apply_event(CoreEvent::UpdateCheckReady(UpdateCheckResult {
+    state.apply_event(CoreEvent::UpdateCheckReady(Box::new(UpdateCheckResult {
         current_version: "0.1.0".to_string(),
         latest_version: "0.2.0".to_string(),
         update_available: true,
@@ -3747,7 +3747,7 @@ fn state_handles_phase0_events_confirm_modal_reset_toast_ttl_and_log_clear_fence
         checked_at: Some(chrono::Utc::now()),
         from_cache: false,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
-    }));
+    })));
     assert!(
         state
             .update_check
@@ -3968,7 +3968,7 @@ fn update_section_registration_and_banner_dismiss_state() {
     let mut state = GuiState::from_backend(&backend);
     assert!(!state.update_banner_dismissed);
 
-    state.apply_event(CoreEvent::UpdateCheckReady(UpdateCheckResult {
+    state.apply_event(CoreEvent::UpdateCheckReady(Box::new(UpdateCheckResult {
         current_version: "0.1.1".to_string(),
         latest_version: "0.2.0".to_string(),
         update_available: true,
@@ -3980,12 +3980,12 @@ fn update_section_registration_and_banner_dismiss_state() {
         checked_at: Some(chrono::Utc::now()),
         from_cache: false,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
-    }));
+    })));
     assert!(!state.update_banner_dismissed);
 
     // Dismissing stays dismissed for repeated cached checks of the same version.
     state.update_banner_dismissed = true;
-    state.apply_event(CoreEvent::UpdateCheckReady(UpdateCheckResult {
+    state.apply_event(CoreEvent::UpdateCheckReady(Box::new(UpdateCheckResult {
         current_version: "0.1.1".to_string(),
         latest_version: "0.2.0".to_string(),
         update_available: true,
@@ -3997,11 +3997,11 @@ fn update_section_registration_and_banner_dismiss_state() {
         checked_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
         from_cache: true,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(11)),
-    }));
+    })));
     assert!(state.update_banner_dismissed);
 
     // Newer version resets banner dismissal.
-    state.apply_event(CoreEvent::UpdateCheckReady(UpdateCheckResult {
+    state.apply_event(CoreEvent::UpdateCheckReady(Box::new(UpdateCheckResult {
         current_version: "0.1.1".to_string(),
         latest_version: "0.3.0".to_string(),
         update_available: true,
@@ -4013,7 +4013,7 @@ fn update_section_registration_and_banner_dismiss_state() {
         checked_at: Some(chrono::Utc::now()),
         from_cache: false,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
-    }));
+    })));
     assert!(!state.update_banner_dismissed);
 }
 
@@ -4027,7 +4027,7 @@ fn headless_update_tab_banner_cooldown_and_confirm_modal() {
     let backend = MockCoreBackend::new();
     let mut state = GuiState::from_backend(&backend);
     state.update_packaging = InstallPackaging::StandaloneBinary;
-    state.apply_event(CoreEvent::UpdateCheckReady(UpdateCheckResult {
+    state.apply_event(CoreEvent::UpdateCheckReady(Box::new(UpdateCheckResult {
         current_version: "0.1.1".to_string(),
         latest_version: "0.2.5".to_string(),
         update_available: true,
@@ -4039,7 +4039,7 @@ fn headless_update_tab_banner_cooldown_and_confirm_modal() {
         checked_at: Some(chrono::Utc::now() - chrono::Duration::hours(3)),
         from_cache: true,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(9)),
-    }));
+    })));
 
     let mut rt = new_headless_runtime(state, (1280.0, 900.0));
     rt.frame(0.0);
@@ -4085,7 +4085,7 @@ fn headless_update_tab_banner_cooldown_and_confirm_modal() {
 
     // Up-to-date live check shows fresh badge and hides Apply button / cooldown notice.
     rt.update(|s, _tx| {
-        s.apply_event(CoreEvent::UpdateCheckReady(UpdateCheckResult {
+        s.apply_event(CoreEvent::UpdateCheckReady(Box::new(UpdateCheckResult {
             current_version: "0.2.5".to_string(),
             latest_version: "0.2.5".to_string(),
             update_available: false,
@@ -4097,7 +4097,7 @@ fn headless_update_tab_banner_cooldown_and_confirm_modal() {
             checked_at: Some(chrono::Utc::now()),
             from_cache: false,
             next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
-        }));
+        })));
     });
     rt.frame(0.0);
     assert!(rt.find("update-apply-btn").is_none());
@@ -4209,7 +4209,7 @@ async fn adapter_recovery_section_and_destination_guard_logic() {
         resident_data: None,
     };
     state.apply_event(CoreEvent::RecoverySessionLoaded {
-        session: RecoverySessionSummary {
+        session: Box::new(RecoverySessionSummary {
             id: "sess-r1".to_string(),
             source_path: src.display().to_string(),
             source_kind: "Volume".to_string(),
@@ -4223,7 +4223,7 @@ async fn adapter_recovery_section_and_destination_guard_logic() {
             candidate_count: 1,
             created_at_ms: 1000,
             updated_at_ms: 2000,
-        },
+        }),
         candidates: vec![cand],
         virtual_tree: vec![VirtualTreeNode {
             name: "<Deleted Root>".to_string(),
@@ -4330,7 +4330,7 @@ async fn headless_recovery_all_four_subtabs_safety_gates_and_preview() {
             tx,
             GuiAction::SetRecoverySubTab(RecoverySubTab::DeepScan),
         );
-        s.apply_event(CoreEvent::DriveInspectionReady(DriveInspection {
+        s.apply_event(CoreEvent::DriveInspectionReady(Box::new(DriveInspection {
             drive: DriveEntry {
                 id: "nvme0n1p2".to_string(),
                 name: "System SSD".to_string(),
@@ -4358,7 +4358,7 @@ async fn headless_recovery_all_four_subtabs_safety_gates_and_preview() {
             header_hex: None,
             warnings: vec![],
             free_bytes_estimate: Some(128_000_000_000),
-        }));
+        })));
     });
     rt.frame(0.0);
     assert!(rt.find("recovery-tab-deep-scan").is_some());
@@ -4412,7 +4412,7 @@ async fn headless_recovery_all_four_subtabs_safety_gates_and_preview() {
         });
         s.apply_event(CoreEvent::RecoveryScanCompleted {
             session_id: "sess-deep-1".to_string(),
-            summary: RecoveryScanSummary {
+            summary: Box::new(RecoveryScanSummary {
                 source_path: PathBuf::from("/dev/nvme0n1p2"),
                 source_kind: RecoverySourceKind::Volume,
                 filesystem: "ext4".to_string(),
@@ -4424,7 +4424,7 @@ async fn headless_recovery_all_four_subtabs_safety_gates_and_preview() {
                 bad_ranges: vec![],
                 warnings: vec![],
                 cancelled: false,
-            },
+            }),
             virtual_tree: vec![VirtualTreeNode {
                 name: "<Carved>".to_string(),
                 virtual_path: "<Carved>".to_string(),
@@ -4679,7 +4679,7 @@ fn headless_command_palette_renders_all_entries_without_clipping_and_settings_re
             RecoveryTier, RecoveryTimestamps, ValidationLevel, VirtualTreeNode,
         };
         s.apply_event(CoreEvent::RecoverySessionLoaded {
-            session: broomie_core::RecoverySessionSummary {
+            session: Box::new(broomie_core::RecoverySessionSummary {
                 id: "sess-del".to_string(),
                 source_path: "/dev/nvme0n1p2".to_string(),
                 source_kind: "block_device".to_string(),
@@ -4693,7 +4693,7 @@ fn headless_command_palette_renders_all_entries_without_clipping_and_settings_re
                 candidate_count: 1,
                 created_at_ms: 1,
                 updated_at_ms: 2,
-            },
+            }),
             candidates: vec![RecoveryCandidate {
                 id: 7,
                 tier: RecoveryTier::RawCarving,
@@ -4808,7 +4808,7 @@ fn recovery_batch_upsert_o1_and_non_duplication_and_single_copy_completed() {
 
     state.apply_event(CoreEvent::RecoveryScanCompleted {
         session_id: "sess-1".to_string(),
-        summary: RecoveryScanSummary {
+        summary: Box::new(RecoveryScanSummary {
             source_path: PathBuf::from("/dev/loop1"),
             source_kind: RecoverySourceKind::Volume,
             filesystem: "NTFS".to_string(),
@@ -4820,7 +4820,7 @@ fn recovery_batch_upsert_o1_and_non_duplication_and_single_copy_completed() {
             bad_ranges: Vec::new(),
             warnings: Vec::new(),
             cancelled: false,
-        },
+        }),
         virtual_tree: Vec::new(),
     });
 

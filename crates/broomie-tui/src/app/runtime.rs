@@ -1,0 +1,1392 @@
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
+
+use broomie_core::cleaners::CleanItem;
+use broomie_core::platform::ElevationPlan;
+use broomie_core::{
+    BroomieError, CoreBackend, CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, Language,
+    UpdatePackage, global_diagnostics,
+};
+use crossterm::cursor::{Hide, Show};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event as CrosstermEvent};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::Frame;
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
+
+use crate::action::{Action, map_key_event, map_mouse_event};
+use crate::components::widgets::LayoutTier;
+use crate::components::{mini_hud, modals, toasts};
+use crate::error::TuiError;
+use crate::i18n::tr;
+use crate::views;
+
+use super::state::{AppState, BusyOp, FocusPane, StatusLevel, TabId, TuiEffect};
+
+static PANIC_HOOK_ONCE: Once = Once::new();
+pub(super) static GUARD_PANIC_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GUARD_OWNER_THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+
+fn check_display_available() -> Result<(), TuiError> {
+    #[cfg(target_os = "linux")]
+    {
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if !has_display {
+            return Err(TuiError::Clipboard(
+                "headless session (DISPLAY and WAYLAND_DISPLAY unset)".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Attempts to copy `text` into the OS clipboard, failing cleanly when headless (e.g. missing
+/// `DISPLAY` and `WAYLAND_DISPLAY` on Linux).
+pub fn copy_to_clipboard(text: &str) -> Result<(), TuiError> {
+    check_display_available()?;
+
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|e| TuiError::Clipboard(e.to_string()))?;
+    clipboard
+        .set_text(text.to_string())
+        .map_err(|e| TuiError::Clipboard(e.to_string()))?;
+    Ok(())
+}
+
+struct ClipboardResult {
+    cmd: String,
+    result: Result<(), TuiError>,
+}
+
+/// Persistent off-UI-thread clipboard worker keeping the `arboard::Clipboard` instance alive
+/// for the lifetime of the TUI so X11/Wayland clipboard ownership persists without blocking `select!`.
+struct PersistentClipboard {
+    tx: mpsc::UnboundedSender<String>,
+}
+
+impl PersistentClipboard {
+    fn spawn(res_tx: mpsc::Sender<ClipboardResult>) -> Result<Self, TuiError> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        std::thread::Builder::new()
+            .name("broomie-tui-clipboard".to_string())
+            .spawn(move || {
+                let mut cached_clipboard: Option<arboard::Clipboard> = None;
+                while let Some(cmd) = rx.blocking_recv() {
+                    let result = (|| -> Result<(), TuiError> {
+                        check_display_available()?;
+                        if cached_clipboard.is_none() {
+                            cached_clipboard = Some(
+                                arboard::Clipboard::new()
+                                    .map_err(|e| TuiError::Clipboard(e.to_string()))?,
+                            );
+                        }
+                        if let Some(cb) = cached_clipboard.as_mut()
+                            && let Err(err) = cb.set_text(cmd.clone())
+                        {
+                            cached_clipboard = None;
+                            return Err(TuiError::Clipboard(err.to_string()));
+                        }
+                        Ok(())
+                    })();
+                    if res_tx
+                        .blocking_send(ClipboardResult { cmd, result })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self { tx })
+    }
+
+    fn copy_async(&self, text: String) {
+        if let Err(err) = self.tx.send(text) {
+            tracing::debug!(%err, "clipboard worker channel closed");
+        }
+    }
+}
+
+/// Pure render entry point for `broomie-tui` — directly testable via `ratatui::backend::TestBackend`.
+pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
+    state.clamp_selections();
+    let full = frame.area();
+    let palette = state.palette();
+    let tier = LayoutTier::from_width(full.width);
+    state.last_layout_tier = tier;
+    state.last_terminal_width = full.width;
+    if state.focus_pane == FocusPane::Inspector && !state.active_view_has_inspector() {
+        state.focus_pane = FocusPane::Master;
+        state.inspector_scroll = 0;
+    }
+    state.inspector_max_scroll = None;
+    if !state.show_help {
+        state.help_max_scroll = None;
+    }
+
+    // Paint base background
+    frame.render_widget(
+        ratatui::widgets::Block::default().style(palette.base_style()),
+        full,
+    );
+
+    state.tab_bar_areas.clear();
+    state.list_body_area = Rect::default();
+    state.hygiene_body_area = Rect::default();
+    state.hygiene_row_map.clear();
+    state.subview_bar_areas.clear();
+    state.dashboard_action_areas.clear();
+    state.disk_breadcrumb_areas.clear();
+
+    if tier.is_rail() {
+        let vertical = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(4), Constraint::Length(2)])
+            .split(full);
+        let main_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(22), Constraint::Min(20)])
+            .split(vertical[0]);
+
+        mini_hud::render_left_rail(frame, main_cols[0], state);
+        state.content_area = main_cols[1];
+        render_active_tab(frame, main_cols[1], state);
+        mini_hud::render_footer(frame, vertical[1], state);
+    } else {
+        let vertical = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(2),
+                Constraint::Min(4),
+                Constraint::Length(2),
+            ])
+            .split(full);
+
+        mini_hud::render_top_header(frame, vertical[0], state);
+        state.content_area = vertical[1];
+        render_active_tab(frame, vertical[1], state);
+        mini_hud::render_footer(frame, vertical[2], state);
+    }
+
+    modals::render_active_overlays(frame, full, state);
+
+    let modal_open = state.show_help
+        || state.command_palette.is_some()
+        || state.elevation_modal.is_some()
+        || state.confirm_modal.is_some();
+    if !modal_open {
+        toasts::render_toasts(frame, full, state);
+    } else {
+        state.toast_areas.clear();
+    }
+}
+
+fn render_active_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    match state.active_tab {
+        TabId::Dashboard => views::dashboard::render(frame, area, state),
+        TabId::Cleaner => views::cleaner::render(frame, area, state),
+        TabId::DevCaches => views::dev_caches::render(frame, area, state),
+        TabId::Disk => views::disk::render(frame, area, state),
+        TabId::Monitor => views::monitor::render(frame, area, state),
+        TabId::Agents => views::agents::render(frame, area, state),
+        TabId::JunkRadar => views::junk_radar::render(frame, area, state),
+        TabId::Tools => views::tools::render(frame, area, state),
+        TabId::Logs => views::logs::render(frame, area, state),
+        TabId::Update => views::update::render(frame, area, state),
+        TabId::Recovery => views::recovery::render(frame, area, state),
+    }
+}
+
+/// Terminal raw-mode / alternate-screen / mouse-capture operations abstracted for unit testing.
+pub trait TerminalOps {
+    fn enter(&mut self) -> Result<(), TuiError>;
+    fn leave(&mut self) -> Result<(), TuiError>;
+}
+
+/// Real `crossterm` terminal operations for interactive TTY execution.
+#[derive(Debug, Default)]
+pub struct CrosstermTerminalOps;
+
+impl TerminalOps for CrosstermTerminalOps {
+    fn enter(&mut self) -> Result<(), TuiError> {
+        enable_raw_mode()?;
+        let mut stdout = std::io::stdout();
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture, Hide)
+            .and_then(|()| stdout.flush())
+        {
+            if let Err(disable_err) = disable_raw_mode() {
+                tracing::debug!(%disable_err, "failed to disable raw mode after enter failure");
+            }
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) -> Result<(), TuiError> {
+        restore_crossterm_terminal();
+        Ok(())
+    }
+}
+
+fn restore_crossterm_terminal() {
+    if let Err(err) = disable_raw_mode() {
+        tracing::debug!(%err, "failed to disable raw mode during terminal restore");
+    }
+    let mut stdout = std::io::stdout();
+    if let Err(err) = execute!(stdout, Show, DisableMouseCapture, LeaveAlternateScreen) {
+        tracing::debug!(%err, "failed to leave alternate screen during terminal restore");
+    }
+    if let Err(err) = stdout.flush() {
+        tracing::debug!(%err, "failed to flush stdout during terminal restore");
+    }
+}
+
+fn set_panic_guard_owner(thread_id: Option<std::thread::ThreadId>) {
+    let mut owner = GUARD_OWNER_THREAD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *owner = thread_id;
+}
+
+pub(super) fn claim_panic_restore_for_thread(panicking_thread: std::thread::ThreadId) -> bool {
+    if !GUARD_PANIC_ACTIVE.load(Ordering::SeqCst) {
+        return false;
+    }
+    let owner_matches = {
+        let owner = GUARD_OWNER_THREAD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *owner == Some(panicking_thread)
+    };
+    if !owner_matches {
+        return false;
+    }
+    if GUARD_PANIC_ACTIVE.swap(false, Ordering::SeqCst) {
+        set_panic_guard_owner(None);
+        true
+    } else {
+        false
+    }
+}
+
+fn ensure_panic_hook_installed() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if claim_panic_restore_for_thread(std::thread::current().id()) {
+                restore_crossterm_terminal();
+            }
+            prev(info);
+        }));
+    });
+}
+
+/// RAII guard ensuring raw mode, alternate screen, mouse capture, and cursor visibility
+/// are cleanly restored on normal drop, error, panic, and elevation suspend/resume.
+pub struct TerminalGuard<O: TerminalOps = CrosstermTerminalOps> {
+    ops: O,
+    active: bool,
+    install_global_panic_flag: bool,
+}
+
+impl TerminalGuard<CrosstermTerminalOps> {
+    /// Enters raw mode, alternate screen, and mouse capture on stdout, installing a panic-restore hook.
+    pub fn enter() -> Result<Self, TuiError> {
+        Self::enter_with(CrosstermTerminalOps, true)
+    }
+}
+
+impl<O: TerminalOps> TerminalGuard<O> {
+    /// Enters terminal mode using the supplied [`TerminalOps`] implementation.
+    pub fn enter_with(mut ops: O, install_panic_hook: bool) -> Result<Self, TuiError> {
+        if install_panic_hook {
+            ensure_panic_hook_installed();
+        }
+        ops.enter()?;
+        if install_panic_hook {
+            set_panic_guard_owner(Some(std::thread::current().id()));
+            GUARD_PANIC_ACTIVE.store(true, Ordering::SeqCst);
+        }
+        Ok(Self {
+            ops,
+            active: true,
+            install_global_panic_flag: install_panic_hook,
+        })
+    }
+
+    /// Returns `true` if raw/alternate-screen mode is currently active.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Returns a shared reference to the underlying [`TerminalOps`].
+    pub fn ops(&self) -> &O {
+        &self.ops
+    }
+
+    /// Leaves raw/alternate-screen mode temporarily (e.g. before running `sudo`).
+    pub fn suspend(&mut self) -> Result<(), TuiError> {
+        if self.active {
+            self.ops.leave()?;
+            self.active = false;
+            if self.install_global_panic_flag {
+                GUARD_PANIC_ACTIVE.store(false, Ordering::SeqCst);
+                set_panic_guard_owner(None);
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-enters raw/alternate-screen mode after an external command finishes.
+    pub fn resume(&mut self) -> Result<(), TuiError> {
+        if !self.active {
+            self.ops.enter()?;
+            self.active = true;
+            if self.install_global_panic_flag {
+                set_panic_guard_owner(Some(std::thread::current().id()));
+                GUARD_PANIC_ACTIVE.store(true, Ordering::SeqCst);
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores terminal state cleanly (idempotent).
+    pub fn restore(&mut self) {
+        if self.active {
+            if let Err(err) = self.ops.leave() {
+                tracing::debug!(%err, "terminal restore failed");
+            }
+            self.active = false;
+            if self.install_global_panic_flag {
+                GUARD_PANIC_ACTIVE.store(false, Ordering::SeqCst);
+                set_panic_guard_owner(None);
+            }
+        }
+    }
+}
+
+impl<O: TerminalOps> Drop for TerminalGuard<O> {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+struct ElevationRunResult {
+    succeeded: bool,
+    summary_msg: String,
+}
+
+async fn suspend_for_elevation_outcome_with_async_runner<O, F, Fut>(
+    guard: &mut TerminalGuard<O>,
+    backend: &Arc<dyn CoreBackend>,
+    item: &CleanItem,
+    plan: &ElevationPlan,
+    runner: F,
+) -> Result<ElevationRunResult, TuiError>
+where
+    O: TerminalOps,
+    F: FnOnce(ElevationPlan) -> Fut,
+    Fut: std::future::Future<Output = Result<bool, String>>,
+{
+    guard.suspend()?;
+    let run_res = runner(plan.clone()).await;
+    let resume_res = guard.resume();
+
+    let (succeeded, outcome, err_opt, summary_msg) = match run_res {
+        Ok(true) => (
+            true,
+            "Deleted".to_string(),
+            None,
+            format!("Elevated command succeeded: {}", plan.display_command()),
+        ),
+        Ok(false) => {
+            let msg = format!(
+                "Elevated command exited non-zero: {}",
+                plan.display_command()
+            );
+            (false, "Failed".to_string(), Some(msg.clone()), msg)
+        }
+        Err(err) => {
+            let msg = format!("Failed to launch elevated command: {err}");
+            (false, "Failed".to_string(), Some(msg.clone()), msg)
+        }
+    };
+
+    let (tx, _rx) = mpsc::channel(4);
+    let cancel = CancellationToken::new();
+    let audit_res = backend
+        .execute(
+            CoreCommand::RecordElevatedAudit {
+                item: Box::new(item.clone()),
+                outcome,
+                error: err_opt,
+            },
+            tx,
+            cancel,
+        )
+        .await;
+
+    resume_res?;
+    audit_res?;
+    Ok(ElevationRunResult {
+        succeeded,
+        summary_msg,
+    })
+}
+
+async fn run_interactive_elevated_command(plan: ElevationPlan) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        println!(
+            "\n[broomie] Running elevated command: {}\n",
+            plan.display_command()
+        );
+        std::process::Command::new(&plan.command)
+            .args(&plan.args)
+            .status()
+            .map(|st| st.success())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("elevated command task failed: {e}"))?
+}
+
+/// Suspends the TUI cleanly, executes an elevated command via `runner`, records the outcome
+/// with [`CoreCommand::RecordElevatedAudit`], and restores the TUI raw/alternate screen.
+pub async fn suspend_for_elevation_with_runner<O, F>(
+    guard: &mut TerminalGuard<O>,
+    backend: &Arc<dyn CoreBackend>,
+    item: &CleanItem,
+    plan: &ElevationPlan,
+    runner: F,
+) -> Result<String, TuiError>
+where
+    O: TerminalOps,
+    F: FnOnce(&ElevationPlan) -> Result<bool, String>,
+{
+    suspend_for_elevation_outcome_with_async_runner(guard, backend, item, plan, |p| async move {
+        runner(&p)
+    })
+    .await
+    .map(|r| r.summary_msg)
+}
+
+/// Suspends the TUI cleanly to run `plan` interactively (`sudo`, `pkexec`, `osascript`, etc.),
+/// logs the audit entry, and resumes the TUI.
+pub async fn suspend_for_elevation(
+    guard: &mut TerminalGuard<CrosstermTerminalOps>,
+    backend: &Arc<dyn CoreBackend>,
+    item: &CleanItem,
+    plan: &ElevationPlan,
+) -> Result<String, TuiError> {
+    suspend_for_elevation_outcome_with_async_runner(
+        guard,
+        backend,
+        item,
+        plan,
+        run_interactive_elevated_command,
+    )
+    .await
+    .map(|r| r.summary_msg)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum TaskKind {
+    DetectPlatform,
+    Resources,
+    HardwareHealth,
+    ProcessNetwork,
+    CleanerScan,
+    ExternalVolumeScan,
+    SmartCareScan,
+    Clean,
+    SmartCareApply,
+    HygieneProfile,
+    ElevatedAudit,
+    Reap,
+    DiskTree,
+    HiddenSpaceInsights,
+    DiskLargeOld,
+    DiskDuplicates,
+    MediaDuplicates,
+    BrokenFiles,
+    AgentsScan,
+    Snapshot,
+    JunkReport,
+    RadarTimer,
+    RadarTimerStatus,
+    HygieneTimerStatus,
+    HygieneTimerSet,
+    AuditLogs,
+    DiagnosticLogs,
+    ToolsApps,
+    ToolsInstalledApps,
+    ToolsOrphans,
+    ToolsOutdated,
+    ToolsStartup,
+    SentinelStatus,
+    SentinelEvents,
+    SentinelAcknowledge,
+    SentinelService,
+    AutoStartStatus,
+    AutoStartSet,
+    TouchIdStatus,
+    TouchIdSet,
+    UniversalAppsScan,
+    UniversalAppsSlim,
+    Uninstall,
+    StartupToggle,
+    ScanOptimizations,
+    ApplyOptimization,
+    UpdateCheck,
+    UpdateApply,
+    SaveConfig,
+    RecoveryTrash,
+    RecoverySnapshots,
+    RecoverySnapshotBrowse,
+    RecoveryDrives,
+    RecoverySourceInspect,
+    RecoverySourceHex,
+    RecoveryDestCheck,
+    RecoveryPreview,
+    RecoveryScan,
+    RecoveryExport,
+    RecoveryImage,
+    RecoverySessions,
+    RecoverySessionLoad,
+    RecoverySessionDelete,
+}
+
+impl TaskKind {
+    pub(super) fn from_command(cmd: &CoreCommand) -> Self {
+        match cmd {
+            CoreCommand::DetectPlatform => Self::DetectPlatform,
+            CoreCommand::FindAppRemnants { .. } => Self::ToolsApps,
+            CoreCommand::ListInstalledApps => Self::ToolsInstalledApps,
+            CoreCommand::ScanOrphanedAppData => Self::ToolsOrphans,
+            CoreCommand::ScanOutdatedPackages => Self::ToolsOutdated,
+            CoreCommand::SampleResources => Self::Resources,
+            CoreCommand::SampleHardwareHealth => Self::HardwareHealth,
+            CoreCommand::SampleProcessNetwork { .. } => Self::ProcessNetwork,
+            CoreCommand::ScanCleaners { .. } => Self::CleanerScan,
+            CoreCommand::ScanExternalVolume { .. } => Self::ExternalVolumeScan,
+            CoreCommand::RunSmartCareScan => Self::SmartCareScan,
+            CoreCommand::CleanItems { .. } | CoreCommand::CleanItemsElevated { .. } => Self::Clean,
+            CoreCommand::ApplySmartCareSafe { .. } => Self::SmartCareApply,
+            CoreCommand::RunHygieneProfile { .. } => Self::HygieneProfile,
+            CoreCommand::RecordElevatedAudit { .. } => Self::ElevatedAudit,
+            CoreCommand::ReapAgents { .. } => Self::Reap,
+            CoreCommand::ScanDisk { .. } => Self::DiskTree,
+            CoreCommand::ListHiddenSpaceInsights => Self::HiddenSpaceInsights,
+            CoreCommand::FindLargeOld { .. } => Self::DiskLargeOld,
+            CoreCommand::FindDuplicates { .. } => Self::DiskDuplicates,
+            CoreCommand::FindMediaDuplicates { .. } => Self::MediaDuplicates,
+            CoreCommand::ScanBrokenFiles { .. } => Self::BrokenFiles,
+            CoreCommand::ListSentinelEvents { .. } => Self::SentinelEvents,
+            CoreCommand::AcknowledgeSentinelEvent { .. } => Self::SentinelAcknowledge,
+            CoreCommand::SentinelStatus => Self::SentinelStatus,
+            CoreCommand::InstallSentinelService | CoreCommand::UninstallSentinelService => {
+                Self::SentinelService
+            }
+            CoreCommand::ScanAgents => Self::AgentsScan,
+            CoreCommand::TakeJunkSnapshot => Self::Snapshot,
+            CoreCommand::GenerateJunkReport { .. } => Self::JunkReport,
+            CoreCommand::InstallRadarTimer { .. } | CoreCommand::UninstallRadarTimer => {
+                Self::RadarTimer
+            }
+            CoreCommand::RadarTimerStatus => Self::RadarTimerStatus,
+            CoreCommand::HygieneTimerStatus { .. } => Self::HygieneTimerStatus,
+            CoreCommand::InstallHygieneTimer { .. } | CoreCommand::UninstallHygieneTimer { .. } => {
+                Self::HygieneTimerSet
+            }
+            CoreCommand::CheckUpdate { .. } => Self::UpdateCheck,
+            CoreCommand::ApplyUpdate { .. } => Self::UpdateApply,
+            CoreCommand::GetTouchIdStatus => Self::TouchIdStatus,
+            CoreCommand::SetTouchId { .. } => Self::TouchIdSet,
+            CoreCommand::ScanUniversalApps { .. } => Self::UniversalAppsScan,
+            CoreCommand::SlimUniversalApps { .. } => Self::UniversalAppsSlim,
+            CoreCommand::ListAuditLogs { .. } => Self::AuditLogs,
+            CoreCommand::ListDiagnosticLogs { .. } => Self::DiagnosticLogs,
+            CoreCommand::ListStartup => Self::ToolsStartup,
+            CoreCommand::UninstallApp { .. } => Self::Uninstall,
+            CoreCommand::SetStartupEnabled { .. } => Self::StartupToggle,
+            CoreCommand::GetAutoStartStatus => Self::AutoStartStatus,
+            CoreCommand::SetAutoStart { .. } => Self::AutoStartSet,
+            CoreCommand::ScanOptimizations => Self::ScanOptimizations,
+            CoreCommand::ApplyOptimization { .. } => Self::ApplyOptimization,
+            CoreCommand::SaveConfig(_) => Self::SaveConfig,
+            CoreCommand::ScanTrashAndAuditUndo => Self::RecoveryTrash,
+            CoreCommand::RestoreTrashItems { .. }
+            | CoreCommand::RestoreSnapshotItems { .. }
+            | CoreCommand::ExportRecoveryCandidates { .. } => Self::RecoveryExport,
+            CoreCommand::ListSnapshots => Self::RecoverySnapshots,
+            CoreCommand::BrowseSnapshotDir { .. } => Self::RecoverySnapshotBrowse,
+            CoreCommand::ListRecoveryDrives => Self::RecoveryDrives,
+            CoreCommand::InspectRecoverySource { .. } => Self::RecoverySourceInspect,
+            CoreCommand::ReadRecoverySourceHex { .. } => Self::RecoverySourceHex,
+            CoreCommand::CheckRecoveryDestination { .. } => Self::RecoveryDestCheck,
+            CoreCommand::PreviewRecoveryCandidate { .. } => Self::RecoveryPreview,
+            CoreCommand::StartRecoveryScan { .. } => Self::RecoveryScan,
+            CoreCommand::CreateDiskImage { .. } => Self::RecoveryImage,
+            CoreCommand::ListRecoverySessions { .. } => Self::RecoverySessions,
+            CoreCommand::LoadRecoverySession { .. } => Self::RecoverySessionLoad,
+            CoreCommand::DeleteRecoverySession { .. } => Self::RecoverySessionDelete,
+        }
+    }
+
+    fn is_cancellable_scan(self) -> bool {
+        matches!(
+            self,
+            Self::HardwareHealth
+                | Self::ProcessNetwork
+                | Self::CleanerScan
+                | Self::ExternalVolumeScan
+                | Self::SmartCareScan
+                | Self::DiskTree
+                | Self::HiddenSpaceInsights
+                | Self::DiskLargeOld
+                | Self::DiskDuplicates
+                | Self::MediaDuplicates
+                | Self::BrokenFiles
+                | Self::AgentsScan
+                | Self::JunkReport
+                | Self::RadarTimerStatus
+                | Self::HygieneTimerStatus
+                | Self::AuditLogs
+                | Self::DiagnosticLogs
+                | Self::ToolsApps
+                | Self::ToolsInstalledApps
+                | Self::ToolsOrphans
+                | Self::ToolsOutdated
+                | Self::ToolsStartup
+                | Self::SentinelStatus
+                | Self::SentinelEvents
+                | Self::AutoStartStatus
+                | Self::TouchIdStatus
+                | Self::UniversalAppsScan
+                | Self::ScanOptimizations
+                | Self::UpdateCheck
+                | Self::RecoveryTrash
+                | Self::RecoverySnapshots
+                | Self::RecoverySnapshotBrowse
+                | Self::RecoveryDrives
+                | Self::RecoverySourceInspect
+                | Self::RecoverySourceHex
+                | Self::RecoveryDestCheck
+                | Self::RecoveryPreview
+                | Self::RecoveryScan
+                | Self::RecoverySessions
+                | Self::RecoverySessionLoad
+        )
+    }
+
+    fn busy_op(self) -> Option<BusyOp> {
+        match self {
+            Self::CleanerScan => Some(BusyOp::CleanerScan),
+            Self::ExternalVolumeScan => Some(BusyOp::ExternalVolumeScan),
+            Self::SmartCareScan => Some(BusyOp::SmartCareScan),
+            Self::Clean => Some(BusyOp::Clean),
+            Self::SmartCareApply => Some(BusyOp::SmartCareApply),
+            Self::HygieneProfile => Some(BusyOp::HygieneProfile),
+            Self::Reap => Some(BusyOp::Reap),
+            Self::DiskTree => Some(BusyOp::DiskTree),
+            Self::DiskLargeOld => Some(BusyOp::DiskLargeOld),
+            Self::DiskDuplicates => Some(BusyOp::DiskDuplicates),
+            Self::MediaDuplicates => Some(BusyOp::DiskMediaDuplicates),
+            Self::BrokenFiles => Some(BusyOp::DiskBrokenFiles),
+            Self::AgentsScan => Some(BusyOp::AgentsScan),
+            Self::Snapshot => Some(BusyOp::Snapshot),
+            Self::JunkReport => Some(BusyOp::JunkReport),
+            Self::RadarTimer => Some(BusyOp::RadarTimer),
+            Self::AuditLogs => Some(BusyOp::AuditLogs),
+            Self::DiagnosticLogs => Some(BusyOp::DiagnosticLogs),
+            Self::ToolsApps => Some(BusyOp::ToolsApps),
+            Self::ToolsInstalledApps => Some(BusyOp::ToolsInstalledApps),
+            Self::ToolsOrphans => Some(BusyOp::ToolsOrphans),
+            Self::ToolsOutdated => Some(BusyOp::ToolsOutdated),
+            Self::ToolsStartup => Some(BusyOp::ToolsStartup),
+            Self::SentinelStatus => Some(BusyOp::SentinelStatus),
+            Self::SentinelService => Some(BusyOp::SentinelService),
+            Self::SentinelEvents => Some(BusyOp::SentinelEvents),
+            Self::AutoStartStatus => Some(BusyOp::AutoStartStatus),
+            Self::AutoStartSet => Some(BusyOp::AutoStartSet),
+            Self::Uninstall => Some(BusyOp::Uninstall),
+            Self::ScanOptimizations => Some(BusyOp::Optimizations),
+            Self::ApplyOptimization => Some(BusyOp::ApplyOptimization),
+            Self::UpdateCheck => Some(BusyOp::UpdateCheck),
+            Self::UpdateApply => Some(BusyOp::UpdateApply),
+            Self::RecoveryTrash => Some(BusyOp::RecoveryTrash),
+            Self::RecoverySnapshots => Some(BusyOp::RecoverySnapshots),
+            Self::RecoverySnapshotBrowse => Some(BusyOp::RecoverySnapshotBrowse),
+            Self::RecoveryDrives => Some(BusyOp::RecoveryDrives),
+            Self::RecoverySourceInspect => Some(BusyOp::RecoverySourceInspect),
+            Self::RecoveryScan => Some(BusyOp::RecoveryScan),
+            Self::RecoveryExport => Some(BusyOp::RecoveryExport),
+            Self::RecoveryImage => Some(BusyOp::RecoveryImage),
+            Self::RecoverySessions => Some(BusyOp::RecoverySessions),
+            Self::RecoverySessionLoad => Some(BusyOp::RecoverySessionLoad),
+            Self::RecoverySessionDelete => Some(BusyOp::RecoverySessionDelete),
+            Self::DetectPlatform
+            | Self::Resources
+            | Self::HardwareHealth
+            | Self::ProcessNetwork
+            | Self::HiddenSpaceInsights
+            | Self::ElevatedAudit
+            | Self::RadarTimerStatus
+            | Self::HygieneTimerStatus
+            | Self::HygieneTimerSet
+            | Self::SentinelAcknowledge
+            | Self::TouchIdStatus
+            | Self::TouchIdSet
+            | Self::UniversalAppsScan
+            | Self::UniversalAppsSlim
+            | Self::StartupToggle
+            | Self::SaveConfig
+            | Self::RecoverySourceHex
+            | Self::RecoveryDestCheck
+            | Self::RecoveryPreview => None,
+        }
+    }
+}
+
+pub(super) enum TaggedCoreMsg {
+    Event {
+        kind: TaskKind,
+        generation: u64,
+        event: Box<CoreEvent>,
+    },
+    Done {
+        kind: TaskKind,
+        generation: u64,
+    },
+}
+
+pub(super) struct TaskTracker {
+    root_cancel: CancellationToken,
+    slots: HashMap<TaskKind, (u64, CancellationToken)>,
+    in_flight: HashSet<(TaskKind, u64)>,
+    resource_in_flight: bool,
+}
+
+impl TaskTracker {
+    pub(super) fn new(root_cancel: CancellationToken) -> Self {
+        Self {
+            root_cancel,
+            slots: HashMap::new(),
+            in_flight: HashSet::new(),
+            resource_in_flight: false,
+        }
+    }
+
+    pub(super) fn spawn(
+        &mut self,
+        backend: Arc<dyn CoreBackend>,
+        cmd: CoreCommand,
+        tagged_tx: mpsc::Sender<TaggedCoreMsg>,
+    ) {
+        let kind = TaskKind::from_command(&cmd);
+        if kind == TaskKind::Resources && self.resource_in_flight {
+            return;
+        }
+        if kind.is_cancellable_scan()
+            && let Some((_, prev_cancel)) = self.slots.get(&kind)
+        {
+            prev_cancel.cancel();
+        }
+        let next_gen = self.slots.get(&kind).map_or(1, |(g, _)| g + 1);
+        let child_cancel = self.root_cancel.child_token();
+        self.slots.insert(kind, (next_gen, child_cancel.clone()));
+        self.in_flight.insert((kind, next_gen));
+        if kind == TaskKind::Resources {
+            self.resource_in_flight = true;
+        }
+
+        let (local_tx, mut local_rx) = mpsc::channel::<CoreEvent>(64);
+        let fwd_tx = tagged_tx.clone();
+        let fwd_cancel = child_cancel.clone();
+        let fwd_handle = tokio::spawn(async move {
+            while let Some(evt) = local_rx.recv().await {
+                if fwd_cancel.is_cancelled() && kind.is_cancellable_scan() {
+                    break;
+                }
+                if fwd_tx
+                    .send(TaggedCoreMsg::Event {
+                        kind,
+                        generation: next_gen,
+                        event: Box::new(evt),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let exec_cancel = child_cancel.clone();
+        let exec_tx = tagged_tx.clone();
+        let exec_handle = tokio::spawn(async move {
+            let res = backend.execute(cmd, local_tx, exec_cancel.clone()).await;
+            if let Err(join_err) = fwd_handle.await {
+                tracing::debug!(%join_err, "event forwarder task ended unexpectedly");
+            }
+            if let Err(err) = res
+                && !(matches!(
+                    err,
+                    BroomieError::Cancelled | BroomieError::ElevationAuthFailed(_)
+                ) || exec_cancel.is_cancelled())
+                && let Err(send_err) = exec_tx
+                    .send(TaggedCoreMsg::Event {
+                        kind,
+                        generation: next_gen,
+                        event: Box::new(CoreEvent::Error(err.to_string())),
+                    })
+                    .await
+            {
+                tracing::debug!(%send_err, "tagged event channel closed");
+            }
+        });
+
+        tokio::spawn(async move {
+            if let Err(join_err) = exec_handle.await {
+                tracing::error!(%join_err, ?kind, "core backend task terminated abnormally");
+                if !child_cancel.is_cancelled()
+                    && let Err(send_err) = tagged_tx
+                        .send(TaggedCoreMsg::Event {
+                            kind,
+                            generation: next_gen,
+                            event: Box::new(CoreEvent::Error(format!(
+                                "Background task failed unexpectedly: {join_err}"
+                            ))),
+                        })
+                        .await
+                {
+                    tracing::debug!(%send_err, "tagged event channel closed");
+                }
+            }
+            if let Err(send_err) = tagged_tx
+                .send(TaggedCoreMsg::Done {
+                    kind,
+                    generation: next_gen,
+                })
+                .await
+            {
+                tracing::debug!(%send_err, "tagged done channel closed");
+            }
+        });
+    }
+
+    fn is_current(&self, kind: TaskKind, generation: u64) -> bool {
+        if !kind.is_cancellable_scan() {
+            return true;
+        }
+        self.slots
+            .get(&kind)
+            .is_some_and(|(cur, _)| *cur == generation)
+    }
+
+    fn mark_done(&mut self, kind: TaskKind, generation: u64) {
+        self.in_flight.remove(&(kind, generation));
+        if kind == TaskKind::Resources
+            && self
+                .slots
+                .get(&kind)
+                .is_some_and(|(cur, _)| *cur == generation)
+        {
+            self.resource_in_flight = false;
+        }
+    }
+
+    fn has_in_flight_busy_op(&self, op: BusyOp) -> bool {
+        self.in_flight.iter().any(|(k, _)| k.busy_op() == Some(op))
+    }
+
+    pub(super) fn active_busy_count(&self) -> usize {
+        self.in_flight
+            .iter()
+            .filter(|(k, _)| k.busy_op().is_some())
+            .count()
+    }
+}
+
+struct InputReaderHandle {
+    stop_flag: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InputReaderHandle {
+    fn spawn(input_tx: mpsc::Sender<CrosstermEvent>) -> Result<Self, TuiError> {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let flag = stop_flag.clone();
+        let handle = std::thread::Builder::new()
+            .name("broomie-tui-input".to_string())
+            .spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    match crossterm::event::poll(Duration::from_millis(50)) {
+                        Ok(true) => match crossterm::event::read() {
+                            Ok(evt) => {
+                                let mut pending = Some(evt);
+                                while let Some(ev) = pending.take() {
+                                    if flag.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    match input_tx.try_send(ev) {
+                                        Ok(()) => break,
+                                        Err(mpsc::error::TrySendError::Full(ev)) => {
+                                            pending = Some(ev);
+                                            std::thread::sleep(Duration::from_millis(10));
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => return,
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::debug!(%err, "crossterm event read error");
+                                break;
+                            }
+                        },
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::debug!(%err, "crossterm poll error");
+                            break;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop_flag,
+            handle: Some(handle),
+        })
+    }
+
+    fn stop_and_join(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take()
+            && let Err(err) = handle.join()
+        {
+            tracing::debug!(?err, "tui input reader thread panicked");
+        }
+    }
+
+    async fn stop_and_join_async(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            match tokio::task::spawn_blocking(move || handle.join()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => tracing::debug!(?err, "tui input reader thread panicked"),
+                Err(join_err) => {
+                    tracing::debug!(%join_err, "spawn_blocking join for input reader failed");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for InputReaderHandle {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_sigterm(sig: &mut tokio::signal::unix::Signal) {
+    let _ = sig.recv().await;
+}
+
+#[cfg(not(unix))]
+async fn wait_for_sigterm(_: &mut ()) {
+    std::future::pending::<()>().await;
+}
+
+fn clear_task_pending_flags(state: &mut AppState, kind: TaskKind) {
+    match kind {
+        TaskKind::SentinelStatus | TaskKind::SentinelService => {
+            state.sentinel_toggle_pending = false;
+        }
+        TaskKind::AutoStartStatus | TaskKind::AutoStartSet => {
+            state.auto_start_toggle_pending = false;
+        }
+        TaskKind::RecoveryDestCheck => {
+            state.recovery_pending_export = false;
+        }
+        TaskKind::RecoveryScan => {
+            state.recovery_scan_progress = None;
+        }
+        TaskKind::RecoveryImage => {
+            state.recovery_image_progress = None;
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn apply_tagged_core_msg(
+    msg: TaggedCoreMsg,
+    tracker: &mut TaskTracker,
+    state: &mut AppState,
+) -> bool {
+    match msg {
+        TaggedCoreMsg::Event {
+            kind,
+            generation,
+            event,
+        } => {
+            if !tracker.is_current(kind, generation) {
+                return false;
+            }
+            match *event {
+                CoreEvent::SentinelEventAcknowledged { .. }
+                | CoreEvent::HygieneTimerUpdated { .. }
+                | CoreEvent::ExternalVolumeScanned { .. }
+                | CoreEvent::TouchIdStatusReady(_)
+                | CoreEvent::TouchIdUpdated { .. }
+                | CoreEvent::SlimCandidatesReady(_)
+                | CoreEvent::SlimApplied(_) => {}
+                CoreEvent::Error(msg) => {
+                    if let Some(op) = kind.busy_op() {
+                        state.finish_busy(op);
+                    }
+                    clear_task_pending_flags(state, kind);
+                    if matches!(kind, TaskKind::Clean | TaskKind::ApplyOptimization) {
+                        state.handle_elevation_submit_error(&msg);
+                    }
+                    state.record_core_error(msg);
+                }
+                other => state.apply_event(other),
+            }
+            true
+        }
+        TaggedCoreMsg::Done { kind, generation } => {
+            let was_busy = state.is_busy;
+            let was_submitting = state.elevation_modal.as_ref().is_some_and(|m| m.submitting);
+            tracker.mark_done(kind, generation);
+            if tracker.is_current(kind, generation) {
+                if let Some(op) = kind.busy_op()
+                    && !tracker.has_in_flight_busy_op(op)
+                {
+                    state.finish_busy(op);
+                }
+                clear_task_pending_flags(state, kind);
+                if matches!(kind, TaskKind::Clean | TaskKind::ApplyOptimization)
+                    && let Some(modal) = &mut state.elevation_modal
+                    && modal.submitting
+                {
+                    modal.submitting = false;
+                }
+            }
+            if tracker.active_busy_count() == 0 && state.is_busy {
+                state.clear_busy();
+            }
+            let is_submitting = state.elevation_modal.as_ref().is_some_and(|m| m.submitting);
+            was_busy != state.is_busy || was_submitting != is_submitting
+        }
+    }
+}
+
+const FAST_UI_TICK: Duration = Duration::from_millis(150);
+const IDLE_UI_TICK: Duration = Duration::from_millis(750);
+
+/// Returns the UI tick interval for [`run_tui`]: fast (`150ms`) while busy or toast
+/// animations are active, and relaxed (`750ms`) when completely idle.
+pub fn tui_ui_tick_interval(state: &AppState) -> Duration {
+    if state.is_busy || !state.toasts.is_empty() {
+        FAST_UI_TICK
+    } else {
+        IDLE_UI_TICK
+    }
+}
+
+/// Runs the interactive 9-tab Ratatui TUI until the user exits (`q` / `Ctrl+C`).
+pub async fn run_tui(
+    backend: Arc<dyn CoreBackend>,
+    initial_tab: Option<TabId>,
+) -> Result<(), TuiError> {
+    let mut guard = TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
+    terminal.clear()?;
+
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(not(unix))]
+    let mut sigterm = ();
+
+    let mut state = AppState::new(
+        backend.profile(),
+        backend.config(),
+        backend.paths(),
+        initial_tab,
+    )
+    .with_runtime_info(backend.runtime_info());
+
+    let (core_tx, mut core_rx) = mpsc::channel::<TaggedCoreMsg>(128);
+    let (input_tx, mut input_rx) = mpsc::channel::<CrosstermEvent>(128);
+    let (clip_tx, mut clip_rx) = mpsc::channel::<ClipboardResult>(16);
+    let cancel = CancellationToken::new();
+    let mut tracker = TaskTracker::new(cancel.clone());
+    let clipboard_worker = PersistentClipboard::spawn(clip_tx)?;
+
+    // Background crossterm event reader thread (stopped & joined whenever suspending for elevation)
+    let mut input_reader = Some(InputReaderHandle::spawn(input_tx.clone())?);
+
+    // Kick off initial telemetry & data fetch
+    tracker.spawn(
+        backend.clone(),
+        CoreCommand::DetectPlatform,
+        core_tx.clone(),
+    );
+    tracker.spawn(
+        backend.clone(),
+        CoreCommand::SampleResources,
+        core_tx.clone(),
+    );
+    tracker.spawn(backend.clone(), CoreCommand::ScanAgents, core_tx.clone());
+    if state.active_tab != TabId::Update {
+        tracker.spawn(
+            backend.clone(),
+            CoreCommand::CheckUpdate {
+                repo: DEFAULT_UPDATE_REPO.to_string(),
+                target_package: UpdatePackage::Cli,
+                force: false,
+            },
+            core_tx.clone(),
+        );
+    }
+    for effect in state.effects_for_tab_entry() {
+        if let TuiEffect::DispatchCore(cmd) = effect {
+            tracker.spawn(backend.clone(), cmd, core_tx.clone());
+        }
+    }
+
+    let mut resource_tick = tokio::time::interval(Duration::from_secs(2));
+    resource_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut next_ui_tick = tokio::time::Instant::now() + tui_ui_tick_interval(&state);
+
+    let mut last_diag_id = global_diagnostics().latest_id();
+    let mut running = true;
+    let mut needs_redraw = true;
+    while running {
+        if needs_redraw {
+            state.runtime_info = backend.runtime_info();
+            terminal.draw(|frame| render_app(frame, &mut state))?;
+            needs_redraw = false;
+        }
+        let desired_tick = tokio::time::Instant::now() + tui_ui_tick_interval(&state);
+        if next_ui_tick > desired_tick {
+            next_ui_tick = desired_tick;
+        }
+
+        tokio::select! {
+            _ = wait_for_sigterm(&mut sigterm) => {
+                running = false;
+            }
+            core_opt = core_rx.recv() => {
+                let Some(msg) = core_opt else {
+                    break;
+                };
+                if apply_tagged_core_msg(msg, &mut tracker, &mut state) {
+                    needs_redraw = true;
+                }
+            }
+            term_opt = input_rx.recv() => {
+                let Some(term_evt) = term_opt else {
+                    break;
+                };
+                let action = match term_evt {
+                    CrosstermEvent::Key(k) => map_key_event(k, &state),
+                    CrosstermEvent::Mouse(m) => map_mouse_event(m),
+                    CrosstermEvent::Resize(_, _) => {
+                        needs_redraw = true;
+                        Action::Noop
+                    }
+                    _ => Action::Noop,
+                };
+                if action != Action::Noop {
+                    needs_redraw = true;
+                }
+                let effects = state.apply_action(action);
+                for effect in effects {
+                    match effect {
+                        TuiEffect::Quit => {
+                            running = false;
+                            break;
+                        }
+                        TuiEffect::DispatchCore(cmd) => {
+                            tracker.spawn(backend.clone(), cmd, core_tx.clone());
+                        }
+                        TuiEffect::CopyClipboard(cmd_str) => {
+                            clipboard_worker.copy_async(cmd_str);
+                        }
+                        TuiEffect::RunElevated { item, plan } => {
+                            // Stop & join stdin reader before entering cooked mode for sudo/elevation
+                            if let Some(mut reader) = input_reader.take() {
+                                reader.stop_and_join_async().await;
+                            }
+                            let elev_res = suspend_for_elevation_outcome_with_async_runner(
+                                &mut guard,
+                                &backend,
+                                &item,
+                                &plan,
+                                run_interactive_elevated_command,
+                            )
+                            .await;
+                            input_reader = Some(InputReaderHandle::spawn(input_tx.clone())?);
+                            match elev_res {
+                                Ok(res) if res.succeeded => {
+                                    state.prune_cleaned_item_ids(std::slice::from_ref(&item.id));
+                                    state.set_banner(StatusLevel::Success, res.summary_msg);
+                                }
+                                Ok(res) => {
+                                    state.set_banner(StatusLevel::Warning, res.summary_msg);
+                                }
+                                Err(err) => state.set_banner(StatusLevel::Error, err.to_string()),
+                            }
+                            terminal.clear()?;
+                            needs_redraw = true;
+                        }
+                        TuiEffect::RunElevatedCore(cmd) => {
+                            // Stop & join stdin reader and suspend raw mode before interactive TTY elevation
+                            if let Some(mut reader) = input_reader.take() {
+                                reader.stop_and_join_async().await;
+                            }
+                            let kind = TaskKind::from_command(&cmd);
+                            let child_cancel = cancel.child_token();
+                            let (local_tx, mut local_rx) = mpsc::channel::<CoreEvent>(64);
+                            guard.suspend()?;
+                            println!("\n[broomie] Running elevated operation...\n");
+                            let exec_res = tokio::select! {
+                                res = backend.execute(cmd, local_tx, child_cancel.clone()) => Some(res),
+                                _ = wait_for_sigterm(&mut sigterm) => {
+                                    child_cancel.cancel();
+                                    running = false;
+                                    None
+                                }
+                            };
+                            while let Ok(evt) = local_rx.try_recv() {
+                                state.apply_event(evt);
+                            }
+                            if let Some(Err(err)) = exec_res {
+                                let msg = err.to_string();
+                                if !matches!(
+                                    err,
+                                    BroomieError::Cancelled | BroomieError::ElevationAuthFailed(_)
+                                ) {
+                                    state.record_core_error(msg.clone());
+                                }
+                                if matches!(kind, TaskKind::Clean | TaskKind::ApplyOptimization) {
+                                    state.handle_elevation_submit_error(&msg);
+                                }
+                            }
+                            if let Some(op) = kind.busy_op()
+                                && !tracker.has_in_flight_busy_op(op)
+                            {
+                                state.finish_busy(op);
+                            }
+                            if matches!(kind, TaskKind::Clean | TaskKind::ApplyOptimization)
+                                && let Some(modal) = &mut state.elevation_modal
+                                && modal.submitting
+                            {
+                                modal.submitting = false;
+                            }
+                            if running {
+                                let resume_res = guard.resume();
+                                input_reader = Some(InputReaderHandle::spawn(input_tx.clone())?);
+                                resume_res?;
+                                terminal.clear()?;
+                                needs_redraw = true;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Some(clip_res) = clip_rx.recv() => {
+                if clip_res.cmd.starts_with("## Broomie Diagnostic Report") {
+                    match clip_res.result {
+                        Ok(()) => {
+                            state.set_banner_only(
+                                StatusLevel::Success,
+                                tr(state.language, "status.bug_report_copied"),
+                            );
+                        }
+                        Err(_) => {
+                            state.set_banner(
+                                StatusLevel::Warning,
+                                tr(state.language, "status.clipboard_fallback_generic"),
+                            );
+                        }
+                    }
+                } else if clip_res.cmd.starts_with("https://")
+                    || clip_res.cmd.starts_with("http://")
+                {
+                    match clip_res.result {
+                        Ok(()) => {
+                            let msg = match state.language {
+                                Language::En => format!(
+                                    "Copied release URL to clipboard ({})",
+                                    clip_res.cmd
+                                ),
+                                Language::Vi => format!(
+                                    "Đã sao chép URL phát hành vào clipboard ({})",
+                                    clip_res.cmd
+                                ),
+                            };
+                            state.set_banner(StatusLevel::Success, msg);
+                        }
+                        Err(_) => {
+                            state.set_banner(
+                                StatusLevel::Warning,
+                                format!(
+                                    "{}{}",
+                                    tr(state.language, "status.clipboard_fallback"),
+                                    clip_res.cmd
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    state.copy_elevation_cmd_with(&clip_res.cmd, |_| clip_res.result);
+                }
+                needs_redraw = true;
+            }
+            _ = resource_tick.tick() => {
+                tracker.spawn(backend.clone(), CoreCommand::SampleResources, core_tx.clone());
+            }
+            _ = tokio::time::sleep_until(next_ui_tick) => {
+                let new_diags = global_diagnostics().entries_since(last_diag_id);
+                if !new_diags.is_empty() {
+                    for entry in new_diags {
+                        last_diag_id = last_diag_id.max(entry.id);
+                        state.push_diagnostic(entry, true);
+                    }
+                    needs_redraw = true;
+                }
+                if state.prune_expired_toasts(Instant::now()) {
+                    needs_redraw = true;
+                }
+                if state.is_busy {
+                    state.throbber_state.calc_next();
+                    needs_redraw = true;
+                }
+                next_ui_tick = tokio::time::Instant::now() + tui_ui_tick_interval(&state);
+            }
+        }
+    }
+
+    cancel.cancel();
+    drop(input_rx);
+    if let Some(mut reader) = input_reader.take() {
+        reader.stop_and_join_async().await;
+    }
+    guard.restore();
+    drop(clipboard_worker);
+    Ok(())
+}

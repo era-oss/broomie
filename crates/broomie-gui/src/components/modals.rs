@@ -278,28 +278,50 @@ fn mount_elevation_modal<S: GuiHost>(
         let summary = if prompt.elevated_items.len() == 1 {
             prompt.elevated_items[0].0.label.clone()
         } else {
-            format!("{} elevated items", prompt.elevated_items.len())
+            format!(
+                "{} {}",
+                prompt.elevated_items.len(),
+                tr(lang, "gui.elevate.items_suffix")
+            )
         };
         (summary, first_cmd)
     } else {
         match &prompt.target {
             crate::state::ElevationTarget::TouchId { enabled, dry_run } => (
                 format!(
-                    "Touch ID for sudo ({}{})",
-                    if *enabled { "Enable" } else { "Disable" },
-                    if *dry_run { ", Dry-Run" } else { "" }
+                    "{} ({}{})",
+                    tr(lang, "macos.touchid_title"),
+                    if *enabled {
+                        tr(lang, "gui.apps.startup_enabled")
+                    } else {
+                        tr(lang, "gui.apps.startup_disabled")
+                    },
+                    if *dry_run {
+                        format!(", {}", tr(lang, "gui.opt.dry_run"))
+                    } else {
+                        String::new()
+                    }
                 ),
                 "sudo tee /etc/pam.d/sudo_local".to_string(),
             ),
             crate::state::ElevationTarget::Slim { paths, dry_run } => (
                 format!(
-                    "Universal App Slimmer ({} bundle(s){})",
+                    "{} ({} {}{})",
+                    tr(lang, "gui.elevate.slimmer_title"),
                     paths.len(),
-                    if *dry_run { ", Dry-Run" } else { "" }
+                    tr(lang, "gui.elevate.bundles_unit"),
+                    if *dry_run {
+                        format!(", {}", tr(lang, "gui.opt.dry_run"))
+                    } else {
+                        String::new()
+                    }
                 ),
                 "sudo lipo -thin arm64 ...".to_string(),
             ),
-            _ => ("Elevated Operation".to_string(), String::new()),
+            _ => (
+                tr(lang, "gui.elevate.default_target").to_string(),
+                String::new(),
+            ),
         }
     };
 
@@ -323,7 +345,7 @@ fn mount_elevation_modal<S: GuiHost>(
     if prompt.password_supported {
         let pw_input = TextInput::new(&state.widgets.password_edit)
             .placeholder(tr(lang, "gui.elevate.password_placeholder"))
-            .label("Admin password")
+            .label(tr(lang, "gui.elevate.password_label"))
             .secure()
             .width(None)
             .disabled(prompt.submitting)
@@ -345,7 +367,11 @@ fn mount_elevation_modal<S: GuiHost>(
     }
 
     if let Some(err) = &prompt.error {
-        let err_msg = format!("{err} (attempt {})", prompt.attempts);
+        let err_msg = format!(
+            "{err} ({} {})",
+            tr(lang, "gui.elevate.attempt"),
+            prompt.attempts
+        );
         body = body.child(
             row()
                 .key("elevation-error")
@@ -438,7 +464,14 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
             id: format!("nav:{}", section.nav_key()),
             label: tr(lang, section.i18n_key()).to_string(),
             category: nav_cat.clone(),
-            shortcut: (section == GuiSection::Recovery).then(|| "Ctrl+Shift+R".to_string()),
+            shortcut: (section == GuiSection::Recovery).then(|| {
+                if cfg!(target_os = "macos") {
+                    "Cmd+Shift+R"
+                } else {
+                    "Ctrl+Shift+R"
+                }
+                .to_string()
+            }),
             action: CommandPaletteAction::Navigate(section),
         })
         .collect();
@@ -448,7 +481,14 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
             id: "act:refresh".to_string(),
             label: tr(lang, "jobs.refresh").to_string(),
             category: act_cat.clone(),
-            shortcut: Some("Ctrl+R".to_string()),
+            shortcut: Some(
+                if cfg!(target_os = "macos") {
+                    "Cmd+R"
+                } else {
+                    "Ctrl+R"
+                }
+                .to_string(),
+            ),
             action: CommandPaletteAction::RefreshCurrentSection,
         },
         CommandPaletteEntry {
@@ -543,7 +583,7 @@ fn mount_command_palette<S: GuiHost>(
 
     let search_box = TextInput::new(&state.widgets.palette_edit)
         .placeholder(tr(lang, "gui.palette.placeholder"))
-        .label("Command Palette")
+        .label(tr(lang, "nav.palette_btn"))
         .leading_icon(&glyphs::SEARCH)
         .width(None)
         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.palette_edit)
@@ -760,9 +800,10 @@ fn mount_jobs_drawer<S: GuiHost>(
                         .child(text(&job.label).font(k.ty.ui_medium).color(k.c.text_base))
                         .child(
                             text(format!(
-                                "{} • {} events",
+                                "{} • {} {}",
                                 tr(lang, state_key),
-                                job.event_count
+                                job.event_count,
+                                tr(lang, "jobs.events_suffix")
                             ))
                             .font(k.ty.small)
                             .color(k.c.text_muted),

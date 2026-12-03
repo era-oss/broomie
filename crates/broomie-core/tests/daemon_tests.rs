@@ -150,16 +150,16 @@ fn protocol_roundtrip_and_schema_validation() {
         },
         ClientFrame::Execute {
             req_id: 1,
-            cmd: CoreCommand::DetectPlatform,
+            cmd: Box::new(CoreCommand::DetectPlatform),
         },
         ClientFrame::Cancel { req_id: 1 },
         ClientFrame::SubmitJob {
             req_id: 2,
             label: "scan".to_string(),
-            cmd: CoreCommand::ScanDisk {
+            cmd: Box::new(CoreCommand::ScanDisk {
                 root: PathBuf::from("/tmp"),
                 max_depth: Some(2),
-            },
+            }),
         },
         ClientFrame::ListJobs { req_id: 3 },
         ClientFrame::AttachJob {
@@ -197,14 +197,14 @@ fn protocol_roundtrip_and_schema_validation() {
             active_jobs: 0,
             active_mutating_tasks: 0,
             socket_path: "/tmp/broomie.sock".to_string(),
-            profile: profile.clone(),
-            config: cfg,
-            paths,
+            profile: Box::new(profile.clone()),
+            config: Box::new(cfg),
+            paths: Box::new(paths),
             passwordless_elevation: false,
         },
         ServerFrame::Event {
             req_id: 1,
-            event: CoreEvent::PlatformDetected(profile),
+            event: Box::new(CoreEvent::PlatformDetected(Box::new(profile))),
         },
         ServerFrame::CommandDone {
             req_id: 1,
@@ -222,11 +222,11 @@ fn protocol_roundtrip_and_schema_validation() {
         ServerFrame::JobEvent {
             req_id: 4,
             job_id: "job-1".to_string(),
-            event: CoreEvent::ScanProgress {
+            event: Box::new(CoreEvent::ScanProgress {
                 module_id: "disk".to_string(),
                 scanned_files: 10,
                 found_bytes: 1024,
-            },
+            }),
         },
         ServerFrame::JobDone { req_id: 4, job },
         ServerFrame::JobCancelled {
@@ -971,14 +971,14 @@ async fn security_isolation_elevated_ipc_rejected_and_local_routing_plus_standal
         &mut write_half,
         &ClientFrame::Execute {
             req_id: 99,
-            cmd: CoreCommand::CleanItemsElevated {
+            cmd: Box::new(CoreCommand::CleanItemsElevated {
                 items: vec![dummy_item.clone()],
                 mode: DeletionMode::DryRun,
                 allow_active: false,
                 credential: ElevationCredential::Password(ElevationPassword::new(
                     "secret-never-sent".to_string(),
                 )),
-            },
+            }),
         },
     )
     .await
@@ -1026,11 +1026,11 @@ async fn security_isolation_elevated_ipc_rejected_and_local_routing_plus_standal
         &mut write_half,
         &ClientFrame::Execute {
             req_id: 100,
-            cmd: CoreCommand::ApplyOptimization {
-                recommendation: elev_opt,
+            cmd: Box::new(CoreCommand::ApplyOptimization {
+                recommendation: Box::new(elev_opt),
                 dry_run: true,
                 credential: ElevationCredential::NativePrompt,
-            },
+            }),
         },
     )
     .await
@@ -1313,9 +1313,15 @@ async fn gui_client_shares_daemon_control_and_falls_back_cleanly() {
             },
         ),
     ] {
-        write_frame(&mut write_half, &ClientFrame::Execute { req_id, cmd })
-            .await
-            .expect("send elevated cmd");
+        write_frame(
+            &mut write_half,
+            &ClientFrame::Execute {
+                req_id,
+                cmd: Box::new(cmd),
+            },
+        )
+        .await
+        .expect("send elevated cmd");
         let reply = read_frame::<_, ServerFrame>(&mut reader)
             .await
             .expect("read reply")
@@ -1624,9 +1630,11 @@ async fn daemon_mid_rpc_socket_close_fails_all_pending_rpcs_promptly() {
             active_jobs: 0,
             active_mutating_tasks: 0,
             socket_path: String::new(),
-            profile: test_profile(),
-            config: BroomieConfig::default(),
-            paths: StandardPaths::for_home(PathBuf::from("/tmp/broomie-mid-drop")),
+            profile: Box::new(test_profile()),
+            config: Box::new(BroomieConfig::default()),
+            paths: Box::new(StandardPaths::for_home(PathBuf::from(
+                "/tmp/broomie-mid-drop",
+            ))),
             passwordless_elevation: false,
         };
         write_frame(&mut write_half, &welcome)

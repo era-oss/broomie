@@ -133,8 +133,8 @@ fn render_controls_bar<S: GuiHost>(
         .key("monitor-refresh-btn");
 
     let health_label = health
-        .map(|h| format!("Health {}/100 ({:?})", h.score, h.grade))
-        .unwrap_or_else(|| "Health —".to_string());
+        .map(|h| format!("{} {}/100 ({:?})", tr(lang, "hud.health"), h.score, h.grade))
+        .unwrap_or_else(|| format!("{} —", tr(lang, "hud.health")));
     let health_color = health
         .map(|h| theme.health_color(h.grade))
         .unwrap_or(k.c.info.fg);
@@ -192,7 +192,7 @@ fn render_summary_strip(
                 .collect::<Vec<_>>()
                 .join("  •  ")
         })
-        .unwrap_or_else(|| tr(lang, "monitor.refresh_hint").to_string());
+        .unwrap_or_else(|| tr(lang, "gui.monitor.refresh_hint").to_string());
 
     row()
         .w_full()
@@ -267,13 +267,15 @@ fn render_charts_row(
 ) -> El {
     let k = &theme.kit;
     let cpu_subtitle = format!(
-        "{}: {:.1}% ({} samples)",
+        "{}: {:.1}% ({} {})",
         tr(lang, "monitor.cpu_total"),
         res.cpu_total_percent,
-        state.cpu_history.len()
+        state.cpu_history.len(),
+        tr(lang, "gui.monitor.samples")
     );
+    let total_lbl = tr(lang, "gui.monitor.total_short");
     let net_subtitle = format!(
-        "RX {} ({} total)  •  TX {} ({} total)",
+        "RX {} ({} {total_lbl})  •  TX {} ({} {total_lbl})",
         format_rate(res.net_rx_bytes_per_sec),
         format_bytes(res.net_total_rx_bytes),
         format_rate(res.net_tx_bytes_per_sec),
@@ -376,7 +378,7 @@ fn render_compute_memory_thermals(
         );
     } else if res.cpu_per_core.is_empty() {
         cores_grid = cores_grid.child(
-            text("No per-core CPU breakdown reported.")
+            text(tr(lang, "gui.monitor.no_per_core"))
                 .font(k.ty.small)
                 .color(k.c.text_muted),
         );
@@ -387,8 +389,9 @@ fn render_compute_memory_thermals(
         "monitor-per-core-card",
         tr(lang, "gui.monitor.per_core"),
         Some(format!(
-            "{} logical core(s) • {}: {:.2}, {:.2}, {:.2}",
+            "{} {} • {}: {:.2}, {:.2}, {:.2}",
             res.cpu_per_core.len(),
+            tr(lang, "gui.monitor.logical_cores"),
             tr(lang, "monitor.load_label"),
             res.load_avg[0],
             res.load_avg[1],
@@ -426,7 +429,7 @@ fn render_compute_memory_thermals(
                 .show_value()
                 .build(k)
         } else {
-            text("Swap: 0 B (not configured)")
+            text(tr(lang, "gui.monitor.swap_unconfigured"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
         })
@@ -453,7 +456,7 @@ fn render_compute_memory_thermals(
         .gap(8.0)
         .child(kv_row(
             theme,
-            "CPU Temp",
+            tr(lang, "gui.monitor.cpu_temp"),
             res.cpu_temp_celsius
                 .map(|c| format!("{c:.1} °C"))
                 .unwrap_or_else(|| "—".to_string()),
@@ -461,7 +464,7 @@ fn render_compute_memory_thermals(
         ))
         .child(kv_row(
             theme,
-            "GPU Temp",
+            tr(lang, "gui.monitor.gpu_temp"),
             res.gpu_temp_celsius
                 .map(|c| format!("{c:.1} °C"))
                 .unwrap_or_else(|| "—".to_string()),
@@ -470,12 +473,15 @@ fn render_compute_memory_thermals(
     if let Some(gpu_pct) = res.gpu_usage_percent {
         therm_col = therm_col.child(
             Progress::new(Some((gpu_pct / 100.0).clamp(0.0, 1.0)))
-                .label(format!("GPU Load {gpu_pct:.1}%"))
+                .label(format!(
+                    "{} {gpu_pct:.1}%",
+                    tr(lang, "gui.monitor.gpu_load")
+                ))
                 .show_value()
                 .build(k),
         );
     } else {
-        therm_col = therm_col.child(kv_row(theme, "GPU Load", "—", true));
+        therm_col = therm_col.child(kv_row(theme, tr(lang, "gui.monitor.gpu_load"), "—", true));
     }
 
     let therm_card = section_card(
@@ -504,7 +510,7 @@ fn render_disks_section(theme: &BroomieTheme, lang: Language, disks: &[DiskStats
     let mut disks_col = col().w_full().gap(8.0);
     if disks.is_empty() {
         disks_col = disks_col.child(
-            text("No mounted filesystems reported.")
+            text(tr(lang, "gui.monitor.no_disks"))
                 .font(k.ty.small)
                 .color(k.c.text_muted),
         );
@@ -649,14 +655,17 @@ fn render_processes_section<S: GuiHost>(
 
     let filter_note = if state.search_query.trim().is_empty() {
         format!(
-            "Showing {} top processes",
+            "{} {}",
+            tr(lang, "gui.monitor.showing_procs"),
             procs.len().min(MAX_RENDERED_PROCESSES)
         )
     } else {
         format!(
-            "Filtered \"{}\" ({} matches)",
+            "{} \"{}\" ({} {})",
+            tr(lang, "gui.monitor.filtered_procs"),
             state.search_query.trim(),
-            procs.len()
+            procs.len(),
+            tr(lang, "gui.monitor.matches_suffix")
         )
     };
 
@@ -773,7 +782,12 @@ fn render_hardware_health(theme: &BroomieTheme, lang: Language, hw: &HardwareHea
             .gap(6.0)
             .radius(k.radius.sm)
             .fill(k.c.layer_02)
-            .child(kv_row(theme, "Battery", &bat.detail, false));
+            .child(kv_row(
+                theme,
+                tr(lang, "gui.monitor.battery"),
+                &bat.detail,
+                false,
+            ));
 
         if bat.present {
             if let Some(pct) = bat.percent {
@@ -850,7 +864,7 @@ fn render_smart_disk_row(
         .map(|t| format!("{t:.0}°C"))
         .unwrap_or_else(|| "—".to_string());
     let (health_txt, role) = match disk.healthy {
-        Some(true) => ("Healthy", k.c.success),
+        Some(true) => (tr(lang, "gui.monitor.smart_healthy"), k.c.success),
         Some(false) => (tr(lang, "monitor.smart_failing"), k.c.danger),
         None => (tr(lang, "monitor.smart_unknown"), k.c.warning),
     };
@@ -884,7 +898,9 @@ fn render_smart_disk_row(
                     &disk.device,
                     format!(
                         "{} • {} • {temp}",
-                        disk.model.as_deref().unwrap_or("Storage"),
+                        disk.model
+                            .as_deref()
+                            .unwrap_or(tr(lang, "gui.monitor.storage_fallback")),
                         disk.detail,
                     ),
                     false,

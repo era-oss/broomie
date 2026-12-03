@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::SlimArgs;
 use crate::commands::{ConfirmPolicy, PasswordPolicy};
-use crate::output::{format_bytes, truncate, write_json};
+use crate::output::{format_bytes, pad_display, write_json};
 
 const ELEVATION_TIMEOUT: Duration = Duration::from_secs(120);
 const ELEVATION_VALIDATE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -740,8 +740,8 @@ pub(crate) fn write_slim_human(out: &mut dyn Write, output: &SlimOutput) -> miet
         };
         writeln!(
             out,
-            "{:<24} {:>10}  {:>4}  {:<10}  {}",
-            truncate(&c.app_name, 24),
+            "{} {:>10}  {:>4}  {:<10}  {}",
+            pad_display(&c.app_name, 24),
             format_bytes(c.reclaimable_bytes),
             c.binary_paths.len(),
             status,

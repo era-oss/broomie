@@ -593,7 +593,7 @@ impl GuiState {
         match event {
             CoreEvent::PlatformDetected(profile) => {
                 self.status_message = format!("Platform detected: {}", format_os(&profile.os));
-                self.profile = profile;
+                self.profile = *profile;
             }
             CoreEvent::ScanProgress {
                 module_id,
@@ -655,7 +655,7 @@ impl GuiState {
                     format_bytes(snapshot.mem_used_bytes),
                     format_bytes(snapshot.mem_total_bytes)
                 );
-                self.resources = Some(snapshot);
+                self.resources = Some(*snapshot);
                 self.busy = false;
             }
             CoreEvent::AgentTick(snapshot) => {
@@ -1011,7 +1011,7 @@ impl GuiState {
                     report.skipped_non_safe_count,
                     report.optimizations.recommendations.len(),
                 );
-                self.smart_care_report = Some(report);
+                self.smart_care_report = Some(*report);
                 self.busy = false;
             }
             CoreEvent::SmartCareApplied(res) => {
@@ -1072,7 +1072,7 @@ impl GuiState {
                     res.skipped_non_safe_or_elevated,
                     res.clean_summary.failed_count,
                 );
-                self.last_smart_care_result = Some(res);
+                self.last_smart_care_result = Some(*res);
                 self.busy = false;
             }
             CoreEvent::HygieneProfileCompleted {
@@ -1266,7 +1266,7 @@ impl GuiState {
                 } else {
                     format!("Up to date (v{})", res.current_version)
                 };
-                self.update_check = Some(res);
+                self.update_check = Some(*res);
                 self.busy = false;
             }
             CoreEvent::UpdateApplied(res) => {
@@ -1395,7 +1395,7 @@ impl GuiState {
             }
             CoreEvent::DriveInspectionReady(inspection) => {
                 self.recovery.selected_source_path = Some(inspection.drive.device_path.clone());
-                self.recovery.inspection = Some(inspection);
+                self.recovery.inspection = Some(*inspection);
                 self.busy = false;
             }
             CoreEvent::RecoverySourceHexReady {
@@ -1439,7 +1439,7 @@ impl GuiState {
                 candidate,
             } => {
                 self.recovery.active_session_id = Some(session_id);
-                self.recovery.upsert_candidate(candidate);
+                self.recovery.upsert_candidate(*candidate);
             }
             CoreEvent::RecoveryScanCompleted {
                 session_id,
@@ -1470,7 +1470,7 @@ impl GuiState {
                     self.recovery.candidates.len(),
                     summary.filesystem
                 );
-                self.recovery.scan_summary = Some(summary);
+                self.recovery.scan_summary = Some(*summary);
                 self.busy = false;
             }
             CoreEvent::DiskImageProgress(progress) => {

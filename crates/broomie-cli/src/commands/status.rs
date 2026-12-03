@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cli::{OutdatedArgs, StatusArgs, UpdateArgs};
 use crate::commands::{ConfirmPolicy, CtrlCGuard, run_command, run_command_core_with_cancel};
-use crate::output::{format_bytes, truncate, write_json};
+use crate::output::{format_bytes, pad_display, write_json};
 
 const MIN_WATCH_INTERVAL_SECS: u64 = 1;
 const MAX_WATCH_INTERVAL_SECS: u64 = 3600;
@@ -129,7 +129,7 @@ async fn sample_status_once_with_cancel(
         .map_err(miette::Report::new)?
         .into_iter()
         .find_map(|ev| match ev {
-            CoreEvent::ResourceTick(snap) => Some(snap),
+            CoreEvent::ResourceTick(snap) => Some(*snap),
             _ => None,
         })
         .ok_or_else(|| miette!("backend did not emit ResourceTick event"))?;
@@ -340,9 +340,9 @@ fn write_status_human(
             };
             writeln!(
                 out,
-                "  {:<8} {:<22} {:>6} {:>6} {:>5}  {}{}",
+                "  {:<8} {} {:>6} {:>6} {:>5}  {}{}",
                 proc_net.pid,
-                truncate(&proc_net.process_name, 22),
+                pad_display(&proc_net.process_name, 22),
                 proc_net.tcp_established,
                 proc_net.tcp_listen,
                 proc_net.udp_sockets,
@@ -750,11 +750,11 @@ fn write_outdated_human(out: &mut dyn Write, report: &OutdatedReport) -> miette:
         };
         writeln!(
             out,
-            "{:<10} {:<24} {:<16} {:<16} {}",
-            truncate(&pkg.manager, 10),
-            truncate(&pkg.name, 24),
-            truncate(current, 16),
-            truncate(&pkg.latest_version, 16),
+            "{} {} {} {} {}",
+            pad_display(&pkg.manager, 10),
+            pad_display(&pkg.name, 24),
+            pad_display(current, 16),
+            pad_display(&pkg.latest_version, 16),
             pkg.update_command
         )
         .into_diagnostic()?;

@@ -1,4 +1,5 @@
 use broomie_cleaners::CleanerCategory;
+pub use broomie_i18n::Language;
 use broomie_platform::StandardPaths;
 use serde::{Deserialize, Serialize};
 
@@ -103,13 +104,6 @@ pub enum IconSet {
     NerdFont,
     UnicodeSafe,
     Ascii,
-}
-
-/// User interface localization language.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Language {
-    En,
-    Vi,
 }
 
 /// Persistent user configuration loaded from `~/.config/broomie/config.toml`.

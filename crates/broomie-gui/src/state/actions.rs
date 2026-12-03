@@ -11,7 +11,7 @@ use broomie_core::{
 use super::cleaner::{CargoSweepOption, CleanerCategoryFilter, RiskFilter};
 use super::disk::{AgeThresholdFilter, DiskSubView, DupesMode};
 use super::logs::GuiLogFilter;
-use super::modals::{CommandPaletteAction, GuiConfirmAction};
+use super::modals::CommandPaletteAction;
 use super::monitor::ProcessSort;
 use super::radar::{RadarSubView, RadarWindow};
 use super::recovery::{RecoverySubTab, RecoveryViewMode};
@@ -40,16 +40,6 @@ pub enum GuiAction {
 
     // Deletion mode & Modals
     SetDeletionMode(DeletionMode),
-    RequestConfirm {
-        title: String,
-        message: String,
-        is_danger: bool,
-        requires_checkbox: bool,
-        item_count: usize,
-        total_bytes: u64,
-        mode: Option<DeletionMode>,
-        action: Box<GuiConfirmAction>,
-    },
     SetConfirmDangerAck(bool),
     ConfirmModalExecute,
     ConfirmModalCancel,
@@ -59,7 +49,6 @@ pub enum GuiAction {
     SubmitPasswordElevation,
     SubmitNativeElevation,
     CancelElevation,
-    CopyElevationCommand,
 
     // Toasts
     DismissToast(u64),
@@ -118,7 +107,6 @@ pub enum GuiAction {
     RequestCleanLargeFiles,
     SetDupesMode(DupesMode),
     ScanExactDuplicates,
-    SubmitDupesBackgroundJob,
     ToggleExactDuplicate(PathBuf),
     RequestCleanExactDuplicates,
     ToggleHygienePath(PathBuf),
@@ -166,7 +154,6 @@ pub enum GuiAction {
     ToggleUninstallKeepData,
     ToggleUninstallRemnantsOnly,
     RequestUninstallApp,
-    ScanOrphansAndOutdated,
     SetOrphanConfidenceFilter(Option<RemnantConfidenceFilter>),
     ToggleOrphanEntry(String),
     RequestCleanOrphans,

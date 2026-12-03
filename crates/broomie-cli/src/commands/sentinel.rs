@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cli::{SentinelArgs, SentinelSubcommand};
 use crate::commands::{CtrlCGuard, run_command};
-use crate::output::{format_bytes, truncate, write_json, write_json_line};
+use crate::output::{format_bytes, pad_display, write_json, write_json_line};
 
 /// Dispatches `broomie sentinel <run|status|events|install|uninstall>`.
 pub async fn run_sentinel(
@@ -300,10 +300,10 @@ pub(crate) fn write_sentinel_events_human(
         let ts = ev.captured_at.format("%Y-%m-%d %H:%M:%S").to_string();
         writeln!(
             out,
-            "{:<20} {:<18} {:<22} {:>8} {:>10}  {}",
+            "{:<20} {} {} {:>8} {:>10}  {}",
             ts,
-            truncate(&ev.app_name, 18),
-            truncate(&ev.event_kind, 22),
+            pad_display(&ev.app_name, 18),
+            pad_display(&ev.event_kind, 22),
             ev.remnant_count,
             format_bytes(ev.remnant_bytes),
             ev.trigger_path

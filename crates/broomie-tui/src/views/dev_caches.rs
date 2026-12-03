@@ -7,9 +7,9 @@ use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wr
 
 use crate::app::{AppState, FocusPane};
 use crate::components::widgets::{
-    activity_badge, checkbox_span_with, format_bytes, format_category_label,
+    activity_badge, checkbox_span_with, display_width, format_bytes, format_category_label,
     format_elevation_tool_label, format_method_label, fractional_bar, glyphs,
-    render_inline_search_bar, render_scrollable_paragraph, risk_badge,
+    render_inline_search_bar, render_scrollable_paragraph, risk_badge, truncate_display,
 };
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
@@ -107,7 +107,7 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 format_bytes(group_bytes),
             );
             list_items.push(ListItem::new(Line::from(Span::styled(
-                truncate_chars(&header_text, inner_w),
+                truncate_display(&header_text, inner_w),
                 Style::default()
                     .fg(palette.accent_secondary)
                     .bg(palette.surface)
@@ -241,15 +241,15 @@ fn build_dev_row(
         0.0
     };
     let bar_str = fractional_bar(ratio, bar_w, state.icon_set);
-    let right_w = 1 + size_str.chars().count() + if bar_w > 0 { 1 + bar_w } else { 0 };
+    let right_w = 1 + display_width(&size_str) + if bar_w > 0 { 1 + bar_w } else { 0 };
 
     let fixed_left_w = check_span.width() + act_col_w + 1 + risk_col_w;
     let label_avail = content_w
         .saturating_sub(fixed_left_w)
         .saturating_sub(right_w)
         .max(6);
-    let label_trim = truncate_chars(&item.label, label_avail);
-    let label_pad = content_w.saturating_sub(fixed_left_w + label_trim.chars().count() + right_w);
+    let label_trim = truncate_display(&item.label, label_avail);
+    let label_pad = content_w.saturating_sub(fixed_left_w + display_width(&label_trim) + right_w);
 
     let mut spans = vec![check_span, act_badge, Span::raw(" ".repeat(act_pad + 1))];
     if let Some(risk) = risk_span {
@@ -452,19 +452,4 @@ fn render_inspector_pane(
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
     state.inspector_max_scroll = Some(max_scroll);
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
 }

@@ -387,7 +387,7 @@ fn recovery_core_commands_and_events_serde_roundtrip() -> TestResult {
             encryption: EncryptionStatus::Unencrypted,
             scheme: PartitionScheme::Gpt,
         }]),
-        CoreEvent::DriveInspectionReady(DriveInspection {
+        CoreEvent::DriveInspectionReady(Box::new(DriveInspection {
             drive: DriveEntry {
                 id: "sda1".to_string(),
                 name: "Disk".to_string(),
@@ -406,7 +406,7 @@ fn recovery_core_commands_and_events_serde_roundtrip() -> TestResult {
             header_hex: Some("0000".to_string()),
             warnings: Vec::new(),
             free_bytes_estimate: None,
-        }),
+        })),
         CoreEvent::RecoverySourceHexReady {
             source_path: PathBuf::from("/tmp/disk.img"),
             offset: 0,
@@ -429,11 +429,11 @@ fn recovery_core_commands_and_events_serde_roundtrip() -> TestResult {
         },
         CoreEvent::RecoveryCandidateFound {
             session_id: "sess-1".to_string(),
-            candidate: sample_cand.clone(),
+            candidate: Box::new(sample_cand.clone()),
         },
         CoreEvent::RecoveryScanCompleted {
             session_id: "sess-1".to_string(),
-            summary: RecoveryScanSummary {
+            summary: Box::new(RecoveryScanSummary {
                 source_path: PathBuf::from("/tmp/disk.img"),
                 source_kind: RecoverySourceKind::Image,
                 filesystem: "NTFS".to_string(),
@@ -445,7 +445,7 @@ fn recovery_core_commands_and_events_serde_roundtrip() -> TestResult {
                 bad_ranges: Vec::new(),
                 warnings: Vec::new(),
                 cancelled: false,
-            },
+            }),
             virtual_tree: vec![VirtualTreeNode {
                 name: "<Deleted Root>".to_string(),
                 virtual_path: "<Deleted Root>".to_string(),
@@ -506,7 +506,7 @@ fn recovery_core_commands_and_events_serde_roundtrip() -> TestResult {
         }),
         CoreEvent::RecoverySessionsReady(vec![sample_session.clone()]),
         CoreEvent::RecoverySessionLoaded {
-            session: sample_session,
+            session: Box::new(sample_session),
             candidates: vec![sample_cand],
             virtual_tree: Vec::new(),
         },
@@ -603,7 +603,7 @@ async fn real_backend_end_to_end_scan_persist_load_preview_export_delete() -> Te
     for ev in scan_evs {
         match ev {
             CoreEvent::RecoveryCandidateFound { candidate, .. } => {
-                found_candidates.push(candidate);
+                found_candidates.push(*candidate);
             }
             CoreEvent::RecoveryScanCompleted {
                 session_id,
@@ -611,7 +611,7 @@ async fn real_backend_end_to_end_scan_persist_load_preview_export_delete() -> Te
                 virtual_tree,
             } => {
                 completed_session_id = Some(session_id);
-                completed_summary = Some(summary);
+                completed_summary = Some(*summary);
                 completed_tree = Some(virtual_tree);
             }
             _ => {}

@@ -18,7 +18,7 @@ use crate::cli::{
 };
 use crate::commands::daemon::submit_detached_job;
 use crate::commands::{ConfirmPolicy, run_command};
-use crate::output::{format_bytes, truncate, write_json};
+use crate::output::{format_bytes, pad_display, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoverTrashListOutput {
@@ -520,9 +520,9 @@ async fn run_trash(
                 .unwrap_or_else(|| "—".to_string());
             writeln!(
                 out,
-                "{:<18} {:<24} {:>10} {}",
-                truncate(&item.id, 18),
-                truncate(&item.name, 24),
+                "{} {} {:>10} {}",
+                pad_display(&item.id, 18),
+                pad_display(&item.name, 24),
                 format_bytes(item.size_bytes),
                 orig
             )
@@ -558,10 +558,10 @@ async fn run_snapshots_list(
     for s in &snapshots {
         writeln!(
             out,
-            "{:<22} {:<16} {:<18} {}",
-            truncate(&s.id, 22),
+            "{} {:<16} {} {}",
+            pad_display(&s.id, 22),
             format_snapshot_provider(s.provider),
-            truncate(&s.volume, 18),
+            pad_display(&s.volume, 18),
             s.name
         )
         .into_diagnostic()?;
@@ -646,7 +646,7 @@ async fn run_drives(
         let inspection: DriveInspection = events
             .into_iter()
             .find_map(|ev| match ev {
-                CoreEvent::DriveInspectionReady(insp) => Some(insp),
+                CoreEvent::DriveInspectionReady(insp) => Some(*insp),
                 _ => None,
             })
             .ok_or_else(|| miette!("backend did not emit DriveInspectionReady event"))?;
@@ -677,9 +677,9 @@ async fn run_drives(
         for p in &inspection.partitions {
             writeln!(
                 out,
-                "  #{:<2} {:<24} offset={} size={}",
+                "  #{:<2} {} offset={} size={}",
                 p.index,
-                truncate(&p.type_name, 24),
+                pad_display(&p.type_name, 24),
                 p.start_offset,
                 format_bytes(p.size_bytes)
             )
@@ -724,9 +724,9 @@ async fn run_drives(
         }
         writeln!(
             out,
-            "{:<14} {:<20} {:>10} {:<10} {}",
-            truncate(&d.id, 14),
-            truncate(&d.device_path.display().to_string(), 20),
+            "{} {} {:>10} {:<10} {}",
+            pad_display(&d.id, 14),
+            pad_display(&d.device_path.display().to_string(), 20),
             format_bytes(d.total_bytes),
             d.filesystem.as_deref().unwrap_or("-"),
             flags.join(", ")
@@ -763,7 +763,7 @@ async fn run_scan(
                 virtual_tree,
             } => Some(RecoverScanOutput {
                 session_id,
-                summary,
+                summary: *summary,
                 virtual_tree,
             }),
             _ => None,
@@ -800,10 +800,10 @@ async fn run_scan(
             .unwrap_or(&c.kind);
         writeln!(
             out,
-            "  #{:<5} {:<24} {:<10} {:>10} {}",
+            "  #{:<5} {} {} {:>10} {}",
             c.id,
-            truncate(name, 24),
-            truncate(&c.kind, 10),
+            pad_display(name, 24),
+            pad_display(&c.kind, 10),
             format_bytes(c.size_bytes),
             format_recoverability(c.recoverability),
         )
@@ -1008,9 +1008,9 @@ async fn run_sessions_list(
     for s in &sessions {
         writeln!(
             out,
-            "{:<24} {:<12} {:>10} {:>10} {}",
-            truncate(&s.id, 24),
-            truncate(&s.status, 12),
+            "{} {} {:>10} {:>10} {}",
+            pad_display(&s.id, 24),
+            pad_display(&s.status, 12),
             s.candidate_count,
             format_bytes(s.scanned_bytes),
             s.source_path
@@ -1049,7 +1049,7 @@ async fn run_sessions_show(
                 candidates,
                 virtual_tree,
             } => Some(RecoverSessionShowOutput {
-                session,
+                session: *session,
                 candidates,
                 virtual_tree,
             }),
@@ -1079,10 +1079,10 @@ async fn run_sessions_show(
             .unwrap_or(&c.kind);
         writeln!(
             out,
-            "  #{:<5} {:<24} {:<10} {:>10} {}",
+            "  #{:<5} {} {} {:>10} {}",
             c.id,
-            truncate(name, 24),
-            truncate(&c.kind, 10),
+            pad_display(name, 24),
+            pad_display(&c.kind, 10),
             format_bytes(c.size_bytes),
             format_recoverability(c.recoverability),
         )
@@ -1314,7 +1314,7 @@ mod tests {
                             .collect();
                         events
                             .send(CoreEvent::RecoverySessionLoaded {
-                                session: RecoverySessionSummary {
+                                session: Box::new(RecoverySessionSummary {
                                     id: session_id,
                                     source_path: "/dev/null".to_string(),
                                     source_kind: "Image".to_string(),
@@ -1328,7 +1328,7 @@ mod tests {
                                     candidate_count: total as u64,
                                     created_at_ms: 1,
                                     updated_at_ms: 1,
-                                },
+                                }),
                                 candidates,
                                 virtual_tree: Vec::new(),
                             })

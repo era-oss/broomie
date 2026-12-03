@@ -10,7 +10,7 @@ use crate::app::{AppState, FocusPane, ProcessSort};
 use crate::components::widgets::{
     LayoutTier, format_bytes, format_compact_bytes, format_health_grade_label, format_rate,
     fractional_bar, glyphs, health_grade_style, render_inline_search_bar,
-    render_scrollable_paragraph, render_sparkline_card,
+    render_scrollable_paragraph, render_sparkline_card, truncate_display,
 };
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
@@ -176,13 +176,13 @@ fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             spans.push(Span::styled("  │  ", palette.subtle_border_style()));
             let used_w: usize = spans.iter().map(Span::width).sum();
             let avail = (area.width as usize).saturating_sub(used_w + 1);
-            let warn_trim = truncate_chars(&format!("{} {warn}", g.warn), avail);
+            let warn_trim = truncate_display(&format!("{} {warn}", g.warn), avail);
             spans.push(Span::styled(warn_trim, warn_style));
         } else {
             spans.push(Span::styled("  │  ", palette.subtle_border_style()));
             let used_w: usize = spans.iter().map(Span::width).sum();
             let avail = (area.width as usize).saturating_sub(used_w + 1);
-            let hint_trim = truncate_chars(tr(state.language, "monitor.refresh_hint"), avail);
+            let hint_trim = truncate_display(tr(state.language, "monitor.refresh_hint"), avail);
             spans.push(Span::styled(hint_trim, palette.muted_style()));
         }
     } else {
@@ -344,7 +344,7 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             } else if needs_summary && visible_rows == 1 && c == num_cols - 1 {
                 let rem = &res.cpu_per_core[display_count..];
                 let avg = rem.iter().copied().sum::<f32>() / rem.len().max(1) as f32;
-                let txt = truncate_chars(&format!("+{}c ~{:.0}%", rem.len(), avg), col_w);
+                let txt = truncate_display(&format!("+{}c ~{:.0}%", rem.len(), avg), col_w);
                 spans.push(Span::styled(txt, palette.muted_style()));
             } else {
                 spans.push(Span::raw(" ".repeat(col_w)));
@@ -357,7 +357,7 @@ fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         let rem = &res.cpu_per_core[display_count..];
         let avg = rem.iter().copied().sum::<f32>() / rem.len().max(1) as f32;
         let max_v = rem.iter().copied().fold(0.0f32, f32::max);
-        let summary = truncate_chars(
+        let summary = truncate_display(
             &format!(
                 "+{} {} ({} {:.0}%, {} {:.0}%)",
                 rem.len(),
@@ -682,7 +682,7 @@ fn render_disk_io_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     palette.success
                 };
                 let bar = fractional_bar(ratio, bar_w, state.icon_set);
-                let mount_str = truncate_chars(&d.mount_point.display().to_string(), 10);
+                let mount_str = truncate_display(&d.mount_point.display().to_string(), 10);
                 let rw = format!(
                     "R:{} W:{}",
                     format_compact_bytes(d.read_bytes_per_sec as u64),
@@ -1123,19 +1123,4 @@ fn render_top_processes(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
 
     frame.render_stateful_widget(table, table_area, &mut table_state);
     state.monitor_table_state = table_state;
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-    let mut out: String = s.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
 }

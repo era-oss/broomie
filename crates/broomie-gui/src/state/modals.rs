@@ -33,7 +33,6 @@ pub struct GuiToast {
 
 /// Target action guarded by the unified confirmation modal.
 #[derive(Debug, Clone)]
-#[allow(clippy::large_enum_variant)]
 pub enum GuiConfirmAction {
     CleanItems {
         section: GuiSection,
@@ -79,7 +78,7 @@ pub enum GuiConfirmAction {
         keep_data: bool,
     },
     ApplyOptimization {
-        recommendation: OptimizationRecommendation,
+        recommendation: Box<OptimizationRecommendation>,
         dry_run: bool,
     },
     RunHygieneProfile {
@@ -134,14 +133,13 @@ pub struct GuiConfirmModal {
 
 /// Target operation awaiting administrator elevation.
 #[derive(Debug, Clone)]
-#[allow(clippy::large_enum_variant)]
 pub enum ElevationTarget {
     CleanBatch {
         items: Vec<CleanItem>,
         elevated_items: Vec<(CleanItem, ElevationPlan)>,
         mode: DeletionMode,
     },
-    Optimize(OptimizationRecommendation),
+    Optimize(Box<OptimizationRecommendation>),
     TouchId {
         enabled: bool,
         dry_run: bool,
@@ -186,11 +184,10 @@ pub enum GuiOptimizeAction {
 
 /// Outcome returned by [`super::GuiState::confirm_pending_optimization`].
 #[derive(Debug, Clone)]
-#[allow(clippy::large_enum_variant)]
 pub enum GuiOptimizeConfirmOutcome {
     NonePending,
     NeedsElevation,
-    Ready(OptimizationRecommendation),
+    Ready(Box<OptimizationRecommendation>),
 }
 
 /// Command executed from the `Ctrl+P` Command Palette.

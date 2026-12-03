@@ -1,0 +1,292 @@
+use broomie_core::Language;
+use broomie_i18n::tr;
+use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, TextInput};
+
+use crate::components::inspector::{empty_state, neutral_badge, section_card};
+use crate::state::{FolderPickTarget, GuiAction, GuiState, format_bytes};
+use crate::theme::BroomieTheme;
+use crate::widgets::GuiHost;
+
+pub(super) fn render_trash_undo<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let rec = &state.recovery;
+
+    // 1. Audit-log 1-Click Undo sessions
+    let undo_body = if rec.audit_undo_sessions.is_empty() {
+        empty_state(
+            theme,
+            "recovery-undo-empty",
+            tr(lang, "recovery.undo.sessions_title"),
+            tr(lang, "recovery.undo.empty"),
+        )
+    } else {
+        let mut list = col().w_full().gap(6.0);
+        for (idx, sess) in rec.audit_undo_sessions.iter().enumerate() {
+            let sid = sess.session_id.clone();
+            let can_undo = !sess.matched_items.is_empty();
+            list = list.child(
+                row()
+                    .key(format!("recovery-undo-session-{idx}"))
+                    .w_full()
+                    .padding(10.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_muted)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .gap(2.0)
+                            .child(
+                                text(format!(
+                                    "{} • {} matched item(s) ({})",
+                                    sess.session_id,
+                                    sess.matched_items.len(),
+                                    format_bytes(sess.total_bytes)
+                                ))
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base)
+                                .truncate(),
+                            )
+                            .child(
+                                text(format!(
+                                    "{} • {}",
+                                    sess.cleaner_ids.join(", "),
+                                    sess.timestamp.format("%Y-%m-%d %H:%M UTC")
+                                ))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .truncate(),
+                            ),
+                    )
+                    .child(
+                        Button::new(tr(lang, "recovery.undo.one_click"))
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .disabled(!can_undo)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::RequestUndoAuditSession(sid.clone()));
+                            })
+                            .build(k)
+                            .key(format!("recovery-undo-btn-{idx}")),
+                    ),
+            );
+        }
+        list
+    };
+
+    let undo_card = section_card(
+        theme,
+        "recovery-undo-sessions-card",
+        tr(lang, "recovery.undo.sessions_title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        vec![
+            Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RefreshRecoveryTrash);
+                })
+                .build(k)
+                .key("recovery-refresh-trash-btn"),
+        ],
+        undo_body,
+    );
+
+    // 2. System Trash browser
+    let filtered = rec.filtered_trash_items(&state.search_query);
+    let dest_label = rec
+        .trash_restore_dest
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "Original Path".to_string());
+
+    let trash_controls = col().w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                TextInput::new(&state.widgets.recovery_trash_search_edit)
+                    .placeholder(tr(lang, "recovery.trash.search_placeholder"))
+                    .width(Some(280.0))
+                    .on_edit(|s: &mut S| &mut s.gui_mut().widgets.recovery_trash_search_edit)
+                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                        let val = s.gui().widgets.recovery_trash_search_edit.text.clone();
+                        dispatch(s, tx, GuiAction::SetRecoveryTrashSearch(val));
+                    })
+                    .build(k)
+                    .key("recovery-trash-search"),
+            )
+            .child(
+                Button::new("Select All")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SelectAllTrashItems);
+                    })
+                    .build(k),
+            )
+            .child(
+                Button::new("Clear")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ClearTrashSelection);
+                    })
+                    .build(k),
+            )
+            .child(spacer())
+            .child(neutral_badge(theme, format!("Dest: {dest_label}")))
+            .child(
+                Button::new(tr(lang, "picker.choose_folder"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::PickFolder(FolderPickTarget::RecoveryTrashDest),
+                        );
+                    })
+                    .build(k),
+            )
+            .child(
+                Button::new("Original Path")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .disabled(rec.trash_restore_dest.is_none())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetRecoveryTrashRestoreDest(None));
+                    })
+                    .build(k)
+                    .key("recovery-trash-dest-reset-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "recovery.trash.restore_selected"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(rec.selected_trash_ids.is_empty())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RequestRestoreSelectedTrash);
+                    })
+                    .build(k)
+                    .key("recovery-trash-restore-btn"),
+            ),
+    );
+
+    let mut trash_rows = col().w_full().gap(6.0);
+    if filtered.is_empty() {
+        trash_rows = trash_rows.child(empty_state(
+            theme,
+            "recovery-trash-empty",
+            tr(lang, "recovery.trash.title"),
+            tr(lang, "recovery.trash.empty"),
+        ));
+    } else {
+        for (idx, item) in filtered.iter().take(150).enumerate() {
+            let selected = rec.selected_trash_ids.contains(&item.id);
+            let id_toggle = item.id.clone();
+            let orig = item
+                .original_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "—".to_string());
+            let del_at = item
+                .deleted_at
+                .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| "—".to_string());
+            trash_rows = trash_rows.child(
+                row()
+                    .key(format!("recovery-trash-row-{idx}"))
+                    .w_full()
+                    .padding(8.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .fill(if selected { k.c.info.bg } else { k.c.layer_02 })
+                    .border(
+                        1.0,
+                        if selected {
+                            k.c.info.border
+                        } else {
+                            k.c.border_muted
+                        },
+                    )
+                    .child(
+                        Checkbox::new(selected)
+                            .label(&item.name)
+                            .hide_label()
+                            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ToggleTrashItem(id_toggle.clone()));
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .gap(2.0)
+                            .child(
+                                text(&item.name)
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(format!(
+                                    "{}: {orig} • {}: {del_at}",
+                                    tr(lang, "recovery.trash.col.original_path"),
+                                    tr(lang, "recovery.trash.col.deleted_at")
+                                ))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .truncate(),
+                            ),
+                    )
+                    .child(
+                        text(format_bytes(item.size_bytes))
+                            .font(k.ty.mono)
+                            .color(k.c.text_muted),
+                    ),
+            );
+        }
+    }
+
+    let trash_card = section_card(
+        theme,
+        "recovery-trash-card",
+        tr(lang, "recovery.trash.title"),
+        None,
+        None,
+        None,
+        Vec::new(),
+        col().w_full().gap(10.0).child(trash_controls).child(
+            col()
+                .w_full()
+                .max_h(360.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(trash_rows),
+        ),
+    );
+
+    col()
+        .key("recovery-tab-trash-undo")
+        .w_full()
+        .gap(12.0)
+        .child(undo_card)
+        .child(trash_card)
+}

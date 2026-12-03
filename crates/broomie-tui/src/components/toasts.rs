@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 use crate::app::{AppState, StatusLevel};
-use crate::components::widgets::glyphs;
+use crate::components::widgets::{glyphs, truncate_display};
 use crate::i18n::tr;
 
 /// Maximum number of floating toast cards rendered simultaneously.
@@ -102,7 +102,7 @@ pub fn render_toasts(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
         let max_title_chars = toast_w.saturating_sub(4) as usize;
         let raw_title = format!("{icon_label} · {}{repeat_badge}", toast.source);
-        let title_text = truncate_chars(&raw_title, max_title_chars);
+        let title_text = truncate_display(&raw_title, max_title_chars);
 
         let rect = Rect::new(x, y, toast_w, card_h);
         frame.render_widget(Clear, rect);
@@ -141,17 +141,4 @@ pub fn render_toasts(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         state.toast_areas.push((toast.id, rect));
         y = y.saturating_add(card_h);
     }
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    let cut = max_chars.saturating_sub(1);
-    let mut out: String = s.chars().take(cut).collect();
-    out.push('…');
-    out
 }
