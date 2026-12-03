@@ -451,6 +451,9 @@ pub fn sample_process_network_connections(
         .into_iter()
         .map(|proc_info| (proc_info.pid, proc_info.name))
         .collect();
+    if pid_to_name.is_empty() {
+        return Vec::new();
+    }
 
     #[cfg(target_os = "linux")]
     let mut summaries = sample_linux_sockets(&pid_to_name);

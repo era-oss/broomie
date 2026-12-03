@@ -902,8 +902,10 @@ async fn tool_find_large_files_defaults_explicit_args_and_clamping() {
     assert_eq!(explicit_payload["top"], 200);
     assert_eq!(explicit_payload["count"], 1);
     assert_eq!(
-        explicit_payload["files"][0]["path"],
-        "/tmp/custom-scan/iso/archlinux.iso"
+        explicit_payload["files"][0]["path"]
+            .as_str()
+            .map(|p| p.replace('\\', "/")),
+        Some("/tmp/custom-scan/iso/archlinux.iso".to_string())
     );
 
     // Filter out fixture via min_age_days > 92
@@ -1640,8 +1642,10 @@ async fn tool_scan_media_duplicates_mock_defaults_custom_args_and_clamping() {
     .expect("valid JSON MediaDuplicateReport");
     assert_eq!(custom_payload["scanned_video"], 2);
     assert_eq!(
-        custom_payload["groups"][0]["items"][0]["path"],
-        "/tmp/custom-media/photo_master.png"
+        custom_payload["groups"][0]["items"][0]["path"]
+            .as_str()
+            .map(|p| p.replace('\\', "/")),
+        Some("/tmp/custom-media/photo_master.png".to_string())
     );
 
     let clamped_low_resp = rpc(
@@ -1736,8 +1740,10 @@ async fn tool_scan_broken_files_mock_defaults_and_custom_args() {
     )
     .expect("valid JSON BrokenFilesReport");
     assert_eq!(
-        custom_payload["broken_files"][0]["path"],
-        "/tmp/custom-broken/truncated.pdf"
+        custom_payload["broken_files"][0]["path"]
+            .as_str()
+            .map(|p| p.replace('\\', "/")),
+        Some("/tmp/custom-broken/truncated.pdf".to_string())
     );
     assert_eq!(custom_payload["bad_extensions"], json!([]));
 }

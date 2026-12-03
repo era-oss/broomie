@@ -563,9 +563,10 @@ pub fn find_app_remnants(
 }
 
 fn relevant_remnant_tail_segments<'a>(segments: &'a [&'a str]) -> &'a [&'a str] {
-    // Anchor after well-known app-data roots so parent temp dirs (e.g. `/tmp/.tmpXYZ/...`)
-    // never falsely trigger disposable markers like `tmp`.
-    for marker in [
+    // Anchor after the deepest well-known app-data root so parent temp dirs
+    // (e.g. `/tmp/.tmpXYZ/...` or `C:\Users\...\AppData\Local\Temp\...`)
+    // never falsely trigger disposable markers like `tmp` or `temp`.
+    const MARKERS: &[&str] = &[
         "application support",
         "group containers",
         "groupcontainers",
@@ -577,12 +578,13 @@ fn relevant_remnant_tail_segments<'a>(segments: &'a [&'a str]) -> &'a [&'a str] 
         "share",
         ".config",
         ".cache",
-    ] {
-        if let Some(pos) = segments.iter().rposition(|s| *s == marker)
-            && pos + 1 < segments.len()
-        {
-            return &segments[pos + 1..];
-        }
+    ];
+    if let Some(pos) = segments
+        .iter()
+        .rposition(|s| MARKERS.contains(s))
+        .filter(|&pos| pos + 1 < segments.len())
+    {
+        return &segments[pos + 1..];
     }
     let start = segments.len().saturating_sub(2);
     &segments[start..]

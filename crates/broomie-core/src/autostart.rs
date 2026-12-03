@@ -254,6 +254,18 @@ mod windows_native {
     }
 }
 
+fn join_sibling_exe(dir: &Path, sibling_name: &str, raw_exe: &str) -> PathBuf {
+    if raw_exe.starts_with('/') && !raw_exe.contains('\\') {
+        let base = dir.to_string_lossy();
+        let trimmed = base.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return PathBuf::from(format!("/{sibling_name}"));
+        }
+        return PathBuf::from(format!("{trimmed}/{sibling_name}"));
+    }
+    dir.join(sibling_name)
+}
+
 /// Resolves the target executable path and arguments for the requested [`AutoStartMode`].
 pub fn resolve_autostart_command(
     current_exe: &Path,
@@ -280,7 +292,7 @@ pub fn resolve_autostart_command(
 
     match mode {
         AutoStartMode::Daemon => {
-            let exe = resolve_cli_exe(current_exe, stem, parent, cli_name);
+            let exe = resolve_cli_exe(current_exe, &raw_str, stem, parent, cli_name);
             (
                 exe,
                 vec![
@@ -294,14 +306,14 @@ pub fn resolve_autostart_command(
             let exe = if stem.eq_ignore_ascii_case("broomie-gui") {
                 current_exe.to_path_buf()
             } else if let Some(dir) = parent {
-                dir.join(gui_name)
+                join_sibling_exe(dir, gui_name, &raw_str)
             } else {
                 PathBuf::from(gui_name)
             };
             (exe, Vec::new())
         }
         AutoStartMode::Sentinel => {
-            let exe = resolve_cli_exe(current_exe, stem, parent, cli_name);
+            let exe = resolve_cli_exe(current_exe, &raw_str, stem, parent, cli_name);
             (exe, vec!["sentinel".to_string(), "run".to_string()])
         }
     }
@@ -309,6 +321,7 @@ pub fn resolve_autostart_command(
 
 fn resolve_cli_exe(
     current_exe: &Path,
+    raw_exe: &str,
     stem: &str,
     parent: Option<&Path>,
     cli_name: &str,
@@ -317,12 +330,12 @@ fn resolve_cli_exe(
         current_exe.to_path_buf()
     } else if stem.eq_ignore_ascii_case("broomie-gui") {
         if let Some(dir) = parent {
-            dir.join(cli_name)
+            join_sibling_exe(dir, cli_name, raw_exe)
         } else {
             PathBuf::from(cli_name)
         }
     } else if let Some(dir) = parent {
-        let sibling = dir.join(cli_name);
+        let sibling = join_sibling_exe(dir, cli_name, raw_exe);
         if sibling.is_file() {
             sibling
         } else {

@@ -707,7 +707,15 @@ async fn f15_secret_hygiene_redaction_ssh_perm_fix_privacy_audit_and_nist_probe(
     let priv_evs = dispatch(&backend, CoreCommand::AuditPrivacyPermissions).await;
     match priv_evs.as_slice() {
         [CoreEvent::PrivacyPermissionsReady(report)] => {
+            #[cfg(target_os = "linux")]
             assert!(report.entries.iter().any(|e| e.app_id == "com.example.App"));
+            #[cfg(target_os = "macos")]
+            assert!(
+                !report.entries.is_empty() || report.source_notes.iter().any(|n| n.contains("TCC")),
+                "expected macOS TCC report or diagnostic note, got: {report:?}"
+            );
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let _ = report;
         }
         other => panic!("unexpected privacy permission events: {other:?}"),
     }

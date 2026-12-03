@@ -730,7 +730,7 @@ fn slim_execution_plan_hardening_covers_clone_xattr_lipo_verify_and_elevation() 
 
     // 1. User-owned bundle -> no elevation plan.
     let user_bundle = PathBuf::from("/Users/alice/Applications/MyApp.app");
-    let user_bin = user_bundle.join("Contents/MacOS/MyApp");
+    let user_bin = PathBuf::from("/Users/alice/Applications/MyApp.app/Contents/MacOS/MyApp");
     let user_candidate = SlimCandidate {
         app_name: "MyApp".to_string(),
         bundle_path: user_bundle.clone(),
@@ -776,7 +776,7 @@ fn slim_execution_plan_hardening_covers_clone_xattr_lipo_verify_and_elevation() 
 
     // 2. Root-owned `/Applications/*.app` -> requires_elevation && elevation_plan.is_some().
     let root_bundle = PathBuf::from("/Applications/ExampleApp.app");
-    let root_bin = root_bundle.join("Contents/MacOS/ExampleApp");
+    let root_bin = PathBuf::from("/Applications/ExampleApp.app/Contents/MacOS/ExampleApp");
     let root_candidate = SlimCandidate {
         app_name: "ExampleApp".to_string(),
         bundle_path: root_bundle,
