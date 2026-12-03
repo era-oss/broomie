@@ -43,22 +43,39 @@ fn set_mtime(path: &Path, target: SystemTime) {
     #[cfg(unix)]
     {
         if path.is_dir() {
-            let secs = target
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .expect("epoch")
-                .as_secs();
+            let stamp = chrono::DateTime::<chrono::Utc>::from(target)
+                .format("%Y%m%d%H%M.%S")
+                .to_string();
             let status = std::process::Command::new("touch")
-                .args(["-d", &format!("@{secs}")])
+                .env("TZ", "UTC")
+                .args(["-t", &stamp])
                 .arg(path)
                 .status()
                 .expect("invoke touch");
-            assert!(status.success(), "touch -d failed on {}", path.display());
+            assert!(status.success(), "touch -t failed on {}", path.display());
             return;
         }
     }
-    let file = File::options().write(true).open(path).expect("open file");
-    let times = FileTimes::new().set_modified(target);
-    file.set_times(times).expect("set_times");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let file = File::options()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .expect("open path for mtime");
+        let times = FileTimes::new().set_modified(target);
+        file.set_times(times).expect("set_times");
+    }
+    #[cfg(not(windows))]
+    {
+        let file = File::options().write(true).open(path).expect("open file");
+        let times = FileTimes::new().set_modified(target);
+        file.set_times(times).expect("set_times");
+    }
 }
 
 #[tokio::test]

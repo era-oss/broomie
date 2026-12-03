@@ -543,6 +543,7 @@ fn pure_parsers_and_dto_serde_roundtrip() {
     assert_eq!(se_rt.backend, StartupBackend::XdgAutostart);
 }
 
+#[cfg(unix)]
 #[test]
 fn hardlinks_are_not_double_counted_in_disk_tree_or_duplicates() {
     let tmp = tempdir().unwrap();
@@ -708,35 +709,35 @@ fn group_containers_and_macos_remnants_enforce_strict_dot_boundary() {
             .iter()
             .any(|r| r.path.ends_with("group.com.foo.barbaz"))
     );
+    let norm_path = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
     assert!(unmatched.iter().any(|r| {
-        r.path.to_string_lossy().contains("Library/Containers/")
-            && r.path.ends_with("com.orphan.app")
+        norm_path(&r.path).contains("Library/Containers/") && r.path.ends_with("com.orphan.app")
     }));
     assert!(
         unmatched
             .iter()
-            .any(|r| r.path.to_string_lossy().contains("Library/WebKit/"))
+            .any(|r| norm_path(&r.path).contains("Library/WebKit/"))
     );
     assert!(
         unmatched
             .iter()
-            .any(|r| r.path.to_string_lossy().contains("Library/HTTPStorages/"))
+            .any(|r| norm_path(&r.path).contains("Library/HTTPStorages/"))
     );
-    assert!(unmatched.iter().any(|r| {
-        r.path
-            .to_string_lossy()
-            .contains("Library/Saved Application State/")
-    }));
-    assert!(unmatched.iter().any(|r| {
-        r.path
-            .to_string_lossy()
-            .contains("Library/Application Scripts/")
-    }));
-    assert!(unmatched.iter().any(|r| {
-        r.path
-            .to_string_lossy()
-            .contains("Library/Preferences/ByHost/")
-    }));
+    assert!(
+        unmatched
+            .iter()
+            .any(|r| norm_path(&r.path).contains("Library/Saved Application State/"))
+    );
+    assert!(
+        unmatched
+            .iter()
+            .any(|r| norm_path(&r.path).contains("Library/Application Scripts/"))
+    );
+    assert!(
+        unmatched
+            .iter()
+            .any(|r| norm_path(&r.path).contains("Library/Preferences/ByHost/"))
+    );
 
     // Filtered scan for com.foo.bar: matches group.com.foo.bar ONLY, never group.com.foo.barbaz!
     let filtered = find_app_remnants(&paths, &[], Some("com.foo.bar")).unwrap();

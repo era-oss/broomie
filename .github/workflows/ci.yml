@@ -64,7 +64,7 @@ jobs:
         run: cargo clippy -p broomie-gui --no-default-features --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Run headless GUI tests (--no-default-features)
         run: cargo test -p broomie-gui --no-default-features --locked

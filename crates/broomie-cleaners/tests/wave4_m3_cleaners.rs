@@ -70,41 +70,54 @@ fn set_age_days(path: &Path, days: u64) {
 
 #[allow(clippy::expect_used)]
 fn set_dir_and_children_age_days(dir: &Path, days: u64) {
-    #[cfg(unix)]
-    {
-        let mut stack = vec![dir.to_path_buf()];
-        let mut all = Vec::new();
-        while let Some(d) = stack.pop() {
-            all.push(d.clone());
-            if let Ok(entries) = fs::read_dir(&d) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else {
-                        all.push(p);
-                    }
+    let mut stack = vec![dir.to_path_buf()];
+    let mut all = Vec::new();
+    while let Some(d) = stack.pop() {
+        all.push(d.clone());
+        if let Ok(entries) = fs::read_dir(&d) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    all.push(p);
                 }
             }
         }
-        // Set children before parent directories so dir mtime isn't overwritten.
-        all.reverse();
+    }
+    // Set children before parent directories so dir mtime isn't overwritten.
+    all.reverse();
+    let target = SystemTime::now() - Duration::from_secs(days * 86_400);
+
+    #[cfg(unix)]
+    {
+        let stamp = chrono::DateTime::<chrono::Utc>::from(target)
+            .format("%Y%m%d%H%M.%S")
+            .to_string();
         for p in all {
-            let secs = (SystemTime::now() - Duration::from_secs(days * 86_400))
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
             let status = std::process::Command::new("touch")
-                .args(["-d", &format!("@{secs}")])
+                .env("TZ", "UTC")
+                .args(["-t", &stamp])
                 .arg(&p)
                 .status()
                 .expect("run touch");
-            assert!(status.success(), "touch failed on {}", p.display());
+            assert!(status.success(), "touch -t failed on {}", p.display());
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = (dir, days);
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        for p in all {
+            let file = OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&p)
+                .expect("open path for mtime");
+            file.set_modified(target).expect("set modified time");
+        }
     }
 }
 

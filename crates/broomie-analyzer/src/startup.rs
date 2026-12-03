@@ -74,7 +74,7 @@ pub fn list_startup_entries(
         OsKind::Windows { .. } => {
             collect_windows_startup_folder(paths, &mut entries);
             #[cfg(target_os = "windows")]
-            {
+            if is_real_home(&paths.home) {
                 collect_windows_run_keys(&mut entries);
             }
         }
