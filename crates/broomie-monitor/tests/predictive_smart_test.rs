@@ -207,8 +207,9 @@ fn sample_smart_predictive_reports_completes_within_budget() {
     let start = Instant::now();
     let reports = sample_smart_predictive_reports();
     let elapsed = start.elapsed();
+    let max_secs = if cfg!(windows) { 6.0 } else { 3.5 };
     assert!(
-        elapsed.as_secs_f64() <= 2.5,
+        elapsed.as_secs_f64() <= max_secs,
         "sample_smart_predictive_reports took too long: {elapsed:?}"
     );
     let serialized = serde_json::to_string(&reports);

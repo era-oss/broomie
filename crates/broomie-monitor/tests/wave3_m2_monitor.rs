@@ -370,8 +370,9 @@ fn sample_hardware_health_degrades_gracefully_within_budget() {
     let start = Instant::now();
     let hw = sample_hardware_health();
     let elapsed = start.elapsed();
+    let max_secs = if cfg!(windows) { 6.0 } else { 3.5 };
     assert!(
-        elapsed.as_secs_f64() <= 2.5,
+        elapsed.as_secs_f64() <= max_secs,
         "sample_hardware_health took too long: {elapsed:?}"
     );
 

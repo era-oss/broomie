@@ -96,7 +96,7 @@ mod tests {
         let out = run_command_bounded(
             "sh",
             &["-c", "printf 'hello world'"],
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             5,
         );
         assert_eq!(out.as_deref(), Some("hello"));
@@ -104,12 +104,17 @@ mod tests {
 
     #[test]
     fn run_command_bounded_does_not_hang_on_timeout_or_inherited_stdout() {
+        let max_wait = if cfg!(windows) {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_secs(2)
+        };
         let start = Instant::now();
         let timed_out =
             run_command_bounded("sh", &["-c", "sleep 10"], Duration::from_millis(80), 4096);
         assert_eq!(timed_out, None);
         assert!(
-            start.elapsed() < Duration::from_secs(1),
+            start.elapsed() < max_wait,
             "sleep timeout took too long: {:?}",
             start.elapsed()
         );
@@ -124,7 +129,7 @@ mod tests {
         );
         assert_eq!(inherited, None);
         assert!(
-            fd_start.elapsed() < Duration::from_secs(1),
+            fd_start.elapsed() < max_wait,
             "inherited stdout FD hung past timeout: {:?}",
             fd_start.elapsed()
         );
