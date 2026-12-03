@@ -5,10 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0](https://github.com/era-oss/broomie/releases/tag/v0.1.0) - 2026-12-03
 
 ### Added
-- Initial Cargo workspace scaffold (Rust Edition 2024, dual `MIT OR Apache-2.0`).
-- `broomie-platform`: OS/distro/arch/WSL/container/package-manager/toolchain detection, `StandardPaths`, `ElevationPlan`, and cross-platform `ProcessInspector` / `ProcessSignaler`.
-- `broomie-storage`: Bundled SQLite storage (`rusqlite`) for clean audit logs, directory growth snapshots, and process write telemetry.
-- GitHub Actions CI (`ubuntu-latest`, `macos-latest`, `windows-latest`) and `cargo-dist` release workflows.
+
+- Implement Broomie v0.1.0 workspace with full audit hardening ([767f6e1](https://github.com/era-oss/broomie/commit/767f6e104216c7adde5812b227e241775b65c464))
+- Add admin password elevation, error log tab with toasts, and large files support ([b4245ef](https://github.com/era-oss/broomie/commit/b4245ef29bd6411bf6b48226e70163ab68ecf652))
+- Redesign TUI with hybrid rail, add optimization engine, and expand cleaners ([5b4be8c](https://github.com/era-oss/broomie/commit/5b4be8c40e7aeb08dc6d4ea35d359f4da56c9e40))
+- Complete clean-room Rust port with expanded optimizers, guards, and utilities ([2087377](https://github.com/era-oss/broomie/commit/2087377c9e4dbf9e6cc99cf300db93c0cbcc00e5))
+- Add Smart Care 1-click, scheduled hygiene, dev/LLM/mail cleaners, and WSL2 VHDX optimizer ([6a18a5c](https://github.com/era-oss/broomie/commit/6a18a5cbe57406a4fd9612b11d74eb12c1e99640))
+- Add orphaned app scanner, outdated hub, SMART/battery & network telemetry, status --watch, and self-update ([49a95dc](https://github.com/era-oss/broomie/commit/49a95dc9f63e52f512bc9b06d18598512a052d63))
+- Add squarified treemap, perceptual media dedupe, broken file detector, NTFS MFT scan, and Sentinel watcher ([6382578](https://github.com/era-oss/broomie/commit/6382578a6376e6611ff25d718353aa29cd40fb8c))
+- Add OS-native Start with System autostart across Linux, macOS, and Windows ([452e46e](https://github.com/era-oss/broomie/commit/452e46e77aac87ae9a87b248616ff79a2ec5a54e))
+- Add clean-room on-demand daemon engine with warm telemetry and detachable jobs ([9dfb805](https://github.com/era-oss/broomie/commit/9dfb8051598be935e46bd433b1771d3148a62560))
+- Wire on-demand daemon default across CLI, TUI, GUI, detach jobs, and autostart ([376db73](https://github.com/era-oss/broomie/commit/376db73d83aaa04a36ec658a0b4dcd185d16a27b))
+
+### Fixed
+
+- Harden security/safety guards, fix audit bugs, and complete update/buildx/hardware/btrfs gaps ([3d62678](https://github.com/era-oss/broomie/commit/3d62678cc9f3ddcd35a1e0f01b740a921f6a1d3c))
+
+### CI
+
+- **release:** Add git-cliff changelog and automated semver release workflow ([cc47262](https://github.com/era-oss/broomie/commit/cc472628d3b936be418079d4a722f3b32feda13b))
+
+### Miscellaneous
+
+- Initial commit ([e1095d8](https://github.com/era-oss/broomie/commit/e1095d8e94295fca818c7d0e8f00c3ea51539157))
+- Migrate repository URLs to era-oss/broomie ([0823f75](https://github.com/era-oss/broomie/commit/0823f75e79df4a36cd123d05e4cca48d4f851d76))
+
