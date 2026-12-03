@@ -15,14 +15,26 @@ rust = "stable"
 taplo = "latest"
 just = "latest"
 git-cliff = "latest"
+lefthook = "latest"
 
 [env]
 RUST_BACKTRACE = "1"
 RUST_LOG = "broomie=debug"
 
 [tasks.setup]
-description = "Install dev tools and prefetch Rust dependencies"
-run = "mise install && cargo fetch"
+description = "Install dev tools, dependencies and git hooks"
+run = """
+mise install
+mise run deps
+lefthook install
+"""
+
+[tasks.deps]
+description = "Install Rust toolchain components and fetch dependency sources"
+run = """
+rustup component add clippy rustfmt
+cargo fetch
+"""
 
 [tasks.dev]
 description = "Run Broomie TUI in development mode"
@@ -32,6 +44,28 @@ run = "cargo run -p broomie-cli"
 description = "Run platform & environment detection diagnostics"
 run = "cargo run -p broomie-cli -- doctor"
 
+[tasks.fmt]
+description = "Format Rust and TOML sources in place"
+run = "cargo fmt --all && taplo fmt"
+
+[tasks.fmt-check]
+description = "Check Rust and TOML formatting without writing"
+run = "cargo fmt --all -- --check && taplo fmt --check"
+
+[tasks.build]
+description = "Build every workspace target and the headless GUI configuration"
+run = """
+cargo build --workspace --locked
+cargo build -p broomie-gui --no-default-features --locked
+"""
+
+[tasks.lint]
+description = "Run clippy and typo linting"
+run = """
+cargo clippy --workspace --all-targets -- -D warnings
+typos
+"""
+
 [tasks.watch]
 description = "Run bacon background checker"
 run = "bacon"
@@ -39,15 +73,16 @@ run = "bacon"
 [tasks.check]
 description = "Run formatting, clippy, TOML lint and typo checks"
 run = """
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-taplo fmt --check
-typos
+mise run fmt-check
+mise run lint
 """
 
 [tasks.test]
 description = "Run workspace test suite with cargo-nextest"
-run = "cargo nextest run --workspace"
+run = """
+cargo nextest run --workspace --locked
+cargo nextest run -p broomie-gui --no-default-features --locked
+"""
 
 [tasks.audit]
 description = "Audit dependency licenses and security advisories"

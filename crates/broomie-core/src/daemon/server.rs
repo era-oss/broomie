@@ -462,6 +462,7 @@ impl DaemonServer {
     /// Serves incoming clients on an already-bound [`DaemonServer`] until shutdown or idle exit.
     pub async fn serve(mut self) -> Result<(), BroomieError> {
         let state = Arc::clone(&self.state);
+        let mut clients = tokio::task::JoinSet::new();
         let warm_task = tokio::spawn(run_warm_telemetry_loop(Arc::clone(&state)));
 
         let sentinel_task = if state.config.embed_sentinel {
@@ -511,7 +512,7 @@ impl DaemonServer {
                             idle_deadline = None;
                             state.state_notify.notify_waiters();
                             let client_state = Arc::clone(&state);
-                            tokio::spawn(async move {
+                            clients.spawn(async move {
                                 if let Err(err) = handle_client_connection(stream, Arc::clone(&client_state)).await {
                                     tracing::debug!(%err, "daemon client session ended");
                                 }
@@ -529,6 +530,18 @@ impl DaemonServer {
         }
 
         state.shutdown.cancel();
+        // Let live sessions finish their final frames (e.g. `ShutdownAck`) instead of
+        // tearing the runtime down mid-write, which makes clients observe a dropped IPC link.
+        let drain_deadline = Duration::from_secs(5);
+        if tokio::time::timeout(drain_deadline, async {
+            while clients.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            clients.abort_all();
+            while clients.join_next().await.is_some() {}
+        }
         warm_task.abort();
         signal_task.abort();
         if let Some(handle) = sentinel_task {

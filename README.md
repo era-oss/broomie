@@ -104,16 +104,29 @@ broomie autostart enable --mode sentinel
 broomie autostart disable
 broomie history
 
+# Install mise tools, Rust components & dependency sources, then wire git hooks
+mise run setup
+
 # Run formatting, clippy, TOML & typo checks
 mise run check
 
 # Run tests
-cargo test --workspace
+mise run test
 
 # Preview next SemVer version or regenerate CHANGELOG.md
 mise run next-version
 mise run changelog
 ```
+
+## Git Hooks
+
+[lefthook](https://lefthook.dev/) (`lefthook.yml`) is installed by `mise run setup` and enforces the same checks locally that CI runs:
+
+- `pre-commit`: formats sources in place and re-stages only the hunks that were already staged, then runs build, lint (clippy + typos) and the full test suite.
+- `pre-push`: verifies formatting without writing, then runs build, lint and the full test suite.
+- `post-merge`: runs `mise install` and `mise run deps` (`rustup component add clippy rustfmt` + `cargo fetch`) so a merge that changes `mise.toml`, `rust-toolchain.toml` or `Cargo.lock` leaves a working checkout.
+
+Skip once with `LEFTHOOK=0 git commit …`; re-wire hooks at any time with `lefthook install`.
 
 ## Releases & Changelog
 
