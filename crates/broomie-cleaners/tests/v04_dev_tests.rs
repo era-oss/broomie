@@ -205,14 +205,14 @@ fn f05_ollama_manifests_orphan_blobs_hf_dedup_and_cross_runtime_duplicates() {
 
     // 4. HuggingFace Hub: two snapshots pointing to one shared blob + 1 orphan blob
     let hf_model = root.join(".cache/huggingface/hub/models--Qwen--Qwen2.5-7B-GGUF");
-    let hf_blob_path = hf_model.join("blobs").join(&shared_sha);
-    write_bytes(&hf_blob_path, &shared_weight);
     let hf_orphan_path = hf_model.join("blobs/deadbeef00001111");
     write_bytes(&hf_orphan_path, b"hf-orphan-payload");
     fs::create_dir_all(hf_model.join("snapshots/rev1")).expect("mkdir rev1");
     fs::create_dir_all(hf_model.join("snapshots/rev2")).expect("mkdir rev2");
     #[cfg(unix)]
     {
+        let hf_blob_path = hf_model.join("blobs").join(&shared_sha);
+        write_bytes(&hf_blob_path, &shared_weight);
         std::os::unix::fs::symlink(
             format!("../../blobs/{shared_sha}"),
             hf_model.join("snapshots/rev1/qwen2.5-7b-q4_k_m.gguf"),
@@ -226,6 +226,8 @@ fn f05_ollama_manifests_orphan_blobs_hf_dedup_and_cross_runtime_duplicates() {
     }
     #[cfg(not(unix))]
     {
+        // On Windows without symlink privileges, HF Hub stores snapshots directly without a
+        // separate blobs/ copy; keep only the orphan blob inside blobs/.
         write_bytes(
             &hf_model.join("snapshots/rev1/qwen2.5-7b-q4_k_m.gguf"),
             &shared_weight,

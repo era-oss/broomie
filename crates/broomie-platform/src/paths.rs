@@ -32,6 +32,13 @@ impl StandardPaths {
     /// `directories::ProjectDirs` / `BaseDirs` on macOS/Windows while also checking
     /// `~/.config/broomie/` as a compatibility fallback if config/rules exist there.
     pub fn resolve() -> Result<Self, PlatformError> {
+        if let Some(override_home) = env::var_os("BROOMIE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            return Ok(Self::for_home(override_home));
+        }
+
         let base = BaseDirs::new().ok_or_else(|| {
             PlatformError::PathResolution("unable to locate user home directory".to_string())
         })?;

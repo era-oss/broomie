@@ -5,7 +5,9 @@ use serde_json::Value;
 
 fn broomie_cmd_raw(home: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_broomie"));
-    cmd.env("HOME", home)
+    cmd.env("BROOMIE_HOME", home)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env("XDG_CACHE_HOME", home.join(".cache"))
@@ -402,8 +404,14 @@ fn daemon_endpoint_path(dir: &std::path::Path) -> std::path::PathBuf {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
         let _ = dir;
-        std::path::PathBuf::from(format!(r"\\.\pipe\broomie-cli-test-{}", std::process::id()))
+        let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::path::PathBuf::from(format!(
+            r"\\.\pipe\broomie-cli-test-{}-{seq}",
+            std::process::id()
+        ))
     }
 }
 

@@ -230,7 +230,9 @@ async fn analyze_and_dupes_commands() {
         .await
         .expect("analyze");
     let val: serde_json::Value = serde_json::from_slice(&out).expect("json");
-    assert_eq!(val["root"], "/tmp/mock-root");
+    let expected_root =
+        crate::commands::resolve_cwd_path(PathBuf::from("/tmp/mock-root")).expect("resolve root");
+    assert_eq!(val["root"], expected_root.to_string_lossy().as_ref());
     assert_eq!(val["large_files"].as_array().map(Vec::len), Some(1));
 
     let cli_dupes = Cli::try_parse_from([
@@ -2613,6 +2615,8 @@ async fn m3_dupes_media_json_and_human_with_keep_badge() {
         .expect("run dupes --media --json");
 
     let cmds = mock.take_commands();
+    let expected_media =
+        crate::commands::resolve_cwd_path(PathBuf::from("/tmp/mock-media")).expect("resolve media");
     assert!(
         cmds.iter().any(|c| matches!(
             c,
@@ -2620,7 +2624,7 @@ async fn m3_dupes_media_json_and_human_with_keep_badge() {
                 root,
                 max_hamming_distance: 4,
                 include_video: true,
-            } if root == &PathBuf::from("/tmp/mock-media")
+            } if root == &expected_media
         )),
         "expected FindMediaDuplicates command, got {cmds:?}"
     );
@@ -2737,13 +2741,15 @@ async fn m3_dupes_broken_files_and_bad_extensions_json_human_and_compat() {
         .expect("run dupes broken/bad-extensions json");
 
     let cmds = mock.take_commands();
+    let expected_hygiene = crate::commands::resolve_cwd_path(PathBuf::from("/tmp/mock-hygiene"))
+        .expect("resolve hygiene");
     assert!(
         cmds.iter().any(|c| matches!(
             c,
             CoreCommand::ScanBrokenFiles {
                 root,
                 check_bad_extensions: true,
-            } if root == &PathBuf::from("/tmp/mock-hygiene")
+            } if root == &expected_hygiene
         )),
         "expected ScanBrokenFiles command, got {cmds:?}"
     );

@@ -747,10 +747,15 @@ mod tests {
         #[cfg(unix)]
         let socket_path = sock_dir.join("d.sock");
         #[cfg(target_os = "windows")]
-        let socket_path = std::path::PathBuf::from(format!(
-            r"\\.\pipe\broomie-attach-test-{}",
-            std::process::id()
-        ));
+        let socket_path = {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+            std::path::PathBuf::from(format!(
+                r"\\.\pipe\broomie-attach-test-{}-{seq}",
+                std::process::id()
+            ))
+        };
         let endpoint = DaemonEndpoint {
             socket_path,
             lock_path: sock_dir.join("d.lock"),

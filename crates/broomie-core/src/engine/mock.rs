@@ -3222,7 +3222,16 @@ impl CoreBackend for MockCoreBackend {
             }
             CoreCommand::FixSshKeyPermissions { path, dry_run } => {
                 let ssh_dir = self.paths.home.join(".ssh");
-                if !path.starts_with(&ssh_dir) || path == ssh_dir {
+                let ssh_dir_abs = if ssh_dir.is_absolute() {
+                    ssh_dir.clone()
+                } else {
+                    std::env::current_dir()
+                        .map(|cwd| cwd.join(&ssh_dir))
+                        .unwrap_or_else(|_| ssh_dir.clone())
+                };
+                let inside_ssh = (path.starts_with(&ssh_dir) && path != ssh_dir)
+                    || (path.starts_with(&ssh_dir_abs) && path != ssh_dir_abs);
+                if !inside_ssh {
                     return Err(BroomieError::SafetyViolation(SafetyError::SymlinkEscape {
                         path: path.clone(),
                         target: path,

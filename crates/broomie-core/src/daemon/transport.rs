@@ -656,8 +656,8 @@ pub fn spawn_detached_daemon(
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
 
     let _child = cmd.spawn()?;
@@ -831,7 +831,7 @@ mod windows_platform {
         })?;
         let integrity = if is_process_elevated() { "HI" } else { "ME" };
         Ok(format!(
-            "D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NRNW;;;{integrity})"
+            "O:{sid}D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NRNW;;;{integrity})"
         ))
     }
 
@@ -915,7 +915,10 @@ mod windows_platform {
                 "failed to convert named pipe owner SID to string",
             )
         })?;
-        if actual_sid != expected_sid {
+        const BUILTIN_ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+        let owner_allowed = actual_sid == expected_sid
+            || (is_process_elevated() && actual_sid == BUILTIN_ADMINISTRATORS_SID);
+        if !owner_allowed {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(

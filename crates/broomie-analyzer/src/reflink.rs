@@ -165,24 +165,63 @@ fn blake3_hash_regular_file(path: &Path, expected_len: u64) -> Result<blake3::Ha
 }
 
 #[cfg(unix)]
-fn same_inode(a: &Metadata, b: &Metadata) -> bool {
+fn same_inode(_a_path: &Path, a: &Metadata, _b_path: &Path, b: &Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
-#[cfg(not(unix))]
-fn same_inode(_a: &Metadata, _b: &Metadata) -> bool {
+#[cfg(windows)]
+fn windows_file_identity(path: &Path) -> Option<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let file = File::open(path).ok()?;
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain POD Win32 struct; zeroing is valid.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is a valid open handle and `info` is a valid output buffer.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    Some((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+#[cfg(windows)]
+fn same_inode(a_path: &Path, _a: &Metadata, b_path: &Path, _b: &Metadata) -> bool {
+    matches!(
+        (windows_file_identity(a_path), windows_file_identity(b_path)),
+        (Some(id_a), Some(id_b)) if id_a == id_b
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_inode(_a_path: &Path, _a: &Metadata, _b_path: &Path, _b: &Metadata) -> bool {
     false
 }
 
 #[cfg(unix)]
-fn same_filesystem(a: &Metadata, b: &Metadata) -> bool {
+fn same_filesystem(_a_path: &Path, a: &Metadata, _b_path: &Path, b: &Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     a.dev() == b.dev()
 }
 
-#[cfg(not(unix))]
-fn same_filesystem(_a: &Metadata, _b: &Metadata) -> bool {
+#[cfg(windows)]
+fn same_filesystem(a_path: &Path, _a: &Metadata, b_path: &Path, _b: &Metadata) -> bool {
+    match (windows_file_identity(a_path), windows_file_identity(b_path)) {
+        (Some((vol_a, _, _)), Some((vol_b, _, _))) => vol_a == vol_b,
+        _ => true,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_filesystem(_a_path: &Path, _a: &Metadata, _b_path: &Path, _b: &Metadata) -> bool {
     true
 }
 
@@ -765,7 +804,7 @@ pub fn deduplicate_group_zero_loss(
             }
         };
 
-        if same_inode(&keep_meta, &target_meta) {
+        if same_inode(keep, &keep_meta, target, &target_meta) {
             failed_count += 1;
             results.push(ZeroLossDedupeItemResult {
                 target: target.clone(),
@@ -827,7 +866,9 @@ pub fn deduplicate_group_zero_loss(
             continue;
         }
 
-        if action == DedupeAction::Hardlink && !same_filesystem(&keep_meta, &target_meta) {
+        if action == DedupeAction::Hardlink
+            && !same_filesystem(keep, &keep_meta, target, &target_meta)
+        {
             skipped_unsupported_count += 1;
             results.push(ZeroLossDedupeItemResult {
                 target: target.clone(),

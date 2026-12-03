@@ -6,7 +6,9 @@ use serde_json::Value;
 
 fn broomie_cmd_raw(home: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_broomie"));
-    cmd.env("HOME", home)
+    cmd.env("BROOMIE_HOME", home)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env("XDG_CACHE_HOME", home.join(".cache"))

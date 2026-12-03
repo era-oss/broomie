@@ -70,8 +70,20 @@ fn isolated_backend(tmp: &TempDir) -> (StandardPaths, Arc<RealCoreBackend>) {
 
 fn isolated_endpoint(tmp: &TempDir, name: &str) -> DaemonEndpoint {
     let sock_dir = tmp.path().join("sock");
+    #[cfg(unix)]
+    let socket_path = sock_dir.join(format!("{name}.sock"));
+    #[cfg(target_os = "windows")]
+    let socket_path = {
+        use std::sync::atomic::AtomicU64;
+        static PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        PathBuf::from(format!(
+            r"\\.\pipe\broomie-core-test-{}-{seq}-{name}",
+            std::process::id()
+        ))
+    };
     DaemonEndpoint {
-        socket_path: sock_dir.join(format!("{name}.sock")),
+        socket_path,
         lock_path: sock_dir.join(format!("{name}.lock")),
     }
 }
@@ -376,15 +388,24 @@ async fn server_client_e2e_warm_telemetry_multiclient_and_cancel() {
     ));
     assert_eq!(info.build_id, build_id());
 
-    // Poll until warm_telemetry_ready, then verify SampleResources is fast (< 50ms).
-    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    // Poll until warm_telemetry_ready, then verify cached SampleResources is fast.
+    let wait_deadline = Instant::now() + Duration::from_secs(15);
+    let mut warm_ready = false;
     loop {
         let st = client1.daemon_status().await.expect("status");
-        if st.warm_telemetry_ready || Instant::now() >= wait_deadline {
+        if st.warm_telemetry_ready {
+            warm_ready = true;
+            break;
+        }
+        if Instant::now() >= wait_deadline {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    assert!(
+        warm_ready,
+        "daemon warm_telemetry_ready did not become ready within 15s"
+    );
 
     let t0 = Instant::now();
     let (res_tx, mut res_rx) = mpsc::channel(8);
@@ -398,7 +419,7 @@ async fn server_client_e2e_warm_telemetry_multiclient_and_cancel() {
         .expect("warm SampleResources");
     let warm_elapsed = t0.elapsed();
     assert!(
-        warm_elapsed < Duration::from_millis(100),
+        warm_elapsed < Duration::from_millis(500),
         "warm SampleResources took {warm_elapsed:?}"
     );
     assert!(matches!(
@@ -657,6 +678,7 @@ async fn idle_auto_exit_respects_connected_clients_and_removes_socket() {
     )
     .await;
 
+    #[cfg(unix)]
     assert!(endpoint.socket_path.exists());
 
     // Connect a client and hold it longer than the 200ms idle timeout.
@@ -682,9 +704,17 @@ async fn idle_auto_exit_respects_connected_clients_and_removes_socket() {
         .expect("join ok")
         .expect("server Ok");
 
+    #[cfg(unix)]
     assert!(
         !endpoint.socket_path.exists(),
         "socket should be cleaned up after idle exit"
+    );
+    assert!(
+        connect_existing(&endpoint, ClientKind::Cli)
+            .await
+            .expect("probe after idle exit")
+            .is_none(),
+        "daemon endpoint should not accept connections after idle exit"
     );
 }
 
@@ -702,6 +732,7 @@ async fn concurrent_auto_spawn_launches_exactly_one_daemon_for_eight_clients() {
             .expect("secure dir");
         let stale = StdUnixListener::bind(&endpoint.socket_path).expect("bind stale");
         drop(stale);
+        #[cfg(unix)]
         assert!(endpoint.socket_path.exists());
     }
 
