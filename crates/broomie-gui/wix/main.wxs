@@ -133,7 +133,7 @@
                                 Id='exe1'
                                 Name='broomie.exe'
                                 DiskId='1'
-                                Source='$(var.CargoTargetBinDir)\broomie.exe'
+                                Source='$(var.CargoTargetDir)\$(var.TargetTriple)\$(var.CargoProfile)\broomie.exe'
                                 KeyPath='yes'/>
                         </Component>
                     </Directory>

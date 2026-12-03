@@ -251,6 +251,7 @@ try {
             $light = Find-WixTool -ToolName "light.exe"
             $msiVersion = Resolve-InstallerVersion -VersionArg $Version
             $wixArch = if ($Target -like "aarch64-*") { "arm64" } else { "x64" }
+            $targetDirAbs = (Resolve-Path -LiteralPath "target").Path.TrimEnd('\')
             $binDirAbs = (Resolve-Path -LiteralPath $BinaryDir).Path.TrimEnd('\')
             $wxsAbs = (Resolve-Path -LiteralPath $WxsPath).Path
             $wxsBaseDir = Split-Path -Parent (Split-Path -Parent $wxsAbs)
@@ -259,7 +260,7 @@ try {
 
             & $candle -nologo -arch $wixArch `
                 "-dVersion=$msiVersion" `
-                "-dCargoTargetDir=target" `
+                "-dCargoTargetDir=$targetDirAbs" `
                 "-dCargoTargetBinDir=$binDirAbs" `
                 "-dCargoProfile=dist" `
                 "-dTargetTriple=$Target" `
