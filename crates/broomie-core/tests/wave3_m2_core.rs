@@ -133,7 +133,7 @@ fn semver_parsing_comparison_and_target_triples() {
 fn parse_github_release_json_and_checksums() {
     let payload = r####"{
         "tag_name": "v0.4.2",
-        "html_url": "https://github.com/oo00spy00oo/broomie/releases/tag/v0.4.2",
+        "html_url": "https://github.com/era-oss/broomie/releases/tag/v0.4.2",
         "body": "### Release Notes\nFixed everything.",
         "assets": [
             {

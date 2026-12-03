@@ -2629,7 +2629,7 @@ mod tests {
             "update",
             "--check",
             "--repo",
-            "oo00spy00oo/broomie",
+            "era-oss/broomie",
             "--json",
         ])
         .expect("parse update");
@@ -2652,7 +2652,7 @@ mod tests {
             current_version: "0.2.0".to_string(),
             latest_version: "0.3.0".to_string(),
             update_available: true,
-            release_url: "https://github.com/oo00spy00oo/broomie/releases/tag/v0.3.0".to_string(),
+            release_url: "https://github.com/era-oss/broomie/releases/tag/v0.3.0".to_string(),
             asset_name: Some("broomie-x86_64-unknown-linux-gnu.tar.xz".to_string()),
             asset_url: Some(
                 "https://example.invalid/broomie-x86_64-unknown-linux-gnu.tar.xz".to_string(),
@@ -3099,14 +3099,14 @@ mod tests {
             current_version: "0.2.0".to_string(),
             latest_version: "0.3.0".to_string(),
             update_available: true,
-            release_url: "https://github.com/oo00spy00oo/broomie/releases/tag/v0.3.0".to_string(),
+            release_url: "https://github.com/era-oss/broomie/releases/tag/v0.3.0".to_string(),
             asset_name: Some("broomie-x86_64-unknown-linux-gnu.tar.xz".to_string()),
             asset_url: Some(
-                "https://github.com/oo00spy00oo/broomie/releases/download/v0.3.0/broomie-x86_64-unknown-linux-gnu.tar.xz"
+                "https://github.com/era-oss/broomie/releases/download/v0.3.0/broomie-x86_64-unknown-linux-gnu.tar.xz"
                     .to_string(),
             ),
             sha256_url: Some(
-                "https://github.com/oo00spy00oo/broomie/releases/download/v0.3.0/broomie-x86_64-unknown-linux-gnu.tar.xz.sha256"
+                "https://github.com/era-oss/broomie/releases/download/v0.3.0/broomie-x86_64-unknown-linux-gnu.tar.xz.sha256"
                     .to_string(),
             ),
             notes_excerpt: None,

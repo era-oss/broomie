@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/oo00spy00oo/broomie"
+repository = "https://github.com/era-oss/broomie"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

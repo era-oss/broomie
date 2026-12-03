@@ -638,7 +638,7 @@ pub struct UpdateArgs {
     #[arg(short = 'y', long)]
     pub yes: bool,
     /// GitHub repository slug (`owner/repo`) to check for releases
-    #[arg(long, default_value = "oo00spy00oo/broomie")]
+    #[arg(long, default_value = "era-oss/broomie")]
     pub repo: String,
     /// Output machine-readable JSON
     #[arg(long)]

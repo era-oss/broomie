@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 """
 body = """
 {%- macro remote_url() -%}
-  https://github.com/oo00spy00oo/broomie
+  https://github.com/era-oss/broomie
 {%- endmacro -%}
 
 {% if version -%}
@@ -34,7 +34,7 @@ body = """
 """
 footer = """
 {%- macro remote_url() -%}
-  https://github.com/oo00spy00oo/broomie
+  https://github.com/era-oss/broomie
 {%- endmacro -%}
 
 {% if version and previous.version -%}
@@ -50,7 +50,7 @@ require_conventional = false
 split_commits = false
 commit_preprocessors = [
   # Strip PR / issue trailing references cleanly if present
-  { pattern = '\((\w+\s)?#([0-9]+)\)$', replace = "([#${2}](https://github.com/oo00spy00oo/broomie/issues/${2}))" },
+  { pattern = '\((\w+\s)?#([0-9]+)\)$', replace = "([#${2}](https://github.com/era-oss/broomie/issues/${2}))" },
 ]
 protect_breaking_commits = false
 commit_parsers = [

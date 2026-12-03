@@ -1283,7 +1283,7 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *dist/broomie-x
     fn parse_github_release_json_matches_target_asset_and_sha256() {
         let json = r###"{
             "tag_name": "v0.3.0",
-            "html_url": "https://github.com/oo00spy00oo/broomie/releases/tag/v0.3.0",
+            "html_url": "https://github.com/era-oss/broomie/releases/tag/v0.3.0",
             "body": "## Highlights\n- Hardware health\n- Self-update check",
             "assets": [
                 {
@@ -1327,7 +1327,7 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *dist/broomie-x
 
     #[test]
     fn validate_github_repo_slug_rejects_malformed_inputs() {
-        assert!(validate_github_repo_slug("oo00spy00oo/broomie").is_ok());
+        assert!(validate_github_repo_slug("era-oss/broomie").is_ok());
         assert!(validate_github_repo_slug("bad").is_err());
         assert!(validate_github_repo_slug("../etc/passwd").is_err());
         assert!(validate_github_repo_slug("a/b/c").is_err());
@@ -1337,7 +1337,7 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *dist/broomie-x
     fn sha256_asset_matching_never_picks_unrelated_installer_sh_sha256() {
         let json = r###"{
             "tag_name": "v0.5.0",
-            "html_url": "https://github.com/oo00spy00oo/broomie/releases/tag/v0.5.0",
+            "html_url": "https://github.com/era-oss/broomie/releases/tag/v0.5.0",
             "assets": [
                 {
                     "name": "broomie-x86_64-unknown-linux-gnu.tar.xz",
