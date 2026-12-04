@@ -24,9 +24,10 @@ use broomie_recovery::{
     list_linux_trash_in_dir, list_macos_trash_in_dir, list_windows_trash_in_dir, parse_ds_store,
     parse_tmutil_output, parse_trashinfo, parse_vssadmin_output, parse_windows_recycle_i,
     portable_name, preview_candidate, read_sector_hex, restore_snapshot_items, restore_trash_items,
-    scan_linux_trash_roots, scan_macos_trash_roots, scan_source_reader,
-    validate_safe_restore_target, write_atomic_noclobber,
+    scan_source_reader, validate_safe_restore_target, write_atomic_noclobber,
 };
+#[cfg(unix)]
+use broomie_recovery::{scan_linux_trash_roots, scan_macos_trash_roots};
 use chrono::Utc;
 use flate2::Compression;
 use flate2::write::GzEncoder;
