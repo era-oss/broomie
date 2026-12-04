@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0](https://github.com/era-oss/broomie/releases/tag/v0.6.0) - 2026-12-04
+
+### Added
+
+- **workspace:** Harden safety, recovery & daemon, fix VM/macOS rules, and enhance GUI UX ([79ba794](https://github.com/era-oss/broomie/commit/79ba7942fedf63247288b4c01e24045882fc9fc7))
+
+### Fixed
+
+- **recovery:** Gate unix-only trash root test imports on #[cfg(unix)] ([cb332e0](https://github.com/era-oss/broomie/commit/cb332e04c3d07798cef5b64c4a69921af3a6ef37))
+- **safety:** Collapse nested if in non-unix shred fallback ([52e35fc](https://github.com/era-oss/broomie/commit/52e35fcb7d5814b1d6494a27631db4eb9c8a8cf3))
+- **safety:** Gate unix-only cleaner and backend test imports on #[cfg(unix)] ([5664523](https://github.com/era-oss/broomie/commit/56645234774435d96cf90bdf0cf4ab51c6133485))
+- **windows,ci:** Isolate synthetic homes from Windows registry scan and stabilize Windows tests ([fbf6f6e](https://github.com/era-oss/broomie/commit/fbf6f6e92c2d2a400794d17da0688e810ada8aeb))
+
+### Performance
+
+- **upgrade,ci:** Filter outdated manager probes by policy and split heavy CLI e2e tests ([f08d626](https://github.com/era-oss/broomie/commit/f08d62692663f550ce1b1f8bd0011d7ebdfaa25b))
+
+### Documentation
+
+- **readme:** Add Desktop GUI Installation & Verification Notes ([3a170fd](https://github.com/era-oss/broomie/commit/3a170fd15756c254f35b8f91d7d265e8d67bea88))
+
+### Miscellaneous
+
+- **lint:** Exclude auto-generated CHANGELOG.md from typos ([f5636da](https://github.com/era-oss/broomie/commit/f5636daad52b80b5c97a27799fa1748681400c6e))
 ## [0.5.0](https://github.com/era-oss/broomie/releases/tag/v0.5.0) - 2026-12-04
 
 ### Added
