@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use broomie_core::analyzer::OutdatedReport;
 use broomie_core::monitor::{
-    AgentTreeSnapshot, HardwareHealthSnapshot, ProcessSocketSummary, ResourceSnapshot,
-    SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta, SystemHealthScore,
+    AgentTreeSnapshot, BootProfileReport, DeepSensorsSnapshot, HardwareHealthSnapshot,
+    ProcessBandwidthSnapshot, ProcessSocketSummary, ResourceSnapshot, SmartHealthGrade,
+    SmartPredictiveReport, SmartProtocol, SmartTrendDelta, SystemHealthScore,
     compute_health_score_with_hardware,
 };
 use broomie_core::platform::{PlatformProfile, StandardPaths};
@@ -20,6 +21,9 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{OutdatedArgs, SmartArgs, StatusArgs, UpdateArgs};
+use crate::commands::telemetry::{
+    write_bandwidth_human, write_boot_profile_human, write_deep_sensors_human,
+};
 use crate::commands::{ConfirmPolicy, CtrlCGuard, run_command, run_command_core_with_cancel};
 use crate::output::{format_bytes, pad_display, write_json};
 
@@ -176,9 +180,23 @@ pub struct StatusOutput {
     pub agents: AgentTreeSnapshot,
     pub agent_anomalies: usize,
     pub network: Vec<ProcessSocketSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth: Option<ProcessBandwidthSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_sensors: Option<DeepSensorsSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_profile: Option<BootProfileReport>,
 }
 
-/// Runs `broomie status [--json] [--watch] [--interval N] [--count N]`.
+#[derive(Debug, Clone, Copy, Default)]
+struct StatusProbeFlags {
+    bandwidth: bool,
+    packet_probe: bool,
+    sensors: bool,
+    boot: bool,
+}
+
+/// Runs `broomie status [--json] [--watch] [--interval N] [--count N] [--bandwidth] [--packet-probe] [--sensors] [--boot]`.
 pub async fn run_status(
     args: StatusArgs,
     backend: &Arc<dyn CoreBackend>,
@@ -187,11 +205,17 @@ pub async fn run_status(
     let interval_secs = args
         .interval
         .clamp(MIN_WATCH_INTERVAL_SECS, MAX_WATCH_INTERVAL_SECS);
+    let probes = StatusProbeFlags {
+        bandwidth: args.bandwidth || args.packet_probe,
+        packet_probe: args.packet_probe,
+        sensors: args.sensors,
+        boot: args.boot,
+    };
 
     if !args.watch {
         let cancel = CancellationToken::new();
         let _ctrl_c = CtrlCGuard::spawn(&cancel);
-        let status = sample_status_once_with_cancel(backend, &cancel).await?;
+        let status = sample_status_once_with_cancel(backend, probes, &cancel).await?;
         if args.json {
             return write_json(out, &status);
         }
@@ -210,7 +234,7 @@ pub async fn run_status(
             break;
         }
         tick += 1;
-        let status = match sample_status_once_with_cancel(backend, &cancel).await {
+        let status = match sample_status_once_with_cancel(backend, probes, &cancel).await {
             Ok(status) => status,
             Err(err) if cancel.is_cancelled() => {
                 tracing::debug!(%err, "status watch interrupted by cancellation");
@@ -245,9 +269,58 @@ pub async fn run_status(
 
 async fn sample_status_once_with_cancel(
     backend: &Arc<dyn CoreBackend>,
+    probes: StatusProbeFlags,
     cancel: &CancellationToken,
 ) -> miette::Result<StatusOutput> {
-    let (res_events, hw_events, agent_events, net_events) = tokio::join!(
+    let bw_fut = async {
+        if probes.bandwidth {
+            Some(
+                run_command_core_with_cancel(
+                    backend,
+                    CoreCommand::SampleProcessBandwidth {
+                        enable_packet_probe: probes.packet_probe.then_some(true),
+                    },
+                    cancel.clone(),
+                    false,
+                )
+                .await,
+            )
+        } else {
+            None
+        }
+    };
+    let sensors_fut = async {
+        if probes.sensors {
+            Some(
+                run_command_core_with_cancel(
+                    backend,
+                    CoreCommand::SampleDeepSensors,
+                    cancel.clone(),
+                    false,
+                )
+                .await,
+            )
+        } else {
+            None
+        }
+    };
+    let boot_fut = async {
+        if probes.boot {
+            Some(
+                run_command_core_with_cancel(
+                    backend,
+                    CoreCommand::ProfileBootTime,
+                    cancel.clone(),
+                    false,
+                )
+                .await,
+            )
+        } else {
+            None
+        }
+    };
+
+    let (res_events, hw_events, agent_events, net_events, bw_events, sensors_events, boot_events) = tokio::join!(
         run_command_core_with_cancel(backend, CoreCommand::SampleResources, cancel.clone(), false),
         run_command_core_with_cancel(
             backend,
@@ -264,6 +337,9 @@ async fn sample_status_once_with_cancel(
             cancel.clone(),
             false
         ),
+        bw_fut,
+        sensors_fut,
+        boot_fut,
     );
 
     let resources = res_events
@@ -328,6 +404,51 @@ async fn sample_status_once_with_cancel(
         }
     };
 
+    let bandwidth = match bw_events {
+        Some(res) => {
+            let snap = res
+                .map_err(miette::Report::new)?
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::ProcessBandwidthReady(s) => Some(*s),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit ProcessBandwidthReady event"))?;
+            Some(snap)
+        }
+        None => None,
+    };
+
+    let deep_sensors = match sensors_events {
+        Some(res) => {
+            let snap = res
+                .map_err(miette::Report::new)?
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::DeepSensorsReady(s) => Some(*s),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit DeepSensorsReady event"))?;
+            Some(snap)
+        }
+        None => None,
+    };
+
+    let boot_profile = match boot_events {
+        Some(res) => {
+            let report = res
+                .map_err(miette::Report::new)?
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::BootProfileReady(r) => Some(*r),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit BootProfileReady event"))?;
+            Some(report)
+        }
+        None => None,
+    };
+
     let agent_anomalies = agents.zombie_count + agents.orphan_count + agents.runaway_count;
     let health = compute_health_score_with_hardware(&resources, agent_anomalies, Some(&hardware));
 
@@ -338,6 +459,9 @@ async fn sample_status_once_with_cancel(
         agents,
         agent_anomalies,
         network,
+        bandwidth,
+        deep_sensors,
+        boot_profile,
     })
 }
 
@@ -492,6 +616,19 @@ fn write_status_human(
             )
             .into_diagnostic()?;
         }
+    }
+
+    if let Some(bw) = &status.bandwidth {
+        writeln!(out).into_diagnostic()?;
+        write_bandwidth_human(out, bw)?;
+    }
+    if let Some(ds) = &status.deep_sensors {
+        writeln!(out).into_diagnostic()?;
+        write_deep_sensors_human(out, ds)?;
+    }
+    if let Some(bp) = &status.boot_profile {
+        writeln!(out).into_diagnostic()?;
+        write_boot_profile_human(out, bp)?;
     }
 
     Ok(())

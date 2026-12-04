@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use broomie_cleaners::CleanerRegistry;
-use broomie_monitor::{IoTracker, ResourceSnapshot};
+use broomie_monitor::{BandwidthSampler, IoTracker, ResourceSnapshot};
 use broomie_platform::{
     ElevationRunner, PlatformProfile, ProcessInspector, ProcessSignaler, StandardPaths,
     SysProcessBackend, SystemElevationRunner,
@@ -42,6 +42,7 @@ pub struct RealCoreBackend {
     pub(super) registry: Arc<CleanerRegistry>,
     pub(super) monitor_tx: Mutex<Option<std::sync::mpsc::Sender<MonitorReq>>>,
     pub(super) io_tracker: Arc<Mutex<IoTracker>>,
+    pub(super) bandwidth_sampler: Arc<Mutex<BandwidthSampler>>,
     pub(super) inspector: Arc<dyn ProcessInspector>,
     pub(super) signaler: Arc<dyn ProcessSignaler>,
     pub(super) elevation_runner: Arc<dyn ElevationRunner>,
@@ -95,6 +96,7 @@ impl RealCoreBackend {
             registry,
             monitor_tx: Mutex::new(None),
             io_tracker: Arc::new(Mutex::new(IoTracker::new())),
+            bandwidth_sampler: Arc::new(Mutex::new(BandwidthSampler::new())),
             inspector: sys.clone(),
             signaler: sys,
             elevation_runner: Arc::new(SystemElevationRunner),
@@ -529,6 +531,48 @@ impl CoreBackend for RealCoreBackend {
                 self.cmd_probe_volume_sanitization(path, events, cancel)
                     .await
             }
+            CoreCommand::InspectVolumeSpaceBreakdown {
+                root,
+                scanned_bytes,
+                cloud_apparent_bytes,
+            } => {
+                self.cmd_inspect_volume_space_breakdown(
+                    root,
+                    scanned_bytes,
+                    cloud_apparent_bytes,
+                    events,
+                    cancel,
+                )
+                .await
+            }
+            CoreCommand::CleanCollectorBasket { items, mode } => {
+                self.cmd_clean_collector_basket(items, mode, events, cancel)
+                    .await
+            }
+            CoreCommand::PlanUniversalUpgrade { policy_override } => {
+                self.cmd_plan_universal_upgrade(policy_override, events, cancel)
+                    .await
+            }
+            CoreCommand::ApplyUniversalUpgrade { plan, dry_run } => {
+                self.cmd_apply_universal_upgrade(*plan, dry_run, events, cancel)
+                    .await
+            }
+            CoreCommand::ExportMachineBundle { out_path } => {
+                self.cmd_export_machine_bundle(out_path, events, cancel)
+                    .await
+            }
+            CoreCommand::DiffMachineBundles { baseline_path } => {
+                self.cmd_diff_machine_bundles(baseline_path, events, cancel)
+                    .await
+            }
+            CoreCommand::SampleProcessBandwidth {
+                enable_packet_probe,
+            } => {
+                self.cmd_sample_process_bandwidth(enable_packet_probe, events, cancel)
+                    .await
+            }
+            CoreCommand::SampleDeepSensors => self.cmd_sample_deep_sensors(events, cancel).await,
+            CoreCommand::ProfileBootTime => self.cmd_profile_boot_time(events, cancel).await,
 
             cmd @ (CoreCommand::ScanTrashAndAuditUndo
             | CoreCommand::RestoreTrashItems { .. }
@@ -541,6 +585,9 @@ impl CoreBackend for RealCoreBackend {
             | CoreCommand::CheckRecoveryDestination { .. }
             | CoreCommand::StartRecoveryScan { .. }
             | CoreCommand::CreateDiskImage { .. }
+            | CoreCommand::CreateDdrescueImage { .. }
+            | CoreCommand::SearchLostPartitions { .. }
+            | CoreCommand::ScanLostPartition { .. }
             | CoreCommand::PreviewRecoveryCandidate { .. }
             | CoreCommand::ExportRecoveryCandidates { .. }
             | CoreCommand::ListRecoverySessions { .. }

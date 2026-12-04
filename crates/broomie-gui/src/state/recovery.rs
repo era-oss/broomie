@@ -6,10 +6,11 @@ use std::path::PathBuf;
 use broomie_core::RecoverySessionSummary;
 use broomie_core::monitor::{SmartPredictiveReport, SmartTrendDelta};
 use broomie_core::recovery::{
-    AuditUndoSession, ConflictPolicy, DestinationCheck, DiskImageProgress, DiskImageSummary,
-    DriveEntry, DriveInspection, EncryptionStatus, MediaCategory, PreviewPayload, Recoverability,
-    RecoveryCandidate, RecoveryExportSummary, RecoveryScanProgress, RecoveryScanSummary, ScanMode,
-    SnapshotEntry, SnapshotInfo, TrashItem, VirtualTreeNode,
+    AuditUndoSession, ConflictPolicy, DdrescueProgress, DdrescueSummary, DestinationCheck,
+    DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection, EncryptionStatus,
+    LostPartitionReport, MediaCategory, PreviewPayload, Recoverability, RecoveryCandidate,
+    RecoveryExportSummary, RecoveryScanProgress, RecoveryScanSummary, ScanMode, SnapshotEntry,
+    SnapshotInfo, TrashItem, VirtualTreeNode,
 };
 
 /// Top-level sub-tabs inside the Recovery view.
@@ -116,6 +117,11 @@ pub struct RecoveryState {
     pub imaging: bool,
     pub image_progress: Option<DiskImageProgress>,
     pub image_summary: Option<DiskImageSummary>,
+    pub ddrescue_mode: bool,
+    pub ddrescue_retries: u32,
+    pub ddrescue_progress: Option<DdrescueProgress>,
+    pub ddrescue_summary: Option<DdrescueSummary>,
+    pub lost_partitions: Option<LostPartitionReport>,
     pub sessions: Vec<RecoverySessionSummary>,
     pub sector_hex_offset: u64,
     pub sector_hex_bytes: Vec<u8>,
@@ -170,6 +176,11 @@ impl Default for RecoveryState {
             imaging: false,
             image_progress: None,
             image_summary: None,
+            ddrescue_mode: false,
+            ddrescue_retries: 2,
+            ddrescue_progress: None,
+            ddrescue_summary: None,
+            lost_partitions: None,
             sessions: Vec::new(),
             sector_hex_offset: 0,
             sector_hex_bytes: Vec::new(),

@@ -451,6 +451,37 @@ fn collect_project_artifacts(
     excludes: &[String],
     cancel: &CancellationToken,
 ) -> Result<Vec<DetectedArtifact>, CleanerError> {
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+    match collect_project_artifacts_with_parallelism(
+        root,
+        excludes,
+        cancel,
+        jwalk::Parallelism::RayonNewPool(threads),
+    ) {
+        Ok(items) => Ok(items),
+        Err(CleanerError::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
+            tracing::debug!(
+                path = %root.display(),
+                error = %err,
+                "dedicated jwalk pool reported busy timeout; retrying serially"
+            );
+            collect_project_artifacts_with_parallelism(
+                root,
+                excludes,
+                cancel,
+                jwalk::Parallelism::Serial,
+            )
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn collect_project_artifacts_with_parallelism(
+    root: &Path,
+    excludes: &[String],
+    cancel: &CancellationToken,
+    parallelism: jwalk::Parallelism,
+) -> Result<Vec<DetectedArtifact>, CleanerError> {
     if !is_real_dir(root) {
         return Ok(Vec::new());
     }
@@ -461,6 +492,7 @@ fn collect_project_artifacts(
     let root_owned = root.to_path_buf();
 
     let walker = WalkDirGeneric::<(Option<PathBuf>, ())>::new(root)
+        .parallelism(parallelism)
         .follow_links(false)
         .skip_hidden(false)
         .process_read_dir(move |depth, dir_path, python_root_state, children| {

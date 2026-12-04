@@ -1,7 +1,8 @@
 use broomie_core::Language;
 use broomie_core::recovery::{
-    DestinationCheck, EncryptionStatus, PartitionScheme, PreviewKind, Recoverability, ScanMode,
-    SnapshotProvider, ValidationLevel,
+    DdrescuePhase, DestinationCheck, EncryptionStatus, HeatmapBin, LostPartitionStatus,
+    PartitionConfidence, PartitionDiscoverySource, PartitionScheme, PreviewKind, Recoverability,
+    ScanMode, SnapshotProvider, ValidationLevel,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -32,17 +33,27 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .constraints([Constraint::Length(1), Constraint::Min(3)])
         .split(area);
 
+    let part_lbl = if area.width >= 120 {
+        tr(state.language, "recovery.partitions.title")
+    } else {
+        match state.language {
+            Language::En => "Partitions",
+            Language::Vi => "Phân vùng",
+        }
+    };
     let sub_labels = [
         tr(state.language, "recovery.tab.trash_undo"),
         tr(state.language, "recovery.tab.snapshots"),
         tr(state.language, "recovery.tab.deep_scan"),
         tr(state.language, "recovery.tab.imaging"),
+        part_lbl,
     ];
     let active_idx = match state.recovery_subview {
         RecoverySubView::TrashUndo => 0,
         RecoverySubView::Snapshots => 1,
         RecoverySubView::DeepScan => 2,
         RecoverySubView::SessionsImaging => 3,
+        RecoverySubView::Partitions => 4,
     };
 
     let right_badge = match state.recovery_subview {
@@ -87,6 +98,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         RecoverySubView::Snapshots => render_snapshots(frame, rows[1], state),
         RecoverySubView::DeepScan => render_deep_scan(frame, rows[1], state),
         RecoverySubView::SessionsImaging => render_sessions_imaging(frame, rows[1], state),
+        RecoverySubView::Partitions => render_lost_partitions(frame, rows[1], state),
     }
 }
 
@@ -1086,12 +1098,13 @@ fn render_sessions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     if state.recovery_sessions.is_empty() {
         state.list_body_area = Rect::default();
         state.recovery_list_state.select(None);
-        frame.render_widget(
-            Paragraph::new(tr(state.language, "recovery.sessions.empty"))
-                .style(palette.muted_style())
-                .wrap(Wrap { trim: false }),
-            inner,
-        );
+        let mut msg_lines = vec![Line::from(Span::styled(
+            tr(state.language, "recovery.sessions.empty"),
+            palette.muted_style(),
+        ))];
+        msg_lines.push(Line::from(""));
+        append_ddrescue_lines(&mut msg_lines, state, &palette, inner.width as usize);
+        frame.render_widget(Paragraph::new(msg_lines).wrap(Wrap { trim: false }), inner);
         return;
     }
 
@@ -1171,10 +1184,17 @@ fn render_imaging_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
         )));
     } else {
         lines.push(Line::from(Span::styled(
-            format!("[i] {}", tr(state.language, "recovery.imaging.create")),
+            format!(
+                "[i] {}  ·  [D] {}",
+                tr(state.language, "recovery.imaging.create"),
+                tr(state.language, "recovery.ddrescue.title")
+            ),
             palette.muted_style(),
         )));
     }
+
+    lines.push(Line::from(""));
+    append_ddrescue_lines(&mut lines, state, &palette, inner.width as usize);
 
     if let Some(insp) = &state.recovery_inspection {
         lines.push(Line::from(""));
@@ -1197,6 +1217,466 @@ fn render_imaging_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
                 lines.push(Line::from(line.to_string()));
             }
         }
+    }
+
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    if focused {
+        state.inspector_max_scroll = Some(max_scroll);
+    }
+}
+
+fn ddrescue_phase_strip(
+    active: Option<DdrescuePhase>,
+    completed: &[DdrescuePhase],
+    lang: Language,
+    palette: &ThemePalette,
+) -> Line<'static> {
+    let phases = [
+        (
+            DdrescuePhase::Copy,
+            tr(lang, "recovery.ddrescue.phase_copy"),
+        ),
+        (
+            DdrescuePhase::Trim,
+            tr(lang, "recovery.ddrescue.phase_trim"),
+        ),
+        (
+            DdrescuePhase::Scrape,
+            tr(lang, "recovery.ddrescue.phase_scrape"),
+        ),
+        (
+            DdrescuePhase::Retry,
+            tr(lang, "recovery.ddrescue.phase_retry"),
+        ),
+    ];
+    let mut spans = Vec::new();
+    for (idx, (phase, label)) in phases.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(" -> ", palette.subtle_border_style()));
+        }
+        let is_active = active == Some(*phase);
+        let is_done = completed.contains(phase) || active == Some(DdrescuePhase::Finished);
+        let style = if is_active {
+            palette.pill_accent_style()
+        } else if is_done {
+            Style::default()
+                .fg(palette.success)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            palette.muted_style()
+        };
+        spans.push(Span::styled((*label).to_string(), style));
+    }
+    Line::from(spans)
+}
+
+fn heatmap_bin_char_and_color(bin: &HeatmapBin, palette: &ThemePalette) -> (char, Color) {
+    if bin.bad_bytes > 0 {
+        ('-', Color::Red)
+    } else if bin.non_scraped_bytes > 0 {
+        ('/', Color::Cyan)
+    } else if bin.non_trimmed_bytes > 0 {
+        ('*', Color::Yellow)
+    } else if bin.untried_bytes > 0 {
+        ('?', palette.fg_muted)
+    } else {
+        ('+', Color::Green)
+    }
+}
+
+fn render_heatmap_spans(
+    bins: &[HeatmapBin],
+    max_width: usize,
+    palette: &ThemePalette,
+) -> Vec<Span<'static>> {
+    if bins.is_empty() {
+        return Vec::new();
+    }
+    let min_width = bins.len().min(8);
+    let target = max_width.clamp(min_width, bins.len());
+    let chunk = bins.len().div_ceil(target).max(1);
+    let mut spans = Vec::with_capacity(target + 2);
+    spans.push(Span::styled("[", palette.subtle_border_style()));
+    for group in bins.chunks(chunk) {
+        let mut agg = HeatmapBin {
+            index: 0,
+            start_offset: 0,
+            length: 0,
+            good_bytes: 0,
+            bad_bytes: 0,
+            non_trimmed_bytes: 0,
+            non_scraped_bytes: 0,
+            untried_bytes: 0,
+        };
+        for b in group {
+            agg.good_bytes = agg.good_bytes.saturating_add(b.good_bytes);
+            agg.bad_bytes = agg.bad_bytes.saturating_add(b.bad_bytes);
+            agg.non_trimmed_bytes = agg.non_trimmed_bytes.saturating_add(b.non_trimmed_bytes);
+            agg.non_scraped_bytes = agg.non_scraped_bytes.saturating_add(b.non_scraped_bytes);
+            agg.untried_bytes = agg.untried_bytes.saturating_add(b.untried_bytes);
+        }
+        let (ch, color) = heatmap_bin_char_and_color(&agg, palette);
+        spans.push(Span::styled(ch.to_string(), Style::default().fg(color)));
+    }
+    spans.push(Span::styled("]", palette.subtle_border_style()));
+    spans
+}
+
+fn append_ddrescue_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+    avail_width: usize,
+) {
+    let lang = state.language;
+    lines.push(Line::from(Span::styled(
+        tr(lang, "recovery.ddrescue.title"),
+        palette.title_style(),
+    )));
+    if let Some(prog) = &state.ddrescue_progress {
+        lines.push(ddrescue_phase_strip(Some(prog.phase), &[], lang, palette));
+        lines.push(Line::from(format!(
+            "+Rescued: {} / {}  ·  -Bad: {}  ·  *Trim: {}  ·  /Scrape: {}  ·  ?Untried: {}",
+            format_bytes(prog.bytes_rescued),
+            format_bytes(prog.total_bytes),
+            format_bytes(prog.bytes_bad),
+            format_bytes(prog.bytes_non_trimmed),
+            format_bytes(prog.bytes_non_scraped),
+            format_bytes(prog.bytes_non_tried),
+        )));
+    } else if let Some(summary) = &state.ddrescue_summary {
+        let active = summary.completed.then_some(DdrescuePhase::Finished);
+        lines.push(ddrescue_phase_strip(
+            active,
+            &summary.phases_completed,
+            lang,
+            palette,
+        ));
+        lines.push(Line::from(format!(
+            "+Rescued: {} / {}  ·  -Bad: {}  ·  Retries: {}",
+            format_bytes(summary.bytes_rescued),
+            format_bytes(summary.total_bytes),
+            format_bytes(summary.bytes_bad),
+            summary.retries_performed
+        )));
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(lang, "recovery.ddrescue.mapfile")),
+                palette.muted_style(),
+            ),
+            Span::raw(summary.mapfile_path.display().to_string()),
+        ]));
+        lines.push(Line::from(Span::styled(
+            tr(lang, "recovery.ddrescue.heatmap"),
+            Style::default()
+                .fg(palette.accent_secondary)
+                .add_modifier(Modifier::BOLD),
+        )));
+        let bar_w = avail_width.saturating_sub(4).max(12);
+        lines.push(Line::from(render_heatmap_spans(
+            &summary.heatmap.bins,
+            bar_w,
+            palette,
+        )));
+        lines.push(Line::from(vec![
+            Span::styled("+ good ", Style::default().fg(Color::Green)),
+            Span::styled("- bad ", Style::default().fg(Color::Red)),
+            Span::styled("* trim ", Style::default().fg(Color::Yellow)),
+            Span::styled("/ scrape ", Style::default().fg(Color::Cyan)),
+            Span::styled("? untried", palette.muted_style()),
+        ]));
+    } else {
+        lines.push(ddrescue_phase_strip(None, &[], lang, palette));
+        lines.push(Line::from(Span::styled(
+            format!("[D] {}", tr(lang, "recovery.ddrescue.title")),
+            palette.muted_style(),
+        )));
+    }
+}
+
+fn render_lost_partitions(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let (split_inspector, compact_inspector) = split_master_detail(area, state);
+    if compact_inspector {
+        state.list_body_area = Rect::default();
+        render_partitions_inspector(frame, area, state);
+        return;
+    }
+    if split_inspector {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+            .split(area);
+        render_partitions_master(frame, cols[0], state);
+        render_partitions_inspector(frame, cols[1], state);
+    } else {
+        render_partitions_master(frame, area, state);
+    }
+}
+
+fn format_partition_source(src: PartitionDiscoverySource) -> &'static str {
+    match src {
+        PartitionDiscoverySource::PrimaryGpt => "Primary GPT",
+        PartitionDiscoverySource::BackupGpt => "Backup GPT",
+        PartitionDiscoverySource::Mbr => "MBR",
+        PartitionDiscoverySource::FilesystemSignatureScan => "FS Signature",
+    }
+}
+
+fn format_partition_confidence(conf: PartitionConfidence) -> &'static str {
+    match conf {
+        PartitionConfidence::High => "High",
+        PartitionConfidence::Medium => "Med",
+        PartitionConfidence::Low => "Low",
+    }
+}
+
+fn render_partitions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "recovery.partitions.title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let banner_h: u16 = if inner.height >= 8 { 2 } else { 1 };
+    let search_h: u16 = u16::from(searching && inner.height >= banner_h + 3);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(banner_h),
+            Constraint::Length(search_h),
+            Constraint::Min(1),
+        ])
+        .split(inner);
+
+    let mut hdr_lines = vec![Line::from(vec![Span::styled(
+        format!(" {} ", tr(lang, "recovery.partitions.read_only_guard")),
+        palette.pill_success_style(),
+    )])];
+    if banner_h >= 2 {
+        hdr_lines.push(Line::from(vec![
+            Span::styled(
+                format!("[P] {} ", tr(lang, "recovery.partitions.search")),
+                palette.pill_accent_style(),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!("[Enter/v] {}", tr(lang, "recovery.partitions.virtual_scan")),
+                Style::default().fg(palette.info),
+            ),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(hdr_lines), chunks[0]);
+
+    let total_count = state
+        .lost_partitions
+        .as_ref()
+        .map_or(0, |r| r.partitions.len());
+    let filtered = state.filtered_lost_partitions();
+    if search_h > 0 {
+        render_inline_search_bar(
+            frame,
+            chunks[1],
+            state.search_input.value(),
+            state.search_active,
+            filtered.len(),
+            total_count,
+            state.icon_set,
+            lang,
+            &palette,
+        );
+    }
+
+    if filtered.is_empty() {
+        state.list_body_area = Rect::default();
+        state.recovery_partitions_table_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(lang, "recovery.partitions.empty"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            chunks[2],
+        );
+        return;
+    }
+
+    let rows: Vec<Row<'_>> = filtered
+        .iter()
+        .map(|part| {
+            let (status_lbl, status_color) = match part.status {
+                LostPartitionStatus::Existing => (
+                    tr(lang, "recovery.partitions.status_existing"),
+                    palette.success,
+                ),
+                LostPartitionStatus::DeletedOrLost => (
+                    tr(lang, "recovery.partitions.status_deleted"),
+                    palette.warning,
+                ),
+                LostPartitionStatus::BackupTableRecovered => (
+                    tr(lang, "recovery.partitions.status_backup_gpt"),
+                    palette.info,
+                ),
+            };
+            Row::new(vec![
+                Cell::from(format!("#{}", part.index)),
+                Cell::from(format!("0x{:X}", part.start_offset)),
+                Cell::from(format_bytes(part.size_bytes)),
+                Cell::from(part.filesystem.clone()),
+                Cell::from(part.label.clone().unwrap_or_else(|| "—".to_string())),
+                Cell::from(Span::styled(
+                    status_lbl,
+                    Style::default()
+                        .fg(status_color)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Cell::from(format_partition_confidence(part.confidence)),
+            ])
+        })
+        .collect();
+    let row_len = rows.len();
+    drop(filtered);
+
+    let selected = state.lost_partition_selected.min(row_len.saturating_sub(1));
+    state.lost_partition_selected = selected;
+    state.recovery_partitions_table_state.select(Some(selected));
+    state.list_body_area = Rect::new(
+        chunks[2].x,
+        chunks[2].y.saturating_add(1),
+        chunks[2].width,
+        chunks[2].height.saturating_sub(1),
+    );
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(4),
+            Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Length(8),
+            Constraint::Min(10),
+            Constraint::Length(15),
+            Constraint::Length(6),
+        ],
+    )
+    .header(
+        Row::new(vec!["#", "Offset", "Size", "FS", "Label", "Status", "Conf"])
+            .style(palette.title_style()),
+    )
+    .row_highlight_style(palette.highlight_style())
+    .highlight_symbol("▶ ");
+    frame.render_stateful_widget(table, chunks[2], &mut state.recovery_partitions_table_state);
+}
+
+fn render_partitions_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let focused = state.focus_pane == FocusPane::Inspector;
+    let border_style = if focused {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "recovery.partitions.title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            tr(lang, "recovery.partitions.read_only_guard"),
+            Style::default()
+                .fg(palette.success)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    if let Some(report) = &state.lost_partitions {
+        lines.push(Line::from(format!(
+            "Source: {} ({})",
+            report.source_path.display(),
+            format_bytes(report.total_bytes)
+        )));
+        lines.push(Line::from(format!(
+            "Scheme: {} · Backup GPT: {} · Sector: {}B",
+            format_scheme_label(report.primary_scheme),
+            if report.backup_gpt_valid {
+                "Valid"
+            } else {
+                "None/Invalid"
+            },
+            report.sector_size
+        )));
+        lines.push(Line::from(""));
+
+        let filtered = state.filtered_lost_partitions();
+        if let Some(part) = filtered
+            .get(
+                state
+                    .lost_partition_selected
+                    .min(filtered.len().saturating_sub(1)),
+            )
+            .copied()
+        {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Partition #{} — {} ({})",
+                    part.index,
+                    part.filesystem,
+                    format_bytes(part.size_bytes)
+                ),
+                palette.title_style(),
+            )));
+            lines.push(Line::from(format!(
+                "Offset: {} (0x{:X}) · Discovery: {}",
+                part.start_offset,
+                part.start_offset,
+                format_partition_source(part.scheme_source)
+            )));
+            if let Some(lbl) = &part.label {
+                lines.push(Line::from(format!("Label: {lbl}")));
+            }
+            for note in &part.notes {
+                lines.push(Line::from(Span::styled(
+                    format!("  • {note}"),
+                    palette.muted_style(),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("[Enter/v] {}", tr(lang, "recovery.partitions.virtual_scan")),
+                Style::default().fg(palette.info),
+            )));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "recovery.partitions.empty"),
+            palette.muted_style(),
+        )));
     }
 
     let max_scroll =

@@ -591,6 +591,18 @@ pub(super) enum TaskKind {
     FixSshKeyPermissions,
     AuditPrivacyPermissions,
     ProbeVolumeSanitization,
+    InspectVolumeSpaceBreakdown,
+    CleanCollectorBasket,
+    PlanUniversalUpgrade,
+    ApplyUniversalUpgrade,
+    ExportMachineBundle,
+    DiffMachineBundles,
+    CreateDdrescueImage,
+    SearchLostPartitions,
+    ScanLostPartition,
+    SampleProcessBandwidth,
+    SampleDeepSensors,
+    ProfileBootTime,
 }
 
 impl TaskKind {
@@ -694,6 +706,18 @@ impl TaskKind {
             CoreCommand::FixSshKeyPermissions { .. } => Self::FixSshKeyPermissions,
             CoreCommand::AuditPrivacyPermissions => Self::AuditPrivacyPermissions,
             CoreCommand::ProbeVolumeSanitization { .. } => Self::ProbeVolumeSanitization,
+            CoreCommand::InspectVolumeSpaceBreakdown { .. } => Self::InspectVolumeSpaceBreakdown,
+            CoreCommand::CleanCollectorBasket { .. } => Self::CleanCollectorBasket,
+            CoreCommand::PlanUniversalUpgrade { .. } => Self::PlanUniversalUpgrade,
+            CoreCommand::ApplyUniversalUpgrade { .. } => Self::ApplyUniversalUpgrade,
+            CoreCommand::ExportMachineBundle { .. } => Self::ExportMachineBundle,
+            CoreCommand::DiffMachineBundles { .. } => Self::DiffMachineBundles,
+            CoreCommand::CreateDdrescueImage { .. } => Self::CreateDdrescueImage,
+            CoreCommand::SearchLostPartitions { .. } => Self::SearchLostPartitions,
+            CoreCommand::ScanLostPartition { .. } => Self::ScanLostPartition,
+            CoreCommand::SampleProcessBandwidth { .. } => Self::SampleProcessBandwidth,
+            CoreCommand::SampleDeepSensors => Self::SampleDeepSensors,
+            CoreCommand::ProfileBootTime => Self::ProfileBootTime,
         }
     }
 
@@ -761,6 +785,15 @@ impl TaskKind {
                 | Self::AuditSecretHygiene
                 | Self::AuditPrivacyPermissions
                 | Self::ProbeVolumeSanitization
+                | Self::InspectVolumeSpaceBreakdown
+                | Self::PlanUniversalUpgrade
+                | Self::ExportMachineBundle
+                | Self::DiffMachineBundles
+                | Self::SearchLostPartitions
+                | Self::ScanLostPartition
+                | Self::SampleProcessBandwidth
+                | Self::SampleDeepSensors
+                | Self::ProfileBootTime
         )
     }
 
@@ -831,10 +864,22 @@ impl TaskKind {
             Self::AuditSecretHygiene => Some(BusyOp::SecretHygiene),
             Self::FixSshKeyPermissions => Some(BusyOp::FixSshPermissions),
             Self::AuditPrivacyPermissions => Some(BusyOp::PrivacyPermissions),
+            Self::InspectVolumeSpaceBreakdown => Some(BusyOp::VolumeSpaceBreakdown),
+            Self::CleanCollectorBasket => Some(BusyOp::Clean),
+            Self::PlanUniversalUpgrade => Some(BusyOp::UniversalUpgradePlan),
+            Self::ApplyUniversalUpgrade => Some(BusyOp::UniversalUpgradeApply),
+            Self::ExportMachineBundle => Some(BusyOp::MachineBundleExport),
+            Self::DiffMachineBundles => Some(BusyOp::MachineBundleDiff),
+            Self::CreateDdrescueImage => Some(BusyOp::RecoveryDdrescue),
+            Self::SearchLostPartitions => Some(BusyOp::RecoveryLostPartitions),
+            Self::ScanLostPartition => Some(BusyOp::RecoveryScan),
             Self::DetectPlatform
             | Self::Resources
             | Self::HardwareHealth
             | Self::ProcessNetwork
+            | Self::SampleProcessBandwidth
+            | Self::SampleDeepSensors
+            | Self::ProfileBootTime
             | Self::HiddenSpaceInsights
             | Self::CloudStorage
             | Self::ListDiskSnapshots
@@ -875,6 +920,7 @@ pub(super) enum TaggedCoreMsg {
 pub(super) struct TaskTracker {
     root_cancel: CancellationToken,
     slots: HashMap<TaskKind, (u64, CancellationToken)>,
+    contexts: HashMap<(TaskKind, u64), (&'static str, &'static str)>,
     in_flight: HashSet<(TaskKind, u64)>,
     resource_in_flight: bool,
 }
@@ -884,6 +930,7 @@ impl TaskTracker {
         Self {
             root_cancel,
             slots: HashMap::new(),
+            contexts: HashMap::new(),
             in_flight: HashSet::new(),
             resource_in_flight: false,
         }
@@ -904,9 +951,12 @@ impl TaskTracker {
         {
             prev_cancel.cancel();
         }
+        let (cmd_module, cmd_feature) = cmd.feature_context();
         let next_gen = self.slots.get(&kind).map_or(1, |(g, _)| g + 1);
         let child_cancel = self.root_cancel.child_token();
         self.slots.insert(kind, (next_gen, child_cancel.clone()));
+        self.contexts
+            .insert((kind, next_gen), (cmd_module, cmd_feature));
         self.in_flight.insert((kind, next_gen));
         if kind == TaskKind::Resources {
             self.resource_in_flight = true;
@@ -937,6 +987,7 @@ impl TaskTracker {
         let exec_cancel = child_cancel.clone();
         let exec_tx = tagged_tx.clone();
         let exec_handle = tokio::spawn(async move {
+            let (cmd_module, cmd_feature) = cmd.feature_context();
             let res = backend.execute(cmd, local_tx, exec_cancel.clone()).await;
             if let Err(join_err) = fwd_handle.await {
                 tracing::debug!(%join_err, "event forwarder task ended unexpectedly");
@@ -950,7 +1001,9 @@ impl TaskTracker {
                     .send(TaggedCoreMsg::Event {
                         kind,
                         generation: next_gen,
-                        event: Box::new(CoreEvent::Error(err.to_string())),
+                        event: Box::new(CoreEvent::Error(format!(
+                            "[{cmd_module} / {cmd_feature}] {err}"
+                        ))),
                     })
                     .await
             {
@@ -960,14 +1013,20 @@ impl TaskTracker {
 
         tokio::spawn(async move {
             if let Err(join_err) = exec_handle.await {
-                tracing::error!(%join_err, ?kind, "core backend task terminated abnormally");
+                tracing::error!(
+                    %join_err,
+                    ?kind,
+                    module = cmd_module,
+                    feature = cmd_feature,
+                    "core backend task terminated abnormally"
+                );
                 if !child_cancel.is_cancelled()
                     && let Err(send_err) = tagged_tx
                         .send(TaggedCoreMsg::Event {
                             kind,
                             generation: next_gen,
                             event: Box::new(CoreEvent::Error(format!(
-                                "Background task failed unexpectedly: {join_err}"
+                                "[{cmd_module} / {cmd_feature}] Background task failed unexpectedly: {join_err}"
                             ))),
                         })
                         .await
@@ -987,6 +1046,13 @@ impl TaskTracker {
         });
     }
 
+    fn context(&self, kind: TaskKind, generation: u64) -> (&'static str, &'static str) {
+        self.contexts
+            .get(&(kind, generation))
+            .copied()
+            .unwrap_or(("core", "Unknown"))
+    }
+
     fn is_current(&self, kind: TaskKind, generation: u64) -> bool {
         if !kind.is_cancellable_scan() {
             return true;
@@ -998,6 +1064,7 @@ impl TaskTracker {
 
     fn mark_done(&mut self, kind: TaskKind, generation: u64) {
         self.in_flight.remove(&(kind, generation));
+        self.contexts.remove(&(kind, generation));
         if kind == TaskKind::Resources
             && self
                 .slots
@@ -1126,6 +1193,9 @@ fn clear_task_pending_flags(state: &mut AppState, kind: TaskKind) {
         TaskKind::RecoveryImage => {
             state.recovery_image_progress = None;
         }
+        TaskKind::CreateDdrescueImage => {
+            state.ddrescue_progress = None;
+        }
         _ => {}
     }
 }
@@ -1160,7 +1230,19 @@ pub(super) fn apply_tagged_core_msg(
                     if matches!(kind, TaskKind::Clean | TaskKind::ApplyOptimization) {
                         state.handle_elevation_submit_error(&msg);
                     }
-                    state.record_core_error(msg);
+                    let (cmd_module, cmd_feature) = tracker.context(kind, generation);
+                    let prefix = format!("[{cmd_module} / {cmd_feature}]");
+                    let enriched_msg = if msg.starts_with(&prefix) {
+                        msg
+                    } else {
+                        format!("{prefix} {msg}")
+                    };
+                    state.record_structured_core_error(
+                        cmd_module,
+                        cmd_feature,
+                        &format!("{kind:?}"),
+                        enriched_msg,
+                    );
                 }
                 other => state.apply_event(other),
             }
@@ -1359,6 +1441,7 @@ pub async fn run_tui(
                                 reader.stop_and_join_async().await;
                             }
                             let kind = TaskKind::from_command(&cmd);
+                            let (cmd_module, cmd_feature) = cmd.feature_context();
                             let child_cancel = cancel.child_token();
                             let (local_tx, mut local_rx) = mpsc::channel::<CoreEvent>(64);
                             guard.suspend()?;
@@ -1380,7 +1463,13 @@ pub async fn run_tui(
                                     err,
                                     BroomieError::Cancelled | BroomieError::ElevationAuthFailed(_)
                                 ) {
-                                    state.record_core_error(msg.clone());
+                                    let enriched = format!("[{cmd_module} / {cmd_feature}] {msg}");
+                                    state.record_structured_core_error(
+                                        cmd_module,
+                                        cmd_feature,
+                                        &format!("{kind:?}"),
+                                        enriched,
+                                    );
                                 }
                                 if matches!(kind, TaskKind::Clean | TaskKind::ApplyOptimization) {
                                     state.handle_elevation_submit_error(&msg);

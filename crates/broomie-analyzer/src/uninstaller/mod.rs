@@ -8,7 +8,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use broomie_platform::{OsKind, PlatformProfile, StandardPaths};
+use chrono::{DateTime, Utc};
 use jwalk::WalkDir;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AnalyzerError;
@@ -65,6 +67,9 @@ pub struct InstalledApp {
     pub install_path: Option<PathBuf>,
     /// Estimated footprint in bytes if known.
     pub estimated_size_bytes: Option<u64>,
+    /// Best-effort installation timestamp if reported by the OS/package manager or bundle metadata.
+    #[serde(default)]
+    pub installed_at: Option<DateTime<Utc>>,
     /// Package/bundle source.
     pub source: AppSource,
 }
@@ -201,6 +206,31 @@ pub fn list_installed_apps(
     apps.retain(|app| {
         let key = (app.source, app.identifier.to_ascii_lowercase());
         seen.insert(key)
+    });
+
+    // Populate missing bundle/install-directory sizes and install timestamps in parallel.
+    // `entry_size_bytes` uses `jwalk::Parallelism::Serial`, so calling it inside `rayon::par_iter_mut`
+    // is deadlock-free and fast across macOS `.app` bundles and Windows install directories.
+    apps.par_iter_mut().for_each(|app| {
+        let Some(ref path) = app.install_path else {
+            return;
+        };
+        if app.installed_at.is_none() {
+            app.installed_at = path_install_timestamp(path);
+        }
+        if app.estimated_size_bytes.is_none()
+            && matches!(
+                app.source,
+                AppSource::MacAppBundle | AppSource::WindowsUninstall
+            )
+            && std::fs::symlink_metadata(path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        {
+            let size = entry_size_bytes(path);
+            if size > 0 {
+                app.estimated_size_bytes = Some(size);
+            }
+        }
     });
 
     apps.sort_by(|a, b| {
@@ -823,6 +853,12 @@ fn is_target_installed_app(app: &InstalledApp, filter_raw: &str, filter_norm: &s
         })
 }
 
+pub(crate) fn path_install_timestamp(path: &Path) -> Option<DateTime<Utc>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let st = meta.created().or_else(|_| meta.modified()).ok()?;
+    Some(DateTime::<Utc>::from(st))
+}
+
 fn entry_size_bytes(path: &Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return 0;
@@ -831,12 +867,17 @@ fn entry_size_bytes(path: &Path) -> u64 {
         return meta.len();
     }
     let mut total: u64 = 0;
-    for entry in WalkDir::new(path).skip_hidden(false).follow_links(false) {
+    for entry in WalkDir::new(path)
+        .parallelism(jwalk::Parallelism::Serial)
+        .skip_hidden(false)
+        .follow_links(false)
+    {
         let Ok(e) = entry else {
             continue;
         };
         if e.file_type().is_file()
             && let Ok(m) = e.metadata()
+            && !broomie_platform::is_cloud_placeholder_metadata(&m)
         {
             total = total.saturating_add(m.len());
         }
@@ -1010,6 +1051,7 @@ mod tests {
                 version: None,
                 install_path: None,
                 estimated_size_bytes: None,
+                installed_at: None,
                 source: AppSource::MacAppBundle,
             },
             InstalledApp {
@@ -1018,6 +1060,7 @@ mod tests {
                 version: None,
                 install_path: None,
                 estimated_size_bytes: None,
+                installed_at: None,
                 source: AppSource::MacAppBundle,
             },
             InstalledApp {
@@ -1026,6 +1069,7 @@ mod tests {
                 version: None,
                 install_path: None,
                 estimated_size_bytes: None,
+                installed_at: None,
                 source: AppSource::MacAppBundle,
             },
         ];

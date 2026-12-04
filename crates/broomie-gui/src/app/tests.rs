@@ -27,8 +27,8 @@ use super::tray_poll::{
 };
 use super::{new_headless_runtime, view_app_state};
 use crate::state::{
-    DiskSubView, ElevationTarget, GuiConfirmAction, GuiElevationPrompt, GuiSection, GuiState,
-    GuiToastLevel,
+    DiskSubView, ElevationTarget, GuiConfirmAction, GuiElevationPrompt, GuiListKind, GuiSection,
+    GuiState, GuiToastLevel,
 };
 
 #[test]
@@ -1126,6 +1126,7 @@ fn v0_3_0_zero_loss_dedupe_cloud_domains_snapshots_apps_sentinel_ui() {
         version: Some("4.39.0".to_string()),
         install_path: Some(PathBuf::from("/opt/Slack")),
         estimated_size_bytes: Some(120 * 1024 * 1024),
+        installed_at: None,
         source: AppSource::Flatpak,
     };
     rt.update(|s, _tx| {
@@ -1761,4 +1762,594 @@ fn v0_4_0_cleaner_privacy_nist_plan_and_settings_redaction() {
     assert!(rt.state.diagnostic_logs.iter().all(
         |d| !d.message.contains(secret) && !d.detail.as_deref().unwrap_or("").contains(secret)
     ));
+}
+
+#[test]
+fn headless_v0_5_0_uninstall_ux_error_traceability_and_adaptive_paging() {
+    use broomie_core::analyzer::{AppRemnant, AppSource, InstalledApp, RemnantKind};
+    use chrono::{TimeZone, Utc};
+
+    assert!(
+        crate::views::responsive_list_page_size(1440.0, 310.0, 56.0)
+            > crate::views::responsive_list_page_size(700.0, 310.0, 56.0)
+    );
+
+    let mut state = GuiState::from_backend(&MockCoreBackend::new());
+    state.section = GuiSection::AppsStartup;
+    state.apps_subview = crate::state::AppsSubView::Uninstaller;
+    state.list_pages.insert(GuiListKind::AppsInstalled, 2);
+
+    let apps: Vec<InstalledApp> = (0..18)
+        .map(|i| InstalledApp {
+            name: if i == 0 {
+                "AlphaTool".to_string()
+            } else if i == 1 {
+                "ZetaSuite".to_string()
+            } else {
+                format!("App_{i:02}")
+            },
+            identifier: format!("com.example.app{i:02}"),
+            version: Some(format!("1.{i}.0")),
+            install_path: Some(PathBuf::from(format!("/opt/apps/app_{i:02}"))),
+            estimated_size_bytes: Some(((19 - i) as u64) * 1024 * 1024),
+            installed_at: Some(
+                Utc.with_ymd_and_hms(2026, 1, (i as u32 % 28) + 1, 12, 0, 0)
+                    .unwrap(),
+            ),
+            source: if i % 2 == 0 {
+                AppSource::Flatpak
+            } else {
+                AppSource::Pacman
+            },
+        })
+        .collect();
+    let remnants = vec![AppRemnant {
+        app_name: "AlphaTool".to_string(),
+        path: PathBuf::from("/tmp/alpha_cache"),
+        size_bytes: 2 * 1024 * 1024,
+        kind: RemnantKind::Cache,
+    }];
+    state.apply_event(CoreEvent::UninstallerReady { apps, remnants });
+    state.selected_app_id = Some("com.example.app00".to_string());
+
+    // Structured error recording
+    state.record_command_error(
+        "broomie_analyzer::uninstaller",
+        "Apps & Startup / Uninstaller -> ListInstalledApps",
+        super::TaskSlot::Apps,
+        "permission denied",
+    );
+    let diag = state.diagnostic_logs.first().expect("recorded diagnostic");
+    assert_eq!(diag.source, "broomie_gui::core");
+    assert_eq!(
+        diag.message,
+        "[Apps & Startup / Uninstaller -> ListInstalledApps] permission denied"
+    );
+    let detail = diag.detail.as_deref().expect("structured detail");
+    for needle in [
+        "module=broomie_analyzer::uninstaller",
+        "feature=Apps & Startup / Uninstaller -> ListInstalledApps",
+        "section=AppsStartup",
+        "task_slot=Apps",
+        "backend=Standalone",
+    ] {
+        assert!(detail.contains(needle), "missing {needle} in {detail}");
+    }
+
+    // Compact viewport (700px) vs tall viewport (1440px)
+    let mut compact_rt = new_headless_runtime(state.clone(), (1280.0, 700.0));
+    compact_rt.frame(0.0);
+    assert!(compact_rt.find("apps-search-input").is_some());
+    assert!(compact_rt.find("apps-sort-size").is_some());
+    assert!(compact_rt.find("apps-sort-date").is_some());
+    assert!(compact_rt.find("installed-app-date-12").is_some());
+    assert!(compact_rt.find("apps-installed-next-page").is_some());
+    let tree = compact_rt.accessibility_tree();
+    let compact_labels: Vec<String> = tree
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label().map(str::to_owned))
+        .collect();
+    assert!(compact_labels.iter().any(|l| l.contains("App Size")));
+    assert!(compact_labels.iter().any(|l| l.contains("Remnants Size")));
+    assert!(compact_labels.iter().any(|l| l.contains("Total Footprint")));
+    assert!(compact_labels.iter().any(|l| l.contains("Installed Date")));
+
+    // Tall viewport fits all 24 items on page 0 -> pagination bar disappears
+    let mut tall_rt = new_headless_runtime(state, (1280.0, 1440.0));
+    tall_rt.frame(0.0);
+    assert!(tall_rt.find("apps-installed-next-page").is_none());
+
+    // Clicking Size defaults to Desc, then clicking again toggles Asc
+    let (sx, sy) = tall_rt.find("apps-sort-size").expect("sort size btn");
+    tall_rt.pointer_down(sx, sy);
+    tall_rt.pointer_up(sx, sy);
+    tall_rt.frame(0.0);
+    assert_eq!(tall_rt.state.apps_sort_by, crate::state::AppSortBy::Size);
+    assert!(tall_rt.state.apps_sort_desc);
+    assert_eq!(
+        tall_rt.state.filtered_installed_apps()[0].identifier,
+        "com.example.app00"
+    );
+
+    let (sx2, sy2) = tall_rt.find("apps-sort-size").expect("sort size btn 2");
+    tall_rt.pointer_down(sx2, sy2);
+    tall_rt.pointer_up(sx2, sy2);
+    tall_rt.frame(0.0);
+    assert!(!tall_rt.state.apps_sort_desc);
+    assert_eq!(
+        tall_rt.state.filtered_installed_apps()[0].identifier,
+        "com.example.app17"
+    );
+
+    // Uninstaller search query filters by version / install_path / name and resets page
+    tall_rt.update(|s, tx| {
+        s.list_pages.insert(GuiListKind::AppsInstalled, 3);
+        super::dispatch_headless(
+            s,
+            tx,
+            crate::state::GuiAction::SetAppsSearchQuery("app_15".to_string()),
+        );
+    });
+    tall_rt.frame(0.0);
+    assert!(
+        !tall_rt
+            .state
+            .list_pages
+            .contains_key(&GuiListKind::AppsInstalled)
+    );
+    let filtered = tall_rt.state.filtered_installed_apps();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].identifier, "com.example.app15");
+}
+
+#[test]
+fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
+    use broomie_core::analyzer::{
+        ApfsLocalSnapshotEntry, BundlePackageEntry, DiskColorMode, DiskTreeNode, MachineBundle,
+        MachineBundleDiff, UniversalUpgradeCandidate, UpgradeDecision, UpgradePlan,
+        UpgradePlanItem, UpgradePolicy, VolumeSpaceBreakdown,
+    };
+    use broomie_core::monitor::{
+        AppleSiliconSensors, BandwidthCaptureMode, BootPhaseKind, BootPhaseSpan, BootProfileReport,
+        DeepSensorsSnapshot, GpuDeviceTelemetry, LinuxPsiMetrics, ProcessBandwidthEntry,
+        ProcessBandwidthSnapshot, ProcessGpuUsage, PsiMetricLine, PsiResourceMetrics,
+        RemoteHostTraffic,
+    };
+    use broomie_core::recovery::{
+        BadSectorHeatmap, DdrescuePhase, DdrescueProgress, DdrescueSummary, HeatmapBin,
+        LostPartitionCandidate, LostPartitionReport, LostPartitionStatus, PartitionConfidence,
+        PartitionDiscoverySource, PartitionScheme,
+    };
+    use broomie_core::{
+        PreUpgradeSnapshotOutcome, UniversalUpgradeApplyResult, UpgradeItemExecOutcome,
+    };
+    use chrono::Utc;
+
+    let mut state = GuiState::from_backend(&MockCoreBackend::new());
+
+    // 1. F03 Space Lens Breakdown, Color Mode & Collector Basket
+    state.section = GuiSection::Disk;
+    state.disk_subview = crate::state::DiskSubView::SpaceLens;
+    state.apply_event(CoreEvent::DiskTreeReady(DiskTreeNode {
+        name: "home".to_string(),
+        path: PathBuf::from("/home/user"),
+        size_bytes: 10_000_000,
+        apparent_bytes: 10_000_000,
+        file_count: 10,
+        dir_count: 2,
+        is_dir: true,
+        modified_at: Some(Utc::now()),
+        children: vec![DiskTreeNode {
+            name: "Downloads".to_string(),
+            path: PathBuf::from("/home/user/Downloads"),
+            size_bytes: 7_000_000,
+            apparent_bytes: 7_000_000,
+            file_count: 4,
+            dir_count: 0,
+            is_dir: true,
+            modified_at: Some(Utc::now()),
+            children: Vec::new(),
+        }],
+    }));
+    state.apply_event(CoreEvent::VolumeSpaceBreakdownReady(Box::new(
+        VolumeSpaceBreakdown {
+            mount_point: PathBuf::from("/"),
+            filesystem: "apfs".to_string(),
+            total_bytes: 500_000_000_000,
+            used_bytes: 200_000_000_000,
+            available_bytes: 300_000_000_000,
+            scanned_bytes: 150_000_000_000,
+            purgeable_bytes: 12_000_000_000,
+            apfs_local_snapshots_bytes: 8_000_000_000,
+            apfs_snapshots: vec![ApfsLocalSnapshotEntry {
+                name: "com.apple.TimeMachine.2026-01-01-100000.local".to_string(),
+                timestamp: Some("2026-01-01-100000".to_string()),
+                estimated_bytes: Some(8_000_000_000),
+            }],
+            container_other_volumes_bytes: 5_000_000_000,
+            unreadable_or_hidden_bytes: 25_000_000_000,
+            cloud_placeholder_apparent_bytes: 0,
+            notes: vec!["APFS container accounting reconciled".to_string()],
+        },
+    )));
+
+    let mut rt = new_headless_runtime(state, (1280.0, 2600.0));
+    rt.frame(0.0);
+    assert!(rt.find("disk-volume-breakdown-card").is_some());
+    assert!(rt.find("disk-collector-basket-card").is_some());
+    assert!(rt.find("disk-color-mode-age").is_some());
+
+    // Switch color mode to Age and stage Downloads in Collector Basket
+    let (cx, cy) = rt.find("disk-color-mode-age").expect("color mode age");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    let (bx, by) = rt.find("disk-stage-basket-0").expect("stage basket 0");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.0);
+    assert_eq!(rt.state.disk_color_mode, DiskColorMode::ByAge);
+    assert_eq!(rt.state.collector_basket.len(), 1);
+    assert!(rt.find("disk-basket-item-0").is_some());
+
+    // RequestCleanCollectorBasket opens ConfirmModal
+    let (ex, ey) = rt
+        .find("disk-basket-execute-btn")
+        .expect("execute basket btn");
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(GuiConfirmAction::CleanCollectorBasket { .. })
+    ));
+
+    // 2. F11 Universal Upgrade & Machine Bundles
+    rt.update(|s, _tx| {
+        s.confirm_modal = None;
+        s.section = GuiSection::AppsStartup;
+        s.apps_subview = crate::state::AppsSubView::Outdated;
+        let plan = UpgradePlan {
+            generated_at: Utc::now(),
+            policy: UpgradePolicy {
+                pinned_packages: vec!["curl".to_string()],
+                min_release_age_days: 7,
+                pre_upgrade_snapshot: true,
+                included_managers: Vec::new(),
+                excluded_managers: Vec::new(),
+            },
+            checked_managers: vec!["brew".into(), "cargo".into()],
+            items: vec![
+                UpgradePlanItem {
+                    candidate: UniversalUpgradeCandidate {
+                        manager: "brew".into(),
+                        name: "ripgrep".into(),
+                        current_version: "14.1.0".into(),
+                        latest_version: "14.1.1".into(),
+                        update_command: "brew upgrade ripgrep".into(),
+                        argv: vec!["brew".into(), "upgrade".into(), "ripgrep".into()],
+                        released_at: None,
+                        release_notes_url: None,
+                        requires_elevation: false,
+                    },
+                    decision: UpgradeDecision::Ready,
+                },
+                UpgradePlanItem {
+                    candidate: UniversalUpgradeCandidate {
+                        manager: "cargo".into(),
+                        name: "bat".into(),
+                        current_version: "0.24.0".into(),
+                        latest_version: "0.25.0".into(),
+                        update_command: "cargo install-update bat".into(),
+                        argv: vec!["cargo".into(), "install-update".into(), "bat".into()],
+                        released_at: None,
+                        release_notes_url: None,
+                        requires_elevation: false,
+                    },
+                    decision: UpgradeDecision::SkippedCooldown {
+                        age_days: 1,
+                        required_days: 7,
+                    },
+                },
+            ],
+            ready_count: 1,
+            skipped_pinned_count: 0,
+            skipped_cooldown_count: 1,
+            manual_only_count: 0,
+        };
+        s.apply_event(CoreEvent::UniversalUpgradePlanReady(Box::new(plan)));
+        s.apply_event(CoreEvent::UniversalUpgradeApplied(Box::new(
+            UniversalUpgradeApplyResult {
+                dry_run: true,
+                snapshot: Some(PreUpgradeSnapshotOutcome {
+                    attempted: false,
+                    succeeded: true,
+                    provider: "tmutil".into(),
+                    detail: "Dry-run snapshot".into(),
+                }),
+                attempted: 1,
+                succeeded: 1,
+                failed: 0,
+                skipped: 1,
+                outcomes: vec![UpgradeItemExecOutcome {
+                    manager: "brew".into(),
+                    name: "ripgrep".into(),
+                    command: "brew upgrade ripgrep".into(),
+                    succeeded: true,
+                    dry_run: true,
+                    skipped_reason: None,
+                    output_snippet: "ok".into(),
+                }],
+            },
+        )));
+        s.apply_event(CoreEvent::MachineBundleReady {
+            bundle: Box::new(MachineBundle {
+                schema_version: 1,
+                exported_at: Utc::now(),
+                os: "linux:arch".into(),
+                arch: "x86_64".into(),
+                hostname: "testbox".into(),
+                managers: vec!["pacman".into()],
+                packages: vec![BundlePackageEntry {
+                    manager: "pacman".into(),
+                    name: "ripgrep".into(),
+                    version: "14.1.1".into(),
+                }],
+                sparkle_apps: Vec::new(),
+            }),
+            saved_path: None,
+        });
+        s.apply_event(CoreEvent::MachineBundleDiffReady(Box::new(
+            MachineBundleDiff {
+                added: Vec::new(),
+                removed: Vec::new(),
+                changed: Vec::new(),
+                unchanged_count: 1,
+            },
+        )));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("apps-universal-upgrade-card").is_some());
+    assert!(rt.find("upgrade-snapshot-indicator").is_some());
+    assert!(rt.find("upgrade-plan-item-0").is_some());
+    assert!(rt.find("upgrade-apply-result").is_some());
+    assert!(rt.find("upgrade-machine-bundle-card").is_some());
+    assert!(rt.find("upgrade-machine-bundle-diff").is_some());
+
+    let (ux, uy) = rt
+        .find("upgrade-apply-ready-btn")
+        .expect("apply ready upgrades btn");
+    rt.pointer_down(ux, uy);
+    rt.pointer_up(ux, uy);
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(GuiConfirmAction::ApplyUniversalUpgrade { dry_run: false, .. })
+    ));
+
+    // 3. F17 4-Phase ddrescue + Heatmap + Lost Partition Search
+    rt.update(|s, _tx| {
+        s.confirm_modal = None;
+        s.section = GuiSection::Recovery;
+        s.recovery.sub_tab = crate::state::RecoverySubTab::Imaging;
+        s.recovery.selected_source_path = Some(PathBuf::from("/tmp/disk.img"));
+        s.apply_event(CoreEvent::DdrescueProgress(DdrescueProgress {
+            phase: DdrescuePhase::Trim,
+            pass: 1,
+            bytes_rescued: 4096,
+            bytes_non_tried: 0,
+            bytes_non_trimmed: 512,
+            bytes_non_scraped: 0,
+            bytes_bad: 0,
+            total_bytes: 4608,
+            current_offset: 4096,
+        }));
+        s.apply_event(CoreEvent::DdrescueCompleted(Box::new(DdrescueSummary {
+            source_path: PathBuf::from("/tmp/disk.img"),
+            image_path: PathBuf::from("/tmp/out.img"),
+            mapfile_path: PathBuf::from("/tmp/out.mapfile"),
+            total_bytes: 4608,
+            bytes_rescued: 4096,
+            bytes_bad: 512,
+            bytes_non_trimmed: 0,
+            bytes_non_scraped: 0,
+            bytes_non_tried: 0,
+            phases_completed: vec![
+                DdrescuePhase::Copy,
+                DdrescuePhase::Trim,
+                DdrescuePhase::Scrape,
+                DdrescuePhase::Retry,
+            ],
+            retries_performed: 2,
+            bad_ranges: Vec::new(),
+            heatmap: BadSectorHeatmap {
+                total_bytes: 4608,
+                bins: vec![
+                    HeatmapBin {
+                        index: 0,
+                        start_offset: 0,
+                        length: 4096,
+                        good_bytes: 4096,
+                        bad_bytes: 0,
+                        non_trimmed_bytes: 0,
+                        non_scraped_bytes: 0,
+                        untried_bytes: 0,
+                    },
+                    HeatmapBin {
+                        index: 1,
+                        start_offset: 4096,
+                        length: 512,
+                        good_bytes: 0,
+                        bad_bytes: 512,
+                        non_trimmed_bytes: 0,
+                        non_scraped_bytes: 0,
+                        untried_bytes: 0,
+                    },
+                ],
+            },
+            completed: true,
+            cancelled: false,
+        })));
+        s.apply_event(CoreEvent::LostPartitionsReady(Box::new(
+            LostPartitionReport {
+                source_path: PathBuf::from("/tmp/disk.img"),
+                total_bytes: 1_048_576,
+                sector_size: 512,
+                primary_scheme: PartitionScheme::Gpt,
+                backup_gpt_valid: true,
+                partitions: vec![LostPartitionCandidate {
+                    index: 1,
+                    start_offset: 1_048_576,
+                    size_bytes: 512 * 1024 * 1024,
+                    filesystem: "ext4".into(),
+                    label: Some("OldRoot".into()),
+                    scheme_source: PartitionDiscoverySource::FilesystemSignatureScan,
+                    status: LostPartitionStatus::DeletedOrLost,
+                    confidence: PartitionConfidence::High,
+                    notes: Vec::new(),
+                }],
+                warnings: Vec::new(),
+                read_only_notice: "Strictly read-only".into(),
+            },
+        )));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("recovery-ddrescue-heatmap").is_some());
+    assert!(rt.find("ddrescue-heatmap-bin-0").is_some());
+    assert!(rt.find("ddrescue-heatmap-bin-1").is_some());
+    assert!(rt.find("recovery-lost-partitions-card").is_some());
+    assert!(rt.find("recovery-partitions-readonly-banner").is_some());
+    assert!(rt.find("recovery-lost-part-row-1").is_some());
+    assert!(rt.find("recovery-scan-lost-part-1").is_some());
+
+    // 4. F20 Bandwidth, Deep Sensors & Boot-Time Gantt
+    rt.update(|s, _tx| {
+        s.section = GuiSection::Monitor;
+        s.apply_event(CoreEvent::ProcessBandwidthReady(Box::new(
+            ProcessBandwidthSnapshot {
+                captured_at: Utc::now(),
+                capture_mode: BandwidthCaptureMode::KernelZeroDriver,
+                fallback_note: None,
+                total_rx_bytes_per_sec: 1024 * 1024,
+                total_tx_bytes_per_sec: 256 * 1024,
+                processes: vec![ProcessBandwidthEntry {
+                    pid: 4242,
+                    process_name: "curl".into(),
+                    rx_bytes_total: 10_000_000,
+                    tx_bytes_total: 1_000_000,
+                    rx_bytes_per_sec: 1024 * 1024,
+                    tx_bytes_per_sec: 256 * 1024,
+                    active_sockets: 2,
+                    top_hosts: vec![RemoteHostTraffic {
+                        remote_host: "93.184.216.34".into(),
+                        remote_port: Some(443),
+                        rx_bytes: 10_000_000,
+                        tx_bytes: 1_000_000,
+                        rx_bytes_per_sec: 1024 * 1024,
+                        tx_bytes_per_sec: 256 * 1024,
+                        connections: 2,
+                    }],
+                }],
+                top_remote_hosts: Vec::new(),
+            },
+        )));
+        s.apply_event(CoreEvent::DeepSensorsReady(Box::new(DeepSensorsSnapshot {
+            captured_at: Utc::now(),
+            platform: "linux".into(),
+            apple_silicon: Some(AppleSiliconSensors {
+                soc_model: Some("Apple M3 Pro".into()),
+                cpu_power_watts: Some(12.5),
+                gpu_power_watts: Some(4.2),
+                ane_power_watts: Some(0.5),
+                package_power_watts: Some(18.0),
+                cpu_temp_celsius: Some(52.0),
+                gpu_temp_celsius: Some(48.0),
+                memory_pressure_level: Some("normal".into()),
+                memory_free_percent: Some(64.0),
+                nvme_temp_celsius: Some(38.0),
+                nvme_percentage_used: Some(3),
+                thermal_zones: Vec::new(),
+            }),
+            linux_psi: Some(LinuxPsiMetrics {
+                cpu: Some(PsiResourceMetrics {
+                    some: Some(PsiMetricLine {
+                        avg10: 1.5,
+                        avg60: 1.2,
+                        avg300: 0.9,
+                        total_us: 1000,
+                    }),
+                    full: None,
+                }),
+                io: None,
+                memory: None,
+            }),
+            gpus: vec![GpuDeviceTelemetry {
+                card: "card0".into(),
+                vendor: "amd".into(),
+                busy_percent: Some(35.0),
+                vram_used_bytes: Some(2 * 1024 * 1024 * 1024),
+                vram_total_bytes: Some(8 * 1024 * 1024 * 1024),
+                temp_celsius: Some(55.0),
+            }],
+            process_gpu_usage: vec![ProcessGpuUsage {
+                pid: 1001,
+                process_name: "broomie-gui".into(),
+                driver: "amdgpu".into(),
+                engine: "gfx".into(),
+                busy_ns: 120_000,
+                vram_bytes: 256 * 1024 * 1024,
+                gtt_bytes: 64 * 1024 * 1024,
+            }],
+            notes: Vec::new(),
+        })));
+        s.apply_event(CoreEvent::BootProfileReady(Box::new(BootProfileReport {
+            platform: "linux".into(),
+            total_boot_ms: 8200,
+            firmware_ms: Some(2100),
+            loader_ms: Some(900),
+            kernel_ms: Some(1500),
+            userspace_ms: Some(3700),
+            phases: vec![
+                BootPhaseSpan {
+                    name: "Firmware".into(),
+                    kind: BootPhaseKind::Firmware,
+                    start_ms: 0,
+                    duration_ms: 2100,
+                    is_critical_path: true,
+                    detail: None,
+                },
+                BootPhaseSpan {
+                    name: "Userspace".into(),
+                    kind: BootPhaseKind::Userspace,
+                    start_ms: 4500,
+                    duration_ms: 3700,
+                    is_critical_path: true,
+                    detail: None,
+                },
+            ],
+            slowest_services: vec![BootPhaseSpan {
+                name: "NetworkManager-wait-online.service".into(),
+                kind: BootPhaseKind::Service,
+                start_ms: 5000,
+                duration_ms: 1800,
+                is_critical_path: true,
+                detail: None,
+            }],
+            critical_chain: Vec::new(),
+            notes: Vec::new(),
+        })));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("monitor-bandwidth-section").is_some());
+    assert!(rt.find("monitor-bandwidth-mode-badge").is_some());
+    assert!(rt.find("bw-proc-0").is_some());
+    assert!(rt.find("monitor-sensors-section").is_some());
+    assert!(rt.find("monitor-sensors-apple-silicon").is_some());
+    assert!(rt.find("monitor-sensors-linux-psi").is_some());
+    assert!(rt.find("gpu-device-0").is_some());
+    assert!(rt.find("gpu-proc-0").is_some());
+    assert!(rt.find("monitor-boot-section").is_some());
+    assert!(rt.find("monitor-boot-total-badge").is_some());
+    assert!(rt.find("boot-gantt-bar-0").is_some());
+    assert!(rt.find("boot-slowest-svc-0").is_some());
 }

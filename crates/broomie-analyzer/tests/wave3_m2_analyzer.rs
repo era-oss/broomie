@@ -108,6 +108,7 @@ fn orphaned_app_data_scores_confidence_preserves_allowlist_and_installed_sibling
             version: Some("4.40.0".to_string()),
             install_path: Some(PathBuf::from("/Applications/Slack.app")),
             estimated_size_bytes: None,
+            installed_at: None,
             source: AppSource::MacAppBundle,
         },
         InstalledApp {
@@ -116,6 +117,7 @@ fn orphaned_app_data_scores_confidence_preserves_allowlist_and_installed_sibling
             version: Some("1.0".to_string()),
             install_path: None,
             estimated_size_bytes: None,
+            installed_at: None,
             source: AppSource::MacAppBundle,
         },
     ];

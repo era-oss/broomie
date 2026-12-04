@@ -522,9 +522,30 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
         CommandPaletteEntry {
             id: "act:updates".to_string(),
             label: tr(lang, "gui.palette.check_updates").to_string(),
-            category: act_cat,
+            category: act_cat.clone(),
             shortcut: None,
             action: CommandPaletteAction::CheckForUpdates,
+        },
+        CommandPaletteEntry {
+            id: "act:bandwidth".to_string(),
+            label: tr(lang, "telemetry.bandwidth.title").to_string(),
+            category: act_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::SampleProcessBandwidth,
+        },
+        CommandPaletteEntry {
+            id: "act:sensors".to_string(),
+            label: tr(lang, "telemetry.sensors.title").to_string(),
+            category: act_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::SampleDeepSensors,
+        },
+        CommandPaletteEntry {
+            id: "act:boot".to_string(),
+            label: tr(lang, "telemetry.boot.title").to_string(),
+            category: act_cat,
+            shortcut: None,
+            action: CommandPaletteAction::ProfileBootTime,
         },
         CommandPaletteEntry {
             id: "app:theme".to_string(),

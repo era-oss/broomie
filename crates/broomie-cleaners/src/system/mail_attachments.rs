@@ -216,6 +216,7 @@ pub fn scan_heavy_attachments_in(
     let allowed_root: PathBuf = dir.to_path_buf();
 
     for entry in WalkDir::new(dir)
+        .parallelism(jwalk::Parallelism::Serial)
         .follow_links(false)
         .skip_hidden(false)
         .into_iter()

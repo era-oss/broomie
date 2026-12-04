@@ -4,9 +4,10 @@
 
 use broomie_core::Language;
 use broomie_core::monitor::{
-    DiskSmartHealth, DiskStats, HardwareHealthSnapshot, ProcessSocketSummary, ResourceSnapshot,
-    SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta, SystemHealthScore,
-    TopProcessEntry,
+    BandwidthCaptureMode, BootPhaseKind, BootProfileReport, DeepSensorsSnapshot, DiskSmartHealth,
+    DiskStats, HardwareHealthSnapshot, ProcessBandwidthSnapshot, ProcessSocketSummary,
+    PsiResourceMetrics, ResourceSnapshot, SmartHealthGrade, SmartPredictiveReport, SmartProtocol,
+    SmartTrendDelta, SystemHealthScore, TopProcessEntry,
 };
 use broomie_i18n::tr;
 use rune::{Cx, El, Tx, col, el, row, spacer, text};
@@ -80,6 +81,26 @@ pub fn render<S: GuiHost>(
             &state.process_network,
         ));
     }
+
+    root_col = root_col
+        .child(render_bandwidth_section(
+            theme,
+            lang,
+            state.process_bandwidth.as_ref(),
+            dispatch,
+        ))
+        .child(render_deep_sensors_section(
+            theme,
+            lang,
+            state.deep_sensors.as_ref(),
+            dispatch,
+        ))
+        .child(render_boot_profile_section(
+            theme,
+            lang,
+            state.boot_profile.as_ref(),
+            dispatch,
+        ));
 
     root_col
 }
@@ -1238,6 +1259,593 @@ fn render_network_processes(
         None,
         vec![],
         net_col,
+    )
+}
+
+fn render_bandwidth_section<S: GuiHost>(
+    theme: &BroomieTheme,
+    lang: Language,
+    snap: Option<&ProcessBandwidthSnapshot>,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RefreshProcessBandwidth);
+        })
+        .build(k)
+        .key("monitor-bandwidth-refresh-btn");
+
+    let mut body = col().w_full().gap(8.0);
+    if let Some(bw) = snap {
+        let (mode_label, mode_role) = match bw.capture_mode {
+            BandwidthCaptureMode::KernelZeroDriver => {
+                (tr(lang, "telemetry.bandwidth.zero_driver"), k.c.success)
+            }
+            BandwidthCaptureMode::LinuxPacketCapNetRaw => {
+                (tr(lang, "telemetry.bandwidth.cap_net_raw"), k.c.info)
+            }
+            BandwidthCaptureMode::Unavailable => ("Unavailable", k.c.warning),
+        };
+
+        body = body.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    status_pill(
+                        theme,
+                        mode_label,
+                        mode_role.fg,
+                        mode_role.bg,
+                        mode_role.border,
+                    )
+                    .key("monitor-bandwidth-mode-badge"),
+                )
+                .child(neutral_badge(
+                    theme,
+                    format!("Total RX {}/s", format_bytes(bw.total_rx_bytes_per_sec)),
+                ))
+                .child(neutral_badge(
+                    theme,
+                    format!("Total TX {}/s", format_bytes(bw.total_tx_bytes_per_sec)),
+                )),
+        );
+
+        if let Some(note) = &bw.fallback_note {
+            body = body.child(text(note).font(k.ty.small).color(k.c.text_muted).wrap());
+        }
+
+        if bw.processes.is_empty() {
+            body = body.child(
+                text(tr(lang, "telemetry.bandwidth.empty"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            );
+        } else {
+            for (i, proc_bw) in bw.processes.iter().take(15).enumerate() {
+                let hosts = if proc_bw.top_hosts.is_empty() {
+                    "—".to_string()
+                } else {
+                    proc_bw
+                        .top_hosts
+                        .iter()
+                        .take(3)
+                        .map(|h| match h.remote_port {
+                            Some(port) => format!("{}:{port}", h.remote_host),
+                            None => h.remote_host.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                body = body.child(
+                    row()
+                        .key(format!("bw-proc-{i}"))
+                        .role("group")
+                        .label(format!(
+                            "{} (PID {}) RX {}/s TX {}/s",
+                            proc_bw.process_name,
+                            proc_bw.pid,
+                            format_bytes(proc_bw.rx_bytes_per_sec),
+                            format_bytes(proc_bw.tx_bytes_per_sec)
+                        ))
+                        .w_full()
+                        .padding(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .flex_wrap()
+                        .radius(k.radius.xs)
+                        .fill(k.c.layer_02)
+                        .child(
+                            text(format!("PID {}", proc_bw.pid))
+                                .font(k.ty.mono)
+                                .color(k.c.text_muted),
+                        )
+                        .child(
+                            text(&proc_bw.process_name)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(neutral_badge(
+                            theme,
+                            format!("{} sock", proc_bw.active_sockets),
+                        ))
+                        .child(
+                            text(hosts)
+                                .font(k.ty.mono)
+                                .color(k.c.text_muted)
+                                .grow(1.0)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!(
+                                "RX {}/s • TX {}/s",
+                                format_bytes(proc_bw.rx_bytes_per_sec),
+                                format_bytes(proc_bw.tx_bytes_per_sec)
+                            ))
+                            .font(k.ty.mono)
+                            .color(k.c.text_accent),
+                        ),
+                );
+            }
+        }
+
+        if !bw.top_remote_hosts.is_empty() {
+            let host_summary: Vec<String> = bw
+                .top_remote_hosts
+                .iter()
+                .take(5)
+                .map(|h| {
+                    format!(
+                        "{} (RX {}/s, TX {}/s)",
+                        h.remote_host,
+                        format_bytes(h.rx_bytes_per_sec),
+                        format_bytes(h.tx_bytes_per_sec)
+                    )
+                })
+                .collect();
+            body = body.child(kv_row(
+                theme,
+                "Top Remote Hosts",
+                host_summary.join(" • "),
+                true,
+            ));
+        }
+    } else {
+        body = body.child(empty_state(
+            theme,
+            "monitor-bandwidth-empty",
+            tr(lang, "telemetry.bandwidth.title"),
+            tr(lang, "telemetry.bandwidth.empty"),
+        ));
+    }
+
+    section_card(
+        theme,
+        "monitor-bandwidth-section",
+        tr(lang, "telemetry.bandwidth.title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        vec![refresh_btn],
+        body,
+    )
+}
+
+fn render_psi_row(theme: &BroomieTheme, label: &str, psi: &PsiResourceMetrics) -> El {
+    let k = &theme.kit;
+    let some_10 = psi.some.as_ref().map_or(0.0, |m| m.avg10);
+    let full_10 = psi.full.as_ref().map_or(0.0, |m| m.avg10);
+    let some_txt = psi
+        .some
+        .as_ref()
+        .map(|m| format!("some {:.1}%/{:.1}%/{:.1}%", m.avg10, m.avg60, m.avg300))
+        .unwrap_or_else(|| "some —".to_string());
+    let full_txt = psi
+        .full
+        .as_ref()
+        .map(|m| format!("full {:.1}%/{:.1}%/{:.1}%", m.avg10, m.avg60, m.avg300))
+        .unwrap_or_else(|| "full —".to_string());
+    col().w_full().gap(4.0).child(
+        Progress::new(Some((some_10.max(full_10) / 100.0).clamp(0.0, 1.0)))
+            .label(format!("{label}: {some_txt} • {full_txt}"))
+            .show_value()
+            .build(k),
+    )
+}
+
+fn render_deep_sensors_section<S: GuiHost>(
+    theme: &BroomieTheme,
+    lang: Language,
+    snap: Option<&DeepSensorsSnapshot>,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RefreshDeepSensors);
+        })
+        .build(k)
+        .key("monitor-sensors-refresh-btn");
+
+    let mut body = col().w_full().gap(10.0);
+    if let Some(ds) = snap {
+        if let Some(apple) = &ds.apple_silicon {
+            let mut acol = col()
+                .key("monitor-sensors-apple-silicon")
+                .w_full()
+                .padding(8.0)
+                .gap(4.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .child(
+                    text(tr(lang, "telemetry.sensors.apple_silicon"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base),
+                );
+            if let Some(soc) = &apple.soc_model {
+                acol = acol.child(kv_row(theme, "SoC", soc, false));
+            }
+            let fmt_w = |v: Option<f32>| {
+                v.map(|w| format!("{w:.1}W"))
+                    .unwrap_or_else(|| "—".to_string())
+            };
+            let fmt_c = |v: Option<f32>| {
+                v.map(|c| format!("{c:.1}°C"))
+                    .unwrap_or_else(|| "—".to_string())
+            };
+            acol = acol.child(kv_row(
+                theme,
+                "Power (CPU / GPU / ANE / Pkg)",
+                format!(
+                    "{} / {} / {} / {}",
+                    fmt_w(apple.cpu_power_watts),
+                    fmt_w(apple.gpu_power_watts),
+                    fmt_w(apple.ane_power_watts),
+                    fmt_w(apple.package_power_watts)
+                ),
+                true,
+            ));
+            acol = acol.child(kv_row(
+                theme,
+                "Thermals (CPU / GPU / NVMe)",
+                format!(
+                    "{} / {} / {}",
+                    fmt_c(apple.cpu_temp_celsius),
+                    fmt_c(apple.gpu_temp_celsius),
+                    fmt_c(apple.nvme_temp_celsius)
+                ),
+                true,
+            ));
+            if apple.memory_pressure_level.is_some() || apple.memory_free_percent.is_some() {
+                acol = acol.child(kv_row(
+                    theme,
+                    "Memory Pressure",
+                    format!(
+                        "{} ({} free)",
+                        apple.memory_pressure_level.as_deref().unwrap_or("unknown"),
+                        apple
+                            .memory_free_percent
+                            .map(|p| format!("{p:.1}%"))
+                            .unwrap_or_else(|| "—".to_string())
+                    ),
+                    true,
+                ));
+            }
+            body = body.child(acol);
+        }
+
+        if let Some(psi) = &ds.linux_psi {
+            let mut pcol = col()
+                .key("monitor-sensors-linux-psi")
+                .w_full()
+                .padding(8.0)
+                .gap(6.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .child(
+                    text(tr(lang, "telemetry.sensors.linux_psi"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base),
+                );
+            if let Some(cpu) = &psi.cpu {
+                pcol = pcol.child(render_psi_row(theme, "CPU PSI", cpu));
+            }
+            if let Some(io) = &psi.io {
+                pcol = pcol.child(render_psi_row(theme, "I/O PSI", io));
+            }
+            if let Some(mem) = &psi.memory {
+                pcol = pcol.child(render_psi_row(theme, "Memory PSI", mem));
+            }
+            body = body.child(pcol);
+        }
+
+        let mut gcol = col()
+            .key("monitor-sensors-gpu-vram")
+            .w_full()
+            .padding(8.0)
+            .gap(6.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .child(
+                text(tr(lang, "telemetry.sensors.gpu_vram"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base),
+            );
+        if ds.gpus.is_empty() && ds.process_gpu_usage.is_empty() {
+            gcol = gcol.child(
+                text("No GPU/VRAM device counters reported on this host.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            );
+        } else {
+            for (gi, gpu) in ds.gpus.iter().enumerate() {
+                let vram_frac = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {
+                    (Some(used), Some(total)) if total > 0 => {
+                        Some((used as f32 / total as f32).clamp(0.0, 1.0))
+                    }
+                    _ => gpu.busy_percent.map(|b| (b / 100.0).clamp(0.0, 1.0)),
+                };
+                let vram_label = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {
+                    (Some(u), Some(t)) => format!("VRAM {} / {}", format_bytes(u), format_bytes(t)),
+                    (Some(u), None) => format!("VRAM {}", format_bytes(u)),
+                    _ => "VRAM —".to_string(),
+                };
+                let busy_txt = gpu
+                    .busy_percent
+                    .map(|b| format!("{b:.0}% busy"))
+                    .unwrap_or_else(|| "busy —".to_string());
+                let temp_txt = gpu
+                    .temp_celsius
+                    .map(|c| format!("{c:.0}°C"))
+                    .unwrap_or_else(|| "—".to_string());
+                gcol = gcol.child(
+                    col()
+                        .key(format!("gpu-device-{gi}"))
+                        .w_full()
+                        .gap(3.0)
+                        .child(
+                            Progress::new(vram_frac)
+                                .label(format!(
+                                    "{} ({}) • {vram_label} • {busy_txt} • {temp_txt}",
+                                    gpu.card, gpu.vendor
+                                ))
+                                .show_value()
+                                .build(k),
+                        ),
+                );
+            }
+            for (pi, pg) in ds.process_gpu_usage.iter().take(10).enumerate() {
+                gcol = gcol.child(
+                    row()
+                        .key(format!("gpu-proc-{pi}"))
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(format!("PID {}", pg.pid))
+                                .font(k.ty.mono)
+                                .color(k.c.text_muted),
+                        )
+                        .child(
+                            text(&pg.process_name)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(neutral_badge(theme, format!("{}/{}", pg.driver, pg.engine)))
+                        .child(spacer())
+                        .child(
+                            text(format!(
+                                "VRAM {} • GTT {}",
+                                format_bytes(pg.vram_bytes),
+                                format_bytes(pg.gtt_bytes)
+                            ))
+                            .font(k.ty.mono)
+                            .color(k.c.text_accent),
+                        ),
+                );
+            }
+        }
+        body = body.child(gcol);
+    } else {
+        body = body.child(empty_state(
+            theme,
+            "monitor-sensors-empty",
+            tr(lang, "telemetry.sensors.title"),
+            "Refresh to sample Apple Silicon sensors, Linux PSI pressure stalls, and GPU VRAM.",
+        ));
+    }
+
+    section_card(
+        theme,
+        "monitor-sensors-section",
+        tr(lang, "telemetry.sensors.title"),
+        None,
+        Some(k.c.warning.fg),
+        None,
+        vec![refresh_btn],
+        body,
+    )
+}
+
+fn format_boot_ms(ms: u64) -> String {
+    if ms >= 1000 {
+        format!("{:.2}s ({ms} ms)", ms as f64 / 1000.0)
+    } else {
+        format!("{ms} ms")
+    }
+}
+
+fn render_boot_profile_section<S: GuiHost>(
+    theme: &BroomieTheme,
+    lang: Language,
+    report: Option<&BootProfileReport>,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RefreshBootProfile);
+        })
+        .build(k)
+        .key("monitor-boot-refresh-btn");
+
+    let mut body = col().w_full().gap(8.0);
+    if let Some(rep) = report
+        && (rep.total_boot_ms > 0 || !rep.phases.is_empty() || !rep.slowest_services.is_empty())
+    {
+        let mut summary_row = row().w_full().gap(8.0).flex_wrap().center_y().child(
+            neutral_badge(
+                theme,
+                format!(
+                    "{}: {}",
+                    tr(lang, "telemetry.boot.total"),
+                    format_boot_ms(rep.total_boot_ms)
+                ),
+            )
+            .key("monitor-boot-total-badge"),
+        );
+        if let Some(fw) = rep.firmware_ms {
+            summary_row = summary_row.child(neutral_badge(
+                theme,
+                format!("Firmware: {}", format_boot_ms(fw)),
+            ));
+        }
+        if let Some(ld) = rep.loader_ms {
+            summary_row = summary_row.child(neutral_badge(
+                theme,
+                format!("Loader: {}", format_boot_ms(ld)),
+            ));
+        }
+        if let Some(kn) = rep.kernel_ms {
+            summary_row = summary_row.child(neutral_badge(
+                theme,
+                format!("Kernel: {}", format_boot_ms(kn)),
+            ));
+        }
+        if let Some(us) = rep.userspace_ms {
+            summary_row = summary_row.child(neutral_badge(
+                theme,
+                format!("Userspace: {}", format_boot_ms(us)),
+            ));
+        }
+        body = body.child(summary_row);
+
+        let total_ms = rep.total_boot_ms.max(1) as f32;
+        for (idx, span) in rep.phases.iter().enumerate() {
+            let start_frac = (span.start_ms as f32 / total_ms).clamp(0.0, 0.96);
+            let dur_frac = (span.duration_ms as f32 / total_ms).clamp(0.02, 1.0 - start_frac);
+            let tail_frac = (1.0 - start_frac - dur_frac).max(0.0);
+            let bar_color = match span.kind {
+                BootPhaseKind::Firmware | BootPhaseKind::Bootloader => k.c.info.fg,
+                BootPhaseKind::Kernel | BootPhaseKind::Initrd => k.c.warning.fg,
+                BootPhaseKind::Userspace | BootPhaseKind::Graphical => k.c.success.fg,
+                BootPhaseKind::Service if span.is_critical_path => k.c.danger.fg,
+                BootPhaseKind::Service | BootPhaseKind::Other => theme.chart_palette[0],
+            };
+            let mut gantt_track = row().w_full().h(12.0).radius(3.0).fill(k.c.layer_03);
+            if start_frac > 0.005 {
+                gantt_track = gantt_track.child(el().grow(start_frac).h(12.0));
+            }
+            gantt_track = gantt_track.child(
+                el().key(format!("boot-gantt-bar-{idx}"))
+                    .grow(dur_frac)
+                    .h(12.0)
+                    .radius(3.0)
+                    .fill(bar_color),
+            );
+            if tail_frac > 0.005 {
+                gantt_track = gantt_track.child(el().grow(tail_frac).h(12.0));
+            }
+            body = body.child(
+                col()
+                    .key(format!("boot-gantt-phase-{idx}"))
+                    .w_full()
+                    .padding(6.0)
+                    .gap(4.0)
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_02)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                text(&span.name)
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(neutral_badge(theme, format!("{:?}", span.kind)))
+                            .child(spacer())
+                            .child(
+                                text(format!(
+                                    "+{} • {}",
+                                    format_boot_ms(span.start_ms),
+                                    format_boot_ms(span.duration_ms)
+                                ))
+                                .font(k.ty.mono)
+                                .color(k.c.text_accent),
+                            ),
+                    )
+                    .child(gantt_track),
+            );
+        }
+
+        if !rep.slowest_services.is_empty() {
+            let mut svc_col = col().key("monitor-boot-slowest").w_full().gap(4.0).child(
+                text(tr(lang, "telemetry.boot.slowest"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base),
+            );
+            for (si, svc) in rep.slowest_services.iter().take(10).enumerate() {
+                svc_col = svc_col.child(
+                    row()
+                        .key(format!("boot-slowest-svc-{si}"))
+                        .w_full()
+                        .padding(6.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(k.radius.xs)
+                        .fill(k.c.layer_02)
+                        .child(text(&svc.name).font(k.ty.mono).color(k.c.text_base))
+                        .child(spacer())
+                        .child(text(format_boot_ms(svc.duration_ms)).font(k.ty.mono).color(
+                            if svc.is_critical_path {
+                                k.c.danger.fg
+                            } else {
+                                k.c.text_muted
+                            },
+                        )),
+                );
+            }
+            body = body.child(svc_col);
+        }
+    } else {
+        body = body.child(empty_state(
+            theme,
+            "monitor-boot-empty",
+            tr(lang, "telemetry.boot.title"),
+            tr(lang, "telemetry.boot.empty"),
+        ));
+    }
+
+    section_card(
+        theme,
+        "monitor-boot-section",
+        tr(lang, "telemetry.boot.title"),
+        None,
+        Some(k.c.success.fg),
+        None,
+        vec![refresh_btn],
+        body,
     )
 }
 

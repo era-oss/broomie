@@ -58,6 +58,7 @@ impl GuiHost for GuiState {
 pub struct GuiWidgets {
     pub sidebar_pane: PaneState,
     pub search_edit: TextEdit,
+    pub apps_search_edit: TextEdit,
     pub palette_edit: TextEdit,
     pub password_edit: TextEdit,
     pub vt_api_key_edit: TextEdit,
@@ -90,6 +91,7 @@ impl Default for GuiWidgets {
         Self {
             sidebar_pane: PaneState::new(236.0).range(190.0, 320.0),
             search_edit: TextEdit::default(),
+            apps_search_edit: TextEdit::default(),
             palette_edit: TextEdit::default(),
             password_edit: TextEdit::default(),
             vt_api_key_edit: TextEdit::default(),
@@ -120,6 +122,7 @@ impl Clone for GuiWidgets {
         Self {
             sidebar_pane: self.sidebar_pane,
             search_edit: self.search_edit.clone(),
+            apps_search_edit: self.apps_search_edit.clone(),
             palette_edit: self.palette_edit.clone(),
             password_edit: self.password_edit.clone(),
             vt_api_key_edit: self.vt_api_key_edit.clone(),

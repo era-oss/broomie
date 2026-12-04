@@ -4,21 +4,26 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use broomie_core::analyzer::space_lens::DiskColorMode;
+use broomie_core::analyzer::upgrade::UpgradeDecision;
 use broomie_core::analyzer::{AppSource, ConfigReference, InstalledApp};
+use broomie_core::monitor::network::BandwidthCaptureMode;
+use broomie_core::monitor::sensors::AppleSiliconSensors;
 use broomie_core::monitor::{AgentNode, AgentRole, AgentState, AgentTreeSnapshot, ReapAction};
 use broomie_core::recovery::{
-    DestinationCheck, EncryptionStatus, PartitionScheme, Recoverability, RecoveryCandidate,
-    RecoveryScanProgress, RecoveryTier, ScanMode, ValidationLevel,
+    DdrescuePhase, DdrescueProgress, DestinationCheck, EncryptionStatus, HeatmapBin,
+    LostPartitionStatus, PartitionDiscoverySource, PartitionScheme, Recoverability,
+    RecoveryCandidate, RecoveryScanProgress, RecoveryTier, ScanMode, ValidationLevel,
 };
 use broomie_core::{
     CoreBackend, CoreCommand, CoreEvent, DeletionMode, DiagnosticLevel, Language, MockCoreBackend,
     ScanProfile, ThemeKind, verify_cleanup_plan,
 };
 use broomie_tui::{
-    Action, AppState, CleanerSubView, ConfirmAction, ConfirmModal, DevSubView, DiskSubView,
-    ElevationModal, LARGE_FILE_THRESHOLDS_MB, LogFilter, RadarSubView, RecoverySubView,
-    StatusLevel, TabId, TerminalGuard, TerminalOps, ToolsSubView, TuiEffect, TuiError,
-    map_key_event, map_mouse_event, render_app, suspend_for_elevation_with_runner,
+    Action, AppSortBy, AppState, CleanerSubView, ConfirmAction, ConfirmModal, DevSubView,
+    DiskSubView, ElevationModal, LARGE_FILE_THRESHOLDS_MB, LogFilter, MonitorSubView, RadarSubView,
+    RecoverySubView, StatusLevel, TabId, TerminalGuard, TerminalOps, ToolsSubView, TuiEffect,
+    TuiError, map_key_event, map_mouse_event, render_app, suspend_for_elevation_with_runner,
 };
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -2989,6 +2994,7 @@ async fn wave2_uninstall_config_refs_and_official_warning_rendering() {
             version: Some("7.10".to_string()),
             install_path: Some(PathBuf::from("/Applications/Falcon.app")),
             estimated_size_bytes: Some(180 * 1024 * 1024),
+            installed_at: None,
             source: AppSource::MacAppBundle,
         },
     );
@@ -5874,7 +5880,11 @@ async fn v0_3_0_tools_factory_reset_forced_uninstall_and_sentinel_leftovers() {
     state.dismiss_toasts();
     state.active_tab = TabId::Tools;
     state.tools_subview = ToolsSubView::Apps;
-    state.tools_selected = 0;
+    state.tools_selected = state
+        .filtered_installed_apps()
+        .iter()
+        .position(|a| a.install_path.is_some())
+        .unwrap_or(0);
 
     // 1. AppFactoryReset (`f`) -> ScanAppFactoryReset -> ConfirmModal -> CleanItems Trash
     let reset_act = map_key_event(
@@ -6418,4 +6428,587 @@ async fn v0_4_0_cleaner_os_traces_cleanup_plan_and_shred_nist_note() {
         state.confirm_modal.as_ref().map(|m| &m.action),
         Some(ConfirmAction::CleanOsTraces { .. })
     ));
+}
+
+#[tokio::test]
+async fn v0_5_0_uninstall_ux_sort_inspector_and_live_page_window() {
+    let backend = MockCoreBackend::new();
+    let mut state = AppState::new(
+        backend.profile(),
+        backend.config(),
+        backend.paths(),
+        Some(TabId::Tools),
+    );
+    state.tools_subview = ToolsSubView::Apps;
+
+    let now = Utc::now();
+    state.installed_apps = vec![
+        InstalledApp {
+            identifier: "app:zeta".to_string(),
+            name: "Zeta Editor".to_string(),
+            version: Some("1.0.0".to_string()),
+            source: AppSource::Flatpak,
+            install_path: Some(PathBuf::from("/var/lib/flatpak/app/zeta")),
+            estimated_size_bytes: Some(50 * 1024 * 1024),
+            installed_at: Some(now - chrono::Duration::days(120)),
+        },
+        InstalledApp {
+            identifier: "app:alpha".to_string(),
+            name: "Alpha Tool".to_string(),
+            version: Some("2.1.0".to_string()),
+            source: AppSource::Brew,
+            install_path: Some(PathBuf::from("/Applications/Alpha.app")),
+            estimated_size_bytes: Some(200 * 1024 * 1024),
+            installed_at: Some(now - chrono::Duration::days(5)),
+        },
+        InstalledApp {
+            identifier: "app:mid".to_string(),
+            name: "Mid Suite".to_string(),
+            version: None,
+            source: AppSource::Other,
+            install_path: None,
+            estimated_size_bytes: Some(120 * 1024 * 1024),
+            installed_at: None,
+        },
+    ];
+    for i in 0..25 {
+        state.installed_apps.push(InstalledApp {
+            identifier: format!("app:extra-{i:02}"),
+            name: format!("Extra App {i:02}"),
+            version: None,
+            source: AppSource::Other,
+            install_path: None,
+            estimated_size_bytes: Some((10 + i as u64) * 1024 * 1024),
+            installed_at: None,
+        });
+    }
+
+    // Add a matching remnant so Inspector computes App Size + Remnants Size = Total Footprint.
+    state.app_remnants = vec![broomie_core::analyzer::AppRemnant {
+        app_name: "Alpha Tool".to_string(),
+        path: PathBuf::from("/tmp/alpha-cache"),
+        kind: broomie_core::analyzer::RemnantKind::Cache,
+        size_bytes: 25 * 1024 * 1024,
+    }];
+
+    // Default sort is Name ascending -> "Alpha Tool" is index 0.
+    assert_eq!(state.apps_sort_by, AppSortBy::Name);
+    assert!(!state.apps_sort_desc);
+    assert_eq!(
+        state
+            .filtered_installed_apps()
+            .first()
+            .map(|a| a.name.as_str()),
+        Some("Alpha Tool")
+    );
+
+    // Cycle sort: Name -> Size -> InstallDate -> Source -> Name.
+    state.apply_action(Action::CycleAppsSort);
+    assert_eq!(state.apps_sort_by, AppSortBy::Size);
+    state.apply_action(Action::ToggleAppsSortDir);
+    assert!(state.apps_sort_desc);
+    assert_eq!(
+        state
+            .filtered_installed_apps()
+            .first()
+            .map(|a| a.name.as_str()),
+        Some("Alpha Tool")
+    );
+
+    state.apply_action(Action::CycleAppsSort);
+    assert_eq!(state.apps_sort_by, AppSortBy::InstallDate);
+    assert_eq!(
+        state
+            .filtered_installed_apps()
+            .first()
+            .map(|a| a.name.as_str()),
+        Some("Alpha Tool")
+    );
+
+    state.apply_action(Action::CycleAppsSort);
+    assert_eq!(state.apps_sort_by, AppSortBy::Source);
+    state.apply_action(Action::ToggleAppsSortDir);
+    assert!(!state.apps_sort_desc);
+    state.apply_action(Action::CycleAppsSort);
+    assert_eq!(state.apps_sort_by, AppSortBy::Name);
+
+    // Render and check header badge, Installed column, Rows window, and Inspector totals.
+    let (_buf, tall_txt) = draw_to_string(&mut state, 140, 38);
+    assert!(tall_txt.contains("Alpha Tool"));
+    assert!(tall_txt.contains("Installed"));
+    assert!(tall_txt.contains("[/] Search"));
+    assert!(tall_txt.contains("Rows 1–28 of 28") || tall_txt.contains("Rows 1-28 of 28"));
+    assert!(tall_txt.contains("App Size:"));
+    assert!(tall_txt.contains("Remnants Size:"));
+    assert!(tall_txt.contains("Total Footprint:"));
+    assert!(tall_txt.contains("Installed Date:"));
+    assert!(tall_txt.contains("200.0 MiB"));
+    assert!(tall_txt.contains("25.0 MiB"));
+    assert!(tall_txt.contains("225.0 MiB"));
+
+    // Shorter terminal updates live list_body_area.height and PageDown jumps by that live window size.
+    let (_buf_short, short_txt) = draw_to_string(&mut state, 120, 22);
+    assert!(short_txt.contains("Rows 1–") || short_txt.contains("Rows 1-"));
+    let expected_step = state.list_body_area.height as usize;
+    assert!(expected_step > 0 && expected_step < 28);
+    state.apply_action(Action::PageDown);
+    assert_eq!(state.tools_selected, expected_step);
+    state.apply_action(Action::PageUp);
+    assert_eq!(state.tools_selected, 0);
+
+    // Verify Vietnamese Inspector & sort labels render cleanly too.
+    state.language = Language::Vi;
+    let (_buf_vi, vi_txt) = draw_to_string(&mut state, 140, 38);
+    assert!(vi_txt.contains("Kích thước ứng dụng:"));
+    assert!(vi_txt.contains("Tổng dung lượng:"));
+}
+
+#[tokio::test]
+async fn v0_5_0_f03_space_lens_breakdown_color_mode_and_collector_basket() {
+    let (backend, mut state) = populated_mock_state().await;
+    state.active_tab = TabId::Disk;
+    state.disk_subview = DiskSubView::Tree;
+
+    // Trigger Space Lens volume breakdown via hotkey action.
+    let fx = state.apply_action(Action::InspectVolumeSpaceBreakdown);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::InspectVolumeSpaceBreakdown { .. })
+    )));
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::InspectVolumeSpaceBreakdown {
+            root: backend.paths().home,
+            scanned_bytes: 500_000,
+            cloud_apparent_bytes: 0,
+        },
+    )
+    .await;
+    assert!(state.volume_space_breakdown.is_some());
+
+    // Cycle DiskColorMode via `c` hotkey (`ByType` -> `ByAge` -> `BySize` -> `ByType`).
+    assert_eq!(state.disk_color_mode, DiskColorMode::ByType);
+    let (_b1, type_txt) = draw_to_string(&mut state, 130, 36);
+    assert!(type_txt.contains("Scanned Files:"));
+    assert!(type_txt.contains("Color: Type"));
+    let (_b1_tall, type_tall_txt) = draw_to_string(&mut state, 140, 56);
+    assert!(type_tall_txt.contains("Volume & Hidden Space Breakdown"));
+
+    state.apply_action(Action::CycleDiskColorMode);
+    assert_eq!(state.disk_color_mode, DiskColorMode::ByAge);
+    let (_b2, age_txt) = draw_to_string(&mut state, 130, 36);
+    assert!(age_txt.contains("Age"));
+
+    state.apply_action(Action::CycleDiskColorMode);
+    assert_eq!(state.disk_color_mode, DiskColorMode::BySize);
+    state.disk_bar_mode = true;
+    let (_b3, bar_txt) = draw_to_string(&mut state, 130, 36);
+    assert!(bar_txt.contains("Size"));
+
+    // Stage focused node into CollectorBasket with `a`, inspect, confirm-clean with `B`, and prune.
+    state.disk_bar_mode = false;
+    state.disk_selected = 1; // child node under root
+    state.apply_action(Action::BasketAddFocused);
+    assert_eq!(state.collector_basket.items().len(), 1);
+    let expected_path = state.collector_basket.items()[0].path.clone();
+
+    let (_b4, staged_txt) = draw_to_string(&mut state, 140, 56);
+    assert!(staged_txt.contains("Basket: 1 •"));
+    assert!(staged_txt.contains("Collector Basket"));
+
+    state.apply_action(Action::BasketConfirmClean);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::CleanCollectorBasket { items }) if items.len() == 1
+    ));
+
+    let fx_confirm = state.apply_action(Action::Confirm);
+    assert!(fx_confirm.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::CleanCollectorBasket {
+            mode: DeletionMode::Trash,
+            ..
+        })
+    )));
+
+    // Simulate CleanCompleted pruning the cleaned path from the basket.
+    state.apply_event(CoreEvent::CleanCompleted(broomie_core::CleanSummary {
+        session_id: "test-basket-clean".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 1024,
+        succeeded_count: 1,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: vec![broomie_core::CleanItemOutcome {
+            item_id: "basket:0".to_string(),
+            path: expected_path,
+            size_bytes: 1024,
+            outcome: "Trashed".to_string(),
+            error: None,
+        }],
+    }));
+    assert!(state.collector_basket.items().is_empty());
+
+    // Re-add then clear with `X`.
+    state.apply_action(Action::BasketAddFocused);
+    assert_eq!(state.collector_basket.items().len(), 1);
+    state.apply_action(Action::BasketClear);
+    assert!(state.collector_basket.items().is_empty());
+
+    // Verify Vietnamese Space Lens labels.
+    state.language = Language::Vi;
+    let (_b_vi, vi_txt) = draw_to_string(&mut state, 140, 56);
+    assert!(vi_txt.contains("Phân bổ dung lượng"));
+}
+
+#[tokio::test]
+async fn v0_5_0_f11_universal_upgrade_and_machine_bundle() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let mut state = AppState::new(
+        backend.profile(),
+        backend.config(),
+        backend.paths(),
+        Some(TabId::Tools),
+    );
+    state.tools_subview = ToolsSubView::Upgrades;
+
+    // Fetch upgrade plan from MockCoreBackend.
+    let fx = state.apply_action(Action::PlanUniversalUpgrade);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::PlanUniversalUpgrade { .. })
+    )));
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::PlanUniversalUpgrade {
+            policy_override: None,
+        },
+    )
+    .await;
+
+    // Inject Pinned + Cooldown variants alongside Mock's Ready + ManualOnly so all badges render.
+    let mut plan = state.universal_upgrade_plan.clone().unwrap();
+    if plan.items.len() >= 2 {
+        plan.items[1].decision = UpgradeDecision::SkippedCooldown {
+            age_days: 1,
+            required_days: 5,
+        };
+        let mut pinned_item = plan.items[0].clone();
+        pinned_item.candidate.name = "openssl".to_string();
+        pinned_item.decision = UpgradeDecision::SkippedPinned;
+        plan.items.push(pinned_item);
+        plan.skipped_cooldown_count = 1;
+        plan.skipped_pinned_count = 1;
+    }
+    state.apply_event(CoreEvent::UniversalUpgradePlanReady(Box::new(plan)));
+
+    let (_buf, en_txt) = draw_to_string(&mut state, 136, 36);
+    assert!(en_txt.contains("Universal Package Upgrade"));
+    assert!(en_txt.contains("Ready"));
+    assert!(en_txt.contains("Cooldown"));
+    assert!(en_txt.contains("Pinned"));
+    assert!(en_txt.contains("Manual"));
+    assert!(en_txt.contains("Supply-chain cooldown"));
+
+    // Confirm modal for Apply Ready Upgrades (`Enter`), then execute.
+    state.apply_action(Action::ApplyUniversalUpgrade);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::ApplyUniversalUpgrade)
+    ));
+    let fx_apply = state.apply_action(Action::Confirm);
+    assert!(fx_apply.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ApplyUniversalUpgrade { dry_run: false, .. })
+    )));
+    if let Some(plan) = state.universal_upgrade_plan.clone() {
+        dispatch_into_state(
+            &backend,
+            &mut state,
+            CoreCommand::ApplyUniversalUpgrade {
+                plan: Box::new(plan),
+                dry_run: true,
+            },
+        )
+        .await;
+    }
+    assert!(state.universal_upgrade_result.is_some());
+
+    // Export Machine Bundle (`e`) and diff baseline.
+    let fx_export = state.apply_action(Action::ExportMachineBundle);
+    assert!(fx_export.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ExportMachineBundle { out_path: None })
+    )));
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::ExportMachineBundle { out_path: None },
+    )
+    .await;
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::DiffMachineBundles {
+            baseline_path: backend.paths().home.join("baseline.json"),
+        },
+    )
+    .await;
+    assert!(state.machine_bundle.is_some());
+    assert!(state.machine_bundle_diff.is_some());
+
+    let (_buf2, after_txt) = draw_to_string(&mut state, 136, 36);
+    assert!(after_txt.contains("Machine Bundle"));
+
+    // Verify Vietnamese i18n keys.
+    state.language = Language::Vi;
+    let (_buf_vi, vi_txt) = draw_to_string(&mut state, 136, 36);
+    assert!(vi_txt.contains("Nâng cấp gói phần mềm toàn diện"));
+}
+
+#[tokio::test]
+async fn v0_5_0_f17_ddrescue_heatmap_and_lost_partitions() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let mut state = AppState::new(
+        backend.profile(),
+        backend.config(),
+        backend.paths(),
+        Some(TabId::Recovery),
+    );
+    state.recovery_subview = RecoverySubView::SessionsImaging;
+
+    // 1. Trigger 4-phase ddrescue confirm modal (`D`) when a source drive is loaded.
+    dispatch_into_state(&backend, &mut state, CoreCommand::ListRecoveryDrives).await;
+    state.apply_action(Action::RecoveryCreateDdrescueImage);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::CreateDdrescueImage { .. })
+    ));
+    state.apply_action(Action::Cancel);
+
+    // 2. Render incremental DdrescueProgress (`Copy -> Trim -> Scrape -> Retry`) + completion heatmap.
+    state.apply_event(CoreEvent::DdrescueProgress(DdrescueProgress {
+        phase: DdrescuePhase::Trim,
+        pass: 2,
+        bytes_rescued: 8_000_000,
+        bytes_non_tried: 500_000,
+        bytes_non_trimmed: 750_000,
+        bytes_non_scraped: 250_000,
+        bytes_bad: 500_000,
+        total_bytes: 10_000_000,
+        current_offset: 8_250_000,
+    }));
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::CreateDdrescueImage {
+            source_path: backend.paths().home.join("disk.img"),
+            image_path: tmp_dir.path().join("rescue.img"),
+            mapfile_path: tmp_dir.path().join("rescue.mapfile"),
+            options: broomie_core::recovery::DdrescueOptions::default(),
+        },
+    )
+    .await;
+    // Ensure all 5 GNU ddrescue symbols (`+`, `-`, `*`, `/`, `?`) appear in the heatmap.
+    let mut summary = state.ddrescue_summary.clone().unwrap();
+    summary.heatmap.bins = vec![
+        HeatmapBin {
+            index: 0,
+            start_offset: 0,
+            length: 1024,
+            good_bytes: 1024,
+            bad_bytes: 0,
+            non_trimmed_bytes: 0,
+            non_scraped_bytes: 0,
+            untried_bytes: 0,
+        },
+        HeatmapBin {
+            index: 1,
+            start_offset: 1024,
+            length: 1024,
+            good_bytes: 0,
+            bad_bytes: 1024,
+            non_trimmed_bytes: 0,
+            non_scraped_bytes: 0,
+            untried_bytes: 0,
+        },
+        HeatmapBin {
+            index: 2,
+            start_offset: 2048,
+            length: 1024,
+            good_bytes: 0,
+            bad_bytes: 0,
+            non_trimmed_bytes: 1024,
+            non_scraped_bytes: 0,
+            untried_bytes: 0,
+        },
+        HeatmapBin {
+            index: 3,
+            start_offset: 3072,
+            length: 1024,
+            good_bytes: 0,
+            bad_bytes: 0,
+            non_trimmed_bytes: 0,
+            non_scraped_bytes: 1024,
+            untried_bytes: 0,
+        },
+        HeatmapBin {
+            index: 4,
+            start_offset: 4096,
+            length: 1024,
+            good_bytes: 0,
+            bad_bytes: 0,
+            non_trimmed_bytes: 0,
+            non_scraped_bytes: 0,
+            untried_bytes: 1024,
+        },
+    ];
+    state.apply_event(CoreEvent::DdrescueCompleted(Box::new(summary)));
+
+    let (_b_img, img_txt) = draw_to_string(&mut state, 130, 36);
+    assert!(img_txt.contains("4-Phase ddrescue Disk Imager"));
+    assert!(img_txt.contains("Phase 1: Copy"));
+    assert!(img_txt.contains("Trim"));
+    assert!(img_txt.contains("Scrape"));
+    assert!(img_txt.contains("Retry"));
+    assert!(img_txt.contains("Bad-Sector Heatmap"));
+    assert!(img_txt.contains("+-*/?"));
+
+    // 3. Lost Partition Search (`P` / Partitions subview) + strictly read-only virtual scan (`v`/`Enter`).
+    state.recovery_subview = RecoverySubView::Partitions;
+    let fx_search = state.apply_action(Action::RecoverySearchLostPartitions);
+    assert!(fx_search.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SearchLostPartitions { .. })
+    )));
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::SearchLostPartitions {
+            source_path: backend.paths().home.join("disk.img"),
+        },
+    )
+    .await;
+
+    let mut report = state.lost_partitions.clone().unwrap();
+    if let Some(first) = report.partitions.first().cloned() {
+        let mut recovered = first;
+        recovered.index = 3;
+        recovered.label = Some("BACKUP_GPT_VOL".to_string());
+        recovered.status = LostPartitionStatus::BackupTableRecovered;
+        recovered.scheme_source = PartitionDiscoverySource::BackupGpt;
+        report.partitions.push(recovered);
+    }
+    state.apply_event(CoreEvent::LostPartitionsReady(Box::new(report)));
+
+    let (_b_part, part_txt) = draw_to_string(&mut state, 132, 36);
+    assert!(part_txt.contains("Strictly read-only:"));
+    assert!(part_txt.contains("Existing"));
+    assert!(part_txt.contains("Deleted / Lost"));
+    assert!(part_txt.contains("Backup GPT"));
+    assert!(part_txt.contains("LOST_USB"));
+
+    let fx_scan = state.apply_action(Action::RecoveryScanSelectedPartition);
+    assert!(fx_scan.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ScanLostPartition { .. })
+    )));
+
+    // Verify Vietnamese Lost Partition / ddrescue labels.
+    state.language = Language::Vi;
+    let (_b_vi, vi_txt) = draw_to_string(&mut state, 132, 36);
+    assert!(vi_txt.contains("Tìm phân vùng bị mất"));
+}
+
+#[tokio::test]
+async fn v0_5_0_f20_bandwidth_deep_sensors_and_boot_gantt() {
+    let (backend, mut state) = populated_mock_state().await;
+    state.active_tab = TabId::Monitor;
+
+    // 1. Live Process Bandwidth view: KernelZeroDriver badge + PacketProbe badge + remote hosts.
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Bandwidth));
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::SampleProcessBandwidth {
+            enable_packet_probe: Some(false),
+        },
+    )
+    .await;
+    let (_b_bw1, bw1_txt) = draw_to_string(&mut state, 120, 32);
+    assert!(bw1_txt.contains("Per-Process & Host Network Bandwidth"));
+    assert!(bw1_txt.contains("Zero-Driver Kernel Mode"));
+    assert!(bw1_txt.contains("firefox"));
+    assert!(bw1_txt.contains("151.101.1.69:443"));
+
+    // Also test CAP_NET_RAW PacketProbe badge rendering.
+    let mut bw_probe = state.process_bandwidth.clone().unwrap();
+    bw_probe.capture_mode = BandwidthCaptureMode::LinuxPacketCapNetRaw;
+    state.apply_event(CoreEvent::ProcessBandwidthReady(Box::new(bw_probe)));
+    let (_b_bw2, bw2_txt) = draw_to_string(&mut state, 120, 32);
+    assert!(bw2_txt.contains("Packet Probe (CAP_NET_RAW)"));
+
+    // 2. Deep Sensors view: Linux PSI + GPU/VRAM AND Apple Silicon rootless branch.
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Sensors));
+    dispatch_into_state(&backend, &mut state, CoreCommand::SampleDeepSensors).await;
+    let (_b_sen1, sen1_txt) = draw_to_string(&mut state, 120, 32);
+    assert!(sen1_txt.contains("Deep Hardware Sensors & Pressure"));
+    assert!(sen1_txt.contains("Linux Pressure Stall Information (PSI)"));
+    assert!(sen1_txt.contains("avg10="));
+    assert!(sen1_txt.contains("avg60="));
+    assert!(sen1_txt.contains("avg300="));
+
+    let mut mac_sensors = state.deep_sensors.clone().unwrap();
+    mac_sensors.apple_silicon = Some(AppleSiliconSensors {
+        soc_model: Some("Apple M3 Max".to_string()),
+        cpu_power_watts: Some(12.4),
+        gpu_power_watts: Some(8.2),
+        ane_power_watts: Some(1.1),
+        package_power_watts: Some(22.0),
+        cpu_temp_celsius: Some(54.5),
+        gpu_temp_celsius: Some(49.0),
+        memory_pressure_level: Some("normal".to_string()),
+        memory_free_percent: Some(61.5),
+        nvme_temp_celsius: Some(38.0),
+        nvme_percentage_used: Some(3),
+        thermal_zones: Vec::new(),
+    });
+    state.apply_event(CoreEvent::DeepSensorsReady(Box::new(mac_sensors)));
+    let (_b_sen2, sen2_txt) = draw_to_string(&mut state, 120, 32);
+    assert!(sen2_txt.contains("Apple M3 Max"));
+    assert!(sen2_txt.contains("Apple Silicon Rootless Sensors"));
+
+    // 3. Boot-Time Gantt Profiler at compact 80x24 terminal.
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Boot));
+    dispatch_into_state(&backend, &mut state, CoreCommand::ProfileBootTime).await;
+    let (_b_boot, boot_txt) = draw_to_string(&mut state, 80, 24);
+    assert!(boot_txt.contains("Boot-Time Gantt"));
+    assert!(boot_txt.contains("Firmware"));
+    assert!(boot_txt.contains("Userspace"));
+    assert!(boot_txt.contains("NetworkManager-wait-online"));
+
+    // 4. Overview stays compact & healthy at 80x24 too.
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Overview));
+    let (_b_ov, ov_txt) = draw_to_string(&mut state, 80, 24);
+    assert!(ov_txt.contains("CPU"));
+
+    // 5. Command Palette contains v0.5.0 actions with EN & VI labels.
+    state.apply_action(Action::OpenCommandPalette);
+    let palette = state.filtered_palette_commands();
+    assert!(
+        palette
+            .iter()
+            .any(|c| c.label.contains("Volume & Hidden Space Breakdown"))
+    );
+    assert!(
+        palette
+            .iter()
+            .any(|c| c.label.contains("Universal Package Upgrade"))
+    );
+    assert!(palette.iter().any(|c| c.label.contains("Lost Partition")));
+    assert!(palette.iter().any(|c| c.label.contains("Boot-Time Gantt")));
 }

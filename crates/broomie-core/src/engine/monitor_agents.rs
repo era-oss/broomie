@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use broomie_cleaners::CleanItem;
 use broomie_monitor::{
-    AgentReaper, AgentSignatures, AgentTreeSnapshot, ClassifierThresholds, JunkReport,
-    OsTimerCommandRunner, ReapAction, ReapReport, ResourceMonitor, ResourceSnapshot,
-    SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
-    SystemHealthScore, TimerStatus, apply_smart_trend_to_report, build_junk_report,
-    capture_hot_dir_snapshots, compute_health_score_with_hardware, compute_smart_trend,
-    install_radar_timer, install_sentinel_service, radar_timer_status, sample_hardware_health,
-    sample_process_network_connections, sample_smart_predictive_reports, scan_agent_tree,
-    sentinel_service_status, uninstall_radar_timer, uninstall_sentinel_service,
+    AgentReaper, AgentSignatures, AgentTreeSnapshot, BootProfileReport, ClassifierThresholds,
+    DeepSensorsSnapshot, JunkReport, OsTimerCommandRunner, ProcessBandwidthSnapshot, ReapAction,
+    ReapReport, ResourceMonitor, ResourceSnapshot, SentinelStatus, SmartHealthGrade,
+    SmartPredictiveReport, SmartProtocol, SmartTrendDelta, SystemHealthScore, TimerStatus,
+    apply_smart_trend_to_report, build_junk_report, capture_hot_dir_snapshots,
+    compute_health_score_with_hardware, compute_smart_trend, install_radar_timer,
+    install_sentinel_service, profile_boot_time, radar_timer_status, sample_deep_sensors,
+    sample_hardware_health, sample_process_network_connections, sample_smart_predictive_reports,
+    scan_agent_tree, sentinel_service_status, uninstall_radar_timer, uninstall_sentinel_service,
 };
 use broomie_storage::{AuditRecord, SentinelEventRecord, SmartSampleRecord, StorageDb};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -515,7 +516,7 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
         let effective_limit = limit.clamp(1, 500);
-        let mut entries = global_diagnostics().snapshot();
+        let entries = global_diagnostics().snapshot();
         let log_path = self.paths.broomie_log_file();
         let persisted = tokio::task::spawn_blocking(move || {
             if !log_path.exists() {
@@ -533,22 +534,9 @@ impl RealCoreBackend {
         .await
         .map_err(|e| BroomieError::Other(format!("diagnostic list join error: {e}")))?;
 
-        let mut seen: HashSet<(DiagnosticLevel, String, String)> = entries
-            .iter()
-            .map(|e| (e.level, e.source.clone(), e.message.clone()))
-            .collect();
+        let merged = merge_diagnostic_entries(entries, persisted, effective_limit);
 
-        for entry in persisted {
-            let key = (entry.level, entry.source.clone(), entry.message.clone());
-            if seen.insert(key) {
-                entries.push(entry);
-            }
-        }
-
-        entries.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
-        entries.truncate(effective_limit);
-
-        Self::emit(&events, CoreEvent::DiagnosticLogsReady(entries)).await;
+        Self::emit(&events, CoreEvent::DiagnosticLogsReady(merged)).await;
         Ok(())
     }
 
@@ -623,6 +611,108 @@ impl RealCoreBackend {
         Self::emit(&events, CoreEvent::PredictiveSmartReady { reports, trends }).await;
         Ok(())
     }
+
+    pub(super) async fn cmd_sample_process_bandwidth(
+        &self,
+        enable_packet_probe: Option<bool>,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let cfg = self.read_config();
+        let packet_probe = enable_packet_probe.unwrap_or(cfg.enable_packet_bandwidth_probe);
+        let sampler = self.bandwidth_sampler.clone();
+        let inspector = self.inspector.clone();
+        let snapshot = tokio::task::spawn_blocking(
+            move || -> Result<ProcessBandwidthSnapshot, BroomieError> {
+                let mut guard = sampler.lock().map_err(|_| {
+                    BroomieError::Other("bandwidth sampler mutex poisoned".to_string())
+                })?;
+                Ok(guard.sample(inspector.as_ref(), packet_probe))
+            },
+        )
+        .await
+        .map_err(|e| BroomieError::Other(format!("sample process bandwidth join error: {e}")))??;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(
+            &events,
+            CoreEvent::ProcessBandwidthReady(Box::new(snapshot)),
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_sample_deep_sensors(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let inspector = self.inspector.clone();
+        let snapshot: DeepSensorsSnapshot =
+            tokio::task::spawn_blocking(move || sample_deep_sensors(inspector.as_ref()))
+                .await
+                .map_err(|e| BroomieError::Other(format!("sample deep sensors join error: {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::DeepSensorsReady(Box::new(snapshot))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_profile_boot_time(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let report: BootProfileReport = tokio::task::spawn_blocking(profile_boot_time)
+            .await
+            .map_err(|e| BroomieError::Other(format!("profile boot time join error: {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::BootProfileReady(Box::new(report))).await;
+        Ok(())
+    }
+}
+
+pub(crate) fn merge_diagnostic_entries(
+    mut live: Vec<DiagnosticEntry>,
+    persisted: Vec<DiagnosticEntry>,
+    limit: usize,
+) -> Vec<DiagnosticEntry> {
+    let mut seen: HashSet<(DiagnosticLevel, String, String)> = live
+        .iter()
+        .map(|e| (e.level, e.source.clone(), e.message.clone()))
+        .collect();
+
+    let live_count = live.len();
+    for entry in persisted {
+        let is_live_prefix_dup = live[..live_count].iter().any(|mem| {
+            mem.level == entry.level
+                && mem.source == entry.source
+                && (entry.timestamp - mem.timestamp).num_milliseconds().abs() <= 2_000
+                && !mem.message.is_empty()
+                && entry.message.starts_with(&mem.message)
+        });
+        let key = (entry.level, entry.source.clone(), entry.message.clone());
+        if !is_live_prefix_dup && seen.insert(key) {
+            live.push(entry);
+        }
+    }
+
+    live.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
+    live.truncate(limit);
+    live
 }
 
 pub(crate) fn evaluate_and_persist_smart_reports(

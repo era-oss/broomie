@@ -194,6 +194,51 @@ fn query_windows_registry_string(
 }
 
 #[cfg(target_os = "windows")]
+fn query_windows_registry_dword(
+    app_key: windows_sys::Win32::System::Registry::HKEY,
+    val_name: &str,
+) -> Option<u32> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{REG_DWORD, RegQueryValueExW};
+
+    let wide_val: Vec<u16> = val_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut val_type: u32 = 0;
+    let mut value: u32 = 0;
+    let mut byte_len = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `app_key` is an open registry key handle, `wide_val` is NUL-terminated UTF-16,
+    // and `value` has `byte_len == 4` writable bytes.
+    let rc = unsafe {
+        RegQueryValueExW(
+            app_key,
+            wide_val.as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            (&raw mut value).cast::<u8>(),
+            &mut byte_len,
+        )
+    };
+    if rc == ERROR_SUCCESS && val_type == REG_DWORD && byte_len == 4 {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn parse_windows_install_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() != 8 {
+        return None;
+    }
+    let naive_date = chrono::NaiveDate::parse_from_str(&digits, "%Y%m%d").ok()?;
+    let naive_dt = naive_date.and_hms_opt(0, 0, 0)?;
+    Some(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
+        naive_dt,
+        chrono::Utc,
+    ))
+}
+
+#[cfg(target_os = "windows")]
 fn read_windows_uninstall_hive(
     root: windows_sys::Win32::System::Registry::HKEY,
     subkey: &str,
@@ -251,12 +296,18 @@ fn read_windows_uninstall_hive(
             let version = query_windows_registry_string(app_key, "DisplayVersion");
             let install_path =
                 query_windows_registry_string(app_key, "InstallLocation").map(PathBuf::from);
+            let estimated_size_bytes = query_windows_registry_dword(app_key, "EstimatedSize")
+                .filter(|&kb| kb > 0)
+                .map(|kb| u64::from(kb).saturating_mul(1024));
+            let installed_at = query_windows_registry_string(app_key, "InstallDate")
+                .and_then(|raw| parse_windows_install_date(&raw));
             out.push(InstalledApp {
                 name: display_name,
                 identifier: key_name,
                 version,
                 install_path,
-                estimated_size_bytes: None,
+                estimated_size_bytes,
+                installed_at,
                 source: AppSource::WindowsUninstall,
             });
         }

@@ -3,13 +3,14 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use broomie_core::analyzer::{
-    AppPermissionEntry, AppRemnant, BadExtensionEntry, BrokenFileEntry, BrokenFilesReport,
-    BrowserExtensionInfo, ConfigReference, DedupeAction, DiskSnapshotDiff, DiskTreeNode,
-    DuplicateGroup, DuplicateReport, HiddenSpaceInsight, HygieneScanReport, InstalledApp,
-    LargeFileEntry, MediaDuplicateGroup, MediaDuplicateReport, MediaItem, MediaKind, NestedBarRow,
-    OrphanedAppEntry, OutdatedReport, PersistenceAuditReport, PersistenceEntry,
-    PrivacyPermissionsReport, SecretHygieneFinding, SecretHygieneReport, StartupEntry,
-    ZeroLossDedupeReport, build_nested_bar_rows,
+    AppPermissionEntry, AppRemnant, BadExtensionEntry, BasketItem, BrokenFileEntry,
+    BrokenFilesReport, BrowserExtensionInfo, CollectorBasket, ConfigReference, DedupeAction,
+    DiskColorMode, DiskSnapshotDiff, DiskTreeNode, DuplicateGroup, DuplicateReport,
+    HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry, MachineBundle,
+    MachineBundleDiff, MediaDuplicateGroup, MediaDuplicateReport, MediaItem, MediaKind,
+    NestedBarRow, OrphanedAppEntry, OutdatedReport, PersistenceAuditReport, PersistenceEntry,
+    PrivacyPermissionsReport, SecretHygieneFinding, SecretHygieneReport, StartupEntry, UpgradePlan,
+    UpgradePlanItem, VolumeSpaceBreakdown, ZeroLossDedupeReport, build_nested_bar_rows,
 };
 use broomie_core::cleaners::dev::docker::{
     DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
@@ -20,18 +21,19 @@ use broomie_core::cleaners::{
     CleanerCategory, CloudStorageSummary, DomainStorageEntry, GitHygieneReport, RiskLevel,
 };
 use broomie_core::monitor::{
-    AgentNode, AgentTreeSnapshot, HardwareHealthSnapshot, JunkReport, ProcessSocketSummary,
-    ReapAction, ReapReport, ResourceSnapshot, SentinelStatus, SmartPredictiveReport,
-    SmartTrendDelta, SystemHealthScore, TimerStatus, TopProcessEntry,
-    compute_health_score_with_hardware,
+    AgentNode, AgentTreeSnapshot, BootProfileReport, DeepSensorsSnapshot, HardwareHealthSnapshot,
+    JunkReport, ProcessBandwidthEntry, ProcessBandwidthSnapshot, ProcessSocketSummary, ReapAction,
+    ReapReport, ResourceSnapshot, SentinelStatus, SmartPredictiveReport, SmartTrendDelta,
+    SystemHealthScore, TimerStatus, TopProcessEntry, compute_health_score_with_hardware,
 };
 use broomie_core::platform::{
     ElevationPlan, ElevationTool, PlatformProfile, StandardPaths, TrustStatus,
     VolumeSanitizationProfile,
 };
 use broomie_core::recovery::{
-    AuditUndoSession, DestinationCheck, DiskImageProgress, DiskImageSummary, DriveEntry,
-    DriveInspection, PreviewPayload, RecoveryCandidate, RecoveryExportSummary,
+    AuditUndoSession, DdrescueOptions, DdrescueProgress, DdrescueSummary, DestinationCheck,
+    DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection, LostPartitionCandidate,
+    LostPartitionReport, PreviewPayload, RecoveryCandidate, RecoveryExportSummary,
     RecoveryScanProgress, RecoveryScanSummary, ScanMode, SnapshotEntry, SnapshotInfo, TrashItem,
     VirtualTreeNode,
 };
@@ -43,7 +45,7 @@ use broomie_core::{
     CoreCommand, DeletionMode, DevInfraInventory, DiagnosticCounts, DiagnosticEntry,
     DiagnosticLevel, IconSet, Language, OptimizationRecommendation, OptimizationReport,
     RecoverySessionSummary, ScanSummary, SmartCareApplyResult, SmartCareReport, ThemeKind,
-    UpdateApplyResult, UpdateCheckResult, VirusTotalHashVerdict,
+    UniversalUpgradeApplyResult, UpdateApplyResult, UpdateCheckResult, VirusTotalHashVerdict,
 };
 use chrono::Utc;
 use ratatui::layout::Rect;
@@ -169,6 +171,26 @@ pub enum ProcessSort {
     Pid,
 }
 
+/// Sort field for Tools -> Apps (`o` cycles, `O` toggles ascending/descending).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppSortBy {
+    #[default]
+    Name,
+    Size,
+    InstallDate,
+    Source,
+}
+
+/// Active subview within Tab `[5] Monitor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MonitorSubView {
+    #[default]
+    Overview,
+    Bandwidth,
+    Sensors,
+    Boot,
+}
+
 /// Severity level for the transient status banner in the Mini-HUD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusLevel {
@@ -266,6 +288,16 @@ pub enum ConfirmAction {
     },
     ScrubFileMetadata {
         paths: Vec<PathBuf>,
+    },
+    CleanCollectorBasket {
+        items: Vec<BasketItem>,
+    },
+    ApplyUniversalUpgrade,
+    CreateDdrescueImage {
+        source_path: PathBuf,
+        image_path: PathBuf,
+        mapfile_path: PathBuf,
+        options: DdrescueOptions,
     },
 }
 
@@ -424,6 +456,25 @@ impl PartialEq for ConfirmAction {
             (Self::ScrubFileMetadata { paths: pa }, Self::ScrubFileMetadata { paths: pb }) => {
                 pa == pb
             }
+            (
+                Self::CleanCollectorBasket { items: ia },
+                Self::CleanCollectorBasket { items: ib },
+            ) => ia == ib,
+            (Self::ApplyUniversalUpgrade, Self::ApplyUniversalUpgrade) => true,
+            (
+                Self::CreateDdrescueImage {
+                    source_path: sa,
+                    image_path: ia,
+                    mapfile_path: ma,
+                    options: oa,
+                },
+                Self::CreateDdrescueImage {
+                    source_path: sb,
+                    image_path: ib,
+                    mapfile_path: mb,
+                    options: ob,
+                },
+            ) => sa == sb && ia == ib && ma == mb && oa == ob,
             _ => false,
         }
     }
@@ -954,6 +1005,97 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             hint: "x",
             action: Action::ScrubFileMetadata,
         },
+        // v0.5.0 actions
+        PaletteCommand {
+            id: "disk.space_breakdown",
+            label: tr(lang, "space_lens.breakdown_title"),
+            hint: "v",
+            action: Action::InspectVolumeSpaceBreakdown,
+        },
+        PaletteCommand {
+            id: "disk.color_mode",
+            label: tr(lang, "space_lens.color_by_type"),
+            hint: "c",
+            action: Action::CycleDiskColorMode,
+        },
+        PaletteCommand {
+            id: "disk.basket_add",
+            label: tr(lang, "space_lens.basket_add"),
+            hint: "a",
+            action: Action::BasketAddFocused,
+        },
+        PaletteCommand {
+            id: "disk.basket_execute",
+            label: tr(lang, "space_lens.basket_execute"),
+            hint: "B",
+            action: Action::BasketConfirmClean,
+        },
+        PaletteCommand {
+            id: "disk.basket_clear",
+            label: tr(lang, "space_lens.basket_clear"),
+            hint: "X",
+            action: Action::BasketClear,
+        },
+        PaletteCommand {
+            id: "tools.upgrades",
+            label: tr(lang, "upgrade.title"),
+            hint: "",
+            action: Action::OpenUpgradesSubView,
+        },
+        PaletteCommand {
+            id: "tools.upgrade_preview",
+            label: tr(lang, "upgrade.preview_plan"),
+            hint: "r",
+            action: Action::PlanUniversalUpgrade,
+        },
+        PaletteCommand {
+            id: "tools.upgrade_apply",
+            label: tr(lang, "upgrade.apply_ready"),
+            hint: "Enter",
+            action: Action::ApplyUniversalUpgrade,
+        },
+        PaletteCommand {
+            id: "tools.bundle_export",
+            label: tr(lang, "upgrade.bundle_export"),
+            hint: "e",
+            action: Action::ExportMachineBundle,
+        },
+        PaletteCommand {
+            id: "recovery.ddrescue",
+            label: tr(lang, "recovery.ddrescue.title"),
+            hint: "D",
+            action: Action::RecoveryCreateDdrescueImage,
+        },
+        PaletteCommand {
+            id: "recovery.partitions_search",
+            label: tr(lang, "recovery.partitions.search"),
+            hint: "P",
+            action: Action::RecoverySearchLostPartitions,
+        },
+        PaletteCommand {
+            id: "recovery.partitions_scan",
+            label: tr(lang, "recovery.partitions.virtual_scan"),
+            hint: "v",
+            action: Action::RecoveryScanSelectedPartition,
+        },
+        PaletteCommand {
+            id: "monitor.bandwidth",
+            label: tr(lang, "telemetry.bandwidth.title"),
+            hint: "",
+            action: Action::SelectMonitorSubView(MonitorSubView::Bandwidth),
+        },
+        PaletteCommand {
+            id: "monitor.sensors",
+            label: tr(lang, "telemetry.sensors.title"),
+            hint: "",
+            action: Action::SelectMonitorSubView(MonitorSubView::Sensors),
+        },
+        PaletteCommand {
+            id: "monitor.boot",
+            label: tr(lang, "telemetry.boot.title"),
+            hint: "",
+            action: Action::SelectMonitorSubView(MonitorSubView::Boot),
+        },
     ]
 }
 
@@ -1030,6 +1172,7 @@ pub enum ToolsSubView {
     Secrets,
     Privacy,
     Settings,
+    Upgrades,
 }
 
 /// Active subview within Tab `[R] Recovery`.
@@ -1039,6 +1182,7 @@ pub enum RecoverySubView {
     Snapshots,
     DeepScan,
     SessionsImaging,
+    Partitions,
 }
 
 /// Side-effect returned by [`AppState::apply_action`] for the runtime loop to execute.
@@ -1122,6 +1266,13 @@ pub(super) enum BusyOp {
     SecretHygiene,
     FixSshPermissions,
     PrivacyPermissions,
+    VolumeSpaceBreakdown,
+    UniversalUpgradePlan,
+    UniversalUpgradeApply,
+    MachineBundleExport,
+    MachineBundleDiff,
+    RecoveryDdrescue,
+    RecoveryLostPartitions,
 }
 
 /// Summary of the most recent SSH key permission fix operation.
@@ -1173,6 +1324,12 @@ pub struct AppState {
     pub predictive_smart_reports: Vec<SmartPredictiveReport>,
     pub predictive_smart_trends: Vec<SmartTrendDelta>,
     pub process_network: Vec<ProcessSocketSummary>,
+    pub monitor_subview: MonitorSubView,
+    pub process_bandwidth: Option<ProcessBandwidthSnapshot>,
+    pub deep_sensors: Option<DeepSensorsSnapshot>,
+    pub boot_profile: Option<BootProfileReport>,
+    pub bandwidth_selected: usize,
+    pub monitor_bandwidth_table_state: TableState,
     pub cpu_history: Vec<u64>,
     pub net_rx_history: Vec<u64>,
     pub net_tx_history: Vec<u64>,
@@ -1233,6 +1390,9 @@ pub struct AppState {
     pub disk_selected: usize,
     pub disk_subview: DiskSubView,
     pub disk_bar_mode: bool,
+    pub disk_color_mode: DiskColorMode,
+    pub volume_space_breakdown: Option<VolumeSpaceBreakdown>,
+    pub collector_basket: CollectorBasket,
     pub large_files: Vec<LargeFileEntry>,
     pub large_threshold_idx: usize,
     pub selected_large_paths: HashSet<PathBuf>,
@@ -1261,9 +1421,16 @@ pub struct AppState {
     pub radar_selected: usize,
 
     pub installed_apps: Vec<InstalledApp>,
+    pub apps_sort_by: AppSortBy,
+    pub apps_sort_desc: bool,
     pub app_remnants: Vec<AppRemnant>,
     pub orphaned_app_data: Vec<OrphanedAppEntry>,
     pub outdated_report: Option<OutdatedReport>,
+    pub universal_upgrade_plan: Option<UpgradePlan>,
+    pub universal_upgrade_result: Option<UniversalUpgradeApplyResult>,
+    pub machine_bundle: Option<MachineBundle>,
+    pub machine_bundle_saved_path: Option<PathBuf>,
+    pub machine_bundle_diff: Option<MachineBundleDiff>,
     pub sentinel_status: Option<SentinelStatus>,
     pub sentinel_events: Vec<SentinelEventRecord>,
     pub auto_start_status: Option<AutoStartStatus>,
@@ -1317,6 +1484,7 @@ pub struct AppState {
     pub tools_secrets_table_state: TableState,
     pub tools_privacy_table_state: TableState,
     pub tools_settings_list_state: ListState,
+    pub tools_upgrades_table_state: TableState,
     pub logs_table_state: TableState,
     pub palette_list_state: ListState,
 
@@ -1358,6 +1526,11 @@ pub struct AppState {
     pub recovery_session_selected: usize,
     pub recovery_image_progress: Option<DiskImageProgress>,
     pub recovery_image_summary: Option<DiskImageSummary>,
+    pub ddrescue_progress: Option<DdrescueProgress>,
+    pub ddrescue_summary: Option<DdrescueSummary>,
+    pub lost_partitions: Option<LostPartitionReport>,
+    pub lost_partition_selected: usize,
+    pub recovery_partitions_table_state: TableState,
     pub recovery_source_hex: Option<(PathBuf, u64, Vec<u8>)>,
     pub recovery_table_state: TableState,
     pub recovery_list_state: ListState,
@@ -1422,6 +1595,12 @@ impl AppState {
             predictive_smart_reports: Vec::new(),
             predictive_smart_trends: Vec::new(),
             process_network: Vec::new(),
+            monitor_subview: MonitorSubView::Overview,
+            process_bandwidth: None,
+            deep_sensors: None,
+            boot_profile: None,
+            bandwidth_selected: 0,
+            monitor_bandwidth_table_state: TableState::default(),
             cpu_history: Vec::new(),
             net_rx_history: Vec::new(),
             net_tx_history: Vec::new(),
@@ -1479,6 +1658,9 @@ impl AppState {
             disk_selected: 0,
             disk_subview: DiskSubView::Tree,
             disk_bar_mode: false,
+            disk_color_mode: DiskColorMode::ByType,
+            volume_space_breakdown: None,
+            collector_basket: CollectorBasket::new(),
             large_files: Vec::new(),
             large_threshold_idx: 0,
             selected_large_paths: HashSet::new(),
@@ -1505,9 +1687,16 @@ impl AppState {
             radar_subview: RadarSubView::Writers,
             radar_selected: 0,
             installed_apps: Vec::new(),
+            apps_sort_by: AppSortBy::Name,
+            apps_sort_desc: false,
             app_remnants: Vec::new(),
             orphaned_app_data: Vec::new(),
             outdated_report: None,
+            universal_upgrade_plan: None,
+            universal_upgrade_result: None,
+            machine_bundle: None,
+            machine_bundle_saved_path: None,
+            machine_bundle_diff: None,
             sentinel_status: None,
             sentinel_events: Vec::new(),
             auto_start_status: None,
@@ -1558,6 +1747,7 @@ impl AppState {
             tools_secrets_table_state: TableState::default(),
             tools_privacy_table_state: TableState::default(),
             tools_settings_list_state: ListState::default(),
+            tools_upgrades_table_state: TableState::default(),
             logs_table_state: TableState::default(),
             palette_list_state: ListState::default(),
             recovery_subview: RecoverySubView::TrashUndo,
@@ -1598,6 +1788,11 @@ impl AppState {
             recovery_session_selected: 0,
             recovery_image_progress: None,
             recovery_image_summary: None,
+            ddrescue_progress: None,
+            ddrescue_summary: None,
+            lost_partitions: None,
+            lost_partition_selected: 0,
+            recovery_partitions_table_state: TableState::default(),
             recovery_source_hex: None,
             recovery_table_state: TableState::default(),
             recovery_list_state: ListState::default(),
@@ -1633,10 +1828,14 @@ impl AppState {
             | TabId::Logs
             | TabId::Update
             | TabId::Recovery => true,
-            TabId::Monitor => self.last_layout_tier == LayoutTier::Compact,
+            TabId::Monitor => {
+                self.last_layout_tier == LayoutTier::Compact
+                    || self.monitor_subview != MonitorSubView::Overview
+            }
             TabId::Tools => matches!(
                 self.tools_subview,
                 ToolsSubView::Apps
+                    | ToolsSubView::Upgrades
                     | ToolsSubView::Optimize
                     | ToolsSubView::Persistence
                     | ToolsSubView::Secrets
@@ -2127,6 +2326,38 @@ impl AppState {
                 source: "core".to_string(),
                 message: msg.clone(),
                 detail: None,
+            },
+            true,
+        );
+        self.set_banner_only(StatusLevel::Error, msg);
+    }
+
+    /// Records a core error enriched with originating subsystem module, feature, tab, task, and backend mode.
+    pub fn record_structured_core_error(
+        &mut self,
+        module: &str,
+        feature: &str,
+        task: &str,
+        msg: String,
+    ) {
+        let backend_label = match &self.runtime_info.mode {
+            BackendMode::Standalone => "Standalone".to_string(),
+            BackendMode::Daemon {
+                pid, socket_path, ..
+            } => format!("Daemon(pid={pid}, socket={socket_path})"),
+        };
+        let detail = format!(
+            "module={module}\nfeature={feature}\ntab={:?}\ntask={task}\nbackend={backend_label}",
+            self.active_tab
+        );
+        self.push_diagnostic(
+            DiagnosticEntry {
+                id: 0,
+                timestamp: Utc::now(),
+                level: DiagnosticLevel::Error,
+                source: module.to_string(),
+                message: msg.clone(),
+                detail: Some(detail),
             },
             true,
         );
@@ -2665,12 +2896,126 @@ impl AppState {
 
     pub fn filtered_installed_apps(&self) -> Vec<&InstalledApp> {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
-        self.installed_apps
+        let mut apps: Vec<&InstalledApp> = self
+            .installed_apps
             .iter()
             .filter(|a| {
                 needle.is_empty()
                     || a.name.to_ascii_lowercase().contains(&needle)
                     || a.identifier.to_ascii_lowercase().contains(&needle)
+            })
+            .collect();
+        let desc = self.apps_sort_desc;
+        apps.sort_by(|a, b| {
+            let ord = match self.apps_sort_by {
+                AppSortBy::Name => {
+                    let c = a
+                        .name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase());
+                    if desc { c.reverse() } else { c }
+                }
+                AppSortBy::Size => match (a.estimated_size_bytes, b.estimated_size_bytes) {
+                    (Some(sa), Some(sb)) => {
+                        if desc {
+                            sb.cmp(&sa)
+                        } else {
+                            sa.cmp(&sb)
+                        }
+                    }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                },
+                AppSortBy::InstallDate => match (a.installed_at, b.installed_at) {
+                    (Some(da), Some(db)) => {
+                        if desc {
+                            db.cmp(&da)
+                        } else {
+                            da.cmp(&db)
+                        }
+                    }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                },
+                AppSortBy::Source => {
+                    let sa = crate::components::widgets::format_app_source_label(a.source);
+                    let sb = crate::components::widgets::format_app_source_label(b.source);
+                    let c = sa.cmp(sb);
+                    if desc { c.reverse() } else { c }
+                }
+            };
+            ord.then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.identifier.cmp(&b.identifier))
+        });
+        apps
+    }
+
+    /// Returns universal upgrade plan items matching the active inline search query.
+    pub fn filtered_upgrade_items(&self) -> Vec<&UpgradePlanItem> {
+        let Some(plan) = &self.universal_upgrade_plan else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        plan.items
+            .iter()
+            .filter(|item| {
+                needle.is_empty()
+                    || item
+                        .candidate
+                        .manager
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                    || item.candidate.name.to_ascii_lowercase().contains(&needle)
+                    || item
+                        .candidate
+                        .update_command
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .collect()
+    }
+
+    /// Returns live process bandwidth rows matching the active inline search query.
+    pub fn filtered_bandwidth_processes(&self) -> Vec<&ProcessBandwidthEntry> {
+        let Some(snap) = &self.process_bandwidth else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        snap.processes
+            .iter()
+            .filter(|p| {
+                needle.is_empty()
+                    || p.process_name.to_ascii_lowercase().contains(&needle)
+                    || p.pid.to_string().contains(&needle)
+                    || p.top_hosts
+                        .iter()
+                        .any(|h| h.remote_host.to_ascii_lowercase().contains(&needle))
+            })
+            .collect()
+    }
+
+    /// Returns discovered lost partition candidates matching the active inline search query.
+    pub fn filtered_lost_partitions(&self) -> Vec<&LostPartitionCandidate> {
+        let Some(report) = &self.lost_partitions else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        report
+            .partitions
+            .iter()
+            .filter(|p| {
+                needle.is_empty()
+                    || p.filesystem.to_ascii_lowercase().contains(&needle)
+                    || p.label
+                        .as_deref()
+                        .is_some_and(|l| l.to_ascii_lowercase().contains(&needle))
+                    || p.index.to_string().contains(&needle)
             })
             .collect()
     }
@@ -2911,6 +3256,8 @@ impl AppState {
         }
         let monitor_len = self.filtered_top_processes().len();
         self.monitor_selected = clamp_index(self.monitor_selected, monitor_len);
+        let bw_len = self.filtered_bandwidth_processes().len();
+        self.bandwidth_selected = clamp_index(self.bandwidth_selected, bw_len);
         let agents_len = self.flattened_agents().len();
         self.agent_selected = clamp_index(self.agent_selected, agents_len);
         let disk_len = match self.disk_subview {
@@ -2942,6 +3289,7 @@ impl AppState {
             clamp_index(self.disk_snapshot_selected, self.disk_snapshots.len());
         let tools_len = match self.tools_subview {
             ToolsSubView::Apps => self.filtered_installed_apps().len(),
+            ToolsSubView::Upgrades => self.filtered_upgrade_items().len(),
             ToolsSubView::Startup => self.filtered_startup_entries().len(),
             ToolsSubView::Optimize => self.filtered_optimizations().len(),
             ToolsSubView::Persistence => self.filtered_persistence_entries().len(),
@@ -2989,6 +3337,8 @@ impl AppState {
         self.recovery_candidate_selected = clamp_index(self.recovery_candidate_selected, cand_len);
         self.recovery_session_selected =
             clamp_index(self.recovery_session_selected, self.recovery_sessions.len());
+        let part_len = self.filtered_lost_partitions().len();
+        self.lost_partition_selected = clamp_index(self.lost_partition_selected, part_len);
     }
 
     pub fn filtered_recovery_trash_items(&self) -> Vec<&TrashItem> {

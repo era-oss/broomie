@@ -602,6 +602,9 @@ impl GuiState {
                 .retain(|path| !pruned_paths.contains(path));
             self.selected_broken_paths
                 .retain(|path| !pruned_paths.contains(path));
+            for p in &pruned_paths {
+                self.collector_basket.remove(p);
+            }
             if let Some(report) = &mut self.media_duplicates {
                 for group in &mut report.groups {
                     group

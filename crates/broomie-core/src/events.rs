@@ -3,22 +3,24 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use broomie_analyzer::{
-    AppRemnant, BrokenFilesReport, BrowserExtensionInfo, ConfigReference, DedupeAction,
+    AppRemnant, BasketItem, BrokenFilesReport, BrowserExtensionInfo, ConfigReference, DedupeAction,
     DiskSnapshotDiff, DiskTreeNode, DuplicateReport, HiddenSpaceInsight, HygieneScanReport,
-    InstalledApp, LargeFileEntry, LargeOldFilter, MediaDuplicateReport, OrphanedAppEntry,
-    OutdatedReport, StartupEntry, ZeroLossDedupeReport,
+    InstalledApp, LargeFileEntry, LargeOldFilter, MachineBundle, MachineBundleDiff,
+    MediaDuplicateReport, OrphanedAppEntry, OutdatedReport, StartupEntry, UpgradePlan,
+    UpgradePolicy, VolumeSpaceBreakdown, ZeroLossDedupeReport,
 };
 use broomie_cleaners::{CleanItem, CloudStorageSummary, DomainStorageEntry, ScanFilter};
 use broomie_monitor::{
-    AgentTreeSnapshot, HardwareHealthSnapshot, JunkReport, ProcessSocketSummary, ReapAction,
-    ReapReport, ResourceSnapshot, SentinelStatus, SmartPredictiveReport, SmartTrendDelta,
-    TimerStatus,
+    AgentTreeSnapshot, BootProfileReport, DeepSensorsSnapshot, HardwareHealthSnapshot, JunkReport,
+    ProcessBandwidthSnapshot, ProcessSocketSummary, ReapAction, ReapReport, ResourceSnapshot,
+    SentinelStatus, SmartPredictiveReport, SmartTrendDelta, TimerStatus,
 };
 use broomie_platform::{ElevationCredential, PlatformProfile, StandardPaths};
 use broomie_recovery::{
-    AuditUndoSession, ConflictPolicy, DestinationCheck, DiskImageProgress, DiskImageSummary,
-    DriveEntry, DriveInspection, Extent, MediaCategory, PreviewPayload, RecoveryCandidate,
-    RecoveryExportSummary, RecoveryScanProgress, RecoveryScanSummary, ScanMode, SnapshotEntry,
+    AuditUndoSession, ConflictPolicy, DdrescueOptions, DdrescueProgress, DdrescueSummary,
+    DestinationCheck, DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection, Extent,
+    LostPartitionReport, MediaCategory, PreviewPayload, RecoveryCandidate, RecoveryExportSummary,
+    RecoveryScanConfig, RecoveryScanProgress, RecoveryScanSummary, ScanMode, SnapshotEntry,
     SnapshotInfo, TrashItem, VirtualTreeNode,
 };
 use broomie_storage::{AuditRecord, DiskSnapshotSummary, SentinelEventRecord};
@@ -37,6 +39,7 @@ use crate::slim::{SlimCandidate, SlimExecutionOutcome};
 use crate::smart_care::{SmartCareApplyResult, SmartCareReport};
 use crate::touchid::TouchIdStatus;
 use crate::update::{UpdateApplyResult, UpdateCheckResult, UpdatePackage};
+use crate::upgrade::UniversalUpgradeApplyResult;
 
 /// Summary emitted after a cleaner scan completes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -427,6 +430,430 @@ pub enum CoreCommand {
     ProbeVolumeSanitization {
         path: PathBuf,
     },
+    // v0.5.0 commands
+    InspectVolumeSpaceBreakdown {
+        root: PathBuf,
+        scanned_bytes: u64,
+        cloud_apparent_bytes: u64,
+    },
+    CleanCollectorBasket {
+        items: Vec<BasketItem>,
+        mode: DeletionMode,
+    },
+    PlanUniversalUpgrade {
+        policy_override: Option<UpgradePolicy>,
+    },
+    ApplyUniversalUpgrade {
+        plan: Box<UpgradePlan>,
+        dry_run: bool,
+    },
+    ExportMachineBundle {
+        out_path: Option<PathBuf>,
+    },
+    DiffMachineBundles {
+        baseline_path: PathBuf,
+    },
+    CreateDdrescueImage {
+        source_path: PathBuf,
+        image_path: PathBuf,
+        mapfile_path: PathBuf,
+        options: DdrescueOptions,
+    },
+    SearchLostPartitions {
+        source_path: PathBuf,
+    },
+    ScanLostPartition {
+        source_path: PathBuf,
+        partition_offset: u64,
+        partition_length: u64,
+        config: Box<RecoveryScanConfig>,
+    },
+    SampleProcessBandwidth {
+        enable_packet_probe: Option<bool>,
+    },
+    SampleDeepSensors,
+    ProfileBootTime,
+}
+
+impl CoreCommand {
+    /// Returns `(module, feature_action)` describing which subsystem and user feature
+    /// initiated this command, used to enrich error logs and Markdown diagnostic reports.
+    pub fn feature_context(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::DetectPlatform => ("broomie_platform::detect", "Platform -> DetectPlatform"),
+            Self::ScanCleaners { .. } => {
+                ("broomie_cleaners", "Cleaner / Dev Caches -> ScanCleaners")
+            }
+            Self::CleanItems { .. } => ("broomie_core::safety", "Cleaner -> CleanItems"),
+            Self::CleanItemsElevated { .. } => {
+                ("broomie_core::safety", "Cleaner -> CleanItemsElevated")
+            }
+            Self::RecordElevatedAudit { .. } => {
+                ("broomie_storage::audit", "Audit -> RecordElevatedAudit")
+            }
+            Self::SampleResources => ("broomie_monitor::resources", "Monitor -> SampleResources"),
+            Self::ScanAgents => ("broomie_monitor::agents", "Coding Agents -> ScanAgents"),
+            Self::ReapAgents { .. } => ("broomie_monitor::agents", "Coding Agents -> ReapAgents"),
+            Self::ScanDisk { .. } => (
+                "broomie_analyzer::disk_tree",
+                "Disk / Space Lens -> ScanDisk",
+            ),
+            Self::ListHiddenSpaceInsights => (
+                "broomie_analyzer::disk_tree",
+                "Disk / Space Lens -> ListHiddenSpaceInsights",
+            ),
+            Self::FindLargeOld { .. } => ("broomie_analyzer::disk_tree", "Disk -> FindLargeOld"),
+            Self::FindDuplicates { .. } => {
+                ("broomie_analyzer::duplicates", "Disk -> FindDuplicates")
+            }
+            Self::FindMediaDuplicates { .. } => (
+                "broomie_analyzer::media_dedupe",
+                "Disk -> FindMediaDuplicates",
+            ),
+            Self::ScanBrokenFiles { .. } => {
+                ("broomie_analyzer::hygiene_deep", "Disk -> ScanBrokenFiles")
+            }
+            Self::ListSentinelEvents { .. } => (
+                "broomie_storage::sentinel",
+                "Sentinel -> ListSentinelEvents",
+            ),
+            Self::SentinelStatus => ("broomie_monitor::sentinel", "Sentinel -> SentinelStatus"),
+            Self::InstallSentinelService => (
+                "broomie_monitor::sentinel",
+                "Sentinel -> InstallSentinelService",
+            ),
+            Self::UninstallSentinelService => (
+                "broomie_monitor::sentinel",
+                "Sentinel -> UninstallSentinelService",
+            ),
+            Self::TakeJunkSnapshot => (
+                "broomie_monitor::junk_radar",
+                "Junk Radar -> TakeJunkSnapshot",
+            ),
+            Self::GenerateJunkReport { .. } => (
+                "broomie_monitor::junk_radar",
+                "Junk Radar -> GenerateJunkReport",
+            ),
+            Self::InstallRadarTimer { .. } => (
+                "broomie_monitor::junk_radar",
+                "Junk Radar -> InstallRadarTimer",
+            ),
+            Self::UninstallRadarTimer => (
+                "broomie_monitor::junk_radar",
+                "Junk Radar -> UninstallRadarTimer",
+            ),
+            Self::ListAuditLogs { .. } => ("broomie_storage::audit", "Logs -> ListAuditLogs"),
+            Self::ListDiagnosticLogs { .. } => (
+                "broomie_core::diagnostics",
+                "Error Logs -> ListDiagnosticLogs",
+            ),
+            Self::ListStartup => ("broomie_analyzer::startup", "Apps & Startup -> ListStartup"),
+            Self::SetStartupEnabled { .. } => (
+                "broomie_analyzer::startup",
+                "Apps & Startup -> SetStartupEnabled",
+            ),
+            Self::GetAutoStartStatus => {
+                ("broomie_core::autostart", "Settings -> GetAutoStartStatus")
+            }
+            Self::SetAutoStart { .. } => ("broomie_core::autostart", "Settings -> SetAutoStart"),
+            Self::ListInstalledApps => (
+                "broomie_analyzer::uninstaller",
+                "Apps & Startup / Uninstaller -> ListInstalledApps",
+            ),
+            Self::FindAppRemnants { .. } => (
+                "broomie_analyzer::uninstaller",
+                "Apps & Startup / Uninstaller -> FindAppRemnants",
+            ),
+            Self::UninstallApp { .. } => (
+                "broomie_analyzer::uninstaller",
+                "Apps & Startup / Uninstaller -> UninstallApp",
+            ),
+            Self::ScanOrphanedAppData => (
+                "broomie_analyzer::uninstaller",
+                "Apps & Startup / Orphans -> ScanOrphanedAppData",
+            ),
+            Self::ScanOutdatedPackages => (
+                "broomie_analyzer::outdated",
+                "Apps & Startup / Outdated -> ScanOutdatedPackages",
+            ),
+            Self::SampleHardwareHealth => (
+                "broomie_monitor::hardware",
+                "Monitor -> SampleHardwareHealth",
+            ),
+            Self::SampleProcessNetwork { .. } => (
+                "broomie_monitor::network",
+                "Monitor -> SampleProcessNetwork",
+            ),
+            Self::ScanOptimizations => ("broomie_core::optimizer", "Optimize -> ScanOptimizations"),
+            Self::ApplyOptimization { .. } => {
+                ("broomie_core::optimizer", "Optimize -> ApplyOptimization")
+            }
+            Self::RunSmartCareScan => {
+                ("broomie_core::smart_care", "Smart Care -> RunSmartCareScan")
+            }
+            Self::ApplySmartCareSafe { .. } => (
+                "broomie_core::smart_care",
+                "Smart Care -> ApplySmartCareSafe",
+            ),
+            Self::RunHygieneProfile { .. } => {
+                ("broomie_core::hygiene", "Auto-Hygiene -> RunHygieneProfile")
+            }
+            Self::RadarTimerStatus => (
+                "broomie_monitor::junk_radar",
+                "Junk Radar -> RadarTimerStatus",
+            ),
+            Self::AcknowledgeSentinelEvent { .. } => (
+                "broomie_storage::sentinel",
+                "Sentinel -> AcknowledgeSentinelEvent",
+            ),
+            Self::HygieneTimerStatus { .. } => (
+                "broomie_core::hygiene",
+                "Auto-Hygiene -> HygieneTimerStatus",
+            ),
+            Self::InstallHygieneTimer { .. } => (
+                "broomie_core::hygiene",
+                "Auto-Hygiene -> InstallHygieneTimer",
+            ),
+            Self::UninstallHygieneTimer { .. } => (
+                "broomie_core::hygiene",
+                "Auto-Hygiene -> UninstallHygieneTimer",
+            ),
+            Self::ScanExternalVolume { .. } => (
+                "broomie_cleaners::system::external",
+                "Cleaner / External Volume -> ScanExternalVolume",
+            ),
+            Self::CheckUpdate { .. } => ("broomie_core::update", "Update -> CheckUpdate"),
+            Self::ApplyUpdate { .. } => ("broomie_core::update", "Update -> ApplyUpdate"),
+            Self::GetTouchIdStatus => ("broomie_core::touchid", "Utilities -> GetTouchIdStatus"),
+            Self::SetTouchId { .. } => ("broomie_core::touchid", "Utilities -> SetTouchId"),
+            Self::ScanUniversalApps { .. } => (
+                "broomie_core::slim",
+                "Utilities / App Slimmer -> ScanUniversalApps",
+            ),
+            Self::SlimUniversalApps { .. } => (
+                "broomie_core::slim",
+                "Utilities / App Slimmer -> SlimUniversalApps",
+            ),
+            Self::ScanTrashAndAuditUndo => (
+                "broomie_recovery::trash_undo",
+                "Recovery / Trash & Undo -> ScanTrashAndAuditUndo",
+            ),
+            Self::RestoreTrashItems { .. } => (
+                "broomie_recovery::trash_undo",
+                "Recovery / Trash & Undo -> RestoreTrashItems",
+            ),
+            Self::ListSnapshots => (
+                "broomie_recovery::snapshots",
+                "Recovery / Snapshots -> ListSnapshots",
+            ),
+            Self::BrowseSnapshotDir { .. } => (
+                "broomie_recovery::snapshots",
+                "Recovery / Snapshots -> BrowseSnapshotDir",
+            ),
+            Self::RestoreSnapshotItems { .. } => (
+                "broomie_recovery::snapshots",
+                "Recovery / Snapshots -> RestoreSnapshotItems",
+            ),
+            Self::ListRecoveryDrives => (
+                "broomie_recovery::drives",
+                "Recovery / Drives -> ListRecoveryDrives",
+            ),
+            Self::InspectRecoverySource { .. } => (
+                "broomie_recovery::drives",
+                "Recovery / Drives -> InspectRecoverySource",
+            ),
+            Self::ReadRecoverySourceHex { .. } => (
+                "broomie_recovery::drives",
+                "Recovery / Hex Viewer -> ReadRecoverySourceHex",
+            ),
+            Self::CheckRecoveryDestination { .. } => (
+                "broomie_recovery::drives",
+                "Recovery -> CheckRecoveryDestination",
+            ),
+            Self::StartRecoveryScan { .. } => (
+                "broomie_recovery::scan",
+                "Recovery / Deep Scan -> StartRecoveryScan",
+            ),
+            Self::CreateDiskImage { .. } => (
+                "broomie_recovery::io_engine",
+                "Recovery / Disk Imaging -> CreateDiskImage",
+            ),
+            Self::PreviewRecoveryCandidate { .. } => (
+                "broomie_recovery::preview",
+                "Recovery / Preview -> PreviewRecoveryCandidate",
+            ),
+            Self::ExportRecoveryCandidates { .. } => (
+                "broomie_recovery::carver",
+                "Recovery / Export -> ExportRecoveryCandidates",
+            ),
+            Self::ListRecoverySessions { .. } => (
+                "broomie_storage::recovery",
+                "Recovery / Sessions -> ListRecoverySessions",
+            ),
+            Self::LoadRecoverySession { .. } => (
+                "broomie_storage::recovery",
+                "Recovery / Sessions -> LoadRecoverySession",
+            ),
+            Self::DeleteRecoverySession { .. } => (
+                "broomie_storage::recovery",
+                "Recovery / Sessions -> DeleteRecoverySession",
+            ),
+            Self::SaveConfig(_) => ("broomie_core::config", "Settings -> SaveConfig"),
+            Self::ScanCloudStorage => (
+                "broomie_cleaners::cloud",
+                "Disk / Cloud Storage -> ScanCloudStorage",
+            ),
+            Self::DeduplicateGroupZeroLoss { .. } => (
+                "broomie_analyzer::reflink",
+                "Disk / Dedupe -> DeduplicateGroupZeroLoss",
+            ),
+            Self::SaveDiskSnapshot { .. } => (
+                "broomie_analyzer::disk_snapshot",
+                "Disk / Snapshots -> SaveDiskSnapshot",
+            ),
+            Self::ListDiskSnapshots { .. } => (
+                "broomie_storage::disk_snapshot",
+                "Disk / Snapshots -> ListDiskSnapshots",
+            ),
+            Self::DiffDiskSnapshots { .. } => (
+                "broomie_analyzer::disk_snapshot",
+                "Disk / Snapshots -> DiffDiskSnapshots",
+            ),
+            Self::DeleteDiskSnapshot { .. } => (
+                "broomie_storage::disk_snapshot",
+                "Disk / Snapshots -> DeleteDiskSnapshot",
+            ),
+            Self::ExportDiskSnapshotNcdu { .. } => (
+                "broomie_analyzer::disk_snapshot",
+                "Disk / Snapshots -> ExportDiskSnapshotNcdu",
+            ),
+            Self::ScanAppFactoryReset { .. } => (
+                "broomie_analyzer::uninstaller",
+                "Apps & Startup / Factory Reset -> ScanAppFactoryReset",
+            ),
+            Self::ScanForcedUninstall { .. } => (
+                "broomie_analyzer::uninstaller",
+                "Apps & Startup / Forced Uninstall -> ScanForcedUninstall",
+            ),
+            Self::BuildSentinelLeftoverItems { .. } => (
+                "broomie_core::sentinel",
+                "Sentinel -> BuildSentinelLeftoverItems",
+            ),
+            Self::InspectBrowserDomainStorage => (
+                "broomie_cleaners::privacy",
+                "Privacy -> InspectBrowserDomainStorage",
+            ),
+            Self::ListBrowserExtensions => (
+                "broomie_analyzer::browser_extensions",
+                "Apps & Startup / Extensions -> ListBrowserExtensions",
+            ),
+            Self::SamplePredictiveSmart => (
+                "broomie_monitor::hardware",
+                "Monitor / S.M.A.R.T. -> SamplePredictiveSmart",
+            ),
+            Self::GenerateCleanupPlan { .. } => (
+                "broomie_core::plan",
+                "Cleaner / Plan -> GenerateCleanupPlan",
+            ),
+            Self::ScanAiModels => (
+                "broomie_cleaners::ai_models",
+                "Dev / AI Models -> ScanAiModels",
+            ),
+            Self::ScanAgentStorage => (
+                "broomie_cleaners::agent_storage",
+                "Dev / Agent Storage -> ScanAgentStorage",
+            ),
+            Self::ScanGitHygiene { .. } => (
+                "broomie_cleaners::git_hygiene",
+                "Dev / Git Hygiene -> ScanGitHygiene",
+            ),
+            Self::ScanDevInfra => ("broomie_cleaners::dev_infra", "Dev / Infra -> ScanDevInfra"),
+            Self::AuditPersistence { .. } => (
+                "broomie_analyzer::persistence",
+                "Security / Persistence -> AuditPersistence",
+            ),
+            Self::LookupVirusTotalHash { .. } => (
+                "broomie_core::virustotal",
+                "Security / VirusTotal -> LookupVirusTotalHash",
+            ),
+            Self::InspectFileMetadata { .. } => (
+                "broomie_cleaners::privacy",
+                "Privacy / EXIF -> InspectFileMetadata",
+            ),
+            Self::ScrubFileMetadata { .. } => (
+                "broomie_cleaners::privacy",
+                "Privacy / EXIF -> ScrubFileMetadata",
+            ),
+            Self::ScanOsTraces => (
+                "broomie_cleaners::privacy",
+                "Privacy / OS Traces -> ScanOsTraces",
+            ),
+            Self::AuditSecretHygiene { .. } => (
+                "broomie_analyzer::secret_hygiene",
+                "Security / Secret Audit -> AuditSecretHygiene",
+            ),
+            Self::FixSshKeyPermissions { .. } => (
+                "broomie_core::tools_optimize",
+                "Security / SSH -> FixSshKeyPermissions",
+            ),
+            Self::AuditPrivacyPermissions => (
+                "broomie_analyzer::privacy_audit",
+                "Privacy / Permissions -> AuditPrivacyPermissions",
+            ),
+            Self::ProbeVolumeSanitization { .. } => (
+                "broomie_platform::trust",
+                "Privacy / Sanitization -> ProbeVolumeSanitization",
+            ),
+            Self::InspectVolumeSpaceBreakdown { .. } => (
+                "broomie_analyzer::space_lens",
+                "Disk / Space Lens -> InspectVolumeSpaceBreakdown",
+            ),
+            Self::CleanCollectorBasket { .. } => (
+                "broomie_analyzer::space_lens",
+                "Disk / Collector Basket -> CleanCollectorBasket",
+            ),
+            Self::PlanUniversalUpgrade { .. } => (
+                "broomie_analyzer::upgrade",
+                "Apps / Universal Upgrade -> PlanUniversalUpgrade",
+            ),
+            Self::ApplyUniversalUpgrade { .. } => (
+                "broomie_core::upgrade",
+                "Apps / Universal Upgrade -> ApplyUniversalUpgrade",
+            ),
+            Self::ExportMachineBundle { .. } => (
+                "broomie_analyzer::upgrade",
+                "Apps / Machine Bundle -> ExportMachineBundle",
+            ),
+            Self::DiffMachineBundles { .. } => (
+                "broomie_analyzer::upgrade",
+                "Apps / Machine Bundle -> DiffMachineBundles",
+            ),
+            Self::CreateDdrescueImage { .. } => (
+                "broomie_recovery::io_engine",
+                "Recovery / ddrescue Imager -> CreateDdrescueImage",
+            ),
+            Self::SearchLostPartitions { .. } => (
+                "broomie_recovery::partitions",
+                "Recovery / Lost Partitions -> SearchLostPartitions",
+            ),
+            Self::ScanLostPartition { .. } => (
+                "broomie_recovery::partitions",
+                "Recovery / Lost Partitions -> ScanLostPartition",
+            ),
+            Self::SampleProcessBandwidth { .. } => (
+                "broomie_monitor::network",
+                "Monitor / Bandwidth -> SampleProcessBandwidth",
+            ),
+            Self::SampleDeepSensors => (
+                "broomie_monitor::sensors",
+                "Monitor / Deep Sensors -> SampleDeepSensors",
+            ),
+            Self::ProfileBootTime => (
+                "broomie_monitor::boot_profile",
+                "Monitor / Boot Profiler -> ProfileBootTime",
+            ),
+        }
+    }
 }
 
 /// Asynchronous events emitted by a [`CoreBackend`] in response to [`CoreCommand`].
@@ -624,6 +1051,21 @@ pub enum CoreEvent {
     },
     PrivacyPermissionsReady(Box<broomie_analyzer::PrivacyPermissionsReport>),
     VolumeSanitizationReady(broomie_platform::VolumeSanitizationProfile),
+    // v0.5.0 events
+    VolumeSpaceBreakdownReady(Box<VolumeSpaceBreakdown>),
+    UniversalUpgradePlanReady(Box<UpgradePlan>),
+    UniversalUpgradeApplied(Box<UniversalUpgradeApplyResult>),
+    MachineBundleReady {
+        bundle: Box<MachineBundle>,
+        saved_path: Option<PathBuf>,
+    },
+    MachineBundleDiffReady(Box<MachineBundleDiff>),
+    DdrescueProgress(DdrescueProgress),
+    DdrescueCompleted(Box<DdrescueSummary>),
+    LostPartitionsReady(Box<LostPartitionReport>),
+    ProcessBandwidthReady(Box<ProcessBandwidthSnapshot>),
+    DeepSensorsReady(Box<DeepSensorsSnapshot>),
+    BootProfileReady(Box<BootProfileReport>),
     Error(String),
 }
 

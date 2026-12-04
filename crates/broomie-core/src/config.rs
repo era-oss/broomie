@@ -148,6 +148,18 @@ pub struct BroomieConfig {
     /// Opt-in VirusTotal API v3 key for manual SHA-256 hash lookups (never logged in diagnostics).
     #[serde(default)]
     pub virustotal_api_key: Option<String>,
+    /// Package names (`"ripgrep"`) or scoped specs (`"brew:ripgrep"`) pinned from universal upgrades.
+    #[serde(default)]
+    pub pinned_packages: Vec<String>,
+    /// Minimum release age in days required by supply-chain cooldown policy (`0` disables cooldown).
+    #[serde(default)]
+    pub min_release_age_days: u32,
+    /// Whether universal upgrades attempt a best-effort CoW snapshot before applying updates.
+    #[serde(default)]
+    pub pre_upgrade_snapshot: bool,
+    /// Whether live per-process bandwidth sampling attempts optional packet probing (e.g. `CAP_NET_RAW`).
+    #[serde(default)]
+    pub enable_packet_bandwidth_probe: bool,
 }
 
 impl std::fmt::Debug for BroomieConfig {
@@ -175,6 +187,13 @@ impl std::fmt::Debug for BroomieConfig {
             .field("daemon_embed_sentinel", &self.daemon_embed_sentinel)
             .field("minimize_to_tray", &self.minimize_to_tray)
             .field("virustotal_api_key", &redacted_vt)
+            .field("pinned_packages", &self.pinned_packages)
+            .field("min_release_age_days", &self.min_release_age_days)
+            .field("pre_upgrade_snapshot", &self.pre_upgrade_snapshot)
+            .field(
+                "enable_packet_bandwidth_probe",
+                &self.enable_packet_bandwidth_probe,
+            )
             .finish()
     }
 }
@@ -199,6 +218,10 @@ impl Default for BroomieConfig {
             daemon_embed_sentinel: false,
             minimize_to_tray: false,
             virustotal_api_key: None,
+            pinned_packages: Vec::new(),
+            min_release_age_days: 0,
+            pre_upgrade_snapshot: false,
+            enable_packet_bandwidth_probe: false,
         }
     }
 }

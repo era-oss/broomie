@@ -396,6 +396,19 @@ fn prepare_lock_parent(lock_path: &Path) -> Result<(), BroomieError> {
     Ok(())
 }
 
+/// Returns `true` if `err` is a transient IPC accept/peer-probe error (such as macOS
+/// `ENOTCONN` / os error 57 when a client disconnects before `getpeereid` / `peer_cred`).
+pub(crate) fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::Interrupted
+    )
+}
+
 /// Bound IPC listener that cleans up its Unix socket only if `(st_dev, st_ino)` still matches.
 pub struct DaemonListener {
     #[cfg(unix)]
@@ -499,9 +512,24 @@ impl DaemonListener {
     pub async fn accept(&mut self) -> Result<DaemonStream, BroomieError> {
         #[cfg(unix)]
         {
-            let (stream, _addr) = self.inner.accept().await?;
-            verify_peer_uid(&stream)?;
-            Ok(DaemonStream::Unix(stream))
+            loop {
+                let stream = match self.inner.accept().await {
+                    Ok((stream, _addr)) => stream,
+                    Err(err) if is_transient_accept_error(&err) => {
+                        tracing::debug!(%err, "ignoring transient daemon listener accept error");
+                        continue;
+                    }
+                    Err(err) => return Err(BroomieError::Io(err)),
+                };
+                match verify_peer_uid(&stream) {
+                    Ok(()) => return Ok(DaemonStream::Unix(stream)),
+                    Err(BroomieError::Io(err)) if is_transient_accept_error(&err) => {
+                        tracing::debug!(%err, "ignoring transient peer_cred error on closed probe");
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
         }
 
         #[cfg(target_os = "windows")]
@@ -578,10 +606,12 @@ pub async fn connect_stream(endpoint: &DaemonEndpoint) -> Result<DaemonStream, s
         }
         let stream = tokio::net::UnixStream::connect(&endpoint.socket_path).await?;
         if let Err(err) = verify_peer_uid(&stream) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                err.to_string(),
-            ));
+            return Err(match err {
+                BroomieError::Io(io_err) => io_err,
+                other => {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
+                }
+            });
         }
         Ok(DaemonStream::Unix(stream))
     }
@@ -1051,6 +1081,43 @@ mod windows_platform {
             Ok(None)
         } else {
             Err(BroomieError::Io(err))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use super::is_transient_accept_error;
+
+    #[test]
+    fn is_transient_accept_error_matches_expected_io_kinds() {
+        for kind in [
+            ErrorKind::NotConnected,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::BrokenPipe,
+            ErrorKind::Interrupted,
+        ] {
+            let err = Error::new(kind, "transient");
+            assert!(
+                is_transient_accept_error(&err),
+                "expected {kind:?} to be treated as transient accept error"
+            );
+        }
+
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::AddrInUse,
+            ErrorKind::NotFound,
+            ErrorKind::Other,
+        ] {
+            let err = Error::new(kind, "fatal");
+            assert!(
+                !is_transient_accept_error(&err),
+                "expected {kind:?} not to be treated as transient accept error"
+            );
         }
     }
 }

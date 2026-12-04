@@ -532,6 +532,7 @@ async fn f09_windows_uninstaller_factory_reset_forced_uninstall_and_sentinel_han
         version: Some("1.0.0".to_string()),
         install_path: Some(PathBuf::from(r"C:\Program Files\Acme")),
         estimated_size_bytes: Some(50 * 1024 * 1024),
+        installed_at: None,
         source: AppSource::WindowsUninstall,
     };
     let plan = infer_windows_silent_uninstall_plan(&win_app).expect("MSI silent plan");
@@ -582,6 +583,7 @@ async fn f09_windows_uninstaller_factory_reset_forced_uninstall_and_sentinel_han
                 version: None,
                 install_path: Some(forced_install.clone()),
                 estimated_size_bytes: None,
+                installed_at: None,
                 source: AppSource::Other,
             }),
         },
@@ -735,6 +737,7 @@ async fn f16_smart_predictive_persistence_trends_and_recovery_gate() {
                 version: None,
                 install_path: None,
                 estimated_size_bytes: None,
+                installed_at: None,
                 source: AppSource::Other,
             }),
         },

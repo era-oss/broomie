@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 
 use broomie_platform::{PackageManager, PlatformProfile, StandardPaths};
+use chrono::{DateTime, NaiveDateTime, Utc};
 
 use super::{
     AppSource, InstalledApp, RemnantKind, is_real_home, parent_or_self_for_app_root,
-    run_command_optional, run_command_optional_c_locale,
+    path_install_timestamp, run_command_optional, run_command_optional_c_locale,
 };
 
 pub(super) fn collect_linux_installed_apps(
@@ -32,7 +33,7 @@ pub(super) fn collect_linux_installed_apps(
             &[
                 "-qa",
                 "--queryformat",
-                "%{NAME}\t%{VERSION}-%{RELEASE}\t%{SIZE}\n",
+                "%{NAME}\t%{VERSION}-%{RELEASE}\t%{SIZE}\t%{INSTALLTIME}\n",
             ],
         )
     {
@@ -41,7 +42,7 @@ pub(super) fn collect_linux_installed_apps(
     if profile.has_pkg_manager(PackageManager::Flatpak)
         && let Some(out) = run_command_optional(
             "flatpak",
-            &["list", "--app", "--columns=name,application,version"],
+            &["list", "--app", "--columns=name,application,version,size"],
         )
     {
         apps.extend(parse_flatpak_list(&out));
@@ -163,8 +164,38 @@ pub fn parse_desktop_file(content: &str, path: &Path) -> Option<InstalledApp> {
         version: None,
         install_path: Some(path.to_path_buf()),
         estimated_size_bytes: None,
+        installed_at: path_install_timestamp(path),
         source: AppSource::Other,
     })
+}
+
+fn parse_pacman_install_date(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    // Strip trailing timezone abbreviation (e.g. "UTC", "EDT", "ICT") for C-locale pacman dates.
+    let without_tz = trimmed
+        .rsplit_once(' ')
+        .filter(|(_, tz)| tz.chars().all(|c| c.is_ascii_alphabetic()) && tz.len() <= 5)
+        .map_or(trimmed, |(head, _)| head.trim());
+    for fmt in [
+        "%a %d %b %Y %I:%M:%S %p",
+        "%a %b %e %H:%M:%S %Y",
+        "%a %d %b %Y %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(without_tz, fmt) {
+            return Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc));
+        }
+    }
+    None
 }
 
 /// Parses `pacman -Qi` output into [`InstalledApp`] entries.
@@ -173,11 +204,13 @@ pub fn parse_pacman_qi(output: &str) -> Vec<InstalledApp> {
     let mut name: Option<String> = None;
     let mut version: Option<String> = None;
     let mut size_bytes: Option<u64> = None;
+    let mut installed_at: Option<DateTime<Utc>> = None;
 
     let flush = |apps: &mut Vec<InstalledApp>,
                  name: &mut Option<String>,
                  version: &mut Option<String>,
-                 size_bytes: &mut Option<u64>| {
+                 size_bytes: &mut Option<u64>,
+                 installed_at: &mut Option<DateTime<Utc>>| {
         if let Some(pkg) = name.take() {
             apps.push(InstalledApp {
                 name: pkg.clone(),
@@ -185,18 +218,26 @@ pub fn parse_pacman_qi(output: &str) -> Vec<InstalledApp> {
                 version: version.take(),
                 install_path: None,
                 estimated_size_bytes: size_bytes.take(),
+                installed_at: installed_at.take(),
                 source: AppSource::Pacman,
             });
         } else {
             *version = None;
             *size_bytes = None;
+            *installed_at = None;
         }
     };
 
     for line in output.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            flush(&mut apps, &mut name, &mut version, &mut size_bytes);
+            flush(
+                &mut apps,
+                &mut name,
+                &mut version,
+                &mut size_bytes,
+                &mut installed_at,
+            );
             continue;
         }
         if let Some((k, v)) = line.split_once(':') {
@@ -206,11 +247,18 @@ pub fn parse_pacman_qi(output: &str) -> Vec<InstalledApp> {
                 "Name" => name = Some(val.to_string()),
                 "Version" => version = Some(val.to_string()),
                 "Installed Size" => size_bytes = parse_human_size_to_bytes(val),
+                "Install Date" => installed_at = parse_pacman_install_date(val),
                 _ => {}
             }
         }
     }
-    flush(&mut apps, &mut name, &mut version, &mut size_bytes);
+    flush(
+        &mut apps,
+        &mut name,
+        &mut version,
+        &mut size_bytes,
+        &mut installed_at,
+    );
     apps
 }
 
@@ -255,6 +303,7 @@ pub fn parse_dpkg_query(output: &str) -> Vec<InstalledApp> {
             version,
             install_path: None,
             estimated_size_bytes: size_bytes,
+            installed_at: None,
             source: AppSource::Apt,
         });
     }
@@ -279,12 +328,17 @@ pub fn parse_rpm_qa(output: &str) -> Vec<InstalledApp> {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let size_bytes = cols.next().and_then(|s| s.trim().parse::<u64>().ok());
+        let installed_at = cols
+            .next()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .and_then(|secs| DateTime::from_timestamp(secs, 0));
         apps.push(InstalledApp {
             name: pkg.to_string(),
             identifier: pkg.to_string(),
             version,
             install_path: None,
             estimated_size_bytes: size_bytes,
+            installed_at,
             source: AppSource::Dnf,
         });
     }
@@ -313,12 +367,17 @@ pub fn parse_flatpak_list(output: &str) -> Vec<InstalledApp> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let size_bytes = cols
+            .next()
+            .map(str::trim)
+            .and_then(|s| parse_human_size_to_bytes(&s.replace('\u{a0}', " ")));
         apps.push(InstalledApp {
             name: name.to_string(),
             identifier: id.to_string(),
             version,
             install_path: None,
-            estimated_size_bytes: None,
+            estimated_size_bytes: size_bytes,
+            installed_at: None,
             source: AppSource::Flatpak,
         });
     }

@@ -241,6 +241,7 @@ fn synthesize_installed_app(candidate: &SentinelCandidate) -> InstalledApp {
         version: None,
         install_path: Some(candidate.trigger_path.clone()),
         estimated_size_bytes: None,
+        installed_at: None,
         source,
     }
 }

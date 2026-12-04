@@ -154,8 +154,8 @@ fn binary_mcp_stdio_initialize_list_and_call() {
         .as_array()
         .expect("tools array");
     assert!(
-        tools.len() >= 14,
-        "expected at least 14 MCP tools, got {}: {tools:?}",
+        tools.len() >= 22,
+        "expected at least 22 MCP tools, got {}: {tools:?}",
         tools.len()
     );
     assert!(
@@ -980,4 +980,248 @@ fn binary_v0_4_0_commands_end_to_end() {
         !bad_apply.status.success(),
         "mismatched --verify-sha256 must fail closed"
     );
+}
+
+fn build_synthetic_lost_fat32_disk_img() -> Vec<u8> {
+    let mut disk = vec![0u8; 512 * 1024];
+    let fat_off = 64 * 1024usize;
+    let fat_len = 64 * 1024usize;
+    let p = &mut disk[fat_off..fat_off + fat_len];
+    p[11..13].copy_from_slice(&512u16.to_le_bytes()); // bytes per sector
+    p[13] = 1; // sectors per cluster
+    p[14..16].copy_from_slice(&32u16.to_le_bytes()); // reserved sectors
+    p[16] = 1; // num FATs
+    p[32..36].copy_from_slice(&128u32.to_le_bytes()); // total sectors
+    p[36..40].copy_from_slice(&8u32.to_le_bytes()); // fat_sz_32
+    p[44..48].copy_from_slice(&2u32.to_le_bytes()); // root cluster
+    p[71..82].copy_from_slice(b"DOCS_FAT   ");
+    p[82..90].copy_from_slice(b"FAT32   ");
+    p[510] = 0x55;
+    p[511] = 0xAA;
+
+    // FAT entry cluster 2 = EOC
+    let f_off = 32 * 512;
+    p[f_off + 8..f_off + 12].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+
+    // Root dir at cluster 2 (data_off = 40 * 512)
+    let root_off = 40 * 512;
+    let payload = b"Recovered from virtual ScanLostPartition inside lost FAT32 partition!";
+    let file_off = root_off + 512; // cluster 3
+    p[file_off..file_off + payload.len()].copy_from_slice(payload);
+
+    // Deleted short 8.3 entry in root dir: `\xE5OST    TXT` at cluster 3
+    let mut ent = [0u8; 32];
+    ent[0..11].copy_from_slice(b"\xE5OST    TXT");
+    ent[11] = 0x20;
+    ent[26..28].copy_from_slice(&3u16.to_le_bytes());
+    ent[28..32].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    p[root_off..root_off + 32].copy_from_slice(&ent);
+
+    disk
+}
+
+#[test]
+fn binary_v0_5_0_commands_end_to_end() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    let sample_rs = work.join("main.rs");
+    std::fs::write(&sample_rs, b"fn main() {}\n").expect("write sample.rs");
+
+    // 1. analyze --breakdown --color-by type --json
+    let analyze_out = broomie_cmd(home.path())
+        .args([
+            "analyze",
+            &work.to_string_lossy(),
+            "--breakdown",
+            "--color-by",
+            "type",
+            "--json",
+        ])
+        .output()
+        .expect("run analyze --breakdown --color-by type");
+    assert!(
+        analyze_out.status.success(),
+        "analyze failed: {}",
+        String::from_utf8_lossy(&analyze_out.stderr)
+    );
+    let analyze_val: Value =
+        serde_json::from_slice(&analyze_out.stdout).expect("valid analyze json");
+    assert!(analyze_val["volume_breakdown"].is_object());
+    assert!(analyze_val["volume_breakdown"]["total_bytes"].is_u64());
+    assert_eq!(analyze_val["color_by"], "ByType");
+    assert!(analyze_val["colored_entries"].is_array());
+
+    // 2. upgrade preview (read-only), confirmation refusal without -y, and --apply --dry-run
+    let upgrade_preview = broomie_cmd(home.path())
+        .args([
+            "upgrade",
+            "--manager",
+            "cargo",
+            "--min-age-days",
+            "7",
+            "--json",
+        ])
+        .output()
+        .expect("run broomie upgrade --json");
+    assert!(
+        upgrade_preview.status.success(),
+        "upgrade preview failed: {}",
+        String::from_utf8_lossy(&upgrade_preview.stderr)
+    );
+    let upgrade_val: Value =
+        serde_json::from_slice(&upgrade_preview.stdout).expect("valid upgrade json");
+    assert!(upgrade_val["plan"]["items"].is_array());
+    assert!(upgrade_val.get("apply_result").is_none());
+
+    let upgrade_refuse = broomie_cmd(home.path())
+        .args(["upgrade", "--apply", "--manager", "cargo"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run broomie upgrade --apply non-interactive");
+    assert!(
+        !upgrade_refuse.status.success(),
+        "upgrade --apply without -y or --dry-run must refuse non-interactively"
+    );
+
+    let upgrade_dry = broomie_cmd(home.path())
+        .args([
+            "upgrade",
+            "--apply",
+            "--dry-run",
+            "--manager",
+            "cargo",
+            "--snapshot",
+            "--json",
+        ])
+        .output()
+        .expect("run broomie upgrade --apply --dry-run");
+    assert!(
+        upgrade_dry.status.success(),
+        "upgrade --apply --dry-run failed: {}",
+        String::from_utf8_lossy(&upgrade_dry.stderr)
+    );
+    let upgrade_dry_val: Value =
+        serde_json::from_slice(&upgrade_dry.stdout).expect("valid upgrade dry-run json");
+    assert_eq!(upgrade_dry_val["apply_result"]["dry_run"], true);
+
+    // 3. bundle export (relative --out) & bundle diff (relative baseline)
+    let bundle_export = broomie_cmd(home.path())
+        .current_dir(&work)
+        .args(["bundle", "export", "--out", "./bundle.json", "--json"])
+        .output()
+        .expect("run broomie bundle export");
+    assert!(
+        bundle_export.status.success(),
+        "bundle export failed: {}",
+        String::from_utf8_lossy(&bundle_export.stderr)
+    );
+    let bundle_val: Value =
+        serde_json::from_slice(&bundle_export.stdout).expect("valid bundle export json");
+    assert_eq!(bundle_val["schema_version"], 1);
+    assert!(work.join("bundle.json").exists());
+
+    let bundle_diff = broomie_cmd(home.path())
+        .current_dir(&work)
+        .args(["bundle", "diff", "./bundle.json", "--json"])
+        .output()
+        .expect("run broomie bundle diff");
+    assert!(
+        bundle_diff.status.success(),
+        "bundle diff failed: {}",
+        String::from_utf8_lossy(&bundle_diff.stderr)
+    );
+    let diff_val: Value =
+        serde_json::from_slice(&bundle_diff.stdout).expect("valid bundle diff json");
+    assert!(diff_val["added"].is_array());
+    assert!(diff_val["removed"].is_array());
+    assert!(diff_val["changed"].is_array());
+
+    // 4. recover image --ddrescue --dry-run & recover partitions [--scan-partition]
+    let disk_img = work.join("lost_fat32.img");
+    std::fs::write(&disk_img, build_synthetic_lost_fat32_disk_img()).expect("write disk img");
+
+    let dd_dry = broomie_cmd(home.path())
+        .current_dir(&work)
+        .args([
+            "recover",
+            "image",
+            &disk_img.to_string_lossy(),
+            "--out",
+            "./rescued.img",
+            "--ddrescue",
+            "--retries",
+            "1",
+            "--skip-size",
+            "4096",
+            "--block-size",
+            "4096",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .expect("run recover image --ddrescue --dry-run");
+    assert!(
+        dd_dry.status.success(),
+        "recover image --ddrescue --dry-run failed: {}",
+        String::from_utf8_lossy(&dd_dry.stderr)
+    );
+    let dd_val: Value = serde_json::from_slice(&dd_dry.stdout).expect("valid ddrescue dry json");
+    assert_eq!(dd_val["dry_run"], true);
+    assert_eq!(dd_val["ddrescue"], true);
+    let dd_map = std::path::PathBuf::from(dd_val["map_path"].as_str().expect("map_path"));
+    assert_eq!(
+        dd_map.file_name().and_then(|n| n.to_str()),
+        Some("rescued.img.mapfile")
+    );
+
+    let parts_out = broomie_cmd(home.path())
+        .args([
+            "recover",
+            "partitions",
+            &disk_img.to_string_lossy(),
+            "--scan-partition",
+            "1",
+            "--mode",
+            "unused",
+            "--json",
+        ])
+        .output()
+        .expect("run recover partitions --scan-partition 1");
+    assert!(
+        parts_out.status.success(),
+        "recover partitions failed: {}",
+        String::from_utf8_lossy(&parts_out.stderr)
+    );
+    let parts_val: Value =
+        serde_json::from_slice(&parts_out.stdout).expect("valid recover partitions json");
+    assert!(
+        !parts_val["read_only_notice"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+    assert_eq!(parts_val["partitions"][0]["filesystem"], "FAT32");
+    assert_eq!(parts_val["scanned_partition_index"], 1);
+    assert!(parts_val["scan_result"]["summary"]["candidates"].is_array());
+
+    // 5. telemetry bandwidth/sensors/boot & status --bandwidth --sensors --boot
+    for args in [
+        vec!["telemetry", "bandwidth", "--json"],
+        vec!["telemetry", "sensors", "--json"],
+        vec!["telemetry", "boot", "--json"],
+        vec!["status", "--bandwidth", "--sensors", "--boot", "--json"],
+    ] {
+        let out = broomie_cmd(home.path())
+            .args(&args)
+            .output()
+            .unwrap_or_else(|e| panic!("run {args:?}: {e}"));
+        assert!(
+            out.status.success(),
+            "command {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("invalid JSON for {args:?}: {e}"));
+    }
 }

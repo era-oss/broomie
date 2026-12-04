@@ -2750,6 +2750,7 @@ mod rune_headless_tests {
                 version: Some("1.0.0".to_string()),
                 install_path: Some(PathBuf::from("/Applications/SampleApp.app")),
                 estimated_size_bytes: Some(1_048_576),
+                installed_at: None,
                 source: broomie_core::analyzer::AppSource::MacAppBundle,
             });
         state.selected_app_id = Some("com.example.sample".to_string());
@@ -3240,6 +3241,7 @@ mod rune_headless_tests {
             version: Some("7.0".to_string()),
             install_path: Some(PathBuf::from("/Applications/Falcon.app")),
             estimated_size_bytes: Some(50_000_000),
+            installed_at: None,
             source: broomie_core::analyzer::AppSource::MacAppBundle,
         }];
         state.selected_app_id = Some("com.crowdstrike.falcon".to_string());
@@ -5353,4 +5355,184 @@ async fn v0_4_0_adapter_exercises_all_14_commands_and_events() {
         .probe_volume_sanitization(&mut state, home)
         .await
         .expect("probe volume sanitization");
+}
+
+#[tokio::test]
+async fn gui_v0_5_0_commands_uninstall_ux_and_error_traceability() {
+    use broomie_core::analyzer::{AppSource, BasketAddOutcome, DiskColorMode, InstalledApp};
+    use broomie_core::{CoreBackend, CoreCommand, CoreEvent, DeletionMode};
+    use broomie_gui::AppSortBy;
+    use chrono::{TimeZone, Utc};
+
+    let backend = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend.clone());
+    let mut state = adapter.initial_state();
+    let home = backend.paths().home;
+
+    // 1. Structured error traceability + CoreEvent::Error enrichment
+    state.section = GuiSection::Disk;
+    state.record_command_error(
+        "broomie_analyzer::disk_tree",
+        "Disk / Space Lens -> ScanDisk",
+        "DiskTree",
+        "mock disk error",
+    );
+    let first = state.diagnostic_logs.first().expect("recorded error");
+    assert_eq!(first.source, "broomie_gui::core");
+    assert_eq!(
+        first.message,
+        "[Disk / Space Lens -> ScanDisk] mock disk error"
+    );
+    let detail = first.detail.as_deref().expect("detail");
+    assert!(detail.contains("module=broomie_analyzer::disk_tree"));
+    assert!(detail.contains("feature=Disk / Space Lens -> ScanDisk"));
+    assert!(detail.contains("section=Disk"));
+    assert!(detail.contains("task_slot="));
+    assert!(detail.contains("backend=Standalone"));
+
+    state.apply_event(CoreEvent::Error("fallback error".to_string()));
+    let fallback = state.diagnostic_logs.first().expect("fallback diag");
+    let fb_detail = fallback.detail.as_deref().expect("fallback detail");
+    assert!(fb_detail.contains("section=Disk"));
+    assert!(fb_detail.contains("backend=Standalone"));
+
+    // 2. Uninstall UX state: search query & AppSortBy
+    state.installed_apps = vec![
+        InstalledApp {
+            name: "Alpha".to_string(),
+            identifier: "com.test.alpha".to_string(),
+            version: Some("1.2.3".to_string()),
+            install_path: Some(PathBuf::from("/opt/alpha-unique")),
+            estimated_size_bytes: Some(100),
+            installed_at: Some(Utc.with_ymd_and_hms(2025, 5, 1, 0, 0, 0).unwrap()),
+            source: AppSource::Pacman,
+        },
+        InstalledApp {
+            name: "Beta".to_string(),
+            identifier: "com.test.beta".to_string(),
+            version: Some("9.9.9".to_string()),
+            install_path: Some(PathBuf::from("/opt/beta")),
+            estimated_size_bytes: Some(500),
+            installed_at: Some(Utc.with_ymd_and_hms(2026, 2, 1, 0, 0, 0).unwrap()),
+            source: AppSource::Flatpak,
+        },
+    ];
+    state.apps_sort_by = AppSortBy::Size;
+    state.apps_sort_desc = true;
+    assert_eq!(state.filtered_installed_apps()[0].name, "Beta");
+    state.apps_sort_by = AppSortBy::InstallDate;
+    state.apps_sort_desc = false;
+    assert_eq!(state.filtered_installed_apps()[0].name, "Alpha");
+    state.apps_search_query = "alpha-unique".to_string();
+    assert_eq!(state.filtered_installed_apps().len(), 1);
+    state.apps_search_query = "9.9.9".to_string();
+    assert_eq!(state.filtered_installed_apps()[0].name, "Beta");
+    state.apps_search_query.clear();
+
+    // 3. F03 Space Lens Breakdown & Collector Basket via MockCoreBackend
+    state.disk_color_mode = DiskColorMode::BySize;
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::InspectVolumeSpaceBreakdown {
+                root: home.clone(),
+                scanned_bytes: 1024,
+                cloud_apparent_bytes: 0,
+            },
+        )
+        .await
+        .expect("inspect volume breakdown");
+    assert!(state.volume_space_breakdown.is_some());
+
+    let p = home.join("Downloads/archive.tar.gz");
+    assert_eq!(
+        state.collector_basket.add(&p, 4096, false),
+        BasketAddOutcome::Added
+    );
+    let basket_items = state.collector_basket.items().to_vec();
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::CleanCollectorBasket {
+                items: basket_items,
+                mode: DeletionMode::DryRun,
+            },
+        )
+        .await
+        .expect("clean collector basket dry run");
+
+    // 4. F11 Universal Upgrade & Machine Bundle via MockCoreBackend
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::PlanUniversalUpgrade {
+                policy_override: None,
+            },
+        )
+        .await
+        .expect("plan universal upgrade");
+    let plan = state
+        .universal_upgrade_plan
+        .clone()
+        .expect("universal upgrade plan");
+    assert!(plan.ready_count >= 1);
+
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::ApplyUniversalUpgrade {
+                plan: Box::new(plan),
+                dry_run: true,
+            },
+        )
+        .await
+        .expect("apply universal upgrade dry run");
+    assert!(state.universal_upgrade_result.is_some());
+
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::ExportMachineBundle { out_path: None },
+        )
+        .await
+        .expect("export machine bundle");
+    assert!(state.machine_bundle.is_some());
+
+    // 5. F17 Lost Partition Search via MockCoreBackend
+    let img_tmp = tempfile::NamedTempFile::new().expect("tmp img");
+    std::fs::write(img_tmp.path(), vec![0u8; 4096]).expect("write img");
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::SearchLostPartitions {
+                source_path: img_tmp.path().to_path_buf(),
+            },
+        )
+        .await
+        .expect("search lost partitions");
+    assert!(state.recovery.lost_partitions.is_some());
+
+    // 6. F20 Bandwidth, Deep Sensors & Boot Profile via MockCoreBackend
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::SampleProcessBandwidth {
+                enable_packet_probe: Some(false),
+            },
+        )
+        .await
+        .expect("sample process bandwidth");
+    assert!(state.process_bandwidth.is_some());
+
+    adapter
+        .dispatch_command(&mut state, CoreCommand::SampleDeepSensors)
+        .await
+        .expect("sample deep sensors");
+    assert!(state.deep_sensors.is_some());
+
+    adapter
+        .dispatch_command(&mut state, CoreCommand::ProfileBootTime)
+        .await
+        .expect("profile boot time");
+    assert!(state.boot_profile.is_some());
 }

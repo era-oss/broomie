@@ -10,12 +10,13 @@ pub mod views;
 
 pub use action::{Action, map_key_event, map_mouse_event};
 pub use app::{
-    AiModelListRow, AppState, CleanerSubView, CommandPaletteState, ConfirmAction, ConfirmModal,
-    CrosstermTerminalOps, DevInfraRow, DevSubView, DiskSubView, DupeListRow, ElevationModal,
-    ElevationTarget, FocusPane, GitHygieneRow, LARGE_FILE_THRESHOLDS_MB, LogFilter, PaletteCommand,
-    ProcessSort, RadarSubView, RecoverySubView, SshPermFixSummary, StatusBanner, StatusLevel,
-    TabId, TerminalGuard, TerminalOps, ToolsSubView, TuiEffect, copy_to_clipboard, render_app,
-    run_tui, suspend_for_elevation, suspend_for_elevation_with_runner,
+    AiModelListRow, AppSortBy, AppState, CleanerSubView, CommandPaletteState, ConfirmAction,
+    ConfirmModal, CrosstermTerminalOps, DevInfraRow, DevSubView, DiskSubView, DupeListRow,
+    ElevationModal, ElevationTarget, FocusPane, GitHygieneRow, LARGE_FILE_THRESHOLDS_MB, LogFilter,
+    MonitorSubView, PaletteCommand, ProcessSort, RadarSubView, RecoverySubView, SshPermFixSummary,
+    StatusBanner, StatusLevel, TabId, TerminalGuard, TerminalOps, ToolsSubView, TuiEffect,
+    copy_to_clipboard, render_app, run_tui, suspend_for_elevation,
+    suspend_for_elevation_with_runner,
 };
 pub use components::toasts::ToastNotification;
 pub use components::widgets::{

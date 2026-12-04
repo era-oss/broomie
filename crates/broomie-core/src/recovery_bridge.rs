@@ -8,21 +8,24 @@ use std::time::{Duration, Instant, SystemTime};
 use broomie_recovery::drives::{detect_encryption_from_header, detect_partition_scheme};
 use broomie_recovery::fs_meta::dir_tree::build_virtual_tree;
 use broomie_recovery::{
-    AuditDeletionRef, AuditUndoSession, DiskImageSummary, DriveEntry, DriveInspection,
-    EncryptionStatus, Extent, MediaCategory, PreviewPayload, ReadAt, Recoverability,
-    RecoveryCandidate, RecoveryError, RecoveryExportSummary, RecoveryScanConfig,
-    RecoveryScanSummary, RecoverySourceKind, RecoveryTier, RecoveryTimestamps, ScanCategories,
-    ScanMode, SnapshotEntry, SnapshotInfo, SourceFile, TrashItem, ValidationLevel, VirtualTreeNode,
-    browse_snapshot_dir, check_destination, correlate_audit_undo_sessions, create_disk_image,
+    AuditDeletionRef, AuditUndoSession, DdrescuePhase, DdrescueSummary, DiskImageSummary,
+    DriveEntry, DriveInspection, EncryptionStatus, Extent, LostPartitionReport, MediaCategory,
+    PreviewPayload, ReadAt, Recoverability, RecoveryCandidate, RecoveryError,
+    RecoveryExportSummary, RecoveryScanConfig, RecoveryScanSummary, RecoverySourceKind,
+    RecoveryTier, RecoveryTimestamps, ScanCategories, ScanMode, SnapshotEntry, SnapshotInfo,
+    SourceFile, TrashItem, ValidationLevel, VirtualTreeNode, browse_snapshot_dir,
+    check_destination, correlate_audit_undo_sessions, create_ddrescue_image, create_disk_image,
     enforce_smart_recovery_gate, export_candidates_from_path, inspect_source, list_drives,
     list_snapshots, list_trash_items, portable_name, preview_candidate_from_path,
-    probe_source_smart_status, restore_snapshot_items, restore_trash_items,
-    scan_source_with_smart_override,
+    probe_source_smart_status, restore_snapshot_items, restore_trash_items, scan_partition_slice,
+    scan_source_with_smart_override, search_lost_partitions,
 };
 #[cfg(any(test, feature = "test-support"))]
 use broomie_recovery::{
-    DestinationCheck, DiskImageProgress, PreviewKind, RecoveryExportItemResult,
-    RecoveryScanProgress, SnapshotProvider,
+    DdrescueMapRange, DdrescueMapfile, DdrescueProgress, DdrescueRangeStatus, DestinationCheck,
+    DiskImageProgress, LostPartitionCandidate, LostPartitionStatus, PartitionConfidence,
+    PartitionDiscoverySource, PartitionScheme, PreviewKind, RecoveryExportItemResult,
+    RecoveryScanProgress, SnapshotProvider, build_bad_sector_heatmap,
 };
 use broomie_storage::{
     RecoveryCandidateFilter, RecoveryCandidateRecord, RecoverySessionRecord, StorageDb,
@@ -611,6 +614,173 @@ pub(crate) async fn execute_real_recovery_command(
                 .map_err(|e| BroomieError::Other(format!("disk image join error: {e}")))??;
 
             emit_event(events, CoreEvent::DiskImageCompleted(summary)).await;
+            Ok(())
+        }
+
+        CoreCommand::CreateDdrescueImage {
+            source_path,
+            image_path,
+            mapfile_path,
+            options,
+        } => {
+            if read_only {
+                return Err(BroomieError::Other("backend is read-only".to_string()));
+            }
+            let guard_owned = guard.clone();
+            let events_bg = events.clone();
+            let cancel_bg = cancel.clone();
+
+            let summary =
+                tokio::task::spawn_blocking(move || -> Result<DdrescueSummary, BroomieError> {
+                    guard_owned.validate_recovery_target(&image_path)?;
+                    guard_owned.validate_recovery_target(&mapfile_path)?;
+
+                    let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
+                    let summary = create_ddrescue_image(
+                        &source_path,
+                        &image_path,
+                        &mapfile_path,
+                        &options,
+                        &cancel_bg,
+                        |progress| {
+                            if progress.phase == DdrescuePhase::Finished
+                                || last_emit.elapsed() >= PROGRESS_THROTTLE
+                            {
+                                last_emit = Instant::now();
+                                drop(events_bg.try_send(CoreEvent::DdrescueProgress(progress)));
+                            }
+                        },
+                    )?;
+                    Ok(summary)
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("ddrescue image join error: {e}")))??;
+
+            emit_event(events, CoreEvent::DdrescueCompleted(Box::new(summary))).await;
+            Ok(())
+        }
+
+        CoreCommand::SearchLostPartitions { source_path } => {
+            let cancel_bg = cancel.clone();
+            let report: LostPartitionReport = tokio::task::spawn_blocking(
+                move || -> Result<LostPartitionReport, BroomieError> {
+                    Ok(search_lost_partitions(&source_path, &cancel_bg)?)
+                },
+            )
+            .await
+            .map_err(|e| {
+                BroomieError::Other(format!("search lost partitions join error: {e}"))
+            })??;
+
+            emit_event(events, CoreEvent::LostPartitionsReady(Box::new(report))).await;
+            Ok(())
+        }
+
+        CoreCommand::ScanLostPartition {
+            source_path,
+            partition_offset,
+            partition_length,
+            config,
+        } => {
+            let session_id = next_recovery_session_id();
+            let session_id_bg = session_id.clone();
+            let events_bg = events.clone();
+            let cancel_bg = cancel.clone();
+
+            let outcome = tokio::task::spawn_blocking(
+                move || -> Result<(RecoveryScanSummary, Vec<VirtualTreeNode>), BroomieError> {
+                    let mut pending_candidates: Vec<RecoveryCandidate> =
+                        Vec::with_capacity(CANDIDATE_BATCH_SIZE);
+                    let mut id_map: HashMap<u64, u64> = HashMap::new();
+                    let mut last_progress = Instant::now() - PROGRESS_THROTTLE;
+                    let scan_cancel = cancel_bg.child_token();
+                    let mut batch_err: Option<BroomieError> = None;
+
+                    let scan_res = scan_partition_slice(
+                        &source_path,
+                        partition_offset,
+                        partition_length,
+                        &config,
+                        &scan_cancel,
+                        |progress| {
+                            if last_progress.elapsed() >= PROGRESS_THROTTLE {
+                                last_progress = Instant::now();
+                                drop(events_bg.try_send(CoreEvent::RecoveryScanProgress {
+                                    session_id: session_id_bg.clone(),
+                                    progress,
+                                }));
+                            }
+                        },
+                        |candidate| {
+                            if batch_err.is_some() || cancel_bg.is_cancelled() {
+                                return;
+                            }
+                            pending_candidates.push(candidate.clone());
+                            if pending_candidates.len() >= CANDIDATE_BATCH_SIZE
+                                && let Err(err) = flush_candidate_batch(
+                                    None,
+                                    &session_id_bg,
+                                    &mut pending_candidates,
+                                    &mut id_map,
+                                    &events_bg,
+                                    &cancel_bg,
+                                )
+                            {
+                                batch_err = Some(err);
+                                scan_cancel.cancel();
+                            }
+                        },
+                    );
+
+                    if batch_err.is_none()
+                        && let Err(err) = flush_candidate_batch(
+                            None,
+                            &session_id_bg,
+                            &mut pending_candidates,
+                            &mut id_map,
+                            &events_bg,
+                            &cancel_bg,
+                        )
+                    {
+                        batch_err = Some(err);
+                    }
+
+                    if let Some(err) = batch_err {
+                        return Err(err);
+                    }
+
+                    let mut summary = scan_res?;
+                    let virtual_tree = summary.virtual_tree.take().into_iter().collect();
+                    Ok((summary, virtual_tree))
+                },
+            )
+            .await
+            .map_err(|e| BroomieError::Other(format!("scan lost partition join error: {e}")))?;
+
+            let (summary, virtual_tree) = match outcome {
+                Ok(res) => res,
+                Err(BroomieError::Recovery(RecoveryError::EncryptedVolume { provider, hint })) => {
+                    let msg = format!(
+                        "Encrypted partition ({provider}) cannot be scanned directly: {hint}"
+                    );
+                    emit_event(events, CoreEvent::Error(msg)).await;
+                    return Err(BroomieError::Recovery(RecoveryError::EncryptedVolume {
+                        provider,
+                        hint,
+                    }));
+                }
+                Err(err) => return Err(err),
+            };
+
+            emit_event(
+                events,
+                CoreEvent::RecoveryScanCompleted {
+                    session_id,
+                    summary: Box::new(summary),
+                    virtual_tree,
+                },
+            )
+            .await;
             Ok(())
         }
 
@@ -1913,6 +2083,167 @@ pub(crate) async fn execute_mock_recovery_command(
                     completed: true,
                     cancelled: false,
                 }),
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::CreateDdrescueImage {
+            source_path,
+            image_path,
+            mapfile_path,
+            options: _,
+        } => {
+            let total = 4 * 1024 * 1024u64;
+            let map = DdrescueMapfile {
+                current_pos: total,
+                current_phase: DdrescuePhase::Finished,
+                current_pass: 0,
+                total_bytes: total,
+                sector_size: 512,
+                ranges: vec![DdrescueMapRange {
+                    offset: 0,
+                    length: total,
+                    status: DdrescueRangeStatus::Finished,
+                }],
+                comments: Vec::new(),
+            };
+            let heatmap = build_bad_sector_heatmap(&map, 64);
+            emit_event(
+                events,
+                CoreEvent::DdrescueProgress(DdrescueProgress {
+                    phase: DdrescuePhase::Finished,
+                    pass: 0,
+                    bytes_rescued: total,
+                    bytes_non_tried: 0,
+                    bytes_non_trimmed: 0,
+                    bytes_non_scraped: 0,
+                    bytes_bad: 0,
+                    total_bytes: total,
+                    current_offset: total,
+                }),
+            )
+            .await;
+            emit_event(
+                events,
+                CoreEvent::DdrescueCompleted(Box::new(DdrescueSummary {
+                    source_path,
+                    image_path,
+                    mapfile_path,
+                    total_bytes: total,
+                    bytes_rescued: total,
+                    bytes_bad: 0,
+                    bytes_non_trimmed: 0,
+                    bytes_non_scraped: 0,
+                    bytes_non_tried: 0,
+                    phases_completed: vec![DdrescuePhase::Copy],
+                    retries_performed: 0,
+                    bad_ranges: Vec::new(),
+                    heatmap,
+                    completed: true,
+                    cancelled: false,
+                })),
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::SearchLostPartitions { source_path } => {
+            let report = LostPartitionReport {
+                source_path,
+                total_bytes: 64 * 1024 * 1024,
+                sector_size: 512,
+                primary_scheme: PartitionScheme::Gpt,
+                backup_gpt_valid: true,
+                partitions: vec![
+                    LostPartitionCandidate {
+                        index: 1,
+                        start_offset: 1_048_576,
+                        size_bytes: 20 * 1024 * 1024,
+                        filesystem: "NTFS".to_string(),
+                        label: Some("PrimaryData".to_string()),
+                        scheme_source: PartitionDiscoverySource::PrimaryGpt,
+                        status: LostPartitionStatus::Existing,
+                        confidence: PartitionConfidence::High,
+                        notes: vec!["Present in active GPT".to_string()],
+                    },
+                    LostPartitionCandidate {
+                        index: 2,
+                        start_offset: 24 * 1024 * 1024,
+                        size_bytes: 16 * 1024 * 1024,
+                        filesystem: "FAT32".to_string(),
+                        label: Some("LOST_USB".to_string()),
+                        scheme_source: PartitionDiscoverySource::FilesystemSignatureScan,
+                        status: LostPartitionStatus::DeletedOrLost,
+                        confidence: PartitionConfidence::High,
+                        notes: vec!["Found via FAT32 boot-sector signature scan".to_string()],
+                    },
+                ],
+                warnings: Vec::new(),
+                read_only_notice: "Strictly read-only virtual inspection: source media and MBR/GPT tables were never modified. Scan any candidate virtually via SliceReadAt.".to_string(),
+            };
+            emit_event(events, CoreEvent::LostPartitionsReady(Box::new(report))).await;
+            Ok(())
+        }
+
+        CoreCommand::ScanLostPartition {
+            source_path,
+            partition_offset: _,
+            partition_length,
+            config,
+        } => {
+            let session_id = "mock-partition-scan-1".to_string();
+            let mut candidates = mock_candidates();
+            let total_bytes = partition_length.max(1024 * 1024);
+
+            emit_event(
+                events,
+                CoreEvent::RecoveryScanProgress {
+                    session_id: session_id.clone(),
+                    progress: RecoveryScanProgress {
+                        phase: "metadata".to_string(),
+                        bytes_scanned: total_bytes / 2,
+                        total_bytes,
+                        candidates_found: candidates.len(),
+                        bad_sector_ranges: 0,
+                    },
+                },
+            )
+            .await;
+
+            for cand in &candidates {
+                emit_event(
+                    events,
+                    CoreEvent::RecoveryCandidateFound {
+                        session_id: session_id.clone(),
+                        candidate: Box::new(cand.clone()),
+                    },
+                )
+                .await;
+            }
+
+            let tree = build_virtual_tree(&[], &mut candidates, &HashMap::new());
+            let virtual_tree: Vec<VirtualTreeNode> = tree.clone().into_iter().collect();
+            let summary = RecoveryScanSummary {
+                source_path,
+                source_kind: config.source_kind,
+                filesystem: "FAT32".to_string(),
+                mode: config.mode,
+                total_bytes,
+                bytes_scanned: total_bytes,
+                candidates,
+                virtual_tree: tree,
+                bad_ranges: Vec::new(),
+                warnings: Vec::new(),
+                cancelled: false,
+            };
+            emit_event(
+                events,
+                CoreEvent::RecoveryScanCompleted {
+                    session_id,
+                    summary: Box::new(summary),
+                    virtual_tree,
+                },
             )
             .await;
             Ok(())

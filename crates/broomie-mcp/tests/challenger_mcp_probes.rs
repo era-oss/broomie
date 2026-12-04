@@ -11,11 +11,13 @@ use broomie_core::{
 use broomie_mcp::{
     MAX_JSON_RPC_LINE_BYTES, MCP_PROTOCOL_VERSION, TOOL_AUDIT_PERMISSIONS, TOOL_AUDIT_PERSISTENCE,
     TOOL_AUDIT_SECRET_HYGIENE, TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DEV_INFRA_SUMMARY,
-    TOOL_DIFF_DISK_SNAPSHOTS, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS,
-    TOOL_LIST_AI_MODELS, TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES,
-    TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_PLAN_CLEANUP, TOOL_SCAN_AGENT_STORAGE,
-    TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS,
-    TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH, error_codes, handle_json_rpc_line, run_reader_writer,
+    TOOL_DIFF_DISK_SNAPSHOTS, TOOL_EXPORT_MACHINE_BUNDLE, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT,
+    TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS, TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES,
+    TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_PLAN_CLEANUP, TOOL_PLAN_UNIVERSAL_UPGRADE,
+    TOOL_PROFILE_BOOT_TIME, TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH,
+    TOOL_SCAN_AGENT_STORAGE, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES,
+    TOOL_SCAN_OPTIMIZATIONS, TOOL_SEARCH_LOST_PARTITIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH,
+    TOOL_VOLUME_SPACE_BREAKDOWN, error_codes, handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -567,7 +569,7 @@ async fn sequential_multi_message_session_full_handshake_and_all_twenty_two_tool
     assert_eq!(responses[1]["id"], 2);
     assert_eq!(
         responses[1]["result"]["tools"].as_array().map(Vec::len),
-        Some(22)
+        Some(29)
     );
 
     for (idx, expected_id) in (2..24).zip(3_i64..=24) {
@@ -1627,6 +1629,15 @@ impl CoreBackend for RecordingReadOnlyAuditBackend {
                 deletion_mode: DeletionMode::Trash | DeletionMode::DryRun,
                 ..
             } => "GenerateCleanupPlan",
+            CoreCommand::InspectVolumeSpaceBreakdown { .. } => "InspectVolumeSpaceBreakdown",
+            CoreCommand::PlanUniversalUpgrade { .. } => "PlanUniversalUpgrade",
+            CoreCommand::ExportMachineBundle { out_path: None } => "ExportMachineBundle",
+            CoreCommand::SearchLostPartitions { .. } => "SearchLostPartitions",
+            CoreCommand::SampleProcessBandwidth {
+                enable_packet_probe: Some(false),
+            } => "SampleProcessBandwidth",
+            CoreCommand::SampleDeepSensors => "SampleDeepSensors",
+            CoreCommand::ProfileBootTime => "ProfileBootTime",
             other => {
                 let msg = format!("mutating or disallowed CoreCommand in MCP: {other:?}");
                 if let Ok(mut guard) = self.recorded_commands.lock() {
@@ -1655,7 +1666,11 @@ impl CoreBackend for RecordingReadOnlyAuditBackend {
 }
 
 #[tokio::test]
-async fn all_twenty_two_mcp_tools_dispatch_only_strictly_read_only_core_commands() {
+async fn all_twenty_nine_mcp_tools_dispatch_only_strictly_read_only_core_commands() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let img_path = tmp.path().join("probe.img");
+    std::fs::write(&img_path, vec![0u8; 4096]).expect("write probe.img");
+
     let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
     let backend: Arc<dyn CoreBackend> = Arc::new(RecordingReadOnlyAuditBackend {
         inner: MockCoreBackend::new(),
@@ -1699,6 +1714,16 @@ async fn all_twenty_two_mcp_tools_dispatch_only_strictly_read_only_core_commands
             TOOL_PLAN_CLEANUP,
             json!({ "profile": "privacy", "deletion_mode": "dry_run" }),
         ),
+        (TOOL_VOLUME_SPACE_BREAKDOWN, json!({})),
+        (TOOL_PLAN_UNIVERSAL_UPGRADE, json!({})),
+        (TOOL_EXPORT_MACHINE_BUNDLE, json!({})),
+        (
+            TOOL_SEARCH_LOST_PARTITIONS,
+            json!({ "source_path": img_path.to_string_lossy() }),
+        ),
+        (TOOL_SAMPLE_PROCESS_BANDWIDTH, json!({ "top": 10 })),
+        (TOOL_SAMPLE_DEEP_SENSORS, json!({})),
+        (TOOL_PROFILE_BOOT_TIME, json!({})),
     ];
 
     for (idx, (name, args)) in calls.into_iter().enumerate() {
@@ -1741,7 +1766,7 @@ async fn all_twenty_two_mcp_tools_dispatch_only_strictly_read_only_core_commands
     let commands = recorded.lock().expect("lock recorded").clone();
     assert!(
         !commands.is_empty(),
-        "expected recorded CoreCommands across 22 tools"
+        "expected recorded CoreCommands across 29 tools"
     );
     for cmd in &commands {
         assert!(
@@ -1764,6 +1789,13 @@ async fn all_twenty_two_mcp_tools_dispatch_only_strictly_read_only_core_commands
         "AuditSecretHygiene",
         "AuditPrivacyPermissions",
         "GenerateCleanupPlan",
+        "InspectVolumeSpaceBreakdown",
+        "PlanUniversalUpgrade",
+        "ExportMachineBundle",
+        "SearchLostPartitions",
+        "SampleProcessBandwidth",
+        "SampleDeepSensors",
+        "ProfileBootTime",
     ] {
         assert!(
             commands.iter().any(|c| c == expected),

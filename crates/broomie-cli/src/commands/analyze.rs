@@ -3,9 +3,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use broomie_core::analyzer::{
-    BrokenFilesReport, DedupeAction, DiskPathDelta, DiskSnapshotDiff, DiskTreeNode,
-    DuplicateReport, HiddenSpaceInsight, HygieneScanReport, LargeFileEntry, LargeOldFilter,
-    MediaDuplicateReport, MediaItem, MediaKind, ZeroLossDedupeReport,
+    BrokenFilesReport, DedupeAction, DiskColorMode, DiskPathDelta, DiskSnapshotDiff, DiskTreeNode,
+    DuplicateReport, FileAgeBucket, FileVisualCategory, HiddenSpaceInsight, HygieneScanReport,
+    LargeFileEntry, LargeOldFilter, MediaDuplicateReport, MediaItem, MediaKind,
+    VolumeSpaceBreakdown, ZeroLossDedupeReport, classify_file_age_bucket,
+    classify_file_visual_category,
 };
 use broomie_core::storage::DiskSnapshotSummary;
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent};
@@ -18,11 +20,28 @@ use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
 use crate::output::{format_bytes, pad_display, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColoredDiskEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+    pub category: FileVisualCategory,
+    pub age_bucket: FileAgeBucket,
+    pub tag: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyzeOutput {
     pub root: PathBuf,
     pub disk_tree: DiskTreeNode,
     pub large_files: Vec<LargeFileEntry>,
     pub hidden_space_insights: Vec<HiddenSpaceInsight>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_breakdown: Option<VolumeSpaceBreakdown>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_by: Option<DiskColorMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colored_entries: Vec<ColoredDiskEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,11 +323,43 @@ pub async fn run_analyze(
         })
         .ok_or_else(|| miette!("backend did not emit HiddenSpaceInsightsReady event"))?;
 
+    let volume_breakdown = if args.breakdown {
+        let breakdown_events = run_command(
+            backend,
+            CoreCommand::InspectVolumeSpaceBreakdown {
+                root: root.clone(),
+                scanned_bytes: disk_tree.size_bytes,
+                cloud_apparent_bytes: 0,
+            },
+        )
+        .await?;
+        let breakdown = breakdown_events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::VolumeSpaceBreakdownReady(b) => Some(*b),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit VolumeSpaceBreakdownReady event"))?;
+        Some(breakdown)
+    } else {
+        None
+    };
+
+    let color_by = args.color_by.map(Into::into);
+    let colored_entries = if let Some(mode) = color_by {
+        build_colored_entries(&disk_tree, args.top, mode)
+    } else {
+        Vec::new()
+    };
+
     let output = AnalyzeOutput {
         root,
         disk_tree,
         large_files,
         hidden_space_insights,
+        volume_breakdown,
+        color_by,
+        colored_entries,
     };
 
     if args.json {
@@ -316,6 +367,80 @@ pub async fn run_analyze(
     }
 
     write_analyze_human(out, &output, args.top, args.large)
+}
+
+fn format_visual_category(category: FileVisualCategory) -> &'static str {
+    match category {
+        FileVisualCategory::Media => "Media",
+        FileVisualCategory::Archive => "Archive",
+        FileVisualCategory::Code => "Code",
+        FileVisualCategory::Document => "Document",
+        FileVisualCategory::AppOrBinary => "App/Bin",
+        FileVisualCategory::SystemOrCache => "System/Cache",
+        FileVisualCategory::Other => "Other",
+    }
+}
+
+fn format_age_bucket(bucket: FileAgeBucket) -> &'static str {
+    match bucket {
+        FileAgeBucket::FreshLt30d => "<30d",
+        FileAgeBucket::Recent30To180d => "30-180d",
+        FileAgeBucket::Aging180To365d => "180-365d",
+        FileAgeBucket::StaleGt1y => ">1y",
+        FileAgeBucket::Unknown => "Unknown",
+    }
+}
+
+fn format_size_tier(size_bytes: u64, total_bytes: u64) -> String {
+    let pct = if total_bytes > 0 {
+        (size_bytes as f64 / total_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+    let tier = if pct >= 25.0 {
+        "Heavy"
+    } else if pct >= 5.0 {
+        "Medium"
+    } else {
+        "Light"
+    };
+    format!("{tier} {pct:.1}%")
+}
+
+fn build_colored_entries(
+    tree: &DiskTreeNode,
+    top: usize,
+    mode: DiskColorMode,
+) -> Vec<ColoredDiskEntry> {
+    let now = std::time::SystemTime::now().into();
+    tree.children
+        .iter()
+        .take(top)
+        .map(|child| {
+            let category = classify_file_visual_category(&child.path);
+            let age_bucket = classify_file_age_bucket(child.modified_at, now);
+            let tag = match mode {
+                DiskColorMode::ByType => {
+                    if child.is_dir && category == FileVisualCategory::Other {
+                        "Directory".to_string()
+                    } else {
+                        format_visual_category(category).to_string()
+                    }
+                }
+                DiskColorMode::ByAge => format_age_bucket(age_bucket).to_string(),
+                DiskColorMode::BySize => format_size_tier(child.size_bytes, tree.size_bytes),
+            };
+            ColoredDiskEntry {
+                path: child.path.clone(),
+                name: child.name.clone(),
+                size_bytes: child.size_bytes,
+                is_dir: child.is_dir,
+                category,
+                age_bucket,
+                tag,
+            }
+        })
+        .collect()
 }
 
 pub async fn run_dupes_detached(
@@ -624,9 +749,36 @@ fn write_analyze_human(
     .into_diagnostic()?;
 
     writeln!(out).into_diagnostic()?;
-    writeln!(out, "== Top Entries (limit {top}) ==").into_diagnostic()?;
+    let color_suffix = match output.color_by {
+        Some(DiskColorMode::ByType) => ", color-by: type",
+        Some(DiskColorMode::ByAge) => ", color-by: age",
+        Some(DiskColorMode::BySize) => ", color-by: size",
+        None => "",
+    };
+    writeln!(out, "== Top Entries (limit {top}{color_suffix}) ==").into_diagnostic()?;
     if tree.children.is_empty() {
         writeln!(out, "(no child entries)").into_diagnostic()?;
+    } else if !output.colored_entries.is_empty() {
+        writeln!(
+            out,
+            "{:>12}  {:<5}  {:>8}  {:<14}  PATH",
+            "SIZE", "TYPE", "FILES", "TAG"
+        )
+        .into_diagnostic()?;
+        for (child, colored) in tree.children.iter().take(top).zip(&output.colored_entries) {
+            let kind = if child.is_dir { "dir" } else { "file" };
+            let tag = format!("[{}]", colored.tag);
+            writeln!(
+                out,
+                "{:>12}  {:<5}  {:>8}  {}  {}",
+                format_bytes(child.size_bytes),
+                kind,
+                child.file_count,
+                pad_display(&tag, 14),
+                child.path.display()
+            )
+            .into_diagnostic()?;
+        }
     } else {
         writeln!(out, "{:>12}  {:<5}  {:>8}  PATH", "SIZE", "TYPE", "FILES").into_diagnostic()?;
         for child in tree.children.iter().take(top) {
@@ -640,6 +792,55 @@ fn write_analyze_human(
                 child.path.display()
             )
             .into_diagnostic()?;
+        }
+    }
+
+    if let Some(vb) = &output.volume_breakdown {
+        writeln!(out).into_diagnostic()?;
+        writeln!(out, "== Volume Space Breakdown ==").into_diagnostic()?;
+        writeln!(
+            out,
+            "Mount: {} (filesystem: {})",
+            vb.mount_point.display(),
+            vb.filesystem
+        )
+        .into_diagnostic()?;
+        writeln!(
+            out,
+            "Capacity: total={} | used={} | available={}",
+            format_bytes(vb.total_bytes),
+            format_bytes(vb.used_bytes),
+            format_bytes(vb.available_bytes)
+        )
+        .into_diagnostic()?;
+        writeln!(
+            out,
+            "Accounting: scanned={} | purgeable={} | apfs-local-snapshots={} ({} snapshot(s)) | other-container-volumes={} | unreadable-or-hidden={}",
+            format_bytes(vb.scanned_bytes),
+            format_bytes(vb.purgeable_bytes),
+            format_bytes(vb.apfs_local_snapshots_bytes),
+            vb.apfs_snapshots.len(),
+            format_bytes(vb.container_other_volumes_bytes),
+            format_bytes(vb.unreadable_or_hidden_bytes),
+        )
+        .into_diagnostic()?;
+        if vb.cloud_placeholder_apparent_bytes > 0 {
+            writeln!(
+                out,
+                "Cloud Placeholders (apparent): {}",
+                format_bytes(vb.cloud_placeholder_apparent_bytes)
+            )
+            .into_diagnostic()?;
+        }
+        for snap in &vb.apfs_snapshots {
+            let size_note = snap
+                .estimated_bytes
+                .map(|b| format!(" ({})", format_bytes(b)))
+                .unwrap_or_default();
+            writeln!(out, "  Snapshot: {}{}", snap.name, size_note).into_diagnostic()?;
+        }
+        for note in &vb.notes {
+            writeln!(out, "  Note: {note}").into_diagnostic()?;
         }
     }
 

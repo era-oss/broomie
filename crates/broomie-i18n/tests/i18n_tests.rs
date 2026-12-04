@@ -156,3 +156,72 @@ fn v0_4_0_feature_keys_present_in_both_languages() {
         assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
     }
 }
+
+#[test]
+fn v0_5_0_feature_keys_present_in_both_languages() {
+    let required_keys = [
+        "space_lens.breakdown_title",
+        "space_lens.scanned",
+        "space_lens.purgeable",
+        "space_lens.apfs_snapshots",
+        "space_lens.other_volumes",
+        "space_lens.unreadable_hidden",
+        "space_lens.basket_title",
+        "space_lens.basket_add",
+        "space_lens.basket_clear",
+        "space_lens.basket_execute",
+        "space_lens.basket_empty",
+        "space_lens.color_by_type",
+        "space_lens.color_by_age",
+        "space_lens.color_by_size",
+        "upgrade.title",
+        "upgrade.preview_plan",
+        "upgrade.apply_ready",
+        "upgrade.status_ready",
+        "upgrade.status_pinned",
+        "upgrade.status_cooldown",
+        "upgrade.status_manual",
+        "upgrade.cooldown_note",
+        "upgrade.snapshot_hook",
+        "upgrade.bundle_export",
+        "upgrade.bundle_diff",
+        "upgrade.empty",
+        "recovery.ddrescue.title",
+        "recovery.ddrescue.phase_copy",
+        "recovery.ddrescue.phase_trim",
+        "recovery.ddrescue.phase_scrape",
+        "recovery.ddrescue.phase_retry",
+        "recovery.ddrescue.heatmap",
+        "recovery.ddrescue.mapfile",
+        "recovery.partitions.title",
+        "recovery.partitions.search",
+        "recovery.partitions.virtual_scan",
+        "recovery.partitions.read_only_guard",
+        "recovery.partitions.status_existing",
+        "recovery.partitions.status_deleted",
+        "recovery.partitions.status_backup_gpt",
+        "recovery.partitions.empty",
+        "telemetry.bandwidth.title",
+        "telemetry.bandwidth.zero_driver",
+        "telemetry.bandwidth.cap_net_raw",
+        "telemetry.bandwidth.empty",
+        "telemetry.sensors.title",
+        "telemetry.sensors.apple_silicon",
+        "telemetry.sensors.linux_psi",
+        "telemetry.sensors.gpu_vram",
+        "telemetry.boot.title",
+        "telemetry.boot.total",
+        "telemetry.boot.slowest",
+        "telemetry.boot.empty",
+    ];
+
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    for key in required_keys {
+        assert!(all.contains(key), "missing v0.5.0 key in ALL_KEYS: {key}");
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        assert_ne!(en, "Unknown", "missing EN string for {key}");
+        assert_ne!(vi, "Không rõ", "missing VI string for {key}");
+        assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
+    }
+}

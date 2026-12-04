@@ -556,7 +556,17 @@ pub fn browse_snapshot_dir(
     }
 
     let mut entries = Vec::new();
-    for entry in fs::read_dir(&canon_target)? {
+    let dir_entries = fs::read_dir(&canon_target).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            RecoveryError::PermissionDenied {
+                path: canon_target.clone(),
+                hint: "Insufficient permissions to browse this snapshot directory. Grant Full Disk Access on macOS or elevated read permissions on Linux/Windows.".to_string(),
+            }
+        } else {
+            RecoveryError::Io(err)
+        }
+    })?;
+    for entry in dir_entries {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue,

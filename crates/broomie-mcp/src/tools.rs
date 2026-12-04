@@ -3,19 +3,20 @@ use std::sync::Arc;
 
 use broomie_core::analyzer::{
     BrokenFilesReport, BrowserExtensionInfo, DiskSnapshotDiff, HiddenSpaceInsight, LargeFileEntry,
-    LargeOldFilter, MediaDuplicateReport, PersistenceAuditReport, SecretHygieneReport,
+    LargeOldFilter, MachineBundle, MediaDuplicateReport, PersistenceAuditReport,
+    SecretHygieneReport, UpgradePlan, UpgradePolicy, VolumeSpaceBreakdown,
 };
 use broomie_core::cleaners::{
     CleanItem, CleanerCategory, CloudStorageSummary, DomainStorageEntry, GitHygieneReport,
     ScanFilter,
 };
 use broomie_core::monitor::{
-    AgentNode, AgentState, HardwareHealthSnapshot, JunkReport, ProcessSocketSummary,
-    ResourceSnapshot, SentinelStatus, SmartPredictiveReport, SmartTrendDelta, SystemHealthScore,
-    compute_health_score_with_hardware,
+    AgentNode, AgentState, BootProfileReport, DeepSensorsSnapshot, HardwareHealthSnapshot,
+    JunkReport, ProcessBandwidthSnapshot, ProcessSocketSummary, ResourceSnapshot, SentinelStatus,
+    SmartPredictiveReport, SmartTrendDelta, SystemHealthScore, compute_health_score_with_hardware,
 };
 use broomie_core::platform::PlatformProfile;
-use broomie_core::recovery::{AuditUndoSession, SnapshotInfo, TrashItem};
+use broomie_core::recovery::{AuditUndoSession, LostPartitionReport, SnapshotInfo, TrashItem};
 use broomie_core::storage::{DiskSnapshotSummary, SentinelEventRecord};
 use broomie_core::{
     AutoStartStatus, BroomieError, CleanupPlan, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
@@ -51,6 +52,13 @@ pub const TOOL_AUDIT_PERSISTENCE: &str = "broomie_audit_persistence";
 pub const TOOL_AUDIT_SECRET_HYGIENE: &str = "broomie_audit_secret_hygiene";
 pub const TOOL_AUDIT_PERMISSIONS: &str = "broomie_audit_permissions";
 pub const TOOL_PLAN_CLEANUP: &str = "broomie_plan_cleanup";
+pub const TOOL_VOLUME_SPACE_BREAKDOWN: &str = "broomie_volume_space_breakdown";
+pub const TOOL_PLAN_UNIVERSAL_UPGRADE: &str = "broomie_plan_universal_upgrade";
+pub const TOOL_EXPORT_MACHINE_BUNDLE: &str = "broomie_export_machine_bundle";
+pub const TOOL_SEARCH_LOST_PARTITIONS: &str = "broomie_search_lost_partitions";
+pub const TOOL_SAMPLE_PROCESS_BANDWIDTH: &str = "broomie_sample_process_bandwidth";
+pub const TOOL_SAMPLE_DEEP_SENSORS: &str = "broomie_sample_deep_sensors";
+pub const TOOL_PROFILE_BOOT_TIME: &str = "broomie_profile_boot_time";
 
 const DEFAULT_MIN_SIZE_MB: u64 = 100;
 const DEFAULT_TOP_FILES: usize = 25;
@@ -63,8 +71,10 @@ const MAX_HAMMING_DISTANCE: i64 = 16;
 const DEFAULT_SENTINEL_EVENTS_LIMIT: usize = 10;
 const DEFAULT_SECRET_AUDIT_MAX_FILES: usize = 200;
 const MAX_SECRET_AUDIT_MAX_FILES: u64 = 2000;
+const DEFAULT_PROCESS_BANDWIDTH_TOP: usize = 15;
+const MAX_PROCESS_BANDWIDTH_TOP: u64 = 100;
 
-/// Returns the 22 strictly read-only MCP tool descriptors for `tools/list`.
+/// Returns the 29 strictly read-only MCP tool descriptors for `tools/list`.
 pub fn list_tools() -> Vec<ToolDefinition> {
     let ro = ToolAnnotations::read_only();
     vec![
@@ -407,6 +417,110 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_VOLUME_SPACE_BREAKDOWN.to_string(),
+            description: "Strictly read-only volume space breakdown reconciling total, used, available, purgeable, APFS local snapshots, sibling container volumes, and unreadable/hidden space for a target path (defaults to user home directory). Never modifies disk.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Target directory or volume path to inspect (defaults to user home directory)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_PLAN_UNIVERSAL_UPGRADE.to_string(),
+            description: "Strictly read-only universal package upgrade planner that previews available updates across detected package managers while respecting package pins and release-age cooldowns. Never installs or upgrades packages.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "managers": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional allow-list of package managers to include (e.g. ['brew', 'cargo', 'pacman'])."
+                    },
+                    "pinned_packages": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional package names or manager-scoped specs (e.g. 'ripgrep' or 'brew:ripgrep') to mark as pinned."
+                    },
+                    "min_release_age_days": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional supply-chain cooldown in whole days required before a release becomes eligible."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_EXPORT_MACHINE_BUNDLE.to_string(),
+            description: "Strictly read-only machine package inventory returning a declarative MachineBundle JSON payload directly in the MCP response without writing any files to disk.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_SEARCH_LOST_PARTITIONS.to_string(),
+            description: "Strictly read-only lost-partition discovery across a disk image or block source (GPT, backup GPT, MBR, and filesystem boot-sector signature scan). Validates that source_path exists and never writes to partition tables or media.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "source_path": {
+                        "type": "string",
+                        "description": "Existing disk image file or raw device path to inspect read-only."
+                    }
+                },
+                "required": ["source_path"],
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_SAMPLE_PROCESS_BANDWIDTH.to_string(),
+            description: "Strictly read-only, zero-driver per-process and per-remote-host network bandwidth telemetry snapshot using kernel socket counters without loading packet-capture drivers.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "top": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Maximum number of processes to return, clamped to 1..=100 (default: 15)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_SAMPLE_DEEP_SENSORS.to_string(),
+            description: "Strictly read-only deep hardware sensor snapshot covering Apple Silicon rootless sensors, Linux PSI stall metrics, and GPU/VRAM per-device and per-process telemetry.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_PROFILE_BOOT_TIME.to_string(),
+            description: "Strictly read-only OS boot-time profiler returning firmware, loader, kernel, userspace phase spans, slowest services, and critical-path chains without modifying boot configuration.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
             annotations: ro,
         },
     ]
@@ -474,8 +588,25 @@ pub(crate) async fn call_tool_rpc_cancellable(
         TOOL_AUDIT_SECRET_HYGIENE => handle_audit_secret_hygiene(arguments, backend, cancel).await,
         TOOL_AUDIT_PERMISSIONS => handle_audit_permissions(arguments, backend, cancel).await,
         TOOL_PLAN_CLEANUP => handle_plan_cleanup(arguments, backend, cancel).await,
+        TOOL_VOLUME_SPACE_BREAKDOWN => {
+            handle_volume_space_breakdown(arguments, backend, cancel).await
+        }
+        TOOL_PLAN_UNIVERSAL_UPGRADE => {
+            handle_plan_universal_upgrade(arguments, backend, cancel).await
+        }
+        TOOL_EXPORT_MACHINE_BUNDLE => {
+            handle_export_machine_bundle(arguments, backend, cancel).await
+        }
+        TOOL_SEARCH_LOST_PARTITIONS => {
+            handle_search_lost_partitions(arguments, backend, cancel).await
+        }
+        TOOL_SAMPLE_PROCESS_BANDWIDTH => {
+            handle_sample_process_bandwidth(arguments, backend, cancel).await
+        }
+        TOOL_SAMPLE_DEEP_SENSORS => handle_sample_deep_sensors(arguments, backend, cancel).await,
+        TOOL_PROFILE_BOOT_TIME => handle_profile_boot_time(arguments, backend, cancel).await,
         other => Ok(CallToolResult::err_message(format!(
-            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}, {TOOL_SMART_CARE}, {TOOL_SCAN_MEDIA_DUPLICATES}, {TOOL_SCAN_BROKEN_FILES}, {TOOL_LIST_TRASH}, {TOOL_LIST_SNAPSHOTS}, {TOOL_CLOUD_STORAGE_SUMMARY}, {TOOL_DIFF_DISK_SNAPSHOTS}, {TOOL_LIST_BROWSER_EXTENSIONS}, {TOOL_LIST_AI_MODELS}, {TOOL_SCAN_AGENT_STORAGE}, {TOOL_LIST_GIT_WORKTREES}, {TOOL_DEV_INFRA_SUMMARY}, {TOOL_AUDIT_PERSISTENCE}, {TOOL_AUDIT_SECRET_HYGIENE}, {TOOL_AUDIT_PERMISSIONS}, {TOOL_PLAN_CLEANUP}."
+            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}, {TOOL_SMART_CARE}, {TOOL_SCAN_MEDIA_DUPLICATES}, {TOOL_SCAN_BROKEN_FILES}, {TOOL_LIST_TRASH}, {TOOL_LIST_SNAPSHOTS}, {TOOL_CLOUD_STORAGE_SUMMARY}, {TOOL_DIFF_DISK_SNAPSHOTS}, {TOOL_LIST_BROWSER_EXTENSIONS}, {TOOL_LIST_AI_MODELS}, {TOOL_SCAN_AGENT_STORAGE}, {TOOL_LIST_GIT_WORKTREES}, {TOOL_DEV_INFRA_SUMMARY}, {TOOL_AUDIT_PERSISTENCE}, {TOOL_AUDIT_SECRET_HYGIENE}, {TOOL_AUDIT_PERMISSIONS}, {TOOL_PLAN_CLEANUP}, {TOOL_VOLUME_SPACE_BREAKDOWN}, {TOOL_PLAN_UNIVERSAL_UPGRADE}, {TOOL_EXPORT_MACHINE_BUNDLE}, {TOOL_SEARCH_LOST_PARTITIONS}, {TOOL_SAMPLE_PROCESS_BANDWIDTH}, {TOOL_SAMPLE_DEEP_SENSORS}, {TOOL_PROFILE_BOOT_TIME}."
         ))),
     }
 }
@@ -1935,6 +2066,274 @@ async fn handle_plan_cleanup(
         apply_command_hint,
     };
     Ok(CallToolResult::ok_json(&output)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VolumeSpaceBreakdownArgs {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+async fn handle_volume_space_breakdown(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: VolumeSpaceBreakdownArgs = parse_args(arguments, TOOL_VOLUME_SPACE_BREAKDOWN)?;
+    let root = resolve_scan_root(args.path, backend, TOOL_VOLUME_SPACE_BREAKDOWN)?;
+
+    let events = run_command(
+        backend,
+        CoreCommand::InspectVolumeSpaceBreakdown {
+            root,
+            scanned_bytes: 0,
+            cloud_apparent_bytes: 0,
+        },
+        cancel,
+    )
+    .await?;
+    let breakdown: VolumeSpaceBreakdown = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::VolumeSpaceBreakdownReady(breakdown) => Some(*breakdown),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("VolumeSpaceBreakdownReady"))?;
+
+    Ok(CallToolResult::ok_json(&breakdown)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanUniversalUpgradeArgs {
+    #[serde(default)]
+    managers: Option<Vec<String>>,
+    #[serde(default)]
+    pinned_packages: Option<Vec<String>>,
+    #[serde(default)]
+    min_release_age_days: Option<i64>,
+}
+
+fn validate_non_empty_string_list(
+    values: Option<Vec<String>>,
+    field: &str,
+    tool_name: &str,
+) -> Result<Vec<String>, McpError> {
+    let mut out = Vec::new();
+    if let Some(items) = values {
+        for item in items {
+            if item.trim().is_empty() {
+                return Err(McpError::InvalidParams(format!(
+                    "Invalid arguments for {tool_name}: '{field}' entries must not be empty"
+                )));
+            }
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
+async fn handle_plan_universal_upgrade(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: PlanUniversalUpgradeArgs = parse_args(arguments, TOOL_PLAN_UNIVERSAL_UPGRADE)?;
+    let has_override = args.managers.is_some()
+        || args.pinned_packages.is_some()
+        || args.min_release_age_days.is_some();
+
+    let included_managers =
+        validate_non_empty_string_list(args.managers, "managers", TOOL_PLAN_UNIVERSAL_UPGRADE)?;
+    let pinned_packages = validate_non_empty_string_list(
+        args.pinned_packages,
+        "pinned_packages",
+        TOOL_PLAN_UNIVERSAL_UPGRADE,
+    )?;
+    let min_release_age_days = match args.min_release_age_days {
+        None => 0,
+        Some(v) if v >= 0 => u32::try_from(v).map_err(|_| {
+            McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_PLAN_UNIVERSAL_UPGRADE}: 'min_release_age_days' is out of range"
+            ))
+        })?,
+        Some(_) => {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_PLAN_UNIVERSAL_UPGRADE}: 'min_release_age_days' must be at least 0"
+            )));
+        }
+    };
+
+    let policy_override = has_override.then_some(UpgradePolicy {
+        pinned_packages,
+        min_release_age_days,
+        pre_upgrade_snapshot: false,
+        included_managers,
+        excluded_managers: Vec::new(),
+    });
+
+    // Strictly read-only preview: NEVER dispatches ApplyUniversalUpgrade.
+    let events = run_command(
+        backend,
+        CoreCommand::PlanUniversalUpgrade { policy_override },
+        cancel,
+    )
+    .await?;
+    let plan: UpgradePlan = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::UniversalUpgradePlanReady(plan) => Some(*plan),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("UniversalUpgradePlanReady"))?;
+
+    Ok(CallToolResult::ok_json(&plan)?)
+}
+
+async fn handle_export_machine_bundle(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    // Strictly in-memory MCP response: NEVER passes out_path: Some(_).
+    run_empty_command_json::<MachineBundle, _>(
+        arguments,
+        backend,
+        cancel,
+        TOOL_EXPORT_MACHINE_BUNDLE,
+        CoreCommand::ExportMachineBundle { out_path: None },
+        "MachineBundleReady",
+        |ev| match ev {
+            CoreEvent::MachineBundleReady { bundle, .. } => Some(*bundle),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchLostPartitionsArgs {
+    source_path: String,
+}
+
+async fn handle_search_lost_partitions(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: SearchLostPartitionsArgs = parse_args(arguments, TOOL_SEARCH_LOST_PARTITIONS)?;
+    if args.source_path.trim().is_empty() {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid arguments for {TOOL_SEARCH_LOST_PARTITIONS}: 'source_path' must not be empty"
+        )));
+    }
+    let source_path = PathBuf::from(args.source_path);
+    if !source_path.exists() {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid arguments for {TOOL_SEARCH_LOST_PARTITIONS}: 'source_path' does not exist: {}",
+            source_path.display()
+        )));
+    }
+
+    let events = run_command(
+        backend,
+        CoreCommand::SearchLostPartitions { source_path },
+        cancel,
+    )
+    .await?;
+    let report: LostPartitionReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::LostPartitionsReady(report) => Some(*report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("LostPartitionsReady"))?;
+
+    Ok(CallToolResult::ok_json(&report)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SampleProcessBandwidthArgs {
+    #[serde(default)]
+    top: Option<i64>,
+}
+
+async fn handle_sample_process_bandwidth(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: SampleProcessBandwidthArgs = parse_args(arguments, TOOL_SAMPLE_PROCESS_BANDWIDTH)?;
+    let top = parse_positive_bounded_usize(
+        args.top,
+        "top",
+        TOOL_SAMPLE_PROCESS_BANDWIDTH,
+        MAX_PROCESS_BANDWIDTH_TOP,
+    )?
+    .unwrap_or(DEFAULT_PROCESS_BANDWIDTH_TOP);
+
+    // Always zero-driver safe in MCP: never enables packet capture probes.
+    let events = run_command(
+        backend,
+        CoreCommand::SampleProcessBandwidth {
+            enable_packet_probe: Some(false),
+        },
+        cancel,
+    )
+    .await?;
+    let mut snapshot: ProcessBandwidthSnapshot = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::ProcessBandwidthReady(snapshot) => Some(*snapshot),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("ProcessBandwidthReady"))?;
+
+    snapshot.processes.truncate(top);
+    Ok(CallToolResult::ok_json(&snapshot)?)
+}
+
+async fn handle_sample_deep_sensors(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    run_empty_command_json::<DeepSensorsSnapshot, _>(
+        arguments,
+        backend,
+        cancel,
+        TOOL_SAMPLE_DEEP_SENSORS,
+        CoreCommand::SampleDeepSensors,
+        "DeepSensorsReady",
+        |ev| match ev {
+            CoreEvent::DeepSensorsReady(snapshot) => Some(*snapshot),
+            _ => None,
+        },
+    )
+    .await
+}
+
+async fn handle_profile_boot_time(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    run_empty_command_json::<BootProfileReport, _>(
+        arguments,
+        backend,
+        cancel,
+        TOOL_PROFILE_BOOT_TIME,
+        CoreCommand::ProfileBootTime,
+        "BootProfileReady",
+        |ev| match ev {
+            CoreEvent::BootProfileReady(report) => Some(*report),
+            _ => None,
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -14,7 +14,8 @@ use super::{
     strip_bundle_entry_suffix,
 };
 use super::{
-    AppSource, InstalledApp, RemnantKind, is_real_home as shared_is_real_home, run_command_optional,
+    AppSource, InstalledApp, RemnantKind, is_real_home as shared_is_real_home,
+    path_install_timestamp, run_command_optional,
 };
 
 pub(super) fn collect_macos_installed_apps(
@@ -146,6 +147,7 @@ pub fn parse_brew_versions(output: &str) -> Vec<InstalledApp> {
             version,
             install_path: None,
             estimated_size_bytes: None,
+            installed_at: None,
             source: AppSource::Brew,
         });
     }
@@ -191,12 +193,14 @@ fn collect_macos_app_bundles_depth(
             continue;
         }
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            let installed_at = path_install_timestamp(&path);
             out.push(InstalledApp {
                 name: stem.to_string(),
                 identifier: stem.to_string(),
                 version: None,
                 install_path: Some(path),
                 estimated_size_bytes: None,
+                installed_at,
                 source: AppSource::MacAppBundle,
             });
         }
@@ -313,6 +317,7 @@ pub fn parse_macos_info_plist(content: &str, bundle_path: &Path) -> Option<Insta
         version,
         install_path: Some(bundle_path.to_path_buf()),
         estimated_size_bytes: None,
+        installed_at: path_install_timestamp(bundle_path),
         source: AppSource::MacAppBundle,
     })
 }

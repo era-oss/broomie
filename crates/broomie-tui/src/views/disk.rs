@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 
 use broomie_core::Language;
-use broomie_core::analyzer::MediaKind;
+use broomie_core::analyzer::{
+    DiskColorMode, FileAgeBucket, FileVisualCategory, MediaKind, classify_file_age_bucket,
+    classify_file_visual_category,
+};
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Cell, List, ListItem, Paragraph, Row, Table, Wrap,
@@ -72,34 +75,33 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             })
         }
         DiskSubView::Tree => {
-            if state.disk_bar_mode {
+            let color_lbl = match state.disk_color_mode {
+                DiskColorMode::ByType => tr(state.language, "space_lens.color_by_type"),
+                DiskColorMode::ByAge => tr(state.language, "space_lens.color_by_age"),
+                DiskColorMode::BySize => tr(state.language, "space_lens.color_by_size"),
+            };
+            if !state.collector_basket.is_empty() {
                 Some(Span::styled(
-                    format!(" [b] {} ", tr(state.language, "disk.tree_bars_badge")),
+                    format!(
+                        " [c] {color_lbl} │ Basket: {} • {} ",
+                        state.collector_basket.len(),
+                        format_bytes(state.collector_basket.total_bytes())
+                    ),
                     palette.pill_accent_style(),
                 ))
-            } else if !state.disk_snapshots.is_empty() {
+            } else if state.disk_bar_mode {
                 Some(Span::styled(
                     format!(
-                        " {}: {} ",
-                        tr(state.language, "snapshot.list"),
-                        state.disk_snapshots.len()
+                        " [b] {} │ [c] {color_lbl} ",
+                        tr(state.language, "disk.tree_bars_badge")
                     ),
-                    palette.pill_secondary_style(),
-                ))
-            } else if let Some(cs) = &state.cloud_storage
-                && (cs.total_hydrated_bytes > 0 || cs.total_dataless_placeholders > 0)
-            {
-                Some(Span::styled(
-                    format!(
-                        " {}: {} ({}) ",
-                        tr(state.language, "cloud.title"),
-                        format_bytes(cs.total_hydrated_bytes),
-                        cs.total_dataless_placeholders
-                    ),
-                    palette.pill_secondary_style(),
+                    palette.pill_accent_style(),
                 ))
             } else {
-                None
+                Some(Span::styled(
+                    format!(" [c] {color_lbl} "),
+                    palette.pill_secondary_style(),
+                ))
             }
         }
     };
@@ -272,6 +274,17 @@ fn render_tree_master(
         body_area = chunks[0];
     }
 
+    if (state.volume_space_breakdown.is_some() || !state.collector_basket.is_empty())
+        && body_area.height >= 4
+    {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(2)])
+            .split(body_area);
+        render_space_lens_summary_strip(frame, chunks[0], state, &palette);
+        body_area = chunks[1];
+    }
+
     if state.disk_bar_mode {
         let bar_w = if body_area.width >= 100 {
             20
@@ -300,19 +313,25 @@ fn render_tree_master(
             return;
         }
 
+        let now = Utc::now();
         let list_items: Vec<ListItem<'_>> = bar_rows
             .iter()
             .map(|row| {
                 let pct = f64::from(row.ratio) * 100.0;
-                let bar_color = if pct >= 50.0 {
-                    palette.danger
-                } else if pct >= 20.0 {
-                    palette.warning
-                } else if row.depth <= 1 {
-                    palette.accent
-                } else {
-                    palette.info
-                };
+                let (color_tag, bar_color) = disk_node_color_tag(
+                    state.disk_color_mode,
+                    &row.path,
+                    row.is_dir,
+                    None,
+                    f64::from(row.ratio),
+                    now,
+                    &palette,
+                );
+                let in_basket = state
+                    .collector_basket
+                    .items()
+                    .iter()
+                    .any(|b| b.path == row.path);
                 let indent = if row.depth == 0 {
                     String::new()
                 } else {
@@ -340,7 +359,7 @@ fn render_tree_master(
                 } else {
                     Style::default().fg(palette.fg)
                 };
-                ListItem::new(Line::from(vec![
+                let mut spans = vec![
                     Span::styled(
                         format!("{:>9} ", format_bytes(row.size_bytes)),
                         Style::default().fg(palette.warning),
@@ -349,7 +368,12 @@ fn render_tree_master(
                     Span::styled(format!("{} ", row.bar), Style::default().fg(bar_color)),
                     Span::styled(indent, palette.subtle_border_style()),
                     Span::styled(label, name_style),
-                ]))
+                    Span::styled(format!(" {color_tag}"), Style::default().fg(bar_color)),
+                ];
+                if in_basket {
+                    spans.push(Span::styled(" [B]", palette.pill_accent_style()));
+                }
+                ListItem::new(Line::from(spans))
             })
             .collect();
 
@@ -384,19 +408,37 @@ fn render_tree_master(
         ]));
     }
 
+    let now = Utc::now();
     for child in state.filtered_disk_children() {
         let ratio = (child.size_bytes as f64 / total as f64).clamp(0.0, 1.0);
         let pct = ratio * 100.0;
         let bar = fractional_bar(ratio, bar_w, state.icon_set);
         let kind = if child.is_dir { "/" } else { "" };
         let icon = if child.is_dir { g.folder } else { g.file };
-        let bar_color = if pct >= 50.0 {
-            palette.warning
-        } else {
-            palette.accent
-        };
+        let (color_tag, bar_color) = disk_node_color_tag(
+            state.disk_color_mode,
+            &child.path,
+            child.is_dir,
+            child.modified_at,
+            ratio,
+            now,
+            &palette,
+        );
+        let in_basket = state
+            .collector_basket
+            .items()
+            .iter()
+            .any(|b| b.path == child.path);
+        let mut entry_spans = vec![
+            Span::raw(format!("{icon} {}{kind} ", child.name)),
+            Span::styled(color_tag, Style::default().fg(bar_color)),
+        ];
+        if in_basket {
+            entry_spans.push(Span::raw(" "));
+            entry_spans.push(Span::styled("[B]", palette.pill_accent_style()));
+        }
         table_rows.push(Row::new(vec![
-            Cell::from(format!("{icon} {}{}", child.name, kind)),
+            Cell::from(Line::from(entry_spans)),
             Cell::from(format!("{:>9}", format_bytes(child.size_bytes))),
             Cell::from(Line::from(vec![
                 Span::styled(bar, Style::default().fg(bar_color)),
@@ -730,10 +772,274 @@ fn render_tree_inspector(
     append_hidden_space_insights_lines(&mut lines, state, &palette);
     append_cloud_storage_lines(&mut lines, state, &palette);
     append_disk_snapshots_lines(&mut lines, state, &palette);
+    append_volume_space_breakdown_lines(&mut lines, state, &palette);
+    append_collector_basket_lines(&mut lines, state, &palette);
 
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
     state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn disk_node_color_tag(
+    mode: DiskColorMode,
+    path: &std::path::Path,
+    is_dir: bool,
+    modified_at: Option<DateTime<Utc>>,
+    ratio: f64,
+    now: DateTime<Utc>,
+    palette: &ThemePalette,
+) -> (&'static str, Color) {
+    match mode {
+        DiskColorMode::ByType => {
+            let cat = classify_file_visual_category(path);
+            match cat {
+                FileVisualCategory::Media => ("[Media]", palette.accent),
+                FileVisualCategory::Archive => ("[Archive]", palette.warning),
+                FileVisualCategory::Code => ("[Code]", palette.info),
+                FileVisualCategory::Document => ("[Doc]", palette.success),
+                FileVisualCategory::AppOrBinary => ("[App]", palette.accent_secondary),
+                FileVisualCategory::SystemOrCache => ("[Cache]", palette.danger),
+                FileVisualCategory::Other => {
+                    if is_dir {
+                        ("[Dir]", palette.info)
+                    } else {
+                        ("[Other]", palette.fg_muted)
+                    }
+                }
+            }
+        }
+        DiskColorMode::ByAge => match classify_file_age_bucket(modified_at, now) {
+            FileAgeBucket::FreshLt30d => ("[<30d]", palette.success),
+            FileAgeBucket::Recent30To180d => ("[30-180d]", palette.info),
+            FileAgeBucket::Aging180To365d => ("[180-365d]", palette.warning),
+            FileAgeBucket::StaleGt1y => ("[>1y]", palette.danger),
+            FileAgeBucket::Unknown => ("[?age]", palette.fg_muted),
+        },
+        DiskColorMode::BySize => {
+            let pct = ratio * 100.0;
+            if pct >= 50.0 {
+                ("[>=50%]", palette.danger)
+            } else if pct >= 20.0 {
+                ("[>=20%]", palette.warning)
+            } else if pct >= 5.0 {
+                ("[>=5%]", palette.accent)
+            } else {
+                ("[<5%]", palette.fg_muted)
+            }
+        }
+    }
+}
+
+fn render_space_lens_summary_strip(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let lang = state.language;
+    let mut spans = Vec::new();
+    if let Some(bd) = &state.volume_space_breakdown {
+        spans.push(Span::styled(
+            format!(
+                "{}: {} ",
+                tr(lang, "space_lens.scanned"),
+                format_bytes(bd.scanned_bytes)
+            ),
+            Style::default().fg(palette.info),
+        ));
+        spans.push(Span::styled(
+            format!(
+                "│ {}: {} ",
+                tr(lang, "space_lens.purgeable"),
+                format_bytes(bd.purgeable_bytes)
+            ),
+            Style::default().fg(palette.success),
+        ));
+        spans.push(Span::styled(
+            format!(
+                "│ {}: {} ",
+                tr(lang, "space_lens.apfs_snapshots"),
+                format_bytes(bd.apfs_local_snapshots_bytes)
+            ),
+            Style::default().fg(palette.warning),
+        ));
+        spans.push(Span::styled(
+            format!(
+                "│ {}: {} ",
+                tr(lang, "space_lens.other_volumes"),
+                format_bytes(bd.container_other_volumes_bytes)
+            ),
+            palette.muted_style(),
+        ));
+        spans.push(Span::styled(
+            format!(
+                "│ {}: {} ",
+                tr(lang, "space_lens.unreadable_hidden"),
+                format_bytes(bd.unreadable_or_hidden_bytes)
+            ),
+            Style::default().fg(palette.danger),
+        ));
+    }
+    let basket_badge = format!(
+        "Basket: {} items • {}",
+        state.collector_basket.len(),
+        format_bytes(state.collector_basket.total_bytes())
+    );
+    if !spans.is_empty() {
+        spans.push(Span::raw(" │ "));
+    }
+    spans.push(Span::styled(
+        basket_badge,
+        if state.collector_basket.is_empty() {
+            palette.muted_style()
+        } else {
+            palette.pill_accent_style()
+        },
+    ));
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(palette.surface_style()),
+        area,
+    );
+}
+
+fn append_volume_space_breakdown_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let Some(bd) = &state.volume_space_breakdown else {
+        return;
+    };
+    let lang = state.language;
+    if !lines.is_empty() {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        tr(lang, "space_lens.breakdown_title"),
+        Style::default()
+            .fg(palette.accent_secondary)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(format!(
+        "  {} ({}) — {} / {} free",
+        bd.mount_point.display(),
+        bd.filesystem,
+        format_bytes(bd.used_bytes),
+        format_bytes(bd.available_bytes)
+    )));
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("  • {}: ", tr(lang, "space_lens.scanned")),
+            palette.muted_style(),
+        ),
+        Span::styled(
+            format_bytes(bd.scanned_bytes),
+            Style::default().fg(palette.info),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("  • {}: ", tr(lang, "space_lens.purgeable")),
+            palette.muted_style(),
+        ),
+        Span::styled(
+            format_bytes(bd.purgeable_bytes),
+            Style::default().fg(palette.success),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("  • {}: ", tr(lang, "space_lens.apfs_snapshots")),
+            palette.muted_style(),
+        ),
+        Span::styled(
+            format_bytes(bd.apfs_local_snapshots_bytes),
+            Style::default().fg(palette.warning),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("  • {}: ", tr(lang, "space_lens.other_volumes")),
+            palette.muted_style(),
+        ),
+        Span::raw(format_bytes(bd.container_other_volumes_bytes)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("  • {}: ", tr(lang, "space_lens.unreadable_hidden")),
+            palette.muted_style(),
+        ),
+        Span::styled(
+            format_bytes(bd.unreadable_or_hidden_bytes),
+            Style::default().fg(palette.danger),
+        ),
+    ]));
+}
+
+fn append_collector_basket_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let lang = state.language;
+    if !lines.is_empty() {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{} ", tr(lang, "space_lens.basket_title")),
+            Style::default()
+                .fg(palette.accent_secondary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "({} items • {})",
+                state.collector_basket.len(),
+                format_bytes(state.collector_basket.total_bytes())
+            ),
+            Style::default().fg(palette.accent),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "[a] {} · [B] {} · [X] {}",
+            tr(lang, "space_lens.basket_add"),
+            tr(lang, "space_lens.basket_execute"),
+            tr(lang, "space_lens.basket_clear"),
+        ),
+        palette.muted_style(),
+    )));
+    if state.collector_basket.is_empty() {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "space_lens.basket_empty"),
+            palette.muted_style(),
+        )));
+    } else {
+        for item in state.collector_basket.items().iter().take(6) {
+            lines.push(Line::from(vec![
+                Span::styled("  • ", Style::default().fg(palette.accent)),
+                Span::styled(
+                    format!("{} ", format_bytes(item.size_bytes)),
+                    Style::default().fg(palette.warning),
+                ),
+                Span::raw(item.path.display().to_string()),
+            ]));
+        }
+        if state.collector_basket.len() > 6 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  +{} {}",
+                    state.collector_basket.len() - 6,
+                    tr(lang, "tools.more_suffix")
+                ),
+                palette.muted_style(),
+            )));
+        }
+    }
 }
 
 fn format_signed_i128_bytes(bytes: i128) -> String {

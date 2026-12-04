@@ -154,7 +154,25 @@ impl CleanerRegistry {
             if cancel.is_cancelled() {
                 return Err(CleanerError::Cancelled);
             }
-            let mut items = module.scan(&cached_ctx, cancel).await?;
+            let meta = module.meta();
+            let mut items = match module.scan(&cached_ctx, cancel).await {
+                Ok(items) => items,
+                Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
+                Err(err) => {
+                    tracing::warn!(
+                        module = %meta.id,
+                        cleaner = %meta.name,
+                        category = ?meta.category,
+                        error = %err,
+                        "cleaner module scan failed"
+                    );
+                    return Err(CleanerError::ModuleScanFailed {
+                        module_id: meta.id,
+                        module_name: meta.name,
+                        message: err.to_string(),
+                    });
+                }
+            };
             if !filter.include_elevation_locked {
                 items.retain(|item| item.requires_elevation.is_none());
             }

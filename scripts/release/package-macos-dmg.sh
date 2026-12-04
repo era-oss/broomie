@@ -85,6 +85,14 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Broomie inspects Desktop files when you analyze disk space, find duplicates, or scan caches.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>Broomie inspects Documents files when you analyze disk space, find duplicates, or scan developer artifacts.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>Broomie scans Downloads for old installer packages (.dmg/.pkg), large files, and duplicates.</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>Broomie inspects removable volumes when you run external-drive cleanup or read-only data recovery.</string>
 </dict>
 </plist>
 EOF
@@ -152,6 +160,8 @@ if [[ -n "${APPLE_CERTIFICATE_BASE64:-}" && -n "${APPLE_CERTIFICATE_PASSWORD:-}"
   fi
 else
   echo "info: Apple signing secrets unset; applying ad-hoc codesign to Broomie.app."
+  codesign --force --sign - "$MACOS_DIR/broomie"
+  codesign --force --sign - "$MACOS_DIR/broomie-gui"
   codesign --force --deep --sign - "$APP_DIR"
   codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 fi

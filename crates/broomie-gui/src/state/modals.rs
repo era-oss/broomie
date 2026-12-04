@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use broomie_core::analyzer::DedupeAction;
+use broomie_core::analyzer::{BasketItem, DedupeAction, UpgradePlan};
 use broomie_core::cleaners::CleanItem;
 use broomie_core::monitor::ReapAction;
 use broomie_core::platform::ElevationPlan;
@@ -131,6 +131,14 @@ pub enum GuiConfirmAction {
         path: PathBuf,
         dry_run: bool,
     },
+    CleanCollectorBasket {
+        items: Vec<BasketItem>,
+        mode: DeletionMode,
+    },
+    ApplyUniversalUpgrade {
+        plan: Box<UpgradePlan>,
+        dry_run: bool,
+    },
     ApplyUpdate,
     StopDaemon,
 }
@@ -220,6 +228,9 @@ pub enum CommandPaletteAction {
     OpenJobsDrawer,
     CheckForUpdates,
     ExportCleanReport,
+    SampleProcessBandwidth,
+    SampleDeepSensors,
+    ProfileBootTime,
 }
 
 /// Display entry in the Command Palette.

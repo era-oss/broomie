@@ -13,9 +13,11 @@ pub mod persistence;
 pub mod privacy_audit;
 pub mod reflink;
 pub mod secret_hygiene;
+pub mod space_lens;
 pub mod startup;
 pub mod treemap;
 pub mod uninstaller;
+pub mod upgrade;
 
 pub use browser_extensions::{BrowserExtensionInfo, list_browser_extensions};
 pub use disk_snapshot::{
@@ -26,8 +28,9 @@ pub use disk_snapshot::{
 pub use disk_tree::query_apfs_clone_info;
 pub use disk_tree::{
     ApfsCloneInfo, ApfsCloneTracker, DiskTreeCloudStats, DiskTreeNode, HiddenSpaceInsight,
-    LargeFileEntry, LargeOldFilter, MftRecordEntry, build_disk_tree_from_mft_records,
-    collect_hidden_space_insights, find_large_old_files, scan_disk_tree,
+    LargeFileEntry, LargeOldFilter, MftRecordEntry, NtfsBootSector, NtfsDataRun,
+    build_disk_tree_from_mft_records, collect_hidden_space_insights, find_large_old_files,
+    parse_mft_data_runs, parse_mft_records_from_slice, parse_ntfs_boot_sector, scan_disk_tree,
     scan_disk_tree_with_cloud_stats,
 };
 pub use duplicates::{
@@ -43,8 +46,14 @@ pub use media_dedupe::{
     compute_image_dhash, find_media_duplicates, hamming_distance,
 };
 pub use outdated::{
-    OutdatedPackage, OutdatedReport, collect_outdated_packages, parse_brew_outdated_json,
-    parse_flatpak_updates, parse_mise_outdated_json, parse_pacman_qu, parse_winget_upgrade,
+    OutdatedPackage, OutdatedReport, SUPPORTED_UPGRADE_MANAGERS, collect_outdated_packages,
+    parse_apt_upgradable, parse_brew_outdated_json, parse_bun_outdated, parse_cargo_install_update,
+    parse_choco_outdated, parse_composer_outdated_json, parse_dnf_check_update,
+    parse_flatpak_updates, parse_gem_outdated, parse_mas_outdated, parse_mise_outdated_json,
+    parse_nix_env_dry_run, parse_npm_outdated_json, parse_pacman_qu, parse_pip_outdated_json,
+    parse_pipx_list_json, parse_pnpm_outdated_json, parse_rustup_check, parse_scoop_status,
+    parse_snap_refresh_list, parse_sparkle_info_plist, parse_uv_outdated_json,
+    parse_winget_upgrade,
 };
 pub use persistence::{
     PersistenceAuditReport, PersistenceCategory, PersistenceEntry, PersistenceScope,
@@ -67,6 +76,12 @@ pub use secret_hygiene::{
     audit_secret_hygiene, audit_secret_hygiene_with_roots, redact_secret,
     scan_text_redacted_tokens,
 };
+pub use space_lens::{
+    ApfsContainerAccounting, ApfsLocalSnapshotEntry, BasketAddOutcome, BasketItem, CollectorBasket,
+    DiskColorMode, FileAgeBucket, FileVisualCategory, VolumeSpaceBreakdown,
+    classify_file_age_bucket, classify_file_visual_category, inspect_volume_space_breakdown,
+    parse_df_pk_line, parse_diskutil_apfs_list, parse_tmutil_local_snapshots,
+};
 pub use startup::{StartupBackend, StartupEntry, list_startup_entries, set_startup_enabled};
 pub use treemap::{NestedBarRow, TreemapRect, build_nested_bar_rows, compute_squarified_treemap};
 pub use uninstaller::{
@@ -78,4 +93,11 @@ pub use uninstaller::{
     list_installed_apps, matches_bundle_id_dot_boundary, official_uninstaller_warning,
     parse_info_plist_strings_name, parse_lsbom_paths, parse_windows_silent_uninstall_plan,
     parse_windows_uninstall_entries, scan_config_references,
+};
+pub use upgrade::{
+    BundlePackageChange, BundlePackageEntry, MachineBundle, MachineBundleDiff, SparkleAppInfo,
+    UniversalUpgradeCandidate, UpgradeDecision, UpgradePlan, UpgradePlanItem, UpgradePolicy,
+    build_upgrade_command_argv, build_upgrade_plan, diff_machine_bundles,
+    discover_sparkle_apps_in_dirs, export_machine_bundle, parse_sparkle_appcast_xml,
+    plan_universal_upgrades, validate_safe_package_name,
 };

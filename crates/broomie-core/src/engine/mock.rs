@@ -5,13 +5,15 @@ use std::sync::RwLock;
 use async_trait::async_trait;
 use broomie_analyzer::{
     AppPermissionEntry, AppRemnant, AppSource, BadExtensionEntry, BrokenFileEntry,
-    BrokenFilesReport, BrowserExtensionInfo, ConfigReference, DiskTreeNode, DuplicateGroup,
-    DuplicateReport, HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry,
+    BrokenFilesReport, BrowserExtensionInfo, BundlePackageChange, BundlePackageEntry,
+    ConfigReference, DiskTreeNode, DuplicateGroup, DuplicateReport, HiddenSpaceInsight,
+    HygieneScanReport, InstalledApp, LargeFileEntry, MachineBundle, MachineBundleDiff,
     MediaDuplicateGroup, MediaDuplicateReport, MediaItem, MediaKind, OrphanedAppEntry,
     OutdatedPackage, OutdatedReport, PermissionCategory, PersistenceAuditReport,
     PersistenceCategory, PersistenceEntry, PersistenceScope, PrivacyPermissionsReport,
     RemnantConfidence, RemnantKind, SecretFindingKind, SecretHygieneFinding, SecretHygieneReport,
-    SecretSeverity, StartupBackend, StartupEntry, ZeroLossDedupeItemResult, ZeroLossDedupeReport,
+    SecretSeverity, StartupBackend, StartupEntry, UniversalUpgradeCandidate, UpgradeDecision,
+    VolumeSpaceBreakdown, ZeroLossDedupeItemResult, ZeroLossDedupeReport, build_upgrade_plan,
     diff_disk_snapshots, export_ncdu_json, is_personal_user_data_remnant,
     official_uninstaller_warning,
 };
@@ -31,10 +33,13 @@ use broomie_cleaners::{
     XcodeInventory,
 };
 use broomie_monitor::{
-    AgentNode, AgentRole, AgentState, AgentTreeSnapshot, BatteryHealth, DiskSmartHealth, DiskStats,
-    HardwareHealthSnapshot, JunkReport, ProcessSocketSummary, ReapAction, ReapReport,
-    ResourceSnapshot, SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartProtocol,
-    SmartTrendDelta, TimerStatus, TopProcessEntry,
+    AgentNode, AgentRole, AgentState, AgentTreeSnapshot, BandwidthCaptureMode, BatteryHealth,
+    BootPhaseKind, BootPhaseSpan, BootProfileReport, DeepSensorsSnapshot, DiskSmartHealth,
+    DiskStats, GpuDeviceTelemetry, HardwareHealthSnapshot, JunkReport, LinuxPsiMetrics,
+    ProcessBandwidthEntry, ProcessBandwidthSnapshot, ProcessGpuUsage, ProcessSocketSummary,
+    PsiMetricLine, PsiResourceMetrics, ReapAction, ReapReport, RemoteHostTraffic, ResourceSnapshot,
+    SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
+    TimerStatus, TopProcessEntry,
 };
 use broomie_platform::{
     BinaryTrustInfo, CloudProvider, DevToolchain, ElevationCredential, ElevationPlan,
@@ -66,17 +71,21 @@ use crate::optimizer::{
 };
 use crate::plan::build_cleanup_plan;
 use crate::recovery_bridge::execute_mock_recovery_command;
+use crate::safety::clean_item_from_basket_item;
 use crate::slim::SlimExecutionOutcome;
 use crate::smart_care::{SmartCareApplyResult, SmartCareReport, filter_smart_care_safe_items};
 use crate::touchid::TouchIdStatus;
 use crate::update::{UPDATE_CHECK_INTERVAL_SECS, UpdateApplyResult, UpdateCheckResult};
+use crate::upgrade::{
+    PreUpgradeSnapshotOutcome, UniversalUpgradeApplyResult, UpgradeItemExecOutcome,
+};
 
 use super::RealCoreBackend;
 use super::monitor_agents::safe_since_timestamp;
 use super::scan_clean::compute_scan_totals;
 use super::tools_optimize::{
-    format_optimization_command, normalize_virustotal_sha256, optimization_risk_str,
-    validate_virustotal_opt_in,
+    format_optimization_command, merge_upgrade_policy, normalize_virustotal_sha256,
+    optimization_risk_str, validate_virustotal_opt_in,
 };
 
 /// Deterministic offline [`CoreBackend`] populated with realistic fixtures for testing TUI, MCP,
@@ -159,6 +168,7 @@ impl MockCoreBackend {
                 version: Some("1.96.0".to_string()),
                 install_path: Some(PathBuf::from("/usr/share/code")),
                 estimated_size_bytes: Some(380 * 1024 * 1024),
+                installed_at: chrono::DateTime::from_timestamp(1_735_689_600, 0),
                 source: AppSource::Pacman,
             },
             InstalledApp {
@@ -167,6 +177,7 @@ impl MockCoreBackend {
                 version: Some("4.41.0".to_string()),
                 install_path: None,
                 estimated_size_bytes: Some(240 * 1024 * 1024),
+                installed_at: chrono::DateTime::from_timestamp(1_738_368_000, 0),
                 source: AppSource::Flatpak,
             },
         ];
@@ -3309,6 +3320,491 @@ impl CoreBackend for MockCoreBackend {
                 RealCoreBackend::emit(&events, CoreEvent::VolumeSanitizationReady(profile)).await;
                 Ok(())
             }
+            CoreCommand::InspectVolumeSpaceBreakdown {
+                root,
+                scanned_bytes,
+                cloud_apparent_bytes,
+            } => {
+                let purgeable_bytes = 4 * 1024 * 1024 * 1024_u64;
+                let apfs_local_snapshots_bytes = 2 * 1024 * 1024 * 1024_u64;
+                let container_other_volumes_bytes = 8 * 1024 * 1024 * 1024_u64;
+                let total_bytes = 512 * 1024 * 1024 * 1024_u64;
+                let used_bytes = scanned_bytes
+                    .saturating_add(purgeable_bytes)
+                    .saturating_add(apfs_local_snapshots_bytes)
+                    .saturating_add(container_other_volumes_bytes)
+                    .saturating_add(1024 * 1024 * 1024);
+                let available_bytes = total_bytes.saturating_sub(used_bytes);
+                let accounted = scanned_bytes
+                    .saturating_add(purgeable_bytes)
+                    .saturating_add(apfs_local_snapshots_bytes)
+                    .saturating_add(container_other_volumes_bytes);
+                let breakdown = VolumeSpaceBreakdown {
+                    mount_point: root,
+                    filesystem: "/dev/nvme0n1p2".to_string(),
+                    total_bytes,
+                    used_bytes,
+                    available_bytes,
+                    scanned_bytes,
+                    purgeable_bytes,
+                    apfs_local_snapshots_bytes,
+                    apfs_snapshots: Vec::new(),
+                    container_other_volumes_bytes,
+                    unreadable_or_hidden_bytes: used_bytes.saturating_sub(accounted),
+                    cloud_placeholder_apparent_bytes: cloud_apparent_bytes,
+                    notes: vec![
+                        "Mock volume space breakdown reconciled across scanned files and system regions."
+                            .to_string(),
+                    ],
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::VolumeSpaceBreakdownReady(Box::new(breakdown)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::CleanCollectorBasket { items, mode } => {
+                let clean_items: Vec<CleanItem> =
+                    items.iter().map(clean_item_from_basket_item).collect();
+                let summary = self.mock_execute_clean(&clean_items, mode, &events).await;
+                RealCoreBackend::emit(&events, CoreEvent::CleanCompleted(summary)).await;
+                Ok(())
+            }
+            CoreCommand::PlanUniversalUpgrade { policy_override } => {
+                let cfg = self.config();
+                let policy = merge_upgrade_policy(&cfg, policy_override);
+                let now = Utc::now();
+                let candidates = vec![
+                    UniversalUpgradeCandidate {
+                        manager: "brew".to_string(),
+                        name: "ripgrep".to_string(),
+                        current_version: "14.1.0".to_string(),
+                        latest_version: "14.1.1".to_string(),
+                        update_command: "brew upgrade ripgrep".to_string(),
+                        argv: vec![
+                            "brew".to_string(),
+                            "upgrade".to_string(),
+                            "ripgrep".to_string(),
+                        ],
+                        released_at: Some(now - ChronoDuration::days(10)),
+                        release_notes_url: Some(
+                            "https://github.com/BurntSushi/ripgrep/releases/tag/14.1.1".to_string(),
+                        ),
+                        requires_elevation: false,
+                    },
+                    UniversalUpgradeCandidate {
+                        manager: "cargo".to_string(),
+                        name: "bat".to_string(),
+                        current_version: "0.24.0".to_string(),
+                        latest_version: "0.25.0".to_string(),
+                        update_command: "cargo install-update bat".to_string(),
+                        argv: vec![
+                            "cargo".to_string(),
+                            "install-update".to_string(),
+                            "bat".to_string(),
+                        ],
+                        released_at: Some(now - ChronoDuration::days(1)),
+                        release_notes_url: None,
+                        requires_elevation: false,
+                    },
+                    UniversalUpgradeCandidate {
+                        manager: "sparkle".to_string(),
+                        name: "Raycast".to_string(),
+                        current_version: "1.80.0".to_string(),
+                        latest_version: "1.81.0".to_string(),
+                        update_command: "open \"https://releases.raycast.com/Raycast.dmg\""
+                            .to_string(),
+                        argv: Vec::new(),
+                        released_at: Some(now - ChronoDuration::days(14)),
+                        release_notes_url: None,
+                        requires_elevation: false,
+                    },
+                ];
+                let plan = build_upgrade_plan(
+                    candidates,
+                    vec!["brew".into(), "cargo".into(), "sparkle".into()],
+                    &policy,
+                    now,
+                );
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::UniversalUpgradePlanReady(Box::new(plan)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ApplyUniversalUpgrade { plan, dry_run } => {
+                let snapshot =
+                    plan.policy
+                        .pre_upgrade_snapshot
+                        .then(|| PreUpgradeSnapshotOutcome {
+                            attempted: !dry_run,
+                            succeeded: true,
+                            provider: "mock".to_string(),
+                            detail: if dry_run {
+                                "Dry-run: would create pre-upgrade snapshot".to_string()
+                            } else {
+                                "Created mock pre-upgrade snapshot".to_string()
+                            },
+                        });
+                let mut attempted = 0usize;
+                let mut succeeded = 0usize;
+                let mut skipped = 0usize;
+                let mut outcomes = Vec::with_capacity(plan.items.len());
+                let session_id = format!("mock-upgrade-{}", Utc::now().timestamp_millis());
+                for item in &plan.items {
+                    let cmd = if item.candidate.argv.is_empty() {
+                        item.candidate.update_command.clone()
+                    } else {
+                        item.candidate.argv.join(" ")
+                    };
+                    match &item.decision {
+                        UpgradeDecision::Ready => {
+                            attempted += 1;
+                            succeeded += 1;
+                            outcomes.push(UpgradeItemExecOutcome {
+                                manager: item.candidate.manager.clone(),
+                                name: item.candidate.name.clone(),
+                                command: cmd.clone(),
+                                succeeded: true,
+                                dry_run,
+                                skipped_reason: None,
+                                output_snippet: if dry_run {
+                                    format!("Dry-run: would execute `{cmd}`")
+                                } else {
+                                    format!(
+                                        "Upgraded {} ({} -> {})",
+                                        item.candidate.name,
+                                        item.candidate.current_version,
+                                        item.candidate.latest_version
+                                    )
+                                },
+                            });
+                            if !dry_run && let Ok(mut logs) = self.audit_logs.write() {
+                                let next_id = (logs.len() + 1) as i64;
+                                logs.insert(
+                                    0,
+                                    AuditRecord {
+                                        id: Some(next_id),
+                                        session_id: session_id.clone(),
+                                        timestamp: Utc::now(),
+                                        cleaner_id: format!("upgrade.{}", item.candidate.manager),
+                                        path: format!(
+                                            "{}:{}",
+                                            item.candidate.manager, item.candidate.name
+                                        ),
+                                        size_bytes: 0,
+                                        deletion_mode: "Upgrade".to_string(),
+                                        risk_level: "Moderate".to_string(),
+                                        outcome: "Upgraded".to_string(),
+                                        error_msg: None,
+                                    },
+                                );
+                            }
+                        }
+                        UpgradeDecision::SkippedPinned => {
+                            skipped += 1;
+                            outcomes.push(UpgradeItemExecOutcome {
+                                manager: item.candidate.manager.clone(),
+                                name: item.candidate.name.clone(),
+                                command: cmd,
+                                succeeded: false,
+                                dry_run,
+                                skipped_reason: Some("Skipped: package is pinned by policy".into()),
+                                output_snippet: String::new(),
+                            });
+                        }
+                        UpgradeDecision::SkippedCooldown {
+                            age_days,
+                            required_days,
+                        } => {
+                            skipped += 1;
+                            outcomes.push(UpgradeItemExecOutcome {
+                                manager: item.candidate.manager.clone(),
+                                name: item.candidate.name.clone(),
+                                command: cmd,
+                                succeeded: false,
+                                dry_run,
+                                skipped_reason: Some(format!(
+                                    "Skipped: release age {age_days}d < {required_days}d cooldown"
+                                )),
+                                output_snippet: String::new(),
+                            });
+                        }
+                        UpgradeDecision::SkippedFiltered => {
+                            skipped += 1;
+                            outcomes.push(UpgradeItemExecOutcome {
+                                manager: item.candidate.manager.clone(),
+                                name: item.candidate.name.clone(),
+                                command: cmd,
+                                succeeded: false,
+                                dry_run,
+                                skipped_reason: Some(
+                                    "Skipped: package manager filtered by policy".into(),
+                                ),
+                                output_snippet: String::new(),
+                            });
+                        }
+                        UpgradeDecision::ManualOnly { reason } => {
+                            skipped += 1;
+                            outcomes.push(UpgradeItemExecOutcome {
+                                manager: item.candidate.manager.clone(),
+                                name: item.candidate.name.clone(),
+                                command: cmd,
+                                succeeded: false,
+                                dry_run,
+                                skipped_reason: Some(format!("Manual only: {reason}")),
+                                output_snippet: String::new(),
+                            });
+                        }
+                    }
+                }
+                let result = UniversalUpgradeApplyResult {
+                    dry_run,
+                    snapshot,
+                    attempted,
+                    succeeded,
+                    failed: 0,
+                    skipped,
+                    outcomes,
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::UniversalUpgradeApplied(Box::new(result)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ExportMachineBundle { out_path } => {
+                let bundle = MachineBundle {
+                    schema_version: 1,
+                    exported_at: Utc::now(),
+                    os: "linux:arch".to_string(),
+                    arch: self.profile.arch.clone(),
+                    hostname: self.profile.hostname.clone(),
+                    managers: vec!["cargo".to_string(), "pacman".to_string()],
+                    packages: vec![
+                        BundlePackageEntry {
+                            manager: "cargo".to_string(),
+                            name: "bat".to_string(),
+                            version: "0.24.0".to_string(),
+                        },
+                        BundlePackageEntry {
+                            manager: "pacman".to_string(),
+                            name: "ripgrep".to_string(),
+                            version: "14.1.1-1".to_string(),
+                        },
+                    ],
+                    sparkle_apps: Vec::new(),
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::MachineBundleReady {
+                        bundle: Box::new(bundle),
+                        saved_path: out_path,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::DiffMachineBundles { baseline_path: _ } => {
+                let diff = MachineBundleDiff {
+                    added: vec![BundlePackageEntry {
+                        manager: "cargo".to_string(),
+                        name: "fd-find".to_string(),
+                        version: "10.2.0".to_string(),
+                    }],
+                    removed: vec![BundlePackageEntry {
+                        manager: "npm".to_string(),
+                        name: "old-cli".to_string(),
+                        version: "1.0.0".to_string(),
+                    }],
+                    changed: vec![BundlePackageChange {
+                        manager: "pacman".to_string(),
+                        name: "ripgrep".to_string(),
+                        before_version: "14.1.0-1".to_string(),
+                        after_version: "14.1.1-1".to_string(),
+                    }],
+                    unchanged_count: 42,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::MachineBundleDiffReady(Box::new(diff)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::SampleProcessBandwidth {
+                enable_packet_probe,
+            } => {
+                let fallback_note = enable_packet_probe.unwrap_or(false).then(|| {
+                    "CAP_NET_RAW unavailable; using zero-driver kernel socket counters.".to_string()
+                });
+                let snapshot = ProcessBandwidthSnapshot {
+                    captured_at: Utc::now(),
+                    capture_mode: BandwidthCaptureMode::KernelZeroDriver,
+                    fallback_note,
+                    total_rx_bytes_per_sec: 128_000,
+                    total_tx_bytes_per_sec: 32_000,
+                    processes: vec![ProcessBandwidthEntry {
+                        pid: 1204,
+                        process_name: "firefox".to_string(),
+                        rx_bytes_total: 24 * 1024 * 1024,
+                        tx_bytes_total: 3 * 1024 * 1024,
+                        rx_bytes_per_sec: 128_000,
+                        tx_bytes_per_sec: 32_000,
+                        active_sockets: 6,
+                        top_hosts: vec![RemoteHostTraffic {
+                            remote_host: "151.101.1.69".to_string(),
+                            remote_port: Some(443),
+                            rx_bytes: 18 * 1024 * 1024,
+                            tx_bytes: 2 * 1024 * 1024,
+                            rx_bytes_per_sec: 100_000,
+                            tx_bytes_per_sec: 20_000,
+                            connections: 4,
+                        }],
+                    }],
+                    top_remote_hosts: vec![RemoteHostTraffic {
+                        remote_host: "151.101.1.69".to_string(),
+                        remote_port: Some(443),
+                        rx_bytes: 18 * 1024 * 1024,
+                        tx_bytes: 2 * 1024 * 1024,
+                        rx_bytes_per_sec: 100_000,
+                        tx_bytes_per_sec: 20_000,
+                        connections: 4,
+                    }],
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::ProcessBandwidthReady(Box::new(snapshot)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::SampleDeepSensors => {
+                let snapshot = DeepSensorsSnapshot {
+                    captured_at: Utc::now(),
+                    platform: "linux".to_string(),
+                    apple_silicon: None,
+                    linux_psi: Some(LinuxPsiMetrics {
+                        cpu: Some(PsiResourceMetrics {
+                            some: Some(PsiMetricLine {
+                                avg10: 1.25,
+                                avg60: 0.90,
+                                avg300: 0.50,
+                                total_us: 120_000,
+                            }),
+                            full: None,
+                        }),
+                        io: Some(PsiResourceMetrics {
+                            some: Some(PsiMetricLine {
+                                avg10: 0.40,
+                                avg60: 0.20,
+                                avg300: 0.10,
+                                total_us: 42_000,
+                            }),
+                            full: Some(PsiMetricLine {
+                                avg10: 0.05,
+                                avg60: 0.02,
+                                avg300: 0.01,
+                                total_us: 4_000,
+                            }),
+                        }),
+                        memory: Some(PsiResourceMetrics {
+                            some: Some(PsiMetricLine {
+                                avg10: 0.0,
+                                avg60: 0.0,
+                                avg300: 0.0,
+                                total_us: 0,
+                            }),
+                            full: Some(PsiMetricLine {
+                                avg10: 0.0,
+                                avg60: 0.0,
+                                avg300: 0.0,
+                                total_us: 0,
+                            }),
+                        }),
+                    }),
+                    gpus: vec![GpuDeviceTelemetry {
+                        card: "card0".to_string(),
+                        vendor: "AMD".to_string(),
+                        busy_percent: Some(18.0),
+                        vram_used_bytes: Some(1_536 * 1024 * 1024),
+                        vram_total_bytes: Some(8_192 * 1024 * 1024),
+                        temp_celsius: Some(54.0),
+                    }],
+                    process_gpu_usage: vec![ProcessGpuUsage {
+                        pid: 1204,
+                        process_name: "firefox".to_string(),
+                        driver: "amdgpu".to_string(),
+                        engine: "gfx".to_string(),
+                        busy_ns: 2_500_000_000,
+                        vram_bytes: 384 * 1024 * 1024,
+                        gtt_bytes: 128 * 1024 * 1024,
+                    }],
+                    notes: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::DeepSensorsReady(Box::new(snapshot)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ProfileBootTime => {
+                let report = BootProfileReport {
+                    platform: "linux".to_string(),
+                    total_boot_ms: 8_420,
+                    firmware_ms: Some(2_100),
+                    loader_ms: Some(620),
+                    kernel_ms: Some(1_450),
+                    userspace_ms: Some(4_250),
+                    phases: vec![
+                        BootPhaseSpan {
+                            name: "Firmware".to_string(),
+                            kind: BootPhaseKind::Firmware,
+                            start_ms: 0,
+                            duration_ms: 2_100,
+                            is_critical_path: true,
+                            detail: None,
+                        },
+                        BootPhaseSpan {
+                            name: "Loader".to_string(),
+                            kind: BootPhaseKind::Bootloader,
+                            start_ms: 2_100,
+                            duration_ms: 620,
+                            is_critical_path: true,
+                            detail: None,
+                        },
+                        BootPhaseSpan {
+                            name: "Kernel".to_string(),
+                            kind: BootPhaseKind::Kernel,
+                            start_ms: 2_720,
+                            duration_ms: 1_450,
+                            is_critical_path: true,
+                            detail: None,
+                        },
+                        BootPhaseSpan {
+                            name: "Userspace".to_string(),
+                            kind: BootPhaseKind::Userspace,
+                            start_ms: 4_170,
+                            duration_ms: 4_250,
+                            is_critical_path: true,
+                            detail: None,
+                        },
+                    ],
+                    slowest_services: vec![BootPhaseSpan {
+                        name: "NetworkManager-wait-online.service".to_string(),
+                        kind: BootPhaseKind::Service,
+                        start_ms: 4_500,
+                        duration_ms: 1_840,
+                        is_critical_path: true,
+                        detail: None,
+                    }],
+                    critical_chain: vec![
+                        "graphical.target @4.250s".to_string(),
+                        "multi-user.target @4.240s".to_string(),
+                    ],
+                    notes: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::BootProfileReady(Box::new(report))).await;
+                Ok(())
+            }
             cmd @ (CoreCommand::ScanTrashAndAuditUndo
             | CoreCommand::RestoreTrashItems { .. }
             | CoreCommand::ListSnapshots
@@ -3320,6 +3816,9 @@ impl CoreBackend for MockCoreBackend {
             | CoreCommand::CheckRecoveryDestination { .. }
             | CoreCommand::StartRecoveryScan { .. }
             | CoreCommand::CreateDiskImage { .. }
+            | CoreCommand::CreateDdrescueImage { .. }
+            | CoreCommand::SearchLostPartitions { .. }
+            | CoreCommand::ScanLostPartition { .. }
             | CoreCommand::PreviewRecoveryCandidate { .. }
             | CoreCommand::ExportRecoveryCandidates { .. }
             | CoreCommand::ListRecoverySessions { .. }

@@ -896,3 +896,322 @@ pub struct RecoveryExportSummary {
     /// Individual item outcomes.
     pub items: Vec<RecoveryExportItemResult>,
 }
+
+/// Active phase of the 4-phase GNU `ddrescue` imaging engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DdrescuePhase {
+    /// Phase 1: Copy healthy blocks while skipping past bad regions.
+    Copy,
+    /// Phase 2: Trim edges of damaged regions sector-by-sector.
+    Trim,
+    /// Phase 3: Scrape remaining interior sectors of damaged regions.
+    Scrape,
+    /// Phase 4: Retry previously unreadable bad sectors.
+    Retry,
+    /// All phases completed with no remaining non-tried/non-trimmed/non-scraped ranges.
+    Finished,
+}
+
+impl DdrescuePhase {
+    /// Returns the GNU `ddrescue` mapfile status character for this phase.
+    #[must_use]
+    pub const fn to_gnu_char(self) -> char {
+        match self {
+            Self::Copy => '?',
+            Self::Trim => '*',
+            Self::Scrape => '/',
+            Self::Retry => '-',
+            Self::Finished => '+',
+        }
+    }
+
+    /// Parses a GNU `ddrescue` mapfile status character into a [`DdrescuePhase`].
+    #[must_use]
+    pub const fn from_gnu_char(c: char) -> Option<Self> {
+        match c {
+            '?' => Some(Self::Copy),
+            '*' => Some(Self::Trim),
+            '/' => Some(Self::Scrape),
+            '-' => Some(Self::Retry),
+            '+' => Some(Self::Finished),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for DdrescuePhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Copy => "Copy",
+            Self::Trim => "Trim",
+            Self::Scrape => "Scrape",
+            Self::Retry => "Retry",
+            Self::Finished => "Finished",
+        };
+        f.write_str(s)
+    }
+}
+
+/// Recovery status of a byte range in a GNU `ddrescue` `.mapfile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DdrescueRangeStatus {
+    /// `'?'`: Not yet tried.
+    NonTried,
+    /// `'*'`: Failed block read; waiting to be trimmed from edges.
+    NonTrimmed,
+    /// `'/'`: Interior between trimmed bad edges; waiting to be scraped sector-by-sector.
+    NonScraped,
+    /// `'-'`: Confirmed unreadable bad sector(s).
+    BadSector,
+    /// `'+'`: Successfully rescued and written to `.img`.
+    Finished,
+}
+
+impl DdrescueRangeStatus {
+    /// Returns the GNU `ddrescue` mapfile range character.
+    #[must_use]
+    pub const fn to_gnu_char(self) -> char {
+        match self {
+            Self::NonTried => '?',
+            Self::NonTrimmed => '*',
+            Self::NonScraped => '/',
+            Self::BadSector => '-',
+            Self::Finished => '+',
+        }
+    }
+
+    /// Parses a GNU `ddrescue` mapfile range character.
+    #[must_use]
+    pub const fn from_gnu_char(c: char) -> Option<Self> {
+        match c {
+            '?' => Some(Self::NonTried),
+            '*' => Some(Self::NonTrimmed),
+            '/' => Some(Self::NonScraped),
+            '-' => Some(Self::BadSector),
+            '+' => Some(Self::Finished),
+            _ => None,
+        }
+    }
+}
+
+/// Single contiguous byte range in a [`DdrescueMapfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DdrescueMapRange {
+    /// Byte offset from the start of the source.
+    pub offset: u64,
+    /// Byte length of this range.
+    pub length: u64,
+    /// Recovery status of this range.
+    pub status: DdrescueRangeStatus,
+}
+
+/// Parsed or active GNU `ddrescue` `.mapfile` state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DdrescueMapfile {
+    /// Current byte offset cursor.
+    pub current_pos: u64,
+    /// Current or next active phase.
+    pub current_phase: DdrescuePhase,
+    /// Current pass number within the active phase.
+    pub current_pass: u32,
+    /// Total byte length of the source image/device.
+    pub total_bytes: u64,
+    /// Logical sector size in bytes.
+    pub sector_size: u32,
+    /// Ordered, coalesced domain ranges covering `0..total_bytes`.
+    pub ranges: Vec<DdrescueMapRange>,
+    /// Preserved `#` comment lines from the mapfile header.
+    pub comments: Vec<String>,
+}
+
+/// Tunable parameters for the 4-phase GNU `ddrescue` disk imager.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DdrescueOptions {
+    /// Cluster/block read size in bytes during Phase 1 (`Copy`).
+    pub block_size: u64,
+    /// Base skip distance in bytes when a read error occurs in Phase 1 (`Copy`).
+    pub skip_size: u64,
+    /// Maximum retry passes over `BadSector` (`'-'`) sectors in Phase 4 (`Retry`).
+    pub max_retries: u32,
+    /// Whether to allow imaging when destination backing drive provenance is `Unknown`.
+    pub allow_unknown_destination: bool,
+}
+
+impl Default for DdrescueOptions {
+    fn default() -> Self {
+        Self {
+            block_size: 64 * 1024,
+            skip_size: 64 * 1024,
+            max_retries: 2,
+            allow_unknown_destination: false,
+        }
+    }
+}
+
+/// Single spatial bin in a [`BadSectorHeatmap`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeatmapBin {
+    /// 0-based bin index.
+    pub index: usize,
+    /// Start byte offset of this bin.
+    pub start_offset: u64,
+    /// Exact byte length covered by this bin.
+    pub length: u64,
+    /// Bytes marked `Finished` (`'+'`) in this bin.
+    pub good_bytes: u64,
+    /// Bytes marked `BadSector` (`'-'`) in this bin.
+    pub bad_bytes: u64,
+    /// Bytes marked `NonTrimmed` (`'*'`) in this bin.
+    pub non_trimmed_bytes: u64,
+    /// Bytes marked `NonScraped` (`'/'`) in this bin.
+    pub non_scraped_bytes: u64,
+    /// Bytes marked `NonTried` (`'?'`) in this bin.
+    pub untried_bytes: u64,
+}
+
+/// Spatial distribution of rescued, damaged, and pending sectors across a disk image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadSectorHeatmap {
+    /// Total source bytes covered.
+    pub total_bytes: u64,
+    /// Partitioned bins covering `0..total_bytes`.
+    pub bins: Vec<HeatmapBin>,
+}
+
+/// Incremental progress snapshot emitted by the 4-phase `ddrescue` engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DdrescueProgress {
+    /// Active phase.
+    pub phase: DdrescuePhase,
+    /// Current pass number.
+    pub pass: u32,
+    /// Bytes rescued so far (`'+'`).
+    pub bytes_rescued: u64,
+    /// Bytes not yet tried (`'?'`).
+    pub bytes_non_tried: u64,
+    /// Bytes waiting to be trimmed (`'*'`).
+    pub bytes_non_trimmed: u64,
+    /// Bytes waiting to be scraped (`'/'`).
+    pub bytes_non_scraped: u64,
+    /// Bytes confirmed unreadable (`'-'`).
+    pub bytes_bad: u64,
+    /// Total source size in bytes.
+    pub total_bytes: u64,
+    /// Current byte offset cursor.
+    pub current_offset: u64,
+}
+
+/// Final summary returned by the 4-phase GNU `ddrescue` imager.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DdrescueSummary {
+    /// Source device or image path.
+    pub source_path: PathBuf,
+    /// Output `.img` file path.
+    pub image_path: PathBuf,
+    /// Output GNU `.mapfile` path.
+    pub mapfile_path: PathBuf,
+    /// Total source size in bytes.
+    pub total_bytes: u64,
+    /// Total rescued bytes (`'+'`).
+    pub bytes_rescued: u64,
+    /// Total bad bytes (`'-'`).
+    pub bytes_bad: u64,
+    /// Remaining non-trimmed bytes (`'*'`).
+    pub bytes_non_trimmed: u64,
+    /// Remaining non-scraped bytes (`'/'`).
+    pub bytes_non_scraped: u64,
+    /// Remaining non-tried bytes (`'?'`).
+    pub bytes_non_tried: u64,
+    /// Ordered list of phases completed during execution.
+    pub phases_completed: Vec<DdrescuePhase>,
+    /// Number of retry passes executed in Phase 4.
+    pub retries_performed: u32,
+    /// Coalesced unreadable extents (`BadSector`).
+    pub bad_ranges: Vec<Extent>,
+    /// 64-bin bad-sector heatmap.
+    pub heatmap: BadSectorHeatmap,
+    /// `true` if all ranges are either `Finished` or `BadSector` and retries completed.
+    pub completed: bool,
+    /// `true` if stopped early via cancellation.
+    pub cancelled: bool,
+}
+
+/// Source mechanism that discovered a partition candidate during lost partition search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PartitionDiscoverySource {
+    /// Active primary GUID Partition Table (LBA 1).
+    PrimaryGpt,
+    /// Backup GUID Partition Table (last LBA).
+    BackupGpt,
+    /// Master Boot Record partition table (LBA 0).
+    Mbr,
+    /// Unreferenced filesystem superblock / boot sector found by signature scan.
+    FilesystemSignatureScan,
+}
+
+/// Status of a discovered partition candidate relative to the live partition table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LostPartitionStatus {
+    /// Referenced in the live primary MBR or primary GPT.
+    Existing,
+    /// Not referenced in any live partition table; discovered via signature scan.
+    DeletedOrLost,
+    /// Recovered from a valid Backup GPT while the primary GPT was missing or damaged.
+    BackupTableRecovered,
+}
+
+/// Confidence level for a discovered partition candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PartitionConfidence {
+    /// Validated CRC32 table entry or full filesystem geometry match.
+    High,
+    /// Partial metadata match or heuristic size estimate.
+    Medium,
+    /// Weak or unverified signature match.
+    Low,
+}
+
+/// A partition discovered during strictly read-only lost partition search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LostPartitionCandidate {
+    /// 1-based candidate index.
+    pub index: u32,
+    /// Byte offset from the start of the disk/image.
+    pub start_offset: u64,
+    /// Partition length in bytes.
+    pub size_bytes: u64,
+    /// Detected filesystem name (e.g. `"NTFS"`, `"FAT32"`, `"ext4"`, `"APFS"`).
+    pub filesystem: String,
+    /// Optional volume label or GPT partition name.
+    pub label: Option<String>,
+    /// Table or scanner that discovered this partition.
+    pub scheme_source: PartitionDiscoverySource,
+    /// Relationship to the live partition table.
+    pub status: LostPartitionStatus,
+    /// Discovery confidence level.
+    pub confidence: PartitionConfidence,
+    /// Diagnostic notes about discovery or geometry validation.
+    pub notes: Vec<String>,
+}
+
+/// Report returned by strictly read-only lost partition search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LostPartitionReport {
+    /// Inspected source path.
+    pub source_path: PathBuf,
+    /// Total source length in bytes.
+    pub total_bytes: u64,
+    /// Logical sector size in bytes.
+    pub sector_size: u32,
+    /// Partition scheme detected at the beginning of the disk/image.
+    pub primary_scheme: PartitionScheme,
+    /// `true` if a valid CRC32-verified Backup GPT was found at the end of the source.
+    pub backup_gpt_valid: bool,
+    /// Discovered existing, backup-recovered, and deleted/lost partitions.
+    pub partitions: Vec<LostPartitionCandidate>,
+    /// Non-fatal warnings encountered during inspection.
+    pub warnings: Vec<String>,
+    /// Explicit notice confirming strict read-only inspection without modifying partition tables.
+    pub read_only_notice: String,
+}

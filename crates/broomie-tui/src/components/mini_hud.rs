@@ -7,8 +7,8 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use throbber_widgets_tui::{BRAILLE_SIX, Throbber, WhichUse};
 
 use crate::app::{
-    AppState, CleanerSubView, DevSubView, DiskSubView, FocusPane, RadarSubView, RecoverySubView,
-    StatusLevel, TabId, ToolsSubView,
+    AppState, CleanerSubView, DevSubView, DiskSubView, FocusPane, MonitorSubView, RadarSubView,
+    RecoverySubView, StatusLevel, TabId, ToolsSubView,
 };
 use crate::components::widgets::{
     Glyphs, LayoutTier, format_bytes, format_compact_bytes, format_os_label, glyphs,
@@ -1152,6 +1152,10 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                 DiskSubView::Tree => vec![
                     ("Enter", "key.open"),
                     ("b", "key.bars_tree"),
+                    ("c", "space_lens.color_by_type"),
+                    ("a", "space_lens.basket_add"),
+                    ("B", "space_lens.basket_execute"),
+                    ("v", "space_lens.breakdown_title"),
                     ("n", "key.snapshot"),
                     ("D", "snapshot.diff"),
                     ("Bksp", "key.up"),
@@ -1179,26 +1183,43 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                     ("h/l", "key.subview"),
                 ],
             },
-            TabId::Monitor => {
-                if state.last_layout_tier == LayoutTier::Compact {
-                    vec![
-                        ("o", "key.sort"),
-                        ("w", "key.hw_net"),
-                        ("j/k", "key.scroll"),
-                        ("r", "key.refresh"),
-                        ("/", "key.filter"),
-                        ("Ctrl+P", "key.palette"),
-                    ]
-                } else {
-                    vec![
-                        ("o", "key.sort"),
-                        ("j/k", "key.scroll"),
-                        ("r", "key.refresh"),
-                        ("/", "key.filter"),
-                        ("Ctrl+P", "key.palette"),
-                    ]
+            TabId::Monitor => match state.monitor_subview {
+                MonitorSubView::Overview => {
+                    if state.last_layout_tier == LayoutTier::Compact {
+                        vec![
+                            ("o", "key.sort"),
+                            ("w", "key.hw_net"),
+                            ("h/l", "key.subview"),
+                            ("j/k", "key.scroll"),
+                            ("r", "key.refresh"),
+                            ("/", "key.filter"),
+                            ("Ctrl+P", "key.palette"),
+                        ]
+                    } else {
+                        vec![
+                            ("o", "key.sort"),
+                            ("h/l", "key.subview"),
+                            ("j/k", "key.scroll"),
+                            ("r", "key.refresh"),
+                            ("/", "key.filter"),
+                            ("Ctrl+P", "key.palette"),
+                        ]
+                    }
                 }
-            }
+                MonitorSubView::Bandwidth => vec![
+                    ("h/l", "key.subview"),
+                    ("j/k", "key.scroll"),
+                    ("w", "key.inspector"),
+                    ("r", "key.refresh"),
+                    ("/", "key.filter"),
+                ],
+                MonitorSubView::Sensors | MonitorSubView::Boot => vec![
+                    ("h/l", "key.subview"),
+                    ("j/k", "key.scroll"),
+                    ("r", "key.refresh"),
+                    ("Ctrl+P", "key.palette"),
+                ],
+            },
             TabId::Agents => vec![
                 ("x", "key.kill"),
                 ("X", "key.force_tree"),
@@ -1231,6 +1252,7 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                     ("x", "apps.forced_uninstall"),
                     ("w", "key.inspector"),
                     ("W", "key.sentinel"),
+                    ("o/O", "key.sort"),
                     ("h/l", "key.subview"),
                     ("s", "key.refresh"),
                 ],
@@ -1272,6 +1294,13 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                     ("t", "key.theme"),
                     ("L", "key.lang"),
                     ("I", "key.icons"),
+                ],
+                ToolsSubView::Upgrades => vec![
+                    ("Enter", "upgrade.apply_ready"),
+                    ("e", "upgrade.bundle_export"),
+                    ("r", "upgrade.preview_plan"),
+                    ("w", "key.inspector"),
+                    ("h/l", "key.subview"),
                 ],
             },
             TabId::Logs => vec![
@@ -1336,9 +1365,17 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                 RecoverySubView::SessionsImaging => vec![
                     ("Enter", "key.open"),
                     ("i", "key.snapshot"),
+                    ("D", "recovery.ddrescue.title"),
+                    ("P", "recovery.partitions.search"),
                     ("x", "key.clear"),
                     ("[/]", "key.subview"),
                     ("r", "key.refresh"),
+                    ("w", "key.inspector"),
+                ],
+                RecoverySubView::Partitions => vec![
+                    ("P", "recovery.partitions.search"),
+                    ("Enter/v", "recovery.partitions.virtual_scan"),
+                    ("[/]", "key.subview"),
                     ("w", "key.inspector"),
                 ],
             },

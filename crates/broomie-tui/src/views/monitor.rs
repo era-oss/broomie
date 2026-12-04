@@ -1,7 +1,7 @@
 use broomie_core::Language;
 use broomie_core::monitor::{
-    BatteryHealth, DiskSmartHealth, HealthGrade, SmartHealthGrade, SmartPredictiveReport,
-    SmartProtocol, SmartTrendDelta,
+    BandwidthCaptureMode, BatteryHealth, BootPhaseKind, DiskSmartHealth, HealthGrade,
+    PsiResourceMetrics, SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -9,11 +9,11 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Gauge, Paragraph, Row, Table, Wrap};
 
-use crate::app::{AppState, FocusPane, ProcessSort};
+use crate::app::{AppState, FocusPane, MonitorSubView, ProcessSort};
 use crate::components::widgets::{
     LayoutTier, format_bytes, format_compact_bytes, format_health_grade_label, format_rate,
     fractional_bar, glyphs, health_grade_style, render_inline_search_bar,
-    render_scrollable_paragraph, render_sparkline_card, truncate_display,
+    render_scrollable_paragraph, render_sparkline_card, render_subview_strip, truncate_display,
 };
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
@@ -26,6 +26,76 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         return;
     }
 
+    let palette = state.palette();
+    let show_subview_strip = state.monitor_subview != MonitorSubView::Overview || area.height >= 26;
+    let body_area = if show_subview_strip {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(3)])
+            .split(area);
+        let (lbl_overview, lbl_bw, lbl_sensors, lbl_boot) = if area.width >= 115 {
+            (
+                match state.language {
+                    Language::En => "Overview",
+                    Language::Vi => "Tổng quan",
+                },
+                tr(state.language, "telemetry.bandwidth.title"),
+                tr(state.language, "telemetry.sensors.title"),
+                tr(state.language, "telemetry.boot.title"),
+            )
+        } else {
+            match state.language {
+                Language::En => ("Overview", "Bandwidth", "Sensors", "Boot Gantt"),
+                Language::Vi => ("Tổng quan", "Băng thông", "Cảm biến", "Khởi động"),
+            }
+        };
+        let sub_labels = [lbl_overview, lbl_bw, lbl_sensors, lbl_boot];
+        let active_idx = match state.monitor_subview {
+            MonitorSubView::Overview => 0,
+            MonitorSubView::Bandwidth => 1,
+            MonitorSubView::Sensors => 2,
+            MonitorSubView::Boot => 3,
+        };
+        let right_badge = match state.monitor_subview {
+            MonitorSubView::Bandwidth => state.process_bandwidth.as_ref().map(|bw| {
+                let mode_lbl = match bw.capture_mode {
+                    BandwidthCaptureMode::KernelZeroDriver => {
+                        tr(state.language, "telemetry.bandwidth.zero_driver")
+                    }
+                    BandwidthCaptureMode::LinuxPacketCapNetRaw => {
+                        tr(state.language, "telemetry.bandwidth.cap_net_raw")
+                    }
+                    BandwidthCaptureMode::Unavailable => "Unavailable",
+                };
+                Span::styled(format!(" {mode_lbl} "), palette.pill_secondary_style())
+            }),
+            _ => None,
+        };
+        let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
+        render_subview_strip(
+            frame,
+            rows[0],
+            &sub_labels,
+            active_idx,
+            right_badge,
+            &palette,
+            &mut subview_areas,
+        );
+        state.subview_bar_areas = subview_areas;
+        rows[1]
+    } else {
+        area
+    };
+
+    match state.monitor_subview {
+        MonitorSubView::Overview => render_overview(frame, body_area, state),
+        MonitorSubView::Bandwidth => render_bandwidth_view(frame, body_area, state),
+        MonitorSubView::Sensors => render_sensors_view(frame, body_area, state),
+        MonitorSubView::Boot => render_boot_view(frame, body_area, state),
+    }
+}
+
+fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
     let show_header = area.height >= 16;
 
@@ -44,8 +114,10 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         return;
     }
 
-    let (top_h, mid_h, min_proc_h) = if area.height < 26 {
+    let (top_h, mid_h, min_proc_h) = if area.height < 25 {
         (6u16, 5u16, 6u16)
+    } else if area.height == 25 {
+        (8u16, 5u16, 6u16)
     } else {
         (8u16, 6u16, 8u16)
     };
@@ -1366,4 +1438,603 @@ fn render_top_processes(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
 
     frame.render_stateful_widget(table, table_area, &mut table_state);
     state.monitor_table_state = table_state;
+}
+
+fn render_bandwidth_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let show_split = state.last_layout_tier.shows_inspector();
+    if !show_split && state.focus_pane == FocusPane::Inspector {
+        state.list_body_area = Rect::default();
+        render_bandwidth_hosts_panel(frame, area, state, true);
+        return;
+    }
+
+    let (procs_area, hosts_area_opt) = if show_split {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+            .split(area);
+        (cols[0], Some(cols[1]))
+    } else if area.height >= 18 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(8), Constraint::Length(6)])
+            .split(area);
+        (rows[0], Some(rows[1]))
+    } else {
+        (area, None)
+    };
+
+    let mode_lbl = state
+        .process_bandwidth
+        .as_ref()
+        .map(|bw| match bw.capture_mode {
+            BandwidthCaptureMode::KernelZeroDriver => tr(lang, "telemetry.bandwidth.zero_driver"),
+            BandwidthCaptureMode::LinuxPacketCapNetRaw => {
+                tr(lang, "telemetry.bandwidth.cap_net_raw")
+            }
+            BandwidthCaptureMode::Unavailable => "Unavailable",
+        })
+        .unwrap_or("—");
+    let total_str = state
+        .process_bandwidth
+        .as_ref()
+        .map(|bw| {
+            format!(
+                "↓{} ↑{}",
+                format_rate(bw.total_rx_bytes_per_sec as f64),
+                format_rate(bw.total_tx_bytes_per_sec as f64)
+            )
+        })
+        .unwrap_or_default();
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(vec![
+            Span::styled(
+                format!(" {} ", tr(lang, "telemetry.bandwidth.title")),
+                palette.title_style(),
+            ),
+            Span::styled(format!(" {mode_lbl} "), palette.pill_secondary_style()),
+            Span::raw(" "),
+            Span::styled(total_str, Style::default().fg(palette.info)),
+        ]));
+    let inner = block.inner(procs_area);
+    frame.render_widget(block, procs_area);
+
+    if inner.width > 0 && inner.height > 0 {
+        let searching = state.search_active || !state.search_input.value().is_empty();
+        let total_count = state
+            .process_bandwidth
+            .as_ref()
+            .map_or(0, |b| b.processes.len());
+        let procs = state.filtered_bandwidth_processes();
+        let row_count = procs.len();
+
+        let mut body_area = inner;
+        if let Some(note) = state
+            .process_bandwidth
+            .as_ref()
+            .and_then(|b| b.fallback_note.as_deref())
+            && body_area.height >= 4
+        {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(2)])
+                .split(body_area);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    truncate_display(note, chunks[0].width as usize),
+                    Style::default().fg(palette.warning),
+                ))),
+                chunks[0],
+            );
+            body_area = chunks[1];
+        }
+        if searching && body_area.height >= 2 {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(1)])
+                .split(body_area);
+            render_inline_search_bar(
+                frame,
+                chunks[0],
+                state.search_input.value(),
+                state.search_active,
+                row_count,
+                total_count,
+                state.icon_set,
+                lang,
+                &palette,
+            );
+            body_area = chunks[1];
+        }
+
+        if row_count == 0 {
+            state.list_body_area = Rect::default();
+            state.monitor_bandwidth_table_state.select(None);
+            frame.render_widget(
+                Paragraph::new(tr(lang, "telemetry.bandwidth.empty"))
+                    .style(palette.muted_style())
+                    .wrap(Wrap { trim: false }),
+                body_area,
+            );
+        } else {
+            let rows: Vec<Row<'_>> = procs
+                .iter()
+                .map(|p| {
+                    Row::new(vec![
+                        Cell::from(p.pid.to_string()),
+                        Cell::from(p.process_name.clone()),
+                        Cell::from(format_rate(p.rx_bytes_per_sec as f64)),
+                        Cell::from(format_rate(p.tx_bytes_per_sec as f64)),
+                        Cell::from(p.active_sockets.to_string()),
+                    ])
+                })
+                .collect();
+            drop(procs);
+
+            state.list_body_area = Rect::new(
+                body_area.x,
+                body_area.y.saturating_add(1),
+                body_area.width,
+                body_area.height.saturating_sub(1),
+            );
+            let selected = state.bandwidth_selected.min(row_count - 1);
+            let mut ts = std::mem::take(&mut state.monitor_bandwidth_table_state);
+            ts.select(Some(selected));
+            let table = Table::new(
+                rows,
+                [
+                    Constraint::Length(7),
+                    Constraint::Min(12),
+                    Constraint::Length(12),
+                    Constraint::Length(12),
+                    Constraint::Length(6),
+                ],
+            )
+            .header(
+                Row::new(vec![
+                    "PID",
+                    tr(lang, "monitor.col_process"),
+                    "RX/s",
+                    "TX/s",
+                    "Sock",
+                ])
+                .style(palette.title_style()),
+            )
+            .row_highlight_style(palette.highlight_style())
+            .highlight_symbol("▶ ");
+            frame.render_stateful_widget(table, body_area, &mut ts);
+            state.monitor_bandwidth_table_state = ts;
+        }
+    } else {
+        state.list_body_area = Rect::default();
+    }
+
+    if let Some(hosts_area) = hosts_area_opt {
+        render_bandwidth_hosts_panel(frame, hosts_area, state, false);
+    }
+}
+
+fn render_bandwidth_hosts_panel(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let lang = state.language;
+    let focused = state.focus_pane == FocusPane::Inspector;
+    let border_style = if focused {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "telemetry.bandwidth.title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    if let Some(bw) = &state.process_bandwidth {
+        let procs = state.filtered_bandwidth_processes();
+        if let Some(proc_entry) = procs
+            .get(state.bandwidth_selected.min(procs.len().saturating_sub(1)))
+            .copied()
+        {
+            lines.push(Line::from(Span::styled(
+                format!("{} (PID {})", proc_entry.process_name, proc_entry.pid),
+                palette.title_style(),
+            )));
+            lines.push(Line::from(format!(
+                "Total: ↓{} ↑{} · {} sockets",
+                format_bytes(proc_entry.rx_bytes_total),
+                format_bytes(proc_entry.tx_bytes_total),
+                proc_entry.active_sockets
+            )));
+            for h in &proc_entry.top_hosts {
+                let port = h.remote_port.map(|p| format!(":{p}")).unwrap_or_default();
+                lines.push(Line::from(format!(
+                    "  • {}{port}  ↓{} ↑{} ({} conn)",
+                    h.remote_host,
+                    format_rate(h.rx_bytes_per_sec as f64),
+                    format_rate(h.tx_bytes_per_sec as f64),
+                    h.connections
+                )));
+            }
+            lines.push(Line::from(""));
+        }
+        if !bw.top_remote_hosts.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "Top Remote Hosts",
+                Style::default()
+                    .fg(palette.accent_secondary)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for h in bw.top_remote_hosts.iter().take(8) {
+                let port = h.remote_port.map(|p| format!(":{p}")).unwrap_or_default();
+                lines.push(Line::from(format!(
+                    "  • {}{port}  ↓{} ↑{}",
+                    h.remote_host,
+                    format_rate(h.rx_bytes_per_sec as f64),
+                    format_rate(h.tx_bytes_per_sec as f64),
+                )));
+            }
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "telemetry.bandwidth.empty"),
+            palette.muted_style(),
+        )));
+    }
+
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    if focused {
+        state.inspector_max_scroll = Some(max_scroll);
+    }
+}
+
+fn format_psi_line(label: &str, psi: &PsiResourceMetrics, palette: &ThemePalette) -> Line<'static> {
+    let some_str = psi
+        .some
+        .as_ref()
+        .map(|s| {
+            format!(
+                "some avg10={:.2} avg60={:.2} avg300={:.2}",
+                s.avg10, s.avg60, s.avg300
+            )
+        })
+        .unwrap_or_else(|| "some —".to_string());
+    let full_str = psi
+        .full
+        .as_ref()
+        .map(|f| {
+            format!(
+                " | full avg10={:.2} avg60={:.2} avg300={:.2}",
+                f.avg10, f.avg60, f.avg300
+            )
+        })
+        .unwrap_or_default();
+    Line::from(vec![
+        Span::styled(
+            format!("  {label:<7} "),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(format!("{some_str}{full_str}")),
+    ])
+}
+
+fn render_sensors_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    state.list_body_area = Rect::default();
+    let palette = state.palette();
+    let lang = state.language;
+    let focused = state.focus_pane == FocusPane::Inspector;
+    let border_style = if focused {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "telemetry.sensors.title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(snap) = &state.deep_sensors {
+        if let Some(apple) = &snap.apple_silicon {
+            lines.push(Line::from(Span::styled(
+                tr(lang, "telemetry.sensors.apple_silicon"),
+                palette.title_style(),
+            )));
+            if let Some(soc) = &apple.soc_model {
+                lines.push(Line::from(format!("  SoC: {soc}")));
+            }
+            let mut pwr = Vec::new();
+            if let Some(w) = apple.cpu_power_watts {
+                pwr.push(format!("CPU {w:.1}W"));
+            }
+            if let Some(w) = apple.gpu_power_watts {
+                pwr.push(format!("GPU {w:.1}W"));
+            }
+            if let Some(w) = apple.ane_power_watts {
+                pwr.push(format!("ANE {w:.1}W"));
+            }
+            if let Some(w) = apple.package_power_watts {
+                pwr.push(format!("Pkg {w:.1}W"));
+            }
+            if !pwr.is_empty() {
+                lines.push(Line::from(format!("  Power: {}", pwr.join(" · "))));
+            }
+            if apple.memory_pressure_level.is_some() || apple.memory_free_percent.is_some() {
+                lines.push(Line::from(format!(
+                    "  Memory Pressure: {} ({:.0}% free)",
+                    apple.memory_pressure_level.as_deref().unwrap_or("—"),
+                    apple.memory_free_percent.unwrap_or(0.0)
+                )));
+            }
+            for tz in &apple.thermal_zones {
+                lines.push(Line::from(format!("  {}: {:.1}°C", tz.label, tz.celsius)));
+            }
+            lines.push(Line::from(""));
+        }
+
+        if let Some(psi) = &snap.linux_psi {
+            lines.push(Line::from(Span::styled(
+                tr(lang, "telemetry.sensors.linux_psi"),
+                palette.title_style(),
+            )));
+            if let Some(cpu) = &psi.cpu {
+                lines.push(format_psi_line("cpu", cpu, &palette));
+            }
+            if let Some(io) = &psi.io {
+                lines.push(format_psi_line("io", io, &palette));
+            }
+            if let Some(mem) = &psi.memory {
+                lines.push(format_psi_line("memory", mem, &palette));
+            }
+            lines.push(Line::from(""));
+        }
+
+        lines.push(Line::from(Span::styled(
+            tr(lang, "telemetry.sensors.gpu_vram"),
+            palette.title_style(),
+        )));
+        if snap.gpus.is_empty() {
+            lines.push(Line::from(Span::styled("  —", palette.muted_style())));
+        } else {
+            for gpu in &snap.gpus {
+                let busy = gpu
+                    .busy_percent
+                    .map(|b| format!("{b:.0}%"))
+                    .unwrap_or_else(|| "—".to_string());
+                let vram = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {
+                    (Some(u), Some(t)) => format!("{} / {}", format_bytes(u), format_bytes(t)),
+                    (Some(u), None) => format_bytes(u),
+                    _ => "—".to_string(),
+                };
+                let temp = gpu
+                    .temp_celsius
+                    .map(|t| format!(" · {t:.1}°C"))
+                    .unwrap_or_default();
+                lines.push(Line::from(format!(
+                    "  {} ({}) — Busy: {busy} · VRAM: {vram}{temp}",
+                    gpu.card, gpu.vendor
+                )));
+            }
+        }
+        for pg in &snap.process_gpu_usage {
+            lines.push(Line::from(format!(
+                "    PID {:>6} {} [{} / {}] VRAM: {} · GTT: {}",
+                pg.pid,
+                pg.process_name,
+                pg.driver,
+                pg.engine,
+                format_bytes(pg.vram_bytes),
+                format_bytes(pg.gtt_bytes)
+            )));
+        }
+        for note in &snap.notes {
+            lines.push(Line::from(Span::styled(
+                format!("• {note}"),
+                palette.muted_style(),
+            )));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "dash.sampling"),
+            palette.muted_style(),
+        )));
+    }
+
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn format_boot_phase_kind(kind: BootPhaseKind) -> &'static str {
+    match kind {
+        BootPhaseKind::Firmware => "Firmware",
+        BootPhaseKind::Bootloader => "Loader",
+        BootPhaseKind::Kernel => "Kernel",
+        BootPhaseKind::Initrd => "Initrd",
+        BootPhaseKind::Userspace => "Userspace",
+        BootPhaseKind::Service => "Service",
+        BootPhaseKind::Graphical => "Graphical",
+        BootPhaseKind::Other => "Other",
+    }
+}
+
+fn render_boot_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    state.list_body_area = Rect::default();
+    let palette = state.palette();
+    let lang = state.language;
+    let focused = state.focus_pane == FocusPane::Inspector;
+    let border_style = if focused {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "telemetry.boot.title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let Some(report) = &state.boot_profile else {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "telemetry.boot.empty"),
+            palette.muted_style(),
+        )));
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+        return;
+    };
+
+    if report.total_boot_ms == 0 && report.phases.is_empty() {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "telemetry.boot.empty"),
+            palette.muted_style(),
+        )));
+        for note in &report.notes {
+            lines.push(Line::from(Span::styled(
+                format!("• {note}"),
+                palette.muted_style(),
+            )));
+        }
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+        return;
+    }
+
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{}: ", tr(lang, "telemetry.boot.total")),
+            palette.muted_style(),
+        ),
+        Span::styled(
+            format!(
+                "{:.2}s ({} ms)",
+                report.total_boot_ms as f64 / 1000.0,
+                report.total_boot_ms
+            ),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("  [{}]", report.platform), palette.muted_style()),
+    ]));
+    lines.push(Line::from(""));
+
+    let total_ms = report.total_boot_ms.max(1);
+    let gantt_w = (inner.width as usize).saturating_sub(32).clamp(10, 44);
+    for span in &report.phases {
+        let start_cols =
+            ((span.start_ms as f64 / total_ms as f64) * gantt_w as f64).round() as usize;
+        let len_cols = ((span.duration_ms as f64 / total_ms as f64) * gantt_w as f64)
+            .ceil()
+            .max(1.0) as usize;
+        let pad_left = start_cols.min(gantt_w.saturating_sub(1));
+        let bar_len = len_cols.min(gantt_w.saturating_sub(pad_left)).max(1);
+        let pad_right = gantt_w.saturating_sub(pad_left + bar_len);
+        let bar_color = match span.kind {
+            BootPhaseKind::Firmware | BootPhaseKind::Bootloader => palette.info,
+            BootPhaseKind::Kernel | BootPhaseKind::Initrd => palette.warning,
+            BootPhaseKind::Userspace | BootPhaseKind::Graphical => palette.accent,
+            BootPhaseKind::Service | BootPhaseKind::Other => palette.success,
+        };
+        let label = format!("{:<10}", truncate_display(&span.name, 10));
+        let stage_tag = format_boot_phase_kind(span.kind);
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {label} "), Style::default().fg(palette.fg)),
+            Span::styled("·".repeat(pad_left), palette.subtle_border_style()),
+            Span::styled("█".repeat(bar_len), Style::default().fg(bar_color)),
+            Span::styled("·".repeat(pad_right), palette.subtle_border_style()),
+            Span::styled(
+                format!(" {:>5}ms ({stage_tag})", span.duration_ms),
+                palette.muted_style(),
+            ),
+        ]));
+    }
+    lines.push(Line::from(""));
+
+    if !report.slowest_services.is_empty() {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "telemetry.boot.slowest"),
+            palette.title_style(),
+        )));
+        for svc in report.slowest_services.iter().take(10) {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {:>6}ms ", svc.duration_ms),
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(svc.name.clone()),
+            ]));
+        }
+    }
+    if !report.critical_chain.is_empty() {
+        lines.push(Line::from(""));
+        for chain in report.critical_chain.iter().take(6) {
+            lines.push(Line::from(Span::styled(
+                format!("  {chain}"),
+                palette.muted_style(),
+            )));
+        }
+    }
+
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
 }

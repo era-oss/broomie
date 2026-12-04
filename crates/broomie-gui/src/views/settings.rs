@@ -914,7 +914,69 @@ pub fn render<S: GuiHost>(
             ),
     );
 
-    // 5. About
+    // 5. Upgrades & Telemetry Policy (v0.5.0)
+    let mut cooldown_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
+        text(format!(
+            "Supply-chain cooldown: {}d",
+            draft.min_release_age_days
+        ))
+        .font(k.ty.ui_medium)
+        .color(k.c.text_base),
+    );
+    for &days in &[0u32, 3, 7, 14] {
+        cooldown_row = cooldown_row.child(
+            Button::new(format!("{days}d"))
+                .variant(if draft.min_release_age_days == days {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetMinReleaseAgeDays(days));
+                })
+                .build(k)
+                .key(format!("settings-cooldown-{days}d")),
+        );
+    }
+    cooldown_row = cooldown_row.child(
+        text(tr(lang, "upgrade.cooldown_note"))
+            .font(k.ty.small)
+            .color(k.c.text_muted),
+    );
+
+    let upgrades_telemetry_card = section_card(
+        theme,
+        "settings-upgrades-telemetry",
+        tr(lang, "upgrade.title"),
+        None,
+        None,
+        None,
+        vec![],
+        col()
+            .gap(8.0)
+            .child(cooldown_row)
+            .child(
+                Switch::new(draft.pre_upgrade_snapshot)
+                    .label(tr(lang, "upgrade.snapshot_hook"))
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::TogglePreUpgradeSnapshot);
+                    })
+                    .build(k)
+                    .key("settings-pre-upgrade-snapshot"),
+            )
+            .child(
+                Switch::new(draft.enable_packet_bandwidth_probe)
+                    .label(tr(lang, "telemetry.bandwidth.cap_net_raw"))
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::TogglePacketBandwidthProbe);
+                    })
+                    .build(k)
+                    .key("settings-packet-bandwidth-probe"),
+            ),
+    );
+
+    // 6. About
     let open_update_actions = vec![
         Button::new(tr(lang, "update.banner_action"))
             .variant(ButtonVariant::Outline)
@@ -1008,5 +1070,6 @@ pub fn render<S: GuiHost>(
         .child(daemon_tray_card)
         .child(daemon_control_card)
         .child(security_card)
+        .child(upgrades_telemetry_card)
         .child(about_card)
 }

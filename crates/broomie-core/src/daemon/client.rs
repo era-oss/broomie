@@ -319,6 +319,7 @@ pub struct DaemonCoreBackend {
     profile: PlatformProfile,
     paths: StandardPaths,
     config: Arc<RwLock<BroomieConfig>>,
+    client_kind: ClientKind,
     passwordless_elevation: bool,
     daemon_pid: u32,
     daemon_build_id: String,
@@ -495,6 +496,7 @@ impl DaemonCoreBackend {
             profile: snapshot.profile.clone(),
             paths: snapshot.paths.clone(),
             config: shared_config,
+            client_kind,
             passwordless_elevation: snapshot.passwordless_elevation,
             daemon_pid: snapshot.pid,
             daemon_build_id: snapshot.build_id.clone(),
@@ -814,7 +816,17 @@ impl CoreBackend for DaemonCoreBackend {
             _ => false,
         };
 
-        if needs_local_elevation {
+        // On macOS, TCC Full Disk Access (required for `~/.Trash`) is attributed to `Broomie.app`
+        // rather than a detached `setsid()` daemon child process. Run Trash recovery commands
+        // locally inside the GUI process so `Broomie.app`'s TCC grant applies immediately.
+        let needs_local_macos_tcc = cfg!(target_os = "macos")
+            && self.client_kind == ClientKind::Gui
+            && matches!(
+                &cmd,
+                CoreCommand::ScanTrashAndAuditUndo | CoreCommand::RestoreTrashItems { .. }
+            );
+
+        if needs_local_elevation || needs_local_macos_tcc {
             return self.execute_local_elevated(cmd, events, cancel).await;
         }
 

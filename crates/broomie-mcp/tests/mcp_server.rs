@@ -14,11 +14,13 @@ use broomie_core::{
 use broomie_mcp::{
     MCP_PROTOCOL_VERSION, TOOL_AUDIT_PERMISSIONS, TOOL_AUDIT_PERSISTENCE,
     TOOL_AUDIT_SECRET_HYGIENE, TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DEV_INFRA_SUMMARY,
-    TOOL_DIFF_DISK_SNAPSHOTS, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS,
-    TOOL_LIST_AI_MODELS, TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES,
-    TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_PLAN_CLEANUP, TOOL_SCAN_AGENT_STORAGE,
-    TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS,
-    TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH, error_codes, handle_json_rpc_line, run_reader_writer,
+    TOOL_DIFF_DISK_SNAPSHOTS, TOOL_EXPORT_MACHINE_BUNDLE, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT,
+    TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS, TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES,
+    TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_PLAN_CLEANUP, TOOL_PLAN_UNIVERSAL_UPGRADE,
+    TOOL_PROFILE_BOOT_TIME, TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH,
+    TOOL_SCAN_AGENT_STORAGE, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES,
+    TOOL_SCAN_OPTIMIZATIONS, TOOL_SEARCH_LOST_PARTITIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH,
+    TOOL_VOLUME_SPACE_BREAKDOWN, error_codes, handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -103,7 +105,7 @@ async fn initialize_ping_and_notifications() {
 }
 
 #[tokio::test]
-async fn tools_list_exposes_only_twenty_two_read_only_tools() {
+async fn tools_list_exposes_only_twenty_nine_read_only_tools() {
     let backend = mock_backend();
 
     let resp = rpc(
@@ -119,7 +121,7 @@ async fn tools_list_exposes_only_twenty_two_read_only_tools() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools should be an array");
-    assert_eq!(tools.len(), 22);
+    assert_eq!(tools.len(), 29);
 
     let names: HashSet<&str> = tools
         .iter()
@@ -150,6 +152,13 @@ async fn tools_list_exposes_only_twenty_two_read_only_tools() {
             TOOL_AUDIT_SECRET_HYGIENE,
             TOOL_AUDIT_PERMISSIONS,
             TOOL_PLAN_CLEANUP,
+            TOOL_VOLUME_SPACE_BREAKDOWN,
+            TOOL_PLAN_UNIVERSAL_UPGRADE,
+            TOOL_EXPORT_MACHINE_BUNDLE,
+            TOOL_SEARCH_LOST_PARTITIONS,
+            TOOL_SAMPLE_PROCESS_BANDWIDTH,
+            TOOL_SAMPLE_DEEP_SENSORS,
+            TOOL_PROFILE_BOOT_TIME,
         ])
     );
 
@@ -163,7 +172,11 @@ async fn tools_list_exposes_only_twenty_two_read_only_tools() {
                 && !lower.contains("shred")
                 && !lower.contains("uninstall")
                 && !lower.contains("restore")
-                && !lower.contains("export")
+                && (!lower.contains("export") || *name == TOOL_EXPORT_MACHINE_BUNDLE)
+                && (!lower.contains("upgrade") || *name == TOOL_PLAN_UNIVERSAL_UPGRADE)
+                && !lower.contains("ddrescue")
+                && !lower.contains("basket")
+                && !lower.contains("write")
                 && !lower.contains("image")
                 && !lower.contains("carve")
                 && !lower.contains("undo")
@@ -184,6 +197,7 @@ async fn tools_list_exposes_only_twenty_two_read_only_tools() {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         assert_eq!(tool["annotations"]["destructiveHint"], false);
         assert_eq!(tool["annotations"]["idempotentHint"], true);
+        assert_eq!(tool["annotations"]["openWorldHint"], false);
     }
 
     let scan_opt = tools
@@ -248,6 +262,59 @@ async fn tools_list_exposes_only_twenty_two_read_only_tools() {
         .find(|t| t["name"] == TOOL_CLOUD_STORAGE_SUMMARY)
         .expect("broomie_cloud_storage_summary descriptor");
     assert_eq!(cloud_summary["inputSchema"]["properties"], json!({}));
+
+    let vsb = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_VOLUME_SPACE_BREAKDOWN)
+        .expect("broomie_volume_space_breakdown descriptor");
+    assert_eq!(vsb["inputSchema"]["properties"]["path"]["type"], "string");
+
+    let upgrade_plan = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_PLAN_UNIVERSAL_UPGRADE)
+        .expect("broomie_plan_universal_upgrade descriptor");
+    let up_props = &upgrade_plan["inputSchema"]["properties"];
+    assert_eq!(up_props["managers"]["type"], "array");
+    assert_eq!(up_props["pinned_packages"]["type"], "array");
+    assert_eq!(up_props["min_release_age_days"]["type"], "integer");
+    assert_eq!(up_props["min_release_age_days"]["minimum"], 0);
+
+    let bundle_tool = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_EXPORT_MACHINE_BUNDLE)
+        .expect("broomie_export_machine_bundle descriptor");
+    assert_eq!(bundle_tool["inputSchema"]["properties"], json!({}));
+
+    let lost_part = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_SEARCH_LOST_PARTITIONS)
+        .expect("broomie_search_lost_partitions descriptor");
+    assert_eq!(
+        lost_part["inputSchema"]["properties"]["source_path"]["type"],
+        "string"
+    );
+    assert_eq!(lost_part["inputSchema"]["required"], json!(["source_path"]));
+
+    let bw_tool = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_SAMPLE_PROCESS_BANDWIDTH)
+        .expect("broomie_sample_process_bandwidth descriptor");
+    let bw_props = &bw_tool["inputSchema"]["properties"];
+    assert_eq!(bw_props["top"]["type"], "integer");
+    assert_eq!(bw_props["top"]["minimum"], 1);
+    assert_eq!(bw_props["top"]["maximum"], 100);
+
+    let sensors_tool = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_SAMPLE_DEEP_SENSORS)
+        .expect("broomie_sample_deep_sensors descriptor");
+    assert_eq!(sensors_tool["inputSchema"]["properties"], json!({}));
+
+    let boot_tool = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_PROFILE_BOOT_TIME)
+        .expect("broomie_profile_boot_time descriptor");
+    assert_eq!(boot_tool["inputSchema"]["properties"], json!({}));
 
     let diff_snapshots = tools
         .iter()
@@ -806,7 +873,7 @@ async fn run_reader_writer_streams_newline_delimited_json_rpc() {
     assert_eq!(r2["id"], 2);
     assert_eq!(r2["result"], json!({}));
     assert_eq!(r3["id"], 3);
-    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(22));
+    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(29));
 }
 
 fn collect_tree_snapshot(
@@ -2940,4 +3007,591 @@ async fn tool_v0_4_0_plan_cleanup_deterministic_and_rejects_destructive_modes() 
     verify_cleanup_plan(&real_plan, Some(&real_plan.plan_sha256)).expect("real plan verifies");
     let after = collect_tree_snapshot(tmp.path()).expect("after snapshot");
     assert_eq!(before, after, "broomie_plan_cleanup must never mutate disk");
+}
+
+struct MultiProcessBandwidthMockBackend {
+    inner: MockCoreBackend,
+}
+
+impl CoreBackend for MultiProcessBandwidthMockBackend {
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BroomieError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        if let CoreCommand::SampleProcessBandwidth {
+            enable_packet_probe,
+        } = &cmd
+        {
+            assert_eq!(
+                *enable_packet_probe,
+                Some(false),
+                "MCP must always disable packet probe drivers"
+            );
+            return Box::pin(async move {
+                use broomie_core::monitor::{
+                    BandwidthCaptureMode, ProcessBandwidthEntry, ProcessBandwidthSnapshot,
+                };
+                let processes = (1_u32..=6)
+                    .map(|idx| ProcessBandwidthEntry {
+                        pid: 1000 + idx,
+                        process_name: format!("proc-{idx}"),
+                        rx_bytes_total: u64::from(idx) * 1024,
+                        tx_bytes_total: u64::from(idx) * 512,
+                        rx_bytes_per_sec: u64::from(idx) * 100,
+                        tx_bytes_per_sec: u64::from(idx) * 50,
+                        active_sockets: idx as usize,
+                        top_hosts: Vec::new(),
+                    })
+                    .collect();
+                let captured_at = serde_json::from_str("\"2026-01-01T00:00:00Z\"")
+                    .map_err(|e| BroomieError::Other(e.to_string()))?;
+                let snapshot = ProcessBandwidthSnapshot {
+                    captured_at,
+                    capture_mode: BandwidthCaptureMode::KernelZeroDriver,
+                    fallback_note: None,
+                    total_rx_bytes_per_sec: 2100,
+                    total_tx_bytes_per_sec: 1050,
+                    processes,
+                    top_remote_hosts: Vec::new(),
+                };
+                events
+                    .send(CoreEvent::ProcessBandwidthReady(Box::new(snapshot)))
+                    .await
+                    .map_err(|e| BroomieError::Other(e.to_string()))?;
+                Ok(())
+            });
+        }
+        self.inner.execute(cmd, events, cancel)
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.inner.profile()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.inner.config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.inner.paths()
+    }
+}
+
+#[tokio::test]
+async fn tool_v0_5_0_volume_space_breakdown_and_lost_partitions() {
+    let backend = mock_backend();
+    let tmp = TempDir::new().expect("tempdir");
+    let custom_dir = tmp.path().join("volume-root");
+    std::fs::create_dir_all(&custom_dir).expect("create custom volume dir");
+
+    // 1. broomie_volume_space_breakdown with default (home) and explicit path
+    let default_vsb = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 400,
+            "method": "tools/call",
+            "params": { "name": TOOL_VOLUME_SPACE_BREAKDOWN, "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(default_vsb["result"]["isError"], false);
+    let vsb_payload: Value = serde_json::from_str(
+        default_vsb["result"]["content"][0]["text"]
+            .as_str()
+            .expect("vsb text"),
+    )
+    .expect("vsb json");
+    assert!(vsb_payload["total_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(vsb_payload["used_bytes"].as_u64().is_some());
+    assert!(vsb_payload["available_bytes"].as_u64().is_some());
+    assert!(vsb_payload["purgeable_bytes"].as_u64().is_some());
+    assert!(vsb_payload["apfs_local_snapshots_bytes"].as_u64().is_some());
+    assert!(
+        vsb_payload["container_other_volumes_bytes"]
+            .as_u64()
+            .is_some()
+    );
+    assert!(vsb_payload["unreadable_or_hidden_bytes"].as_u64().is_some());
+
+    let custom_vsb = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 401,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_VOLUME_SPACE_BREAKDOWN,
+                "arguments": { "path": custom_dir.to_string_lossy() }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(custom_vsb["result"]["isError"], false);
+    let custom_vsb_payload: Value = serde_json::from_str(
+        custom_vsb["result"]["content"][0]["text"]
+            .as_str()
+            .expect("custom vsb text"),
+    )
+    .expect("custom vsb json");
+    assert_eq!(
+        custom_vsb_payload["mount_point"],
+        custom_dir.to_string_lossy().as_ref()
+    );
+
+    // 2. broomie_search_lost_partitions against an existing temp image file
+    let img_path = tmp.path().join("recovery-test.img");
+    std::fs::write(&img_path, vec![0u8; 4096]).expect("write test disk image");
+    let lost_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 402,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SEARCH_LOST_PARTITIONS,
+                "arguments": { "source_path": img_path.to_string_lossy() }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(lost_resp["result"]["isError"], false);
+    let lost_payload: Value = serde_json::from_str(
+        lost_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("lost partitions text"),
+    )
+    .expect("lost partitions json");
+    assert_eq!(
+        lost_payload["source_path"],
+        img_path.to_string_lossy().as_ref()
+    );
+    assert!(
+        lost_payload["read_only_notice"]
+            .as_str()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("read-only")),
+        "lost partition report must include read_only_notice: {lost_payload}"
+    );
+    assert!(
+        lost_payload["partitions"]
+            .as_array()
+            .is_some_and(|p| !p.is_empty())
+    );
+
+    // 3. Invalid arguments & nonexistent source_path rejections
+    let missing_path = tmp.path().join("does-not-exist.img");
+    for (case_id, tool_name, bad_args) in [
+        (403, TOOL_VOLUME_SPACE_BREAKDOWN, json!({ "path": "   " })),
+        (
+            404,
+            TOOL_VOLUME_SPACE_BREAKDOWN,
+            json!({ "purge_snapshots": true }),
+        ),
+        (405, TOOL_SEARCH_LOST_PARTITIONS, json!({})),
+        (
+            406,
+            TOOL_SEARCH_LOST_PARTITIONS,
+            json!({ "source_path": "   " }),
+        ),
+        (
+            407,
+            TOOL_SEARCH_LOST_PARTITIONS,
+            json!({ "source_path": missing_path.to_string_lossy() }),
+        ),
+        (
+            408,
+            TOOL_SEARCH_LOST_PARTITIONS,
+            json!({ "source_path": img_path.to_string_lossy(), "write_gpt": true }),
+        ),
+    ] {
+        let bad = rpc(
+            &backend,
+            json!({
+                "jsonrpc": "2.0",
+                "id": case_id,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": bad_args }
+            }),
+        )
+        .await;
+        assert_eq!(
+            bad["error"]["code"],
+            error_codes::INVALID_PARAMS,
+            "expected INVALID_PARAMS for id {case_id}, got {bad}"
+        );
+    }
+
+    // 4. Real read-only backend verifies zero disk mutations for F03 & F17
+    let before = collect_tree_snapshot(tmp.path()).expect("before snapshot");
+    let profile = PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "broomie-mcp-v050-test".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: Vec::new(),
+    };
+    let paths = StandardPaths::for_home(custom_dir.clone());
+    let ro_backend: Arc<dyn CoreBackend> = Arc::new(
+        RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), None)
+            .expect("real backend")
+            .with_read_only(true),
+    );
+    let real_vsb = rpc(
+        &ro_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 409,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_VOLUME_SPACE_BREAKDOWN,
+                "arguments": { "path": custom_dir.to_string_lossy() }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(real_vsb["result"]["isError"], false);
+
+    let real_lost = rpc(
+        &ro_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 410,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SEARCH_LOST_PARTITIONS,
+                "arguments": { "source_path": img_path.to_string_lossy() }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(real_lost["result"]["isError"], false);
+    let real_lost_payload: Value = serde_json::from_str(
+        real_lost["result"]["content"][0]["text"]
+            .as_str()
+            .expect("real lost text"),
+    )
+    .expect("real lost json");
+    assert!(
+        real_lost_payload["read_only_notice"]
+            .as_str()
+            .is_some_and(|n| !n.is_empty())
+    );
+    let after = collect_tree_snapshot(tmp.path()).expect("after snapshot");
+    assert_eq!(
+        before, after,
+        "F03 and F17 MCP calls must never mutate disk"
+    );
+}
+
+#[tokio::test]
+async fn tool_v0_5_0_plan_universal_upgrade_and_export_machine_bundle() {
+    let backend = mock_backend();
+
+    // 1. broomie_plan_universal_upgrade (F11) with default and policy overrides
+    let default_plan_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 420,
+            "method": "tools/call",
+            "params": { "name": TOOL_PLAN_UNIVERSAL_UPGRADE, "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(default_plan_resp["result"]["isError"], false);
+    let default_plan: Value = serde_json::from_str(
+        default_plan_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("upgrade plan text"),
+    )
+    .expect("upgrade plan json");
+    assert!(
+        default_plan["items"]
+            .as_array()
+            .is_some_and(|items| items.len() == 3)
+    );
+    assert_eq!(default_plan["ready_count"], 2);
+    assert_eq!(default_plan["manual_only_count"], 1);
+
+    let override_plan_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 421,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_PLAN_UNIVERSAL_UPGRADE,
+                "arguments": {
+                    "managers": ["brew", "cargo"],
+                    "pinned_packages": ["ripgrep"],
+                    "min_release_age_days": 5
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(override_plan_resp["result"]["isError"], false);
+    let override_plan: Value = serde_json::from_str(
+        override_plan_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("override upgrade plan text"),
+    )
+    .expect("override upgrade plan json");
+    assert_eq!(override_plan["skipped_pinned_count"], 1);
+    assert_eq!(override_plan["skipped_cooldown_count"], 1);
+    assert_eq!(override_plan["ready_count"], 0);
+    assert_eq!(
+        override_plan["policy"]["included_managers"],
+        json!(["brew", "cargo"])
+    );
+
+    // 2. broomie_export_machine_bundle (F11) returns bundle JSON directly without writing disk
+    let bundle_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 422,
+            "method": "tools/call",
+            "params": { "name": TOOL_EXPORT_MACHINE_BUNDLE, "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(bundle_resp["result"]["isError"], false);
+    let bundle: Value = serde_json::from_str(
+        bundle_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("machine bundle text"),
+    )
+    .expect("machine bundle json");
+    assert_eq!(bundle["schema_version"], 1);
+    assert!(bundle["managers"].as_array().is_some_and(|m| !m.is_empty()));
+    assert!(bundle["packages"].as_array().is_some_and(|p| !p.is_empty()));
+    assert!(bundle.get("saved_path").is_none());
+
+    // 3. Invalid arguments & file-write/apply rejections
+    for (case_id, tool_name, bad_args) in [
+        (
+            423,
+            TOOL_PLAN_UNIVERSAL_UPGRADE,
+            json!({ "min_release_age_days": -1 }),
+        ),
+        (
+            424,
+            TOOL_PLAN_UNIVERSAL_UPGRADE,
+            json!({ "managers": ["   "] }),
+        ),
+        (
+            425,
+            TOOL_PLAN_UNIVERSAL_UPGRADE,
+            json!({ "pinned_packages": [""] }),
+        ),
+        (426, TOOL_PLAN_UNIVERSAL_UPGRADE, json!({ "apply": true })),
+        (
+            427,
+            TOOL_EXPORT_MACHINE_BUNDLE,
+            json!({ "out_path": "bundle.json" }),
+        ),
+        (
+            428,
+            TOOL_EXPORT_MACHINE_BUNDLE,
+            json!({ "path": "bundle.json" }),
+        ),
+    ] {
+        let bad = rpc(
+            &backend,
+            json!({
+                "jsonrpc": "2.0",
+                "id": case_id,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": bad_args }
+            }),
+        )
+        .await;
+        assert_eq!(
+            bad["error"]["code"],
+            error_codes::INVALID_PARAMS,
+            "expected INVALID_PARAMS for id {case_id}, got {bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tool_v0_5_0_process_bandwidth_deep_sensors_and_boot_profile() {
+    let backend = mock_backend();
+
+    // 1. broomie_sample_process_bandwidth (F20) against MockCoreBackend
+    let bw_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 440,
+            "method": "tools/call",
+            "params": { "name": TOOL_SAMPLE_PROCESS_BANDWIDTH, "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(bw_resp["result"]["isError"], false);
+    let bw_payload: Value = serde_json::from_str(
+        bw_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("bandwidth text"),
+    )
+    .expect("bandwidth json");
+    assert_eq!(bw_payload["capture_mode"], "KernelZeroDriver");
+    assert!(bw_payload["fallback_note"].is_null());
+    assert_eq!(bw_payload["processes"][0]["process_name"], "firefox");
+
+    // Verify top truncation and clamping (1..=100) + always enable_packet_probe=Some(false)
+    let multi_backend: Arc<dyn CoreBackend> = Arc::new(MultiProcessBandwidthMockBackend {
+        inner: MockCoreBackend::new(),
+    });
+    let bw_top2 = rpc(
+        &multi_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 441,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SAMPLE_PROCESS_BANDWIDTH,
+                "arguments": { "top": 2 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bw_top2["result"]["isError"], false);
+    let bw_top2_payload: Value = serde_json::from_str(
+        bw_top2["result"]["content"][0]["text"]
+            .as_str()
+            .expect("bw top 2 text"),
+    )
+    .expect("bw top 2 json");
+    assert_eq!(
+        bw_top2_payload["processes"].as_array().map(Vec::len),
+        Some(2)
+    );
+
+    let bw_clamped = rpc(
+        &multi_backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 442,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SAMPLE_PROCESS_BANDWIDTH,
+                "arguments": { "top": 500 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bw_clamped["result"]["isError"], false);
+    let bw_clamped_payload: Value = serde_json::from_str(
+        bw_clamped["result"]["content"][0]["text"]
+            .as_str()
+            .expect("bw clamped text"),
+    )
+    .expect("bw clamped json");
+    assert_eq!(
+        bw_clamped_payload["processes"].as_array().map(Vec::len),
+        Some(6)
+    );
+
+    // 2. broomie_sample_deep_sensors (F20)
+    let sensors_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 443,
+            "method": "tools/call",
+            "params": { "name": TOOL_SAMPLE_DEEP_SENSORS, "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(sensors_resp["result"]["isError"], false);
+    let sensors_payload: Value = serde_json::from_str(
+        sensors_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("sensors text"),
+    )
+    .expect("sensors json");
+    assert_eq!(sensors_payload["platform"], "linux");
+    assert!(sensors_payload["linux_psi"]["cpu"]["some"].is_object());
+    assert!(
+        sensors_payload["gpus"]
+            .as_array()
+            .is_some_and(|g| !g.is_empty())
+    );
+    assert!(
+        sensors_payload["process_gpu_usage"]
+            .as_array()
+            .is_some_and(|p| !p.is_empty())
+    );
+
+    // 3. broomie_profile_boot_time (F20)
+    let boot_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 444,
+            "method": "tools/call",
+            "params": { "name": TOOL_PROFILE_BOOT_TIME, "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(boot_resp["result"]["isError"], false);
+    let boot_payload: Value = serde_json::from_str(
+        boot_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("boot text"),
+    )
+    .expect("boot json");
+    assert_eq!(boot_payload["total_boot_ms"], 8420);
+    assert_eq!(boot_payload["phases"].as_array().map(Vec::len), Some(4));
+    assert_eq!(
+        boot_payload["slowest_services"][0]["name"],
+        "NetworkManager-wait-online.service"
+    );
+
+    // 4. Invalid argument rejections
+    for (case_id, tool_name, bad_args) in [
+        (445, TOOL_SAMPLE_PROCESS_BANDWIDTH, json!({ "top": 0 })),
+        (446, TOOL_SAMPLE_PROCESS_BANDWIDTH, json!({ "top": -3 })),
+        (
+            447,
+            TOOL_SAMPLE_PROCESS_BANDWIDTH,
+            json!({ "enable_packet_probe": true }),
+        ),
+        (448, TOOL_SAMPLE_DEEP_SENSORS, json!({ "raw": true })),
+        (
+            449,
+            TOOL_PROFILE_BOOT_TIME,
+            json!({ "disable_service": "foo" }),
+        ),
+    ] {
+        let bad = rpc(
+            &backend,
+            json!({
+                "jsonrpc": "2.0",
+                "id": case_id,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": bad_args }
+            }),
+        )
+        .await;
+        assert_eq!(
+            bad["error"]["code"],
+            error_codes::INVALID_PARAMS,
+            "expected INVALID_PARAMS for id {case_id}, got {bad}"
+        );
+    }
 }

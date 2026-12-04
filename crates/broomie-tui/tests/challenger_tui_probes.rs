@@ -119,6 +119,7 @@ fn render_every_tab_subview_and_modal(state: &mut AppState, sizes: &[(u16, u16)]
                         ToolsSubView::Secrets,
                         ToolsSubView::Privacy,
                         ToolsSubView::Settings,
+                        ToolsSubView::Upgrades,
                     ] {
                         state.tools_subview = sub;
                         draw_at_size(state, w, h);
@@ -130,6 +131,7 @@ fn render_every_tab_subview_and_modal(state: &mut AppState, sizes: &[(u16, u16)]
                         RecoverySubView::Snapshots,
                         RecoverySubView::DeepScan,
                         RecoverySubView::SessionsImaging,
+                        RecoverySubView::Partitions,
                     ] {
                         state.recovery_subview = sub;
                         draw_at_size(state, w, h);

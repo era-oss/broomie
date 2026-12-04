@@ -18,6 +18,7 @@ pub mod slim;
 pub mod smart_care;
 pub mod touchid;
 pub mod update;
+pub mod upgrade;
 
 #[cfg(target_os = "windows")]
 pub use autostart::NativeWindowsRunKeyStore;
@@ -79,8 +80,9 @@ pub use optimizer::{
 };
 pub use plan::{CLEANUP_PLAN_VERSION, CleanupPlan, build_cleanup_plan, verify_cleanup_plan};
 pub use safety::{
-    SafetyGuard, clean_item_from_duplicate_path, clean_item_from_hygiene_path,
-    clean_item_from_large_file, clean_item_from_remnant, write_clean_report_ledger,
+    SafetyGuard, clean_item_from_basket_item, clean_item_from_duplicate_path,
+    clean_item_from_hygiene_path, clean_item_from_large_file, clean_item_from_remnant,
+    write_clean_report_ledger,
 };
 pub use sentinel::{handle_sentinel_candidate, handle_sentinel_candidate_with_profile};
 pub use slim::{
@@ -106,4 +108,9 @@ pub use update::{
     load_cached_update_check, parse_github_release_json, parse_github_release_json_for_package,
     parse_semver_triple, parse_sha256_checksum, save_cached_update_check, sha256_hex,
     update_check_cache_path, verify_sha256_bytes,
+};
+pub use upgrade::{
+    PreUpgradeSnapshotOutcome, UniversalUpgradeApplyResult, UpgradeItemExecOutcome,
+    execute_universal_upgrade_plan, execute_universal_upgrade_plan_with_runner,
+    try_create_pre_upgrade_snapshot, try_create_pre_upgrade_snapshot_with_runner,
 };

@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use broomie_core::cleaners::{CleanItem, CleanerCategory};
+use broomie_core::recovery::DdrescuePhase;
 use broomie_core::{
     CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, Language, OptimizationOutcome,
     ScanProfile, clean_item_from_remnant, verify_cleanup_plan,
@@ -192,6 +193,9 @@ impl AppState {
                         }
                     }
                     if !cleaned_paths.is_empty() {
+                        for path in &cleaned_paths {
+                            self.collector_basket.remove(path);
+                        }
                         self.app_remnants
                             .retain(|r| !cleaned_paths.contains(&r.path));
                         if let Some(inv) = &mut self.ai_models {
@@ -1017,6 +1021,9 @@ impl AppState {
                 self.recovery_scan_summary = Some(*summary);
                 self.recovery_scan_progress = None;
                 self.recovery_selected_candidate_ids.clear();
+                if self.recovery_subview == RecoverySubView::Partitions {
+                    self.recovery_subview = RecoverySubView::DeepScan;
+                }
                 self.mark_dirty_and_clamp_selections();
                 let count = self.recovery_candidates.len();
                 let msg = match self.language {
@@ -1628,6 +1635,134 @@ impl AppState {
             }
             CoreEvent::VolumeSanitizationReady(profile) => {
                 self.last_volume_sanitization = Some(profile);
+            }
+            CoreEvent::VolumeSpaceBreakdownReady(breakdown) => {
+                self.finish_busy(BusyOp::VolumeSpaceBreakdown);
+                self.volume_space_breakdown = Some(*breakdown);
+            }
+            CoreEvent::UniversalUpgradePlanReady(plan) => {
+                self.finish_busy(BusyOp::UniversalUpgradePlan);
+                let msg = format!(
+                    "{}: {} ready · {} pinned · {} cooldown · {} manual",
+                    tr(self.language, "upgrade.title"),
+                    plan.ready_count,
+                    plan.skipped_pinned_count,
+                    plan.skipped_cooldown_count,
+                    plan.manual_only_count,
+                );
+                self.universal_upgrade_plan = Some(*plan);
+                self.mark_dirty_and_clamp_selections();
+                self.set_banner_only(StatusLevel::Info, msg);
+            }
+            CoreEvent::UniversalUpgradeApplied(res) => {
+                self.finish_busy(BusyOp::UniversalUpgradeApply);
+                let msg = match self.language {
+                    Language::En => format!(
+                        "{}: {} succeeded, {} failed, {} skipped",
+                        tr(self.language, "upgrade.title"),
+                        res.succeeded,
+                        res.failed,
+                        res.skipped
+                    ),
+                    Language::Vi => format!(
+                        "{}: {} thành công, {} lỗi, {} bỏ qua",
+                        tr(self.language, "upgrade.title"),
+                        res.succeeded,
+                        res.failed,
+                        res.skipped
+                    ),
+                };
+                let level = if res.failed > 0 {
+                    StatusLevel::Warning
+                } else {
+                    StatusLevel::Success
+                };
+                self.universal_upgrade_result = Some(*res);
+                self.set_banner_only(level, msg.clone());
+                self.push_toast(level, "upgrade", msg);
+            }
+            CoreEvent::MachineBundleReady { bundle, saved_path } => {
+                self.finish_busy(BusyOp::MachineBundleExport);
+                let path_part = saved_path
+                    .as_ref()
+                    .map(|p| format!(" -> {}", p.display()))
+                    .unwrap_or_default();
+                let msg = format!(
+                    "{}: {} pkgs ({} managers){path_part}",
+                    tr(self.language, "upgrade.bundle_export"),
+                    bundle.packages.len(),
+                    bundle.managers.len(),
+                );
+                self.machine_bundle = Some(*bundle);
+                self.machine_bundle_saved_path = saved_path;
+                self.set_banner_only(StatusLevel::Success, msg.clone());
+                self.push_toast(StatusLevel::Success, "bundle", msg);
+            }
+            CoreEvent::MachineBundleDiffReady(diff) => {
+                self.finish_busy(BusyOp::MachineBundleDiff);
+                let msg = format!(
+                    "{}: +{} -{} ~{} (={} unchanged)",
+                    tr(self.language, "upgrade.bundle_diff"),
+                    diff.added.len(),
+                    diff.removed.len(),
+                    diff.changed.len(),
+                    diff.unchanged_count,
+                );
+                self.machine_bundle_diff = Some(*diff);
+                self.set_banner_only(StatusLevel::Info, msg);
+            }
+            CoreEvent::DdrescueProgress(prog) => {
+                let phase_lbl = match prog.phase {
+                    DdrescuePhase::Copy => tr(self.language, "recovery.ddrescue.phase_copy"),
+                    DdrescuePhase::Trim => tr(self.language, "recovery.ddrescue.phase_trim"),
+                    DdrescuePhase::Scrape => tr(self.language, "recovery.ddrescue.phase_scrape"),
+                    DdrescuePhase::Retry => tr(self.language, "recovery.ddrescue.phase_retry"),
+                    DdrescuePhase::Finished => tr(self.language, "recovery.ddrescue.title"),
+                };
+                self.start_busy(BusyOp::RecoveryDdrescue, Some(phase_lbl.to_string()));
+                self.ddrescue_progress = Some(prog);
+            }
+            CoreEvent::DdrescueCompleted(summary) => {
+                self.finish_busy(BusyOp::RecoveryDdrescue);
+                self.ddrescue_progress = None;
+                let msg = format!(
+                    "{}: {} rescued, {} bad ({})",
+                    tr(self.language, "recovery.ddrescue.title"),
+                    format_bytes(summary.bytes_rescued),
+                    format_bytes(summary.bytes_bad),
+                    summary.mapfile_path.display()
+                );
+                let level = if summary.bytes_bad > 0 {
+                    StatusLevel::Warning
+                } else {
+                    StatusLevel::Success
+                };
+                self.ddrescue_summary = Some(*summary);
+                self.set_banner_only(level, msg.clone());
+                self.push_toast(level, "ddrescue", msg);
+            }
+            CoreEvent::LostPartitionsReady(report) => {
+                self.finish_busy(BusyOp::RecoveryLostPartitions);
+                let count = report.partitions.len();
+                let msg = format!(
+                    "{}: {count} partition(s) — {}",
+                    tr(self.language, "recovery.partitions.title"),
+                    tr(self.language, "recovery.partitions.read_only_guard")
+                );
+                self.lost_partitions = Some(*report);
+                self.lost_partition_selected = 0;
+                self.mark_dirty_and_clamp_selections();
+                self.set_banner_only(StatusLevel::Info, msg);
+            }
+            CoreEvent::ProcessBandwidthReady(snap) => {
+                self.process_bandwidth = Some(*snap);
+                self.mark_dirty_and_clamp_selections();
+            }
+            CoreEvent::DeepSensorsReady(snap) => {
+                self.deep_sensors = Some(*snap);
+            }
+            CoreEvent::BootProfileReady(report) => {
+                self.boot_profile = Some(*report);
             }
             CoreEvent::Error(msg) => {
                 self.clear_busy();

@@ -1,14 +1,20 @@
-use std::io::Read;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use broomie_platform::{PackageManager, PlatformProfile};
+use broomie_platform::{PackageManager, PlatformProfile, run_command_bounded};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-const OUTDATED_CMD_TIMEOUT: Duration = Duration::from_secs(8);
-const MAX_OUTDATED_STDOUT_BYTES: u64 = 2 * 1024 * 1024;
+const OUTDATED_CMD_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_OUTDATED_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Canonical identifiers for all 20+ supported package managers in [`collect_outdated_packages`]
+/// and universal upgrade planning.
+pub const SUPPORTED_UPGRADE_MANAGERS: &[&str] = &[
+    "brew", "mas", "sparkle", "winget", "scoop", "choco", "pacman", "apt", "dnf", "flatpak",
+    "snap", "nix", "cargo", "rustup", "uv", "pip", "pipx", "npm", "pnpm", "bun", "mise", "gem",
+    "composer",
+];
 
 /// An outdated application or tool package detected from a system or runtime package manager.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -570,7 +576,717 @@ pub fn parse_mise_outdated_json(raw: &str) -> Vec<OutdatedPackage> {
     packages
 }
 
-fn binary_exists_in_path(bin: &str) -> bool {
+/// Parses `mas outdated` output (`<id> <name> (<current> -> <latest>)`) into [`OutdatedPackage`] entries.
+pub fn parse_mas_outdated(raw: &str) -> Vec<OutdatedPackage> {
+    let mut packages = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((prefix, paren_inner)) = trimmed.rsplit_once('(') else {
+            continue;
+        };
+        let Some(versions_part) = paren_inner.strip_suffix(')') else {
+            continue;
+        };
+        let Some((cur_raw, lat_raw)) = versions_part.split_once("->") else {
+            continue;
+        };
+        let current_version = cur_raw.trim().to_string();
+        let latest_version = lat_raw.trim().to_string();
+        if latest_version.is_empty() {
+            continue;
+        }
+        let mut prefix_parts = prefix.split_whitespace();
+        let Some(id) = prefix_parts.next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let name = if id.chars().all(|c| c.is_ascii_digit()) {
+            id.to_string()
+        } else {
+            prefix.trim().to_string()
+        };
+        packages.push(OutdatedPackage {
+            manager: "mas".to_string(),
+            name: name.clone(),
+            current_version,
+            latest_version,
+            update_command: format!("mas upgrade {name}"),
+        });
+    }
+    packages
+}
+
+/// Parses `scoop status` output into [`OutdatedPackage`] entries.
+pub fn parse_scoop_status(raw: &str) -> Vec<OutdatedPackage> {
+    let mut packages = Vec::new();
+    let mut past_separator = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("Scoop is up to date") {
+            continue;
+        }
+        // Modern line format: `* git: 2.44.0 -> 2.45.0` or `git: 2.44.0 -> 2.45.0`
+        let bullet_stripped = trimmed.strip_prefix('*').map(str::trim).unwrap_or(trimmed);
+        if let Some((pkg_part, arrow_part)) = bullet_stripped.split_once(':')
+            && let Some((cur, lat)) = arrow_part.split_once("->")
+        {
+            let name = pkg_part.trim();
+            let current_version = cur.trim();
+            let latest_version = lat.trim();
+            if !name.is_empty() && !latest_version.is_empty() {
+                packages.push(OutdatedPackage {
+                    manager: "scoop".to_string(),
+                    name: name.to_string(),
+                    current_version: current_version.to_string(),
+                    latest_version: latest_version.to_string(),
+                    update_command: format!("scoop update {name}"),
+                });
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("Name ") && trimmed.contains("Latest Version") {
+            continue;
+        }
+        if trimmed.starts_with("----") {
+            past_separator = true;
+            continue;
+        }
+        if !past_separator {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let name = cols[0];
+        let current_version = cols[1];
+        let latest_version = cols[2];
+        if name.is_empty() || latest_version.is_empty() || current_version == latest_version {
+            continue;
+        }
+        packages.push(OutdatedPackage {
+            manager: "scoop".to_string(),
+            name: name.to_string(),
+            current_version: current_version.to_string(),
+            latest_version: latest_version.to_string(),
+            update_command: format!("scoop update {name}"),
+        });
+    }
+    packages
+}
+
+/// Parses `choco outdated -r` (`<name>|<current>|<available>|<pinned>`) output.
+pub fn parse_choco_outdated(raw: &str) -> Vec<OutdatedPackage> {
+    let mut packages = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.contains('|') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split('|').map(str::trim).collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let name = parts[0];
+        let current_version = parts[1];
+        let latest_version = parts[2];
+        let pinned = parts.get(3).is_some_and(|p| p.eq_ignore_ascii_case("true"));
+        if pinned
+            || name.is_empty()
+            || latest_version.is_empty()
+            || current_version == latest_version
+        {
+            continue;
+        }
+        packages.push(OutdatedPackage {
+            manager: "choco".to_string(),
+            name: name.to_string(),
+            current_version: current_version.to_string(),
+            latest_version: latest_version.to_string(),
+            update_command: format!("choco upgrade {name} -y"),
+        });
+    }
+    packages
+}
+
+/// Parses `apt list --upgradable` output into [`OutdatedPackage`] entries.
+pub fn parse_apt_upgradable(raw: &str) -> Vec<OutdatedPackage> {
+    let mut packages = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Listing...")
+            || trimmed.starts_with("WARNING:")
+        {
+            continue;
+        }
+        let Some((pkg_part, rest)) = trimmed.split_once('/') else {
+            continue;
+        };
+        let name = pkg_part.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mut cols = rest.split_whitespace();
+        let _suite = cols.next();
+        let Some(latest_version) = cols.next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let current_version = trimmed
+            .split_once("[upgradable from:")
+            .and_then(|(_, after)| after.split(']').next())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+
+        packages.push(OutdatedPackage {
+            manager: "apt".to_string(),
+            name: name.to_string(),
+            current_version,
+            latest_version: latest_version.to_string(),
+            update_command: format!("sudo apt-get install --only-upgrade -y {name}"),
+        });
+    }
+    packages
+}
+
+/// Parses `dnf check-update -q` output into [`OutdatedPackage`] entries.
+pub fn parse_dnf_check_update(raw: &str) -> Vec<OutdatedPackage> {
+    let mut packages = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Last metadata")
+            || trimmed.starts_with("Obsoleting")
+            || trimmed.starts_with("Security:")
+        {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let raw_name = cols[0];
+        let latest_version = cols[1];
+        let name = match raw_name.rsplit_once('.') {
+            Some((
+                base,
+                "x86_64" | "aarch64" | "i686" | "noarch" | "armv7hl" | "s390x" | "ppc64le" | "src",
+            )) => base,
+            _ => raw_name,
+        };
+        if name.is_empty() || latest_version.is_empty() {
+            continue;
+        }
+        packages.push(OutdatedPackage {
+            manager: "dnf".to_string(),
+            name: name.to_string(),
+            current_version: String::new(),
+            latest_version: latest_version.to_string(),
+            update_command: format!("sudo dnf upgrade -y {name}"),
+        });
+    }
+    packages
+}
+
+/// Parses `snap refresh --list` output into [`OutdatedPackage`] entries.
+pub fn parse_snap_refresh_list(raw: &str) -> Vec<OutdatedPackage> {
+    let mut packages = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("All snaps up to date") {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        if cols[0].eq_ignore_ascii_case("name") && cols[1].eq_ignore_ascii_case("version") {
+            continue;
+        }
+        let name = cols[0];
+        let latest_version = cols[1];
+        packages.push(OutdatedPackage {
+            manager: "snap".to_string(),
+            name: name.to_string(),
+            current_version: String::new(),
+            latest_version: latest_version.to_string(),
+            update_command: format!("sudo snap refresh {name}"),
+        });
+    }
+    packages
+}
+
+fn split_nix_drv_name_version(drv: &str) -> Option<(String, String)> {
+    let bytes = drv.as_bytes();
+    for idx in (1..bytes.len()).rev() {
+        if bytes[idx - 1] == b'-' && bytes[idx].is_ascii_digit() {
+            let name = &drv[..idx - 1];
+            let ver = &drv[idx..];
+            if !name.is_empty() && !ver.is_empty() {
+                return Some((name.to_string(), ver.to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// Parses `nix-env -u --dry-run` output (`upgrading '<old>' to '<new>'`) into [`OutdatedPackage`] entries.
+pub fn parse_nix_env_dry_run(raw: &str) -> Vec<OutdatedPackage> {
+    let mut packages = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some(after_upgrading) = trimmed.strip_prefix("upgrading ") else {
+            continue;
+        };
+        let Some((old_raw, new_raw)) = after_upgrading.split_once(" to ") else {
+            continue;
+        };
+        let old_drv = old_raw.trim().trim_matches(['\'', '"']);
+        let new_drv = new_raw.trim().trim_matches(['\'', '"']);
+        let Some((name, current_version)) = split_nix_drv_name_version(old_drv) else {
+            continue;
+        };
+        let latest_version = split_nix_drv_name_version(new_drv)
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| new_drv.to_string());
+        packages.push(OutdatedPackage {
+            manager: "nix".to_string(),
+            name: name.clone(),
+            current_version,
+            latest_version,
+            update_command: format!("nix-env -u {name}"),
+        });
+    }
+    packages
+}
+
+/// Parses `cargo install-update --list` output into [`OutdatedPackage`] entries.
+pub fn parse_cargo_install_update(raw: &str) -> Vec<OutdatedPackage> {
+    let mut packages = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Package ")
+            || trimmed.starts_with("---")
+            || trimmed.starts_with("The following")
+        {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let needs_update = cols[cols.len() - 1];
+        if !needs_update.eq_ignore_ascii_case("yes") {
+            continue;
+        }
+        let name = cols[0];
+        let current_version = cols[1];
+        let latest_version = cols[2];
+        if name.is_empty() || latest_version.is_empty() {
+            continue;
+        }
+        packages.push(OutdatedPackage {
+            manager: "cargo".to_string(),
+            name: name.to_string(),
+            current_version: current_version.to_string(),
+            latest_version: latest_version.to_string(),
+            update_command: format!("cargo install-update {name}"),
+        });
+    }
+    packages
+}
+
+/// Parses `rustup check` output into [`OutdatedPackage`] entries.
+pub fn parse_rustup_check(raw: &str) -> Vec<OutdatedPackage> {
+    let mut packages = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some((toolchain, rest)) = trimmed.split_once(" - Update available :") else {
+            continue;
+        };
+        let Some((cur_part, lat_part)) = rest.split_once("->") else {
+            continue;
+        };
+        let name = toolchain.trim();
+        let current_version = cur_part.split_whitespace().next().unwrap_or("").trim();
+        let latest_version = lat_part.split_whitespace().next().unwrap_or("").trim();
+        if name.is_empty() || latest_version.is_empty() {
+            continue;
+        }
+        packages.push(OutdatedPackage {
+            manager: "rustup".to_string(),
+            name: name.to_string(),
+            current_version: current_version.to_string(),
+            latest_version: latest_version.to_string(),
+            update_command: format!("rustup update {name}"),
+        });
+    }
+    packages
+}
+
+fn parse_py_pip_outdated_json(raw: &str, manager: &str, cmd_prefix: &str) -> Vec<OutdatedPackage> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(trimmed)
+    else {
+        return Vec::new();
+    };
+    let mut packages = Vec::new();
+    for item in arr {
+        let Some(name) = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let current_version = item
+            .get("version")
+            .or_else(|| item.get("current_version"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let latest_version = item
+            .get("latest_version")
+            .or_else(|| item.get("latest"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        if latest_version.is_empty() || latest_version == current_version {
+            continue;
+        }
+        packages.push(OutdatedPackage {
+            manager: manager.to_string(),
+            name: name.to_string(),
+            current_version,
+            latest_version,
+            update_command: format!("{cmd_prefix} {name}"),
+        });
+    }
+    packages
+}
+
+/// Parses `uv pip list --outdated --format=json` output into [`OutdatedPackage`] entries.
+pub fn parse_uv_outdated_json(raw: &str) -> Vec<OutdatedPackage> {
+    parse_py_pip_outdated_json(raw, "uv", "uv pip install --upgrade")
+}
+
+/// Parses `pip list --outdated --format=json` output into [`OutdatedPackage`] entries.
+pub fn parse_pip_outdated_json(raw: &str) -> Vec<OutdatedPackage> {
+    parse_py_pip_outdated_json(raw, "pip", "pip install --upgrade")
+}
+
+/// Parses `pipx list --json` output into [`OutdatedPackage`] entries when outdated metadata is present.
+pub fn parse_pipx_list_json(raw: &str) -> Vec<OutdatedPackage> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Vec::new();
+    };
+    let mut packages = Vec::new();
+    if let Some(venvs) = val.get("venvs").and_then(|v| v.as_object()) {
+        for (name, venv) in venvs {
+            let main_pkg = venv
+                .get("metadata")
+                .and_then(|m| m.get("main_package"))
+                .unwrap_or(venv);
+            let current = main_pkg
+                .get("package_version")
+                .or_else(|| main_pkg.get("version"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or_default();
+            let latest = main_pkg
+                .get("latest_version")
+                .or_else(|| main_pkg.get("available"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or_default();
+            if !name.is_empty() && !latest.is_empty() && latest != current {
+                packages.push(OutdatedPackage {
+                    manager: "pipx".to_string(),
+                    name: name.clone(),
+                    current_version: current.to_string(),
+                    latest_version: latest.to_string(),
+                    update_command: format!("pipx upgrade {name}"),
+                });
+            }
+        }
+    }
+    if let Some(outdated) = val.get("outdated").and_then(|v| v.as_array()) {
+        for item in outdated {
+            let Some(name) = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let current = item
+                .get("current")
+                .or_else(|| item.get("package_version"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or_default();
+            let latest = item
+                .get("latest_version")
+                .or_else(|| item.get("latest"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or_default();
+            if !latest.is_empty() && latest != current {
+                packages.push(OutdatedPackage {
+                    manager: "pipx".to_string(),
+                    name: name.to_string(),
+                    current_version: current.to_string(),
+                    latest_version: latest.to_string(),
+                    update_command: format!("pipx upgrade {name}"),
+                });
+            }
+        }
+    }
+    packages
+}
+
+fn parse_js_outdated_map_or_array(
+    raw: &str,
+    manager: &str,
+    cmd_builder: fn(&str) -> String,
+) -> Vec<OutdatedPackage> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Vec::new();
+    };
+    let mut packages = Vec::new();
+    match val {
+        serde_json::Value::Object(map) => {
+            for (name, entry) in map {
+                let current = entry
+                    .get("current")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let latest = entry
+                    .get("latest")
+                    .or_else(|| entry.get("wanted"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if !name.is_empty() && !latest.is_empty() && current != latest {
+                    packages.push(OutdatedPackage {
+                        manager: manager.to_string(),
+                        name: name.clone(),
+                        current_version: current.to_string(),
+                        latest_version: latest.to_string(),
+                        update_command: cmd_builder(&name),
+                    });
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for entry in arr {
+                let Some(name) = entry
+                    .get("name")
+                    .or_else(|| entry.get("packageName"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let current = entry
+                    .get("current")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let latest = entry
+                    .get("latest")
+                    .or_else(|| entry.get("wanted"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if !latest.is_empty() && current != latest {
+                    packages.push(OutdatedPackage {
+                        manager: manager.to_string(),
+                        name: name.to_string(),
+                        current_version: current.to_string(),
+                        latest_version: latest.to_string(),
+                        update_command: cmd_builder(name),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    packages
+}
+
+/// Parses `npm outdated -g --json` output into [`OutdatedPackage`] entries.
+pub fn parse_npm_outdated_json(raw: &str) -> Vec<OutdatedPackage> {
+    parse_js_outdated_map_or_array(raw, "npm", |name| format!("npm install -g {name}@latest"))
+}
+
+/// Parses `pnpm outdated -g --format json` output into [`OutdatedPackage`] entries.
+pub fn parse_pnpm_outdated_json(raw: &str) -> Vec<OutdatedPackage> {
+    parse_js_outdated_map_or_array(raw, "pnpm", |name| format!("pnpm update -g {name}"))
+}
+
+/// Parses `bun outdated` table output into [`OutdatedPackage`] entries.
+pub fn parse_bun_outdated(raw: &str) -> Vec<OutdatedPackage> {
+    let mut packages = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.contains('|') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed
+            .split('|')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        if cols[0].eq_ignore_ascii_case("package") || cols[0].chars().all(|c| c == '-') {
+            continue;
+        }
+        let name = cols[0];
+        let current_version = cols[1];
+        let latest_version = cols[cols.len() - 1];
+        if name.is_empty() || latest_version.is_empty() || current_version == latest_version {
+            continue;
+        }
+        packages.push(OutdatedPackage {
+            manager: "bun".to_string(),
+            name: name.to_string(),
+            current_version: current_version.to_string(),
+            latest_version: latest_version.to_string(),
+            update_command: format!("bun update {name}"),
+        });
+    }
+    packages
+}
+
+/// Parses `gem outdated` output (`<name> (<current> < <latest>)`) into [`OutdatedPackage`] entries.
+pub fn parse_gem_outdated(raw: &str) -> Vec<OutdatedPackage> {
+    let mut packages = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((name_part, paren_inner)) = trimmed.rsplit_once('(') else {
+            continue;
+        };
+        let Some(versions_part) = paren_inner.strip_suffix(')') else {
+            continue;
+        };
+        let Some((cur, lat)) = versions_part.split_once('<') else {
+            continue;
+        };
+        let name = name_part.trim();
+        let current_version = cur.trim();
+        let latest_version = lat.trim();
+        if name.is_empty() || latest_version.is_empty() {
+            continue;
+        }
+        packages.push(OutdatedPackage {
+            manager: "gem".to_string(),
+            name: name.to_string(),
+            current_version: current_version.to_string(),
+            latest_version: latest_version.to_string(),
+            update_command: format!("gem update {name}"),
+        });
+    }
+    packages
+}
+
+/// Parses `composer global outdated --format=json` output into [`OutdatedPackage`] entries.
+pub fn parse_composer_outdated_json(raw: &str) -> Vec<OutdatedPackage> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Vec::new();
+    };
+    let items = val
+        .get("installed")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array());
+    let Some(arr) = items else {
+        return Vec::new();
+    };
+    let mut packages = Vec::new();
+    for item in arr {
+        let Some(name) = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let current = item
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default();
+        let latest = item
+            .get("latest")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default();
+        if latest.is_empty() || latest == current {
+            continue;
+        }
+        packages.push(OutdatedPackage {
+            manager: "composer".to_string(),
+            name: name.to_string(),
+            current_version: current.to_string(),
+            latest_version: latest.to_string(),
+            update_command: format!("composer global require {name}"),
+        });
+    }
+    packages
+}
+
+/// Extracts `(app_name, current_version, feed_url)` from a macOS XML `Info.plist` containing a
+/// Sparkle `SUFeedURL` entry.
+pub fn parse_sparkle_info_plist(raw: &str, app_path: &Path) -> Option<(String, String, String)> {
+    let feed_url = crate::uninstaller::extract_plist_string(raw, "SUFeedURL")?;
+    if !feed_url.starts_with("https://") && !feed_url.starts_with("http://") {
+        return None;
+    }
+    let version = crate::uninstaller::extract_plist_string(raw, "CFBundleShortVersionString")
+        .or_else(|| crate::uninstaller::extract_plist_string(raw, "CFBundleVersion"))?;
+    let name = crate::uninstaller::extract_plist_string(raw, "CFBundleDisplayName")
+        .or_else(|| crate::uninstaller::extract_plist_string(raw, "CFBundleName"))
+        .or_else(|| {
+            app_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+        })?;
+    Some((name, version, feed_url))
+}
+
+pub(crate) fn binary_exists_in_path(bin: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
@@ -593,6 +1309,7 @@ fn binary_exists_in_path(bin: &str) -> bool {
 struct CommandCapture {
     exit_code: Option<i32>,
     stdout: String,
+    stderr: String,
 }
 
 fn run_read_only_bounded(
@@ -604,65 +1321,226 @@ fn run_read_only_bounded(
     if cancel.is_cancelled() {
         return None;
     }
-
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        drop(stdout.take(MAX_OUTDATED_STDOUT_BYTES).read_to_end(&mut buf));
-        buf
-    });
-
-    let cleanup_child = |child: &mut std::process::Child,
-                         reader: std::thread::JoinHandle<Vec<u8>>| {
-        drop(child.kill());
-        drop(child.wait());
-        drop(reader.join());
-    };
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if cancel.is_cancelled() {
-            cleanup_child(&mut child, reader);
-            return None;
-        }
-
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    cleanup_child(&mut child, reader);
-                    tracing::debug!(program, "outdated command timed out");
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                cleanup_child(&mut child, reader);
-                return None;
-            }
-        }
-    };
-
-    let bytes = reader.join().ok()?;
+    let out = run_command_bounded(program, args, &[], timeout, MAX_OUTDATED_STDOUT_BYTES).ok()?;
+    if cancel.is_cancelled() {
+        return None;
+    }
     Some(CommandCapture {
-        exit_code: status.code(),
-        stdout: String::from_utf8_lossy(&bytes).into_owned(),
+        exit_code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     })
 }
 
-/// Strictly read-only outdated package collector across detected package managers.
+struct ManagerProbeSpec {
+    id: &'static str,
+    bin: &'static str,
+    args: &'static [&'static str],
+    accept_exit_codes: &'static [i32],
+    combine_stderr: bool,
+    parser: fn(&str) -> Vec<OutdatedPackage>,
+}
+
+const MANAGER_PROBES: &[ManagerProbeSpec] = &[
+    ManagerProbeSpec {
+        id: "brew",
+        bin: "brew",
+        args: &["outdated", "--json=v2"],
+        accept_exit_codes: &[0],
+        combine_stderr: false,
+        parser: parse_brew_outdated_json,
+    },
+    ManagerProbeSpec {
+        id: "mas",
+        bin: "mas",
+        args: &["outdated"],
+        accept_exit_codes: &[0],
+        combine_stderr: false,
+        parser: parse_mas_outdated,
+    },
+    ManagerProbeSpec {
+        id: "winget",
+        bin: "winget",
+        args: &["upgrade", "--accept-source-agreements"],
+        accept_exit_codes: &[0],
+        combine_stderr: false,
+        parser: parse_winget_upgrade,
+    },
+    ManagerProbeSpec {
+        id: "scoop",
+        bin: "scoop",
+        args: &["status"],
+        accept_exit_codes: &[0],
+        combine_stderr: false,
+        parser: parse_scoop_status,
+    },
+    ManagerProbeSpec {
+        id: "choco",
+        bin: "choco",
+        args: &["outdated", "-r"],
+        accept_exit_codes: &[0],
+        combine_stderr: false,
+        parser: parse_choco_outdated,
+    },
+    ManagerProbeSpec {
+        id: "pacman",
+        bin: "pacman",
+        args: &["-Qu"],
+        accept_exit_codes: &[0, 1],
+        combine_stderr: false,
+        parser: parse_pacman_qu,
+    },
+    ManagerProbeSpec {
+        id: "apt",
+        bin: "apt",
+        args: &["list", "--upgradable"],
+        accept_exit_codes: &[0],
+        combine_stderr: false,
+        parser: parse_apt_upgradable,
+    },
+    ManagerProbeSpec {
+        id: "dnf",
+        bin: "dnf",
+        args: &["check-update", "-q"],
+        accept_exit_codes: &[0, 100],
+        combine_stderr: false,
+        parser: parse_dnf_check_update,
+    },
+    ManagerProbeSpec {
+        id: "flatpak",
+        bin: "flatpak",
+        args: &["remote-ls", "--updates", "--columns=application,version"],
+        accept_exit_codes: &[0],
+        combine_stderr: false,
+        parser: parse_flatpak_updates,
+    },
+    ManagerProbeSpec {
+        id: "snap",
+        bin: "snap",
+        args: &["refresh", "--list"],
+        accept_exit_codes: &[0],
+        combine_stderr: false,
+        parser: parse_snap_refresh_list,
+    },
+    ManagerProbeSpec {
+        id: "nix",
+        bin: "nix-env",
+        args: &["-u", "--dry-run"],
+        accept_exit_codes: &[0],
+        combine_stderr: true,
+        parser: parse_nix_env_dry_run,
+    },
+    ManagerProbeSpec {
+        id: "cargo",
+        bin: "cargo-install-update",
+        args: &["install-update", "--list"],
+        accept_exit_codes: &[0],
+        combine_stderr: false,
+        parser: parse_cargo_install_update,
+    },
+    ManagerProbeSpec {
+        id: "rustup",
+        bin: "rustup",
+        args: &["check"],
+        accept_exit_codes: &[0, 100],
+        combine_stderr: false,
+        parser: parse_rustup_check,
+    },
+    ManagerProbeSpec {
+        id: "uv",
+        bin: "uv",
+        args: &["pip", "list", "--outdated", "--format=json"],
+        accept_exit_codes: &[0],
+        combine_stderr: false,
+        parser: parse_uv_outdated_json,
+    },
+    ManagerProbeSpec {
+        id: "pip",
+        bin: "pip",
+        args: &["list", "--outdated", "--format=json"],
+        accept_exit_codes: &[0],
+        combine_stderr: false,
+        parser: parse_pip_outdated_json,
+    },
+    ManagerProbeSpec {
+        id: "pipx",
+        bin: "pipx",
+        args: &["list", "--json"],
+        accept_exit_codes: &[0],
+        combine_stderr: false,
+        parser: parse_pipx_list_json,
+    },
+    ManagerProbeSpec {
+        id: "npm",
+        bin: "npm",
+        args: &["outdated", "-g", "--json"],
+        accept_exit_codes: &[0, 1],
+        combine_stderr: false,
+        parser: parse_npm_outdated_json,
+    },
+    ManagerProbeSpec {
+        id: "pnpm",
+        bin: "pnpm",
+        args: &["outdated", "-g", "--format", "json"],
+        accept_exit_codes: &[0, 1],
+        combine_stderr: false,
+        parser: parse_pnpm_outdated_json,
+    },
+    ManagerProbeSpec {
+        id: "bun",
+        bin: "bun",
+        args: &["outdated"],
+        accept_exit_codes: &[0, 1],
+        combine_stderr: false,
+        parser: parse_bun_outdated,
+    },
+    ManagerProbeSpec {
+        id: "mise",
+        bin: "mise",
+        args: &["outdated", "--json"],
+        accept_exit_codes: &[0],
+        combine_stderr: false,
+        parser: parse_mise_outdated_json,
+    },
+    ManagerProbeSpec {
+        id: "gem",
+        bin: "gem",
+        args: &["outdated"],
+        accept_exit_codes: &[0],
+        combine_stderr: false,
+        parser: parse_gem_outdated,
+    },
+    ManagerProbeSpec {
+        id: "composer",
+        bin: "composer",
+        args: &["global", "outdated", "--format=json"],
+        accept_exit_codes: &[0],
+        combine_stderr: false,
+        parser: parse_composer_outdated_json,
+    },
+];
+
+fn should_probe_manager(profile: &PlatformProfile, spec: &ManagerProbeSpec) -> bool {
+    let detected = match spec.id {
+        "brew" => profile.has_pkg_manager(PackageManager::Brew),
+        "winget" => profile.has_pkg_manager(PackageManager::Winget),
+        "scoop" => profile.has_pkg_manager(PackageManager::Scoop),
+        "choco" => profile.has_pkg_manager(PackageManager::Choco),
+        "pacman" => profile.has_pkg_manager(PackageManager::Pacman),
+        "apt" => profile.has_pkg_manager(PackageManager::Apt),
+        "dnf" => profile.has_pkg_manager(PackageManager::Dnf),
+        "flatpak" => profile.has_pkg_manager(PackageManager::Flatpak),
+        "snap" => profile.has_pkg_manager(PackageManager::Snap),
+        "nix" => profile.has_pkg_manager(PackageManager::Nix),
+        _ => false,
+    };
+    detected || binary_exists_in_path(spec.bin)
+}
+
+/// Strictly read-only outdated package collector across 20+ detected package managers.
 ///
-/// Runs bounded (8s timeout, honoring `cancel`) read-only queries for detected managers
-/// (`brew`, `pacman`, `flatpak`, `winget`, `mise`) and gracefully skips missing, offline,
-/// or failing managers without failing the whole report.
+/// Probes detected managers in parallel with a bounded 4-second timeout (honoring `cancel`) and
+/// gracefully skips missing, offline, or failing managers without failing the whole report.
 pub fn collect_outdated_packages(
     profile: &PlatformProfile,
     cancel: &CancellationToken,
@@ -679,72 +1557,62 @@ pub fn collect_outdated_packages(
         };
     }
 
-    if profile.has_pkg_manager(PackageManager::Brew)
-        && !cancel.is_cancelled()
-        && let Some(cap) = run_read_only_bounded(
-            "brew",
-            &["outdated", "--json=v2"],
-            OUTDATED_CMD_TIMEOUT,
-            cancel,
-        )
-        && cap.exit_code == Some(0)
-    {
-        checked_managers.push("brew".to_string());
-        packages.extend(parse_brew_outdated_json(&cap.stdout));
-    }
+    let active_specs: Vec<&ManagerProbeSpec> = MANAGER_PROBES
+        .iter()
+        .filter(|spec| should_probe_manager(profile, spec))
+        .collect();
 
-    if profile.has_pkg_manager(PackageManager::Pacman)
-        && !cancel.is_cancelled()
-        && let Some(cap) = run_read_only_bounded("pacman", &["-Qu"], OUTDATED_CMD_TIMEOUT, cancel)
-    {
-        // `pacman -Qu` exits 0 when updates are available and exits 1 with empty stdout when up to date.
-        if cap.exit_code == Some(0) || (cap.exit_code == Some(1) && cap.stdout.trim().is_empty()) {
-            checked_managers.push("pacman".to_string());
-            packages.extend(parse_pacman_qu(&cap.stdout));
+    let probe_results: Vec<(&'static str, Vec<OutdatedPackage>)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(active_specs.len());
+        for spec in active_specs {
+            handles.push(s.spawn(move || {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                let cap = run_read_only_bounded(spec.bin, spec.args, OUTDATED_CMD_TIMEOUT, cancel)?;
+                let code = cap.exit_code?;
+                if !spec.accept_exit_codes.contains(&code) {
+                    return None;
+                }
+                // `pacman -Qu` exits 1 with empty stdout when up to date, and exits 1 with error
+                // output if lock/db failed; only count empty stdout for exit 1 on pacman.
+                if spec.id == "pacman" && code == 1 && !cap.stdout.trim().is_empty() {
+                    return None;
+                }
+                let raw = if spec.combine_stderr {
+                    format!("{}\n{}", cap.stdout, cap.stderr)
+                } else {
+                    cap.stdout
+                };
+                Some((spec.id, (spec.parser)(&raw)))
+            }));
         }
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    });
+
+    if cancel.is_cancelled() {
+        return OutdatedReport {
+            packages: Vec::new(),
+            checked_managers: Vec::new(),
+            duration_ms: 0,
+        };
     }
 
-    if profile.has_pkg_manager(PackageManager::Flatpak)
-        && !cancel.is_cancelled()
-        && let Some(cap) = run_read_only_bounded(
-            "flatpak",
-            &["remote-ls", "--updates", "--columns=application,version"],
-            OUTDATED_CMD_TIMEOUT,
-            cancel,
-        )
-        && cap.exit_code == Some(0)
-    {
-        checked_managers.push("flatpak".to_string());
-        packages.extend(parse_flatpak_updates(&cap.stdout));
+    for (manager_id, parsed) in probe_results {
+        checked_managers.push(manager_id.to_string());
+        packages.extend(parsed);
     }
 
-    if profile.has_pkg_manager(PackageManager::Winget)
-        && !cancel.is_cancelled()
-        && let Some(cap) = run_read_only_bounded(
-            "winget",
-            &["upgrade", "--accept-source-agreements"],
-            OUTDATED_CMD_TIMEOUT,
-            cancel,
-        )
-        && cap.exit_code == Some(0)
-    {
-        checked_managers.push("winget".to_string());
-        packages.extend(parse_winget_upgrade(&cap.stdout));
+    #[cfg(target_os = "macos")]
+    if !cancel.is_cancelled() && Path::new("/Applications").is_dir() {
+        checked_managers.push("sparkle".to_string());
     }
 
-    if binary_exists_in_path("mise")
-        && !cancel.is_cancelled()
-        && let Some(cap) = run_read_only_bounded(
-            "mise",
-            &["outdated", "--json"],
-            OUTDATED_CMD_TIMEOUT,
-            cancel,
-        )
-        && cap.exit_code == Some(0)
-    {
-        checked_managers.push("mise".to_string());
-        packages.extend(parse_mise_outdated_json(&cap.stdout));
-    }
+    checked_managers.sort();
+    checked_managers.dedup();
 
     packages.sort_by(|a, b| {
         a.manager.cmp(&b.manager).then_with(|| {

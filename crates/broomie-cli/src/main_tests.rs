@@ -6658,3 +6658,694 @@ fn command_supports_update_notice_handles_v0_4_0_json_flags() {
         );
     }
 }
+
+struct V050ProbeBackend {
+    inner: MockCoreBackend,
+    commands: Mutex<Vec<CoreCommand>>,
+}
+
+impl V050ProbeBackend {
+    fn new() -> Self {
+        Self {
+            inner: MockCoreBackend::new(),
+            commands: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_commands(&self) -> Vec<CoreCommand> {
+        std::mem::take(&mut self.commands.lock().expect("lock"))
+    }
+}
+
+impl CoreBackend for V050ProbeBackend {
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.commands.lock().expect("lock").push(cmd.clone());
+            self.inner.execute(cmd, events, cancel).await
+        })
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.inner.profile()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.inner.config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.inner.paths()
+    }
+}
+
+#[tokio::test]
+async fn v050_analyze_breakdown_and_color_by_human_and_json() {
+    let probe = Arc::new(V050ProbeBackend::new());
+    let backend: Arc<dyn CoreBackend> = probe.clone();
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Human output with --breakdown and --color-by type
+    let cli = Cli::try_parse_from([
+        "broomie",
+        "analyze",
+        &dir.path().to_string_lossy(),
+        "--breakdown",
+        "--color-by",
+        "type",
+    ])
+    .expect("parse analyze --breakdown --color-by type");
+    let mut out = Vec::new();
+    execute_cli(cli, backend.clone(), &mut out)
+        .await
+        .expect("analyze human");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        text.contains("== Volume Space Breakdown =="),
+        "text: {text}"
+    );
+    assert!(text.contains("apfs-local-snapshots="));
+    assert!(text.contains("unreadable-or-hidden="));
+    assert!(text.contains("color-by: type"));
+    assert!(text.contains("TAG"));
+
+    let cmds = probe.take_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, CoreCommand::InspectVolumeSpaceBreakdown { .. }))
+    );
+
+    // 2. JSON output with --breakdown and --color-by age
+    let cli_json = Cli::try_parse_from([
+        "broomie",
+        "analyze",
+        &dir.path().to_string_lossy(),
+        "--breakdown",
+        "--color-by",
+        "age",
+        "--json",
+    ])
+    .expect("parse analyze json");
+    let mut json_out = Vec::new();
+    execute_cli(cli_json, backend.clone(), &mut json_out)
+        .await
+        .expect("analyze json");
+    let val: serde_json::Value = serde_json::from_slice(&json_out).expect("valid json");
+    assert!(val["volume_breakdown"].is_object());
+    assert_eq!(val["volume_breakdown"]["filesystem"], "/dev/nvme0n1p2");
+    assert_eq!(val["color_by"], "ByAge");
+    assert!(val["colored_entries"].is_array());
+
+    // 3. --color-by size JSON
+    let cli_size = Cli::try_parse_from([
+        "broomie",
+        "analyze",
+        &dir.path().to_string_lossy(),
+        "--color-by",
+        "size",
+        "--json",
+    ])
+    .expect("parse analyze size");
+    let mut size_out = Vec::new();
+    execute_cli(cli_size, backend, &mut size_out)
+        .await
+        .expect("analyze size");
+    let size_val: serde_json::Value = serde_json::from_slice(&size_out).expect("valid json");
+    assert!(size_val.get("volume_breakdown").is_none());
+    assert_eq!(size_val["color_by"], "BySize");
+}
+
+#[tokio::test]
+async fn v050_upgrade_preview_confirmation_refusal_and_apply_dry_run() {
+    let probe = Arc::new(V050ProbeBackend::new());
+    let backend: Arc<dyn CoreBackend> = probe.clone();
+
+    // 1. Default preview-only (human + policy flags) never dispatches ApplyUniversalUpgrade
+    let cli_preview = Cli::try_parse_from([
+        "broomie",
+        "upgrade",
+        "--manager",
+        "brew",
+        "--manager",
+        "cargo",
+        "--pin",
+        "bat",
+        "--min-age-days",
+        "3",
+        "--snapshot",
+    ])
+    .expect("parse upgrade preview");
+    let mut preview_out = Vec::new();
+    execute_cli_with_confirm(
+        cli_preview,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut preview_out,
+    )
+    .await
+    .expect("preview upgrade");
+    let preview_text = String::from_utf8(preview_out).expect("utf8");
+    assert!(preview_text.contains("Universal Upgrade Preview (read-only)"));
+    assert!(preview_text.contains("ripgrep"));
+
+    let cmds = probe.take_commands();
+    assert_eq!(cmds.len(), 1);
+    match &cmds[0] {
+        CoreCommand::PlanUniversalUpgrade {
+            policy_override: Some(pol),
+        } => {
+            assert_eq!(pol.included_managers, vec!["brew", "cargo"]);
+            assert_eq!(pol.pinned_packages, vec!["bat"]);
+            assert_eq!(pol.min_release_age_days, 3);
+            assert!(pol.pre_upgrade_snapshot);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // 2. Preview JSON
+    let cli_preview_json =
+        Cli::try_parse_from(["broomie", "upgrade", "--json"]).expect("parse upgrade json");
+    let mut preview_json_out = Vec::new();
+    execute_cli_with_confirm(
+        cli_preview_json,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut preview_json_out,
+    )
+    .await
+    .expect("preview json");
+    let preview_val: serde_json::Value =
+        serde_json::from_slice(&preview_json_out).expect("valid json");
+    assert!(preview_val["plan"]["items"].is_array());
+    assert!(preview_val.get("apply_result").is_none());
+    let _ = probe.take_commands();
+
+    // 3. --apply without -y or --dry-run refuses non-interactive and does NOT dispatch ApplyUniversalUpgrade
+    let cli_refuse = Cli::try_parse_from(["broomie", "upgrade", "--apply"]).expect("parse apply");
+    let mut refuse_out = Vec::new();
+    let err = execute_cli_with_confirm(
+        cli_refuse,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut refuse_out,
+    )
+    .await
+    .expect_err("non-interactive --apply without -y must refuse");
+    assert!(err.to_string().contains("refusing non-interactive"));
+    assert!(
+        !probe
+            .take_commands()
+            .iter()
+            .any(|c| matches!(c, CoreCommand::ApplyUniversalUpgrade { .. }))
+    );
+
+    // 4. --apply --dry-run succeeds without -y
+    let cli_dry = Cli::try_parse_from([
+        "broomie",
+        "upgrade",
+        "--apply",
+        "--dry-run",
+        "--snapshot",
+        "--json",
+    ])
+    .expect("parse apply dry-run");
+    let mut dry_out = Vec::new();
+    execute_cli_with_confirm(
+        cli_dry,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut dry_out,
+    )
+    .await
+    .expect("apply dry-run");
+    let dry_val: serde_json::Value = serde_json::from_slice(&dry_out).expect("valid json");
+    assert_eq!(dry_val["apply_result"]["dry_run"], true);
+    assert_eq!(dry_val["apply_result"]["snapshot"]["provider"], "mock");
+    assert!(
+        probe
+            .take_commands()
+            .iter()
+            .any(|c| matches!(c, CoreCommand::ApplyUniversalUpgrade { dry_run: true, .. }))
+    );
+
+    // 5. --apply -y human output
+    let cli_yes = Cli::try_parse_from([
+        "broomie",
+        "upgrade",
+        "--apply",
+        "-y",
+        "--exclude-manager",
+        "cargo",
+    ])
+    .expect("parse apply -y");
+    let mut yes_out = Vec::new();
+    execute_cli_with_confirm(
+        cli_yes,
+        backend,
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut yes_out,
+    )
+    .await
+    .expect("apply -y");
+    let yes_text = String::from_utf8(yes_out).expect("utf8");
+    assert!(yes_text.contains("Upgrade Execution:"));
+    assert!(yes_text.contains("[brew:ripgrep]"));
+    assert!(
+        probe
+            .take_commands()
+            .iter()
+            .any(|c| matches!(c, CoreCommand::ApplyUniversalUpgrade { dry_run: false, .. }))
+    );
+}
+
+#[tokio::test]
+async fn v050_bundle_export_and_diff_human_and_json() {
+    let probe = Arc::new(V050ProbeBackend::new());
+    let backend: Arc<dyn CoreBackend> = probe.clone();
+
+    // 1. Export with relative --out path (human)
+    let cli_export_human =
+        Cli::try_parse_from(["broomie", "bundle", "export", "--out", "./my-bundle.json"])
+            .expect("parse bundle export");
+    let mut export_human_out = Vec::new();
+    execute_cli(cli_export_human, backend.clone(), &mut export_human_out)
+        .await
+        .expect("bundle export human");
+    let export_text = String::from_utf8(export_human_out).expect("utf8");
+    assert!(export_text.contains("Machine Bundle (schema v1"));
+    assert!(export_text.contains("ripgrep"));
+    let cmds = probe.take_commands();
+    match &cmds[0] {
+        CoreCommand::ExportMachineBundle {
+            out_path: Some(path),
+        } => {
+            assert!(path.is_absolute(), "expected CWD-resolved path: {path:?}");
+            assert!(path.ends_with("my-bundle.json"));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // 2. Export JSON without --out
+    let cli_export_json =
+        Cli::try_parse_from(["broomie", "bundle", "export", "--json"]).expect("parse export json");
+    let mut export_json_out = Vec::new();
+    execute_cli(cli_export_json, backend.clone(), &mut export_json_out)
+        .await
+        .expect("bundle export json");
+    let export_val: serde_json::Value =
+        serde_json::from_slice(&export_json_out).expect("valid json");
+    assert_eq!(export_val["schema_version"], 1);
+    assert!(export_val["packages"].is_array());
+    let _ = probe.take_commands();
+
+    // 3. Diff human & JSON with relative baseline path
+    let cli_diff_human = Cli::try_parse_from(["broomie", "bundle", "diff", "./baseline.json"])
+        .expect("parse bundle diff");
+    let mut diff_human_out = Vec::new();
+    execute_cli(cli_diff_human, backend.clone(), &mut diff_human_out)
+        .await
+        .expect("bundle diff human");
+    let diff_text = String::from_utf8(diff_human_out).expect("utf8");
+    assert!(diff_text.contains("Machine Bundle Diff:"));
+    assert!(diff_text.contains("== Added (1) =="));
+    assert!(diff_text.contains("fd-find"));
+    assert!(diff_text.contains("== Removed (1) =="));
+    assert!(diff_text.contains("old-cli"));
+    assert!(diff_text.contains("== Version Changed (1) =="));
+    assert!(diff_text.contains("14.1.0-1 -> 14.1.1-1"));
+    match &probe.take_commands()[0] {
+        CoreCommand::DiffMachineBundles { baseline_path } => {
+            assert!(baseline_path.is_absolute());
+            assert!(baseline_path.ends_with("baseline.json"));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let cli_diff_json =
+        Cli::try_parse_from(["broomie", "bundle", "diff", "./baseline.json", "--json"])
+            .expect("parse bundle diff json");
+    let mut diff_json_out = Vec::new();
+    execute_cli(cli_diff_json, backend, &mut diff_json_out)
+        .await
+        .expect("bundle diff json");
+    let diff_val: serde_json::Value = serde_json::from_slice(&diff_json_out).expect("valid json");
+    assert_eq!(diff_val["unchanged_count"], 42);
+    assert_eq!(diff_val["added"].as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
+async fn v050_recover_ddrescue_and_partitions_human_and_json() {
+    let probe = Arc::new(V050ProbeBackend::new());
+    let backend: Arc<dyn CoreBackend> = probe.clone();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src_img = dir.path().join("src.img");
+    let out_img = dir.path().join("rescued.img");
+    std::fs::write(&src_img, vec![0u8; 4096]).expect("write src");
+
+    // 1. --ddrescue --dry-run defaults to .mapfile
+    let cli_dry = Cli::try_parse_from([
+        "broomie",
+        "recover",
+        "image",
+        &src_img.to_string_lossy(),
+        "--out",
+        &out_img.to_string_lossy(),
+        "--ddrescue",
+        "--retries",
+        "3",
+        "--skip-size",
+        "4096",
+        "--block-size",
+        "8K",
+        "--dry-run",
+        "--json",
+    ])
+    .expect("parse ddrescue dry-run");
+    let mut dry_out = Vec::new();
+    execute_cli_with_confirm(
+        cli_dry,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut dry_out,
+    )
+    .await
+    .expect("ddrescue dry-run");
+    let dry_val: serde_json::Value = serde_json::from_slice(&dry_out).expect("valid json");
+    assert_eq!(dry_val["ddrescue"], true);
+    assert_eq!(dry_val["options"]["max_retries"], 3);
+    assert_eq!(dry_val["options"]["skip_size"], 4096);
+    assert_eq!(dry_val["options"]["block_size"], 8192);
+    assert!(
+        dry_val["map_path"]
+            .as_str()
+            .expect("map_path")
+            .ends_with("rescued.img.mapfile")
+    );
+    assert!(probe.take_commands().is_empty());
+
+    // 2. --ddrescue -y human output (4-phase progress + .mapfile + rescued vs bad + heatmap)
+    let cli_dd = Cli::try_parse_from([
+        "broomie",
+        "recover",
+        "image",
+        &src_img.to_string_lossy(),
+        "--out",
+        &out_img.to_string_lossy(),
+        "--ddrescue",
+        "-y",
+    ])
+    .expect("parse ddrescue human");
+    let mut dd_out = Vec::new();
+    execute_cli_with_confirm(
+        cli_dd,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut dd_out,
+    )
+    .await
+    .expect("ddrescue human");
+    let dd_text = String::from_utf8(dd_out).expect("utf8");
+    assert!(dd_text.contains("Copy -> "));
+    assert!(dd_text.contains("Trim -> "));
+    assert!(dd_text.contains("Scrape -> "));
+    assert!(dd_text.contains("Retry"));
+    assert!(dd_text.contains("Mapfile (GNU):"));
+    assert!(dd_text.contains("rescued.img.mapfile"));
+    assert!(dd_text.contains("Rescued:"));
+    assert!(dd_text.contains("Bad:"));
+    assert!(dd_text.contains("Bad-Sector Heatmap"));
+    assert!(dd_text.contains("[+"));
+    assert!(
+        probe
+            .take_commands()
+            .iter()
+            .any(|c| matches!(c, CoreCommand::CreateDdrescueImage { .. }))
+    );
+
+    // 3. --ddrescue --json
+    let cli_dd_json = Cli::try_parse_from([
+        "broomie",
+        "recover",
+        "image",
+        &src_img.to_string_lossy(),
+        "--out",
+        &out_img.to_string_lossy(),
+        "--ddrescue",
+        "-y",
+        "--json",
+    ])
+    .expect("parse ddrescue json");
+    let mut dd_json_out = Vec::new();
+    execute_cli_with_confirm(
+        cli_dd_json,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut dd_json_out,
+    )
+    .await
+    .expect("ddrescue json");
+    let dd_val: serde_json::Value = serde_json::from_slice(&dd_json_out).expect("valid json");
+    assert!(dd_val["heatmap"]["bins"].is_array());
+    assert_eq!(dd_val["completed"], true);
+    let _ = probe.take_commands();
+
+    // 4. recover partitions (read-only table)
+    let cli_parts = Cli::try_parse_from([
+        "broomie",
+        "recover",
+        "partitions",
+        &src_img.to_string_lossy(),
+    ])
+    .expect("parse recover partitions");
+    let mut parts_out = Vec::new();
+    execute_cli(cli_parts, backend.clone(), &mut parts_out)
+        .await
+        .expect("recover partitions");
+    let parts_text = String::from_utf8(parts_out).expect("utf8");
+    assert!(parts_text.contains("[READ-ONLY]"));
+    assert!(parts_text.contains("PrimaryData"));
+    assert!(parts_text.contains("LOST_USB"));
+    assert!(parts_text.contains("DeletedOrLost"));
+    assert!(
+        probe
+            .take_commands()
+            .iter()
+            .any(|c| matches!(c, CoreCommand::SearchLostPartitions { .. }))
+    );
+
+    // 5. recover partitions --scan-partition 2 --mode full --json
+    let cli_part_scan = Cli::try_parse_from([
+        "broomie",
+        "recover",
+        "partitions",
+        &src_img.to_string_lossy(),
+        "--scan-partition",
+        "2",
+        "--mode",
+        "full",
+        "--json",
+    ])
+    .expect("parse recover partitions --scan-partition");
+    let mut part_scan_out = Vec::new();
+    execute_cli(cli_part_scan, backend.clone(), &mut part_scan_out)
+        .await
+        .expect("recover partitions scan");
+    let ps_val: serde_json::Value = serde_json::from_slice(&part_scan_out).expect("valid json");
+    assert_eq!(ps_val["scanned_partition_index"], 2);
+    assert!(ps_val["scan_result"]["summary"]["candidates"].is_array());
+    let cmds = probe.take_commands();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, CoreCommand::SearchLostPartitions { .. }))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, CoreCommand::ScanLostPartition { .. }))
+    );
+
+    // 6. Invalid --scan-partition index errors clearly
+    let cli_bad_idx = Cli::try_parse_from([
+        "broomie",
+        "recover",
+        "partitions",
+        &src_img.to_string_lossy(),
+        "--scan-partition",
+        "99",
+    ])
+    .expect("parse bad index");
+    let mut bad_out = Vec::new();
+    let err = execute_cli(cli_bad_idx, backend, &mut bad_out)
+        .await
+        .expect_err("invalid partition index must fail");
+    assert!(err.to_string().contains("partition index 99 not found"));
+}
+
+#[tokio::test]
+async fn v050_telemetry_and_status_extensions_human_and_json() {
+    let probe = Arc::new(V050ProbeBackend::new());
+    let backend: Arc<dyn CoreBackend> = probe.clone();
+
+    // 1. telemetry bandwidth [--packet-probe] human & json
+    let cli_bw = Cli::try_parse_from(["broomie", "telemetry", "bandwidth", "--packet-probe"])
+        .expect("parse telemetry bandwidth");
+    let mut bw_out = Vec::new();
+    execute_cli(cli_bw, backend.clone(), &mut bw_out)
+        .await
+        .expect("telemetry bandwidth");
+    let bw_text = String::from_utf8(bw_out).expect("utf8");
+    assert!(bw_text.contains("Live Process Bandwidth"));
+    assert!(bw_text.contains("firefox"));
+    assert!(bw_text.contains("151.101.1.69"));
+    assert!(matches!(
+        &probe.take_commands()[0],
+        CoreCommand::SampleProcessBandwidth {
+            enable_packet_probe: Some(true)
+        }
+    ));
+
+    let cli_bw_json = Cli::try_parse_from(["broomie", "telemetry", "bandwidth", "--json"])
+        .expect("parse telemetry bandwidth json");
+    let mut bw_json = Vec::new();
+    execute_cli(cli_bw_json, backend.clone(), &mut bw_json)
+        .await
+        .expect("telemetry bandwidth json");
+    let bw_val: serde_json::Value = serde_json::from_slice(&bw_json).expect("valid json");
+    assert_eq!(bw_val["capture_mode"], "KernelZeroDriver");
+    assert_eq!(bw_val["total_rx_bytes_per_sec"], 128_000);
+    let _ = probe.take_commands();
+
+    // 2. telemetry sensors human & json
+    let cli_sensors =
+        Cli::try_parse_from(["broomie", "telemetry", "sensors"]).expect("parse telemetry sensors");
+    let mut sensors_out = Vec::new();
+    execute_cli(cli_sensors, backend.clone(), &mut sensors_out)
+        .await
+        .expect("telemetry sensors");
+    let sensors_text = String::from_utf8(sensors_out).expect("utf8");
+    assert!(sensors_text.contains("Deep Platform Sensors"));
+    assert!(sensors_text.contains("Linux PSI"));
+    assert!(sensors_text.contains("AMD"));
+
+    let cli_sensors_json = Cli::try_parse_from(["broomie", "telemetry", "sensors", "--json"])
+        .expect("parse telemetry sensors json");
+    let mut sensors_json = Vec::new();
+    execute_cli(cli_sensors_json, backend.clone(), &mut sensors_json)
+        .await
+        .expect("telemetry sensors json");
+    let sensors_val: serde_json::Value = serde_json::from_slice(&sensors_json).expect("valid json");
+    assert!(sensors_val["gpus"].is_array());
+
+    // 3. telemetry boot human & json
+    let cli_boot =
+        Cli::try_parse_from(["broomie", "telemetry", "boot"]).expect("parse telemetry boot");
+    let mut boot_out = Vec::new();
+    execute_cli(cli_boot, backend.clone(), &mut boot_out)
+        .await
+        .expect("telemetry boot");
+    let boot_text = String::from_utf8(boot_out).expect("utf8");
+    assert!(boot_text.contains("Boot-Time Gantt Profiler"));
+    assert!(boot_text.contains("Boot Phases Gantt"));
+    assert!(boot_text.contains("NetworkManager-wait-online.service"));
+
+    let cli_boot_json = Cli::try_parse_from(["broomie", "telemetry", "boot", "--json"])
+        .expect("parse telemetry boot json");
+    let mut boot_json = Vec::new();
+    execute_cli(cli_boot_json, backend.clone(), &mut boot_json)
+        .await
+        .expect("telemetry boot json");
+    let boot_val: serde_json::Value = serde_json::from_slice(&boot_json).expect("valid json");
+    assert_eq!(boot_val["total_boot_ms"], 8_420);
+    let _ = probe.take_commands();
+
+    // 4. status --bandwidth --sensors --boot human & json
+    let cli_status_ext =
+        Cli::try_parse_from(["broomie", "status", "--bandwidth", "--sensors", "--boot"])
+            .expect("parse status extended");
+    let mut status_ext_out = Vec::new();
+    execute_cli(cli_status_ext, backend.clone(), &mut status_ext_out)
+        .await
+        .expect("status extended");
+    let status_text = String::from_utf8(status_ext_out).expect("utf8");
+    assert!(status_text.contains("Health Score:"));
+    assert!(status_text.contains("Live Process Bandwidth"));
+    assert!(status_text.contains("Deep Platform Sensors"));
+    assert!(status_text.contains("Boot-Time Gantt Profiler"));
+    let _ = probe.take_commands();
+
+    let cli_status_ext_json = Cli::try_parse_from([
+        "broomie",
+        "status",
+        "--bandwidth",
+        "--packet-probe",
+        "--sensors",
+        "--boot",
+        "--json",
+    ])
+    .expect("parse status extended json");
+    let mut status_ext_json = Vec::new();
+    execute_cli(cli_status_ext_json, backend.clone(), &mut status_ext_json)
+        .await
+        .expect("status extended json");
+    let status_val: serde_json::Value =
+        serde_json::from_slice(&status_ext_json).expect("valid json");
+    assert!(status_val["bandwidth"].is_object());
+    assert!(status_val["deep_sensors"].is_object());
+    assert!(status_val["boot_profile"].is_object());
+
+    // 5. Plain `status --json` omits v0.5.0 optional probe fields for backward compatibility
+    let cli_status_plain =
+        Cli::try_parse_from(["broomie", "status", "--json"]).expect("parse plain status");
+    let mut plain_out = Vec::new();
+    execute_cli(cli_status_plain, backend, &mut plain_out)
+        .await
+        .expect("plain status");
+    let plain_val: serde_json::Value = serde_json::from_slice(&plain_out).expect("valid json");
+    assert!(plain_val.get("bandwidth").is_none());
+    assert!(plain_val.get("deep_sensors").is_none());
+    assert!(plain_val.get("boot_profile").is_none());
+}
+
+#[test]
+fn command_supports_update_notice_handles_v0_5_0_json_flags() {
+    for args in [
+        vec!["broomie", "upgrade", "--json"],
+        vec!["broomie", "bundle", "export", "--json"],
+        vec!["broomie", "bundle", "diff", "base.json", "--json"],
+        vec!["broomie", "recover", "partitions", "disk.img", "--json"],
+        vec!["broomie", "telemetry", "bandwidth", "--json"],
+        vec!["broomie", "telemetry", "sensors", "--json"],
+        vec!["broomie", "telemetry", "boot", "--json"],
+    ] {
+        let cli = Cli::try_parse_from(&args).expect("parse");
+        assert!(
+            !crate::commands::command_supports_update_notice(&cli.command),
+            "expected update notice disabled for {args:?}"
+        );
+    }
+
+    for args in [
+        vec!["broomie", "upgrade"],
+        vec!["broomie", "bundle", "export"],
+        vec!["broomie", "bundle", "diff", "base.json"],
+        vec!["broomie", "recover", "partitions", "disk.img"],
+        vec!["broomie", "telemetry", "bandwidth"],
+        vec!["broomie", "telemetry", "sensors"],
+        vec!["broomie", "telemetry", "boot"],
+    ] {
+        let cli = Cli::try_parse_from(&args).expect("parse");
+        assert!(
+            crate::commands::command_supports_update_notice(&cli.command),
+            "expected update notice enabled for {args:?}"
+        );
+    }
+}

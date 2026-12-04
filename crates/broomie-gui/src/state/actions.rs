@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use broomie_core::analyzer::DedupeAction;
+use broomie_core::analyzer::{DedupeAction, DiskColorMode};
 use broomie_core::cleaners::RiskLevel;
 use broomie_core::monitor::ReapAction;
 use broomie_core::recovery::{ConflictPolicy, MediaCategory, ScanMode};
@@ -16,7 +16,7 @@ use super::modals::CommandPaletteAction;
 use super::monitor::ProcessSort;
 use super::radar::{RadarSubView, RadarWindow};
 use super::recovery::{RecoverySubTab, RecoveryViewMode};
-use super::tools::{AppsSubView, OptimizeSubView, RemnantConfidenceFilter};
+use super::tools::{AppSortBy, AppsSubView, OptimizeSubView, RemnantConfidenceFilter};
 use super::{GuiListKind, GuiNavGroup, GuiSection};
 
 /// Unified action enum dispatched by all 13 views, global overlays, keyboard shortcuts, and tray.
@@ -149,6 +149,16 @@ pub enum GuiAction {
         out_path: Option<PathBuf>,
     },
     RequestDeleteDiskSnapshot(String),
+    InspectVolumeSpaceBreakdown,
+    SetDiskColorMode(DiskColorMode),
+    AddToCollectorBasket {
+        path: PathBuf,
+        size_bytes: u64,
+        is_dir: bool,
+    },
+    RemoveFromCollectorBasket(PathBuf),
+    ClearCollectorBasket,
+    RequestCleanCollectorBasket,
 
     // Cloud Storage, Browser Privacy & v0.4.0 Privacy/Plan (F02 / F14 / F15 / F22a)
     ScanCloudStorage,
@@ -177,6 +187,9 @@ pub enum GuiAction {
     ToggleMonitorLive,
     RefreshMonitorNow,
     SamplePredictiveSmart,
+    RefreshProcessBandwidth,
+    RefreshDeepSensors,
+    RefreshBootProfile,
     SetProcessSort(ProcessSort),
 
     // Coding Agents
@@ -205,6 +218,9 @@ pub enum GuiAction {
     // Apps & Startup
     SetAppsSubView(AppsSubView),
     SelectInstalledApp(Option<String>),
+    SetAppsSearchQuery(String),
+    SetAppsSortBy(AppSortBy),
+    ToggleAppsSortDir,
     SetAppsSourceFilter(Option<String>),
     ToggleUninstallKeepData,
     ToggleUninstallRemnantsOnly,
@@ -217,6 +233,16 @@ pub enum GuiAction {
     ToggleOrphanEntry(String),
     RequestCleanOrphans,
     SetOutdatedManagerFilter(Option<String>),
+    PlanUniversalUpgrade,
+    RequestApplyUniversalUpgrade {
+        dry_run: bool,
+    },
+    ExportMachineBundle {
+        out_path: Option<PathBuf>,
+    },
+    DiffMachineBundles {
+        baseline_path: PathBuf,
+    },
     SetStartupEnabled {
         id: String,
         enabled: bool,
@@ -279,6 +305,9 @@ pub enum GuiAction {
     ToggleMinimizeToTray,
     SetVirusTotalApiKey(String),
     ClearVirusTotalApiKey,
+    SetMinReleaseAgeDays(u32),
+    TogglePreUpgradeSnapshot,
+    TogglePacketBandwidthProbe,
     SaveSettings,
     ResetSettingsDraft,
     CheckForUpdates,
@@ -340,6 +369,14 @@ pub enum GuiAction {
     SetRecoveryImageDest(PathBuf),
     SetRecoveryImageMapPath(Option<PathBuf>),
     ToggleRecoveryImageAllowUnknownDest,
+    ToggleDdrescueMode,
+    SetDdrescueRetries(u32),
+    StartDdrescueImage,
+    SearchLostPartitions,
+    ScanLostPartition {
+        start_offset: u64,
+        size_bytes: u64,
+    },
     StartRecoveryDiskImage,
     SubmitRecoveryImageBackgroundJob,
     CancelRecoveryDiskImage,
@@ -369,6 +406,7 @@ pub enum FilePickTarget {
     RecoveryDiskImageSource,
     RecoveryDiskImageResumeMap,
     MetadataInspect,
+    MachineBundleBaseline,
 }
 
 /// Risk level filter alias for clean type exports.

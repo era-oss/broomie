@@ -557,6 +557,7 @@ async fn run_app_factory_reset(
             version: None,
             install_path: None,
             estimated_size_bytes: None,
+            installed_at: None,
             source: AppSource::Other,
         });
 

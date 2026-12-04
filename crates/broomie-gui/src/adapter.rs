@@ -144,6 +144,11 @@ impl GuiAdapter {
                         },
                     },
                     CoreCommand::ListHiddenSpaceInsights,
+                    CoreCommand::InspectVolumeSpaceBreakdown {
+                        root: root.clone(),
+                        scanned_bytes: 0,
+                        cloud_apparent_bytes: 0,
+                    },
                     CoreCommand::ScanCloudStorage,
                     CoreCommand::ListDiskSnapshots {
                         root: Some(root),
@@ -208,6 +213,11 @@ impl GuiAdapter {
                     CoreCommand::SampleHardwareHealth,
                     CoreCommand::SamplePredictiveSmart,
                     CoreCommand::SampleProcessNetwork { top: 10 },
+                    CoreCommand::SampleProcessBandwidth {
+                        enable_packet_probe: None,
+                    },
+                    CoreCommand::SampleDeepSensors,
+                    CoreCommand::ProfileBootTime,
                 ];
                 self.dispatch_section_commands(state, "Monitor", cmds, cancel)
                     .await?;
@@ -235,6 +245,9 @@ impl GuiAdapter {
                     CoreCommand::FindAppRemnants { app_filter: None },
                     CoreCommand::ScanOrphanedAppData,
                     CoreCommand::ScanOutdatedPackages,
+                    CoreCommand::PlanUniversalUpgrade {
+                        policy_override: None,
+                    },
                     CoreCommand::ListStartup,
                     CoreCommand::ListBrowserExtensions,
                     CoreCommand::AuditPersistence {

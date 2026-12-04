@@ -15,8 +15,10 @@ pub mod scan_clean;
 pub mod sentinel;
 pub mod slim;
 pub mod status;
+pub mod telemetry;
 pub mod tools;
 pub mod touchid;
+pub mod upgrade;
 
 #[cfg(test)]
 use std::collections::VecDeque;
@@ -36,10 +38,11 @@ use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::cli::{
-    AgentsSubcommand, AuditSubcommand, AutostartSubcommand, Cli, CloudSubcommand, Commands,
-    DaemonSubcommand, DevSubcommand, ExtensionsSubcommand, HygieneSubcommand, OptimizeSubcommand,
-    PrivacySubcommand, RadarSubcommand, RecoverSessionsSubcommand, RecoverSnapshotsSubcommand,
-    RecoverSubcommand, ReportFormatArg, SanitizeSubcommand, SentinelSubcommand, StartupSubcommand,
+    AgentsSubcommand, AuditSubcommand, AutostartSubcommand, BundleSubcommand, Cli, CloudSubcommand,
+    Commands, DaemonSubcommand, DevSubcommand, ExtensionsSubcommand, HygieneSubcommand,
+    OptimizeSubcommand, PrivacySubcommand, RadarSubcommand, RecoverSessionsSubcommand,
+    RecoverSnapshotsSubcommand, RecoverSubcommand, ReportFormatArg, SanitizeSubcommand,
+    SentinelSubcommand, StartupSubcommand, TelemetrySubcommand,
 };
 
 /// Policy governing interactive confirmation prompts for destructive operations.
@@ -455,6 +458,11 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
         },
         Some(Commands::Uninstall(a)) => !a.json,
         Some(Commands::Status(a)) => !a.json,
+        Some(Commands::Telemetry(a)) => match &a.command {
+            TelemetrySubcommand::Bandwidth { json, .. }
+            | TelemetrySubcommand::Sensors { json }
+            | TelemetrySubcommand::Boot { json } => !*json,
+        },
         Some(Commands::Smart(a)) => !a.json,
         Some(Commands::Cloud(a)) => match &a.command {
             CloudSubcommand::Summary { json } | CloudSubcommand::Dehydrate { json, .. } => !*json,
@@ -466,6 +474,10 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
             ExtensionsSubcommand::List { json } => !*json,
         },
         Some(Commands::Outdated(a)) => !a.json,
+        Some(Commands::Upgrade(a)) => !a.json,
+        Some(Commands::Bundle(a)) => match &a.command {
+            BundleSubcommand::Export { json, .. } | BundleSubcommand::Diff { json, .. } => !*json,
+        },
         Some(Commands::Optimize(a)) => {
             !a.json && !matches!(&a.command, Some(OptimizeSubcommand::Apply(sub)) if sub.json)
         }
@@ -482,6 +494,7 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
             RecoverSubcommand::Scan(s) => !s.json,
             RecoverSubcommand::Export(e) => !e.json,
             RecoverSubcommand::Image(i) => !i.json,
+            RecoverSubcommand::Partitions(p) => !p.json,
             RecoverSubcommand::Sessions(s) => match &s.command {
                 RecoverSessionsSubcommand::List { json, .. }
                 | RecoverSessionsSubcommand::Show { json, .. }
@@ -608,12 +621,15 @@ pub async fn execute_cli_with_policies(
         Some(Commands::Autostart(args)) => autostart::run_autostart(args, &backend, out).await,
         Some(Commands::Uninstall(args)) => tools::run_uninstall(args, &backend, confirm, out).await,
         Some(Commands::Status(args)) => status::run_status(args, &backend, out).await,
+        Some(Commands::Telemetry(args)) => telemetry::run_telemetry(args, &backend, out).await,
         Some(Commands::Smart(args)) => status::run_smart(args, &backend, out).await,
         Some(Commands::Cloud(args)) => cloud::run_cloud(args, &backend, confirm, out).await,
         Some(Commands::Privacy(args)) => tools::run_privacy(args, &backend, confirm, out).await,
         Some(Commands::Extensions(args)) => tools::run_extensions(args, &backend, out).await,
         Some(Commands::Update(args)) => status::run_update(args, &backend, confirm, out).await,
         Some(Commands::Outdated(args)) => status::run_outdated(args, &backend, out).await,
+        Some(Commands::Upgrade(args)) => upgrade::run_upgrade(args, &backend, confirm, out).await,
+        Some(Commands::Bundle(args)) => upgrade::run_bundle(args, &backend, out).await,
         Some(Commands::Optimize(args)) => {
             optimize::run(args, &backend, confirm, password, out).await
         }

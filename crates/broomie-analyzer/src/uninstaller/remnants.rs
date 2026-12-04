@@ -740,6 +740,7 @@ pub fn is_personal_user_data_remnant(path: &Path, kind: RemnantKind) -> bool {
     // For RemnantKind::Data on disk, also check shallow contents for SQLite DBs / VM disks / saves.
     if path.is_dir() {
         for entry in WalkDir::new(path)
+            .parallelism(jwalk::Parallelism::Serial)
             .max_depth(3)
             .skip_hidden(false)
             .follow_links(false)

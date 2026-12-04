@@ -629,11 +629,15 @@ pub(super) fn handle_pick_file(s: &mut RuneAppState, tx: &mut Tx, target: FilePi
             opts = opts.filter("Disk Images", &["img", "raw", "dd", "iso", "bin"]);
         }
         FilePickTarget::RecoveryDiskImageResumeMap => {
-            opts = opts.filter("Recovery Map", &["map", "json"]);
+            opts = opts.filter("Recovery Map", &["map", "mapfile", "json"]);
         }
         FilePickTarget::MetadataInspect => {
             opts.title = tr(s.gui.active_lang(), "privacy.scrub_metadata").to_string();
             opts = opts.filter("Images & PDF", &["jpg", "jpeg", "png", "webp", "pdf"]);
+        }
+        FilePickTarget::MachineBundleBaseline => {
+            opts.title = tr(s.gui.active_lang(), "upgrade.bundle_diff").to_string();
+            opts = opts.filter("Machine Bundle JSON", &["json"]);
         }
     }
     tx.open_file(
@@ -652,6 +656,15 @@ pub(super) fn handle_pick_file(s: &mut RuneAppState, tx: &mut Tx, target: FilePi
                 }
                 FilePickTarget::MetadataInspect => {
                     dispatch_live(app, inner_tx, GuiAction::InspectFileMetadata(path));
+                }
+                FilePickTarget::MachineBundleBaseline => {
+                    dispatch_live(
+                        app,
+                        inner_tx,
+                        GuiAction::DiffMachineBundles {
+                            baseline_path: path,
+                        },
+                    );
                 }
             },
             Ok(None) => {}

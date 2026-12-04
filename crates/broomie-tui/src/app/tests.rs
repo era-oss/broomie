@@ -110,6 +110,7 @@ impl TerminalOps for MockTerminalOps {
 enum TaskBehavior {
     WaitCancel,
     EmitError(String),
+    ReturnErr(String),
     PanicNow,
 }
 
@@ -154,6 +155,10 @@ impl CoreBackend for ProbeBackend {
                     }
                     Ok(())
                 });
+            }
+            TaskBehavior::ReturnErr(s) => {
+                let msg = s.clone();
+                return Box::pin(async move { Err(BroomieError::Other(msg)) });
             }
             TaskBehavior::PanicNow => 2,
         };
@@ -282,6 +287,7 @@ async fn task_kind_does_not_alias_distinct_commands_or_cancel_siblings() {
                 source: broomie_core::analyzer::AppSource::Pacman,
                 install_path: None,
                 estimated_size_bytes: None,
+                installed_at: None,
             }),
         },
         CoreCommand::ScanForcedUninstall {
@@ -325,6 +331,63 @@ async fn task_kind_does_not_alias_distinct_commands_or_cancel_siblings() {
         CoreCommand::ProbeVolumeSanitization {
             path: PathBuf::from("/tmp"),
         },
+        CoreCommand::InspectVolumeSpaceBreakdown {
+            root: PathBuf::from("/tmp"),
+            scanned_bytes: 1024,
+            cloud_apparent_bytes: 0,
+        },
+        CoreCommand::CleanCollectorBasket {
+            items: Vec::new(),
+            mode: DeletionMode::DryRun,
+        },
+        CoreCommand::PlanUniversalUpgrade {
+            policy_override: None,
+        },
+        CoreCommand::ApplyUniversalUpgrade {
+            plan: Box::new(broomie_core::analyzer::UpgradePlan {
+                generated_at: chrono::Utc::now(),
+                policy: broomie_core::analyzer::UpgradePolicy::default(),
+                checked_managers: Vec::new(),
+                items: Vec::new(),
+                ready_count: 0,
+                skipped_pinned_count: 0,
+                skipped_cooldown_count: 0,
+                manual_only_count: 0,
+            }),
+            dry_run: true,
+        },
+        CoreCommand::ExportMachineBundle { out_path: None },
+        CoreCommand::DiffMachineBundles {
+            baseline_path: PathBuf::from("/tmp/bundle.json"),
+        },
+        CoreCommand::CreateDdrescueImage {
+            source_path: PathBuf::from("/tmp/src.img"),
+            image_path: PathBuf::from("/tmp/out.img"),
+            mapfile_path: PathBuf::from("/tmp/out.map"),
+            options: broomie_core::recovery::DdrescueOptions::default(),
+        },
+        CoreCommand::SearchLostPartitions {
+            source_path: PathBuf::from("/tmp/src.img"),
+        },
+        CoreCommand::ScanLostPartition {
+            source_path: PathBuf::from("/tmp/src.img"),
+            partition_offset: 0,
+            partition_length: 1024,
+            config: Box::new(broomie_core::recovery::RecoveryScanConfig {
+                source_path: PathBuf::from("/tmp/src.img"),
+                source_kind: broomie_core::recovery::RecoverySourceKind::Image,
+                mode: broomie_core::recovery::ScanMode::UnusedOnly,
+                categories: broomie_core::recovery::ScanCategories::all(),
+                max_candidates: Some(10),
+                max_file_size: None,
+                include_resident_data: false,
+            }),
+        },
+        CoreCommand::SampleProcessBandwidth {
+            enable_packet_probe: Some(false),
+        },
+        CoreCommand::SampleDeepSensors,
+        CoreCommand::ProfileBootTime,
     ];
 
     // Verify pairwise distinct TaskKinds for all of the above
@@ -582,5 +645,153 @@ async fn v0_4_0_all_14_core_event_handlers_populate_state_and_clear_busy() {
     assert!(state.last_ssh_perm_fix.is_some());
     assert!(state.privacy_permissions.is_some());
     assert!(state.last_volume_sanitization.is_some());
+    root_cancel.cancel();
+}
+
+#[tokio::test]
+async fn v0_5_0_all_11_core_event_handlers_populate_state_and_clear_busy() {
+    let mock = MockCoreBackend::new();
+    let mut state = AppState::new(mock.profile(), mock.config(), mock.paths(), None);
+    let root_cancel = CancellationToken::new();
+    let mut tracker = TaskTracker::new(root_cancel.clone());
+    let backend: Arc<dyn CoreBackend> = Arc::new(mock);
+
+    // 1. Plan first so ApplyUniversalUpgrade can run on it
+    let (tx_plan, mut rx_plan) = mpsc::channel(16);
+    tracker.spawn(
+        backend.clone(),
+        CoreCommand::PlanUniversalUpgrade {
+            policy_override: None,
+        },
+        tx_plan,
+    );
+    while let Some(msg) = rx_plan.recv().await {
+        apply_tagged_core_msg(msg, &mut tracker, &mut state);
+    }
+    let plan = state
+        .universal_upgrade_plan
+        .clone()
+        .expect("UniversalUpgradePlanReady must populate state");
+
+    let ddrescue_dest = tempfile::tempdir().expect("tempdir for ddrescue");
+    let cmds = vec![
+        CoreCommand::InspectVolumeSpaceBreakdown {
+            root: backend.paths().home,
+            scanned_bytes: 1_000_000,
+            cloud_apparent_bytes: 0,
+        },
+        CoreCommand::ApplyUniversalUpgrade {
+            plan: Box::new(plan),
+            dry_run: true,
+        },
+        CoreCommand::ExportMachineBundle { out_path: None },
+        CoreCommand::DiffMachineBundles {
+            baseline_path: backend.paths().home.join("baseline.json"),
+        },
+        CoreCommand::CreateDdrescueImage {
+            source_path: backend.paths().home.join("src.img"),
+            image_path: ddrescue_dest.path().join("rescue.img"),
+            mapfile_path: ddrescue_dest.path().join("rescue.mapfile"),
+            options: broomie_core::recovery::DdrescueOptions::default(),
+        },
+        CoreCommand::SearchLostPartitions {
+            source_path: backend.paths().home.join("src.img"),
+        },
+        CoreCommand::SampleProcessBandwidth {
+            enable_packet_probe: Some(true),
+        },
+        CoreCommand::SampleDeepSensors,
+        CoreCommand::ProfileBootTime,
+    ];
+
+    let (tx, mut rx) = mpsc::channel(128);
+    for cmd in cmds {
+        tracker.spawn(backend.clone(), cmd, tx.clone());
+    }
+    drop(tx);
+    while let Some(msg) = rx.recv().await {
+        apply_tagged_core_msg(msg, &mut tracker, &mut state);
+    }
+
+    assert!(!state.is_busy);
+    assert!(state.volume_space_breakdown.is_some());
+    assert!(state.universal_upgrade_result.is_some());
+    assert!(state.machine_bundle.is_some());
+    assert!(state.machine_bundle_diff.is_some());
+    assert!(state.ddrescue_summary.is_some());
+    assert!(state.lost_partitions.is_some());
+    assert!(state.process_bandwidth.is_some());
+    assert!(state.deep_sensors.is_some());
+    assert!(state.boot_profile.is_some());
+    root_cancel.cancel();
+}
+
+#[tokio::test]
+async fn structured_error_traceability_records_module_feature_and_detail() {
+    let mock = MockCoreBackend::new();
+    let mut state = AppState::new(
+        mock.profile(),
+        mock.config(),
+        mock.paths(),
+        Some(TabId::Tools),
+    );
+    let root_cancel = CancellationToken::new();
+    let mut tracker = TaskTracker::new(root_cancel.clone());
+
+    // 1. Returned Err(err) captures feature_context and rich DiagnosticEntry detail
+    let err_backend = Arc::new(ProbeBackend::new(TaskBehavior::ReturnErr(
+        "upstream timeout".to_string(),
+    )));
+    let (tx, mut rx) = mpsc::channel(16);
+    tracker.spawn(
+        err_backend,
+        CoreCommand::PlanUniversalUpgrade {
+            policy_override: None,
+        },
+        tx,
+    );
+    while let Some(msg) = rx.recv().await {
+        apply_tagged_core_msg(msg, &mut tracker, &mut state);
+    }
+    let entry = state
+        .diagnostic_logs
+        .first()
+        .expect("structured error must be logged");
+    assert_eq!(entry.source, "broomie_analyzer::upgrade");
+    assert!(entry.message.contains(
+        "[broomie_analyzer::upgrade / Apps / Universal Upgrade -> PlanUniversalUpgrade]"
+    ));
+    assert!(entry.message.contains("upstream timeout"));
+    let detail = entry.detail.as_deref().expect("detail must be populated");
+    assert!(detail.contains("module=broomie_analyzer::upgrade"));
+    assert!(detail.contains("feature=Apps / Universal Upgrade -> PlanUniversalUpgrade"));
+    assert!(detail.contains("tab=Tools"));
+    assert!(detail.contains("task=PlanUniversalUpgrade"));
+    assert!(detail.contains("backend=Standalone"));
+
+    // 2. JoinError (worker panic) also preserves [module / feature] and detail
+    let panic_backend = Arc::new(ProbeBackend::new(TaskBehavior::PanicNow));
+    let (tx2, mut rx2) = mpsc::channel(16);
+    tracker.spawn(panic_backend, CoreCommand::SampleDeepSensors, tx2);
+    while let Some(msg) = rx2.recv().await {
+        apply_tagged_core_msg(msg, &mut tracker, &mut state);
+    }
+    let panic_entry = state
+        .diagnostic_logs
+        .first()
+        .expect("panic error must be logged");
+    assert_eq!(panic_entry.source, "broomie_monitor::sensors");
+    assert!(
+        panic_entry
+            .message
+            .contains("[broomie_monitor::sensors / Monitor / Deep Sensors -> SampleDeepSensors]")
+    );
+    let p_detail = panic_entry
+        .detail
+        .as_deref()
+        .expect("panic detail must be populated");
+    assert!(p_detail.contains("module=broomie_monitor::sensors"));
+    assert!(p_detail.contains("task=SampleDeepSensors"));
+
     root_cancel.cancel();
 }

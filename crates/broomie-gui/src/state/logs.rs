@@ -172,6 +172,43 @@ impl GuiState {
         counts
     }
 
+    /// Records a structured command execution failure with full module/feature/section/slot/backend
+    /// traceability into [`Self::diagnostic_logs`], [`Self::status_message`], and active elevation prompt.
+    pub fn record_command_error(
+        &mut self,
+        cmd_module: &str,
+        cmd_feature: &str,
+        slot: impl std::fmt::Debug,
+        msg: impl Into<String>,
+    ) {
+        let msg = msg.into();
+        if let Some(prompt) = &mut self.elevation_prompt
+            && prompt.submitting
+        {
+            prompt.submitting = false;
+            prompt.error = Some(msg.clone());
+        }
+        self.update_checking = false;
+        self.update_applying = false;
+        self.recovery.scanning = false;
+        self.recovery.imaging = false;
+        self.recovery.exporting = false;
+        let formatted_msg = format!("[{cmd_feature}] {msg}");
+        let detail = format!(
+            "module={cmd_module}\nfeature={cmd_feature}\nsection={:?}\ntask_slot={slot:?}\nbackend={:?}",
+            self.section, self.runtime_info.mode
+        );
+        let entry = self.make_diagnostic(
+            DiagnosticLevel::Error,
+            "broomie_gui::core",
+            formatted_msg.clone(),
+            Some(detail),
+        );
+        self.push_diagnostic(entry, true);
+        self.status_message = format!("Error: {formatted_msg}");
+        self.busy = false;
+    }
+
     pub(crate) fn make_diagnostic(
         &mut self,
         level: DiagnosticLevel,

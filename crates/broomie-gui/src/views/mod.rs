@@ -24,6 +24,25 @@ use crate::state::{GUI_LIST_PAGE_SIZE, GuiAction, GuiListKind, GuiSection, GuiSt
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
 
+/// Computes a viewport-adaptive list page size from the window height, reserved chrome height,
+/// and estimated row height, clamped to `6..=60`.
+pub fn responsive_list_page_size(
+    viewport_height: f32,
+    reserved_px: f32,
+    row_height_px: f32,
+) -> usize {
+    if !viewport_height.is_finite()
+        || !reserved_px.is_finite()
+        || !row_height_px.is_finite()
+        || row_height_px <= 0.0
+    {
+        return 6;
+    }
+    ((viewport_height - reserved_px) / row_height_px)
+        .floor()
+        .clamp(6.0, 60.0) as usize
+}
+
 /// Renders an explicit `"Showing X–Y of N"` + `Previous` / `Next` pagination bar
 /// when a list exceeds [`GUI_LIST_PAGE_SIZE`] items.
 pub(crate) fn pagination_bar<S: GuiHost>(
@@ -34,8 +53,29 @@ pub(crate) fn pagination_bar<S: GuiHost>(
     state: &GuiState,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> (usize, usize, Option<El>) {
-    let (page, total_pages, start, end) =
-        state.list_page_window(kind, total_items, GUI_LIST_PAGE_SIZE);
+    pagination_bar_with_page_size(
+        theme,
+        key_prefix,
+        kind,
+        total_items,
+        GUI_LIST_PAGE_SIZE,
+        state,
+        dispatch,
+    )
+}
+
+/// Renders an explicit `"Showing X–Y of N"` + `Previous` / `Next` pagination bar
+/// using an explicit `page_size`.
+pub(crate) fn pagination_bar_with_page_size<S: GuiHost>(
+    theme: &BroomieTheme,
+    key_prefix: &str,
+    kind: GuiListKind,
+    total_items: usize,
+    page_size: usize,
+    state: &GuiState,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> (usize, usize, Option<El>) {
+    let (page, total_pages, start, end) = state.list_page_window(kind, total_items, page_size);
     if total_pages <= 1 {
         return (start, end, None);
     }

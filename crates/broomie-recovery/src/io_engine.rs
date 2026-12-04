@@ -13,8 +13,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::drives::{check_destination, open_source_readonly};
 use crate::model::{
-    DestinationCheck, DiskImageMap, DiskImageMapRange, DiskImageProgress, DiskImageRangeState,
-    DiskImageSummary, Extent, RecoveryError,
+    BadSectorHeatmap, DdrescueMapRange, DdrescueMapfile, DdrescueOptions, DdrescuePhase,
+    DdrescueProgress, DdrescueRangeStatus, DdrescueSummary, DestinationCheck, DiskImageMap,
+    DiskImageMapRange, DiskImageProgress, DiskImageRangeState, DiskImageSummary, Extent,
+    HeatmapBin, RecoveryError,
 };
 use crate::safety::{validate_safe_restore_target, write_state_file_atomic};
 
@@ -344,6 +346,76 @@ impl ReadAt for MemorySource {
 
     fn len(&self) -> std::io::Result<u64> {
         Ok(self.data.len() as u64)
+    }
+}
+
+/// Virtual read-only window over an underlying [`ReadAt`] source, strictly clamped to
+/// `[offset, offset + length)` using checked arithmetic.
+#[derive(Clone)]
+pub struct SliceReadAt {
+    inner: Arc<dyn ReadAt>,
+    offset: u64,
+    length: u64,
+}
+
+impl std::fmt::Debug for SliceReadAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SliceReadAt")
+            .field("offset", &self.offset)
+            .field("length", &self.length)
+            .finish()
+    }
+}
+
+impl SliceReadAt {
+    /// Creates a bounded [`SliceReadAt`] covering `[offset, offset + length)` of `inner`,
+    /// returning [`std::io::ErrorKind::InvalidInput`] if the slice overflows or exceeds `inner.len()`.
+    pub fn new(inner: Arc<dyn ReadAt>, offset: u64, length: u64) -> std::io::Result<Self> {
+        let end = offset.checked_add(length).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "partition slice offset + length overflows u64",
+            )
+        })?;
+        let inner_len = inner.len()?;
+        if end > inner_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("partition slice [{offset}..{end}) exceeds source length {inner_len}"),
+            ));
+        }
+        Ok(Self {
+            inner,
+            offset,
+            length,
+        })
+    }
+
+    /// Returns the starting byte offset of this slice within the underlying source.
+    #[must_use]
+    pub const fn offset(&self) -> u64 {
+        self.offset
+    }
+}
+
+impl ReadAt for SliceReadAt {
+    fn read_at(&self, pos: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        if pos >= self.length || buf.is_empty() {
+            return Ok(0);
+        }
+        let avail = self.length - pos;
+        let to_read = usize::try_from(avail.min(buf.len() as u64)).unwrap_or(buf.len());
+        let abs_pos = self.offset.checked_add(pos).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "slice read position overflows u64",
+            )
+        })?;
+        self.inner.read_at(abs_pos, &mut buf[..to_read])
+    }
+
+    fn len(&self) -> std::io::Result<u64> {
+        Ok(self.length)
     }
 }
 
@@ -1258,3 +1330,1040 @@ pub fn stream_extents_to_writer(
 
 #[allow(dead_code)]
 fn _assert_read_impl(_: &dyn Read) {}
+
+fn parse_gnu_u64(token: &str) -> Result<u64, RecoveryError> {
+    let trimmed = token.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).map_err(|err| {
+            RecoveryError::InvalidImageMap(format!("invalid hex integer '{trimmed}': {err}"))
+        })
+    } else {
+        trimmed.parse::<u64>().map_err(|err| {
+            RecoveryError::InvalidImageMap(format!("invalid integer '{trimmed}': {err}"))
+        })
+    }
+}
+
+/// Parses a GNU `ddrescue` `.mapfile` into a [`DdrescueMapfile`].
+///
+/// Supports `#` comment lines, `0x`-prefixed hex or decimal offsets/lengths, optional `current_pass`,
+/// and status characters (`?`, `*`, `/`, `-`, `+`). Rejects malformed, overlapping, unsorted, or
+/// out-of-bounds ranges with [`RecoveryError::InvalidImageMap`].
+pub fn parse_gnu_mapfile(
+    raw: &str,
+    total_bytes: u64,
+    sector_size: u32,
+) -> Result<DdrescueMapfile, RecoveryError> {
+    let mut comments = Vec::new();
+    let mut status_line: Option<(u64, DdrescuePhase, u32)> = None;
+    let mut ranges: Vec<DdrescueMapRange> = Vec::new();
+    let mut prev_end = 0u64;
+
+    for (line_idx, raw_line) in raw.lines().enumerate() {
+        let line_no = line_idx + 1;
+        let trimmed_start = raw_line.trim_start();
+        if trimmed_start.is_empty() {
+            continue;
+        }
+        if trimmed_start.starts_with('#') {
+            comments.push(trimmed_start.trim_end().to_string());
+            continue;
+        }
+
+        // Strip trailing inline comment if present.
+        let code_part = match raw_line.find('#') {
+            Some(idx) => &raw_line[..idx],
+            None => raw_line,
+        };
+        let tokens: Vec<&str> = code_part.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+
+        if status_line.is_none() {
+            if tokens.len() < 2 || tokens.len() > 3 {
+                return Err(RecoveryError::InvalidImageMap(format!(
+                    "line {line_no}: expected '<current_pos> <current_status> [current_pass]'"
+                )));
+            }
+            let current_pos = parse_gnu_u64(tokens[0])?;
+            if current_pos > total_bytes {
+                return Err(RecoveryError::InvalidImageMap(format!(
+                    "line {line_no}: current_pos {current_pos} exceeds total_bytes {total_bytes}"
+                )));
+            }
+            let mut status_chars = tokens[1].chars();
+            let Some(status_ch) = status_chars.next() else {
+                return Err(RecoveryError::InvalidImageMap(format!(
+                    "line {line_no}: empty current_status"
+                )));
+            };
+            if status_chars.next().is_some() {
+                return Err(RecoveryError::InvalidImageMap(format!(
+                    "line {line_no}: invalid current_status '{}'",
+                    tokens[1]
+                )));
+            }
+            let current_phase = DdrescuePhase::from_gnu_char(status_ch).ok_or_else(|| {
+                RecoveryError::InvalidImageMap(format!(
+                    "line {line_no}: unknown ddrescue status '{status_ch}'"
+                ))
+            })?;
+            let current_pass = if tokens.len() == 3 {
+                tokens[2].parse::<u32>().map_err(|err| {
+                    RecoveryError::InvalidImageMap(format!(
+                        "line {line_no}: invalid current_pass '{}': {err}",
+                        tokens[2]
+                    ))
+                })?
+            } else {
+                1
+            };
+            status_line = Some((current_pos, current_phase, current_pass));
+            continue;
+        }
+
+        if tokens.len() != 3 {
+            return Err(RecoveryError::InvalidImageMap(format!(
+                "line {line_no}: expected '<pos> <size> <status>'"
+            )));
+        }
+        let offset = parse_gnu_u64(tokens[0])?;
+        let length = parse_gnu_u64(tokens[1])?;
+        if length == 0 {
+            return Err(RecoveryError::InvalidImageMap(format!(
+                "line {line_no}: zero-length mapfile range at {offset}"
+            )));
+        }
+        let end = offset.checked_add(length).ok_or_else(|| {
+            RecoveryError::InvalidImageMap(format!(
+                "line {line_no}: range offset {offset} + length {length} overflows u64"
+            ))
+        })?;
+        if end > total_bytes {
+            return Err(RecoveryError::InvalidImageMap(format!(
+                "line {line_no}: range [{offset}..{end}) exceeds total_bytes {total_bytes}"
+            )));
+        }
+        if offset < prev_end {
+            return Err(RecoveryError::InvalidImageMap(format!(
+                "line {line_no}: overlapping or out-of-order range at {offset} (previous ended at {prev_end})"
+            )));
+        }
+        prev_end = end;
+
+        let mut st_chars = tokens[2].chars();
+        let Some(st_ch) = st_chars.next() else {
+            return Err(RecoveryError::InvalidImageMap(format!(
+                "line {line_no}: empty range status"
+            )));
+        };
+        if st_chars.next().is_some() {
+            return Err(RecoveryError::InvalidImageMap(format!(
+                "line {line_no}: invalid range status '{}'",
+                tokens[2]
+            )));
+        }
+        let status = DdrescueRangeStatus::from_gnu_char(st_ch).ok_or_else(|| {
+            RecoveryError::InvalidImageMap(format!(
+                "line {line_no}: unknown range status '{st_ch}'"
+            ))
+        })?;
+
+        ranges.push(DdrescueMapRange {
+            offset,
+            length,
+            status,
+        });
+    }
+
+    let Some((current_pos, current_phase, current_pass)) = status_line else {
+        return Err(RecoveryError::InvalidImageMap(
+            "mapfile missing current_pos/status line".to_string(),
+        ));
+    };
+
+    if total_bytes > 0 && ranges.is_empty() {
+        return Err(RecoveryError::InvalidImageMap(
+            "mapfile contains no domain ranges for non-empty source".to_string(),
+        ));
+    }
+
+    Ok(DdrescueMapfile {
+        current_pos,
+        current_phase,
+        current_pass,
+        total_bytes,
+        sector_size,
+        ranges,
+        comments,
+    })
+}
+
+/// Formats a [`DdrescueMapfile`] into GNU `ddrescue`-compatible `.mapfile` text.
+#[must_use]
+pub fn format_gnu_mapfile(map: &DdrescueMapfile) -> String {
+    let mut out = String::new();
+    if map.comments.is_empty() {
+        out.push_str("# Mapfile. Created by Broomie ddrescue engine.\n");
+    } else {
+        for comment in &map.comments {
+            let trimmed = comment.trim_end();
+            if trimmed.starts_with('#') {
+                out.push_str(trimmed);
+            } else {
+                out.push_str("# ");
+                out.push_str(trimmed);
+            }
+            out.push('\n');
+        }
+    }
+
+    out.push_str(&format!(
+        "0x{:08X}     {}        {}\n",
+        map.current_pos,
+        map.current_phase.to_gnu_char(),
+        map.current_pass
+    ));
+
+    for r in &map.ranges {
+        out.push_str(&format!(
+            "0x{:08X}  0x{:08X}  {}\n",
+            r.offset,
+            r.length,
+            r.status.to_gnu_char()
+        ));
+    }
+    out
+}
+
+/// Projects [`DdrescueMapfile`] ranges proportionally into `num_bins.clamp(1, 256)` bins,
+/// preserving exact byte sums per bin (`good + bad + non_trimmed + non_scraped + untried == bin.length`).
+#[must_use]
+pub fn build_bad_sector_heatmap(map: &DdrescueMapfile, num_bins: usize) -> BadSectorHeatmap {
+    let bin_count = num_bins.clamp(1, 256);
+    let total = map.total_bytes;
+    let mut bins = Vec::with_capacity(bin_count);
+
+    for i in 0..bin_count {
+        let start_offset = ((u128::from(i as u64) * u128::from(total)) / bin_count as u128) as u64;
+        let end_offset =
+            ((u128::from((i + 1) as u64) * u128::from(total)) / bin_count as u128) as u64;
+        bins.push(HeatmapBin {
+            index: i,
+            start_offset,
+            length: end_offset.saturating_sub(start_offset),
+            good_bytes: 0,
+            bad_bytes: 0,
+            non_trimmed_bytes: 0,
+            non_scraped_bytes: 0,
+            untried_bytes: 0,
+        });
+    }
+
+    if total > 0 {
+        let mut bin_idx = 0usize;
+        for range in &map.ranges {
+            let r_start = range.offset;
+            let r_end = range.offset.saturating_add(range.length).min(total);
+            if r_start >= r_end {
+                continue;
+            }
+            while bin_idx < bins.len()
+                && bins[bin_idx]
+                    .start_offset
+                    .saturating_add(bins[bin_idx].length)
+                    <= r_start
+            {
+                bin_idx += 1;
+            }
+            let mut scan_idx = bin_idx;
+            while scan_idx < bins.len() {
+                let b = &mut bins[scan_idx];
+                let b_start = b.start_offset;
+                let b_end = b_start.saturating_add(b.length);
+                if b_start >= r_end {
+                    break;
+                }
+                let ov_start = b_start.max(r_start);
+                let ov_end = b_end.min(r_end);
+                if ov_end > ov_start {
+                    let delta = ov_end - ov_start;
+                    match range.status {
+                        DdrescueRangeStatus::Finished => b.good_bytes += delta,
+                        DdrescueRangeStatus::BadSector => b.bad_bytes += delta,
+                        DdrescueRangeStatus::NonTrimmed => b.non_trimmed_bytes += delta,
+                        DdrescueRangeStatus::NonScraped => b.non_scraped_bytes += delta,
+                        DdrescueRangeStatus::NonTried => b.untried_bytes += delta,
+                    }
+                }
+                if b_end <= r_end {
+                    scan_idx += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Guarantee exact byte-sum accounting even if caller supplied a gapped mapfile.
+        for b in &mut bins {
+            let accounted = b
+                .good_bytes
+                .saturating_add(b.bad_bytes)
+                .saturating_add(b.non_trimmed_bytes)
+                .saturating_add(b.non_scraped_bytes)
+                .saturating_add(b.untried_bytes);
+            if accounted < b.length {
+                b.untried_bytes = b.untried_bytes.saturating_add(b.length - accounted);
+            }
+        }
+    }
+
+    BadSectorHeatmap {
+        total_bytes: total,
+        bins,
+    }
+}
+
+/// Internal range table backed by a coalesced `BTreeMap<start_offset, (length, status)>`.
+struct DdrescueRangeTable {
+    total_bytes: u64,
+    ranges: BTreeMap<u64, (u64, DdrescueRangeStatus)>,
+    rescued: u64,
+    non_tried: u64,
+    non_trimmed: u64,
+    non_scraped: u64,
+    bad: u64,
+}
+
+impl DdrescueRangeTable {
+    fn from_mapfile(map: &DdrescueMapfile) -> Self {
+        let mut table = Self {
+            total_bytes: map.total_bytes,
+            ranges: BTreeMap::new(),
+            rescued: 0,
+            non_tried: 0,
+            non_trimmed: 0,
+            non_scraped: 0,
+            bad: 0,
+        };
+        let mut cursor = 0u64;
+        for r in &map.ranges {
+            if r.offset > cursor {
+                table.insert_coalesced(cursor, r.offset - cursor, DdrescueRangeStatus::NonTried);
+            }
+            let r_end = r.offset.saturating_add(r.length).min(map.total_bytes);
+            if r_end > r.offset {
+                table.insert_coalesced(r.offset, r_end - r.offset, r.status);
+                cursor = r_end;
+            }
+        }
+        if cursor < map.total_bytes {
+            table.insert_coalesced(
+                cursor,
+                map.total_bytes - cursor,
+                DdrescueRangeStatus::NonTried,
+            );
+        }
+        table
+    }
+
+    fn adjust_counter(&mut self, status: DdrescueRangeStatus, delta: i128) {
+        let target = match status {
+            DdrescueRangeStatus::Finished => &mut self.rescued,
+            DdrescueRangeStatus::NonTried => &mut self.non_tried,
+            DdrescueRangeStatus::NonTrimmed => &mut self.non_trimmed,
+            DdrescueRangeStatus::NonScraped => &mut self.non_scraped,
+            DdrescueRangeStatus::BadSector => &mut self.bad,
+        };
+        if delta >= 0 {
+            *target = target.saturating_add(delta as u64);
+        } else {
+            *target = target.saturating_sub(delta.unsigned_abs() as u64);
+        }
+    }
+
+    fn insert_coalesced(&mut self, mut offset: u64, mut length: u64, status: DdrescueRangeStatus) {
+        if length == 0 {
+            return;
+        }
+        self.adjust_counter(status, i128::from(length));
+
+        if let Some((&prev_off, &(prev_len, prev_st))) = self.ranges.range(..offset).next_back()
+            && prev_st == status
+            && prev_off.saturating_add(prev_len) == offset
+        {
+            self.ranges.remove(&prev_off);
+            offset = prev_off;
+            length = length.saturating_add(prev_len);
+        }
+
+        let end = offset.saturating_add(length);
+        if let Some((&next_off, &(next_len, next_st))) = self.ranges.range(end..).next()
+            && next_st == status
+            && next_off == end
+        {
+            self.ranges.remove(&next_off);
+            length = length.saturating_add(next_len);
+        }
+
+        self.ranges.insert(offset, (length, status));
+    }
+
+    fn set_status(&mut self, offset: u64, length: u64, new_status: DdrescueRangeStatus) {
+        if length == 0 || offset >= self.total_bytes {
+            return;
+        }
+        let end = offset.saturating_add(length).min(self.total_bytes);
+        let actual_len = end - offset;
+
+        let mut affected: Vec<(u64, u64, DdrescueRangeStatus)> = Vec::new();
+        if let Some((&prev_off, &(prev_len, prev_st))) = self.ranges.range(..offset).next_back()
+            && prev_off.saturating_add(prev_len) > offset
+        {
+            affected.push((prev_off, prev_len, prev_st));
+        }
+        for (&s, &(l, st)) in self.ranges.range(offset..end) {
+            affected.push((s, l, st));
+        }
+
+        let mut prefix: Option<(u64, u64, DdrescueRangeStatus)> = None;
+        let mut suffix: Option<(u64, u64, DdrescueRangeStatus)> = None;
+
+        for (s, l, st) in affected {
+            self.ranges.remove(&s);
+            self.adjust_counter(st, -i128::from(l));
+            let s_end = s.saturating_add(l);
+            if s < offset {
+                prefix = Some((s, offset - s, st));
+            }
+            if s_end > end {
+                suffix = Some((end, s_end - end, st));
+            }
+        }
+
+        if let Some((p_off, p_len, p_st)) = prefix {
+            self.insert_coalesced(p_off, p_len, p_st);
+        }
+        if let Some((s_off, s_len, s_st)) = suffix {
+            self.insert_coalesced(s_off, s_len, s_st);
+        }
+        self.insert_coalesced(offset, actual_len, new_status);
+    }
+
+    fn collect_status(&self, status: DdrescueRangeStatus) -> Vec<(u64, u64)> {
+        self.ranges
+            .iter()
+            .filter_map(|(&off, &(len, st))| {
+                if st == status && len > 0 {
+                    Some((off, off.saturating_add(len)))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn to_vec(&self) -> Vec<DdrescueMapRange> {
+        self.ranges
+            .iter()
+            .map(|(&offset, &(length, status))| DdrescueMapRange {
+                offset,
+                length,
+                status,
+            })
+            .collect()
+    }
+
+    fn progress(&self, phase: DdrescuePhase, pass: u32, current_offset: u64) -> DdrescueProgress {
+        DdrescueProgress {
+            phase,
+            pass,
+            bytes_rescued: self.rescued,
+            bytes_non_tried: self.non_tried,
+            bytes_non_trimmed: self.non_trimmed,
+            bytes_non_scraped: self.non_scraped,
+            bytes_bad: self.bad,
+            total_bytes: self.total_bytes,
+            current_offset,
+        }
+    }
+}
+
+fn write_ddrescue_map_checkpoint(
+    mapfile_path: &Path,
+    template: &DdrescueMapfile,
+    table: &DdrescueRangeTable,
+    phase: DdrescuePhase,
+    pass: u32,
+    current_pos: u64,
+) -> Result<(), RecoveryError> {
+    let snapshot = DdrescueMapfile {
+        current_pos,
+        current_phase: phase,
+        current_pass: pass,
+        total_bytes: template.total_bytes,
+        sector_size: template.sector_size,
+        ranges: table.to_vec(),
+        comments: template.comments.clone(),
+    };
+    let text = format_gnu_mapfile(&snapshot);
+    write_state_file_atomic(mapfile_path, text.as_bytes())
+}
+
+fn zero_fill_image_range(
+    out_file: &mut File,
+    offset: u64,
+    len: usize,
+    zero_buf: &[u8],
+) -> Result<(), RecoveryError> {
+    out_file.seek(SeekFrom::Start(offset))?;
+    let mut rem = len;
+    while rem > 0 {
+        let step = rem.min(zero_buf.len());
+        out_file.write_all(&zero_buf[..step])?;
+        rem -= step;
+    }
+    Ok(())
+}
+
+/// Runs or resumes the 4-phase GNU `ddrescue` disk imager (`Copy -> Trim -> Scrape -> Retry`)
+/// from `source_path` to `image_path` + `mapfile_path`, enforcing the Different-Volume
+/// Destination Guard, [`validate_safe_restore_target`], and strictly read-only source open.
+pub fn create_ddrescue_image<F>(
+    source_path: &Path,
+    image_path: &Path,
+    mapfile_path: &Path,
+    options: &DdrescueOptions,
+    cancel: &CancellationToken,
+    on_progress: F,
+) -> Result<DdrescueSummary, RecoveryError>
+where
+    F: FnMut(DdrescueProgress),
+{
+    let dest_dir = image_path
+        .parent()
+        .ok_or_else(|| RecoveryError::UnsafeTargetPath {
+            path: image_path.to_path_buf(),
+            reason: "image path has no parent directory".to_string(),
+        })?;
+    let _ = validate_safe_restore_target(image_path, &[])?;
+    let _ = validate_safe_restore_target(mapfile_path, &[])?;
+
+    match check_destination(source_path, dest_dir) {
+        DestinationCheck::Separate => {}
+        DestinationCheck::SameDrive { reason } => {
+            return Err(RecoveryError::SameDriveDestination {
+                source_path: source_path.to_path_buf(),
+                dest: dest_dir.to_path_buf(),
+                reason,
+            });
+        }
+        DestinationCheck::Unknown { reason } => {
+            if !options.allow_unknown_destination {
+                return Err(RecoveryError::UnknownDestination {
+                    source_path: source_path.to_path_buf(),
+                    dest: dest_dir.to_path_buf(),
+                    reason,
+                });
+            }
+        }
+    }
+
+    let source = SourceFile::open(source_path)?;
+    let sector_size = source.sector_size();
+    create_ddrescue_image_from_reader(
+        &source,
+        sector_size,
+        source_path,
+        image_path,
+        mapfile_path,
+        options,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Runs or resumes the 4-phase GNU `ddrescue` disk imager (`Copy -> Trim -> Scrape -> Retry`)
+/// against any [`ReadAt`] source (assuming destination safety checks were already performed).
+#[allow(clippy::too_many_arguments)]
+pub fn create_ddrescue_image_from_reader<F>(
+    source: &dyn ReadAt,
+    sector_size: u32,
+    source_path: &Path,
+    image_path: &Path,
+    mapfile_path: &Path,
+    options: &DdrescueOptions,
+    cancel: &CancellationToken,
+    mut on_progress: F,
+) -> Result<DdrescueSummary, RecoveryError>
+where
+    F: FnMut(DdrescueProgress),
+{
+    let dest_dir = image_path
+        .parent()
+        .ok_or_else(|| RecoveryError::UnsafeTargetPath {
+            path: image_path.to_path_buf(),
+            reason: "image path has no parent directory".to_string(),
+        })?;
+    if let Some(map_parent) = mapfile_path.parent()
+        && !map_parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(map_parent)?;
+    }
+
+    let total_bytes = source.len()?;
+    let sec = u64::from(sector_size.clamp(512, MAX_SECTOR_SIZE));
+    let block_size = options.block_size.max(sec).min(MAX_IMAGE_BLOCK_SIZE);
+    let skip_size = options.skip_size.max(sec).min(MAX_IMAGE_BLOCK_SIZE);
+
+    let map_template = if mapfile_path.is_file() {
+        let raw = std::fs::read_to_string(mapfile_path)?;
+        parse_gnu_mapfile(&raw, total_bytes, sector_size)?
+    } else {
+        let ranges = if total_bytes == 0 {
+            Vec::new()
+        } else {
+            vec![DdrescueMapRange {
+                offset: 0,
+                length: total_bytes,
+                status: DdrescueRangeStatus::NonTried,
+            }]
+        };
+        DdrescueMapfile {
+            current_pos: 0,
+            current_phase: DdrescuePhase::Copy,
+            current_pass: 1,
+            total_bytes,
+            sector_size,
+            ranges,
+            comments: vec!["# Mapfile. Created by Broomie ddrescue engine.".to_string()],
+        }
+    };
+
+    std::fs::create_dir_all(dest_dir)?;
+    let mut out_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(image_path)?;
+    if out_file.metadata()?.len() < total_bytes {
+        out_file.set_len(total_bytes)?;
+    }
+
+    let mut table = DdrescueRangeTable::from_mapfile(&map_template);
+    let mut current_phase = map_template.current_phase;
+    let mut current_pass = map_template.current_pass.max(1);
+    let mut current_pos = map_template.current_pos.min(total_bytes);
+
+    let mut phases_completed = Vec::new();
+    let mut retries_performed = 0u32;
+    let mut cancelled = false;
+    let mut unexpected_eof = false;
+    let mut last_checkpoint = std::time::Instant::now();
+
+    let mut block_buf = vec![0u8; block_size as usize];
+    let mut sec_buf = vec![0u8; sec as usize];
+    let zero_buf = vec![0u8; sec as usize];
+
+    // Phase 1: Copy (pass 1 with exponential skip, pass 2 sequential sweep of skipped NonTried).
+    if current_phase == DdrescuePhase::Copy {
+        if current_pass <= 1 {
+            let mut cur_skip = skip_size;
+            let pass1_ranges = table.collect_status(DdrescueRangeStatus::NonTried);
+            for (r_start, r_end) in pass1_ranges {
+                let mut cursor = r_start.max(current_pos);
+                while cursor < r_end {
+                    if cancel.is_cancelled() {
+                        cancelled = true;
+                        current_pos = cursor;
+                        break;
+                    }
+                    let step = usize::try_from((r_end - cursor).min(block_size))
+                        .unwrap_or(block_buf.len());
+                    match source.read_exact_or_eof(cursor, &mut block_buf[..step]) {
+                        Ok(0) => {
+                            unexpected_eof = true;
+                            current_pos = cursor;
+                            break;
+                        }
+                        Ok(got) => {
+                            out_file.seek(SeekFrom::Start(cursor))?;
+                            out_file.write_all(&block_buf[..got])?;
+                            table.set_status(cursor, got as u64, DdrescueRangeStatus::Finished);
+                            cur_skip = skip_size;
+                            cursor = cursor.saturating_add(got as u64);
+                            current_pos = cursor;
+                            on_progress(table.progress(DdrescuePhase::Copy, 1, cursor));
+                            if got < step && cursor < r_end {
+                                unexpected_eof = true;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            table.set_status(cursor, step as u64, DdrescueRangeStatus::NonTrimmed);
+                            cursor = cursor.saturating_add(step as u64).saturating_add(cur_skip);
+                            cur_skip = cur_skip.saturating_mul(2).min(skip_size.saturating_mul(16));
+                            current_pos = cursor.min(total_bytes);
+                            on_progress(table.progress(DdrescuePhase::Copy, 1, current_pos));
+                        }
+                    }
+
+                    if last_checkpoint.elapsed() >= MAP_CHECKPOINT_INTERVAL {
+                        write_ddrescue_map_checkpoint(
+                            mapfile_path,
+                            &map_template,
+                            &table,
+                            DdrescuePhase::Copy,
+                            1,
+                            current_pos,
+                        )?;
+                        last_checkpoint = std::time::Instant::now();
+                    }
+                }
+                if cancelled || unexpected_eof {
+                    break;
+                }
+            }
+            if !cancelled && !unexpected_eof {
+                current_pass = 2;
+                current_pos = 0;
+            }
+        }
+
+        if !cancelled && !unexpected_eof {
+            let pass2_ranges = table.collect_status(DdrescueRangeStatus::NonTried);
+            for (r_start, r_end) in pass2_ranges {
+                let mut cursor = r_start.max(current_pos);
+                while cursor < r_end {
+                    if cancel.is_cancelled() {
+                        cancelled = true;
+                        current_pos = cursor;
+                        break;
+                    }
+                    let step = usize::try_from((r_end - cursor).min(block_size))
+                        .unwrap_or(block_buf.len());
+                    match source.read_exact_or_eof(cursor, &mut block_buf[..step]) {
+                        Ok(0) => {
+                            unexpected_eof = true;
+                            current_pos = cursor;
+                            break;
+                        }
+                        Ok(got) => {
+                            out_file.seek(SeekFrom::Start(cursor))?;
+                            out_file.write_all(&block_buf[..got])?;
+                            table.set_status(cursor, got as u64, DdrescueRangeStatus::Finished);
+                            cursor = cursor.saturating_add(got as u64);
+                            current_pos = cursor;
+                            on_progress(table.progress(DdrescuePhase::Copy, 2, cursor));
+                            if got < step && cursor < r_end {
+                                unexpected_eof = true;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            table.set_status(cursor, step as u64, DdrescueRangeStatus::NonTrimmed);
+                            cursor = cursor.saturating_add(step as u64);
+                            current_pos = cursor;
+                            on_progress(table.progress(DdrescuePhase::Copy, 2, cursor));
+                        }
+                    }
+
+                    if last_checkpoint.elapsed() >= MAP_CHECKPOINT_INTERVAL {
+                        write_ddrescue_map_checkpoint(
+                            mapfile_path,
+                            &map_template,
+                            &table,
+                            DdrescuePhase::Copy,
+                            2,
+                            current_pos,
+                        )?;
+                        last_checkpoint = std::time::Instant::now();
+                    }
+                }
+                if cancelled || unexpected_eof {
+                    break;
+                }
+            }
+        }
+
+        if !cancelled && !unexpected_eof {
+            phases_completed.push(DdrescuePhase::Copy);
+            current_phase = DdrescuePhase::Trim;
+            current_pass = 1;
+            current_pos = 0;
+        }
+    }
+
+    // Phase 2: Trim (sector-by-sector from front & back of each NonTrimmed region).
+    if !cancelled && !unexpected_eof && current_phase == DdrescuePhase::Trim {
+        let trim_ranges = table.collect_status(DdrescueRangeStatus::NonTrimmed);
+        for (r_start, r_end) in trim_ranges {
+            let mut front = r_start;
+            while front < r_end {
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                    current_pos = front;
+                    break;
+                }
+                let next_boundary = ((front / sec) + 1).saturating_mul(sec).min(r_end);
+                let step = usize::try_from(next_boundary - front).unwrap_or(sec_buf.len());
+                match source.read_exact_or_eof(front, &mut sec_buf[..step]) {
+                    Ok(got) if got == step => {
+                        out_file.seek(SeekFrom::Start(front))?;
+                        out_file.write_all(&sec_buf[..step])?;
+                        table.set_status(front, step as u64, DdrescueRangeStatus::Finished);
+                        front = front.saturating_add(step as u64);
+                        current_pos = front;
+                        on_progress(table.progress(DdrescuePhase::Trim, 1, front));
+                    }
+                    _ => {
+                        zero_fill_image_range(&mut out_file, front, step, &zero_buf)?;
+                        table.set_status(front, step as u64, DdrescueRangeStatus::BadSector);
+                        front = front.saturating_add(step as u64);
+                        current_pos = front;
+                        on_progress(table.progress(DdrescuePhase::Trim, 1, front));
+                        break;
+                    }
+                }
+            }
+            if cancelled {
+                break;
+            }
+
+            let mut back = r_end;
+            while back > front {
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                    current_pos = back;
+                    break;
+                }
+                let rem = back % sec;
+                let sector_start = if rem == 0 {
+                    back.saturating_sub(sec)
+                } else {
+                    back.saturating_sub(rem)
+                }
+                .max(front);
+                let step = usize::try_from(back - sector_start).unwrap_or(sec_buf.len());
+                match source.read_exact_or_eof(sector_start, &mut sec_buf[..step]) {
+                    Ok(got) if got == step => {
+                        out_file.seek(SeekFrom::Start(sector_start))?;
+                        out_file.write_all(&sec_buf[..step])?;
+                        table.set_status(sector_start, step as u64, DdrescueRangeStatus::Finished);
+                        back = sector_start;
+                        current_pos = back;
+                        on_progress(table.progress(DdrescuePhase::Trim, 1, back));
+                    }
+                    _ => {
+                        zero_fill_image_range(&mut out_file, sector_start, step, &zero_buf)?;
+                        table.set_status(sector_start, step as u64, DdrescueRangeStatus::BadSector);
+                        back = sector_start;
+                        current_pos = back;
+                        on_progress(table.progress(DdrescuePhase::Trim, 1, back));
+                        break;
+                    }
+                }
+            }
+            if cancelled {
+                break;
+            }
+
+            if front < back {
+                table.set_status(front, back - front, DdrescueRangeStatus::NonScraped);
+            }
+
+            if last_checkpoint.elapsed() >= MAP_CHECKPOINT_INTERVAL {
+                write_ddrescue_map_checkpoint(
+                    mapfile_path,
+                    &map_template,
+                    &table,
+                    DdrescuePhase::Trim,
+                    1,
+                    current_pos,
+                )?;
+                last_checkpoint = std::time::Instant::now();
+            }
+        }
+
+        if !cancelled {
+            phases_completed.push(DdrescuePhase::Trim);
+            current_phase = DdrescuePhase::Scrape;
+            current_pass = 1;
+            current_pos = 0;
+        }
+    }
+
+    // Phase 3: Scrape (sector-by-sector read of every NonScraped region).
+    if !cancelled && !unexpected_eof && current_phase == DdrescuePhase::Scrape {
+        let scrape_ranges = table.collect_status(DdrescueRangeStatus::NonScraped);
+        for (r_start, r_end) in scrape_ranges {
+            let mut cur = r_start;
+            while cur < r_end {
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                    current_pos = cur;
+                    break;
+                }
+                let next_boundary = ((cur / sec) + 1).saturating_mul(sec).min(r_end);
+                let step = usize::try_from(next_boundary - cur).unwrap_or(sec_buf.len());
+                match source.read_exact_or_eof(cur, &mut sec_buf[..step]) {
+                    Ok(got) if got == step => {
+                        out_file.seek(SeekFrom::Start(cur))?;
+                        out_file.write_all(&sec_buf[..step])?;
+                        table.set_status(cur, step as u64, DdrescueRangeStatus::Finished);
+                    }
+                    _ => {
+                        zero_fill_image_range(&mut out_file, cur, step, &zero_buf)?;
+                        table.set_status(cur, step as u64, DdrescueRangeStatus::BadSector);
+                    }
+                }
+                cur = cur.saturating_add(step as u64);
+                current_pos = cur;
+                on_progress(table.progress(DdrescuePhase::Scrape, 1, cur));
+
+                if last_checkpoint.elapsed() >= MAP_CHECKPOINT_INTERVAL {
+                    write_ddrescue_map_checkpoint(
+                        mapfile_path,
+                        &map_template,
+                        &table,
+                        DdrescuePhase::Scrape,
+                        1,
+                        current_pos,
+                    )?;
+                    last_checkpoint = std::time::Instant::now();
+                }
+            }
+            if cancelled {
+                break;
+            }
+        }
+
+        if !cancelled {
+            phases_completed.push(DdrescuePhase::Scrape);
+            current_phase = DdrescuePhase::Retry;
+            current_pass = 1;
+            current_pos = 0;
+        }
+    }
+
+    // Phase 4: Retry (up to `options.max_retries` passes over BadSector sectors).
+    if !cancelled && !unexpected_eof && current_phase == DdrescuePhase::Retry {
+        let start_pass = current_pass.max(1);
+        for pass in start_pass..=options.max_retries {
+            let bad_ranges = table.collect_status(DdrescueRangeStatus::BadSector);
+            if bad_ranges.is_empty() {
+                break;
+            }
+            current_pass = pass;
+            retries_performed = retries_performed.saturating_add(1);
+
+            for (r_start, r_end) in bad_ranges {
+                let mut cur = r_start.max(current_pos);
+                while cur < r_end {
+                    if cancel.is_cancelled() {
+                        cancelled = true;
+                        current_pos = cur;
+                        break;
+                    }
+                    let next_boundary = ((cur / sec) + 1).saturating_mul(sec).min(r_end);
+                    let step = usize::try_from(next_boundary - cur).unwrap_or(sec_buf.len());
+                    if let Ok(got) = source.read_exact_or_eof(cur, &mut sec_buf[..step])
+                        && got == step
+                    {
+                        out_file.seek(SeekFrom::Start(cur))?;
+                        out_file.write_all(&sec_buf[..step])?;
+                        table.set_status(cur, step as u64, DdrescueRangeStatus::Finished);
+                    }
+                    cur = cur.saturating_add(step as u64);
+                    current_pos = cur;
+                    on_progress(table.progress(DdrescuePhase::Retry, pass, cur));
+
+                    if last_checkpoint.elapsed() >= MAP_CHECKPOINT_INTERVAL {
+                        write_ddrescue_map_checkpoint(
+                            mapfile_path,
+                            &map_template,
+                            &table,
+                            DdrescuePhase::Retry,
+                            pass,
+                            current_pos,
+                        )?;
+                        last_checkpoint = std::time::Instant::now();
+                    }
+                }
+                if cancelled {
+                    break;
+                }
+            }
+            if cancelled {
+                break;
+            }
+            current_pos = 0;
+        }
+
+        if !cancelled {
+            phases_completed.push(DdrescuePhase::Retry);
+            current_phase = DdrescuePhase::Finished;
+            current_pass = 1;
+            current_pos = total_bytes;
+            phases_completed.push(DdrescuePhase::Finished);
+        }
+    } else if !cancelled && !unexpected_eof && current_phase == DdrescuePhase::Finished {
+        phases_completed.push(DdrescuePhase::Finished);
+    }
+
+    out_file.flush()?;
+    out_file.sync_all()?;
+
+    let final_map = DdrescueMapfile {
+        current_pos,
+        current_phase,
+        current_pass,
+        total_bytes,
+        sector_size,
+        ranges: table.to_vec(),
+        comments: map_template.comments,
+    };
+    let formatted_map = format_gnu_mapfile(&final_map);
+    write_state_file_atomic(mapfile_path, formatted_map.as_bytes())?;
+
+    let bad_ranges: Vec<Extent> = final_map
+        .ranges
+        .iter()
+        .filter(|r| r.status == DdrescueRangeStatus::BadSector)
+        .map(|r| Extent {
+            offset: r.offset,
+            length: r.length,
+        })
+        .collect();
+    let completed = !cancelled
+        && !unexpected_eof
+        && current_phase == DdrescuePhase::Finished
+        && table.non_tried == 0
+        && table.non_trimmed == 0
+        && table.non_scraped == 0;
+
+    let heatmap = build_bad_sector_heatmap(&final_map, 64);
+
+    Ok(DdrescueSummary {
+        source_path: source_path.to_path_buf(),
+        image_path: image_path.to_path_buf(),
+        mapfile_path: mapfile_path.to_path_buf(),
+        total_bytes,
+        bytes_rescued: table.rescued,
+        bytes_bad: table.bad,
+        bytes_non_trimmed: table.non_trimmed,
+        bytes_non_scraped: table.non_scraped,
+        bytes_non_tried: table.non_tried,
+        phases_completed,
+        retries_performed,
+        bad_ranges,
+        heatmap,
+        completed,
+        cancelled,
+    })
+}

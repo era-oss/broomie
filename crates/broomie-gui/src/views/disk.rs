@@ -4,7 +4,7 @@
 //! 3. Duplicates & Hygiene: Exact BLAKE3 vs Perceptual Media (Hamming distance 0..=16, Video switch, cache stats, `[Keep]` guard)
 //!    + Empty Dirs & Broken Symlinks + Broken Files & Bad Extensions inspector & caution clean.
 
-use broomie_core::analyzer::DedupeAction;
+use broomie_core::analyzer::{DedupeAction, DiskColorMode};
 use broomie_i18n::tr;
 use rune::{Cx, El, Tx, col, row, spacer, text};
 use rune_kit::{
@@ -178,6 +178,54 @@ fn render_space_lens<S: GuiHost>(
     }
     out = out.child(crumbs);
 
+    let color_mode_bar = row()
+        .key("disk-color-mode-bar")
+        .gap(6.0)
+        .center_y()
+        .child(
+            Button::new(tr(lang, "space_lens.color_by_type"))
+                .variant(if state.disk_color_mode == DiskColorMode::ByType {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetDiskColorMode(DiskColorMode::ByType));
+                })
+                .build(k)
+                .key("disk-color-mode-type"),
+        )
+        .child(
+            Button::new(tr(lang, "space_lens.color_by_age"))
+                .variant(if state.disk_color_mode == DiskColorMode::ByAge {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetDiskColorMode(DiskColorMode::ByAge));
+                })
+                .build(k)
+                .key("disk-color-mode-age"),
+        )
+        .child(
+            Button::new(tr(lang, "space_lens.color_by_size"))
+                .variant(if state.disk_color_mode == DiskColorMode::BySize {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetDiskColorMode(DiskColorMode::BySize));
+                })
+                .build(k)
+                .key("disk-color-mode-size"),
+        );
+
+    let active_node = state.active_disk_node();
     let rects = state.disk_treemap_rects(treemap_w, 220.0, 14);
     if !rects.is_empty() {
         let mut treemap_body =
@@ -191,6 +239,8 @@ fn render_space_lens<S: GuiHost>(
                     treemap_w,
                     220.0,
                     state.treemap_hovered_path.as_ref(),
+                    state.disk_color_mode,
+                    active_node,
                     dispatch,
                 ));
         if let Some(hovered) = &state.treemap_hovered_path {
@@ -201,6 +251,37 @@ fn render_space_lens<S: GuiHost>(
                     .truncate(),
             );
         }
+        let mut treemap_actions = vec![color_mode_bar];
+        if let Some(stage_target) = state
+            .treemap_hovered_path
+            .as_ref()
+            .and_then(|hp| {
+                rects
+                    .iter()
+                    .find(|r| &r.path == hp)
+                    .map(|r| (r.path.clone(), r.size_bytes, r.is_dir))
+            })
+            .or_else(|| active_node.map(|n| (n.path.clone(), n.size_bytes, n.is_dir)))
+        {
+            treemap_actions.push(
+                Button::new(tr(lang, "space_lens.basket_add"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::AddToCollectorBasket {
+                                path: stage_target.0.clone(),
+                                size_bytes: stage_target.1,
+                                is_dir: stage_target.2,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key("disk-treemap-stage-basket-btn"),
+            );
+        }
         out = out.child(section_card(
             theme,
             "disk-treemap-card",
@@ -208,16 +289,19 @@ fn render_space_lens<S: GuiHost>(
             Some(tr(lang, "gui.disk.treemap_hint").to_string()),
             None,
             None,
-            vec![],
+            treemap_actions,
             treemap_body,
         ));
     }
 
-    if let Some(active) = state.active_disk_node() {
+    if let Some(active) = active_node {
         let parent_bytes = active.size_bytes.max(1);
         let mut dirs = col().key("disk-tree-dirs").w_full().gap(6.0);
         for (idx, child) in active.children.iter().take(24).enumerate() {
             let p = child.path.clone();
+            let p_basket = child.path.clone();
+            let child_bytes = child.size_bytes;
+            let child_is_dir = child.is_dir;
             let pct = (child.size_bytes as f32 / parent_bytes as f32).clamp(0.0, 1.0);
             dirs = dirs.child(
                 row()
@@ -265,6 +349,24 @@ fn render_space_lens<S: GuiHost>(
                                     ),
                             )
                             .child(Progress::new(Some(pct)).build(k)),
+                    )
+                    .child(
+                        Button::new(tr(lang, "space_lens.basket_add"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::AddToCollectorBasket {
+                                        path: p_basket.clone(),
+                                        size_bytes: child_bytes,
+                                        is_dir: child_is_dir,
+                                    },
+                                );
+                            })
+                            .build(k)
+                            .key(format!("disk-stage-basket-{idx}")),
                     ),
             );
         }
@@ -366,10 +468,213 @@ fn render_space_lens<S: GuiHost>(
     }
 
     out = out
+        .child(render_volume_breakdown_card(state, theme, dispatch))
+        .child(render_collector_basket_card(state, theme, dispatch))
         .child(render_disk_snapshots_panel(state, theme, dispatch))
         .child(render_cloud_storage_card(state, theme, dispatch));
 
     out
+}
+
+fn render_volume_breakdown_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.config.lang;
+    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::InspectVolumeSpaceBreakdown);
+        })
+        .build(k)
+        .key("disk-breakdown-refresh-btn");
+
+    let mut body = col().w_full().gap(8.0);
+    if let Some(bd) = &state.volume_space_breakdown {
+        body = body
+            .child(kv_row(
+                theme,
+                "Mount / Filesystem",
+                format!(
+                    "{} ({}) • Used {} / {} ({} avail)",
+                    bd.mount_point.display(),
+                    bd.filesystem,
+                    format_bytes(bd.used_bytes),
+                    format_bytes(bd.total_bytes),
+                    format_bytes(bd.available_bytes)
+                ),
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "space_lens.scanned"),
+                format_bytes(bd.scanned_bytes),
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "space_lens.purgeable"),
+                format_bytes(bd.purgeable_bytes),
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "space_lens.apfs_snapshots"),
+                format!(
+                    "{} ({} snapshot(s))",
+                    format_bytes(bd.apfs_local_snapshots_bytes),
+                    bd.apfs_snapshots.len()
+                ),
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "space_lens.other_volumes"),
+                format_bytes(bd.container_other_volumes_bytes),
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "space_lens.unreadable_hidden"),
+                format_bytes(bd.unreadable_or_hidden_bytes),
+                true,
+            ));
+        for snap in &bd.apfs_snapshots {
+            let est = snap
+                .estimated_bytes
+                .map(format_bytes)
+                .unwrap_or_else(|| "—".to_string());
+            body = body.child(
+                text(format!("APFS Snapshot: {} ({est})", snap.name))
+                    .font(k.ty.mono)
+                    .color(k.c.text_muted),
+            );
+        }
+        for note in &bd.notes {
+            body = body.child(text(note).font(k.ty.small).color(k.c.text_muted).wrap());
+        }
+    } else {
+        body = body.child(empty_state(
+            theme,
+            "disk-breakdown-empty",
+            tr(lang, "space_lens.breakdown_title"),
+            "Inspect volume space breakdown to reconcile scanned files, purgeable space, and APFS snapshots.",
+        ));
+    }
+
+    section_card(
+        theme,
+        "disk-volume-breakdown-card",
+        tr(lang, "space_lens.breakdown_title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        vec![refresh_btn],
+        body,
+    )
+}
+
+fn render_collector_basket_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.config.lang;
+    let count = state.collector_basket.len();
+    let total = state.collector_basket.total_bytes();
+
+    let clear_btn = Button::new(tr(lang, "space_lens.basket_clear"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .disabled(state.collector_basket.is_empty())
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ClearCollectorBasket);
+        })
+        .build(k)
+        .key("disk-basket-clear-btn");
+
+    let execute_btn = Button::new(tr(lang, "space_lens.basket_execute"))
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .disabled(state.collector_basket.is_empty())
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RequestCleanCollectorBasket);
+        })
+        .build(k)
+        .key("disk-basket-execute-btn");
+
+    let mut body = col().w_full().gap(6.0);
+    if state.collector_basket.is_empty() {
+        body = body.child(empty_state(
+            theme,
+            "disk-basket-empty",
+            tr(lang, "space_lens.basket_title"),
+            tr(lang, "space_lens.basket_empty"),
+        ));
+    } else {
+        for (idx, item) in state.collector_basket.items().iter().enumerate() {
+            let rm_path = item.path.clone();
+            body = body.child(
+                row()
+                    .key(format!("disk-basket-item-{idx}"))
+                    .role("group")
+                    .label(format!(
+                        "{} ({})",
+                        item.path.display(),
+                        format_bytes(item.size_bytes)
+                    ))
+                    .w_full()
+                    .padding(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_muted)
+                    .child(neutral_badge(theme, format!("{:?}", item.category)))
+                    .child(
+                        text(item.path.display().to_string())
+                            .font(k.ty.mono)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    .child(
+                        text(format_bytes(item.size_bytes))
+                            .font(k.ty.mono)
+                            .color(k.c.text_accent),
+                    )
+                    .child(
+                        Button::new(tr(lang, "settings.remove_item"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::RemoveFromCollectorBasket(rm_path.clone()),
+                                );
+                            })
+                            .build(k)
+                            .key(format!("disk-basket-remove-{idx}")),
+                    ),
+            );
+        }
+    }
+
+    section_card(
+        theme,
+        "disk-collector-basket-card",
+        tr(lang, "space_lens.basket_title"),
+        Some(format!("{count} item(s) • {}", format_bytes(total))),
+        Some(k.c.warning.fg),
+        None,
+        vec![clear_btn, execute_btn],
+        body,
+    )
 }
 
 fn render_disk_snapshots_panel<S: GuiHost>(

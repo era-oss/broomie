@@ -17,6 +17,7 @@ pub mod drives;
 pub mod fs_meta;
 pub mod io_engine;
 pub mod model;
+pub mod partitions;
 pub mod preview;
 pub mod safety;
 pub mod snapshots;
@@ -24,6 +25,7 @@ pub mod trash_undo;
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
@@ -33,9 +35,12 @@ pub use drives::{
     list_drives, open_source_readonly, probe_source_smart_status, read_sector_hex,
 };
 pub use io_engine::{
-    MemorySource, ReadAt, ResilientReader, SourceFile, SourceReader, create_disk_image,
+    MemorySource, ReadAt, ResilientReader, SliceReadAt, SourceFile, SourceReader,
+    build_bad_sector_heatmap, create_ddrescue_image, create_ddrescue_image_from_reader,
+    create_disk_image, format_gnu_mapfile, parse_gnu_mapfile,
 };
 pub use model::*;
+pub use partitions::{search_lost_partitions, search_lost_partitions_from_reader};
 pub use preview::preview_candidate;
 pub use safety::{
     lexical_normalize, portable_name, validate_safe_restore_target, write_atomic_noclobber,
@@ -261,5 +266,60 @@ pub fn export_candidates_from_path(
         allow_unknown_destination,
         dry_run,
         forbidden_prefixes,
+    )
+}
+
+/// Virtually mounts `[partition_offset, partition_offset + partition_length)` from `source_path`
+/// using a strictly read-only [`SliceReadAt`] window and runs a Tier 3 + Tier 4 recovery scan
+/// bounded exclusively inside that partition.
+pub fn scan_partition_slice<P, C>(
+    source_path: &Path,
+    partition_offset: u64,
+    partition_length: u64,
+    config: &RecoveryScanConfig,
+    cancel: &CancellationToken,
+    on_progress: P,
+    on_candidate: C,
+) -> Result<RecoveryScanSummary, RecoveryError>
+where
+    P: FnMut(RecoveryScanProgress),
+    C: FnMut(&RecoveryCandidate),
+{
+    let source = SourceFile::open(source_path)?;
+    let sector_size = source.sector_size();
+    let slice = SliceReadAt::new(Arc::new(source), partition_offset, partition_length)?;
+
+    let mut head = [0u8; 8192];
+    let n = slice.read_exact_or_eof(0, &mut head)?;
+    match detect_encryption_from_header(&head[..n]) {
+        EncryptionStatus::Luks { version } => {
+            return Err(RecoveryError::EncryptedVolume {
+                provider: format!("LUKS{version}"),
+                hint: "Unlock the LUKS partition first and scan the unlocked /dev/mapper/<name> device.".to_string(),
+            });
+        }
+        EncryptionStatus::BitLocker => {
+            return Err(RecoveryError::EncryptedVolume {
+                provider: "BitLocker".to_string(),
+                hint: "Unlock the BitLocker partition first and scan the decrypted volume."
+                    .to_string(),
+            });
+        }
+        EncryptionStatus::FileVault => {
+            return Err(RecoveryError::EncryptedVolume {
+                provider: "FileVault".to_string(),
+                hint: "Unlock the APFS FileVault volume before scanning.".to_string(),
+            });
+        }
+        EncryptionStatus::Unencrypted | EncryptionStatus::DmCrypt | EncryptionStatus::Unknown => {}
+    }
+
+    scan_source_reader(
+        &slice,
+        sector_size,
+        config,
+        cancel,
+        on_progress,
+        on_candidate,
     )
 }

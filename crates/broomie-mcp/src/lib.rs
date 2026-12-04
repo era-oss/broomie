@@ -1,13 +1,16 @@
 //! Safe read-only stdio MCP server for `broomie`.
 //!
-//! Exposes 22 strictly read-only inspection and planning tools (`broomie_system_health`,
+//! Exposes 29 strictly read-only inspection and planning tools (`broomie_system_health`,
 //! `broomie_scan_junk`, `broomie_list_agents`, `broomie_junk_report`, `find_large_files`,
 //! `scan_optimizations`, `broomie_smart_care`, `scan_media_duplicates`, `scan_broken_files`,
 //! `broomie_list_trash`, `broomie_list_snapshots`, `broomie_cloud_storage_summary`,
 //! `broomie_diff_disk_snapshots`, `broomie_list_browser_extensions`, `broomie_list_ai_models`,
 //! `broomie_scan_agent_storage`, `broomie_list_git_worktrees`, `broomie_dev_infra_summary`,
-//! `broomie_audit_persistence`, `broomie_audit_secret_hygiene`, `broomie_audit_permissions`, and
-//! `broomie_plan_cleanup`) over newline-delimited JSON-RPC 2.0.
+//! `broomie_audit_persistence`, `broomie_audit_secret_hygiene`, `broomie_audit_permissions`,
+//! `broomie_plan_cleanup`, `broomie_volume_space_breakdown`, `broomie_plan_universal_upgrade`,
+//! `broomie_export_machine_bundle`, `broomie_search_lost_partitions`,
+//! `broomie_sample_process_bandwidth`, `broomie_sample_deep_sensors`, and
+//! `broomie_profile_boot_time`) over newline-delimited JSON-RPC 2.0.
 
 pub mod error;
 pub mod protocol;
@@ -25,9 +28,11 @@ pub use server::{
 pub use tools::{
     TOOL_AUDIT_PERMISSIONS, TOOL_AUDIT_PERSISTENCE, TOOL_AUDIT_SECRET_HYGIENE,
     TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DEV_INFRA_SUMMARY, TOOL_DIFF_DISK_SNAPSHOTS,
-    TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS,
-    TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES, TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH,
-    TOOL_PLAN_CLEANUP, TOOL_SCAN_AGENT_STORAGE, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK,
-    TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH,
-    list_tools,
+    TOOL_EXPORT_MACHINE_BUNDLE, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT, TOOL_LIST_AGENTS,
+    TOOL_LIST_AI_MODELS, TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES,
+    TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_PLAN_CLEANUP, TOOL_PLAN_UNIVERSAL_UPGRADE,
+    TOOL_PROFILE_BOOT_TIME, TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH,
+    TOOL_SCAN_AGENT_STORAGE, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES,
+    TOOL_SCAN_OPTIMIZATIONS, TOOL_SEARCH_LOST_PARTITIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH,
+    TOOL_VOLUME_SPACE_BREAKDOWN, list_tools,
 };

@@ -715,7 +715,17 @@ pub fn list_macos_trash_in_dir(trash_dir: &Path) -> Result<Vec<TrashItem>, Recov
     };
 
     let mut items = Vec::new();
-    for entry in fs::read_dir(trash_dir)? {
+    let dir_entries = fs::read_dir(trash_dir).map_err(|err| {
+        if err.kind() == ErrorKind::PermissionDenied {
+            RecoveryError::PermissionDenied {
+                path: trash_dir.to_path_buf(),
+                hint: "macOS requires Full Disk Access to read ~/.Trash (clicking 'Allow' on standard folder prompts only grants Documents/Downloads/Desktop). Enable Broomie in System Settings -> Privacy & Security -> Full Disk Access, then quit and reopen Broomie.".to_string(),
+            }
+        } else {
+            RecoveryError::Io(err)
+        }
+    })?;
+    for entry in dir_entries {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue,
@@ -773,23 +783,29 @@ pub fn list_macos_trash_in_dir(trash_dir: &Path) -> Result<Vec<TrashItem>, Recov
 
 #[cfg(target_os = "macos")]
 fn list_macos_trash() -> Result<Vec<TrashItem>, RecoveryError> {
-    let mut dirs = Vec::new();
+    let mut items = Vec::new();
     if let Some(base) = directories::BaseDirs::new() {
-        dirs.push(base.home_dir().join(".Trash"));
+        let home_trash = base.home_dir().join(".Trash");
+        if home_trash.is_dir() {
+            items.extend(list_macos_trash_in_dir(&home_trash)?);
+        }
     }
     let uid = nix::unistd::Uid::current().as_raw();
     if let Ok(vols) = fs::read_dir("/Volumes") {
         for v in vols.flatten() {
             let t = v.path().join(".Trashes").join(uid.to_string());
             if t.is_dir() {
-                dirs.push(t);
+                match list_macos_trash_in_dir(&t) {
+                    Ok(mut vol_items) => items.append(&mut vol_items),
+                    Err(RecoveryError::PermissionDenied { path, .. }) => {
+                        tracing::debug!(
+                            path = %path.display(),
+                            "skipping macOS volume trash directory without permission"
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
             }
-        }
-    }
-    let mut items = Vec::new();
-    for dir in dirs {
-        if dir.is_dir() {
-            items.extend(list_macos_trash_in_dir(&dir)?);
         }
     }
     items.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then(a.name.cmp(&b.name)));

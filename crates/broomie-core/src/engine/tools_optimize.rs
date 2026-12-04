@@ -2,13 +2,15 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use broomie_analyzer::{
-    AppRemnant, AppSource, BrowserExtensionInfo, ConfigReference, InstalledApp, OrphanedAppEntry,
-    OutdatedReport, StartupEntry, audit_persistence, audit_privacy_permissions,
-    audit_secret_hygiene, build_windows_reg_backup_command, collect_outdated_packages,
+    AppRemnant, AppSource, BrowserExtensionInfo, ConfigReference, InstalledApp, MachineBundle,
+    OrphanedAppEntry, OutdatedReport, StartupEntry, UpgradePlan, UpgradePolicy, audit_persistence,
+    audit_privacy_permissions, audit_secret_hygiene, build_windows_reg_backup_command,
+    collect_outdated_packages, diff_machine_bundles, export_machine_bundle,
     find_app_factory_reset_remnants, find_app_remnants, find_forced_uninstall_remnants,
     find_orphaned_app_data, infer_windows_silent_uninstall_plan, is_personal_user_data_remnant,
     list_browser_extensions, list_installed_apps, list_startup_entries,
-    official_uninstaller_warning, scan_config_references, set_startup_enabled,
+    official_uninstaller_warning, plan_universal_upgrades, scan_config_references,
+    set_startup_enabled,
 };
 use broomie_cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_platform::{
@@ -24,7 +26,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::autostart::{AutoStartMode, autostart_status, set_autostart};
-use crate::config::DeletionMode;
+use crate::config::{BroomieConfig, DeletionMode};
 use crate::error::{BroomieError, SafetyError};
 use crate::events::{CleanItemOutcome, CleanSummary, CoreEvent, VirusTotalHashVerdict};
 use crate::optimizer::{
@@ -46,6 +48,7 @@ use crate::update::{
     UpdateApplyResult, UpdatePackage, apply_github_release_update_for_package,
     check_github_release_cached, check_github_release_for_package,
 };
+use crate::upgrade::execute_universal_upgrade_plan;
 
 use super::RealCoreBackend;
 
@@ -1261,6 +1264,206 @@ impl RealCoreBackend {
         Self::emit(&events, CoreEvent::VolumeSanitizationReady(profile)).await;
         Ok(())
     }
+
+    pub(super) async fn cmd_plan_universal_upgrade(
+        &self,
+        policy_override: Option<UpgradePolicy>,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let cfg = self.read_config();
+        let policy = merge_upgrade_policy(&cfg, policy_override);
+        let profile = self.profile.clone();
+        let cancel_bg = cancel.clone();
+        let plan = tokio::task::spawn_blocking(move || {
+            plan_universal_upgrades(&profile, &policy, &cancel_bg)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("plan universal upgrade join error: {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(
+            &events,
+            CoreEvent::UniversalUpgradePlanReady(Box::new(plan)),
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_apply_universal_upgrade(
+        &self,
+        plan: UpgradePlan,
+        dry_run: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only && !dry_run {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let storage = self.storage_arc();
+        let cancel_bg = cancel.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            execute_universal_upgrade_plan(&plan, dry_run, storage.as_deref(), &cancel_bg)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("apply universal upgrade join error: {e}")))?;
+        Self::emit(
+            &events,
+            CoreEvent::UniversalUpgradeApplied(Box::new(result)),
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_export_machine_bundle(
+        &self,
+        out_path: Option<PathBuf>,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only && out_path.is_some() {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let profile = self.profile.clone();
+        let app_dirs = machine_bundle_app_dirs(&self.profile, &self.paths);
+        let guard = self.guard.clone();
+        let cancel_bg = cancel.clone();
+        let saved_path_ret = out_path.clone();
+
+        let bundle = tokio::task::spawn_blocking(move || -> Result<MachineBundle, BroomieError> {
+            if let Some(ref out_bg) = out_path {
+                guard.validate_recovery_target(out_bg)?;
+                if let Ok(meta) = std::fs::symlink_metadata(out_bg)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(BroomieError::SafetyViolation(SafetyError::SymlinkEscape {
+                        path: out_bg.clone(),
+                        target: std::fs::read_link(out_bg).unwrap_or_else(|_| out_bg.clone()),
+                        allowed_root: out_bg.parent().unwrap_or(out_bg).to_path_buf(),
+                    }));
+                }
+            }
+            let bundle = export_machine_bundle(&profile, &app_dirs, &cancel_bg);
+            if cancel_bg.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
+            if let Some(ref out_bg) = out_path {
+                use std::io::Write;
+                let parent = out_bg
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                std::fs::create_dir_all(parent)?;
+                let json = serde_json::to_vec_pretty(&bundle).map_err(|e| {
+                    BroomieError::Other(format!("failed to serialize machine bundle: {e}"))
+                })?;
+                let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+                tmp.write_all(&json)?;
+                tmp.as_file().sync_all()?;
+                tmp.persist(out_bg).map_err(|e| e.error)?;
+            }
+            Ok(bundle)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("export machine bundle join error: {e}")))??;
+
+        Self::emit(
+            &events,
+            CoreEvent::MachineBundleReady {
+                bundle: Box::new(bundle),
+                saved_path: saved_path_ret,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_diff_machine_bundles(
+        &self,
+        baseline_path: PathBuf,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let profile = self.profile.clone();
+        let app_dirs = machine_bundle_app_dirs(&self.profile, &self.paths);
+        let cancel_bg = cancel.clone();
+
+        let diff = tokio::task::spawn_blocking(move || -> Result<_, BroomieError> {
+            let raw = std::fs::read_to_string(&baseline_path)?;
+            let baseline: MachineBundle = serde_json::from_str(&raw).map_err(|e| {
+                BroomieError::Other(format!(
+                    "failed to parse baseline machine bundle {}: {e}",
+                    baseline_path.display()
+                ))
+            })?;
+            let current = export_machine_bundle(&profile, &app_dirs, &cancel_bg);
+            if cancel_bg.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
+            Ok(diff_machine_bundles(&baseline, &current))
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("diff machine bundles join error: {e}")))??;
+
+        Self::emit(&events, CoreEvent::MachineBundleDiffReady(Box::new(diff))).await;
+        Ok(())
+    }
+}
+
+pub(crate) fn merge_upgrade_policy(
+    cfg: &BroomieConfig,
+    override_policy: Option<UpgradePolicy>,
+) -> UpgradePolicy {
+    let mut base = UpgradePolicy {
+        pinned_packages: cfg.pinned_packages.clone(),
+        min_release_age_days: cfg.min_release_age_days,
+        pre_upgrade_snapshot: cfg.pre_upgrade_snapshot,
+        included_managers: Vec::new(),
+        excluded_managers: Vec::new(),
+    };
+    let Some(ov) = override_policy else {
+        return base;
+    };
+    for pkg in ov.pinned_packages {
+        if !base
+            .pinned_packages
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&pkg))
+        {
+            base.pinned_packages.push(pkg);
+        }
+    }
+    if ov.min_release_age_days > 0 {
+        base.min_release_age_days = ov.min_release_age_days;
+    }
+    base.pre_upgrade_snapshot = base.pre_upgrade_snapshot || ov.pre_upgrade_snapshot;
+    base.included_managers = ov.included_managers;
+    base.excluded_managers = ov.excluded_managers;
+    base
+}
+
+fn machine_bundle_app_dirs(profile: &PlatformProfile, paths: &StandardPaths) -> Vec<PathBuf> {
+    if matches!(profile.os, OsKind::MacOs { .. }) {
+        vec![
+            PathBuf::from("/Applications"),
+            paths.home.join("Applications"),
+        ]
+    } else {
+        Vec::new()
+    }
 }
 
 pub(crate) fn validate_virustotal_opt_in(api_key: Option<&str>) -> Result<String, BroomieError> {
@@ -2175,6 +2378,7 @@ mod tests {
             version: Some("1.0".to_string()),
             install_path: Some(PathBuf::from(r"C:\Program Files\Example")),
             estimated_size_bytes: Some(1024),
+            installed_at: None,
             source: AppSource::WindowsUninstall,
         };
         let msi_item = build_windows_uninstall_item(&msi_app, &profile, &paths);
@@ -2190,6 +2394,7 @@ mod tests {
             version: Some("11.2401.0.0".to_string()),
             install_path: None,
             estimated_size_bytes: None,
+            installed_at: None,
             source: AppSource::WindowsUninstall,
         };
         let uwp_item = build_windows_uninstall_item(&uwp_app, &profile, &paths);
@@ -2205,6 +2410,7 @@ mod tests {
             version: None,
             install_path: None,
             estimated_size_bytes: None,
+            installed_at: None,
             source: AppSource::WindowsUninstall,
         };
         let fallback_item = build_windows_uninstall_item(&generic_app, &profile, &paths);

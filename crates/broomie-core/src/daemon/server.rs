@@ -17,7 +17,9 @@ use crate::daemon::protocol::{
     BackgroundJobInfo, BackgroundJobState, ClientFrame, DAEMON_PROTOCOL_VERSION, DaemonStatusInfo,
     ServerFrame, read_frame, write_frame,
 };
-use crate::daemon::transport::{DaemonEndpoint, DaemonListener, DaemonStream};
+use crate::daemon::transport::{
+    DaemonEndpoint, DaemonListener, DaemonStream, is_transient_accept_error,
+};
 use crate::engine::RealCoreBackend;
 use crate::error::BroomieError;
 use crate::events::{CoreBackend, CoreCommand, CoreEvent};
@@ -331,6 +333,15 @@ pub fn is_background_job_allowed(cmd: &CoreCommand) -> bool {
             | CoreCommand::AuditSecretHygiene { .. }
             | CoreCommand::AuditPrivacyPermissions
             | CoreCommand::ProbeVolumeSanitization { .. }
+            | CoreCommand::InspectVolumeSpaceBreakdown { .. }
+            | CoreCommand::PlanUniversalUpgrade { .. }
+            | CoreCommand::ExportMachineBundle { out_path: None }
+            | CoreCommand::DiffMachineBundles { .. }
+            | CoreCommand::SearchLostPartitions { .. }
+            | CoreCommand::ScanLostPartition { .. }
+            | CoreCommand::SampleProcessBandwidth { .. }
+            | CoreCommand::SampleDeepSensors
+            | CoreCommand::ProfileBootTime
     )
 }
 
@@ -346,7 +357,10 @@ fn is_cancelled_error(err: &BroomieError) -> bool {
 
 /// Returns `true` if `cmd` mutates disk/system state (requiring graceful shutdown to wait).
 pub fn is_mutating_command(cmd: &CoreCommand) -> bool {
-    matches!(cmd, CoreCommand::CreateDiskImage { .. }) || !is_background_job_allowed(cmd)
+    matches!(
+        cmd,
+        CoreCommand::CreateDiskImage { .. } | CoreCommand::CreateDdrescueImage { .. }
+    ) || !is_background_job_allowed(cmd)
 }
 
 fn is_elevated_ipc_rejected(cmd: &CoreCommand) -> bool {
@@ -582,6 +596,12 @@ impl DaemonServer {
                                     tracing::debug!(%err, "daemon client session ended");
                                 }
                             });
+                        }
+                        Err(BroomieError::Io(ref io_err))
+                            if is_transient_accept_error(io_err) =>
+                        {
+                            tracing::debug!(%io_err, "ignoring transient daemon listener accept error");
+                            continue;
                         }
                         Err(err) => {
                             tracing::warn!(%err, "daemon listener accept error");

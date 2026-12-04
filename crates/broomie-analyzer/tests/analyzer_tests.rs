@@ -292,6 +292,7 @@ fn app_remnants_detects_unmatched_and_filtered_remnants() {
         version: Some("135.0".to_string()),
         install_path: None,
         estimated_size_bytes: None,
+        installed_at: None,
         source: AppSource::Pacman,
     }];
 
@@ -694,6 +695,7 @@ fn group_containers_and_macos_remnants_enforce_strict_dot_boundary() {
         version: Some("1.0".to_string()),
         install_path: None,
         estimated_size_bytes: None,
+        installed_at: None,
         source: AppSource::MacAppBundle,
     }];
 
@@ -797,6 +799,7 @@ fn sibling_bundle_id_and_channel_protection_guards_shared_remnants() {
             version: Some("2.0".to_string()),
             install_path: None,
             estimated_size_bytes: None,
+            installed_at: None,
             source: AppSource::MacAppBundle,
         },
         InstalledApp {
@@ -805,6 +808,7 @@ fn sibling_bundle_id_and_channel_protection_guards_shared_remnants() {
             version: Some("2.1-beta".to_string()),
             install_path: None,
             estimated_size_bytes: None,
+            installed_at: None,
             source: AppSource::MacAppBundle,
         },
     ];
@@ -856,6 +860,7 @@ fn sibling_bundle_id_and_channel_protection_guards_shared_remnants() {
         version: None,
         install_path: None,
         estimated_size_bytes: None,
+        installed_at: None,
         source: AppSource::MacAppBundle,
     }];
     let ff_remnants = find_app_remnants(&paths, &ff_installed, Some("Firefox")).unwrap();
@@ -897,6 +902,7 @@ fn official_uninstaller_warning_flags_edr_mdm_and_ignores_normal_apps() {
         version: None,
         install_path: None,
         estimated_size_bytes: None,
+        installed_at: None,
         source: AppSource::MacAppBundle,
     };
     assert!(edr_app.official_uninstaller_warning().is_some());

@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::path::Path;
 
 use broomie_core::analyzer::{
@@ -65,6 +66,42 @@ impl OptimizeSubView {
             Self::Hygiene => "gui.opt.tab_hygiene",
             Self::Utilities => "gui.opt.tab_doctor",
         }
+    }
+}
+
+/// Sort field for the installed applications list in the Uninstaller sub-view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppSortBy {
+    #[default]
+    Name,
+    Size,
+    InstallDate,
+    Source,
+}
+
+impl AppSortBy {
+    pub const ALL: [Self; 4] = [Self::Name, Self::Size, Self::InstallDate, Self::Source];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Size => "Size",
+            Self::InstallDate => "Install Date",
+            Self::Source => "Source",
+        }
+    }
+
+    pub const fn key_slug(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Size => "size",
+            Self::InstallDate => "date",
+            Self::Source => "source",
+        }
+    }
+
+    pub const fn default_desc(self) -> bool {
+        matches!(self, Self::Size | Self::InstallDate)
     }
 }
 
@@ -210,10 +247,13 @@ impl GuiState {
         self.pending_opt_confirm = None;
     }
 
-    /// Returns filtered installed apps based on `search_query` and `apps_source_filter`.
+    /// Returns filtered & sorted installed apps based on `apps_search_query`, global
+    /// `search_query`, `apps_source_filter`, `apps_sort_by`, and `apps_sort_desc`.
     pub fn filtered_installed_apps(&self) -> Vec<&InstalledApp> {
-        let query = self.search_query.trim().to_ascii_lowercase();
-        self.installed_apps
+        let global_query = self.search_query.trim().to_ascii_lowercase();
+        let local_query = self.apps_search_query.trim().to_ascii_lowercase();
+        let mut out: Vec<&InstalledApp> = self
+            .installed_apps
             .iter()
             .filter(|app| {
                 if let Some(src) = &self.apps_source_filter
@@ -221,17 +261,79 @@ impl GuiState {
                 {
                     return false;
                 }
-                if !query.is_empty() {
-                    let hay = format!("{} {}", app.name, app.identifier).to_ascii_lowercase();
-                    if !hay.contains(&query) {
-                        return false;
-                    }
+                let hay = if !global_query.is_empty() || !local_query.is_empty() {
+                    format!(
+                        "{} {} {} {}",
+                        app.name,
+                        app.identifier,
+                        app.version.as_deref().unwrap_or_default(),
+                        app.install_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    )
+                    .to_ascii_lowercase()
+                } else {
+                    String::new()
+                };
+                if !global_query.is_empty() && !hay.contains(&global_query) {
+                    return false;
+                }
+                if !local_query.is_empty() && !hay.contains(&local_query) {
+                    return false;
                 }
                 true
             })
-            .collect()
-    }
+            .collect();
 
+        let desc = self.apps_sort_desc;
+        out.sort_by(|a, b| {
+            let primary = match self.apps_sort_by {
+                AppSortBy::Name => {
+                    let o = a
+                        .name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase());
+                    if desc { o.reverse() } else { o }
+                }
+                AppSortBy::Size => cmp_opt_ord(
+                    a.estimated_size_bytes.as_ref(),
+                    b.estimated_size_bytes.as_ref(),
+                    desc,
+                ),
+                AppSortBy::InstallDate => {
+                    cmp_opt_ord(a.installed_at.as_ref(), b.installed_at.as_ref(), desc)
+                }
+                AppSortBy::Source => {
+                    let o = format!("{:?}", a.source).cmp(&format!("{:?}", b.source));
+                    if desc { o.reverse() } else { o }
+                }
+            };
+            primary
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
+                .then_with(|| a.identifier.cmp(&b.identifier))
+        });
+        out
+    }
+}
+
+fn cmp_opt_ord<T: Ord>(a: Option<&T>, b: Option<&T>, desc: bool) -> Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            let o = x.cmp(y);
+            if desc { o.reverse() } else { o }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+impl GuiState {
     /// Returns the currently selected [`InstalledApp`].
     pub fn selected_installed_app(&self) -> Option<&InstalledApp> {
         if let Some(id) = &self.selected_app_id

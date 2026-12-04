@@ -4,12 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use broomie_analyzer::{
-    BrokenFilesReport, DedupeAction, DiskSnapshotDiff, DiskTreeNode, DuplicateReport,
-    HygieneScanReport, LargeOldFilter, MediaDuplicateReport, ZeroLossDedupeItemResult,
-    ZeroLossDedupeReport, collect_hidden_space_insights, deduplicate_group_zero_loss,
-    diff_disk_snapshots, export_ncdu_json, find_broken_and_mismatched_files, find_duplicates,
-    find_empty_and_broken, find_large_old_files, find_media_duplicates, scan_disk_tree,
+    BasketItem, BrokenFilesReport, DedupeAction, DiskSnapshotDiff, DiskTreeNode, DuplicateReport,
+    HygieneScanReport, LargeOldFilter, MediaDuplicateReport, VolumeSpaceBreakdown,
+    ZeroLossDedupeItemResult, ZeroLossDedupeReport, collect_hidden_space_insights,
+    deduplicate_group_zero_loss, diff_disk_snapshots, export_ncdu_json,
+    find_broken_and_mismatched_files, find_duplicates, find_empty_and_broken, find_large_old_files,
+    find_media_duplicates, inspect_volume_space_breakdown, scan_disk_tree,
 };
+use broomie_cleaners::CleanItem;
 use broomie_storage::{AuditRecord, DiskSnapshotRecord, DiskSnapshotSummary, StorageDb};
 use chrono::Utc;
 use tokio::sync::mpsc;
@@ -19,7 +21,7 @@ use crate::config::DeletionMode;
 use crate::error::{BroomieError, SafetyError};
 use crate::events::CoreEvent;
 use crate::media_cache::StorageMediaHashCache;
-use crate::safety::{SafetyGuard, clean_item_from_duplicate_path};
+use crate::safety::{SafetyGuard, clean_item_from_basket_item, clean_item_from_duplicate_path};
 
 use super::RealCoreBackend;
 
@@ -566,6 +568,50 @@ impl RealCoreBackend {
         )
         .await;
         Ok(())
+    }
+
+    pub(super) async fn cmd_inspect_volume_space_breakdown(
+        &self,
+        root: PathBuf,
+        scanned_bytes: u64,
+        cloud_apparent_bytes: u64,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let breakdown: VolumeSpaceBreakdown = tokio::task::spawn_blocking(move || {
+            inspect_volume_space_breakdown(&root, scanned_bytes, cloud_apparent_bytes)
+        })
+        .await
+        .map_err(|e| {
+            BroomieError::Other(format!("inspect volume space breakdown join error: {e}"))
+        })?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(
+            &events,
+            CoreEvent::VolumeSpaceBreakdownReady(Box::new(breakdown)),
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_clean_collector_basket(
+        &self,
+        items: Vec<BasketItem>,
+        mode: DeletionMode,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        let clean_items: Vec<CleanItem> = items.iter().map(clean_item_from_basket_item).collect();
+        self.cmd_clean_items(clean_items, mode, false, events, cancel)
+            .await
     }
 }
 

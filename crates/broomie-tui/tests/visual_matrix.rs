@@ -11,8 +11,9 @@ use broomie_core::{
 };
 use broomie_tui::{
     Action, AppState, CleanerSubView, ConfirmAction, ConfirmModal, DevSubView, DiskSubView,
-    ElevationModal, ElevationTarget, FocusPane, LayoutTier, RadarSubView, RecoverySubView,
-    StatusLevel, TabId, ThemePalette, ToolsSubView, TuiEffect, map_key_event, render_app,
+    ElevationModal, ElevationTarget, FocusPane, LayoutTier, MonitorSubView, RadarSubView,
+    RecoverySubView, StatusLevel, TabId, ThemePalette, ToolsSubView, TuiEffect, map_key_event,
+    render_app,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
@@ -118,6 +119,23 @@ async fn populated_state_with(backend: Arc<dyn CoreBackend>) -> (Arc<dyn CoreBac
         CoreCommand::SampleResources,
         CoreCommand::SampleHardwareHealth,
         CoreCommand::SampleProcessNetwork { top: 10 },
+        CoreCommand::SampleProcessBandwidth {
+            enable_packet_probe: Some(true),
+        },
+        CoreCommand::SampleDeepSensors,
+        CoreCommand::ProfileBootTime,
+        CoreCommand::InspectVolumeSpaceBreakdown {
+            root: backend.paths().home,
+            scanned_bytes: 2_100 * 1024 * 1024,
+            cloud_apparent_bytes: 0,
+        },
+        CoreCommand::PlanUniversalUpgrade {
+            policy_override: None,
+        },
+        CoreCommand::ExportMachineBundle { out_path: None },
+        CoreCommand::SearchLostPartitions {
+            source_path: backend.paths().home.join("disk.img"),
+        },
         CoreCommand::ScanCleaners {
             profile: ScanProfile::Deep,
             filter: None,
@@ -365,6 +383,7 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             ToolsSubView::Secrets,
                             ToolsSubView::Privacy,
                             ToolsSubView::Settings,
+                            ToolsSubView::Upgrades,
                         ] {
                             empty_state.tools_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
@@ -381,6 +400,7 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             RecoverySubView::Snapshots,
                             RecoverySubView::DeepScan,
                             RecoverySubView::SessionsImaging,
+                            RecoverySubView::Partitions,
                         ] {
                             empty_state.recovery_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
@@ -495,6 +515,7 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             ToolsSubView::Secrets,
                             ToolsSubView::Privacy,
                             ToolsSubView::Settings,
+                            ToolsSubView::Upgrades,
                         ] {
                             pop_state.tools_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
@@ -511,6 +532,7 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             RecoverySubView::Snapshots,
                             RecoverySubView::DeepScan,
                             RecoverySubView::SessionsImaging,
+                            RecoverySubView::Partitions,
                         ] {
                             pop_state.recovery_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
@@ -521,32 +543,47 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             );
                         }
                     }
+                    TabId::Monitor => {
+                        for sub in [
+                            MonitorSubView::Overview,
+                            MonitorSubView::Bandwidth,
+                            MonitorSubView::Sensors,
+                            MonitorSubView::Boot,
+                        ] {
+                            pop_state.monitor_subview = sub;
+                            let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
+                            assert_chrome_geometry(&pop_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("pop {tab:?}/{sub:?} {lang:?} {w}x{h}"),
+                            );
+                            if sub == MonitorSubView::Overview && w == 80 && h == 24 {
+                                let expected_hdr = match lang {
+                                    Language::En => "Top Processes",
+                                    Language::Vi => "Tiến trình hàng đầu",
+                                };
+                                assert!(
+                                    txt.contains(expected_hdr),
+                                    "Monitor 80x24 missing `{expected_hdr}`:\n{txt}"
+                                );
+                                let procs = pop_state.filtered_top_processes();
+                                assert!(
+                                    !procs.is_empty(),
+                                    "MockCoreBackend should populate top_processes"
+                                );
+                                assert!(
+                                    txt.contains(&procs[0].name),
+                                    "Monitor 80x24 must render visible process `{}`:\n{txt}",
+                                    procs[0].name
+                                );
+                            }
+                        }
+                        pop_state.monitor_subview = MonitorSubView::Overview;
+                    }
                     _ => {
                         let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
                         assert_chrome_geometry(&pop_state, w);
                         assert_no_debug_leaks(&txt, &format!("pop {tab:?} {lang:?} {w}x{h}"));
-
-                        // Regression guard: Monitor at 80x24 MUST render visible Top Processes rows
-                        if tab == TabId::Monitor && w == 80 && h == 24 {
-                            let expected_hdr = match lang {
-                                Language::En => "Top Processes",
-                                Language::Vi => "Tiến trình hàng đầu",
-                            };
-                            assert!(
-                                txt.contains(expected_hdr),
-                                "Monitor 80x24 missing `{expected_hdr}`:\n{txt}"
-                            );
-                            let procs = pop_state.filtered_top_processes();
-                            assert!(
-                                !procs.is_empty(),
-                                "MockCoreBackend should populate top_processes"
-                            );
-                            assert!(
-                                txt.contains(&procs[0].name),
-                                "Monitor 80x24 must render visible process `{}`:\n{txt}",
-                                procs[0].name
-                            );
-                        }
                     }
                 }
             }

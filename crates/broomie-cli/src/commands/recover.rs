@@ -3,18 +3,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use broomie_core::recovery::{
-    AuditUndoSession, DiskImageSummary, DriveEntry, DriveInspection, EncryptionStatus,
-    MediaCategory, PartitionScheme, Recoverability, RecoveryCandidate, RecoveryExportSummary,
-    RecoveryScanSummary, SnapshotEntry, SnapshotInfo, SnapshotProvider, TrashItem, VirtualTreeNode,
+    AuditUndoSession, BadSectorHeatmap, DdrescueOptions, DdrescuePhase, DdrescueSummary,
+    DiskImageSummary, DriveEntry, DriveInspection, EncryptionStatus, LostPartitionCandidate,
+    LostPartitionReport, LostPartitionStatus, MediaCategory, PartitionConfidence,
+    PartitionDiscoverySource, PartitionScheme, Recoverability, RecoveryCandidate,
+    RecoveryExportSummary, RecoveryScanConfig, RecoveryScanSummary, RecoverySourceKind,
+    ScanCategories, SnapshotEntry, SnapshotInfo, SnapshotProvider, TrashItem, VirtualTreeNode,
 };
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent, RecoverySessionSummary};
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{
-    RecoverArgs, RecoverDrivesArgs, RecoverExportArgs, RecoverImageArgs, RecoverScanArgs,
-    RecoverSessionsSubcommand, RecoverSnapshotsSubcommand, RecoverSubcommand, RecoverTrashArgs,
-    RecoverUndoArgs,
+    RecoverArgs, RecoverDrivesArgs, RecoverExportArgs, RecoverImageArgs, RecoverPartitionsArgs,
+    RecoverScanArgs, RecoverSessionsSubcommand, RecoverSnapshotsSubcommand, RecoverSubcommand,
+    RecoverTrashArgs, RecoverUndoArgs,
 };
 use crate::commands::daemon::submit_detached_job;
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
@@ -64,12 +67,25 @@ pub struct RecoverSessionDeletedOutput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoverImageDryRunOutput {
     pub dry_run: bool,
+    pub ddrescue: bool,
     pub source_path: PathBuf,
     pub image_path: PathBuf,
     pub map_path: PathBuf,
     pub resume: bool,
     pub force: bool,
     pub allow_unknown_destination: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<DdrescueOptions>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverPartitionsOutput {
+    #[serde(flatten)]
+    pub report: LostPartitionReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned_partition_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_result: Option<RecoverScanOutput>,
 }
 
 const EXPORT_LOAD_PAGE_SIZE: usize = 500;
@@ -77,6 +93,12 @@ const EXPORT_LOAD_PAGE_SIZE: usize = 500;
 fn default_image_map_path(image_path: &Path) -> PathBuf {
     let mut os = image_path.as_os_str().to_os_string();
     os.push(".map");
+    PathBuf::from(os)
+}
+
+fn default_ddrescue_mapfile_path(image_path: &Path) -> PathBuf {
+    let mut os = image_path.as_os_str().to_os_string();
+    os.push(".mapfile");
     PathBuf::from(os)
 }
 
@@ -152,17 +174,29 @@ async fn run_recover_detached_with_confirm(
             check_image_overwrite_guard(&out_path, map_path.as_deref(), img_args.force)?;
 
             if img_args.dry_run {
-                let effective_map = map_path
-                    .clone()
-                    .unwrap_or_else(|| default_image_map_path(&out_path));
+                let effective_map = map_path.clone().unwrap_or_else(|| {
+                    if img_args.ddrescue {
+                        default_ddrescue_mapfile_path(&out_path)
+                    } else {
+                        default_image_map_path(&out_path)
+                    }
+                });
+                let options = img_args.ddrescue.then_some(DdrescueOptions {
+                    block_size: img_args.block_size,
+                    skip_size: img_args.skip_size,
+                    max_retries: img_args.retries,
+                    allow_unknown_destination: img_args.allow_unknown_dest,
+                });
                 let plan = RecoverImageDryRunOutput {
                     dry_run: true,
+                    ddrescue: img_args.ddrescue,
                     source_path,
                     image_path: out_path,
                     map_path: effective_map,
                     resume: map_path.is_some(),
                     force: img_args.force,
                     allow_unknown_destination: img_args.allow_unknown_dest,
+                    options,
                 };
                 return write_image_dry_run_output(&plan, img_args.json, out);
             }
@@ -175,8 +209,13 @@ async fn run_recover_detached_with_confirm(
                 } else {
                     ""
                 };
+                let mode_label = if img_args.ddrescue {
+                    "4-phase ddrescue disk image"
+                } else {
+                    "disk image"
+                };
                 let prompt = format!(
-                    "Create disk image `{}` -> `{}`{note}?",
+                    "Create {mode_label} `{}` -> `{}`{note}?",
                     source_path.display(),
                     out_path.display()
                 );
@@ -186,11 +225,27 @@ async fn run_recover_detached_with_confirm(
             }
 
             let label = format!("recover image {}", source_path.display());
-            let cmd = CoreCommand::CreateDiskImage {
-                source_path,
-                dest_img_path: out_path,
-                resume_map_path: map_path,
-                allow_unknown_destination: img_args.allow_unknown_dest,
+            let cmd = if img_args.ddrescue {
+                let mapfile_path =
+                    map_path.unwrap_or_else(|| default_ddrescue_mapfile_path(&out_path));
+                CoreCommand::CreateDdrescueImage {
+                    source_path,
+                    image_path: out_path,
+                    mapfile_path,
+                    options: DdrescueOptions {
+                        block_size: img_args.block_size,
+                        skip_size: img_args.skip_size,
+                        max_retries: img_args.retries,
+                        allow_unknown_destination: img_args.allow_unknown_dest,
+                    },
+                }
+            } else {
+                CoreCommand::CreateDiskImage {
+                    source_path,
+                    dest_img_path: out_path,
+                    resume_map_path: map_path,
+                    allow_unknown_destination: img_args.allow_unknown_dest,
+                }
             };
             submit_detached_job(standalone, label, cmd, img_args.json, out).await
         }
@@ -285,6 +340,7 @@ pub async fn run_recover(
             }
             run_image(a, backend, confirm, out).await
         }
+        RecoverSubcommand::Partitions(a) => run_partitions(a, backend, out).await,
         RecoverSubcommand::Sessions(a) => match a.command {
             RecoverSessionsSubcommand::List { limit, json } => {
                 run_sessions_list(limit, json, backend, out).await
@@ -748,6 +804,13 @@ async fn run_scan(
         return write_json(out, &payload);
     }
 
+    write_scan_summary_human(out, &payload)
+}
+
+fn write_scan_summary_human(
+    out: &mut dyn Write,
+    payload: &RecoverScanOutput,
+) -> miette::Result<()> {
     writeln!(
         out,
         "Recovery Scan Session: {} (FS: {}, Scanned: {} / {})",
@@ -874,17 +937,29 @@ async fn run_image(
     check_image_overwrite_guard(&out_path, map_path.as_deref(), args.force)?;
 
     if args.dry_run {
-        let effective_map = map_path
-            .clone()
-            .unwrap_or_else(|| default_image_map_path(&out_path));
+        let effective_map = map_path.clone().unwrap_or_else(|| {
+            if args.ddrescue {
+                default_ddrescue_mapfile_path(&out_path)
+            } else {
+                default_image_map_path(&out_path)
+            }
+        });
+        let options = args.ddrescue.then_some(DdrescueOptions {
+            block_size: args.block_size,
+            skip_size: args.skip_size,
+            max_retries: args.retries,
+            allow_unknown_destination: args.allow_unknown_dest,
+        });
         let plan = RecoverImageDryRunOutput {
             dry_run: true,
+            ddrescue: args.ddrescue,
             source_path,
             image_path: out_path,
             map_path: effective_map,
             resume: map_path.is_some(),
             force: args.force,
             allow_unknown_destination: args.allow_unknown_dest,
+            options,
         };
         return write_image_dry_run_output(&plan, args.json, out);
     }
@@ -897,14 +972,51 @@ async fn run_image(
         } else {
             ""
         };
+        let mode_label = if args.ddrescue {
+            "4-phase ddrescue disk image"
+        } else {
+            "disk image"
+        };
         let prompt = format!(
-            "Create disk image `{}` -> `{}`{note}?",
+            "Create {mode_label} `{}` -> `{}`{note}?",
             source_path.display(),
             out_path.display()
         );
         if !confirm.confirm_action(&prompt, "disk image")? {
             return Err(miette!("disk image aborted by user"));
         }
+    }
+
+    if args.ddrescue {
+        let mapfile_path = map_path.unwrap_or_else(|| default_ddrescue_mapfile_path(&out_path));
+        let options = DdrescueOptions {
+            block_size: args.block_size,
+            skip_size: args.skip_size,
+            max_retries: args.retries,
+            allow_unknown_destination: args.allow_unknown_dest,
+        };
+        let events = run_command(
+            backend,
+            CoreCommand::CreateDdrescueImage {
+                source_path,
+                image_path: out_path,
+                mapfile_path,
+                options,
+            },
+        )
+        .await?;
+        let summary: DdrescueSummary = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::DdrescueCompleted(s) => Some(*s),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit DdrescueCompleted event"))?;
+
+        if args.json {
+            return write_json(out, &summary);
+        }
+        return write_ddrescue_summary_human(out, &summary);
     }
 
     let events = run_command(
@@ -947,6 +1059,309 @@ async fn run_image(
         summary.bytes_unreadable,
     )
     .into_diagnostic()?;
+    Ok(())
+}
+
+fn render_bad_sector_heatmap_bar(heatmap: &BadSectorHeatmap) -> String {
+    if heatmap.bins.is_empty() {
+        return "(empty)".to_string();
+    }
+    let mut bar = String::with_capacity(heatmap.bins.len() + 2);
+    bar.push('[');
+    for bin in &heatmap.bins {
+        let ch = if bin.bad_bytes > 0 {
+            '-'
+        } else if bin.non_scraped_bytes > 0 {
+            '/'
+        } else if bin.non_trimmed_bytes > 0 {
+            '*'
+        } else if bin.untried_bytes > 0 && bin.good_bytes == 0 {
+            '?'
+        } else if bin.good_bytes > 0 {
+            '+'
+        } else {
+            '.'
+        };
+        bar.push(ch);
+    }
+    bar.push(']');
+    bar
+}
+
+fn write_ddrescue_summary_human(
+    out: &mut dyn Write,
+    summary: &DdrescueSummary,
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "ddrescue Image: {} -> {}",
+        summary.source_path.display(),
+        summary.image_path.display()
+    )
+    .into_diagnostic()?;
+
+    let phase_labels = [
+        (DdrescuePhase::Copy, "Copy"),
+        (DdrescuePhase::Trim, "Trim"),
+        (DdrescuePhase::Scrape, "Scrape"),
+        (DdrescuePhase::Retry, "Retry"),
+    ];
+    let phase_chain: Vec<String> = phase_labels
+        .iter()
+        .map(|(phase, label)| {
+            let done = summary.completed || summary.phases_completed.contains(phase);
+            let mark = if done { "x" } else { " " };
+            format!("[{mark}] {label}")
+        })
+        .collect();
+    writeln!(
+        out,
+        "Phases: {} (retries: {}, completed: {}, cancelled: {})",
+        phase_chain.join(" -> "),
+        summary.retries_performed,
+        summary.completed,
+        summary.cancelled
+    )
+    .into_diagnostic()?;
+
+    writeln!(out, "Mapfile (GNU): {}", summary.mapfile_path.display()).into_diagnostic()?;
+    writeln!(
+        out,
+        "Rescued: {} / {} | Bad: {} ({} range(s)) | Remaining: non-trimmed={}, non-scraped={}, non-tried={}",
+        format_bytes(summary.bytes_rescued),
+        format_bytes(summary.total_bytes),
+        format_bytes(summary.bytes_bad),
+        summary.bad_ranges.len(),
+        format_bytes(summary.bytes_non_trimmed),
+        format_bytes(summary.bytes_non_scraped),
+        format_bytes(summary.bytes_non_tried),
+    )
+    .into_diagnostic()?;
+
+    let bar = render_bad_sector_heatmap_bar(&summary.heatmap);
+    writeln!(
+        out,
+        "Bad-Sector Heatmap ({} bins):",
+        summary.heatmap.bins.len()
+    )
+    .into_diagnostic()?;
+    writeln!(out, "  {bar}").into_diagnostic()?;
+    writeln!(
+        out,
+        "  Legend: [+] Rescued  [-] Bad  [*] Non-trimmed  [/] Non-scraped  [?] Untried"
+    )
+    .into_diagnostic()?;
+
+    for range in summary.bad_ranges.iter().take(10) {
+        writeln!(
+            out,
+            "  Bad range: offset={} len={}",
+            range.offset,
+            format_bytes(range.length)
+        )
+        .into_diagnostic()?;
+    }
+
+    Ok(())
+}
+
+fn detect_partition_scan_source_kind(source_path: &Path) -> RecoverySourceKind {
+    let path_str = source_path.to_string_lossy();
+    if path_str.starts_with(r"\\.\") || path_str.starts_with("/dev/") {
+        return RecoverySourceKind::Volume;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(meta) = std::fs::metadata(source_path)
+            && meta.file_type().is_block_device()
+        {
+            return RecoverySourceKind::Volume;
+        }
+    }
+    RecoverySourceKind::Image
+}
+
+async fn run_partitions(
+    args: RecoverPartitionsArgs,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let source_path = resolve_cwd_path(args.source)?;
+    let events = run_command(
+        backend,
+        CoreCommand::SearchLostPartitions {
+            source_path: source_path.clone(),
+        },
+    )
+    .await?;
+
+    let report: LostPartitionReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::LostPartitionsReady(r) => Some(*r),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit LostPartitionsReady event"))?;
+
+    let (scanned_partition_index, scan_result) = if let Some(target_idx) = args.scan_partition {
+        let candidate: &LostPartitionCandidate = report
+            .partitions
+            .iter()
+            .find(|p| p.index == target_idx)
+            .ok_or_else(|| {
+                let available: Vec<String> = report
+                    .partitions
+                    .iter()
+                    .map(|p| format!("#{}", p.index))
+                    .collect();
+                miette!(
+                    "partition index {target_idx} not found in `{}` (discovered: {})",
+                    source_path.display(),
+                    if available.is_empty() {
+                        "none".to_string()
+                    } else {
+                        available.join(", ")
+                    }
+                )
+            })?;
+
+        let config = RecoveryScanConfig {
+            source_path: source_path.clone(),
+            source_kind: detect_partition_scan_source_kind(&source_path),
+            mode: args.mode.into(),
+            categories: ScanCategories::all(),
+            max_candidates: None,
+            max_file_size: None,
+            include_resident_data: false,
+        };
+        let scan_events = run_command(
+            backend,
+            CoreCommand::ScanLostPartition {
+                source_path: source_path.clone(),
+                partition_offset: candidate.start_offset,
+                partition_length: candidate.size_bytes,
+                config: Box::new(config),
+            },
+        )
+        .await?;
+        let scan_out = scan_events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::RecoveryScanCompleted {
+                    session_id,
+                    summary,
+                    virtual_tree,
+                } => Some(RecoverScanOutput {
+                    session_id,
+                    summary: *summary,
+                    virtual_tree,
+                }),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit RecoveryScanCompleted event"))?;
+        (Some(target_idx), Some(scan_out))
+    } else {
+        (None, None)
+    };
+
+    let output = RecoverPartitionsOutput {
+        report,
+        scanned_partition_index,
+        scan_result,
+    };
+
+    if args.json {
+        return write_json(out, &output);
+    }
+
+    write_partitions_human(out, &output)
+}
+
+fn format_discovery_source(src: PartitionDiscoverySource) -> &'static str {
+    match src {
+        PartitionDiscoverySource::PrimaryGpt => "PrimaryGPT",
+        PartitionDiscoverySource::BackupGpt => "BackupGPT",
+        PartitionDiscoverySource::Mbr => "MBR",
+        PartitionDiscoverySource::FilesystemSignatureScan => "SigScan",
+    }
+}
+
+fn format_partition_status(status: LostPartitionStatus) -> &'static str {
+    match status {
+        LostPartitionStatus::Existing => "Existing",
+        LostPartitionStatus::DeletedOrLost => "DeletedOrLost",
+        LostPartitionStatus::BackupTableRecovered => "BackupRecovered",
+    }
+}
+
+fn format_partition_confidence(conf: PartitionConfidence) -> &'static str {
+    match conf {
+        PartitionConfidence::High => "High",
+        PartitionConfidence::Medium => "Medium",
+        PartitionConfidence::Low => "Low",
+    }
+}
+
+fn write_partitions_human(
+    out: &mut dyn Write,
+    output: &RecoverPartitionsOutput,
+) -> miette::Result<()> {
+    let report = &output.report;
+    writeln!(out, "[READ-ONLY] {}", report.read_only_notice).into_diagnostic()?;
+    writeln!(
+        out,
+        "Lost Partition Search: {} (size: {}, sector: {} B, primary: {}, backup_gpt_valid: {})",
+        report.source_path.display(),
+        format_bytes(report.total_bytes),
+        report.sector_size,
+        format_scheme(report.primary_scheme),
+        report.backup_gpt_valid
+    )
+    .into_diagnostic()?;
+
+    for w in &report.warnings {
+        writeln!(out, "WARNING: {w}").into_diagnostic()?;
+    }
+
+    writeln!(out).into_diagnostic()?;
+    if report.partitions.is_empty() {
+        writeln!(out, "(no partitions discovered)").into_diagnostic()?;
+    } else {
+        writeln!(
+            out,
+            "{:<5} {:>12} {:>10} {:<10} {:<16} {:<12} {:<15} CONFIDENCE",
+            "INDEX", "OFFSET", "SIZE", "FS", "LABEL", "SOURCE", "STATUS"
+        )
+        .into_diagnostic()?;
+        for p in &report.partitions {
+            writeln!(
+                out,
+                "#{:<4} {:>12} {:>10} {} {} {} {} {}",
+                p.index,
+                p.start_offset,
+                format_bytes(p.size_bytes),
+                pad_display(&p.filesystem, 10),
+                pad_display(p.label.as_deref().unwrap_or("-"), 16),
+                pad_display(format_discovery_source(p.scheme_source), 12),
+                pad_display(format_partition_status(p.status), 15),
+                format_partition_confidence(p.confidence),
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    if let (Some(idx), Some(scan)) = (output.scanned_partition_index, &output.scan_result) {
+        writeln!(out).into_diagnostic()?;
+        writeln!(
+            out,
+            "== Virtual Partition #{} Scan (strictly read-only SliceReadAt) ==",
+            idx
+        )
+        .into_diagnostic()?;
+        write_scan_summary_human(out, scan)?;
+    }
+
     Ok(())
 }
 
@@ -1485,6 +1900,10 @@ mod tests {
                 source: PathBuf::from("./src.img"),
                 out: existing_out.clone(),
                 map: None,
+                ddrescue: false,
+                retries: 2,
+                skip_size: 65_536,
+                block_size: 65_536,
                 allow_unknown_dest: false,
                 force: false,
                 dry_run: false,
@@ -1507,6 +1926,10 @@ mod tests {
                 source: PathBuf::from("./src.img"),
                 out: fresh_out.clone(),
                 map: None,
+                ddrescue: false,
+                retries: 2,
+                skip_size: 65_536,
+                block_size: 65_536,
                 allow_unknown_dest: false,
                 force: false,
                 dry_run: false,
@@ -1529,6 +1952,10 @@ mod tests {
                 source: PathBuf::from("./src.img"),
                 out: fresh_out.clone(),
                 map: None,
+                ddrescue: false,
+                retries: 2,
+                skip_size: 65_536,
+                block_size: 65_536,
                 allow_unknown_dest: false,
                 force: false,
                 dry_run: true,
@@ -1553,6 +1980,10 @@ mod tests {
                 source: PathBuf::from("./src.img"),
                 out: existing_out.clone(),
                 map: Some(PathBuf::from("./resume.map")),
+                ddrescue: false,
+                retries: 2,
+                skip_size: 65_536,
+                block_size: 65_536,
                 allow_unknown_dest: false,
                 force: false,
                 dry_run: false,

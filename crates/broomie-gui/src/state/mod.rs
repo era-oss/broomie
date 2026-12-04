@@ -13,10 +13,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 use broomie_core::analyzer::{
-    AppRemnant, BrokenFilesReport, BrowserExtensionInfo, ConfigReference, DiskSnapshotDiff,
-    DiskTreeNode, DuplicateReport, HiddenSpaceInsight, HygieneScanReport, InstalledApp,
-    LargeFileEntry, MediaDuplicateReport, OrphanedAppEntry, OutdatedReport, PersistenceAuditReport,
-    PrivacyPermissionsReport, SecretHygieneReport, StartupEntry, ZeroLossDedupeReport,
+    AppRemnant, BrokenFilesReport, BrowserExtensionInfo, CollectorBasket, ConfigReference,
+    DiskColorMode, DiskSnapshotDiff, DiskTreeNode, DuplicateReport, HiddenSpaceInsight,
+    HygieneScanReport, InstalledApp, LargeFileEntry, MachineBundle, MachineBundleDiff,
+    MediaDuplicateReport, OrphanedAppEntry, OutdatedReport, PersistenceAuditReport,
+    PrivacyPermissionsReport, SecretHygieneReport, StartupEntry, UpgradePlan, VolumeSpaceBreakdown,
+    ZeroLossDedupeReport,
 };
 use broomie_core::cleaners::privacy::{FileMetadataReport, MetadataScrubResult, OsTraceEntry};
 use broomie_core::cleaners::{
@@ -24,9 +26,10 @@ use broomie_core::cleaners::{
     DomainStorageEntry, GitHygieneReport, ProjectActivityStatus, RiskLevel,
 };
 use broomie_core::monitor::{
-    AgentRole, AgentState, AgentTreeSnapshot, HardwareHealthSnapshot, JunkReport,
-    ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus, SmartHealthGrade,
-    SmartPredictiveReport, SmartTrendDelta, TimerStatus,
+    AgentRole, AgentState, AgentTreeSnapshot, BootProfileReport, DeepSensorsSnapshot,
+    HardwareHealthSnapshot, JunkReport, ProcessBandwidthSnapshot, ProcessSocketSummary, ReapReport,
+    ResourceSnapshot, SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartTrendDelta,
+    TimerStatus,
 };
 use broomie_core::platform::{
     LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel, VolumeSanitizationProfile,
@@ -39,8 +42,8 @@ use broomie_core::{
     InstallPackaging, Language, OptimizationApplyResult, OptimizationCategory, OptimizationOutcome,
     OptimizationRecommendation, OptimizationReport, OptimizationRisk, OptimizationSeverity,
     ScanProfile, ScanSummary, SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult,
-    SmartCareReport, ThemeKind, TouchIdStatus, UpdateApplyResult, UpdateCheckResult,
-    VirusTotalHashVerdict, detect_install_packaging,
+    SmartCareReport, ThemeKind, TouchIdStatus, UniversalUpgradeApplyResult, UpdateApplyResult,
+    UpdateCheckResult, VirusTotalHashVerdict, detect_install_packaging,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -61,7 +64,7 @@ pub use recovery::{
     ALL_MEDIA_CATEGORIES, RecoveryState, RecoverySubTab, RecoveryViewMode, format_sector_hex_dump,
     media_category_label, recoverability_filter_key,
 };
-pub use tools::{AppsSubView, OptimizeSubView, RemnantConfidenceFilter};
+pub use tools::{AppSortBy, AppsSubView, OptimizeSubView, RemnantConfidenceFilter};
 
 const MAX_ACTIVE_TOASTS: usize = 6;
 /// Maximum rows rendered per page in large GUI lists before pagination controls appear.
@@ -325,6 +328,9 @@ pub struct GuiState {
     pub predictive_smart_reports: Vec<SmartPredictiveReport>,
     pub predictive_smart_trends: Vec<SmartTrendDelta>,
     pub process_network: Vec<ProcessSocketSummary>,
+    pub process_bandwidth: Option<ProcessBandwidthSnapshot>,
+    pub deep_sensors: Option<DeepSensorsSnapshot>,
+    pub boot_profile: Option<BootProfileReport>,
     pub cpu_history: VecDeque<f32>,
     pub net_rx_history: VecDeque<f32>,
     pub net_tx_history: VecDeque<f32>,
@@ -367,6 +373,9 @@ pub struct GuiState {
     pub selected_disk_snapshot_id: Option<String>,
     pub disk_snapshot_diff: Option<DiskSnapshotDiff>,
     pub last_disk_snapshot_export: Option<(PathBuf, u64)>,
+    pub volume_space_breakdown: Option<VolumeSpaceBreakdown>,
+    pub disk_color_mode: DiskColorMode,
+    pub collector_basket: CollectorBasket,
 
     // Junk Radar & Sentinel & Audit
     pub radar_subview: RadarSubView,
@@ -387,6 +396,9 @@ pub struct GuiState {
     pub installed_apps: Vec<InstalledApp>,
     pub app_remnants: Vec<AppRemnant>,
     pub selected_app_id: Option<String>,
+    pub apps_search_query: String,
+    pub apps_sort_by: AppSortBy,
+    pub apps_sort_desc: bool,
     pub apps_source_filter: Option<String>,
     pub uninstall_keep_data: bool,
     pub uninstall_remnants_only: bool,
@@ -396,6 +408,10 @@ pub struct GuiState {
     pub selected_orphan_ids: BTreeSet<String>,
     pub outdated_report: Option<OutdatedReport>,
     pub outdated_manager_filter: Option<String>,
+    pub universal_upgrade_plan: Option<UpgradePlan>,
+    pub universal_upgrade_result: Option<UniversalUpgradeApplyResult>,
+    pub machine_bundle: Option<MachineBundle>,
+    pub machine_bundle_diff: Option<MachineBundleDiff>,
     pub startup_entries: Vec<StartupEntry>,
     pub browser_extensions: Vec<BrowserExtensionInfo>,
     pub factory_reset_preview: Option<(InstalledApp, Vec<AppRemnant>)>,
@@ -518,6 +534,9 @@ impl GuiState {
             predictive_smart_reports: Vec::new(),
             predictive_smart_trends: Vec::new(),
             process_network: Vec::new(),
+            process_bandwidth: None,
+            deep_sensors: None,
+            boot_profile: None,
             cpu_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
             net_rx_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
             net_tx_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
@@ -556,6 +575,9 @@ impl GuiState {
             selected_disk_snapshot_id: None,
             disk_snapshot_diff: None,
             last_disk_snapshot_export: None,
+            volume_space_breakdown: None,
+            disk_color_mode: DiskColorMode::ByType,
+            collector_basket: CollectorBasket::new(),
             radar_subview: RadarSubView::WritersGrowth,
             radar_window: RadarWindow::Days7,
             radar_since_hours: 168,
@@ -572,6 +594,9 @@ impl GuiState {
             installed_apps: Vec::new(),
             app_remnants: Vec::new(),
             selected_app_id: None,
+            apps_search_query: String::new(),
+            apps_sort_by: AppSortBy::Name,
+            apps_sort_desc: false,
             apps_source_filter: None,
             uninstall_keep_data: true,
             uninstall_remnants_only: false,
@@ -581,6 +606,10 @@ impl GuiState {
             selected_orphan_ids: BTreeSet::new(),
             outdated_report: None,
             outdated_manager_filter: None,
+            universal_upgrade_plan: None,
+            universal_upgrade_result: None,
+            machine_bundle: None,
+            machine_bundle_diff: None,
             startup_entries: Vec::new(),
             browser_extensions: Vec::new(),
             factory_reset_preview: None,
@@ -2091,6 +2120,154 @@ impl GuiState {
                 self.volume_sanitization = Some(profile);
                 self.busy = false;
             }
+            CoreEvent::VolumeSpaceBreakdownReady(breakdown) => {
+                self.status_message = format!(
+                    "Volume space breakdown: {} scanned / {} used ({} purgeable)",
+                    format_bytes(breakdown.scanned_bytes),
+                    format_bytes(breakdown.used_bytes),
+                    format_bytes(breakdown.purgeable_bytes),
+                );
+                self.volume_space_breakdown = Some(*breakdown);
+                self.busy = false;
+            }
+            CoreEvent::UniversalUpgradePlanReady(plan) => {
+                self.status_message = format!(
+                    "Universal upgrade plan: {} ready, {} pinned, {} cooldown, {} manual",
+                    plan.ready_count,
+                    plan.skipped_pinned_count,
+                    plan.skipped_cooldown_count,
+                    plan.manual_only_count,
+                );
+                self.universal_upgrade_plan = Some(*plan);
+                self.busy = false;
+            }
+            CoreEvent::UniversalUpgradeApplied(res) => {
+                let tag = if res.dry_run { " (dry-run)" } else { "" };
+                self.status_message = format!(
+                    "Universal upgrade{tag}: {} succeeded, {} failed, {} skipped",
+                    res.succeeded, res.failed, res.skipped
+                );
+                let level = if res.failed > 0 {
+                    GuiToastLevel::Warn
+                } else {
+                    GuiToastLevel::Success
+                };
+                self.push_toast(
+                    level,
+                    "Universal Upgrade",
+                    self.status_message.clone(),
+                    None,
+                );
+                self.universal_upgrade_result = Some(*res);
+                self.busy = false;
+            }
+            CoreEvent::MachineBundleReady { bundle, saved_path } => {
+                let path_note = saved_path
+                    .as_ref()
+                    .map(|p| format!(" -> {}", p.display()))
+                    .unwrap_or_default();
+                self.status_message = format!(
+                    "Machine bundle exported: {} package(s), {} Sparkle app(s){path_note}",
+                    bundle.packages.len(),
+                    bundle.sparkle_apps.len(),
+                );
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    "Machine Bundle",
+                    self.status_message.clone(),
+                    saved_path.map(|p| p.display().to_string()),
+                );
+                self.machine_bundle = Some(*bundle);
+                self.busy = false;
+            }
+            CoreEvent::MachineBundleDiffReady(diff) => {
+                self.status_message = format!(
+                    "Bundle diff: +{} added, -{} removed, ~{} changed ({} unchanged)",
+                    diff.added.len(),
+                    diff.removed.len(),
+                    diff.changed.len(),
+                    diff.unchanged_count,
+                );
+                self.machine_bundle_diff = Some(*diff);
+                self.busy = false;
+            }
+            CoreEvent::DdrescueProgress(prog) => {
+                self.recovery.imaging = true;
+                self.status_message = format!(
+                    "ddrescue {} pass {}: {} rescued / {} ({} bad)",
+                    prog.phase,
+                    prog.pass,
+                    format_bytes(prog.bytes_rescued),
+                    format_bytes(prog.total_bytes),
+                    format_bytes(prog.bytes_bad),
+                );
+                self.recovery.ddrescue_progress = Some(prog);
+            }
+            CoreEvent::DdrescueCompleted(summary) => {
+                self.recovery.imaging = false;
+                let level = if summary.completed && !summary.cancelled {
+                    GuiToastLevel::Success
+                } else {
+                    GuiToastLevel::Warn
+                };
+                self.status_message = format!(
+                    "ddrescue {} ({} rescued, {} bad, mapfile {})",
+                    if summary.cancelled {
+                        "paused/cancelled"
+                    } else {
+                        "complete"
+                    },
+                    format_bytes(summary.bytes_rescued),
+                    format_bytes(summary.bytes_bad),
+                    summary.mapfile_path.display(),
+                );
+                self.push_toast(
+                    level,
+                    "ddrescue Imager",
+                    self.status_message.clone(),
+                    Some(summary.mapfile_path.display().to_string()),
+                );
+                self.recovery.ddrescue_summary = Some(*summary);
+                self.busy = false;
+            }
+            CoreEvent::LostPartitionsReady(report) => {
+                self.status_message = format!(
+                    "Lost partition search: {} partition(s) found on {}",
+                    report.partitions.len(),
+                    report.source_path.display(),
+                );
+                self.recovery.lost_partitions = Some(*report);
+                self.busy = false;
+            }
+            CoreEvent::ProcessBandwidthReady(snap) => {
+                self.status_message = format!(
+                    "Process bandwidth: RX {}/s, TX {}/s ({} process(es))",
+                    format_bytes(snap.total_rx_bytes_per_sec),
+                    format_bytes(snap.total_tx_bytes_per_sec),
+                    snap.processes.len(),
+                );
+                self.process_bandwidth = Some(*snap);
+                self.busy = false;
+            }
+            CoreEvent::DeepSensorsReady(snap) => {
+                self.status_message = format!(
+                    "Deep sensors: {} GPU(s), {} GPU process(es)",
+                    snap.gpus.len(),
+                    snap.process_gpu_usage.len(),
+                );
+                self.deep_sensors = Some(*snap);
+                self.busy = false;
+            }
+            CoreEvent::BootProfileReady(report) => {
+                self.status_message = format!(
+                    "Boot profile: {} ms ({} phase(s), {} slow service(s))",
+                    report.total_boot_ms,
+                    report.phases.len(),
+                    report.slowest_services.len(),
+                );
+                self.boot_profile = Some(*report);
+                self.busy = false;
+            }
             CoreEvent::Error(msg) => {
                 if let Some(prompt) = &mut self.elevation_prompt
                     && prompt.submitting
@@ -2103,11 +2280,15 @@ impl GuiState {
                 self.recovery.scanning = false;
                 self.recovery.imaging = false;
                 self.recovery.exporting = false;
+                let detail = Some(format!(
+                    "section={:?}\nbackend={:?}",
+                    self.section, self.runtime_info.mode
+                ));
                 let entry = self.make_diagnostic(
                     DiagnosticLevel::Error,
                     "broomie_gui::core",
                     msg.clone(),
-                    None,
+                    detail,
                 );
                 self.push_diagnostic(entry, true);
                 self.status_message = format!("Error: {msg}");

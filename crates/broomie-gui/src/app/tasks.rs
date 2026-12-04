@@ -143,6 +143,7 @@ impl GuiTaskManager {
                 if cancel.is_cancelled() {
                     break;
                 }
+                let (cmd_module, cmd_feature) = cmd.feature_context();
                 let (ev_tx, ev_rx) = mpsc::channel::<CoreEvent>(128);
                 let backend_exec = Arc::clone(&backend);
                 let cancel_exec = cancel.clone();
@@ -215,7 +216,8 @@ impl GuiTaskManager {
                                     tx,
                                 );
                             } else if s.tasks.is_current(slot, gen_id) {
-                                s.gui.apply_event(CoreEvent::Error(msg));
+                                s.gui
+                                    .record_command_error(cmd_module, cmd_feature, slot, msg);
                                 schedule_toast_prune(&s.gui, tx);
                             }
                         });
@@ -227,7 +229,8 @@ impl GuiTaskManager {
                         handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
                             if s.tasks.is_current(slot, gen_id) {
                                 on_slot_cancelled(&mut s.gui, slot);
-                                s.gui.apply_event(CoreEvent::Error(msg));
+                                s.gui
+                                    .record_command_error(cmd_module, cmd_feature, slot, msg);
                                 schedule_toast_prune(&s.gui, tx);
                             }
                         });
@@ -291,7 +294,8 @@ where
                         ev @ (CoreEvent::ScanProgress { .. }
                         | CoreEvent::CleanProgress { .. }
                         | CoreEvent::RecoveryScanProgress { .. }
-                        | CoreEvent::DiskImageProgress(_)),
+                        | CoreEvent::DiskImageProgress(_)
+                        | CoreEvent::DdrescueProgress(_)),
                     ) => {
                         pending_progress = Some(ev);
                     }
@@ -440,6 +444,11 @@ pub(super) fn build_section_commands(
                         },
                     },
                     CoreCommand::ListHiddenSpaceInsights,
+                    CoreCommand::InspectVolumeSpaceBreakdown {
+                        root: root.clone(),
+                        scanned_bytes: 0,
+                        cloud_apparent_bytes: 0,
+                    },
                     CoreCommand::ScanCloudStorage,
                     CoreCommand::ListDiskSnapshots {
                         root: Some(root),
@@ -465,6 +474,11 @@ pub(super) fn build_section_commands(
                 CoreCommand::SampleHardwareHealth,
                 CoreCommand::SamplePredictiveSmart,
                 CoreCommand::SampleProcessNetwork { top: 10 },
+                CoreCommand::SampleProcessBandwidth {
+                    enable_packet_probe: None,
+                },
+                CoreCommand::SampleDeepSensors,
+                CoreCommand::ProfileBootTime,
             ],
         ),
         GuiSection::Agents => (TaskSlot::Agents, vec![CoreCommand::ScanAgents]),
@@ -487,6 +501,9 @@ pub(super) fn build_section_commands(
                 CoreCommand::FindAppRemnants { app_filter: None },
                 CoreCommand::ScanOrphanedAppData,
                 CoreCommand::ScanOutdatedPackages,
+                CoreCommand::PlanUniversalUpgrade {
+                    policy_override: None,
+                },
                 CoreCommand::ListStartup,
                 CoreCommand::ListBrowserExtensions,
                 CoreCommand::AuditPersistence {

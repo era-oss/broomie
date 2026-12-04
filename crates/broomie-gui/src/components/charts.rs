@@ -1,11 +1,15 @@
 //! GPU-rendered charts: Health Radial Gauge, Sparkline LineChart, and Interactive Squarified Treemap.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
-use broomie_core::analyzer::TreemapRect;
+use broomie_core::analyzer::{
+    DiskColorMode, DiskTreeNode, FileAgeBucket, FileVisualCategory, TreemapRect,
+    classify_file_age_bucket, classify_file_visual_category,
+};
 use broomie_core::monitor::{HealthGrade, SystemHealthScore};
-use rune::{El, LineCap, Shape, Tx, canvas_with, col, el, row, text};
+use chrono::Utc;
+use rune::{Color, El, LineCap, Shape, Tx, canvas_with, col, el, row, text};
 use rune_kit::LineChart;
 
 use crate::state::{GuiAction, format_bytes};
@@ -139,6 +143,49 @@ pub fn sparkline_chart(
     chart.build(&theme.kit)
 }
 
+fn treemap_tile_color(
+    theme: &BroomieTheme,
+    rect: &TreemapRect,
+    idx: usize,
+    max_bytes: u64,
+    color_mode: DiskColorMode,
+    modified_at: Option<chrono::DateTime<Utc>>,
+    now: chrono::DateTime<Utc>,
+) -> Color {
+    let k = &theme.kit;
+    let palette = theme.treemap_palette;
+    match color_mode {
+        DiskColorMode::ByType => match classify_file_visual_category(&rect.path) {
+            FileVisualCategory::Media => palette[0 % palette.len()],
+            FileVisualCategory::Archive => palette[1 % palette.len()],
+            FileVisualCategory::Code => palette[2 % palette.len()],
+            FileVisualCategory::Document => palette[3 % palette.len()],
+            FileVisualCategory::AppOrBinary => palette[4 % palette.len()],
+            FileVisualCategory::SystemOrCache => k.c.warning.fg,
+            FileVisualCategory::Other => palette[idx % palette.len()],
+        },
+        DiskColorMode::ByAge => match classify_file_age_bucket(modified_at, now) {
+            FileAgeBucket::FreshLt30d => k.c.success.fg,
+            FileAgeBucket::Recent30To180d => k.c.info.fg,
+            FileAgeBucket::Aging180To365d => k.c.warning.fg,
+            FileAgeBucket::StaleGt1y => k.c.danger.fg,
+            FileAgeBucket::Unknown => palette[idx % palette.len()],
+        },
+        DiskColorMode::BySize => {
+            let ratio = rect.size_bytes as f32 / max_bytes.max(1) as f32;
+            if ratio >= 0.45 {
+                k.c.danger.fg
+            } else if ratio >= 0.18 {
+                k.c.warning.fg
+            } else if ratio >= 0.06 {
+                k.c.info.fg
+            } else {
+                palette[idx % palette.len()]
+            }
+        }
+    }
+}
+
 /// Renders a responsive, hover-highlighted, clickable squarified treemap.
 pub fn interactive_treemap<S: GuiHost>(
     theme: &BroomieTheme,
@@ -146,19 +193,38 @@ pub fn interactive_treemap<S: GuiHost>(
     width: f32,
     height: f32,
     hovered_path: Option<&PathBuf>,
+    color_mode: DiskColorMode,
+    active_node: Option<&DiskTreeNode>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let palette = theme.treemap_palette;
     let border_normal = k.c.bg_base;
     let border_hover = k.c.text_base;
     let rects_owned = rects.to_vec();
     let hovered_clone = hovered_path.cloned();
+    let max_bytes = rects.iter().map(|r| r.size_bytes).max().unwrap_or(1).max(1);
+    let now = Utc::now();
+    let modified_map: HashMap<PathBuf, Option<chrono::DateTime<Utc>>> = active_node
+        .map(|node| {
+            node.children
+                .iter()
+                .map(|c| (c.path.clone(), c.modified_at))
+                .collect()
+        })
+        .unwrap_or_default();
+    let tile_colors: Vec<Color> = rects
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            let mtime = modified_map.get(&r.path).copied().flatten();
+            treemap_tile_color(theme, r, idx, max_bytes, color_mode, mtime, now)
+        })
+        .collect();
 
     let bg_canvas = canvas_with(move |_size: [f32; 2], _scale: f32| {
         let mut shape = Shape::new();
         for (idx, r) in rects_owned.iter().enumerate() {
-            let base_color = palette[idx % palette.len()];
+            let base_color = tile_colors[idx];
             let is_hovered = hovered_clone.as_ref() == Some(&r.path);
             let pad = if is_hovered { 1.0 } else { 2.0 };
             let rw = (r.w - pad * 2.0).max(2.0);

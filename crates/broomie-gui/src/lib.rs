@@ -19,9 +19,9 @@ pub use adapter::GuiAdapter;
 pub use app::{new_headless_runtime, run_gui, run_gui_with_handle, view_gui};
 pub use error::GuiError;
 pub use state::{
-    FlatAgentRow, GUI_LARGE_FILE_THRESHOLDS_MB, GuiAction, GuiCleanAction, GuiConfirmAction,
-    GuiConfirmModal, GuiElevationPrompt, GuiLogFilter, GuiNavGroup, GuiOptimizeAction,
-    GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToast, GuiToastLevel,
+    AppSortBy, FlatAgentRow, GUI_LARGE_FILE_THRESHOLDS_MB, GuiAction, GuiCleanAction,
+    GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt, GuiLogFilter, GuiNavGroup,
+    GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToast, GuiToastLevel,
     format_autostart_backend, format_autostart_mode, format_runtime_mode_badge,
     next_autostart_toggle_target,
 };

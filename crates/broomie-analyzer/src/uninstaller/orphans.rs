@@ -466,6 +466,7 @@ fn is_entry_stale_over_days(path: &Path, days: u64) -> bool {
     let mut newest_file_mtime: Option<SystemTime> = None;
     let mut visited = 0usize;
     for entry in WalkDir::new(path)
+        .parallelism(jwalk::Parallelism::Serial)
         .max_depth(4)
         .skip_hidden(false)
         .follow_links(false)

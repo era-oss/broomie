@@ -69,7 +69,9 @@ fn configure_walk(
     cancel: &CancellationToken,
 ) -> WalkDir {
     let cancel_walk = cancel.clone();
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
     WalkDir::new(root)
+        .parallelism(jwalk::Parallelism::RayonNewPool(threads))
         .skip_hidden(false)
         .follow_links(false)
         .process_read_dir(move |_depth, _path, _state, children| {

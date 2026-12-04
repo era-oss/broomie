@@ -2,12 +2,15 @@
 
 use std::collections::BTreeSet;
 
-use broomie_core::analyzer::{BrowserExtensionInfo, RemnantConfidence, StartupBackend};
+use broomie_core::analyzer::{
+    BrowserExtensionInfo, RemnantConfidence, StartupBackend, UpgradeDecision,
+};
 use broomie_core::platform::TrustStatus;
 use broomie_i18n::tr;
 use rune::{Cx, El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, SegmentedControl, SplitPane, Switch, glyphs,
+    Button, ButtonVariant, Checkbox, ControlSize, SegmentedControl, SplitPane, Switch, TextInput,
+    glyphs,
 };
 
 use crate::components::inspector::{
@@ -15,11 +18,11 @@ use crate::components::inspector::{
     status_pill,
 };
 use crate::state::{
-    AppsSubView, GuiAction, GuiListKind, GuiState, RemnantConfidenceFilter, format_bytes,
-    format_remnant_confidence, format_remnant_kind,
+    AppSortBy, AppsSubView, FilePickTarget, GuiAction, GuiListKind, GuiState,
+    RemnantConfidenceFilter, format_bytes, format_remnant_confidence, format_remnant_kind,
 };
 use crate::theme::BroomieTheme;
-use crate::views::pagination_bar;
+use crate::views::{pagination_bar, pagination_bar_with_page_size, responsive_list_page_size};
 use crate::widgets::GuiHost;
 
 fn format_startup_backend(backend: StartupBackend) -> &'static str {
@@ -36,12 +39,13 @@ pub fn render<S: GuiHost>(
     _host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
-    _cx: &mut Cx<S>,
+    cx: &mut Cx<S>,
     _layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let lang = state.config.lang;
+    let (_win_w, win_h) = cx.window_size();
 
     let sub_labels: Vec<&str> = AppsSubView::ALL
         .iter()
@@ -96,7 +100,7 @@ pub fn render<S: GuiHost>(
         );
 
     let body = match state.apps_subview {
-        AppsSubView::Uninstaller => render_uninstaller(state, theme, dispatch),
+        AppsSubView::Uninstaller => render_uninstaller(state, theme, win_h, dispatch),
         AppsSubView::Orphans => render_orphans(state, theme, dispatch),
         AppsSubView::Outdated => render_outdated(state, theme, dispatch),
         AppsSubView::Startup => render_startup(state, theme, dispatch),
@@ -116,11 +120,85 @@ pub fn render<S: GuiHost>(
 fn render_uninstaller<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
+    win_h: f32,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let lang = state.config.lang;
     let apps = state.filtered_installed_apps();
+    let page_size = responsive_list_page_size(win_h, 310.0, 56.0);
+    let list_max_h = (win_h - 300.0).clamp(240.0, 1400.0);
+
+    let search_input = TextInput::new(&state.widgets.apps_search_edit)
+        .placeholder("Search apps by name, identifier, version, or path...")
+        .label("Search installed apps")
+        .leading_icon(&glyphs::SEARCH)
+        .clear_button()
+        .width(Some(280.0))
+        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.apps_search_edit)
+        .on_change(move |s: &mut S, tx: &mut Tx| {
+            let q = s.gui().widgets.apps_search_edit.text.clone();
+            dispatch(s, tx, GuiAction::SetAppsSearchQuery(q));
+        })
+        .build(k)
+        .key("apps-search-input");
+
+    let mut search_sort_row = row()
+        .key("apps-search-sort-bar")
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(search_input)
+        .child(
+            Button::new("Clear")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(state.apps_search_query.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    s.gui_mut().widgets.apps_search_edit.clear();
+                    dispatch(s, tx, GuiAction::SetAppsSearchQuery(String::new()));
+                })
+                .build(k)
+                .key("apps-search-clear-btn"),
+        )
+        .child(
+            text(format!("{}:", tr(lang, "key.sort")))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+
+    for sort_by in AppSortBy::ALL {
+        let active = state.apps_sort_by == sort_by;
+        search_sort_row = search_sort_row.child(
+            Button::new(sort_by.label())
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetAppsSortBy(sort_by));
+                })
+                .build(k)
+                .key(format!("apps-sort-{}", sort_by.key_slug())),
+        );
+    }
+    search_sort_row = search_sort_row.child(
+        Button::new(if state.apps_sort_desc {
+            "↓ Desc"
+        } else {
+            "↑ Asc"
+        })
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Mini)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleAppsSortDir);
+        })
+        .build(k)
+        .key("apps-sort-dir-btn"),
+    );
 
     let sources: BTreeSet<String> = state
         .installed_apps
@@ -173,11 +251,12 @@ fn render_uninstaller<S: GuiHost>(
         );
     }
 
-    let (start, end, page_bar) = pagination_bar(
+    let (start, end, page_bar) = pagination_bar_with_page_size(
         theme,
         "apps-installed",
         GuiListKind::AppsInstalled,
         apps.len(),
+        page_size,
         state,
         dispatch,
     );
@@ -187,7 +266,7 @@ fn render_uninstaller<S: GuiHost>(
             theme,
             "apps-empty",
             tr(lang, "gui.apps.tab_uninstaller"),
-            "Refresh Apps & Startup to list installed applications and remnants.",
+            "No installed applications match the current filter (or refresh Apps & Startup).",
         ));
     } else {
         let selected_app_id = state
@@ -199,65 +278,77 @@ fn render_uninstaller<S: GuiHost>(
             let selected = selected_app_id == Some(app.identifier.as_str());
             let source_label = format!("{:?}", app.source);
             let ver_label = app.version.as_deref().unwrap_or("—");
+            let date_label = app.installed_at.map(|dt| dt.format("%Y-%m-%d").to_string());
             let size_label = app
                 .estimated_size_bytes
                 .map(format_bytes)
-                .unwrap_or_else(|| "—".to_string());
+                .unwrap_or_else(|| "Unknown".to_string());
             let a11y_label = format!(
-                "{} • {} • v{} • {}",
-                app.name, source_label, ver_label, size_label
+                "{} • {} • v{} • {}{}",
+                app.name,
+                source_label,
+                ver_label,
+                size_label,
+                date_label
+                    .as_deref()
+                    .map(|d| format!(" • {d}"))
+                    .unwrap_or_default()
             );
 
-            list_inner = list_inner.child(
-                row()
-                    .key(format!("installed-app-{i}"))
-                    .role("button")
-                    .label(a11y_label)
-                    .w_full()
-                    .padding(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(k.radius.sm)
-                    .fill(if selected { k.c.layer_02 } else { k.c.layer_01 })
-                    .border(
-                        1.0,
-                        if selected {
-                            k.c.border_focus
-                        } else {
-                            k.c.border_muted
-                        },
-                    )
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SelectInstalledApp(Some(id.clone())));
-                    })
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .gap(2.0)
-                            .child(
-                                text(&app.name)
-                                    .font(k.ty.ui_medium)
-                                    .color(k.c.text_base)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(format!("{} • v{ver_label}", app.identifier))
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(neutral_badge(theme, source_label))
-                    .child(text(size_label).font(k.ty.mono).color(k.c.text_accent)),
-            );
+            let mut row_el = row()
+                .key(format!("installed-app-{i}"))
+                .role("button")
+                .label(a11y_label)
+                .w_full()
+                .padding(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(if selected { k.c.layer_02 } else { k.c.layer_01 })
+                .border(
+                    1.0,
+                    if selected {
+                        k.c.border_focus
+                    } else {
+                        k.c.border_muted
+                    },
+                )
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SelectInstalledApp(Some(id.clone())));
+                })
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(2.0)
+                        .child(
+                            text(&app.name)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!("{} • v{ver_label}", app.identifier))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .truncate(),
+                        ),
+                );
+            if let Some(d) = date_label {
+                row_el =
+                    row_el.child(neutral_badge(theme, d).key(format!("installed-app-date-{i}")));
+            }
+            row_el = row_el
+                .child(neutral_badge(theme, source_label))
+                .child(text(size_label).font(k.ty.mono).color(k.c.text_accent));
+            list_inner = list_inner.child(row_el);
         }
     }
 
     let list_col = col()
         .w_full()
         .min_h(0.0)
-        .max_h(560.0)
+        .max_h(list_max_h)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -294,9 +385,37 @@ fn render_uninstaller<S: GuiHost>(
                 true,
             ));
         }
-        if let Some(bytes) = app.estimated_size_bytes {
-            rcol = rcol.child(kv_row(theme, "Estimated Size", format_bytes(bytes), true));
-        }
+        let app_size_label = app
+            .estimated_size_bytes
+            .map(format_bytes)
+            .unwrap_or_else(|| "Unknown".to_string());
+        let remnants_label = format!(
+            "{} item(s) • {}",
+            remnants.len(),
+            format_bytes(remnants_total)
+        );
+        let total_footprint_label = match app.estimated_size_bytes {
+            Some(bytes) => format_bytes(bytes.saturating_add(remnants_total)),
+            None if remnants_total > 0 => {
+                format!("{} (+ unknown app size)", format_bytes(remnants_total))
+            }
+            None => "Unknown".to_string(),
+        };
+        let installed_date_label = app
+            .installed_at
+            .map(|dt| dt.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| "Unknown".to_string());
+
+        rcol = rcol
+            .child(kv_row(theme, "App Size", app_size_label, true))
+            .child(kv_row(theme, "Remnants Size", remnants_label, true))
+            .child(kv_row(
+                theme,
+                "Total Footprint",
+                total_footprint_label,
+                true,
+            ))
+            .child(kv_row(theme, "Installed Date", installed_date_label, true));
 
         // Deletion Mode & Uninstall toggles
         rcol = rcol
@@ -632,7 +751,7 @@ fn render_uninstaller<S: GuiHost>(
     let inspector = col()
         .w_full()
         .min_h(0.0)
-        .max_h(560.0)
+        .max_h(list_max_h)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -650,6 +769,7 @@ fn render_uninstaller<S: GuiHost>(
         .w_full()
         .min_h(0.0)
         .gap(8.0)
+        .child(search_sort_row)
         .child(filter_row)
         .child(split)
 }
@@ -857,6 +977,8 @@ fn render_outdated<S: GuiHost>(
     let lang = state.config.lang;
     let pkgs = state.filtered_outdated_packages();
 
+    let universal_card = render_universal_upgrade_card(state, theme, dispatch);
+
     let managers: BTreeSet<String> = state
         .outdated_report
         .as_ref()
@@ -916,13 +1038,14 @@ fn render_outdated<S: GuiHost>(
         return col()
             .w_full()
             .min_h(0.0)
-            .gap(8.0)
+            .gap(10.0)
+            .child(universal_card)
             .child(filter_row)
             .child(empty_state(
                 theme,
                 "outdated-empty",
                 tr(lang, "gui.apps.tab_outdated"),
-                "All checked packages are up to date (or scan has not run yet).",
+                tr(lang, "upgrade.empty"),
             ));
     }
 
@@ -1025,10 +1148,370 @@ fn render_outdated<S: GuiHost>(
     col()
         .w_full()
         .min_h(0.0)
-        .gap(8.0)
+        .gap(10.0)
+        .child(universal_card)
         .child(filter_row)
         .child(top_actions)
         .child(list_col)
+}
+
+fn render_universal_upgrade_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.config.lang;
+    let ready_count = state
+        .universal_upgrade_plan
+        .as_ref()
+        .map_or(0, |p| p.ready_count);
+    let snap_enabled = state
+        .universal_upgrade_plan
+        .as_ref()
+        .map_or(state.config.pre_upgrade_snapshot, |p| {
+            p.policy.pre_upgrade_snapshot
+        });
+    let cooldown_days = state
+        .universal_upgrade_plan
+        .as_ref()
+        .map_or(state.config.min_release_age_days, |p| {
+            p.policy.min_release_age_days
+        });
+
+    let preview_btn = Button::new(tr(lang, "upgrade.preview_plan"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::PlanUniversalUpgrade);
+        })
+        .build(k)
+        .key("upgrade-preview-plan-btn");
+
+    let dry_run_btn = Button::new("Dry-Run")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .disabled(ready_count == 0)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::RequestApplyUniversalUpgrade { dry_run: true },
+            );
+        })
+        .build(k)
+        .key("upgrade-dry-run-btn");
+
+    let apply_btn = Button::new(tr(lang, "upgrade.apply_ready"))
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .disabled(ready_count == 0)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::RequestApplyUniversalUpgrade { dry_run: false },
+            );
+        })
+        .build(k)
+        .key("upgrade-apply-ready-btn");
+
+    let export_bundle_btn = Button::new(tr(lang, "upgrade.bundle_export"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ExportMachineBundle { out_path: None });
+        })
+        .build(k)
+        .key("upgrade-bundle-export-btn");
+
+    let diff_bundle_btn = Button::new(tr(lang, "upgrade.bundle_diff"))
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::PickFile(FilePickTarget::MachineBundleBaseline),
+            );
+        })
+        .build(k)
+        .key("upgrade-bundle-diff-btn");
+
+    let mut body = col().w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                status_pill(
+                    theme,
+                    format!(
+                        "{}: {}",
+                        tr(lang, "upgrade.snapshot_hook"),
+                        if snap_enabled { "Enabled" } else { "Off" }
+                    ),
+                    if snap_enabled {
+                        k.c.success.fg
+                    } else {
+                        k.c.text_muted
+                    },
+                    if snap_enabled {
+                        k.c.success.bg
+                    } else {
+                        k.c.layer_02
+                    },
+                    if snap_enabled {
+                        k.c.success.border
+                    } else {
+                        k.c.border_muted
+                    },
+                )
+                .key("upgrade-snapshot-indicator"),
+            )
+            .child(neutral_badge(theme, format!("Cooldown: {cooldown_days}d")))
+            .child(
+                text(tr(lang, "upgrade.cooldown_note"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            ),
+    );
+
+    if let Some(plan) = &state.universal_upgrade_plan {
+        body = body.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .child(status_pill(
+                    theme,
+                    format!("{}: {}", tr(lang, "upgrade.status_ready"), plan.ready_count),
+                    k.c.success.fg,
+                    k.c.success.bg,
+                    k.c.success.border,
+                ))
+                .child(neutral_badge(
+                    theme,
+                    format!(
+                        "{}: {}",
+                        tr(lang, "upgrade.status_pinned"),
+                        plan.skipped_pinned_count
+                    ),
+                ))
+                .child(neutral_badge(
+                    theme,
+                    format!(
+                        "{}: {}",
+                        tr(lang, "upgrade.status_cooldown"),
+                        plan.skipped_cooldown_count
+                    ),
+                ))
+                .child(neutral_badge(
+                    theme,
+                    format!(
+                        "{}: {}",
+                        tr(lang, "upgrade.status_manual"),
+                        plan.manual_only_count
+                    ),
+                ))
+                .child(neutral_badge(
+                    theme,
+                    format!("{} manager(s) checked", plan.checked_managers.len()),
+                )),
+        );
+
+        for (idx, item) in plan.items.iter().take(30).enumerate() {
+            let (dec_label, dec_role) = match &item.decision {
+                UpgradeDecision::Ready => {
+                    (tr(lang, "upgrade.status_ready").to_string(), k.c.success)
+                }
+                UpgradeDecision::SkippedPinned => {
+                    (tr(lang, "upgrade.status_pinned").to_string(), k.c.info)
+                }
+                UpgradeDecision::SkippedCooldown {
+                    age_days,
+                    required_days,
+                } => (
+                    format!(
+                        "{} ({age_days}d < {required_days}d)",
+                        tr(lang, "upgrade.status_cooldown")
+                    ),
+                    k.c.warning,
+                ),
+                UpgradeDecision::SkippedFiltered => ("Filtered".to_string(), k.c.info),
+                UpgradeDecision::ManualOnly { reason } => (
+                    format!("{}: {reason}", tr(lang, "upgrade.status_manual")),
+                    k.c.warning,
+                ),
+            };
+            body = body.child(
+                row()
+                    .key(format!("upgrade-plan-item-{idx}"))
+                    .role("group")
+                    .label(format!(
+                        "[{}] {} ({} -> {}) — {dec_label}",
+                        item.candidate.manager,
+                        item.candidate.name,
+                        item.candidate.current_version,
+                        item.candidate.latest_version
+                    ))
+                    .w_full()
+                    .padding(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_muted)
+                    .child(neutral_badge(theme, &item.candidate.manager))
+                    .child(
+                        text(&item.candidate.name)
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(
+                        text(format!(
+                            "{} -> {}",
+                            item.candidate.current_version, item.candidate.latest_version
+                        ))
+                        .font(k.ty.mono)
+                        .color(k.c.text_accent),
+                    )
+                    .child(spacer())
+                    .child(status_pill(
+                        theme,
+                        dec_label,
+                        dec_role.fg,
+                        dec_role.bg,
+                        dec_role.border,
+                    )),
+            );
+        }
+    }
+
+    if let Some(res) = &state.universal_upgrade_result {
+        let mut res_col = col()
+            .key("upgrade-apply-result")
+            .w_full()
+            .padding(8.0)
+            .gap(4.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_muted)
+            .child(kv_row(
+                theme,
+                "Upgrade Result",
+                format!(
+                    "{} succeeded, {} failed, {} skipped{}",
+                    res.succeeded,
+                    res.failed,
+                    res.skipped,
+                    if res.dry_run { " [Dry-Run]" } else { "" }
+                ),
+                true,
+            ));
+        if let Some(snap) = &res.snapshot {
+            res_col = res_col.child(kv_row(
+                theme,
+                tr(lang, "upgrade.snapshot_hook"),
+                format!("{} — {}", snap.provider, snap.detail),
+                false,
+            ));
+        }
+        body = body.child(res_col);
+    }
+
+    if let Some(bundle) = &state.machine_bundle {
+        let mut bundle_summary = format!(
+            "# Broomie Machine Bundle (schema v{})\nos={}\narch={}\nhostname={}\nmanagers={}\n",
+            bundle.schema_version,
+            bundle.os,
+            bundle.arch,
+            bundle.hostname,
+            bundle.managers.join(","),
+        );
+        for pkg in &bundle.packages {
+            bundle_summary.push_str(&format!("{}:{}@{}\n", pkg.manager, pkg.name, pkg.version));
+        }
+        body = body.child(
+            row()
+                .key("upgrade-machine-bundle-card")
+                .w_full()
+                .padding(8.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .child(
+                    text(format!(
+                        "Bundle ({} / {}): {} package(s) across {} manager(s), {} Sparkle app(s)",
+                        bundle.os,
+                        bundle.arch,
+                        bundle.packages.len(),
+                        bundle.managers.len(),
+                        bundle.sparkle_apps.len()
+                    ))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base),
+                )
+                .child(spacer())
+                .child(
+                    Button::new("Copy Bundle")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::CopyText {
+                                    text: bundle_summary.clone(),
+                                    toast_message: "Copied Machine Bundle manifest".to_string(),
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("upgrade-bundle-copy-btn"),
+                ),
+        );
+    }
+
+    if let Some(diff) = &state.machine_bundle_diff {
+        body = body.child(
+            kv_row(
+                theme,
+                tr(lang, "upgrade.bundle_diff"),
+                format!(
+                    "+{} added • -{} removed • ~{} changed • {} unchanged",
+                    diff.added.len(),
+                    diff.removed.len(),
+                    diff.changed.len(),
+                    diff.unchanged_count
+                ),
+                true,
+            )
+            .key("upgrade-machine-bundle-diff"),
+        );
+    }
+
+    section_card(
+        theme,
+        "apps-universal-upgrade-card",
+        tr(lang, "upgrade.title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        vec![
+            preview_btn,
+            dry_run_btn,
+            apply_btn,
+            export_bundle_btn,
+            diff_bundle_btn,
+        ],
+        body,
+    )
 }
 
 fn render_startup<S: GuiHost>(

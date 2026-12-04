@@ -1,8 +1,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 
 use crate::app::{
-    AppState, CleanerSubView, DevSubView, DiskSubView, RadarSubView, RecoverySubView, TabId,
-    ToolsSubView,
+    AppState, CleanerSubView, DevSubView, DiskSubView, MonitorSubView, RadarSubView,
+    RecoverySubView, TabId, ToolsSubView,
 };
 
 /// Semantic actions driving the Elm/TEA update loop.
@@ -13,6 +13,8 @@ pub enum Action {
     SelectTab(TabId),
     MoveUp,
     MoveDown,
+    PageUp,
+    PageDown,
     MoveLeft,
     MoveRight,
     EnterItem,
@@ -47,6 +49,21 @@ pub enum Action {
     CycleIconSet,
     ToggleFocusPane,
     SortProcesses,
+    CycleAppsSort,
+    ToggleAppsSortDir,
+    InspectVolumeSpaceBreakdown,
+    CycleDiskColorMode,
+    BasketAddFocused,
+    BasketConfirmClean,
+    BasketClear,
+    OpenUpgradesSubView,
+    PlanUniversalUpgrade,
+    ApplyUniversalUpgrade,
+    ExportMachineBundle,
+    RecoveryCreateDdrescueImage,
+    RecoverySearchLostPartitions,
+    RecoveryScanSelectedPartition,
+    SelectMonitorSubView(MonitorSubView),
     CycleLogFilter,
     CopyBugReport,
     CopyOptimizationCmd,
@@ -217,6 +234,8 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
 
         KeyCode::Up | KeyCode::Char('k') => Action::MoveUp,
         KeyCode::Down | KeyCode::Char('j') => Action::MoveDown,
+        KeyCode::PageUp => Action::PageUp,
+        KeyCode::PageDown => Action::PageDown,
         KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('[') => Action::MoveLeft,
         KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(']') => Action::MoveRight,
         KeyCode::Enter => Action::EnterItem,
@@ -227,13 +246,32 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('a') => {
             if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Optimize {
                 Action::EnterItem
+            } else if state.active_tab == TabId::Disk
+                && matches!(
+                    state.disk_subview,
+                    DiskSubView::Tree | DiskSubView::LargeOld
+                )
+            {
+                Action::BasketAddFocused
             } else {
                 Action::SelectSafe
             }
         }
         KeyCode::Char('s') | KeyCode::Char('r') => Action::TriggerScan,
-        KeyCode::Char('c') => Action::TriggerClean,
-        KeyCode::Char('e') => Action::OpenElevationModal,
+        KeyCode::Char('c') => {
+            if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::Tree {
+                Action::CycleDiskColorMode
+            } else {
+                Action::TriggerClean
+            }
+        }
+        KeyCode::Char('e') => {
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Upgrades {
+                Action::ExportMachineBundle
+            } else {
+                Action::OpenElevationModal
+            }
+        }
         KeyCode::Char('y') => {
             if state.active_tab == TabId::Logs {
                 Action::CopyBugReport
@@ -255,6 +293,11 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         {
             Action::ToggleDiskBarMode
         }
+        KeyCode::Char('v') if state.active_tab == TabId::Disk => {
+            Action::InspectVolumeSpaceBreakdown
+        }
+        KeyCode::Char('B') if state.active_tab == TabId::Disk => Action::BasketConfirmClean,
+        KeyCode::Char('X') if state.active_tab == TabId::Disk => Action::BasketClear,
         KeyCode::Char('m')
             if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::LargeOld =>
         {
@@ -342,6 +385,16 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         }
         KeyCode::Char('S') => Action::SaveConfig,
         KeyCode::Char('o') if state.active_tab == TabId::Monitor => Action::SortProcesses,
+        KeyCode::Char('o')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Apps =>
+        {
+            Action::CycleAppsSort
+        }
+        KeyCode::Char('O')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Apps =>
+        {
+            Action::ToggleAppsSortDir
+        }
 
         // Agents-specific keys (`x` graceful reap, `X` force tree kill, `z` zombie parent, `R` reap all orphans)
         KeyCode::Char('x') if state.active_tab == TabId::Agents => Action::ReapSelected,
@@ -400,6 +453,18 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
                 ) =>
         {
             Action::RecoveryCreateImage
+        }
+        KeyCode::Char('D') if state.active_tab == TabId::Recovery => {
+            Action::RecoveryCreateDdrescueImage
+        }
+        KeyCode::Char('P') if state.active_tab == TabId::Recovery => {
+            Action::RecoverySearchLostPartitions
+        }
+        KeyCode::Char('v')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::Partitions =>
+        {
+            Action::RecoveryScanSelectedPartition
         }
         KeyCode::Char('x')
             if state.active_tab == TabId::Recovery

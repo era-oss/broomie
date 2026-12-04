@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use broomie_core::analyzer::DedupeAction;
+use broomie_core::analyzer::{DedupeAction, DiskColorMode};
 use broomie_core::recovery::{ConflictPolicy, MediaCategory, ScanMode};
 use broomie_core::{AutoStartMode, DeletionMode, ScanProfile};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -75,6 +75,8 @@ pub enum Commands {
     Uninstall(UninstallArgs),
     /// Show live system health, resource telemetry, hardware status, and top networked processes
     Status(StatusArgs),
+    /// Direct live telemetry probes: per-process bandwidth, deep sensors, and boot-time Gantt profiler
+    Telemetry(TelemetryArgs),
     /// Sample predictive S.M.A.R.T. drive health, Backblaze counters, and longitudinal trends
     Smart(SmartArgs),
     /// Inspect cloud sync storage or dehydrate aged local cloud copies without deleting cloud data
@@ -87,6 +89,10 @@ pub enum Commands {
     Update(UpdateArgs),
     /// Check installed package managers for outdated packages
     Outdated(OutdatedArgs),
+    /// Universal 20+ package manager upgrade planner & executor with cooldown and pinning
+    Upgrade(UpgradeArgs),
+    /// Export or diff declarative machine package & Sparkle app bundles
+    Bundle(BundleArgs),
     /// Scan for host-specific system optimizations or apply a recommendation
     Optimize(OptimizeArgs),
     /// Show recent cleaning and optimization audit history
@@ -420,6 +426,23 @@ pub enum DevSubcommand {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DiskColorModeArg {
+    Type,
+    Age,
+    Size,
+}
+
+impl From<DiskColorModeArg> for DiskColorMode {
+    fn from(value: DiskColorModeArg) -> Self {
+        match value {
+            DiskColorModeArg::Type => DiskColorMode::ByType,
+            DiskColorModeArg::Age => DiskColorMode::ByAge,
+            DiskColorModeArg::Size => DiskColorMode::BySize,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct AnalyzeArgs {
     /// Target directory or file path to analyze (defaults to current working directory)
@@ -433,6 +456,12 @@ pub struct AnalyzeArgs {
     /// Optional minimum file age in days
     #[arg(long)]
     pub age_days: Option<u64>,
+    /// Inspect OS/APFS volume space breakdown (purgeable, local snapshots, container siblings, hidden)
+    #[arg(long)]
+    pub breakdown: bool,
+    /// Display visual category, age bucket, or relative size tags alongside top entries
+    #[arg(long, value_enum)]
+    pub color_by: Option<DiskColorModeArg>,
     /// Save a persistent disk tree snapshot with an optional label
     #[arg(long, value_name = "LABEL")]
     pub save_snapshot: Option<Option<String>>,
@@ -798,6 +827,49 @@ pub struct StatusArgs {
     /// Optional maximum number of ticks to emit in --watch mode
     #[arg(long)]
     pub count: Option<usize>,
+    /// Include live per-process and per-host network bandwidth telemetry
+    #[arg(long)]
+    pub bandwidth: bool,
+    /// Opt-in packet-capable probe when sampling bandwidth (falls back safely if unavailable)
+    #[arg(long)]
+    pub packet_probe: bool,
+    /// Include deep platform sensors (Apple Silicon power/thermals, Linux PSI, GPU/VRAM)
+    #[arg(long)]
+    pub sensors: bool,
+    /// Include OS boot-time Gantt profiler breakdown
+    #[arg(long)]
+    pub boot: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TelemetryArgs {
+    #[command(subcommand)]
+    pub command: TelemetrySubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TelemetrySubcommand {
+    /// Sample live per-process and per-host network bandwidth
+    Bandwidth {
+        /// Opt-in packet-capable probe (Linux CAP_NET_RAW; falls back safely when unavailable)
+        #[arg(long)]
+        packet_probe: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sample deep platform sensors (Apple Silicon power/thermals, Linux PSI, GPU/VRAM)
+    Sensors {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Profile OS boot phases and slowest startup services
+    Boot {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -992,6 +1064,65 @@ pub struct OutdatedArgs {
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UpgradeArgs {
+    /// Execute eligible Ready upgrades (default is read-only preview)
+    #[arg(long)]
+    pub apply: bool,
+    /// Simulate upgrade execution without spawning package managers
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt when --apply is used
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Include only these package manager IDs (repeatable)
+    #[arg(long = "manager", value_name = "M")]
+    pub manager: Vec<String>,
+    /// Exclude these package manager IDs (repeatable)
+    #[arg(long = "exclude-manager", value_name = "M")]
+    pub exclude_manager: Vec<String>,
+    /// Pin packages (name or manager:name) so they are skipped during upgrade (repeatable)
+    #[arg(long = "pin", value_name = "PKG")]
+    pub pin: Vec<String>,
+    /// Minimum release age in days required before upgrading (supply-chain cooldown)
+    #[arg(long, value_name = "N")]
+    pub min_age_days: Option<u32>,
+    /// Opt-in pre-upgrade CoW/Time Machine snapshot hook before applying upgrades
+    #[arg(long)]
+    pub snapshot: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BundleArgs {
+    #[command(subcommand)]
+    pub command: BundleSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BundleSubcommand {
+    /// Export installed package managers and Sparkle apps into a declarative MachineBundle JSON
+    Export {
+        /// Optional output file path for the MachineBundle JSON
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Diff the current machine's installed packages against a baseline MachineBundle JSON file
+    Diff {
+        /// Path to baseline MachineBundle JSON file
+        #[arg(value_name = "BASELINE_FILE")]
+        baseline: PathBuf,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1206,6 +1337,8 @@ pub enum RecoverSubcommand {
     Export(RecoverExportArgs),
     /// Create or resume a byte-to-byte disk image (.img + .map)
     Image(RecoverImageArgs),
+    /// Search for existing, backup-GPT, or lost/deleted partitions (strictly read-only)
+    Partitions(RecoverPartitionsArgs),
     /// List, inspect, or delete saved recovery scan sessions
     Sessions(RecoverSessionsArgs),
 }
@@ -1368,9 +1501,21 @@ pub struct RecoverImageArgs {
     /// Destination .img output file (must be on a separate drive)
     #[arg(long)]
     pub out: PathBuf,
-    /// Optional .map resume file path
+    /// Optional .map / GNU .mapfile resume file path
     #[arg(long)]
     pub map: Option<PathBuf>,
+    /// Use the 4-phase GNU ddrescue-style engine (Copy -> Trim -> Scrape -> Retry) with bad-sector heatmap
+    #[arg(long)]
+    pub ddrescue: bool,
+    /// Maximum retry passes over bad sectors in --ddrescue Phase 4 (default: 2)
+    #[arg(long, default_value_t = 2, value_name = "N")]
+    pub retries: u32,
+    /// Skip distance in bytes on read error during --ddrescue Phase 1 (default: 65536)
+    #[arg(long, default_value = "65536", value_parser = parse_human_size, value_name = "BYTES")]
+    pub skip_size: u64,
+    /// Cluster/block read size in bytes during --ddrescue Phase 1 (default: 65536)
+    #[arg(long, default_value = "65536", value_parser = parse_human_size, value_name = "BYTES")]
+    pub block_size: u64,
     /// Explicitly allow imaging when backing physical drive relationship is Unknown (SameDrive remains blocked)
     #[arg(long)]
     pub allow_unknown_dest: bool,
@@ -1386,6 +1531,21 @@ pub struct RecoverImageArgs {
     /// Submit the disk imaging job to the background daemon and return immediately
     #[arg(long)]
     pub detach: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverPartitionsArgs {
+    /// Source block device or disk image to inspect (strictly read-only)
+    pub source: PathBuf,
+    /// Virtually scan a discovered partition by 1-based index (read-only SliceReadAt; never modifies MBR/GPT)
+    #[arg(long, value_name = "INDEX")]
+    pub scan_partition: Option<u32>,
+    /// Scan mode when --scan-partition is specified
+    #[arg(long, value_enum, default_value_t = ScanModeArg::Unused)]
+    pub mode: ScanModeArg,
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,

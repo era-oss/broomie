@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use broomie_analyzer::{AppRemnant, LargeFileEntry};
+use broomie_analyzer::{AppRemnant, BasketItem, LargeFileEntry};
 use broomie_cleaners::{
     CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
     execute_sqlite_domain_prune, execute_sqlite_vacuum,
@@ -917,6 +917,15 @@ impl SafetyGuard {
             return Ok(());
         }
 
+        if matches!(item.method, CleanMethod::FileDelete)
+            && broomie_platform::is_cloud_placeholder(&item.path)
+        {
+            let msg = "Cloud-only dataless placeholder skipped (0 local bytes)".to_string();
+            batch.push_audit(item, mode, "Skipped", Some(msg.clone()));
+            batch.push_skipped(item, msg);
+            return Ok(());
+        }
+
         if matches!(item.method, CleanMethod::CloudDehydrate)
             && let Err(err) =
                 self.validate_cloud_dehydrate_target(&item.path, item.allowed_root.as_deref())
@@ -1732,6 +1741,38 @@ pub fn clean_item_from_large_file(entry: &LargeFileEntry) -> CleanItem {
         active_pids: Vec::new(),
         activity: None,
         notes: Some(format!("Modified at {}", entry.modified_at.to_rfc3339())),
+    }
+}
+
+/// Converts a space-lens [`BasketItem`] into a [`CleanItem`] routed through [`SafetyGuard`].
+pub fn clean_item_from_basket_item(item: &BasketItem) -> CleanItem {
+    CleanItem {
+        id: format!("basket:{}", item.path.to_string_lossy()),
+        cleaner_id: "space_lens_basket".to_string(),
+        label: format!(
+            "Basket ({:?}): {}",
+            item.category,
+            item.path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| item.path.to_string_lossy().into_owned())
+        ),
+        path: item.path.clone(),
+        allowed_root: item.path.parent().map(Path::to_path_buf),
+        size_bytes: item.size_bytes,
+        file_count: 1,
+        category: CleanerCategory::Disk,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: Some(format!(
+            "Space-lens collector basket ({}, {:?})",
+            if item.is_dir { "directory" } else { "file" },
+            item.category
+        )),
     }
 }
 

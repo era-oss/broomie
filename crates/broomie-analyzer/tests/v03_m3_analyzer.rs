@@ -390,6 +390,7 @@ fn f09_windows_silent_uninstall_plans_detect_all_frameworks_and_reg_backup() {
         version: Some("1.0".to_string()),
         install_path: None,
         estimated_size_bytes: None,
+        installed_at: None,
         source: AppSource::WindowsUninstall,
     };
     let msi_plan = infer_windows_silent_uninstall_plan(&msi_app).unwrap();
@@ -413,6 +414,7 @@ fn f09_windows_silent_uninstall_plans_detect_all_frameworks_and_reg_backup() {
         version: None,
         install_path: Some(PathBuf::from(r"C:\Program Files\AcmeInno")),
         estimated_size_bytes: None,
+        installed_at: None,
         source: AppSource::WindowsUninstall,
     };
     let inno_plan = infer_windows_silent_uninstall_plan(&inno_app).unwrap();
@@ -470,6 +472,7 @@ fn f09_windows_silent_uninstall_plans_detect_all_frameworks_and_reg_backup() {
         version: Some("11.2401.0.0".to_string()),
         install_path: None,
         estimated_size_bytes: None,
+        installed_at: None,
         source: AppSource::WindowsUninstall,
     };
     let msix_plan = infer_windows_silent_uninstall_plan(&msix_app).unwrap();
@@ -542,6 +545,7 @@ fn f09_forced_uninstall_and_app_factory_reset_remnants() {
         version: Some("2.0".to_string()),
         install_path: Some(app_bundle.clone()),
         estimated_size_bytes: None,
+        installed_at: None,
         source: AppSource::MacAppBundle,
     };
 

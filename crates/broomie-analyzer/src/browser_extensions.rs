@@ -93,6 +93,7 @@ fn entry_size_bytes_safe(path: &Path) -> u64 {
     }
     let mut total: u64 = 0;
     for entry in WalkDir::new(path)
+        .parallelism(jwalk::Parallelism::Serial)
         .skip_hidden(false)
         .follow_links(false)
         .into_iter()

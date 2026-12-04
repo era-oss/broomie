@@ -76,6 +76,7 @@ pub struct ToolAnnotations {
     pub read_only_hint: bool,
     pub destructive_hint: bool,
     pub idempotent_hint: bool,
+    pub open_world_hint: bool,
 }
 
 impl ToolAnnotations {
@@ -85,6 +86,7 @@ impl ToolAnnotations {
             read_only_hint: true,
             destructive_hint: false,
             idempotent_hint: true,
+            open_world_hint: false,
         }
     }
 }

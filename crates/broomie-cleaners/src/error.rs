@@ -31,6 +31,17 @@ pub enum CleanerError {
     #[error("Invalid cleaner target: {0}")]
     InvalidTarget(String),
 
+    /// Specific cleaner module failed during scan (preserves module ID and name for tracing).
+    #[error("module '{module_id}' ({module_name}) failed: {message}")]
+    ModuleScanFailed {
+        /// Stable cleaner module identifier (e.g. `"dev.projects"`).
+        module_id: String,
+        /// Human-readable cleaner module name.
+        module_name: String,
+        /// Underlying failure message.
+        message: String,
+    },
+
     /// Scan was cancelled via [`tokio_util::sync::CancellationToken`].
     #[error("Scan cancelled")]
     Cancelled,

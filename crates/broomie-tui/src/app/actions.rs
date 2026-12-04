@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use broomie_core::analyzer::{
-    DedupeAction, LargeOldFilter, SecretFindingKind, official_uninstaller_warning,
+    BasketAddOutcome, DedupeAction, DiskColorMode, LargeOldFilter, SecretFindingKind,
+    UpgradeDecision, official_uninstaller_warning,
 };
 use broomie_core::cleaners::dev::docker::conflicting_prune_item_ids;
 use broomie_core::cleaners::privacy::os_traces_to_clean_items;
@@ -13,7 +14,10 @@ use broomie_core::monitor::{AgentState, ReapAction};
 use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, PrivilegeLevel,
 };
-use broomie_core::recovery::{ConflictPolicy, ScanMode};
+use broomie_core::recovery::{
+    ConflictPolicy, DdrescueOptions, RecoveryScanConfig, RecoverySourceKind, ScanCategories,
+    ScanMode,
+};
 use broomie_core::{
     AutoStartMode, CoreCommand, DEFAULT_UPDATE_REPO, DeletionMode, Language, OptimizationAction,
     OptimizationRecommendation, ScanProfile, UpdatePackage, clean_item_from_duplicate_path,
@@ -32,12 +36,12 @@ use crate::i18n::{language_name, next_language, tr};
 use crate::theme::{next_theme, theme_name};
 
 use super::state::{
-    AiModelListRow, AppState, BusyOp, CleanerSubView, CommandPaletteState, ConfirmAction,
-    ConfirmModal, DASHBOARD_ACTIONS_COUNT, DevSubView, DiskSubView, DupeListRow, ElevationModal,
-    ElevationTarget, FocusPane, GitHygieneRow, LARGE_FILE_THRESHOLDS_MB, LogFilter,
-    MediaDupeListRow, ProcessSort, RadarSubView, RecoverySubView, SETTINGS_COUNT, StatusLevel,
-    TabId, ToolsSubView, TuiEffect, clamp_index, find_relative_breadcrumb, rect_contains,
-    sanitize_drive_image_stem, shift_index, shift_wrap,
+    AiModelListRow, AppSortBy, AppState, BusyOp, CleanerSubView, CommandPaletteState,
+    ConfirmAction, ConfirmModal, DASHBOARD_ACTIONS_COUNT, DevSubView, DiskSubView, DupeListRow,
+    ElevationModal, ElevationTarget, FocusPane, GitHygieneRow, LARGE_FILE_THRESHOLDS_MB, LogFilter,
+    MediaDupeListRow, MonitorSubView, ProcessSort, RadarSubView, RecoverySubView, SETTINGS_COUNT,
+    StatusLevel, TabId, ToolsSubView, TuiEffect, clamp_index, find_relative_breadcrumb,
+    rect_contains, sanitize_drive_image_stem, shift_index, shift_wrap,
 };
 
 impl AppState {
@@ -144,6 +148,132 @@ impl AppState {
                     ProcessSort::Pid => ProcessSort::Cpu,
                 };
                 self.monitor_selected = 0;
+            }
+            Action::CycleAppsSort => {
+                self.apps_sort_by = match self.apps_sort_by {
+                    AppSortBy::Name => AppSortBy::Size,
+                    AppSortBy::Size => AppSortBy::InstallDate,
+                    AppSortBy::InstallDate => AppSortBy::Source,
+                    AppSortBy::Source => AppSortBy::Name,
+                };
+                self.tools_selected = 0;
+                self.mark_dirty_and_clamp_selections();
+            }
+            Action::ToggleAppsSortDir => {
+                self.apps_sort_desc = !self.apps_sort_desc;
+                self.tools_selected = 0;
+                self.mark_dirty_and_clamp_selections();
+            }
+            Action::InspectVolumeSpaceBreakdown => {
+                self.active_tab = TabId::Disk;
+                let root = self
+                    .disk_tree
+                    .as_ref()
+                    .map(|n| n.path.clone())
+                    .unwrap_or_else(|| self.paths.home.clone());
+                let scanned_bytes = self.disk_tree.as_ref().map_or(0, |n| n.size_bytes);
+                let cloud_apparent_bytes = self
+                    .cloud_storage
+                    .as_ref()
+                    .map_or(0, |c| c.total_hydrated_bytes);
+                self.start_busy(
+                    BusyOp::VolumeSpaceBreakdown,
+                    Some(tr(self.language, "space_lens.breakdown_title").to_string()),
+                );
+                effects.push(TuiEffect::DispatchCore(
+                    CoreCommand::InspectVolumeSpaceBreakdown {
+                        root,
+                        scanned_bytes,
+                        cloud_apparent_bytes,
+                    },
+                ));
+            }
+            Action::CycleDiskColorMode => {
+                self.disk_color_mode = match self.disk_color_mode {
+                    DiskColorMode::ByType => DiskColorMode::ByAge,
+                    DiskColorMode::ByAge => DiskColorMode::BySize,
+                    DiskColorMode::BySize => DiskColorMode::ByType,
+                };
+                let label = match self.disk_color_mode {
+                    DiskColorMode::ByType => tr(self.language, "space_lens.color_by_type"),
+                    DiskColorMode::ByAge => tr(self.language, "space_lens.color_by_age"),
+                    DiskColorMode::BySize => tr(self.language, "space_lens.color_by_size"),
+                };
+                self.set_banner(StatusLevel::Info, label);
+            }
+            Action::BasketAddFocused => {
+                self.add_focused_disk_node_to_basket();
+            }
+            Action::BasketConfirmClean => {
+                self.request_clean_collector_basket();
+            }
+            Action::BasketClear => {
+                self.collector_basket.clear();
+                self.set_banner(
+                    StatusLevel::Info,
+                    tr(self.language, "space_lens.basket_clear"),
+                );
+            }
+            Action::OpenUpgradesSubView => {
+                self.active_tab = TabId::Tools;
+                self.tools_subview = ToolsSubView::Upgrades;
+                self.focus_pane = FocusPane::Master;
+                self.tools_selected = 0;
+                if self.universal_upgrade_plan.is_none() {
+                    self.start_busy(
+                        BusyOp::UniversalUpgradePlan,
+                        Some(tr(self.language, "upgrade.preview_plan").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::PlanUniversalUpgrade {
+                        policy_override: None,
+                    }));
+                }
+            }
+            Action::PlanUniversalUpgrade => {
+                self.active_tab = TabId::Tools;
+                self.tools_subview = ToolsSubView::Upgrades;
+                self.focus_pane = FocusPane::Master;
+                self.start_busy(
+                    BusyOp::UniversalUpgradePlan,
+                    Some(tr(self.language, "upgrade.preview_plan").to_string()),
+                );
+                effects.push(TuiEffect::DispatchCore(CoreCommand::PlanUniversalUpgrade {
+                    policy_override: None,
+                }));
+            }
+            Action::ApplyUniversalUpgrade => {
+                self.active_tab = TabId::Tools;
+                self.tools_subview = ToolsSubView::Upgrades;
+                effects.extend(self.request_apply_universal_upgrade());
+            }
+            Action::ExportMachineBundle => {
+                self.start_busy(
+                    BusyOp::MachineBundleExport,
+                    Some(tr(self.language, "upgrade.bundle_export").to_string()),
+                );
+                effects.push(TuiEffect::DispatchCore(CoreCommand::ExportMachineBundle {
+                    out_path: None,
+                }));
+            }
+            Action::RecoveryCreateDdrescueImage => {
+                effects.extend(self.request_create_ddrescue_image());
+            }
+            Action::RecoverySearchLostPartitions => {
+                self.active_tab = TabId::Recovery;
+                self.recovery_subview = RecoverySubView::Partitions;
+                self.focus_pane = FocusPane::Master;
+                effects.extend(self.request_search_lost_partitions());
+            }
+            Action::RecoveryScanSelectedPartition => {
+                effects.extend(self.request_scan_selected_lost_partition());
+            }
+            Action::SelectMonitorSubView(sub) => {
+                self.active_tab = TabId::Monitor;
+                self.monitor_subview = sub;
+                self.focus_pane = FocusPane::Master;
+                self.inspector_scroll = 0;
+                self.inspector_max_scroll = None;
+                effects.extend(self.effects_for_monitor_subview());
             }
             Action::SaveConfig => {
                 self.config.theme = self.theme_kind;
@@ -516,11 +646,58 @@ impl AppState {
                                 dry_run: false,
                             }));
                         }
+                        ConfirmAction::CleanCollectorBasket { items } => {
+                            let label = tr(self.language, "status.cleaning").to_string();
+                            self.start_busy(BusyOp::Clean, Some(label));
+                            effects.push(TuiEffect::DispatchCore(
+                                CoreCommand::CleanCollectorBasket {
+                                    items,
+                                    mode: DeletionMode::Trash,
+                                },
+                            ));
+                        }
+                        ConfirmAction::ApplyUniversalUpgrade => {
+                            if let Some(plan) = self.universal_upgrade_plan.clone() {
+                                let label = tr(self.language, "upgrade.apply_ready").to_string();
+                                self.start_busy(BusyOp::UniversalUpgradeApply, Some(label));
+                                effects.push(TuiEffect::DispatchCore(
+                                    CoreCommand::ApplyUniversalUpgrade {
+                                        plan: Box::new(plan),
+                                        dry_run: false,
+                                    },
+                                ));
+                            }
+                        }
+                        ConfirmAction::CreateDdrescueImage {
+                            source_path,
+                            image_path,
+                            mapfile_path,
+                            options,
+                        } => {
+                            let label = tr(self.language, "recovery.ddrescue.title").to_string();
+                            self.start_busy(BusyOp::RecoveryDdrescue, Some(label));
+                            effects.push(TuiEffect::DispatchCore(
+                                CoreCommand::CreateDdrescueImage {
+                                    source_path,
+                                    image_path,
+                                    mapfile_path,
+                                    options,
+                                },
+                            ));
+                        }
                     }
                 }
             }
             Action::MoveUp => self.move_selection(-1),
             Action::MoveDown => self.move_selection(1),
+            Action::PageUp => {
+                let step = (self.list_body_area.height as isize).max(1);
+                self.move_selection(-step);
+            }
+            Action::PageDown => {
+                let step = (self.list_body_area.height as isize).max(1);
+                self.move_selection(step);
+            }
             Action::MoveLeft => effects.extend(self.switch_subview(-1)),
             Action::MoveRight => effects.extend(self.switch_subview(1)),
             Action::EnterItem => {
@@ -730,7 +907,7 @@ impl AppState {
                         RecoverySubView::DeepScan => {
                             effects.extend(self.request_recovery_export());
                         }
-                        RecoverySubView::SessionsImaging => {}
+                        RecoverySubView::SessionsImaging | RecoverySubView::Partitions => {}
                     }
                 } else if self.active_tab == TabId::JunkRadar
                     && self.radar_subview == RadarSubView::Sentinel
@@ -1935,6 +2112,8 @@ impl AppState {
                 self.logs_selected = 0;
                 self.recovery_trash_selected = 0;
                 self.recovery_candidate_selected = 0;
+                self.lost_partition_selected = 0;
+                self.bandwidth_selected = 0;
                 self.mark_selection_dirty();
             }
         }
@@ -1977,6 +2156,14 @@ impl AppState {
                 }
                 eff
             }
+            RecoverySubView::Partitions => {
+                if self.recovery_drives.is_empty() {
+                    self.start_busy(BusyOp::RecoveryDrives, Some(label));
+                    vec![TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives)]
+                } else {
+                    Vec::new()
+                }
+            }
         }
     }
 
@@ -1990,14 +2177,17 @@ impl AppState {
                 }
                 eff
             }
-            TabId::Monitor => {
-                vec![
-                    TuiEffect::DispatchCore(CoreCommand::SampleResources),
-                    TuiEffect::DispatchCore(CoreCommand::SampleHardwareHealth),
-                    TuiEffect::DispatchCore(CoreCommand::SamplePredictiveSmart),
-                    TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork { top: 10 }),
-                ]
-            }
+            TabId::Monitor => vec![
+                TuiEffect::DispatchCore(CoreCommand::SampleResources),
+                TuiEffect::DispatchCore(CoreCommand::SampleHardwareHealth),
+                TuiEffect::DispatchCore(CoreCommand::SamplePredictiveSmart),
+                TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork { top: 10 }),
+                TuiEffect::DispatchCore(CoreCommand::SampleProcessBandwidth {
+                    enable_packet_probe: Some(self.config.enable_packet_bandwidth_probe),
+                }),
+                TuiEffect::DispatchCore(CoreCommand::SampleDeepSensors),
+                TuiEffect::DispatchCore(CoreCommand::ProfileBootTime),
+            ],
             TabId::Cleaner => {
                 let mut eff = if !self.cleaner_scanned {
                     self.trigger_tab_scan()
@@ -2064,6 +2254,25 @@ impl AppState {
                     }));
                     if self.cloud_storage.is_none() {
                         effects.push(TuiEffect::DispatchCore(CoreCommand::ScanCloudStorage));
+                    }
+                    if self.volume_space_breakdown.is_none() {
+                        let root = self
+                            .disk_tree
+                            .as_ref()
+                            .map(|n| n.path.clone())
+                            .unwrap_or_else(|| self.paths.home.clone());
+                        let scanned_bytes = self.disk_tree.as_ref().map_or(0, |n| n.size_bytes);
+                        let cloud_apparent_bytes = self
+                            .cloud_storage
+                            .as_ref()
+                            .map_or(0, |c| c.total_hydrated_bytes);
+                        effects.push(TuiEffect::DispatchCore(
+                            CoreCommand::InspectVolumeSpaceBreakdown {
+                                root,
+                                scanned_bytes,
+                                cloud_apparent_bytes,
+                            },
+                        ));
                     }
                     effects
                 }
@@ -2251,6 +2460,23 @@ impl AppState {
                     limit: 20,
                 }));
                 effects.push(TuiEffect::DispatchCore(CoreCommand::ScanCloudStorage));
+                let bd_root = self
+                    .disk_tree
+                    .as_ref()
+                    .map(|n| n.path.clone())
+                    .unwrap_or_else(|| self.paths.home.clone());
+                let scanned_bytes = self.disk_tree.as_ref().map_or(0, |n| n.size_bytes);
+                let cloud_apparent_bytes = self
+                    .cloud_storage
+                    .as_ref()
+                    .map_or(0, |c| c.total_hydrated_bytes);
+                effects.push(TuiEffect::DispatchCore(
+                    CoreCommand::InspectVolumeSpaceBreakdown {
+                        root: bd_root,
+                        scanned_bytes,
+                        cloud_apparent_bytes,
+                    },
+                ));
                 effects
             }
             TabId::Monitor => vec![
@@ -2258,6 +2484,11 @@ impl AppState {
                 TuiEffect::DispatchCore(CoreCommand::SampleHardwareHealth),
                 TuiEffect::DispatchCore(CoreCommand::SamplePredictiveSmart),
                 TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork { top: 10 }),
+                TuiEffect::DispatchCore(CoreCommand::SampleProcessBandwidth {
+                    enable_packet_probe: Some(self.config.enable_packet_bandwidth_probe),
+                }),
+                TuiEffect::DispatchCore(CoreCommand::SampleDeepSensors),
+                TuiEffect::DispatchCore(CoreCommand::ProfileBootTime),
             ],
             TabId::Agents => {
                 self.start_busy(BusyOp::AgentsScan, Some(scan_label));
@@ -2295,6 +2526,15 @@ impl AppState {
                     vec![TuiEffect::DispatchCore(
                         CoreCommand::AuditPrivacyPermissions,
                     )]
+                }
+                ToolsSubView::Upgrades => {
+                    self.start_busy(
+                        BusyOp::UniversalUpgradePlan,
+                        Some(tr(self.language, "upgrade.preview_plan").to_string()),
+                    );
+                    vec![TuiEffect::DispatchCore(CoreCommand::PlanUniversalUpgrade {
+                        policy_override: None,
+                    })]
                 }
                 _ => {
                     self.start_busy(BusyOp::ToolsApps, Some(scan_label.clone()));
@@ -2379,6 +2619,7 @@ impl AppState {
                         TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives),
                     ]
                 }
+                RecoverySubView::Partitions => self.request_search_lost_partitions(),
             },
         }
     }
@@ -2527,15 +2768,26 @@ impl AppState {
                     self.settings_selected =
                         shift_index(self.settings_selected, delta, SETTINGS_COUNT);
                 }
+                ToolsSubView::Upgrades => {
+                    let len = self.filtered_upgrade_items().len();
+                    self.tools_selected = shift_index(self.tools_selected, delta, len);
+                }
             },
             TabId::Logs => {
                 let len = self.filtered_diagnostic_logs().len();
                 self.logs_selected = shift_index(self.logs_selected, delta, len);
             }
-            TabId::Monitor => {
-                let len = self.filtered_top_processes().len();
-                self.monitor_selected = shift_index(self.monitor_selected, delta, len);
-            }
+            TabId::Monitor => match self.monitor_subview {
+                MonitorSubView::Overview => {
+                    let len = self.filtered_top_processes().len();
+                    self.monitor_selected = shift_index(self.monitor_selected, delta, len);
+                }
+                MonitorSubView::Bandwidth => {
+                    let len = self.filtered_bandwidth_processes().len();
+                    self.bandwidth_selected = shift_index(self.bandwidth_selected, delta, len);
+                }
+                MonitorSubView::Sensors | MonitorSubView::Boot => {}
+            },
             TabId::Update => {
                 if delta < 0 {
                     self.inspector_scroll = self
@@ -2583,6 +2835,11 @@ impl AppState {
                     self.recovery_session_selected =
                         shift_index(self.recovery_session_selected, delta, len);
                 }
+                RecoverySubView::Partitions => {
+                    let len = self.filtered_lost_partitions().len();
+                    self.lost_partition_selected =
+                        shift_index(self.lost_partition_selected, delta, len);
+                }
             },
         }
     }
@@ -2619,7 +2876,11 @@ impl AppState {
                     }
                 }
             },
-            TabId::Monitor => self.monitor_table_state.offset(),
+            TabId::Monitor => match self.monitor_subview {
+                MonitorSubView::Overview => self.monitor_table_state.offset(),
+                MonitorSubView::Bandwidth => self.monitor_bandwidth_table_state.offset(),
+                MonitorSubView::Sensors | MonitorSubView::Boot => 0,
+            },
             TabId::Agents => self.agent_tree_state.get_offset(),
             TabId::JunkRadar => match self.radar_subview {
                 RadarSubView::Writers => self.radar_writers_table_state.offset(),
@@ -2635,6 +2896,7 @@ impl AppState {
                 ToolsSubView::Secrets => self.tools_secrets_table_state.offset(),
                 ToolsSubView::Privacy => self.tools_privacy_table_state.offset(),
                 ToolsSubView::Settings => self.tools_settings_list_state.offset(),
+                ToolsSubView::Upgrades => self.tools_upgrades_table_state.offset(),
             },
             TabId::Logs => self.logs_table_state.offset(),
             TabId::Dashboard | TabId::Update => 0,
@@ -2642,6 +2904,7 @@ impl AppState {
                 RecoverySubView::DeepScan if !self.recovery_candidates.is_empty() => {
                     self.recovery_table_state.offset()
                 }
+                RecoverySubView::Partitions => self.recovery_partitions_table_state.offset(),
                 _ => self.recovery_list_state.offset(),
             },
         }
@@ -2710,6 +2973,18 @@ impl AppState {
                     self.radar_selected = 0;
                 }
             }
+            TabId::Monitor => {
+                let order = [
+                    MonitorSubView::Overview,
+                    MonitorSubView::Bandwidth,
+                    MonitorSubView::Sensors,
+                    MonitorSubView::Boot,
+                ];
+                if let Some(&sub) = order.get(idx) {
+                    self.monitor_subview = sub;
+                    effects.extend(self.effects_for_monitor_subview());
+                }
+            }
             TabId::Tools => {
                 let order = [
                     ToolsSubView::Apps,
@@ -2719,6 +2994,7 @@ impl AppState {
                     ToolsSubView::Secrets,
                     ToolsSubView::Privacy,
                     ToolsSubView::Settings,
+                    ToolsSubView::Upgrades,
                 ];
                 if let Some(&sub) = order.get(idx) {
                     self.tools_subview = sub;
@@ -2739,6 +3015,7 @@ impl AppState {
                     RecoverySubView::Snapshots,
                     RecoverySubView::DeepScan,
                     RecoverySubView::SessionsImaging,
+                    RecoverySubView::Partitions,
                 ];
                 if let Some(&sub) = order.get(idx) {
                     self.recovery_subview = sub;
@@ -2874,13 +3151,28 @@ impl AppState {
                 ToolsSubView::Settings => {
                     self.settings_selected = index.min(SETTINGS_COUNT - 1);
                 }
-            },
-            TabId::Monitor => {
-                let len = self.filtered_top_processes().len();
-                if len > 0 {
-                    self.monitor_selected = index.min(len - 1);
+                ToolsSubView::Upgrades => {
+                    let len = self.filtered_upgrade_items().len();
+                    if len > 0 {
+                        self.tools_selected = index.min(len - 1);
+                    }
                 }
-            }
+            },
+            TabId::Monitor => match self.monitor_subview {
+                MonitorSubView::Overview => {
+                    let len = self.filtered_top_processes().len();
+                    if len > 0 {
+                        self.monitor_selected = index.min(len - 1);
+                    }
+                }
+                MonitorSubView::Bandwidth => {
+                    let len = self.filtered_bandwidth_processes().len();
+                    if len > 0 {
+                        self.bandwidth_selected = index.min(len - 1);
+                    }
+                }
+                MonitorSubView::Sensors | MonitorSubView::Boot => {}
+            },
             TabId::Logs => {
                 let len = self.filtered_diagnostic_logs().len();
                 if len > 0 {
@@ -2923,6 +3215,12 @@ impl AppState {
                     let len = self.recovery_sessions.len();
                     if len > 0 {
                         self.recovery_session_selected = index.min(len - 1);
+                    }
+                }
+                RecoverySubView::Partitions => {
+                    let len = self.filtered_lost_partitions().len();
+                    if len > 0 {
+                        self.lost_partition_selected = index.min(len - 1);
                     }
                 }
             },
@@ -3001,6 +3299,20 @@ impl AppState {
                 self.radar_subview = order[shift_wrap(idx, dir, order.len())];
                 self.radar_selected = 0;
             }
+            TabId::Monitor => {
+                let order = [
+                    MonitorSubView::Overview,
+                    MonitorSubView::Bandwidth,
+                    MonitorSubView::Sensors,
+                    MonitorSubView::Boot,
+                ];
+                let idx = order
+                    .iter()
+                    .position(|&v| v == self.monitor_subview)
+                    .unwrap_or(0);
+                self.monitor_subview = order[shift_wrap(idx, dir, order.len())];
+                effects.extend(self.effects_for_monitor_subview());
+            }
             TabId::Tools => {
                 let order = [
                     ToolsSubView::Apps,
@@ -3010,6 +3322,7 @@ impl AppState {
                     ToolsSubView::Secrets,
                     ToolsSubView::Privacy,
                     ToolsSubView::Settings,
+                    ToolsSubView::Upgrades,
                 ];
                 let idx = order
                     .iter()
@@ -3047,6 +3360,7 @@ impl AppState {
                     RecoverySubView::Snapshots,
                     RecoverySubView::DeepScan,
                     RecoverySubView::SessionsImaging,
+                    RecoverySubView::Partitions,
                 ];
                 let idx = order
                     .iter()
@@ -3221,6 +3535,9 @@ impl AppState {
                 self.request_apply_selected_optimization();
                 Vec::new()
             }
+            TabId::Tools if self.tools_subview == ToolsSubView::Upgrades => {
+                self.request_apply_universal_upgrade()
+            }
             TabId::Tools if self.tools_subview == ToolsSubView::Apps => {
                 if let Some(app) = self.selected_installed_app().cloned() {
                     let (matched, _) = self.correlate_app_remnants(Some(&app));
@@ -3375,6 +3692,7 @@ impl AppState {
                         Vec::new()
                     }
                 }
+                RecoverySubView::Partitions => self.request_scan_selected_lost_partition(),
             },
             _ => Vec::new(),
         }
@@ -3544,6 +3862,9 @@ impl AppState {
                 self.request_apply_selected_optimization();
                 Vec::new()
             }
+            TabId::Tools if self.tools_subview == ToolsSubView::Upgrades => {
+                self.request_apply_universal_upgrade()
+            }
             TabId::Tools if self.tools_subview == ToolsSubView::Settings => {
                 self.activate_selected_setting()
             }
@@ -3589,7 +3910,7 @@ impl AppState {
                     }
                     Vec::new()
                 }
-                RecoverySubView::SessionsImaging => Vec::new(),
+                RecoverySubView::SessionsImaging | RecoverySubView::Partitions => Vec::new(),
             },
             _ => Vec::new(),
         }
@@ -4317,8 +4638,336 @@ impl AppState {
                     CoreCommand::AuditPrivacyPermissions,
                 )]
             }
+            ToolsSubView::Upgrades if self.universal_upgrade_plan.is_none() => {
+                self.start_busy(
+                    BusyOp::UniversalUpgradePlan,
+                    Some(tr(self.language, "upgrade.preview_plan").to_string()),
+                );
+                vec![TuiEffect::DispatchCore(CoreCommand::PlanUniversalUpgrade {
+                    policy_override: None,
+                })]
+            }
             _ => Vec::new(),
         }
+    }
+
+    fn effects_for_monitor_subview(&self) -> Vec<TuiEffect> {
+        match self.monitor_subview {
+            MonitorSubView::Overview => Vec::new(),
+            MonitorSubView::Bandwidth if self.process_bandwidth.is_none() => {
+                vec![TuiEffect::DispatchCore(
+                    CoreCommand::SampleProcessBandwidth {
+                        enable_packet_probe: Some(self.config.enable_packet_bandwidth_probe),
+                    },
+                )]
+            }
+            MonitorSubView::Sensors if self.deep_sensors.is_none() => {
+                vec![TuiEffect::DispatchCore(CoreCommand::SampleDeepSensors)]
+            }
+            MonitorSubView::Boot if self.boot_profile.is_none() => {
+                vec![TuiEffect::DispatchCore(CoreCommand::ProfileBootTime)]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn add_focused_disk_node_to_basket(&mut self) {
+        let target: Option<(PathBuf, u64, bool)> = match self.disk_subview {
+            DiskSubView::Tree => {
+                if self.disk_bar_mode {
+                    let rows = self.disk_nested_bar_rows(12);
+                    let idx = clamp_index(self.disk_selected, rows.len());
+                    rows.get(idx)
+                        .filter(|r| r.depth > 0)
+                        .map(|r| (r.path.clone(), r.size_bytes, r.is_dir))
+                } else {
+                    let has_parent = !self.disk_breadcrumb.is_empty();
+                    let children = self.filtered_disk_children();
+                    let total_len = children.len() + usize::from(has_parent);
+                    let idx = clamp_index(self.disk_selected, total_len);
+                    if has_parent && idx == 0 {
+                        None
+                    } else {
+                        let child_idx = if has_parent { idx - 1 } else { idx };
+                        children
+                            .get(child_idx)
+                            .map(|c| (c.path.clone(), c.size_bytes, c.is_dir))
+                    }
+                }
+            }
+            DiskSubView::LargeOld => {
+                let files = self.filtered_large_files();
+                let idx = clamp_index(self.disk_selected, files.len());
+                files
+                    .get(idx)
+                    .map(|f| (f.path.clone(), f.size_bytes, false))
+            }
+            DiskSubView::Duplicates => None,
+        };
+        let Some((path, size_bytes, is_dir)) = target else {
+            self.set_banner(StatusLevel::Info, tr(self.language, "cleaner.no_selection"));
+            return;
+        };
+        let outcome = self.collector_basket.add(&path, size_bytes, is_dir);
+        let msg = match outcome {
+            BasketAddOutcome::Added => format!(
+                "{}: {} ({} · {})",
+                tr(self.language, "space_lens.basket_add"),
+                path.display(),
+                self.collector_basket.len(),
+                format_bytes(self.collector_basket.total_bytes())
+            ),
+            BasketAddOutcome::AlreadyPresent => match self.language {
+                Language::En => format!("Already in Collector Basket: {}", path.display()),
+                Language::Vi => format!("Đã có trong Giỏ thu gom: {}", path.display()),
+            },
+            BasketAddOutcome::AlreadyCoveredByAncestor => match self.language {
+                Language::En => format!("Parent directory already in basket: {}", path.display()),
+                Language::Vi => format!("Thư mục cha đã có trong giỏ: {}", path.display()),
+            },
+            BasketAddOutcome::ReplacedChildren(n) => format!(
+                "{}: {} (replaced {n} child entry/entries)",
+                tr(self.language, "space_lens.basket_add"),
+                path.display()
+            ),
+        };
+        self.set_banner(StatusLevel::Info, msg);
+    }
+
+    fn request_clean_collector_basket(&mut self) {
+        if self.collector_basket.is_empty() {
+            self.set_banner(
+                StatusLevel::Info,
+                tr(self.language, "space_lens.basket_empty"),
+            );
+            return;
+        }
+        let items = self.collector_basket.items().to_vec();
+        let total_bytes = self.collector_basket.total_bytes();
+        let preview: Vec<String> = items
+            .iter()
+            .take(5)
+            .map(|i| format!("  • {} ({})", i.path.display(), format_bytes(i.size_bytes)))
+            .collect();
+        let extra = if items.len() > 5 {
+            format!("\n  ... +{}", items.len() - 5)
+        } else {
+            String::new()
+        };
+        let message = match self.language {
+            Language::En => format!(
+                "Move {} staged Collector Basket item(s) ({}) to Trash?\n{}{extra}",
+                items.len(),
+                format_bytes(total_bytes),
+                preview.join("\n")
+            ),
+            Language::Vi => format!(
+                "Chuyển {} mục trong Giỏ thu gom ({}) vào Thùng rác?\n{}{extra}",
+                items.len(),
+                format_bytes(total_bytes),
+                preview.join("\n")
+            ),
+        };
+        self.confirm_modal = Some(ConfirmModal {
+            title: tr(self.language, "space_lens.basket_execute").to_string(),
+            message,
+            action: ConfirmAction::CleanCollectorBasket { items },
+        });
+    }
+
+    fn request_apply_universal_upgrade(&mut self) -> Vec<TuiEffect> {
+        let Some(plan) = &self.universal_upgrade_plan else {
+            self.start_busy(
+                BusyOp::UniversalUpgradePlan,
+                Some(tr(self.language, "upgrade.preview_plan").to_string()),
+            );
+            return vec![TuiEffect::DispatchCore(CoreCommand::PlanUniversalUpgrade {
+                policy_override: None,
+            })];
+        };
+        if plan.ready_count == 0 {
+            self.set_banner(StatusLevel::Info, tr(self.language, "upgrade.empty"));
+            return Vec::new();
+        }
+        let preview: Vec<String> = plan
+            .items
+            .iter()
+            .filter(|i| matches!(i.decision, UpgradeDecision::Ready))
+            .take(5)
+            .map(|i| {
+                format!(
+                    "  • [{}] {} ({} -> {})",
+                    i.candidate.manager,
+                    i.candidate.name,
+                    i.candidate.current_version,
+                    i.candidate.latest_version
+                )
+            })
+            .collect();
+        let extra = if plan.ready_count > 5 {
+            format!("\n  ... +{}", plan.ready_count - 5)
+        } else {
+            String::new()
+        };
+        let snap_note = if plan.policy.pre_upgrade_snapshot {
+            format!("\n[+ {}]", tr(self.language, "upgrade.snapshot_hook"))
+        } else {
+            String::new()
+        };
+        let message = match self.language {
+            Language::En => format!(
+                "Apply {} ready upgrade(s) ({} pinned, {} cooldown, {} manual skipped)?\n{}{extra}{snap_note}",
+                plan.ready_count,
+                plan.skipped_pinned_count,
+                plan.skipped_cooldown_count,
+                plan.manual_only_count,
+                preview.join("\n")
+            ),
+            Language::Vi => format!(
+                "Thực hiện {} bản nâng cấp sẵn sàng (bỏ qua {} đã ghim, {} chờ nguội, {} thủ công)?\n{}{extra}{snap_note}",
+                plan.ready_count,
+                plan.skipped_pinned_count,
+                plan.skipped_cooldown_count,
+                plan.manual_only_count,
+                preview.join("\n")
+            ),
+        };
+        self.confirm_modal = Some(ConfirmModal {
+            title: tr(self.language, "upgrade.apply_ready").to_string(),
+            message,
+            action: ConfirmAction::ApplyUniversalUpgrade,
+        });
+        Vec::new()
+    }
+
+    fn request_create_ddrescue_image(&mut self) -> Vec<TuiEffect> {
+        let source_path = self
+            .recovery_drives
+            .get(clamp_index(
+                self.recovery_drive_selected,
+                self.recovery_drives.len(),
+            ))
+            .map(|d| (d.id.clone(), d.device_path.clone()))
+            .or_else(|| {
+                self.recovery_scan_source_path
+                    .clone()
+                    .map(|p| ("source".to_string(), p))
+            });
+        let Some((id, source_path)) = source_path else {
+            self.start_busy(BusyOp::RecoveryDrives, None);
+            return vec![TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives)];
+        };
+        let stem = sanitize_drive_image_stem(&id);
+        let image_path = self
+            .recovery_export_dest
+            .join(format!("{stem}.ddrescue.img"));
+        let mapfile_path = self
+            .recovery_export_dest
+            .join(format!("{stem}.ddrescue.mapfile"));
+        let message = match self.language {
+            Language::En => format!(
+                "Run 4-phase ddrescue imager (Copy -> Trim -> Scrape -> Retry)?\nSource: {}\nImage: {}\nMapfile: {}",
+                source_path.display(),
+                image_path.display(),
+                mapfile_path.display()
+            ),
+            Language::Vi => format!(
+                "Chạy tạo ảnh đĩa 4 pha ddrescue (Sao chép -> Cắt tỉa -> Quét -> Thử lại)?\nNguồn: {}\nẢnh đĩa: {}\nMapfile: {}",
+                source_path.display(),
+                image_path.display(),
+                mapfile_path.display()
+            ),
+        };
+        self.confirm_modal = Some(ConfirmModal {
+            title: tr(self.language, "recovery.ddrescue.title").to_string(),
+            message,
+            action: ConfirmAction::CreateDdrescueImage {
+                source_path,
+                image_path,
+                mapfile_path,
+                options: DdrescueOptions::default(),
+            },
+        });
+        Vec::new()
+    }
+
+    fn request_search_lost_partitions(&mut self) -> Vec<TuiEffect> {
+        let source_path = self
+            .recovery_drives
+            .get(clamp_index(
+                self.recovery_drive_selected,
+                self.recovery_drives.len(),
+            ))
+            .map(|d| d.device_path.clone())
+            .or_else(|| self.recovery_scan_source_path.clone())
+            .or_else(|| self.ddrescue_summary.as_ref().map(|s| s.image_path.clone()));
+        let Some(source_path) = source_path else {
+            self.start_busy(BusyOp::RecoveryDrives, None);
+            return vec![TuiEffect::DispatchCore(CoreCommand::ListRecoveryDrives)];
+        };
+        self.start_busy(
+            BusyOp::RecoveryLostPartitions,
+            Some(tr(self.language, "recovery.partitions.search").to_string()),
+        );
+        vec![TuiEffect::DispatchCore(CoreCommand::SearchLostPartitions {
+            source_path,
+        })]
+    }
+
+    fn request_scan_selected_lost_partition(&mut self) -> Vec<TuiEffect> {
+        if self.active_tab != TabId::Recovery
+            || self.recovery_subview != RecoverySubView::Partitions
+        {
+            return Vec::new();
+        }
+        let Some(report) = &self.lost_partitions else {
+            return self.request_search_lost_partitions();
+        };
+        let filtered = self.filtered_lost_partitions();
+        let Some(part) = filtered
+            .get(clamp_index(self.lost_partition_selected, filtered.len()))
+            .copied()
+            .cloned()
+        else {
+            self.set_banner(
+                StatusLevel::Info,
+                tr(self.language, "recovery.partitions.empty"),
+            );
+            return Vec::new();
+        };
+        let source_path = report.source_path.clone();
+        let source_kind = if source_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("img"))
+        {
+            RecoverySourceKind::Image
+        } else {
+            RecoverySourceKind::Volume
+        };
+        let config = RecoveryScanConfig {
+            source_path: source_path.clone(),
+            source_kind,
+            mode: self.recovery_scan_mode,
+            categories: ScanCategories::all(),
+            max_candidates: Some(5_000),
+            max_file_size: None,
+            include_resident_data: true,
+        };
+        self.recovery_scan_source_path = Some(source_path.clone());
+        self.clear_recovery_candidates();
+        self.recovery_virtual_tree.clear();
+        self.recovery_preview = None;
+        self.start_busy(
+            BusyOp::RecoveryScan,
+            Some(tr(self.language, "recovery.partitions.virtual_scan").to_string()),
+        );
+        vec![TuiEffect::DispatchCore(CoreCommand::ScanLostPartition {
+            source_path,
+            partition_offset: part.start_offset,
+            partition_length: part.size_bytes,
+            config: Box::new(config),
+        })]
     }
 
     fn request_dedupe_ai_models_reflink(&mut self) -> Vec<TuiEffect> {
