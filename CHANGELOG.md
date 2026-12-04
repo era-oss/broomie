@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0](https://github.com/era-oss/broomie/releases/tag/v0.4.0) - 2026-12-04
+
+### Added
+
+- **install:** Add CLI/TUI install scripts with custom version support ([45f7e13](https://github.com/era-oss/broomie/commit/45f7e13f09e7a0c994e46062fcfec3a44ad8ed77))
+- **v0.5:** Pro speed, universal upgrade, ddrescue v2, deep telemetry & macOS fixes ([0d64253](https://github.com/era-oss/broomie/commit/0d6425398d54d60e64db607db90e0c0cfcae96d7))
+- **v0.6:** CoW vault, 79-format carver, MP4 repair, analytics & 40+ coding agents ([3a5ec56](https://github.com/era-oss/broomie/commit/3a5ec56b6ee15a5f16b764f2b2617d971198e229))
+
+### Testing
+
+- **cleaners:** Use canonical paths and RFC 8089 file URIs in v06 tests ([2f28a1d](https://github.com/era-oss/broomie/commit/2f28a1d3f1e735431ba50a6c7affffbf915bef48))
+- **cleaners:** Set directory mtime on Windows via BACKUP_SEMANTICS ([b5b6473](https://github.com/era-oss/broomie/commit/b5b6473237128cd8c6483e134a395ed4b4da89fd))
+
+### Miscellaneous
+
+- **hooks:** Add cargo deny audit check to pre-push hook ([1e319be](https://github.com/era-oss/broomie/commit/1e319be481a6e7067d8bb4aee393f8172bd40fa4))
 ## [0.3.2](https://github.com/era-oss/broomie/releases/tag/v0.3.2) - 2026-12-03
 
 ### Fixed
