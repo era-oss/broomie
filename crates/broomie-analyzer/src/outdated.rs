@@ -1537,12 +1537,38 @@ fn should_probe_manager(profile: &PlatformProfile, spec: &ManagerProbeSpec) -> b
     detected || binary_exists_in_path(spec.bin)
 }
 
+fn manager_selected_by_filter(
+    manager_id: &str,
+    included_managers: &[String],
+    excluded_managers: &[String],
+) -> bool {
+    let included_ok = included_managers.is_empty()
+        || included_managers
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(manager_id));
+    let excluded = excluded_managers
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(manager_id));
+    included_ok && !excluded
+}
+
 /// Strictly read-only outdated package collector across 20+ detected package managers.
 ///
 /// Probes detected managers in parallel with a bounded 4-second timeout (honoring `cancel`) and
 /// gracefully skips missing, offline, or failing managers without failing the whole report.
 pub fn collect_outdated_packages(
     profile: &PlatformProfile,
+    cancel: &CancellationToken,
+) -> OutdatedReport {
+    collect_outdated_packages_filtered(profile, &[], &[], cancel)
+}
+
+/// Policy-filtered variant of [`collect_outdated_packages`] that only probes managers matching
+/// `included_managers` (when non-empty) and not excluded by `excluded_managers`.
+pub fn collect_outdated_packages_filtered(
+    profile: &PlatformProfile,
+    included_managers: &[String],
+    excluded_managers: &[String],
     cancel: &CancellationToken,
 ) -> OutdatedReport {
     let started = Instant::now();
@@ -1559,7 +1585,10 @@ pub fn collect_outdated_packages(
 
     let active_specs: Vec<&ManagerProbeSpec> = MANAGER_PROBES
         .iter()
-        .filter(|spec| should_probe_manager(profile, spec))
+        .filter(|spec| {
+            manager_selected_by_filter(spec.id, included_managers, excluded_managers)
+                && should_probe_manager(profile, spec)
+        })
         .collect();
 
     let probe_results: Vec<(&'static str, Vec<OutdatedPackage>)> = std::thread::scope(|s| {
@@ -1607,7 +1636,10 @@ pub fn collect_outdated_packages(
     }
 
     #[cfg(target_os = "macos")]
-    if !cancel.is_cancelled() && Path::new("/Applications").is_dir() {
+    if !cancel.is_cancelled()
+        && manager_selected_by_filter("sparkle", included_managers, excluded_managers)
+        && Path::new("/Applications").is_dir()
+    {
         checked_managers.push("sparkle".to_string());
     }
 
@@ -1628,5 +1660,28 @@ pub fn collect_outdated_packages(
         packages,
         checked_managers,
         duration_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manager_selected_by_filter_respects_include_and_exclude_case_insensitively() {
+        let empty: Vec<String> = Vec::new();
+        assert!(manager_selected_by_filter("cargo", &empty, &empty));
+
+        let only_cargo = vec!["Cargo".to_string()];
+        assert!(manager_selected_by_filter("cargo", &only_cargo, &empty));
+        assert!(!manager_selected_by_filter("pip", &only_cargo, &empty));
+
+        let excl_cargo = vec!["CARGO".to_string()];
+        assert!(!manager_selected_by_filter(
+            "cargo",
+            &only_cargo,
+            &excl_cargo
+        ));
+        assert!(manager_selected_by_filter("pip", &empty, &excl_cargo));
     }
 }

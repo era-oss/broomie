@@ -53,13 +53,13 @@ pub use media_dedupe::{
 };
 pub use outdated::{
     OutdatedPackage, OutdatedReport, SUPPORTED_UPGRADE_MANAGERS, collect_outdated_packages,
-    parse_apt_upgradable, parse_brew_outdated_json, parse_bun_outdated, parse_cargo_install_update,
-    parse_choco_outdated, parse_composer_outdated_json, parse_dnf_check_update,
-    parse_flatpak_updates, parse_gem_outdated, parse_mas_outdated, parse_mise_outdated_json,
-    parse_nix_env_dry_run, parse_npm_outdated_json, parse_pacman_qu, parse_pip_outdated_json,
-    parse_pipx_list_json, parse_pnpm_outdated_json, parse_rustup_check, parse_scoop_status,
-    parse_snap_refresh_list, parse_sparkle_info_plist, parse_uv_outdated_json,
-    parse_winget_upgrade,
+    collect_outdated_packages_filtered, parse_apt_upgradable, parse_brew_outdated_json,
+    parse_bun_outdated, parse_cargo_install_update, parse_choco_outdated,
+    parse_composer_outdated_json, parse_dnf_check_update, parse_flatpak_updates,
+    parse_gem_outdated, parse_mas_outdated, parse_mise_outdated_json, parse_nix_env_dry_run,
+    parse_npm_outdated_json, parse_pacman_qu, parse_pip_outdated_json, parse_pipx_list_json,
+    parse_pnpm_outdated_json, parse_rustup_check, parse_scoop_status, parse_snap_refresh_list,
+    parse_sparkle_info_plist, parse_uv_outdated_json, parse_winget_upgrade,
 };
 pub use persistence::{
     PersistenceAuditReport, PersistenceCategory, PersistenceEntry, PersistenceScope,

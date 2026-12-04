@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::outdated::{binary_exists_in_path, collect_outdated_packages};
+use crate::outdated::{binary_exists_in_path, collect_outdated_packages_filtered};
 use crate::uninstaller::extract_plist_string;
 
 const BUNDLE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -640,7 +640,12 @@ pub fn plan_universal_upgrades(
     policy: &UpgradePolicy,
     cancel: &CancellationToken,
 ) -> UpgradePlan {
-    let report = collect_outdated_packages(profile, cancel);
+    let report = collect_outdated_packages_filtered(
+        profile,
+        &policy.included_managers,
+        &policy.excluded_managers,
+        cancel,
+    );
     let candidates = report
         .packages
         .into_iter()

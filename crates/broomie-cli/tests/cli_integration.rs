@@ -1326,14 +1326,13 @@ paths = ["~/.cache/demo-pack"]
 }
 
 #[test]
-fn binary_v0_4_0_commands_end_to_end() {
+fn binary_v0_4_0_dev_and_audit_commands_end_to_end() {
     let home = tempfile::tempdir().expect("tempdir");
     let work = home.path().join("work");
     std::fs::create_dir_all(&work).expect("mkdir work");
     let sample = work.join("sample.txt");
     std::fs::write(&sample, b"hello broomie v0.4.0").expect("write sample");
 
-    // 1. Read-only v0.4.0 commands emit valid JSON without creating unwanted errors
     for args in [
         vec!["dev", "models", "--json"],
         vec!["dev", "agent-storage", "--json"],
@@ -1342,6 +1341,30 @@ fn binary_v0_4_0_commands_end_to_end() {
         vec!["audit", "persistence", "--json"],
         vec!["audit", "secrets", "--max-files", "25", "--json"],
         vec!["audit", "permissions", "--json"],
+    ] {
+        let out = broomie_cmd(home.path())
+            .args(&args)
+            .output()
+            .unwrap_or_else(|e| panic!("run {args:?}: {e}"));
+        assert!(
+            out.status.success(),
+            "command {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("invalid JSON for {args:?}: {e}"));
+    }
+}
+
+#[test]
+fn binary_v0_4_0_privacy_scrub_and_plan_commands_end_to_end() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    let sample = work.join("sample.txt");
+    std::fs::write(&sample, b"hello broomie v0.4.0").expect("write sample");
+
+    for args in [
         vec!["privacy", "traces", "--json"],
         vec!["sanitize", "probe", &sample.to_string_lossy(), "--json"],
         vec!["scrub", &sample.to_string_lossy(), "--inspect", "--json"],
@@ -1359,7 +1382,7 @@ fn binary_v0_4_0_commands_end_to_end() {
             .unwrap_or_else(|e| panic!("invalid JSON for {args:?}: {e}"));
     }
 
-    // 2. plan --out writes a verified CleanupPlan, and clean --apply-plan --verify-sha256 --dry-run succeeds
+    // plan --out writes a verified CleanupPlan, and clean --apply-plan --verify-sha256 --dry-run succeeds
     let plan_file = work.join("cleanup-plan.json");
     let plan_out = broomie_cmd(home.path())
         .args([
@@ -1462,7 +1485,7 @@ fn build_synthetic_lost_fat32_disk_img() -> Vec<u8> {
 }
 
 #[test]
-fn binary_v0_5_0_commands_end_to_end() {
+fn binary_v0_5_0_analyze_and_upgrade_commands_end_to_end() {
     let home = tempfile::tempdir().expect("tempdir");
     let work = home.path().join("work");
     std::fs::create_dir_all(&work).expect("mkdir work");
@@ -1545,8 +1568,15 @@ fn binary_v0_5_0_commands_end_to_end() {
     let upgrade_dry_val: Value =
         serde_json::from_slice(&upgrade_dry.stdout).expect("valid upgrade dry-run json");
     assert_eq!(upgrade_dry_val["apply_result"]["dry_run"], true);
+}
 
-    // 3. bundle export (relative --out) & bundle diff (relative baseline)
+#[test]
+fn binary_v0_5_0_bundle_and_recover_commands_end_to_end() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+
+    // 1. bundle export (relative --out) & bundle diff (relative baseline)
     let bundle_export = broomie_cmd(home.path())
         .current_dir(&work)
         .args(["bundle", "export", "--out", "./bundle.json", "--json"])
@@ -1645,8 +1675,13 @@ fn binary_v0_5_0_commands_end_to_end() {
     assert_eq!(parts_val["partitions"][0]["filesystem"], "FAT32");
     assert_eq!(parts_val["scanned_partition_index"], 1);
     assert!(parts_val["scan_result"]["summary"]["candidates"].is_array());
+}
 
-    // 5. telemetry bandwidth/sensors/boot & status --bandwidth --sensors --boot
+#[test]
+fn binary_v0_5_0_telemetry_commands_end_to_end() {
+    let home = tempfile::tempdir().expect("tempdir");
+
+    // telemetry bandwidth/sensors/boot & status --bandwidth --sensors --boot
     for args in [
         vec!["telemetry", "bandwidth", "--json"],
         vec!["telemetry", "sensors", "--json"],
