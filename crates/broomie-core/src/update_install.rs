@@ -158,11 +158,12 @@ pub fn detect_update_install_target_with(
             }
         }
         OsKind::Linux(_) => {
-            if let Some(raw) = appimage_env.map(str::trim).filter(|v| !v.is_empty()) {
-                let appimage = PathBuf::from(raw);
-                if appimage.is_absolute() {
-                    return UpdateInstallTarget::LinuxAppImage { appimage };
-                }
+            if let Some(raw) = appimage_env.map(str::trim).filter(|v| !v.is_empty())
+                && raw.starts_with('/')
+            {
+                return UpdateInstallTarget::LinuxAppImage {
+                    appimage: PathBuf::from(raw),
+                };
             }
         }
         OsKind::Windows { .. } => {

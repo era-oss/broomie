@@ -76,7 +76,6 @@ pub fn open_source_readonly(path: &Path) -> Result<File, RecoveryError> {
 /// rather than a regular `.img` file.
 #[must_use]
 pub fn is_raw_block_device_path(path: &Path) -> bool {
-    let raw = path.to_string_lossy();
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
@@ -86,35 +85,27 @@ pub fn is_raw_block_device_path(path: &Path) -> bool {
                 return true;
             }
         }
-        const UNIX_RAW_PREFIXES: &[&str] = &[
-            "/dev/disk",
-            "/dev/rdisk",
-            "/dev/sd",
-            "/dev/nvme",
-            "/dev/hd",
-            "/dev/vd",
-            "/dev/xvd",
-            "/dev/mmcblk",
-            "/dev/dm-",
-            "/dev/mapper/",
-            "/dev/md",
-            "/dev/loop",
-        ];
-        UNIX_RAW_PREFIXES
-            .iter()
-            .any(|prefix| raw.starts_with(prefix))
     }
-    #[cfg(windows)]
-    {
-        raw.starts_with(r"\\.\")
-            || raw.starts_with(r"\\?\GLOBALROOT\")
-            || raw.starts_with(r"\\?\Volume")
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = raw;
-        false
-    }
+    let raw = path.to_string_lossy();
+    const UNIX_RAW_PREFIXES: &[&str] = &[
+        "/dev/disk",
+        "/dev/rdisk",
+        "/dev/sd",
+        "/dev/nvme",
+        "/dev/hd",
+        "/dev/vd",
+        "/dev/xvd",
+        "/dev/mmcblk",
+        "/dev/dm-",
+        "/dev/mapper/",
+        "/dev/md",
+        "/dev/loop",
+    ];
+    const WINDOWS_RAW_PREFIXES: &[&str] = &[r"\\.\", r"\\?\GLOBALROOT\", r"\\?\Volume"];
+    UNIX_RAW_PREFIXES
+        .iter()
+        .chain(WINDOWS_RAW_PREFIXES.iter())
+        .any(|prefix| raw.starts_with(prefix))
 }
 
 pub(crate) fn map_open_error(path: &Path, err: std::io::Error) -> RecoveryError {

@@ -3322,7 +3322,9 @@ fn inspect_source_raw_block_device_permission_denied_returns_graceful_notice() -
     assert!(is_raw_block_device_path(Path::new("/dev/rdisk0")));
     assert!(is_raw_block_device_path(Path::new("/dev/sda")));
     assert!(is_raw_block_device_path(Path::new("/dev/nvme0n1")));
+    assert!(is_raw_block_device_path(Path::new(r"\\.\PhysicalDrive0")));
     assert!(!is_raw_block_device_path(Path::new("/tmp/backup.img")));
+    assert!(!is_raw_block_device_path(Path::new(r"C:\backups\disk.img")));
 
     let disk0 = PathBuf::from("/dev/disk0");
     let listed = DriveEntry {
