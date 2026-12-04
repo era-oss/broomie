@@ -473,6 +473,60 @@ pub enum CoreCommand {
     },
     SampleDeepSensors,
     ProfileBootTime,
+    // v0.6.0 commands
+    CaptureInstallBaseline {
+        label: String,
+        roots: Option<Vec<PathBuf>>,
+    },
+    DiffAndSaveInstallTrace {
+        app_name: String,
+        before: Box<broomie_analyzer::InstallSnapshot>,
+    },
+    ListInstallTraces {
+        limit: usize,
+    },
+    DeleteInstallTrace {
+        id: String,
+    },
+    ProtectFileInVault {
+        path: PathBuf,
+        watched_root: Option<PathBuf>,
+    },
+    ListVaultEntries {
+        limit: usize,
+    },
+    RestoreVaultEntry {
+        entry_id: String,
+        dest_override: Option<PathBuf>,
+        conflict_policy: ConflictPolicy,
+        dry_run: bool,
+    },
+    PruneVaultExpired,
+    RepairMp4WithReference {
+        broken_path: PathBuf,
+        reference_path: PathBuf,
+        output_path: PathBuf,
+        dry_run: bool,
+    },
+    GetSpaceReclaimedAnalytics {
+        days: i64,
+    },
+    EvaluateSmartCareContext {
+        policy_override: Option<broomie_monitor::SmartCareSchedulePolicy>,
+    },
+    ImportCleanerMlXml {
+        source_label: String,
+        xml: String,
+    },
+    InstallCommunityRulePack {
+        filename: String,
+        raw_toml: String,
+        dry_run: bool,
+    },
+    InspectPackageDiskOwnership {
+        root: PathBuf,
+        max_files: usize,
+    },
 }
 
 impl CoreCommand {
@@ -852,6 +906,62 @@ impl CoreCommand {
                 "broomie_monitor::boot_profile",
                 "Monitor / Boot Profiler -> ProfileBootTime",
             ),
+            Self::CaptureInstallBaseline { .. } => (
+                "broomie_analyzer::install_trace",
+                "Apps & Startup / Install Trace -> CaptureInstallBaseline",
+            ),
+            Self::DiffAndSaveInstallTrace { .. } => (
+                "broomie_analyzer::install_trace",
+                "Apps & Startup / Install Trace -> DiffAndSaveInstallTrace",
+            ),
+            Self::ListInstallTraces { .. } => (
+                "broomie_storage::install_traces",
+                "Apps & Startup / Install Trace -> ListInstallTraces",
+            ),
+            Self::DeleteInstallTrace { .. } => (
+                "broomie_storage::install_traces",
+                "Apps & Startup / Install Trace -> DeleteInstallTrace",
+            ),
+            Self::ProtectFileInVault { .. } => (
+                "broomie_recovery::vault",
+                "Recovery / Vault -> ProtectFileInVault",
+            ),
+            Self::ListVaultEntries { .. } => (
+                "broomie_storage::vault",
+                "Recovery / Vault -> ListVaultEntries",
+            ),
+            Self::RestoreVaultEntry { .. } => (
+                "broomie_recovery::vault",
+                "Recovery / Vault -> RestoreVaultEntry",
+            ),
+            Self::PruneVaultExpired => (
+                "broomie_recovery::vault",
+                "Recovery / Vault -> PruneVaultExpired",
+            ),
+            Self::RepairMp4WithReference { .. } => (
+                "broomie_recovery::mp4_repair",
+                "Recovery / MP4 Repair -> RepairMp4WithReference",
+            ),
+            Self::GetSpaceReclaimedAnalytics { .. } => (
+                "broomie_storage::analytics",
+                "Smart Care / Analytics -> GetSpaceReclaimedAnalytics",
+            ),
+            Self::EvaluateSmartCareContext { .. } => (
+                "broomie_monitor::context_guard",
+                "Smart Care / Context Guard -> EvaluateSmartCareContext",
+            ),
+            Self::ImportCleanerMlXml { .. } => (
+                "broomie_cleaners::cleanerml",
+                "Cleaner / Community Rules -> ImportCleanerMlXml",
+            ),
+            Self::InstallCommunityRulePack { .. } => (
+                "broomie_cleaners::cleanerml",
+                "Cleaner / Community Rules -> InstallCommunityRulePack",
+            ),
+            Self::InspectPackageDiskOwnership { .. } => (
+                "broomie_analyzer::pkg_lens",
+                "Disk / Package Lens -> InspectPackageDiskOwnership",
+            ),
         }
     }
 }
@@ -1066,6 +1176,29 @@ pub enum CoreEvent {
     ProcessBandwidthReady(Box<ProcessBandwidthSnapshot>),
     DeepSensorsReady(Box<DeepSensorsSnapshot>),
     BootProfileReady(Box<BootProfileReport>),
+    // v0.6.0 events
+    InstallBaselineReady(Box<broomie_analyzer::InstallSnapshot>),
+    InstallDiffReady(Box<broomie_analyzer::InstallDiffReport>),
+    InstallTracesReady(Vec<broomie_storage::InstallTraceRecord>),
+    InstallTraceDeleted {
+        id: String,
+        deleted: bool,
+    },
+    VaultProtected(Box<broomie_recovery::VaultProtectOutcome>),
+    VaultEntriesReady(Vec<broomie_storage::VaultEntryRecord>),
+    VaultRestored(Box<broomie_recovery::VaultRestoreOutcome>),
+    VaultPruned(broomie_recovery::VaultPruneSummary),
+    Mp4RepairCompleted(Box<broomie_recovery::Mp4RepairReport>),
+    SpaceReclaimedAnalyticsReady(Box<broomie_storage::SpaceReclaimedAnalytics>),
+    SmartCareContextReady(Box<broomie_monitor::SmartCareContextEvaluation>),
+    CleanerMlImported(Box<broomie_cleaners::CleanerMlImportReport>),
+    CommunityRuleInstalled {
+        path: PathBuf,
+        rule_id: String,
+        warnings: Vec<String>,
+        dry_run: bool,
+    },
+    PackageOwnershipReady(Box<broomie_analyzer::PackageOwnershipReport>),
     Error(String),
 }
 

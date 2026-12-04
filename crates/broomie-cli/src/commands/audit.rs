@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use broomie_core::analyzer::{
-    PersistenceAuditReport, PrivacyPermissionsReport, SecretHygieneReport,
+    PersistenceAuditReport, PersistenceCategory, PrivacyPermissionsReport, SecretFindingKind,
+    SecretHygieneReport,
 };
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent, VirusTotalHashVerdict};
 use miette::{IntoDiagnostic, miette};
@@ -108,7 +109,40 @@ async fn run_audit_persistence(
     write_persistence_human(out, &report, verdict.as_ref(), all)
 }
 
-fn write_persistence_human(
+pub(crate) fn format_persistence_category(category: PersistenceCategory) -> &'static str {
+    match category {
+        PersistenceCategory::LoginItem => "LoginItem",
+        PersistenceCategory::LaunchAgent => "LaunchAgent",
+        PersistenceCategory::LaunchDaemon => "LaunchDaemon",
+        PersistenceCategory::SystemExtension => "SystemExtension",
+        PersistenceCategory::BackgroundTaskBtm => "BackgroundTaskBtm",
+        PersistenceCategory::WindowsRunKey => "WindowsRunKey",
+        PersistenceCategory::WindowsScheduledTask => "WindowsScheduledTask",
+        PersistenceCategory::WindowsService => "WindowsService",
+        PersistenceCategory::WindowsShellContextMenu => "WindowsShellContextMenu",
+        PersistenceCategory::SystemdUserUnit => "SystemdUserUnit",
+        PersistenceCategory::SystemdSystemUnit => "SystemdSystemUnit",
+        PersistenceCategory::SystemdTimer => "SystemdTimer",
+        PersistenceCategory::XdgAutostart => "XdgAutostart",
+        PersistenceCategory::CronJob => "CronJob",
+        PersistenceCategory::AgentHook => "AgentHook",
+    }
+}
+
+pub(crate) fn format_secret_finding_kind(kind: SecretFindingKind) -> &'static str {
+    match kind {
+        SecretFindingKind::ShellHistoryToken => "ShellHistoryToken",
+        SecretFindingKind::WeakSshKeyPermissions => "WeakSshKeyPerms",
+        SecretFindingKind::StaleEnvBackup => "StaleEnvBackup",
+        SecretFindingKind::PlaintextCloudCredentialCache => "CloudCredCache",
+        SecretFindingKind::AgentMcpPlaintextSecret => "AgentMcpSecret",
+        SecretFindingKind::WeakAgentAuthPermissions => "WeakAgentAuthPerms",
+        SecretFindingKind::AgentDangerousAutoApprove => "AgentAutoApprove",
+        SecretFindingKind::UntrustedAgentMcpOrHook => "UntrustedAgentMcpHook",
+    }
+}
+
+pub(crate) fn write_persistence_human(
     out: &mut dyn Write,
     report: &PersistenceAuditReport,
     verdict: Option<&VirusTotalHashVerdict>,
@@ -156,7 +190,7 @@ fn write_persistence_human(
                 out,
                 "{:<8} {} {} {} {} {}",
                 format!("{:?}", e.scope),
-                pad_display(&format!("{:?}", e.category), 20),
+                pad_display(format_persistence_category(e.category), 20),
                 pad_display(&format!("{:?}", e.trust.status), 18),
                 pad_display(&e.name, 22),
                 pad_display(&exe, 28),
@@ -249,7 +283,7 @@ async fn run_audit_secrets(
     write_secret_hygiene_human(out, &report)
 }
 
-fn write_secret_hygiene_human(
+pub(crate) fn write_secret_hygiene_human(
     out: &mut dyn Write,
     report: &SecretHygieneReport,
 ) -> miette::Result<()> {
@@ -271,8 +305,8 @@ fn write_secret_hygiene_human(
 
     writeln!(
         out,
-        "{:<8} {:<24} {:<16} {:<30} REMEDIATION",
-        "SEVERITY", "RULE", "PREVIEW", "LOCATION"
+        "{:<8} {:<22} {:<24} {:<16} {:<30} REMEDIATION",
+        "SEVERITY", "KIND", "RULE", "PREVIEW", "LOCATION"
     )
     .into_diagnostic()?;
     for f in &report.findings {
@@ -282,8 +316,9 @@ fn write_secret_hygiene_human(
         };
         writeln!(
             out,
-            "{:<8} {} {} {} {}",
+            "{:<8} {} {} {} {} {}",
             format!("{:?}", f.severity),
+            pad_display(format_secret_finding_kind(f.kind), 22),
             pad_display(&f.rule_id, 24),
             pad_display(&f.redacted_preview, 16),
             pad_display(&loc, 30),

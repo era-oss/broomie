@@ -3,14 +3,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use broomie_core::analyzer::{
-    AppRemnant, AppSource, BrowserExtensionInfo, ConfigReference, InstalledApp, OrphanedAppEntry,
-    RemnantConfidence, StartupEntry, official_uninstaller_warning,
+    AppRemnant, AppSource, BrowserExtensionInfo, ConfigReference, InstallDiffReport,
+    InstallSnapshot, InstalledApp, OrphanedAppEntry, RemnantConfidence, StartupEntry,
+    official_uninstaller_warning,
 };
 use broomie_core::cleaners::privacy::{
     FileMetadataReport, MetadataScrubResult, OsTraceEntry, os_traces_to_clean_items,
 };
 use broomie_core::cleaners::{CleanItem, DomainStorageEntry};
 use broomie_core::platform::VolumeSanitizationProfile;
+use broomie_core::storage::InstallTraceRecord;
 use broomie_core::{
     CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, clean_item_from_remnant,
 };
@@ -20,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::cli::{
     ExtensionsArgs, ExtensionsSubcommand, PrivacyArgs, PrivacySubcommand, SanitizeArgs,
     SanitizeSubcommand, ScrubArgs, StartupArgs, StartupSubcommand, UninstallArgs,
+    UninstallSubcommand, UninstallTraceSubcommand,
 };
 use crate::commands::scan_clean::{
     build_dry_run_clean_summary, ensure_clean_did_not_fail_all, extract_clean_summary,
@@ -149,6 +152,14 @@ pub async fn run_uninstall(
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    if let Some(sub) = args.command {
+        return match sub {
+            UninstallSubcommand::Trace(trace_args) => {
+                run_uninstall_trace(trace_args.command, backend, out).await
+            }
+        };
+    }
+
     if args.orphans {
         let events = run_command(backend, CoreCommand::ScanOrphanedAppData).await?;
         let mut entries = events
@@ -391,6 +402,224 @@ pub async fn run_uninstall(
         }
     }
 
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InstallTraceDeletedOutput {
+    id: String,
+    deleted: bool,
+}
+
+async fn run_uninstall_trace(
+    cmd: UninstallTraceSubcommand,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    match cmd {
+        UninstallTraceSubcommand::Start {
+            label,
+            roots,
+            out: out_file,
+            json,
+        } => {
+            let resolved_roots = if roots.is_empty() {
+                None
+            } else {
+                Some(
+                    roots
+                        .into_iter()
+                        .map(resolve_cwd_path)
+                        .collect::<miette::Result<Vec<_>>>()?,
+                )
+            };
+            let out_path = out_file.map(resolve_cwd_path).transpose()?;
+            let events = run_command(
+                backend,
+                CoreCommand::CaptureInstallBaseline {
+                    label,
+                    roots: resolved_roots,
+                },
+            )
+            .await?;
+            let snapshot: InstallSnapshot = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::InstallBaselineReady(s) => Some(*s),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit InstallBaselineReady event"))?;
+
+            if let Some(ref path) = out_path {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).into_diagnostic()?;
+                }
+                let raw = serde_json::to_string_pretty(&snapshot).into_diagnostic()?;
+                std::fs::write(path, format!("{raw}\n")).into_diagnostic()?;
+            }
+
+            if json {
+                return write_json(out, &snapshot);
+            }
+
+            writeln!(
+                out,
+                "Install Baseline Captured: id={} label={} entries={} roots={} truncated={}",
+                snapshot.id,
+                snapshot.label,
+                snapshot.entries.len(),
+                snapshot.roots.len(),
+                snapshot.truncated
+            )
+            .into_diagnostic()?;
+            if let Some(path) = out_path {
+                writeln!(out, "  Saved baseline JSON: {}", path.display()).into_diagnostic()?;
+            }
+            Ok(())
+        }
+        UninstallTraceSubcommand::Diff {
+            app_name,
+            baseline,
+            json,
+        } => {
+            let baseline_path = resolve_cwd_path(baseline)?;
+            let raw = std::fs::read_to_string(&baseline_path).into_diagnostic()?;
+            let before: InstallSnapshot = serde_json::from_str(&raw).into_diagnostic()?;
+            let events = run_command(
+                backend,
+                CoreCommand::DiffAndSaveInstallTrace {
+                    app_name,
+                    before: Box::new(before),
+                },
+            )
+            .await?;
+            let report: InstallDiffReport = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::InstallDiffReady(r) => Some(*r),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit InstallDiffReady event"))?;
+
+            if json {
+                return write_json(out, &report);
+            }
+
+            write_install_diff_human(out, &report)
+        }
+        UninstallTraceSubcommand::List { limit, json } => {
+            let events = run_command(backend, CoreCommand::ListInstallTraces { limit }).await?;
+            let traces: Vec<InstallTraceRecord> = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::InstallTracesReady(list) => Some(list),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit InstallTracesReady event"))?;
+
+            if json {
+                return write_json(out, &traces);
+            }
+
+            write_install_traces_list_human(out, &traces)
+        }
+        UninstallTraceSubcommand::Delete { id, json } => {
+            let events = run_command(backend, CoreCommand::DeleteInstallTrace { id }).await?;
+            let (id, deleted) = events
+                .into_iter()
+                .find_map(|ev| match ev {
+                    CoreEvent::InstallTraceDeleted { id, deleted } => Some((id, deleted)),
+                    _ => None,
+                })
+                .ok_or_else(|| miette!("backend did not emit InstallTraceDeleted event"))?;
+
+            let payload = InstallTraceDeletedOutput { id, deleted };
+            if json {
+                return write_json(out, &payload);
+            }
+            if payload.deleted {
+                writeln!(out, "Deleted install trace '{}'.", payload.id).into_diagnostic()?;
+            } else {
+                writeln!(out, "Install trace '{}' was not found.", payload.id).into_diagnostic()?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn write_install_diff_human(out: &mut dyn Write, report: &InstallDiffReport) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Install Trace Diff: {} (trace_id: {}, added: {}, modified: {}, total_added: {})",
+        report.app_name,
+        report.trace_id,
+        report.added_paths.len(),
+        report.modified_paths.len(),
+        format_bytes(report.total_added_bytes)
+    )
+    .into_diagnostic()?;
+
+    if !report.added_paths.is_empty() {
+        writeln!(out, "  Added Paths ({}):", report.added_paths.len()).into_diagnostic()?;
+        for entry in report.added_paths.iter().take(50) {
+            let kind = if entry.is_dir { "DIR " } else { "FILE" };
+            writeln!(
+                out,
+                "    [{kind}] {:>10}  {}",
+                format_bytes(entry.size_bytes),
+                entry.path.display()
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    if !report.modified_paths.is_empty() {
+        writeln!(out, "  Modified Paths ({}):", report.modified_paths.len()).into_diagnostic()?;
+        for entry in report.modified_paths.iter().take(50) {
+            let kind = if entry.is_dir { "DIR " } else { "FILE" };
+            writeln!(
+                out,
+                "    [{kind}] {:>10}  {}",
+                format_bytes(entry.size_bytes),
+                entry.path.display()
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    Ok(())
+}
+
+fn write_install_traces_list_human(
+    out: &mut dyn Write,
+    traces: &[InstallTraceRecord],
+) -> miette::Result<()> {
+    writeln!(out, "Saved Install Traces ({})", traces.len()).into_diagnostic()?;
+    if traces.is_empty() {
+        writeln!(out, "(no install traces recorded)").into_diagnostic()?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "{:<24} {:<20} {:>7} {:>8} {:>12}  CREATED",
+        "TRACE ID", "APP NAME", "ADDED", "MODIFIED", "ADDED BYTES"
+    )
+    .into_diagnostic()?;
+    for t in traces {
+        writeln!(
+            out,
+            "{} {} {:>7} {:>8} {:>12}  {}",
+            pad_display(&t.id, 24),
+            pad_display(&t.app_name, 20),
+            t.added_paths.len(),
+            t.modified_paths.len(),
+            format_bytes(t.total_added_bytes),
+            t.created_at.format("%Y-%m-%d %H:%M")
+        )
+        .into_diagnostic()?;
+    }
     Ok(())
 }
 

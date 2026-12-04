@@ -1,0 +1,30 @@
+id = "agent.openhands_openclaw"
+name = "OpenHands & OpenClaw Caches & Logs"
+description = "OpenHands and OpenClaw / NanoClaw / ZeroClaw caches and logs (strictly preserves ~/.openclaw/credentials and ~/.openclaw/workspace)"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = [
+  "openhands",
+  "openclaw",
+  "openclaw-gateway",
+  "nanoclaw",
+  "zeroclaw",
+]
+
+[[targets]]
+label = "OpenHands & OpenClaw Logs, Temp & Caches"
+paths = [
+  "~/.openhands/logs",
+  "~/.openhands/cache",
+  "~/.openhands/tmp",
+  "$XDG_CACHE_HOME/openhands",
+  "~/.cache/openhands",
+  "~/.openclaw/logs",
+  "~/.openclaw/cache",
+  "~/.openclaw/tmp",
+  "$XDG_CACHE_HOME/openclaw",
+  "~/.cache/openclaw",
+]
+risk = "Safe"
+notes = "Preserves ~/.openclaw/credentials and ~/.openclaw/workspace"

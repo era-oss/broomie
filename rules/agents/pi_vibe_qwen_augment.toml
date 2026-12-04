@@ -1,0 +1,37 @@
+id = "agent.pi_vibe_qwen_augment"
+name = "Pi, Mistral Vibe, Qwen Code & Augment Caches"
+description = "Logs and regenerable caches for Pi Coding Agent, Mistral Vibe, Qwen Code, and Augment Auggie (preserves auth.json, oauth_creds.json, and session.json)"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = [
+  "pi-coding-agent",
+  "mistral-vibe",
+  "vibe-acp",
+  "qwen-code",
+  "auggie",
+]
+
+[[targets]]
+label = "Pi, Mistral Vibe, Qwen Code & Augment Logs & Caches"
+paths = [
+  "~/.pi/agent/logs",
+  "~/.pi/agent/cache",
+  "$XDG_CACHE_HOME/pi-coding-agent",
+  "~/.cache/pi-coding-agent",
+  "~/.vibe/logs",
+  "~/.vibe/cache",
+  "$XDG_CACHE_HOME/vibe",
+  "~/.cache/vibe",
+  "~/.qwen/logs",
+  "~/.qwen/tmp",
+  "~/.qwen/cache",
+  "$XDG_CACHE_HOME/qwen-code",
+  "~/.cache/qwen-code",
+  "~/.augment/logs",
+  "~/.augment/cache",
+  "$XDG_CACHE_HOME/augment",
+  "~/.cache/augment",
+]
+risk = "Safe"
+notes = "Preserves ~/.pi/agent/auth.json, ~/.qwen/oauth_creds.json, and ~/.augment/session.json"

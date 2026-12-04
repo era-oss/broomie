@@ -4,14 +4,20 @@
 //! Adapted from `sudo-py-dev/reclaim` (`lib.rs`, `detection.rs`) under the MIT License.
 
 pub mod formats;
+pub mod metadata_naming;
 pub mod validation;
+mod validators_ext;
 
 use std::collections::HashSet;
 use std::path::Path;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::carver::formats::{FormatId, FormatSpec, signature_bucket};
+pub use crate::carver::formats::{
+    FormatId, FormatSpec, signature_bucket, supported_carving_format_count,
+    supported_carving_formats,
+};
+pub use crate::carver::metadata_naming::extract_metadata_filename;
 use crate::carver::validation::{CandidateEnd, ValidationScratch, validate_candidate_in_window};
 use crate::drives::check_destination;
 use crate::fs_meta::{FreeExtentMap, compute_recoverability};
@@ -208,13 +214,22 @@ where
                         *next_candidate_id += 1;
                         seen_starts.insert(cand_start);
 
+                        let original_name = try_extract_candidate_name(
+                            reader,
+                            cand_start,
+                            len,
+                            outcome.extension,
+                            &window[start_in_win..],
+                            id,
+                        );
+
                         let candidate = RecoveryCandidate {
                             id,
                             tier: RecoveryTier::RawCarving,
                             kind: outcome.kind.to_string(),
                             category: outcome.category,
                             extension: outcome.extension.to_string(),
-                            original_name: None,
+                            original_name,
                             virtual_path: None,
                             offset: cand_start,
                             extents,
@@ -305,8 +320,10 @@ fn quick_magic_match(format: FormatId, window: &[u8], idx: usize, backtrack: usi
         FormatId::Bmp => window.get(start..start + 2) == Some(b"BM"),
         FormatId::IsoBmff => window.get(idx..idx + 4) == Some(b"ftyp"),
         FormatId::TiffRaw => {
-            window.get(start..start + 4) == Some(b"II\x2A\x00")
-                || window.get(start..start + 4) == Some(b"MM\x00\x2A")
+            matches!(
+                window.get(start..start + 4),
+                Some(b"II\x2A\x00" | b"MM\x00\x2A" | b"IIRO" | b"IIRS" | b"IIU\x00")
+            )
         }
         FormatId::Pdf => {
             window.get(start..start + 7) == Some(b"%PDF-1.")
@@ -319,19 +336,176 @@ fn quick_magic_match(format: FormatId, window: &[u8], idx: usize, backtrack: usi
         FormatId::Ebml => window.get(start..start + 4) == Some(b"\x1A\x45\xDF\xA3"),
         FormatId::Ogg => window.get(start..start + 4) == Some(b"OggS"),
         FormatId::Sqlite => window.get(start..start + 16) == Some(b"SQLite format 3\0"),
+        FormatId::Rtf => window.get(start..start + 5) == Some(b"{\\rtf"),
+        FormatId::Chm => window.get(start..start + 4) == Some(b"ITSF"),
+        FormatId::Eml => {
+            window.get(start..start + 6) == Some(b"From: ")
+                || window.get(start..start + 13) == Some(b"Return-Path: ")
+                || window.get(start..start + 14) == Some(b"Delivered-To: ")
+                || window.get(start..start + 14) == Some(b"MIME-Version: ")
+        }
+        FormatId::Pst => {
+            window.get(start..start + 4) == Some(b"!BDN")
+                && window.get(start + 8..start + 10) == Some(b"SM")
+        }
+        FormatId::Djvu => window.get(start..start + 8) == Some(b"AT&TFORM"),
+        FormatId::PostScript => window.get(start..start + 11) == Some(b"%!PS-Adobe-"),
+        FormatId::Psd => window.get(start..start + 4) == Some(b"8BPS"),
+        FormatId::Ico => {
+            window.get(start..start + 4) == Some(b"\x00\x00\x01\x00")
+                && window
+                    .get(start + 4..start + 6)
+                    .is_some_and(|c| (1..=64).contains(&u16::from_le_bytes([c[0], c[1]])))
+        }
+        FormatId::Svg => {
+            window.get(start..start + 4) == Some(b"<svg")
+                || window.get(start..start + 5) == Some(b"<?xml")
+        }
+        FormatId::Raf => window.get(start..start + 16) == Some(b"FUJIFILMCCD-RAW "),
+        FormatId::Exr => window.get(start..start + 4) == Some(b"\x76\x2F\x31\x01"),
+        FormatId::Jxl => {
+            window.get(start..start + 12) == Some(b"\x00\x00\x00\x0CJXL \x0D\x0A\x87\x0A")
+        }
+        FormatId::Blend => window.get(start..start + 7) == Some(b"BLENDER"),
+        FormatId::Stl => window.get(start..start + 6) == Some(b"solid "),
+        FormatId::Fbx => window.get(start..start + 23) == Some(b"Kaydara FBX Binary  \x00\x1A\x00"),
+        FormatId::Flac => window.get(start..start + 4) == Some(b"fLaC"),
+        FormatId::Mp3 => window.get(start..start + 3) == Some(b"ID3"),
+        FormatId::Aac => {
+            if let Some(hdr) = window.get(start..start + 7)
+                && let Some(flen) = validators_ext::adts_frame_len(hdr)
+            {
+                let next_off = start.saturating_add(flen as usize);
+                window
+                    .get(next_off..next_off + 7)
+                    .is_some_and(|nh| validators_ext::adts_frame_len(nh).is_some())
+            } else {
+                false
+            }
+        }
+        FormatId::Aiff => {
+            window.get(start..start + 4) == Some(b"FORM")
+                && matches!(window.get(start + 8..start + 12), Some(b"AIFF" | b"AIFC"))
+        }
+        FormatId::Midi => window.get(start..start + 8) == Some(b"MThd\x00\x00\x00\x06"),
+        FormatId::Asf => {
+            window.get(start..start + 16)
+                == Some(&[
+                    0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00,
+                    0x62, 0xCE, 0x6C,
+                ])
+        }
+        FormatId::Flv => window.get(start..start + 4) == Some(b"FLV\x01"),
+        FormatId::Mts => {
+            window.get(idx) == Some(&0x47)
+                && window.get(idx + 192) == Some(&0x47)
+                && window.get(idx + 384) == Some(&0x47)
+        }
+        FormatId::Rar => window.get(start..start + 7) == Some(b"Rar!\x1A\x07\x00"),
+        FormatId::Rar5 => window.get(start..start + 8) == Some(b"Rar!\x1A\x07\x01\x00"),
+        FormatId::Zstd => window.get(start..start + 4) == Some(b"\x28\xB5\x2F\xFD"),
+        FormatId::Xz => window.get(start..start + 6) == Some(b"\xFD7zXZ\x00"),
+        FormatId::Bz2 => {
+            window.get(start..start + 3) == Some(b"BZh")
+                && window.get(start + 4..start + 10) == Some(b"\x31\x41\x59\x26\x53\x59")
+        }
+        FormatId::Lz4 => window.get(start..start + 4) == Some(b"\x04\x22\x4D\x18"),
+        FormatId::Cab => window.get(start..start + 8) == Some(b"MSCF\x00\x00\x00\x00"),
+        FormatId::Iso9660 => window.get(idx..idx + 6) == Some(b"CD001\x01"),
+        FormatId::Dmg => window.get(start..start + 6) == Some(b"xar!\x00\x1C"),
+        FormatId::Vhdx => window.get(start..start + 8) == Some(b"vhdxfile"),
+        FormatId::Qcow2 => window.get(start..start + 4) == Some(b"QFI\xFB"),
+        FormatId::Elf => window.get(start..start + 4) == Some(b"\x7FELF"),
+        FormatId::Pe => {
+            window.get(start..start + 2) == Some(b"MZ")
+                && window.get(start + 60..start + 64).is_some_and(|off_b| {
+                    let off = u32::from_le_bytes([off_b[0], off_b[1], off_b[2], off_b[3]]);
+                    (64..=4096).contains(&off)
+                })
+        }
+        FormatId::MachO => matches!(
+            window.get(start..start + 4),
+            Some(
+                b"\xFE\xED\xFA\xCE"
+                    | b"\xCE\xFA\xED\xFE"
+                    | b"\xFE\xED\xFA\xCF"
+                    | b"\xCF\xFA\xED\xFE"
+                    | b"\xCA\xFE\xBA\xBE"
+            )
+        ),
+        FormatId::Wasm => window.get(start..start + 8) == Some(b"\x00asm\x01\x00\x00\x00"),
+        FormatId::Parquet => window.get(start..start + 4) == Some(b"PAR1"),
+        FormatId::Pcap => matches!(
+            window.get(start..start + 4),
+            Some(
+                b"\xD4\xC3\xB2\xA1"
+                    | b"\xA1\xB2\xC3\xD4"
+                    | b"\x4D\x3C\xB2\xA1"
+                    | b"\xA1\xB2\x3C\x4D"
+            )
+        ),
+        FormatId::PcapNg => {
+            window.get(start..start + 4) == Some(b"\x0A\x0D\x0D\x0A")
+                && matches!(
+                    window.get(start + 8..start + 12),
+                    Some(b"\x4D\x3C\x2B\x1A" | b"\x1A\x2B\x3C\x4D")
+                )
+        }
+        FormatId::Kdbx => window.get(start..start + 8) == Some(b"\x03\xD9\xA2\x9A\x67\xFB\x4B\xB5"),
     }
+}
+
+fn try_extract_candidate_name(
+    reader: &dyn ReadAt,
+    cand_start: u64,
+    len: u64,
+    extension: &str,
+    window_slice: &[u8],
+    candidate_id: u64,
+) -> Option<String> {
+    if !matches!(
+        extension,
+        "jpg"
+            | "jpeg"
+            | "pdf"
+            | "mp3"
+            | "zip"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "epub"
+            | "mp4"
+            | "mov"
+            | "m4a"
+            | "m4v"
+    ) {
+        return None;
+    }
+    const MAX_META_READ: u64 = 4 * 1024 * 1024;
+    let take = usize::try_from(len.min(MAX_META_READ)).unwrap_or(4 * 1024 * 1024);
+    if window_slice.len() >= take {
+        return extract_metadata_filename(extension, &window_slice[..take], candidate_id);
+    }
+    let mut buf = vec![0u8; take];
+    let got = reader.read_exact_or_eof(cand_start, &mut buf).ok()?;
+    extract_metadata_filename(extension, &buf[..got], candidate_id)
 }
 
 fn category_possibly_enabled(cats: &ScanCategories, format: FormatId, spec: FormatSpec) -> bool {
     match format {
-        FormatId::Riff => {
+        FormatId::Riff | FormatId::IsoBmff => {
             cats.contains(crate::model::MediaCategory::Image)
                 || cats.contains(crate::model::MediaCategory::Audio)
                 || cats.contains(crate::model::MediaCategory::Video)
         }
-        FormatId::IsoBmff => {
-            cats.contains(crate::model::MediaCategory::Image)
-                || cats.contains(crate::model::MediaCategory::Audio)
+        FormatId::Zip => {
+            cats.contains(crate::model::MediaCategory::Archive)
+                || cats.contains(crate::model::MediaCategory::Document)
+        }
+        FormatId::Asf => {
+            cats.contains(crate::model::MediaCategory::Audio)
                 || cats.contains(crate::model::MediaCategory::Video)
         }
         _ => cats.contains(spec.category),

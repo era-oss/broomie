@@ -1,0 +1,19 @@
+id = "agent.crush"
+name = "Charm Crush Caches & Logs"
+description = "Charm Crush coding agent caches and logs"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["crush"]
+
+[[targets]]
+label = "Crush Caches & Logs"
+paths = [
+  "$XDG_CACHE_HOME/crush",
+  "~/.cache/crush",
+  "$XDG_STATE_HOME/crush/logs",
+  "~/.local/state/crush/logs",
+  "~/Library/Caches/crush",
+  "%LOCALAPPDATA%/crush/cache",
+]
+risk = "Safe"

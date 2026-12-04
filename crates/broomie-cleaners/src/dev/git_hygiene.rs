@@ -32,6 +32,8 @@ pub struct GitWorktreeInfo {
     pub gitdir_admin_path: PathBuf,
     pub is_orphaned: bool,
     pub is_prunable: bool,
+    #[serde(default)]
+    pub is_stale_agent_worktree: bool,
     pub size_bytes: u64,
     pub branch: Option<String>,
 }
@@ -183,39 +185,88 @@ pub fn scan_git_hygiene(roots: &[PathBuf], cancel: &CancellationToken) -> GitHyg
     }
 }
 
-/// Converts orphaned and prunable worktree admin directories into Trash-safe [`CleanItem`]s.
+/// Converts orphaned/prunable worktree admin metadata and stale clean/merged intact agent
+/// worktrees into [`CleanItem`]s.
+///
+/// Dirty or active-CWD worktrees are never flagged as stale and are never auto-selected.
 pub fn git_worktrees_to_clean_items(report: &GitHygieneReport) -> Vec<CleanItem> {
     let mut items = Vec::new();
     for wt in &report.worktrees {
-        if !wt.is_orphaned || !wt.is_prunable || is_protected_cleaner_target(&wt.gitdir_admin_path)
-        {
+        if wt.is_orphaned && wt.is_prunable && !is_protected_cleaner_target(&wt.gitdir_admin_path) {
+            let branch_info = wt
+                .branch
+                .as_deref()
+                .map(|b| format!(" (branch: {b})"))
+                .unwrap_or_default();
+            items.push(CleanItem {
+                id: make_item_id("dev.git_hygiene", &wt.gitdir_admin_path.to_string_lossy()),
+                cleaner_id: "dev.git_hygiene".to_string(),
+                label: format!("Orphaned Git Worktree: {}{}", wt.worktree_name, branch_info),
+                path: wt.gitdir_admin_path.clone(),
+                allowed_root: wt.gitdir_admin_path.parent().map(Path::to_path_buf),
+                size_bytes: wt.size_bytes,
+                file_count: 1,
+                category: CleanerCategory::DevProject,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: Some(format!(
+                    "Orphaned worktree admin metadata; target path missing: {}",
+                    wt.worktree_path.display()
+                )),
+            });
             continue;
         }
-        let branch_info = wt
-            .branch
-            .as_deref()
-            .map(|b| format!(" (branch: {b})"))
-            .unwrap_or_default();
-        items.push(CleanItem {
-            id: make_item_id("dev.git_hygiene", &wt.gitdir_admin_path.to_string_lossy()),
-            cleaner_id: "dev.git_hygiene".to_string(),
-            label: format!("Orphaned Git Worktree: {}{}", wt.worktree_name, branch_info),
-            path: wt.gitdir_admin_path.clone(),
-            allowed_root: wt.gitdir_admin_path.parent().map(Path::to_path_buf),
-            size_bytes: wt.size_bytes,
-            file_count: 1,
-            category: CleanerCategory::DevProject,
-            risk: RiskLevel::Safe,
-            method: CleanMethod::FileDelete,
-            selected_by_default: true,
-            requires_elevation: None,
-            active_pids: Vec::new(),
-            activity: None,
-            notes: Some(format!(
-                "Orphaned worktree admin metadata; target path missing: {}",
-                wt.worktree_path.display()
-            )),
-        });
+
+        if !wt.is_orphaned
+            && wt.is_stale_agent_worktree
+            && !is_active_cwd(&wt.worktree_path)
+            && !is_protected_cleaner_target(&wt.worktree_path)
+        {
+            let branch_info = wt
+                .branch
+                .as_deref()
+                .map(|b| format!(" (branch: {b})"))
+                .unwrap_or_default();
+            items.push(CleanItem {
+                id: make_item_id(
+                    "dev.git_hygiene",
+                    &format!("stale:{}", wt.worktree_path.to_string_lossy()),
+                ),
+                cleaner_id: "dev.git_hygiene".to_string(),
+                label: format!(
+                    "Stale Merged Agent Worktree: {}{}",
+                    wt.worktree_name, branch_info
+                ),
+                path: wt.worktree_path.clone(),
+                allowed_root: None,
+                size_bytes: wt.size_bytes,
+                file_count: 1,
+                category: CleanerCategory::DevProject,
+                risk: RiskLevel::Moderate,
+                method: CleanMethod::CliCommand {
+                    program: "git".to_string(),
+                    args: vec![
+                        "-C".to_string(),
+                        wt.repo_root.to_string_lossy().into_owned(),
+                        "worktree".to_string(),
+                        "remove".to_string(),
+                        wt.worktree_path.to_string_lossy().into_owned(),
+                    ],
+                },
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: Some(
+                    "Clean & merged intact coding-agent worktree; review before running `git worktree remove`"
+                        .to_string(),
+                ),
+            });
+        }
     }
     items
 }
@@ -366,6 +417,12 @@ fn inspect_worktrees(
         };
         let size_bytes = admin_bytes.saturating_add(checkout_bytes);
         let branch = read_head_branch(&admin_dir);
+        let is_stale_agent_worktree = !is_orphaned
+            && !is_locked
+            && worktree_path != *repo_root
+            && is_agent_worktree_path(&worktree_path)
+            && !is_active_cwd(&worktree_path)
+            && is_clean_and_merged_worktree(repo_root, &worktree_path);
 
         out.push(GitWorktreeInfo {
             repo_root: repo_root.to_path_buf(),
@@ -374,6 +431,7 @@ fn inspect_worktrees(
             gitdir_admin_path: admin_dir,
             is_orphaned,
             is_prunable,
+            is_stale_agent_worktree,
             size_bytes,
             branch,
         });
@@ -528,16 +586,23 @@ fn inspect_git_dirty_state(repo_root: &Path, git_dir: &Path) -> GitDirtyContext 
 }
 
 fn run_git_status_readonly(repo_root: &Path) -> Option<String> {
-    let mut cmd = Command::new("git");
-    cmd.env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(repo_root)
-        .args([
+    run_git_readonly_stdout(
+        repo_root,
+        &[
             "status",
             "--porcelain=v1",
             "--branch",
             "--untracked-files=normal",
-        ])
+        ],
+    )
+}
+
+fn run_git_readonly_stdout(repo_root: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(repo_root)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -554,7 +619,7 @@ fn run_git_status_readonly(repo_root: &Path) -> Option<String> {
                 if let Some(mut out) = child.stdout.take() {
                     use std::io::Read;
                     if let Err(err) = out.read_to_string(&mut stdout_buf) {
-                        tracing::debug!(error = %err, "failed reading git status stdout");
+                        tracing::debug!(error = %err, "failed reading git stdout");
                         return None;
                     }
                 }
@@ -563,10 +628,10 @@ fn run_git_status_readonly(repo_root: &Path) -> Option<String> {
             Ok(None) => {
                 if Instant::now() >= deadline {
                     if let Err(err) = child.kill() {
-                        tracing::debug!(error = %err, "failed killing timed-out git status");
+                        tracing::debug!(error = %err, "failed killing timed-out git command");
                     }
                     if let Err(err) = child.wait() {
-                        tracing::debug!(error = %err, "failed waiting on timed-out git status");
+                        tracing::debug!(error = %err, "failed waiting on timed-out git command");
                     }
                     return None;
                 }
@@ -575,4 +640,77 @@ fn run_git_status_readonly(repo_root: &Path) -> Option<String> {
             Err(_) => return None,
         }
     }
+}
+
+fn is_agent_worktree_path(path: &Path) -> bool {
+    let norm = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    const CHAINS: &[&[&str]] = &[
+        &[".claude", "worktrees"],
+        &[".codex", "worktrees"],
+        &[".cursor", "worktrees"],
+        &["conductor", "workspaces"],
+        &[".superset", "worktrees"],
+        &[".claude-squad", "worktrees"],
+        &[".local", "share", "opencode", "worktree"],
+        &[".local", "share", "vibe-kanban", "worktrees"],
+        &[".cline", "worktrees"],
+        &[".worktrees"],
+    ];
+    if CHAINS
+        .iter()
+        .any(|c| segs.len() >= c.len() && segs.windows(c.len()).any(|w| w == *c))
+    {
+        return true;
+    }
+    segs.contains(&"gt")
+}
+
+fn is_active_cwd(worktree_path: &Path) -> bool {
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
+    };
+    let cwd_canon = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+    let wt_canon =
+        std::fs::canonicalize(worktree_path).unwrap_or_else(|_| worktree_path.to_path_buf());
+    cwd_canon.starts_with(&wt_canon)
+}
+
+fn is_clean_and_merged_worktree(repo_root: &Path, worktree_path: &Path) -> bool {
+    // 1. Fail-closed clean check on the worktree checkout.
+    let Some(status_out) = run_git_status_readonly(worktree_path) else {
+        return false;
+    };
+    let has_dirty_lines = status_out
+        .lines()
+        .any(|line| !line.starts_with("## ") && !line.trim().is_empty());
+    if has_dirty_lines {
+        return false;
+    }
+
+    // 2. Verify worktree HEAD commit is an ancestor of main repo HEAD / main / master.
+    let Some(wt_head_raw) =
+        run_git_readonly_stdout(worktree_path, &["rev-parse", "--verify", "HEAD"])
+    else {
+        return false;
+    };
+    let wt_head = wt_head_raw.trim();
+    if wt_head.is_empty() {
+        return false;
+    }
+
+    for target_ref in ["HEAD", "refs/heads/main", "refs/heads/master"] {
+        if run_git_readonly_stdout(
+            repo_root,
+            &["merge-base", "--is-ancestor", wt_head, target_ref],
+        )
+        .is_some()
+        {
+            return true;
+        }
+    }
+    false
 }

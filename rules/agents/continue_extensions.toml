@@ -1,0 +1,30 @@
+id = "agent.continue_extensions"
+name = "Continue.dev & Editor Extension Caches"
+description = "Continue.dev logs/caches and VS Code / Cursor AI extension caches (preserves ~/.continue/config.yaml, index.sqlite, and checkpoints)"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["continue", "continue-cli", "cline", "roo", "kilocode"]
+
+[[targets]]
+label = "Continue.dev & AI Extension Caches & Logs"
+paths = [
+  "~/.continue/logs",
+  "~/.continue/.temp",
+  "$XDG_CACHE_HOME/continue",
+  "~/.cache/continue",
+  "$XDG_CONFIG_HOME/Code/User/globalStorage/saoudrizwan.claude-dev/cache",
+  "$XDG_CONFIG_HOME/Code/User/globalStorage/rooveterinaryinc.roo-cline/cache",
+  "$XDG_CONFIG_HOME/Code/User/globalStorage/kilocode.kilo-code/cache",
+  "~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/cache",
+  "~/.config/Code/User/globalStorage/rooveterinaryinc.roo-cline/cache",
+  "~/.config/Code/User/globalStorage/kilocode.kilo-code/cache",
+  "~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/cache",
+  "~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/cache",
+  "~/Library/Application Support/Code/User/globalStorage/kilocode.kilo-code/cache",
+  "%APPDATA%/Code/User/globalStorage/saoudrizwan.claude-dev/cache",
+  "%APPDATA%/Code/User/globalStorage/rooveterinaryinc.roo-cline/cache",
+  "%APPDATA%/Code/User/globalStorage/kilocode.kilo-code/cache",
+]
+risk = "Safe"
+notes = "Preserves ~/.continue/config.yaml, ~/.continue/index/index.sqlite, and task checkpoints"

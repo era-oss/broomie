@@ -603,6 +603,20 @@ pub(super) enum TaskKind {
     SampleProcessBandwidth,
     SampleDeepSensors,
     ProfileBootTime,
+    CaptureInstallBaseline,
+    DiffAndSaveInstallTrace,
+    ListInstallTraces,
+    DeleteInstallTrace,
+    ProtectFileInVault,
+    ListVaultEntries,
+    RestoreVaultEntry,
+    PruneVaultExpired,
+    RepairMp4WithReference,
+    GetSpaceReclaimedAnalytics,
+    EvaluateSmartCareContext,
+    ImportCleanerMlXml,
+    InstallCommunityRulePack,
+    InspectPackageDiskOwnership,
 }
 
 impl TaskKind {
@@ -718,6 +732,20 @@ impl TaskKind {
             CoreCommand::SampleProcessBandwidth { .. } => Self::SampleProcessBandwidth,
             CoreCommand::SampleDeepSensors => Self::SampleDeepSensors,
             CoreCommand::ProfileBootTime => Self::ProfileBootTime,
+            CoreCommand::CaptureInstallBaseline { .. } => Self::CaptureInstallBaseline,
+            CoreCommand::DiffAndSaveInstallTrace { .. } => Self::DiffAndSaveInstallTrace,
+            CoreCommand::ListInstallTraces { .. } => Self::ListInstallTraces,
+            CoreCommand::DeleteInstallTrace { .. } => Self::DeleteInstallTrace,
+            CoreCommand::ProtectFileInVault { .. } => Self::ProtectFileInVault,
+            CoreCommand::ListVaultEntries { .. } => Self::ListVaultEntries,
+            CoreCommand::RestoreVaultEntry { .. } => Self::RestoreVaultEntry,
+            CoreCommand::PruneVaultExpired => Self::PruneVaultExpired,
+            CoreCommand::RepairMp4WithReference { .. } => Self::RepairMp4WithReference,
+            CoreCommand::GetSpaceReclaimedAnalytics { .. } => Self::GetSpaceReclaimedAnalytics,
+            CoreCommand::EvaluateSmartCareContext { .. } => Self::EvaluateSmartCareContext,
+            CoreCommand::ImportCleanerMlXml { .. } => Self::ImportCleanerMlXml,
+            CoreCommand::InstallCommunityRulePack { .. } => Self::InstallCommunityRulePack,
+            CoreCommand::InspectPackageDiskOwnership { .. } => Self::InspectPackageDiskOwnership,
         }
     }
 
@@ -794,6 +822,12 @@ impl TaskKind {
                 | Self::SampleProcessBandwidth
                 | Self::SampleDeepSensors
                 | Self::ProfileBootTime
+                | Self::CaptureInstallBaseline
+                | Self::ListInstallTraces
+                | Self::ListVaultEntries
+                | Self::GetSpaceReclaimedAnalytics
+                | Self::EvaluateSmartCareContext
+                | Self::InspectPackageDiskOwnership
         )
     }
 
@@ -873,6 +907,20 @@ impl TaskKind {
             Self::CreateDdrescueImage => Some(BusyOp::RecoveryDdrescue),
             Self::SearchLostPartitions => Some(BusyOp::RecoveryLostPartitions),
             Self::ScanLostPartition => Some(BusyOp::RecoveryScan),
+            Self::CaptureInstallBaseline => Some(BusyOp::InstallBaseline),
+            Self::DiffAndSaveInstallTrace => Some(BusyOp::InstallDiff),
+            Self::ListInstallTraces => Some(BusyOp::InstallTraces),
+            Self::DeleteInstallTrace => Some(BusyOp::InstallTraceDelete),
+            Self::ProtectFileInVault => Some(BusyOp::VaultProtect),
+            Self::ListVaultEntries => Some(BusyOp::VaultList),
+            Self::RestoreVaultEntry => Some(BusyOp::VaultRestore),
+            Self::PruneVaultExpired => Some(BusyOp::VaultPrune),
+            Self::RepairMp4WithReference => Some(BusyOp::Mp4Repair),
+            Self::GetSpaceReclaimedAnalytics => Some(BusyOp::SpaceReclaimedAnalytics),
+            Self::EvaluateSmartCareContext => Some(BusyOp::SmartCareContext),
+            Self::ImportCleanerMlXml => Some(BusyOp::CleanerMlImport),
+            Self::InstallCommunityRulePack => Some(BusyOp::CommunityRuleInstall),
+            Self::InspectPackageDiskOwnership => Some(BusyOp::PackageOwnership),
             Self::DetectPlatform
             | Self::Resources
             | Self::HardwareHealth

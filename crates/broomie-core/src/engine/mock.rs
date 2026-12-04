@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -7,14 +7,15 @@ use broomie_analyzer::{
     AppPermissionEntry, AppRemnant, AppSource, BadExtensionEntry, BrokenFileEntry,
     BrokenFilesReport, BrowserExtensionInfo, BundlePackageChange, BundlePackageEntry,
     ConfigReference, DiskTreeNode, DuplicateGroup, DuplicateReport, HiddenSpaceInsight,
-    HygieneScanReport, InstalledApp, LargeFileEntry, MachineBundle, MachineBundleDiff,
-    MediaDuplicateGroup, MediaDuplicateReport, MediaItem, MediaKind, OrphanedAppEntry,
-    OutdatedPackage, OutdatedReport, PermissionCategory, PersistenceAuditReport,
-    PersistenceCategory, PersistenceEntry, PersistenceScope, PrivacyPermissionsReport,
-    RemnantConfidence, RemnantKind, SecretFindingKind, SecretHygieneFinding, SecretHygieneReport,
-    SecretSeverity, StartupBackend, StartupEntry, UniversalUpgradeCandidate, UpgradeDecision,
-    VolumeSpaceBreakdown, ZeroLossDedupeItemResult, ZeroLossDedupeReport, build_upgrade_plan,
-    diff_disk_snapshots, export_ncdu_json, is_personal_user_data_remnant,
+    HygieneScanReport, InstallDiffReport, InstallSnapshot, InstalledApp, LargeFileEntry,
+    MachineBundle, MachineBundleDiff, MediaDuplicateGroup, MediaDuplicateReport, MediaItem,
+    MediaKind, OrphanedAppEntry, OutdatedPackage, OutdatedReport, PackageDiskBucket,
+    PackageOwnershipReport, PermissionCategory, PersistenceAuditReport, PersistenceCategory,
+    PersistenceEntry, PersistenceScope, PrivacyPermissionsReport, RemnantConfidence, RemnantKind,
+    SecretFindingKind, SecretHygieneFinding, SecretHygieneReport, SecretSeverity, StartupBackend,
+    StartupEntry, TracedFileMeta, TracedPathEntry, UniversalUpgradeCandidate, UnpackagedPathEntry,
+    UpgradeDecision, VolumeSpaceBreakdown, ZeroLossDedupeItemResult, ZeroLossDedupeReport,
+    build_upgrade_plan, diff_disk_snapshots, export_ncdu_json, is_personal_user_data_remnant,
     official_uninstaller_warning,
 };
 use broomie_cleaners::privacy::{
@@ -30,15 +31,16 @@ use broomie_cleaners::{
     GitHygieneReport, GitRepoBloatInfo, GitWorktreeInfo, ProjectActivityStatus, RiskLevel,
     ScanFilter, ToolchainInventory, ToolchainStoreEntry, ToolchainStoreKind, VmCompactionPlan,
     VmDiskEntry, VmDiskInventory, VmDiskKind, VmDiskRuntime, XcodeArtifactEntry, XcodeArtifactKind,
-    XcodeInventory,
+    XcodeInventory, import_cleanerml_xml, validate_community_rule_toml,
 };
 use broomie_monitor::{
     AgentNode, AgentRole, AgentState, AgentTreeSnapshot, BandwidthCaptureMode, BatteryHealth,
     BootPhaseKind, BootPhaseSpan, BootProfileReport, DeepSensorsSnapshot, DiskSmartHealth,
     DiskStats, GpuDeviceTelemetry, HardwareHealthSnapshot, JunkReport, LinuxPsiMetrics,
-    ProcessBandwidthEntry, ProcessBandwidthSnapshot, ProcessGpuUsage, ProcessSocketSummary,
-    PsiMetricLine, PsiResourceMetrics, ReapAction, ReapReport, RemoteHostTraffic, ResourceSnapshot,
-    SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
+    LowDiskAlert, ProcessBandwidthEntry, ProcessBandwidthSnapshot, ProcessGpuUsage,
+    ProcessSocketSummary, PsiMetricLine, PsiResourceMetrics, ReapAction, ReapReport,
+    RemoteHostTraffic, ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation,
+    SmartCareDeferReason, SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
     TimerStatus, TopProcessEntry,
 };
 use broomie_platform::{
@@ -46,8 +48,13 @@ use broomie_platform::{
     ElevationTool, LinuxDistro, OsKind, PackageManager, PlatformProfile, PrivilegeLevel,
     StandardPaths, TrustStatus, VolumeSanitizationProfile,
 };
+use broomie_recovery::{
+    Mp4RepairReport, VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome, VaultSnapshotItem,
+};
 use broomie_storage::{
-    AuditRecord, DirGrowthRecord, DiskSnapshotSummary, ProcessWriteSummary, SentinelEventRecord,
+    AuditRecord, CleanerReclaimedBucket, DailyReclaimedBucket, DirGrowthRecord,
+    DiskSnapshotSummary, InstallTraceRecord, ProcessWriteSummary, SentinelEventRecord,
+    SpaceReclaimedAnalytics, VaultEntryRecord,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use tokio::sync::mpsc;
@@ -107,6 +114,8 @@ pub struct MockCoreBackend {
     sentinel_events: RwLock<Vec<SentinelEventRecord>>,
     auto_start: RwLock<(bool, AutoStartMode)>,
     disk_snapshots: RwLock<Vec<(DiskSnapshotSummary, DiskTreeNode)>>,
+    install_traces: RwLock<Vec<InstallTraceRecord>>,
+    vault_entries: RwLock<Vec<VaultEntryRecord>>,
     expected_elevation_password: Option<String>,
     passwordless_elevation: bool,
 }
@@ -290,6 +299,53 @@ impl MockCoreBackend {
             dir_count: initial_tree.dir_count,
         };
 
+        let initial_install_trace = InstallTraceRecord {
+            id: "mock-trace-1".to_string(),
+            app_name: "SampleTool".to_string(),
+            created_at: Utc::now() - ChronoDuration::hours(6),
+            roots: vec![home.join(".config").to_string_lossy().into_owned()],
+            added_paths: vec![
+                home.join(".config/sample-tool")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+            modified_paths: Vec::new(),
+            total_added_bytes: 2 * 1024 * 1024,
+        };
+
+        let vault_dir = paths.data_dir.join("vault");
+        let docs_root = home.join("Documents");
+        let initial_vault_entries = vec![
+            VaultEntryRecord {
+                id: "mock-vault-1".to_string(),
+                original_path: docs_root.join("notes.md").to_string_lossy().into_owned(),
+                vault_path: vault_dir
+                    .join("mock-vault-1_notes.md")
+                    .to_string_lossy()
+                    .into_owned(),
+                size_bytes: 16_384,
+                blake3_hex: "a".repeat(64),
+                created_at: Utc::now() - ChronoDuration::days(1),
+                expires_at: Utc::now() + ChronoDuration::days(13),
+                watched_root: docs_root.to_string_lossy().into_owned(),
+                used_cow_clone: true,
+            },
+            VaultEntryRecord {
+                id: "mock-vault-expired".to_string(),
+                original_path: docs_root.join("draft.txt").to_string_lossy().into_owned(),
+                vault_path: vault_dir
+                    .join("mock-vault-expired_draft.txt")
+                    .to_string_lossy()
+                    .into_owned(),
+                size_bytes: 4_096,
+                blake3_hex: "b".repeat(64),
+                created_at: Utc::now() - ChronoDuration::days(20),
+                expires_at: Utc::now() - ChronoDuration::days(6),
+                watched_root: docs_root.to_string_lossy().into_owned(),
+                used_cow_clone: false,
+            },
+        ];
+
         Self {
             profile,
             paths,
@@ -307,6 +363,8 @@ impl MockCoreBackend {
             sentinel_events: RwLock::new(sentinel_events),
             auto_start: RwLock::new((false, AutoStartMode::Gui)),
             disk_snapshots: RwLock::new(vec![(initial_snapshot, initial_tree)]),
+            install_traces: RwLock::new(vec![initial_install_trace]),
+            vault_entries: RwLock::new(initial_vault_entries),
             expected_elevation_password: None,
             passwordless_elevation: false,
         }
@@ -773,6 +831,7 @@ impl MockCoreBackend {
             zombie_count: 0,
             orphan_count: 1,
             runaway_count: 1,
+            duplicate_mcp_alerts: Vec::new(),
         }
     }
 
@@ -2895,6 +2954,7 @@ impl CoreBackend for MockCoreBackend {
                         gitdir_admin_path: repo_root.join(".git/worktrees/agent-wt-1"),
                         is_orphaned: true,
                         is_prunable: true,
+                        is_stale_agent_worktree: true,
                         size_bytes: 18 * 1024 * 1024,
                         branch: Some("feat/mock-agent".to_string()),
                     }],
@@ -2993,6 +3053,7 @@ impl CoreBackend for MockCoreBackend {
                             links: 0,
                             dangling: true,
                         }],
+                        notes: Vec::new(),
                     },
                     vm_disks: VmDiskInventory {
                         disks: vec![VmDiskEntry {
@@ -3803,6 +3864,390 @@ impl CoreBackend for MockCoreBackend {
                     notes: Vec::new(),
                 };
                 RealCoreBackend::emit(&events, CoreEvent::BootProfileReady(Box::new(report))).await;
+                Ok(())
+            }
+            CoreCommand::CaptureInstallBaseline { label, roots } => {
+                let resolved_roots = roots.unwrap_or_else(|| {
+                    vec![
+                        self.paths.home.join(".config"),
+                        self.paths.home.join(".local/share"),
+                    ]
+                });
+                let base_root = resolved_roots
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| self.paths.home.join(".config"));
+                let mut entries = BTreeMap::new();
+                entries.insert(
+                    base_root.join("existing.conf"),
+                    TracedFileMeta {
+                        size_bytes: 256,
+                        modified_epoch_secs: Utc::now().timestamp() - 3600,
+                        is_dir: false,
+                    },
+                );
+                let snapshot = InstallSnapshot {
+                    id: format!("mock-trace-{}", Utc::now().timestamp_millis()),
+                    label,
+                    captured_at: Utc::now(),
+                    roots: resolved_roots,
+                    entries,
+                    truncated: false,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::InstallBaselineReady(Box::new(snapshot)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::DiffAndSaveInstallTrace { app_name, before } => {
+                let base_root = before
+                    .roots
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| self.paths.home.join(".config"));
+                let slug = app_name.to_ascii_lowercase().replace(' ', "-");
+                let added_dir = base_root.join(&slug);
+                let completed_at = Utc::now();
+                let report = InstallDiffReport {
+                    trace_id: before.id.clone(),
+                    app_name: app_name.clone(),
+                    baseline_at: before.captured_at,
+                    completed_at,
+                    roots: before.roots.clone(),
+                    added_paths: vec![TracedPathEntry {
+                        path: added_dir.clone(),
+                        size_bytes: 512 * 1024,
+                        is_dir: true,
+                    }],
+                    modified_paths: Vec::new(),
+                    total_added_bytes: 512 * 1024,
+                };
+                if let Ok(mut traces) = self.install_traces.write() {
+                    traces.insert(
+                        0,
+                        InstallTraceRecord {
+                            id: report.trace_id.clone(),
+                            app_name,
+                            created_at: completed_at,
+                            roots: report
+                                .roots
+                                .iter()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .collect(),
+                            added_paths: vec![added_dir.to_string_lossy().into_owned()],
+                            modified_paths: Vec::new(),
+                            total_added_bytes: report.total_added_bytes,
+                        },
+                    );
+                }
+                RealCoreBackend::emit(&events, CoreEvent::InstallDiffReady(Box::new(report))).await;
+                Ok(())
+            }
+            CoreCommand::ListInstallTraces { limit } => {
+                let mut records = self
+                    .install_traces
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                records.truncate(limit);
+                RealCoreBackend::emit(&events, CoreEvent::InstallTracesReady(records)).await;
+                Ok(())
+            }
+            CoreCommand::DeleteInstallTrace { id } => {
+                let deleted = if let Ok(mut traces) = self.install_traces.write() {
+                    let before_len = traces.len();
+                    traces.retain(|rec| rec.id != id);
+                    traces.len() != before_len
+                } else {
+                    false
+                };
+                RealCoreBackend::emit(&events, CoreEvent::InstallTraceDeleted { id, deleted })
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ProtectFileInVault { path, watched_root } => {
+                let now = Utc::now();
+                let id = format!("mock-vault-{}", now.timestamp_millis());
+                let leaf = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "snapshot.bin".to_string());
+                let cfg = self.config();
+                let vault_root = if cfg.vault_config.vault_root.as_os_str().is_empty() {
+                    self.paths.data_dir.join("vault")
+                } else {
+                    cfg.vault_config.vault_root
+                };
+                let vault_path = vault_root.join(format!("{id}_{leaf}"));
+                let resolved_root = watched_root.unwrap_or_else(|| {
+                    path.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map_or_else(|| self.paths.home.join("Documents"), Path::to_path_buf)
+                });
+                let item = VaultSnapshotItem {
+                    id: id.clone(),
+                    original_path: path.clone(),
+                    vault_path: vault_path.clone(),
+                    size_bytes: 8_192,
+                    content_hash: "c".repeat(64),
+                    created_at: now,
+                    expires_at: now + ChronoDuration::days(14),
+                    watched_root: resolved_root.clone(),
+                    used_cow_clone: true,
+                };
+                if let Ok(mut entries) = self.vault_entries.write() {
+                    entries.insert(
+                        0,
+                        VaultEntryRecord {
+                            id,
+                            original_path: path.to_string_lossy().into_owned(),
+                            vault_path: vault_path.to_string_lossy().into_owned(),
+                            size_bytes: item.size_bytes,
+                            blake3_hex: item.content_hash.clone(),
+                            created_at: item.created_at,
+                            expires_at: item.expires_at,
+                            watched_root: resolved_root.to_string_lossy().into_owned(),
+                            used_cow_clone: true,
+                        },
+                    );
+                }
+                let outcome = VaultProtectOutcome {
+                    entry: item,
+                    evicted_count: 0,
+                    evicted_bytes: 0,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::VaultProtected(Box::new(outcome))).await;
+                Ok(())
+            }
+            CoreCommand::ListVaultEntries { limit } => {
+                let mut entries = self
+                    .vault_entries
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                entries.truncate(limit);
+                RealCoreBackend::emit(&events, CoreEvent::VaultEntriesReady(entries)).await;
+                Ok(())
+            }
+            CoreCommand::RestoreVaultEntry {
+                entry_id,
+                dest_override,
+                conflict_policy,
+                dry_run,
+            } => {
+                let matched = self
+                    .vault_entries
+                    .read()
+                    .ok()
+                    .and_then(|g| g.iter().find(|e| e.id == entry_id).cloned());
+                let destination = dest_override.unwrap_or_else(|| {
+                    matched
+                        .as_ref()
+                        .map(|e| PathBuf::from(&e.original_path))
+                        .unwrap_or_else(|| self.paths.home.join("Documents/restored.bin"))
+                });
+                let bytes_written =
+                    if matches!(conflict_policy, broomie_recovery::ConflictPolicy::Skip)
+                        && matched.is_none()
+                    {
+                        0
+                    } else {
+                        matched.as_ref().map_or(8_192, |e| e.size_bytes)
+                    };
+                let outcome = VaultRestoreOutcome {
+                    entry_id,
+                    destination,
+                    bytes_written,
+                    dry_run,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::VaultRestored(Box::new(outcome))).await;
+                Ok(())
+            }
+            CoreCommand::PruneVaultExpired => {
+                let now = Utc::now();
+                let mut removed_count = 0usize;
+                let mut freed_bytes = 0u64;
+                if let Ok(mut entries) = self.vault_entries.write() {
+                    entries.retain(|rec| {
+                        if rec.expires_at <= now {
+                            removed_count += 1;
+                            freed_bytes = freed_bytes.saturating_add(rec.size_bytes);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::VaultPruned(VaultPruneSummary {
+                        removed_count,
+                        freed_bytes,
+                    }),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::RepairMp4WithReference {
+                broken_path,
+                reference_path,
+                output_path,
+                dry_run,
+            } => {
+                let report = Mp4RepairReport {
+                    broken_path,
+                    reference_path,
+                    output_path,
+                    reference_tracks: 2,
+                    mdat_offset: 32,
+                    mdat_size: 1_048_576,
+                    reconstructed_video_samples: 180,
+                    reconstructed_audio_samples: 240,
+                    estimated_duration_secs: 6.0,
+                    bytes_written: 1_052_672,
+                    dry_run,
+                    notes: vec![
+                        "Reconstructed moov table from reference H.264/AAC templates".to_string(),
+                    ],
+                };
+                RealCoreBackend::emit(&events, CoreEvent::Mp4RepairCompleted(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::GetSpaceReclaimedAnalytics { days } => {
+                let total_bytes = self
+                    .audit_logs
+                    .read()
+                    .map(|logs| {
+                        logs.iter()
+                            .filter(|r| r.outcome != "DryRun")
+                            .fold(0u64, |acc, r| acc.saturating_add(r.size_bytes))
+                    })
+                    .unwrap_or(42 * 1024 * 1024);
+                let today = Utc::now().format("%Y-%m-%d").to_string();
+                let analytics = if days <= 0 {
+                    SpaceReclaimedAnalytics {
+                        days,
+                        ..SpaceReclaimedAnalytics::default()
+                    }
+                } else {
+                    SpaceReclaimedAnalytics {
+                        days,
+                        total_bytes,
+                        total_items: 1,
+                        daily: vec![DailyReclaimedBucket {
+                            date: today,
+                            bytes: total_bytes,
+                            item_count: 1,
+                        }],
+                        by_cleaner: vec![CleanerReclaimedBucket {
+                            cleaner_id: "system.common".to_string(),
+                            bytes: total_bytes,
+                            item_count: 1,
+                        }],
+                    }
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::SpaceReclaimedAnalyticsReady(Box::new(analytics)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::EvaluateSmartCareContext { policy_override } => {
+                let policy = policy_override.unwrap_or_else(|| self.config().smart_care_schedule);
+                let mut defer_reasons = Vec::new();
+                if policy.defer_when_agents_active {
+                    defer_reasons.push(SmartCareDeferReason::ActiveCodingAgents {
+                        count: 1,
+                        harnesses: vec!["claude".to_string()],
+                    });
+                }
+                let evaluation = SmartCareContextEvaluation {
+                    should_run: defer_reasons.is_empty(),
+                    defer_reasons,
+                    low_disk_alerts: if policy.low_disk_alert_free_percent >= 50 {
+                        vec![LowDiskAlert {
+                            mount_point: "/".to_string(),
+                            total_bytes: 500 * 1024 * 1024 * 1024,
+                            available_bytes: 40 * 1024 * 1024 * 1024,
+                            free_percent: 8.0,
+                            threshold_percent: policy.low_disk_alert_free_percent,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    evaluated_at: Utc::now(),
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::SmartCareContextReady(Box::new(evaluation)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ImportCleanerMlXml { source_label, xml } => {
+                let report = import_cleanerml_xml(&source_label, &xml);
+                RealCoreBackend::emit(&events, CoreEvent::CleanerMlImported(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::InstallCommunityRulePack {
+                filename,
+                raw_toml,
+                dry_run,
+            } => {
+                let stem = filename.strip_suffix(".toml").ok_or_else(|| {
+                    BroomieError::Other(format!(
+                        "community rule filename '{filename}' must end with .toml"
+                    ))
+                })?;
+                if stem.is_empty()
+                    || filename == "signatures.toml"
+                    || !stem.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                    })
+                {
+                    return Err(BroomieError::Other(format!(
+                        "invalid community rule filename '{filename}'"
+                    )));
+                }
+                let (rule, warnings) = validate_community_rule_toml(&raw_toml)?;
+                let path = self.paths.broomie_user_rules_dir().join(&filename);
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::CommunityRuleInstalled {
+                        path,
+                        rule_id: rule.id,
+                        warnings,
+                        dry_run,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::InspectPackageDiskOwnership { root, max_files: _ } => {
+                let report = PackageOwnershipReport {
+                    root: root.clone(),
+                    package_manager: Some("pacman".to_string()),
+                    total_files: 120,
+                    pkg_owned_files: 95,
+                    pkg_owned_bytes: 180 * 1024 * 1024,
+                    unpackaged_files: 25,
+                    unpackaged_bytes: 42 * 1024 * 1024,
+                    top_packages: vec![PackageDiskBucket {
+                        package_name: "llvm-libs".to_string(),
+                        manager: "pacman".to_string(),
+                        file_count: 14,
+                        total_bytes: 120 * 1024 * 1024,
+                    }],
+                    top_unpackaged: vec![UnpackagedPathEntry {
+                        path: root.join("local-cache.bin"),
+                        size_bytes: 28 * 1024 * 1024,
+                    }],
+                    notes: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::PackageOwnershipReady(Box::new(report)))
+                    .await;
                 Ok(())
             }
             cmd @ (CoreCommand::ScanTrashAndAuditUndo

@@ -56,6 +56,8 @@ pub enum PersistenceCategory {
     XdgAutostart,
     /// Linux user or `/etc/cron.d` cron job.
     CronJob,
+    /// Coding-agent or IDE workspace shell hook (`.claude/settings*.json`, `hooks.json`, `.kiro/hooks/*.json`, `.vscode/tasks.json`).
+    AgentHook,
 }
 
 /// Single persistence entry enriched with local code-signature/package trust and risk notes.
@@ -172,6 +174,8 @@ pub fn audit_persistence(paths: &StandardPaths, hide_verified_os: bool) -> Persi
         let _ = paths;
     }
 
+    collect_agent_hook_persistence(paths, &mut entries);
+
     build_persistence_report(entries, hide_verified_os)
 }
 
@@ -197,6 +201,7 @@ pub fn evaluate_persistence_risk_notes(
         TrustStatus::VerifiedOs | TrustStatus::VerifiedThirdParty | TrustStatus::Unknown => {}
     }
 
+    let mut added_temp_note = false;
     if let Some(exec) = executable_path {
         let exec_str = exec.to_string_lossy();
         let lower = exec_str.to_ascii_lowercase();
@@ -205,6 +210,7 @@ pub fn evaluate_persistence_risk_notes(
                 "Executable resides in temporary directory: {}",
                 exec.display()
             ));
+            added_temp_note = true;
         }
         if is_hidden_dotfile_path(exec) {
             notes.push(format!(
@@ -214,13 +220,21 @@ pub fn evaluate_persistence_risk_notes(
         }
     }
 
-    if let Some(cmd) = command_line
-        && is_suspicious_command_line(cmd)
-    {
-        notes.push(
-            "Suspicious command-line pattern (download-pipe-to-shell or encoded execution)"
-                .to_string(),
-        );
+    if let Some(cmd) = command_line {
+        if is_suspicious_command_line(cmd) {
+            notes.push(
+                "Suspicious command-line pattern (download-pipe-to-shell or encoded execution)"
+                    .to_string(),
+            );
+        }
+        if !added_temp_note && command_references_temp_dir(cmd) {
+            notes
+                .push("Command references executable or script in temporary directory".to_string());
+        }
+    }
+
+    if let Some(daemon_note) = identify_agent_daemon_note("", "", executable_path, command_line) {
+        notes.push(daemon_note);
     }
 
     notes
@@ -283,6 +297,73 @@ fn is_suspicious_command_line(cmd: &str) -> bool {
         && (lower.contains("| sh") || lower.contains("| bash") || lower.contains("|sh"));
 
     has_pipe_shell || has_powershell_enc || has_base64_pipe
+}
+
+fn command_references_temp_dir(cmd: &str) -> bool {
+    let norm = cmd.to_ascii_lowercase().replace('\\', "/");
+    [
+        "/tmp/",
+        "/var/tmp/",
+        "/private/tmp/",
+        "/private/var/tmp/",
+        "/dev/shm/",
+        "/appdata/local/temp/",
+        "/windows/temp/",
+    ]
+    .iter()
+    .any(|prefix| {
+        norm.starts_with(prefix)
+            || norm.contains(&format!(" {prefix}"))
+            || norm.contains(&format!("\"{prefix}"))
+            || norm.contains(&format!("'{prefix}"))
+    })
+}
+
+fn identify_agent_daemon_note(
+    id: &str,
+    name: &str,
+    executable_path: Option<&Path>,
+    command_line: Option<&str>,
+) -> Option<String> {
+    const DAEMONS: &[(&str, &str)] = &[
+        (
+            "openclaw-gateway",
+            "Persistent AI coding-agent daemon detected: OpenClaw Gateway (openclaw-gateway)",
+        ),
+        (
+            "goosed",
+            "Persistent AI coding-agent daemon detected: Goose Daemon (goosed)",
+        ),
+        (
+            "conductor",
+            "Persistent AI coding-agent daemon detected: Conductor (conductor)",
+        ),
+        (
+            "orca",
+            "Persistent AI coding-agent daemon detected: Orca (orca)",
+        ),
+    ];
+
+    let mut haystacks = vec![id, name];
+    let exec_str = executable_path.map(|p| p.to_string_lossy());
+    if let Some(ref s) = exec_str {
+        haystacks.push(s.as_ref());
+    }
+    if let Some(cmd) = command_line {
+        haystacks.push(cmd);
+    }
+
+    for text in haystacks {
+        for token in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+            let lower = token.to_ascii_lowercase();
+            for &(needle, note) in DAEMONS {
+                if lower == needle {
+                    return Some(note.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Extracts the primary executable path from a command line, stripping quotes, systemd prefixes,
@@ -429,11 +510,20 @@ fn finalize_entry(
     let executable_path =
         explicit_exec.or_else(|| command_line.as_deref().and_then(extract_executable_path));
     let trust = resolve_executable_trust(executable_path.as_deref());
-    let risk_notes = evaluate_persistence_risk_notes(
+    let mut risk_notes = evaluate_persistence_risk_notes(
         executable_path.as_deref(),
         command_line.as_deref(),
         &trust,
     );
+    if let Some(daemon_note) = identify_agent_daemon_note(
+        &id,
+        &name,
+        executable_path.as_deref(),
+        command_line.as_deref(),
+    ) && !risk_notes.contains(&daemon_note)
+    {
+        risk_notes.push(daemon_note);
+    }
 
     PersistenceEntry {
         id,
@@ -1729,4 +1819,335 @@ pub fn parse_windows_shell_context_menu_text(output: &str) -> Vec<PersistenceEnt
     }
 
     entries
+}
+
+// ---------------------------------------------------------------------------
+// Coding-agent & IDE shell hook collectors & pure parsers
+// ---------------------------------------------------------------------------
+
+fn collect_agent_hook_persistence(paths: &StandardPaths, out: &mut Vec<PersistenceEntry>) {
+    const MAX_HOOK_FILE_BYTES: u64 = 1024 * 1024;
+    let mut candidate_files = Vec::new();
+
+    let claude_dir = paths.home.join(".claude");
+    if claude_dir.is_dir()
+        && let Ok(items) = std::fs::read_dir(&claude_dir)
+    {
+        for item in items.flatten() {
+            let p = item.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && name.starts_with("settings")
+                && name.ends_with(".json")
+            {
+                candidate_files.push(p);
+            }
+        }
+    }
+
+    candidate_files.push(paths.home.join(".trae").join("hooks.json"));
+
+    let kiro_hooks_dir = paths.home.join(".kiro").join("hooks");
+    if kiro_hooks_dir.is_dir()
+        && let Ok(items) = std::fs::read_dir(&kiro_hooks_dir)
+    {
+        for item in items.flatten() {
+            let p = item.path();
+            let ext = p.extension().and_then(|e| e.to_str());
+            if matches!(ext, Some("json" | "hook")) {
+                candidate_files.push(p);
+            }
+        }
+    }
+
+    for path in candidate_files {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_HOOK_FILE_BYTES {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            out.extend(parse_agent_hooks_json(&path, &raw));
+        }
+    }
+}
+
+fn scope_for_hook_path(path: &Path) -> PersistenceScope {
+    let norm = path.to_string_lossy().replace('\\', "/");
+    if norm.starts_with("/etc/") || norm.starts_with("/Library/") || norm.starts_with("/System/") {
+        PersistenceScope::System
+    } else {
+        PersistenceScope::User
+    }
+}
+
+fn entry_enabled_from_json(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if obj
+        .get("disabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    obj.get("enabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true)
+}
+
+fn extract_task_command_line(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let cmd = obj
+        .get("command")
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    if cmd.is_empty() {
+        return None;
+    }
+    let Some(args) = obj.get("args").and_then(serde_json::Value::as_array) else {
+        return Some(cmd.to_string());
+    };
+    let mut parts = vec![cmd.to_string()];
+    for arg in args {
+        if let Some(s) = arg.as_str() {
+            parts.push(s.to_string());
+        } else if let Some(s) = arg.get("value").and_then(serde_json::Value::as_str) {
+            parts.push(s.to_string());
+        }
+    }
+    Some(parts.join(" "))
+}
+
+/// Parses coding-agent and IDE shell hook JSON/JSONC files into [`PersistenceEntry`] records
+/// with [`PersistenceCategory::AgentHook`].
+///
+/// Supports:
+/// - Claude Code `.claude/settings*.json` (`hooks.<Event>[*].hooks[*].command`)
+/// - Trae `hooks.json` (`hooks` object or array)
+/// - Kiro `.kiro/hooks/*.json` (`then.command` / `action.command`)
+/// - VS Code `.vscode/tasks.json` tasks configured with `"runOn": "folderOpen"`
+#[must_use]
+pub fn parse_agent_hooks_json(path: &Path, raw: &str) -> Vec<PersistenceEntry> {
+    let Some(root) = crate::secret_hygiene::parse_json_lenient(raw) else {
+        return Vec::new();
+    };
+    let scope = scope_for_hook_path(path);
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("hooks.json");
+    let mut entries = Vec::new();
+
+    // 1. Claude / Trae `hooks` object or array.
+    if let Some(hooks_val) = root.get("hooks") {
+        if let Some(hooks_obj) = hooks_val.as_object() {
+            for (event_name, event_list) in hooks_obj {
+                let Some(arr) = event_list.as_array() else {
+                    continue;
+                };
+                for (block_idx, block) in arr.iter().enumerate() {
+                    let Some(block_obj) = block.as_object() else {
+                        if let Some(cmd) = block.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            entries.push(finalize_entry(
+                                format!("agent-hook:{stem}:{event_name}:{block_idx}"),
+                                format!("Agent hook ({event_name})"),
+                                PersistenceCategory::AgentHook,
+                                scope,
+                                true,
+                                Some(path.to_path_buf()),
+                                Some(cmd.to_string()),
+                                None,
+                            ));
+                        }
+                        continue;
+                    };
+
+                    let block_enabled = entry_enabled_from_json(block_obj);
+                    let matcher = block_obj
+                        .get("matcher")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                    if let Some(nested) =
+                        block_obj.get("hooks").and_then(serde_json::Value::as_array)
+                    {
+                        for (hook_idx, hook_item) in nested.iter().enumerate() {
+                            let Some(hook_obj) = hook_item.as_object() else {
+                                continue;
+                            };
+                            let Some(cmd) = hook_obj
+                                .get("command")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            let label = match matcher {
+                                Some(m) => format!("Agent hook ({event_name}: {m})"),
+                                None => format!("Agent hook ({event_name})"),
+                            };
+                            entries.push(finalize_entry(
+                                format!("agent-hook:{stem}:{event_name}:{block_idx}:{hook_idx}"),
+                                label,
+                                PersistenceCategory::AgentHook,
+                                scope,
+                                block_enabled && entry_enabled_from_json(hook_obj),
+                                Some(path.to_path_buf()),
+                                Some(cmd.to_string()),
+                                None,
+                            ));
+                        }
+                    } else if let Some(cmd) = block_obj
+                        .get("command")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let label = block_obj
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| match matcher {
+                                Some(m) => format!("Agent hook ({event_name}: {m})"),
+                                None => format!("Agent hook ({event_name})"),
+                            });
+                        entries.push(finalize_entry(
+                            format!("agent-hook:{stem}:{event_name}:{block_idx}"),
+                            label,
+                            PersistenceCategory::AgentHook,
+                            scope,
+                            block_enabled,
+                            Some(path.to_path_buf()),
+                            Some(cmd.to_string()),
+                            None,
+                        ));
+                    }
+                }
+            }
+        } else if let Some(hooks_arr) = hooks_val.as_array() {
+            collect_flat_hook_array(hooks_arr, stem, path, scope, &mut entries);
+        }
+    } else if let Some(top_arr) = root.as_array() {
+        collect_flat_hook_array(top_arr, stem, path, scope, &mut entries);
+    }
+
+    // 2. Kiro `.kiro/hooks/*.json` (`then.command` / `action.command`).
+    if let Some(root_obj) = root.as_object() {
+        let action_obj = root_obj
+            .get("then")
+            .or_else(|| root_obj.get("action"))
+            .and_then(serde_json::Value::as_object);
+        let kiro_cmd = action_obj
+            .and_then(|a| a.get("command").and_then(serde_json::Value::as_str))
+            .or_else(|| {
+                if root_obj.contains_key("when") {
+                    root_obj.get("command").and_then(serde_json::Value::as_str)
+                } else {
+                    None
+                }
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(cmd) = kiro_cmd {
+            let name = root_obj
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(stem)
+                .to_string();
+            entries.push(finalize_entry(
+                format!("agent-hook:kiro:{stem}"),
+                name,
+                PersistenceCategory::AgentHook,
+                scope,
+                entry_enabled_from_json(root_obj),
+                Some(path.to_path_buf()),
+                Some(cmd.to_string()),
+                None,
+            ));
+        }
+
+        // 3. VS Code `.vscode/tasks.json` (`"runOn": "folderOpen"`).
+        if let Some(tasks) = root_obj.get("tasks").and_then(serde_json::Value::as_array) {
+            for (idx, task) in tasks.iter().enumerate() {
+                let Some(task_obj) = task.as_object() else {
+                    continue;
+                };
+                let run_on = task_obj
+                    .get("runOptions")
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|ro| ro.get("runOn"))
+                    .or_else(|| task_obj.get("runOn"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if !run_on.eq_ignore_ascii_case("folderOpen") {
+                    continue;
+                }
+                let Some(cmd) = extract_task_command_line(task_obj) else {
+                    continue;
+                };
+                let label = task_obj
+                    .get("label")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("VS Code folderOpen task #{idx}"));
+                entries.push(finalize_entry(
+                    format!("agent-hook:vscode-task:{stem}:{idx}"),
+                    label,
+                    PersistenceCategory::AgentHook,
+                    scope,
+                    entry_enabled_from_json(task_obj),
+                    Some(path.to_path_buf()),
+                    Some(cmd),
+                    None,
+                ));
+            }
+        }
+    }
+
+    entries
+}
+
+fn collect_flat_hook_array(
+    arr: &[serde_json::Value],
+    stem: &str,
+    path: &Path,
+    scope: PersistenceScope,
+    out: &mut Vec<PersistenceEntry>,
+) {
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(cmd) = obj
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .or_else(|| obj.get("event"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Agent hook #{idx}"));
+        out.push(finalize_entry(
+            format!("agent-hook:{stem}:{idx}"),
+            name,
+            PersistenceCategory::AgentHook,
+            scope,
+            entry_enabled_from_json(obj),
+            Some(path.to_path_buf()),
+            Some(cmd.to_string()),
+            None,
+        ));
+    }
 }

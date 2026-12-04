@@ -1,0 +1,19 @@
+id = "agent.droid"
+name = "Factory Droid Caches & Logs"
+description = "Factory Droid CLI logs, scratch, and caches (strictly preserves ~/.factory/auth.json)"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["droid", "factory-droid"]
+
+[[targets]]
+label = "Factory Droid Logs & Caches"
+paths = [
+  "~/.factory/logs",
+  "~/.factory/cache",
+  "~/.factory/tmp",
+  "$XDG_CACHE_HOME/factory",
+  "~/.cache/factory",
+]
+risk = "Safe"
+notes = "Preserves ~/.factory/auth.json"

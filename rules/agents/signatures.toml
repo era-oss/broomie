@@ -1,103 +1,400 @@
 # Coding Agent Harness & Helper Signatures for `broomie-monitor`
 # Embedded at compile time; user overrides from `~/.config/broomie/rules/agents/signatures.toml`
-# (or `~/.config/broomie/rules/signatures.toml`) are merged by matching `id`.
+# (or `~/.config/broomie/signatures.toml`) are merged by matching `id`.
+
+# --- Existing Core Harnesses ---
 
 [[harnesses]]
 id = "claude"
 name = "Claude Code"
 process_names = ["claude", "claude-code"]
 cmd_patterns = ["claude-code", "@anthropic-ai/claude-code"]
+path_markers = ["/.claude/", ".claude/worktrees"]
 
 [[harnesses]]
 id = "codex"
 name = "OpenAI Codex CLI"
 process_names = ["codex", "codex-cli"]
 cmd_patterns = ["@openai/codex", "codex-cli"]
+path_markers = ["/.codex/", ".codex/worktrees"]
 
 [[harnesses]]
 id = "opencode"
 name = "OpenCode"
 process_names = ["opencode"]
 cmd_patterns = ["opencode-ai"]
+path_markers = ["/.opencode/"]
 
 [[harnesses]]
 id = "gemini"
 name = "Gemini CLI"
 process_names = ["gemini", "gemini-cli"]
 cmd_patterns = ["@google/gemini-cli", "gemini-cli"]
+path_markers = ["/.gemini/"]
 
 [[harnesses]]
 id = "antigravity"
 name = "Antigravity"
 process_names = ["antigravity", "agy", "antigravity-agent"]
 cmd_patterns = ["antigravity-agent"]
+path_markers = ["/.antigravity/"]
 
 [[harnesses]]
 id = "cursor"
 name = "Cursor Agent"
 process_names = ["cursor", "cursor-agent", "cursor-server"]
 cmd_patterns = ["cursor-agent", "cursor-server", ".cursor-server"]
+path_markers = ["/.cursor/", "/.cursor-server/"]
 
 [[harnesses]]
 id = "windsurf"
 name = "Windsurf / Codeium"
-process_names = ["windsurf", "language_server_linux_x64", "codeium"]
-cmd_patterns = ["windsurf", "codeium"]
+process_names = [
+  "windsurf",
+  "codeium",
+  "language_server_macos_arm",
+  "language_server_macos_x64",
+  "language_server_linux_x64",
+  "language_server_linux_arm",
+  "language_server_windows_x64.exe",
+]
+cmd_patterns = [
+  "windsurf",
+  "codeium",
+  "language_server_macos_arm",
+  "language_server_macos_x64",
+  "language_server_linux_x64",
+  "language_server_linux_arm",
+  "language_server_windows_x64",
+]
+path_markers = ["/.windsurf/", "/.codeium/"]
 
 [[harnesses]]
 id = "aider"
 name = "Aider"
 process_names = ["aider"]
 cmd_patterns = ["aider-chat", "aider --"]
+path_markers = ["/.aider/"]
 
 [[harnesses]]
 id = "goose"
 name = "Goose"
-process_names = ["goose", "goose-cli", "goosed"]
-cmd_patterns = ["goose-cli", "goosed", "block/goose"]
+process_names = ["goose", "goose-cli"]
+cmd_patterns = ["goose-cli", "block/goose"]
+path_markers = ["/.goose/"]
 
 [[harnesses]]
 id = "cline"
 name = "Cline"
 process_names = ["cline", "cline-core"]
 cmd_patterns = ["cline-core", "saoudrizwan.claude-dev"]
+path_markers = ["/.cline/"]
 
 [[harnesses]]
 id = "roo"
 name = "Roo Code"
 process_names = ["roo", "roo-code"]
 cmd_patterns = ["rooveterinaryinc.roo-cline", "roo-code"]
+path_markers = ["/.roo/"]
 
 [[harnesses]]
 id = "amp"
 name = "Sourcegraph Amp"
 process_names = ["amp", "amp-cli"]
 cmd_patterns = ["@sourcegraph/amp", "ampcode"]
+path_markers = ["/.amp/"]
 
 [[harnesses]]
 id = "copilot"
 name = "GitHub Copilot CLI"
 process_names = ["copilot", "copilot-agent", "github-copilot-cli"]
 cmd_patterns = ["copilot-agent", "@github/copilot", "copilot-language-server"]
+path_markers = ["/.copilot/"]
 
 [[harnesses]]
 id = "orca"
 name = "Orca Agent"
 process_names = ["orca", "orca-agent"]
 cmd_patterns = ["orca-agent", "orca-worker"]
+path_markers = ["/.orca/"]
+
+# --- 2025-2026 CLI Coding Agents ---
+
+[[harnesses]]
+id = "droid"
+name = "Factory Droid"
+process_names = ["droid", "factory-droid"]
+cmd_patterns = ["factory-droid", "@factory/cli"]
+path_markers = ["/.factory/", "/.droid/"]
+
+[[harnesses]]
+id = "kiro"
+name = "AWS Kiro / Amazon Q Developer"
+process_names = ["kiro", "kiro-cli", "q", "qchat", "amazon-q-developer-cli"]
+cmd_patterns = ["kiro-cli", "amazon-q-developer-cli", "qchat"]
+path_markers = ["/.kiro/", "/.aws/amazonq/"]
+
+[[harnesses]]
+id = "crush"
+name = "Charm Crush"
+process_names = ["crush"]
+cmd_patterns = ["@charmland/crush", "charmland/crush"]
+path_markers = ["/.crush/"]
+
+[[harnesses]]
+id = "pi"
+name = "Pi Coding Agent"
+process_names = ["pi-coding-agent"]
+cmd_patterns = ["pi-coding-agent", "@mariozechner/pi-coding-agent"]
+path_markers = ["/.pi/"]
+
+[[harnesses]]
+id = "vibe"
+name = "Mistral Vibe"
+process_names = ["mistral-vibe"]
+cmd_patterns = ["mistral-vibe"]
+path_markers = ["/.vibe/"]
+
+[[harnesses]]
+id = "qwen"
+name = "Qwen Code"
+process_names = ["qwen-code"]
+cmd_patterns = ["qwen-code", "@qwen-code/qwen-code"]
+path_markers = ["/.qwen/"]
+
+[[harnesses]]
+id = "auggie"
+name = "Augment Code Auggie"
+process_names = ["auggie"]
+cmd_patterns = ["@augmentcode/auggie", "auggie"]
+path_markers = ["/.augment/"]
+
+[[harnesses]]
+id = "kilo"
+name = "Kilo Code"
+process_names = ["kilocode", "kilo-cli"]
+cmd_patterns = ["kilocode", "kilo-cli", "@kilocode/cli"]
+path_markers = ["/.kilocode/"]
+
+[[harnesses]]
+id = "devin"
+name = "Devin CLI"
+process_names = ["devin", "devin-cli"]
+cmd_patterns = ["devin-cli"]
+path_markers = ["/.devin/"]
+
+[[harnesses]]
+id = "forgecode"
+name = "ForgeCode"
+process_names = ["forgecode"]
+cmd_patterns = ["forgecode"]
+path_markers = ["/.forgecode/"]
+
+[[harnesses]]
+id = "letta"
+name = "Letta Code"
+process_names = ["letta-code"]
+cmd_patterns = ["letta-code", "@letta-ai/letta-code"]
+path_markers = ["/.letta/"]
+
+[[harnesses]]
+id = "continue"
+name = "Continue CLI"
+process_names = ["continue-cli"]
+cmd_patterns = ["continue-cli", "@continuedev/cli"]
+path_markers = ["/.continue/"]
+
+[[harnesses]]
+id = "plandex"
+name = "Plandex"
+process_names = ["plandex"]
+cmd_patterns = ["plandex"]
+path_markers = ["/.plandex/"]
+
+# --- AI IDEs / Extensions / Terminals ---
+
+[[harnesses]]
+id = "zed"
+name = "Zed AI Editor"
+process_names = ["zed", "zed-editor"]
+cmd_patterns = ["zed-editor"]
+path_markers = ["/.zed/"]
+
+[[harnesses]]
+id = "trae"
+name = "Trae IDE"
+process_names = ["trae", "trae cn", "trae-cn"]
+cmd_patterns = ["trae-cn", "trae cn"]
+path_markers = ["/.trae/", "/.trae-cn/"]
+
+[[harnesses]]
+id = "void"
+name = "Void / PearAI Editor"
+process_names = ["void", "pearai"]
+cmd_patterns = ["void-editor", "pearai"]
+path_markers = ["/.void/", "/.pearai/"]
+
+[[harnesses]]
+id = "junie"
+name = "JetBrains Junie"
+process_names = ["junie", "matterhorn"]
+cmd_patterns = ["junie", "matterhorn"]
+path_markers = ["/.junie/", "/.matterhorn/"]
+
+[[harnesses]]
+id = "warp"
+name = "Warp Terminal / Oz"
+process_names = ["warp-terminal", "oz"]
+cmd_patterns = ["warp-terminal"]
+path_markers = ["/.warp/"]
+
+[[harnesses]]
+id = "claude-desktop"
+name = "Claude Desktop / Cowork"
+process_names = ["claude-desktop"]
+cmd_patterns = ["claude-desktop"]
+path_markers = ["/claude desktop/"]
+
+# --- Multi-Agent Orchestrators & Daemons / Sandboxes ---
+
+[[harnesses]]
+id = "conductor"
+name = "Conductor"
+process_names = ["conductor"]
+cmd_patterns = ["conductor-app", "conductor.build"]
+path_markers = ["/.conductor/"]
+
+[[harnesses]]
+id = "superset"
+name = "Superset"
+process_names = ["superset"]
+cmd_patterns = ["superset-cli", "superset.sh"]
+path_markers = ["/.superset/"]
+
+[[harnesses]]
+id = "claude-squad"
+name = "Claude Squad"
+process_names = ["claude-squad"]
+cmd_patterns = ["claude-squad"]
+path_markers = ["/.claude-squad/"]
+
+[[harnesses]]
+id = "vibe-kanban"
+name = "Vibe Kanban"
+process_names = ["vibe-kanban"]
+cmd_patterns = ["vibe-kanban"]
+path_markers = ["/.vibe-kanban/"]
+
+[[harnesses]]
+id = "gastown"
+name = "Gastown"
+process_names = ["gastown"]
+cmd_patterns = ["gastown"]
+path_markers = ["/.gastown/"]
+
+[[harnesses]]
+id = "openhands"
+name = "OpenHands"
+process_names = ["openhands"]
+cmd_patterns = ["openhands"]
+path_markers = ["/.openhands/"]
+
+[[harnesses]]
+id = "openclaw"
+name = "OpenClaw"
+process_names = ["openclaw", "nanoclaw", "zeroclaw"]
+cmd_patterns = ["openclaw", "nanoclaw", "zeroclaw"]
+path_markers = ["/.openclaw/", "/.nanoclaw/", "/.zeroclaw/"]
 
 # --- Helper Roles ---
 
 [[helpers]]
+id = "acp.claude"
+role = "AcpAdapter"
+process_names = ["claude-code-acp"]
+cmd_patterns = ["claude-code-acp", "@zed-industries/claude-code-acp"]
+parent_harness_hint = "claude"
+
+[[helpers]]
+id = "acp.codex"
+role = "AcpAdapter"
+process_names = ["codex-acp"]
+cmd_patterns = ["codex-acp", "@zed-industries/codex-acp"]
+parent_harness_hint = "codex"
+
+[[helpers]]
+id = "acp.vibe"
+role = "AcpAdapter"
+process_names = ["vibe-acp"]
+cmd_patterns = ["vibe-acp"]
+parent_harness_hint = "vibe"
+
+[[helpers]]
+id = "daemon.openclaw"
+role = "AgentDaemon"
+process_names = ["openclaw-gateway"]
+cmd_patterns = ["openclaw-gateway"]
+parent_harness_hint = "openclaw"
+
+[[helpers]]
+id = "daemon.goose"
+role = "AgentDaemon"
+process_names = ["goosed"]
+cmd_patterns = ["goosed"]
+parent_harness_hint = "goose"
+
+[[helpers]]
+id = "daemon.plandex"
+role = "AgentDaemon"
+process_names = ["plandex-server"]
+cmd_patterns = ["plandex-server"]
+parent_harness_hint = "plandex"
+
+[[helpers]]
+id = "sandbox.srt"
+role = "SandboxRuntime"
+process_names = ["srt"]
+cmd_patterns = ["@anthropic-ai/sandbox-runtime", "sandbox-runtime"]
+parent_harness_hint = "claude"
+
+[[helpers]]
+id = "sandbox.openhands"
+role = "SandboxRuntime"
+process_names = ["openhands-runtime"]
+cmd_patterns = ["openhands-runtime", "openhands.runtime"]
+parent_harness_hint = "openhands"
+
+[[helpers]]
+id = "sandbox.cowork"
+role = "SandboxRuntime"
+process_names = ["cowork_vm_node"]
+cmd_patterns = ["cowork_vm_node"]
+parent_harness_hint = "claude-desktop"
+
+[[helpers]]
 id = "mcp.server"
 role = "McpServer"
-process_names = ["mcp-server", "mcp-proxy", "fastmcp"]
+process_names = [
+  "mcp-server",
+  "mcp-proxy",
+  "fastmcp",
+  "playwright-mcp",
+  "chrome-devtools-mcp",
+  "context7-mcp",
+  "sequential-thinking-mcp",
+  "filesystem-mcp",
+  "github-mcp-server",
+]
 cmd_patterns = [
   "mcp-server",
   "modelcontextprotocol",
   "@modelcontextprotocol/",
   "fastmcp",
   "mcp_server",
+  "playwright-mcp",
+  "@playwright/mcp",
+  "chrome-devtools-mcp",
+  "mcp-remote",
 ]
 
 [[helpers]]

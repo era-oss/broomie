@@ -1,10 +1,12 @@
+use std::path::PathBuf;
+
 use broomie_core::Language;
 use broomie_i18n::tr;
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, TextInput};
 
-use crate::components::inspector::{empty_state, neutral_badge, section_card};
-use crate::state::{FolderPickTarget, GuiAction, GuiState, format_bytes};
+use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
+use crate::state::{FilePickTarget, FolderPickTarget, GuiAction, GuiState, format_bytes};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
 
@@ -283,10 +285,232 @@ pub(super) fn render_trash_undo<S: GuiHost>(
         ),
     );
 
+    // 3. Opt-In Zero-Copy CoW Recovery Vault (F18)
+    let vault_enabled = state.config.vault_config.enabled;
+    let vault_status_pill = if vault_enabled {
+        status_pill(
+            theme,
+            "Vault Opt-In Active",
+            k.c.success.fg,
+            k.c.success.bg,
+            k.c.success.border,
+        )
+        .key("recovery-vault-status-pill")
+    } else {
+        neutral_badge(theme, "Opt-In Disabled").key("recovery-vault-status-pill")
+    };
+
+    let vault_controls = row()
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            TextInput::new(&state.widgets.vault_protect_path_edit)
+                .placeholder("Path inside watched folder to snapshot in Vault...")
+                .width(Some(280.0))
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.vault_protect_path_edit)
+                .on_change(move |s: &mut S, tx: &mut Tx| {
+                    let raw = s.gui().widgets.vault_protect_path_edit.text.clone();
+                    dispatch(s, tx, GuiAction::SetVaultProtectPath(PathBuf::from(raw)));
+                })
+                .build(k)
+                .key("recovery-vault-protect-input"),
+        )
+        .child(
+            Button::new(tr(lang, "recovery.scan.choose_image"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::PickFile(FilePickTarget::VaultProtectFile));
+                })
+                .build(k)
+                .key("recovery-vault-pick-file-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "vault.protect_file"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(rec.vault_protect_path.is_none())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    if let Some(path) = s.gui().recovery.vault_protect_path.clone() {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RequestProtectFileInVault {
+                                path,
+                                watched_root: None,
+                            },
+                        );
+                    }
+                })
+                .build(k)
+                .key("recovery-vault-protect-btn"),
+        );
+
+    let mut vault_body = col().w_full().gap(8.0).child(vault_controls);
+
+    if let Some(outcome) = &rec.last_vault_protect {
+        vault_body = vault_body.child(kv_row(
+            theme,
+            tr(lang, "vault.protect_file"),
+            format!(
+                "{} -> {} ({}, evicted {})",
+                outcome.entry.original_path.display(),
+                outcome.entry.vault_path.display(),
+                if outcome.entry.used_cow_clone {
+                    tr(lang, "vault.cow_badge")
+                } else {
+                    tr(lang, "vault.copy_badge")
+                },
+                outcome.evicted_count,
+            ),
+            true,
+        ));
+    }
+    if let Some(restored) = &rec.last_vault_restore {
+        vault_body = vault_body.child(kv_row(
+            theme,
+            tr(lang, "vault.restore"),
+            format!(
+                "{} -> {} ({}){}",
+                restored.entry_id,
+                restored.destination.display(),
+                format_bytes(restored.bytes_written),
+                if restored.dry_run { " [Dry-Run]" } else { "" }
+            ),
+            true,
+        ));
+    }
+    if let Some(pruned) = &rec.last_vault_prune {
+        vault_body = vault_body.child(kv_row(
+            theme,
+            tr(lang, "vault.prune_expired"),
+            format!(
+                "{} removed ({})",
+                pruned.removed_count,
+                format_bytes(pruned.freed_bytes)
+            ),
+            true,
+        ));
+    }
+
+    if rec.vault_entries.is_empty() {
+        vault_body = vault_body.child(empty_state(
+            theme,
+            "recovery-vault-empty",
+            tr(lang, "vault.title"),
+            tr(lang, "vault.empty"),
+        ));
+    } else {
+        let mut entries_col = col().w_full().gap(6.0);
+        for (idx, entry) in rec.vault_entries.iter().enumerate() {
+            let entry_id = entry.id.clone();
+            let dest_override = rec.trash_restore_dest.clone();
+            let cow_pill = if entry.used_cow_clone {
+                status_pill(
+                    theme,
+                    tr(lang, "vault.cow_badge"),
+                    k.c.success.fg,
+                    k.c.success.bg,
+                    k.c.success.border,
+                )
+            } else {
+                neutral_badge(theme, tr(lang, "vault.copy_badge"))
+            }
+            .key(format!("recovery-vault-cow-badge-{idx}"));
+
+            entries_col = entries_col.child(
+                row()
+                    .key(format!("recovery-vault-row-{idx}"))
+                    .w_full()
+                    .padding(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_muted)
+                    .child(cow_pill)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .gap(2.0)
+                            .child(
+                                text(&entry.original_path)
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(format!(
+                                    "{} • root {} • expires {}",
+                                    format_bytes(entry.size_bytes),
+                                    entry.watched_root,
+                                    entry.expires_at.format("%Y-%m-%d"),
+                                ))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .truncate(),
+                            ),
+                    )
+                    .child(
+                        Button::new(tr(lang, "vault.restore"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::RequestRestoreVaultEntry {
+                                        entry_id: entry_id.clone(),
+                                        dest_override: dest_override.clone(),
+                                    },
+                                );
+                            })
+                            .build(k)
+                            .key(format!("recovery-vault-restore-btn-{idx}")),
+                    ),
+            );
+        }
+        vault_body = vault_body.child(entries_col);
+    }
+
+    let vault_card = section_card(
+        theme,
+        "recovery-vault-card",
+        tr(lang, "vault.title"),
+        Some(tr(lang, "vault.subtitle").to_string()),
+        Some(k.c.info.fg),
+        None,
+        vec![
+            vault_status_pill,
+            Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RefreshVaultEntries);
+                })
+                .build(k)
+                .key("recovery-vault-refresh-btn"),
+            Button::new(tr(lang, "vault.prune_expired"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestPruneVaultExpired);
+                })
+                .build(k)
+                .key("recovery-vault-prune-btn"),
+        ],
+        vault_body,
+    );
+
     col()
         .key("recovery-tab-trash-undo")
         .w_full()
         .gap(12.0)
         .child(undo_card)
         .child(trash_card)
+        .child(vault_card)
 }

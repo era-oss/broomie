@@ -185,24 +185,32 @@ fn render_apps_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     } else {
         palette.border_style()
     };
+    let mut title_spans = vec![
+        Span::styled(
+            format!(" {} ({row_count}) ", tr(state.language, "tools.apps")),
+            palette.title_style(),
+        ),
+        Span::styled(
+            format!(" [o] {sort_lbl} {sort_dir} [O] "),
+            palette.pill_secondary_style(),
+        ),
+        Span::raw(" "),
+        Span::styled(search_hint, palette.muted_style()),
+    ];
+    if state.install_baseline.is_some() {
+        title_spans.push(Span::raw(" "));
+        title_spans.push(Span::styled(
+            format!(" [D] {} ", tr(state.language, "install_trace.diff_after")),
+            palette.pill_accent_style(),
+        ));
+    }
+    title_spans.push(Span::raw(" "));
     let apps_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(border_style)
         .style(palette.base_style())
-        .title(Line::from(vec![
-            Span::styled(
-                format!(" {} ({row_count}) ", tr(state.language, "tools.apps")),
-                palette.title_style(),
-            ),
-            Span::styled(
-                format!(" [o] {sort_lbl} {sort_dir} [O] "),
-                palette.pill_secondary_style(),
-            ),
-            Span::raw(" "),
-            Span::styled(search_hint, palette.muted_style()),
-            Span::raw(" "),
-        ]));
+        .title(Line::from(title_spans));
     let inner = apps_block.inner(area);
     frame.render_widget(apps_block, area);
 
@@ -570,6 +578,89 @@ fn render_remnants_pane(
         )));
         lines.push(Line::from(""));
     }
+
+    // F12 Install Trace Snapshots section
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} ({})",
+            tr(state.language, "install_trace.title"),
+            state.install_traces.len()
+        ),
+        palette.title_style(),
+    )));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "[b] {}  ·  [D] {}  ·  [X] Del",
+            tr(state.language, "install_trace.capture_before"),
+            tr(state.language, "install_trace.diff_after"),
+        ),
+        Style::default().fg(palette.info),
+    )));
+    if let Some(baseline) = &state.install_baseline {
+        lines.push(Line::from(vec![
+            Span::styled("  ● ", Style::default().fg(palette.success)),
+            Span::styled(
+                format!(
+                    "{}: {} ({} entries)",
+                    tr(state.language, "install_trace.capture_before"),
+                    baseline.label,
+                    baseline.entries.len()
+                ),
+                Style::default().fg(palette.success),
+            ),
+        ]));
+    }
+    if let Some(diff) = &state.last_install_diff {
+        lines.push(Line::from(vec![
+            Span::styled("  • ", Style::default().fg(palette.accent)),
+            Span::styled(
+                format!(
+                    "{} — {} (+{} / ~{}, {})",
+                    tr(state.language, "install_trace.clean_traced"),
+                    diff.app_name,
+                    diff.added_paths.len(),
+                    diff.modified_paths.len(),
+                    format_bytes(diff.total_added_bytes)
+                ),
+                Style::default().fg(palette.warning),
+            ),
+        ]));
+    }
+    lines.push(Line::from(Span::styled(
+        format!("{}:", tr(state.language, "install_trace.saved_traces")),
+        palette.muted_style(),
+    )));
+    if state.install_traces.is_empty() {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "install_trace.empty"),
+            palette.muted_style(),
+        )));
+    } else {
+        for (idx, trace) in state.install_traces.iter().take(5).enumerate() {
+            let marker = if idx == state.install_trace_selected {
+                "▶ "
+            } else {
+                "  • "
+            };
+            lines.push(Line::from(vec![
+                Span::styled(marker, Style::default().fg(palette.accent)),
+                Span::styled(
+                    format!("{} ", trace.app_name),
+                    Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "(+{} paths · {} · {})",
+                        trace.added_paths.len(),
+                        format_bytes(trace.total_added_bytes),
+                        trace.created_at.format("%Y-%m-%d")
+                    ),
+                    palette.muted_style(),
+                ),
+            ]));
+        }
+    }
+    lines.push(Line::from(""));
 
     if let Some((app_id, refs, _warn)) = &state.last_uninstall_refs
         && !refs.is_empty()
@@ -1372,6 +1463,57 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             ]),
         };
         detail_lines.push(runtime_line);
+
+        // F22b CleanerML & Community Rule Pack linter summary
+        detail_lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "rules.community_packs")),
+                palette.muted_style(),
+            ),
+            Span::raw(state.paths.broomie_user_rules_dir().display().to_string()),
+        ]));
+        if let Some((path, rule_id, warnings, dry_run)) = &state.last_community_rule_install {
+            let dry_tag = if *dry_run { " [dry-run]" } else { "" };
+            detail_lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "rules.community_packs")),
+                    Style::default().fg(palette.success),
+                ),
+                Span::raw(format!(
+                    "{rule_id}{dry_tag} -> {} ({} warn)",
+                    path.display(),
+                    warnings.len()
+                )),
+            ]));
+        }
+        if let Some(ml) = &state.last_cleanerml_import {
+            detail_lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "rules.import_cleanerml")),
+                    Style::default().fg(palette.info),
+                ),
+                Span::raw(format!(
+                    "{} ({} rules, {} warn)",
+                    ml.source_label,
+                    ml.imported_rules.len(),
+                    ml.warnings.len()
+                )),
+            ]));
+            if !ml.rejected_entries.is_empty() {
+                detail_lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(
+                            " {} ({}) ",
+                            tr(state.language, "rules.linter_rejected"),
+                            ml.rejected_entries.len()
+                        ),
+                        palette.pill_warning_style(),
+                    ),
+                    Span::raw(format!(" {}", ml.rejected_entries[0])),
+                ]));
+            }
+        }
+
         frame.render_widget(
             Paragraph::new(detail_lines)
                 .wrap(Wrap { trim: false })
@@ -1798,6 +1940,7 @@ fn format_persistence_category(cat: PersistenceCategory) -> &'static str {
         PersistenceCategory::SystemdTimer => "systemd timer",
         PersistenceCategory::XdgAutostart => "XDG Autostart",
         PersistenceCategory::CronJob => "Cron Job",
+        PersistenceCategory::AgentHook => "Agent Hook",
     }
 }
 
@@ -2081,12 +2224,16 @@ fn format_secret_severity(sev: SecretSeverity) -> &'static str {
     }
 }
 
-fn format_secret_kind(kind: SecretFindingKind) -> &'static str {
+fn format_secret_kind(kind: SecretFindingKind, lang: Language) -> &'static str {
     match kind {
         SecretFindingKind::ShellHistoryToken => "Shell History Token",
         SecretFindingKind::WeakSshKeyPermissions => "Weak SSH Key Permissions",
         SecretFindingKind::StaleEnvBackup => "Stale .env Backup",
         SecretFindingKind::PlaintextCloudCredentialCache => "Plaintext Cloud Credential",
+        SecretFindingKind::AgentMcpPlaintextSecret => tr(lang, "security.agent_mcp_secret"),
+        SecretFindingKind::WeakAgentAuthPermissions => tr(lang, "security.agent_auth_perms"),
+        SecretFindingKind::AgentDangerousAutoApprove => tr(lang, "security.agent_yolo_flag"),
+        SecretFindingKind::UntrustedAgentMcpOrHook => tr(lang, "security.agent_untrusted_hook"),
     }
 }
 
@@ -2129,7 +2276,7 @@ fn render_secrets_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
             };
             Row::new(vec![
                 Cell::from(Span::styled(format_secret_severity(f.severity), sev_style)),
-                Cell::from(f.rule_id.clone()),
+                Cell::from(format_secret_kind(f.kind, state.language).to_string()),
                 Cell::from(f.redacted_preview.clone()),
                 Cell::from(f.path.display().to_string()),
             ])
@@ -2210,9 +2357,9 @@ fn render_secrets_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         rows,
         [
             Constraint::Length(8),
-            Constraint::Length(22),
-            Constraint::Length(18),
-            Constraint::Min(16),
+            Constraint::Min(28),
+            Constraint::Length(14),
+            Constraint::Min(12),
         ],
     )
     .header(
@@ -2286,7 +2433,10 @@ fn render_secrets_inspector(
         format!("{} [{}]", f.rule_id, format_secret_severity(f.severity)),
         palette.title_style(),
     )));
-    lines.push(Line::from(format!("Kind: {}", format_secret_kind(f.kind))));
+    lines.push(Line::from(format!(
+        "Kind: {}",
+        format_secret_kind(f.kind, state.language)
+    )));
     lines.push(Line::from(format!("Path: {}", f.path.display())));
     if let Some(ln) = f.line_number {
         lines.push(Line::from(format!("Line: {ln}")));

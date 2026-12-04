@@ -1,0 +1,21 @@
+id = "agent.goose"
+name = "Goose Agent Caches & Logs"
+description = "Block Goose CLI/Desktop caches and logs (strictly preserves secrets.yaml, profiles, and sessions.db)"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["goose", "goosed"]
+
+[[targets]]
+label = "Goose Caches & Logs"
+paths = [
+  "$XDG_CACHE_HOME/goose",
+  "~/.cache/goose",
+  "$XDG_STATE_HOME/goose/logs",
+  "~/.local/state/goose/logs",
+  "~/Library/Logs/goose",
+  "%LOCALAPPDATA%/Block/goose/cache",
+  "%LOCALAPPDATA%/Block/goose/logs",
+]
+risk = "Safe"
+notes = "Preserves goose/secrets.yaml and goose/sessions/sessions.db"

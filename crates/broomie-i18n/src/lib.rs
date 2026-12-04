@@ -1166,4 +1166,58 @@ i18n_entries! {
     "telemetry.boot.total" => { en: "Total Boot Time", vi: "Tổng thời gian khởi động" },
     "telemetry.boot.slowest" => { en: "Slowest Boot Services", vi: "Dịch vụ khởi động chậm nhất" },
     "telemetry.boot.empty" => { en: "Boot timing data is unavailable on this host.", vi: "Không có dữ liệu đo thời gian khởi động trên máy này." },
+
+    // Milestone v0.6.0 (F12 / F18 / F19 / F21 / F22b) & Coding Agent Expansion
+    "install_trace.title" => { en: "Install Trace Snapshots", vi: "Theo dõi cài đặt (Install Trace)" },
+    "install_trace.capture_before" => { en: "Capture Pre-Install Snapshot", vi: "Chụp mốc trước khi cài đặt" },
+    "install_trace.diff_after" => { en: "Diff Post-Install Changes", vi: "So sánh thay đổi sau cài đặt" },
+    "install_trace.saved_traces" => { en: "Saved Install Traces", vi: "Bản theo dõi cài đặt đã lưu" },
+    "install_trace.clean_traced" => { en: "Clean Traced Remnants", vi: "Dọn dẹp tệp theo dõi cài đặt" },
+    "install_trace.empty" => { en: "No saved install traces yet. Capture a baseline snapshot before installing an app.", vi: "Chưa có bản theo dõi cài đặt nào. Hãy chụp mốc trước khi cài đặt ứng dụng." },
+
+    "vault.title" => { en: "Opt-In CoW Recovery Vault", vi: "Kho bảo vệ khôi phục CoW (Tùy chọn)" },
+    "vault.subtitle" => { en: "Snapshot protected folders using zero-extra-space Copy-on-Write clones before cleanup.", vi: "Sao lưu bảo vệ thư mục bằng bản sao Copy-on-Write không tốn thêm dung lượng trước khi dọn dẹp." },
+    "vault.protect_file" => { en: "Protect in Vault", vi: "Bảo vệ trong Kho khôi phục" },
+    "vault.restore" => { en: "Restore from Vault", vi: "Khôi phục từ Kho" },
+    "vault.prune_expired" => { en: "Prune Expired Vault Entries", vi: "Dọn các mục Kho đã hết hạn" },
+    "vault.cow_badge" => { en: "CoW Reflink", vi: "CoW Reflink" },
+    "vault.copy_badge" => { en: "Full Copy", vi: "Bản sao đầy đủ" },
+    "vault.empty" => { en: "Recovery Vault is empty. Opt-in folders are snapshotted here with CoW clones when protected.", vi: "Kho khôi phục đang trống. Các thư mục bật bảo vệ sẽ được lưu bản sao CoW tại đây." },
+
+    "recovery.mp4_repair.title" => { en: "MP4 / MOV Header Repair (Reference-Guided)", vi: "Sửa Header MP4 / MOV (Theo tệp mẫu)" },
+    "recovery.mp4_repair.reference" => { en: "Healthy Reference MP4/MOV", vi: "Tệp MP4/MOV mẫu còn tốt" },
+    "recovery.mp4_repair.broken" => { en: "Corrupted / Unplayable MP4/MOV", vi: "Tệp MP4/MOV bị lỗi / không phát được" },
+    "recovery.mp4_repair.run" => { en: "Rebuild moov Atom & Repair", vi: "Dựng lại moov Atom & Sửa tệp" },
+    "recovery.carver.formats_badge" => { en: "Carver Formats", vi: "Định dạng khôi phục thô" },
+
+    "analytics.title" => { en: "Space-Reclaimed Analytics", vi: "Thống kê dung lượng đã thu hồi" },
+    "analytics.total_reclaimed" => { en: "Total Space Reclaimed", vi: "Tổng dung lượng đã thu hồi" },
+    "analytics.daily_trend" => { en: "Daily Cleanup Trend", vi: "Xu hướng dọn dẹp theo ngày" },
+    "analytics.by_category" => { en: "Reclaimed by Cleaner", vi: "Dung lượng theo trình dọn" },
+    "analytics.empty" => { en: "No cleanup history recorded in this window yet.", vi: "Chưa có lịch sử dọn dẹp nào trong khoảng thời gian này." },
+
+    "smart_care.context_deferred" => { en: "Scheduled Smart Care Deferred", vi: "Đã hoãn lịch chạy Smart Care" },
+    "smart_care.defer_battery" => { en: "Deferred: running on battery power", vi: "Đã hoãn: thiết bị đang dùng pin" },
+    "smart_care.defer_quiet_hours" => { en: "Deferred: active quiet hours", vi: "Đã hoãn: đang trong giờ yên tĩnh" },
+    "smart_care.defer_active_agents" => { en: "Deferred: coding agents are actively running", vi: "Đã hoãn: có Coding Agent đang hoạt động" },
+    "smart_care.low_disk_alert" => { en: "Low Disk Space Alert", vi: "Cảnh báo dung lượng ổ đĩa thấp" },
+
+    "rules.import_cleanerml" => { en: "Import CleanerML Rule Pack", vi: "Nhập gói quy tắc CleanerML" },
+    "rules.community_packs" => { en: "Community Rule Packs", vi: "Gói quy tắc cộng đồng" },
+    "rules.linter_rejected" => { en: "Rule Rejected by Safety Linter", vi: "Quy tắc bị bộ kiểm tra an toàn từ chối" },
+
+    "pkg_lens.title" => { en: "System Package File Lens", vi: "Phân loại tệp theo Gói hệ thống" },
+    "pkg_lens.packaged" => { en: "Owned by Package", vi: "Thuộc gói cài đặt" },
+    "pkg_lens.unpackaged" => { en: "Unpackaged / Orphaned", vi: "Không thuộc gói / Mồ côi" },
+    "pkg_lens.empty" => { en: "No package ownership data scanned for this path yet.", vi: "Chưa quét dữ liệu sở hữu gói cho đường dẫn này." },
+
+    "agents.duplicate_mcp_storm" => { en: "Duplicate MCP Server Storm", vi: "Bão tiến trình MCP Server trùng lặp" },
+    "agents.role_acp" => { en: "ACP Adapter", vi: "Bộ chuyển đổi ACP" },
+    "agents.role_sandbox" => { en: "Sandbox Runtime", vi: "Môi trường Sandbox" },
+    "agents.role_daemon" => { en: "Agent Daemon", vi: "Daemon Agent" },
+
+    "security.agent_mcp_secret" => { en: "Plaintext Secret in MCP Config", vi: "Lộ khóa bí mật dạng rõ trong cấu hình MCP" },
+    "security.agent_yolo_flag" => { en: "Unattended Auto-Approve (YOLO) Flag", vi: "Cờ tự động phê duyệt không giám sát (YOLO)" },
+    "security.agent_untrusted_hook" => { en: "Untrusted Agent Hook Script", vi: "Tệp hook Agent chưa được tin cậy" },
+    "security.agent_auth_perms" => { en: "Overly Permissive Agent Auth File", vi: "Quyền truy cập tệp xác thực Agent quá rộng" },
 }

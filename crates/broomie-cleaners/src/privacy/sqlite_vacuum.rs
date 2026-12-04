@@ -124,6 +124,15 @@ pub fn execute_sqlite_vacuum(path: &Path) -> Result<u64, CleanerError> {
             ),
         )));
     }
+    if !crate::dev::agent_storage::is_valid_sqlite_file(path) {
+        return Err(CleanerError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "refusing to vacuum non-SQLite file (missing SQLite format 3 header): {}",
+                path.display()
+            ),
+        )));
+    }
 
     let before_size = db_and_wal_size(path)?;
     {

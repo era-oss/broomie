@@ -29,6 +29,20 @@ use crate::traits::{
 
 const CACHEDIR_TAG_PREFIX: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
+/// Standard relative roots under `$HOME` where coding agents and orchestrators store worktrees.
+pub const AGENT_WORKTREE_ROOTS: &[&str] = &[
+    ".claude/worktrees",
+    ".codex/worktrees",
+    ".cursor/worktrees",
+    "conductor/workspaces",
+    ".superset/worktrees",
+    ".claude-squad/worktrees",
+    ".local/share/opencode/worktree",
+    ".local/share/vibe-kanban/worktrees",
+    ".cline/worktrees",
+    "gt",
+];
+
 const PRUNED_DIRS: &[&str] = &[
     ".git",
     ".hg",
@@ -225,7 +239,7 @@ impl CleanerModule for HomeProjectScanner {
         run_blocking_scan(move || {
             let mut artifacts = collect_project_artifacts(&scan_root, &excludes, &cancel_bg)?;
 
-            for wt_rel in [".claude/worktrees", ".codex/worktrees"] {
+            for wt_rel in AGENT_WORKTREE_ROOTS {
                 if cancel_bg.is_cancelled() {
                     return Err(CleanerError::Cancelled);
                 }

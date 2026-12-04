@@ -160,6 +160,12 @@ pub struct BroomieConfig {
     /// Whether live per-process bandwidth sampling attempts optional packet probing (e.g. `CAP_NET_RAW`).
     #[serde(default)]
     pub enable_packet_bandwidth_probe: bool,
+    /// Opt-in zero-copy Copy-on-Write recovery vault configuration (disabled by default).
+    #[serde(default)]
+    pub vault_config: broomie_recovery::VaultConfig,
+    /// Context-aware scheduled Smart Care policy (disabled by default).
+    #[serde(default)]
+    pub smart_care_schedule: broomie_monitor::SmartCareSchedulePolicy,
 }
 
 impl std::fmt::Debug for BroomieConfig {
@@ -194,6 +200,8 @@ impl std::fmt::Debug for BroomieConfig {
                 "enable_packet_bandwidth_probe",
                 &self.enable_packet_bandwidth_probe,
             )
+            .field("vault_config", &self.vault_config)
+            .field("smart_care_schedule", &self.smart_care_schedule)
             .finish()
     }
 }
@@ -222,6 +230,8 @@ impl Default for BroomieConfig {
             min_release_age_days: 0,
             pre_upgrade_snapshot: false,
             enable_packet_bandwidth_probe: false,
+            vault_config: broomie_recovery::VaultConfig::default(),
+            smart_care_schedule: broomie_monitor::SmartCareSchedulePolicy::default(),
         }
     }
 }

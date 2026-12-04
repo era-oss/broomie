@@ -29,8 +29,12 @@ pub struct Cli {
 pub enum Commands {
     /// Run 1-Click Smart Care scan or apply safe cleanups
     Care(CareArgs),
+    /// View trailing space-reclaimed analytics across cleaning sessions
+    Analytics(AnalyticsArgs),
     /// List, run, or schedule opt-in auto-hygiene profiles
     Hygiene(HygieneArgs),
+    /// Import CleanerML XML definitions or install validated community rule packs
+    Rules(RulesArgs),
     /// Inspect detected OS, distro, arch, privilege, package managers, toolchains, and paths
     Doctor(DoctorArgs),
     /// Scan for reclaimable caches and junk files without deleting anything
@@ -97,6 +101,8 @@ pub enum Commands {
     Optimize(OptimizeArgs),
     /// Show recent cleaning and optimization audit history
     History(HistoryArgs),
+    /// Opt-in Zero-Copy CoW Recovery Vault (protect, list, restore, prune)
+    Vault(VaultArgs),
     /// Data recovery: 1-click Undo, OS Trash, Snapshots, Deep Scan, Disk Imaging, and Sessions
     Recover(RecoverArgs),
     /// Run the read-only MCP server over stdio (JSON-RPC 2.0)
@@ -112,6 +118,9 @@ pub struct CareArgs {
     /// Apply strictly safe, non-elevated, non-active cleanups (moves to Trash unless --dry-run is set)
     #[arg(long)]
     pub apply: bool,
+    /// Evaluate context-aware Smart Care scheduling guard (battery, quiet hours, active agents, low disk)
+    #[arg(long, conflicts_with = "apply")]
+    pub check_context: bool,
     /// Simulate Smart Care apply without deleting any files
     #[arg(long)]
     pub dry_run: bool,
@@ -121,6 +130,50 @@ pub struct CareArgs {
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AnalyticsArgs {
+    /// Trailing lookback window in days
+    #[arg(long, default_value_t = 30)]
+    pub days: i64,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RulesArgs {
+    #[command(subcommand)]
+    pub command: RulesSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RulesSubcommand {
+    /// Import and statically lint a CleanerML (.xml) rule definition file (preview only)
+    ImportCleanerml {
+        /// Path to CleanerML XML file
+        #[arg(value_name = "XML_FILE")]
+        xml_file: PathBuf,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate and install a community TOML rule pack into Broomie's user rules directory
+    Install {
+        /// Path to community TOML rule pack file
+        #[arg(value_name = "TOML_FILE")]
+        toml_file: PathBuf,
+        /// Validate rule pack without writing to the user rules directory
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -483,6 +536,17 @@ pub struct AnalyzeArgs {
     /// Specific saved snapshot ID to export with --export-ncdu
     #[arg(long, value_name = "ID", requires = "export_ncdu")]
     pub snapshot: Option<String>,
+    /// Inspect Linux package-manager disk ownership (packaged vs unpackaged buckets)
+    #[arg(long)]
+    pub packages: bool,
+    /// Maximum number of files to inspect when --packages is set
+    #[arg(
+        long,
+        default_value_t = 50_000,
+        value_name = "N",
+        requires = "packages"
+    )]
+    pub max_files: usize,
     /// Submit the disk scan to the background daemon as a detached job and return immediately
     #[arg(long)]
     pub detach: bool,
@@ -569,6 +633,9 @@ pub enum AgentsSubcommand {
         /// Show only anomalous agents (TrueZombie, OrphanedHelper, Runaway)
         #[arg(long)]
         anomalies_only: bool,
+        /// Highlight duplicate MCP server storm alerts prominently
+        #[arg(long)]
+        duplicates: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -784,7 +851,10 @@ pub enum AutostartSubcommand {
 }
 
 #[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct UninstallArgs {
+    #[command(subcommand)]
+    pub command: Option<UninstallSubcommand>,
     /// Application name or identifier to uninstall (lists apps & remnants when omitted)
     pub app: Option<String>,
     /// Remove only leftover config/cache/data remnants without uninstalling the package
@@ -811,6 +881,64 @@ pub struct UninstallArgs {
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UninstallSubcommand {
+    /// Zero-driver before/after install snapshot trace management
+    Trace(UninstallTraceArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct UninstallTraceArgs {
+    #[command(subcommand)]
+    pub command: UninstallTraceSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UninstallTraceSubcommand {
+    /// Capture a pre-install filesystem baseline snapshot
+    Start {
+        /// Human-readable label for this baseline snapshot
+        label: String,
+        /// Optional root directory(ies) to trace (repeatable; defaults to OS app/config roots)
+        #[arg(long = "root", value_name = "DIR")]
+        roots: Vec<PathBuf>,
+        /// Write the captured InstallSnapshot JSON to a file for later `diff --baseline`
+        #[arg(long, value_name = "BASELINE_JSON")]
+        out: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Diff the live filesystem against a baseline snapshot and save the install trace
+    Diff {
+        /// Application name to associate with the install trace
+        app_name: String,
+        /// Path to baseline InstallSnapshot JSON file created by `uninstall trace start --out`
+        #[arg(long, value_name = "FILE")]
+        baseline: PathBuf,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List saved install traces
+    List {
+        /// Maximum number of install traces to display
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a saved install trace by ID
+    Delete {
+        /// Install trace ID
+        id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1316,6 +1444,65 @@ impl From<MediaCategoryArg> for MediaCategory {
 }
 
 #[derive(Debug, Args)]
+pub struct VaultArgs {
+    #[command(subcommand)]
+    pub command: VaultSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VaultSubcommand {
+    /// Protect a file in the zero-copy CoW Recovery Vault
+    Protect {
+        /// File path to snapshot into the vault
+        path: PathBuf,
+        /// Optional watched root directory containing PATH
+        #[arg(long, value_name = "DIR")]
+        watched_root: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List protected recovery vault entries
+    List {
+        /// Maximum number of vault entries to display
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore a protected vault entry back to its original path or --dest
+    Restore {
+        /// Vault entry ID
+        entry_id: String,
+        /// Optional destination file path override
+        #[arg(long, value_name = "PATH")]
+        dest: Option<PathBuf>,
+        /// File collision policy when destination already exists
+        #[arg(long, value_enum, default_value_t = ConflictPolicyArg::Rename)]
+        conflict: ConflictPolicyArg,
+        /// Preview restore without writing files
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prune expired and over-quota recovery vault snapshots
+    Prune {
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
 pub struct RecoverArgs {
     #[command(subcommand)]
     pub command: RecoverSubcommand,
@@ -1341,6 +1528,30 @@ pub enum RecoverSubcommand {
     Partitions(RecoverPartitionsArgs),
     /// List, inspect, or delete saved recovery scan sessions
     Sessions(RecoverSessionsArgs),
+    /// Repair a truncated/broken MP4 or MOV recording using a healthy reference file
+    RepairMp4(RecoverRepairMp4Args),
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverRepairMp4Args {
+    /// Broken or truncated MP4/MOV file path
+    #[arg(long, value_name = "FILE")]
+    pub broken: PathBuf,
+    /// Healthy reference MP4/MOV file path with matching codec parameters
+    #[arg(long, value_name = "FILE")]
+    pub reference: PathBuf,
+    /// Destination path for the repaired MP4/MOV file
+    #[arg(long, value_name = "FILE")]
+    pub out: PathBuf,
+    /// Simulate MP4 repair without writing output file
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

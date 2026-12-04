@@ -3,21 +3,25 @@ use std::sync::Arc;
 
 use broomie_core::analyzer::{
     BrokenFilesReport, BrowserExtensionInfo, DiskSnapshotDiff, HiddenSpaceInsight, LargeFileEntry,
-    LargeOldFilter, MachineBundle, MediaDuplicateReport, PersistenceAuditReport,
-    SecretHygieneReport, UpgradePlan, UpgradePolicy, VolumeSpaceBreakdown,
+    LargeOldFilter, MachineBundle, MediaDuplicateReport, PackageOwnershipReport,
+    PersistenceAuditReport, SecretHygieneReport, UpgradePlan, UpgradePolicy, VolumeSpaceBreakdown,
 };
 use broomie_core::cleaners::{
-    CleanItem, CleanerCategory, CloudStorageSummary, DomainStorageEntry, GitHygieneReport,
-    ScanFilter,
+    CleanItem, CleanerCategory, CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry,
+    GitHygieneReport, ScanFilter,
 };
 use broomie_core::monitor::{
-    AgentNode, AgentState, BootProfileReport, DeepSensorsSnapshot, HardwareHealthSnapshot,
-    JunkReport, ProcessBandwidthSnapshot, ProcessSocketSummary, ResourceSnapshot, SentinelStatus,
+    AgentNode, AgentState, BootProfileReport, DeepSensorsSnapshot, DuplicateMcpAlert,
+    HardwareHealthSnapshot, JunkReport, ProcessBandwidthSnapshot, ProcessSocketSummary,
+    ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation, SmartCareSchedulePolicy,
     SmartPredictiveReport, SmartTrendDelta, SystemHealthScore, compute_health_score_with_hardware,
 };
 use broomie_core::platform::PlatformProfile;
 use broomie_core::recovery::{AuditUndoSession, LostPartitionReport, SnapshotInfo, TrashItem};
-use broomie_core::storage::{DiskSnapshotSummary, SentinelEventRecord};
+use broomie_core::storage::{
+    DiskSnapshotSummary, InstallTraceRecord, SentinelEventRecord, SpaceReclaimedAnalytics,
+    VaultEntryRecord,
+};
 use broomie_core::{
     AutoStartStatus, BroomieError, CleanupPlan, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
     OptimizationReport, ScanProfile, ScanSummary, SmartCareReport,
@@ -59,6 +63,12 @@ pub const TOOL_SEARCH_LOST_PARTITIONS: &str = "broomie_search_lost_partitions";
 pub const TOOL_SAMPLE_PROCESS_BANDWIDTH: &str = "broomie_sample_process_bandwidth";
 pub const TOOL_SAMPLE_DEEP_SENSORS: &str = "broomie_sample_deep_sensors";
 pub const TOOL_PROFILE_BOOT_TIME: &str = "broomie_profile_boot_time";
+pub const TOOL_LIST_INSTALL_TRACES: &str = "broomie_list_install_traces";
+pub const TOOL_LIST_VAULT_ENTRIES: &str = "broomie_list_vault_entries";
+pub const TOOL_SPACE_RECLAIMED_ANALYTICS: &str = "broomie_space_reclaimed_analytics";
+pub const TOOL_SMART_CARE_CONTEXT: &str = "broomie_smart_care_context";
+pub const TOOL_LINT_CLEANERML: &str = "broomie_lint_cleanerml";
+pub const TOOL_PACKAGE_DISK_OWNERSHIP: &str = "broomie_package_disk_ownership";
 
 const DEFAULT_MIN_SIZE_MB: u64 = 100;
 const DEFAULT_TOP_FILES: usize = 25;
@@ -73,8 +83,18 @@ const DEFAULT_SECRET_AUDIT_MAX_FILES: usize = 200;
 const MAX_SECRET_AUDIT_MAX_FILES: u64 = 2000;
 const DEFAULT_PROCESS_BANDWIDTH_TOP: usize = 15;
 const MAX_PROCESS_BANDWIDTH_TOP: u64 = 100;
+const DEFAULT_INSTALL_TRACES_LIMIT: usize = 50;
+const MAX_INSTALL_TRACES_LIMIT: u64 = 200;
+const DEFAULT_VAULT_ENTRIES_LIMIT: usize = 100;
+const MAX_VAULT_ENTRIES_LIMIT: u64 = 500;
+const DEFAULT_ANALYTICS_DAYS: i64 = 30;
+const MAX_ANALYTICS_DAYS: i64 = 365;
+const DEFAULT_CLEANERML_SOURCE_LABEL: &str = "mcp-lint";
+const MAX_CLEANERML_XML_BYTES: usize = 256 * 1024;
+const DEFAULT_PACKAGE_OWNERSHIP_MAX_FILES: usize = 5_000;
+const MAX_PACKAGE_OWNERSHIP_MAX_FILES: u64 = 50_000;
 
-/// Returns the 29 strictly read-only MCP tool descriptors for `tools/list`.
+/// Returns the 35 strictly read-only MCP tool descriptors for `tools/list`.
 pub fn list_tools() -> Vec<ToolDefinition> {
     let ro = ToolAnnotations::read_only();
     vec![
@@ -521,6 +541,124 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "properties": {},
                 "additionalProperties": false
             }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_LIST_INSTALL_TRACES.to_string(),
+            description: "Strictly read-only listing of saved install-trace records (before/after filesystem install diffs). Never captures, diffs, saves, or deletes traces.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Maximum number of install trace records to return, clamped to 1..=200 (default: 50)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_LIST_VAULT_ENTRIES.to_string(),
+            description: "Strictly read-only listing of Copy-on-Write recovery vault entries and expiry metadata. Never protects, restores, or prunes files.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "description": "Maximum number of recovery vault entries to return, clamped to 1..=500 (default: 100)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_SPACE_RECLAIMED_ANALYTICS.to_string(),
+            description: "Strictly read-only aggregation of space reclaimed from cleanup audit logs over a trailing day window (daily buckets and per-cleaner totals). Never modifies audit logs.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "days": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 365,
+                        "description": "Trailing lookback window in days, clamped to 1..=365 (default: 30)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_SMART_CARE_CONTEXT.to_string(),
+            description: "Strictly read-only evaluation of Smart Care scheduling context guards (battery power, quiet hours, active coding agents) and low-disk-space alerts. Never modifies schedules or runs cleanups.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "policy_override": {
+                        "type": "object",
+                        "description": "Optional SmartCareSchedulePolicy override object (uses configured defaults when omitted).",
+                        "properties": {
+                            "enabled": { "type": "boolean" },
+                            "interval_hours": { "type": "integer", "minimum": 1 },
+                            "defer_on_battery": { "type": "boolean" },
+                            "quiet_hours_start": { "type": ["integer", "null"], "minimum": 0, "maximum": 23 },
+                            "quiet_hours_end": { "type": ["integer", "null"], "minimum": 0, "maximum": 23 },
+                            "defer_when_agents_active": { "type": "boolean" },
+                            "low_disk_alert_free_percent": { "type": "integer", "minimum": 0, "maximum": 100 }
+                        },
+                        "additionalProperties": false
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_LINT_CLEANERML.to_string(),
+            description: "Strictly read-only static CleanerML XML parser and safety linter preview returning parsed rules, lint warnings, and rejected entries without writing or installing any files on disk.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "xml": {
+                        "type": "string",
+                        "maxLength": 262144,
+                        "description": "CleanerML XML document to statically parse and safety-lint (max 256 KiB)."
+                    },
+                    "source_label": {
+                        "type": "string",
+                        "description": "Optional source label included in the lint report (default: 'mcp-lint')."
+                    }
+                },
+                "required": ["xml"],
+                "additionalProperties": false
+            }),
+            annotations: ro.clone(),
+        },
+        ToolDefinition {
+            name: TOOL_PACKAGE_DISK_OWNERSHIP.to_string(),
+            description: "Strictly read-only package-aware disk ownership inspection mapping files under a directory to owning OS packages (pacman, dpkg, rpm) versus unpackaged files. Never modifies files or packages.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "root": {
+                        "type": "string",
+                        "description": "Target directory path to inspect (defaults to user home directory)."
+                    },
+                    "max_files": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50000,
+                        "description": "Maximum number of regular files to inspect, clamped to 1..=50000 (default: 5000)."
+                    }
+                },
+                "additionalProperties": false
+            }),
             annotations: ro,
         },
     ]
@@ -605,8 +743,18 @@ pub(crate) async fn call_tool_rpc_cancellable(
         }
         TOOL_SAMPLE_DEEP_SENSORS => handle_sample_deep_sensors(arguments, backend, cancel).await,
         TOOL_PROFILE_BOOT_TIME => handle_profile_boot_time(arguments, backend, cancel).await,
+        TOOL_LIST_INSTALL_TRACES => handle_list_install_traces(arguments, backend, cancel).await,
+        TOOL_LIST_VAULT_ENTRIES => handle_list_vault_entries(arguments, backend, cancel).await,
+        TOOL_SPACE_RECLAIMED_ANALYTICS => {
+            handle_space_reclaimed_analytics(arguments, backend, cancel).await
+        }
+        TOOL_SMART_CARE_CONTEXT => handle_smart_care_context(arguments, backend, cancel).await,
+        TOOL_LINT_CLEANERML => handle_lint_cleanerml(arguments, backend, cancel).await,
+        TOOL_PACKAGE_DISK_OWNERSHIP => {
+            handle_package_disk_ownership(arguments, backend, cancel).await
+        }
         other => Ok(CallToolResult::err_message(format!(
-            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}, {TOOL_SMART_CARE}, {TOOL_SCAN_MEDIA_DUPLICATES}, {TOOL_SCAN_BROKEN_FILES}, {TOOL_LIST_TRASH}, {TOOL_LIST_SNAPSHOTS}, {TOOL_CLOUD_STORAGE_SUMMARY}, {TOOL_DIFF_DISK_SNAPSHOTS}, {TOOL_LIST_BROWSER_EXTENSIONS}, {TOOL_LIST_AI_MODELS}, {TOOL_SCAN_AGENT_STORAGE}, {TOOL_LIST_GIT_WORKTREES}, {TOOL_DEV_INFRA_SUMMARY}, {TOOL_AUDIT_PERSISTENCE}, {TOOL_AUDIT_SECRET_HYGIENE}, {TOOL_AUDIT_PERMISSIONS}, {TOOL_PLAN_CLEANUP}, {TOOL_VOLUME_SPACE_BREAKDOWN}, {TOOL_PLAN_UNIVERSAL_UPGRADE}, {TOOL_EXPORT_MACHINE_BUNDLE}, {TOOL_SEARCH_LOST_PARTITIONS}, {TOOL_SAMPLE_PROCESS_BANDWIDTH}, {TOOL_SAMPLE_DEEP_SENSORS}, {TOOL_PROFILE_BOOT_TIME}."
+            "Unknown or disallowed tool '{other}'. Only read-only tools are exposed: {TOOL_SYSTEM_HEALTH}, {TOOL_SCAN_JUNK}, {TOOL_LIST_AGENTS}, {TOOL_JUNK_REPORT}, {TOOL_FIND_LARGE_FILES}, {TOOL_SCAN_OPTIMIZATIONS}, {TOOL_SMART_CARE}, {TOOL_SCAN_MEDIA_DUPLICATES}, {TOOL_SCAN_BROKEN_FILES}, {TOOL_LIST_TRASH}, {TOOL_LIST_SNAPSHOTS}, {TOOL_CLOUD_STORAGE_SUMMARY}, {TOOL_DIFF_DISK_SNAPSHOTS}, {TOOL_LIST_BROWSER_EXTENSIONS}, {TOOL_LIST_AI_MODELS}, {TOOL_SCAN_AGENT_STORAGE}, {TOOL_LIST_GIT_WORKTREES}, {TOOL_DEV_INFRA_SUMMARY}, {TOOL_AUDIT_PERSISTENCE}, {TOOL_AUDIT_SECRET_HYGIENE}, {TOOL_AUDIT_PERMISSIONS}, {TOOL_PLAN_CLEANUP}, {TOOL_VOLUME_SPACE_BREAKDOWN}, {TOOL_PLAN_UNIVERSAL_UPGRADE}, {TOOL_EXPORT_MACHINE_BUNDLE}, {TOOL_SEARCH_LOST_PARTITIONS}, {TOOL_SAMPLE_PROCESS_BANDWIDTH}, {TOOL_SAMPLE_DEEP_SENSORS}, {TOOL_PROFILE_BOOT_TIME}, {TOOL_LIST_INSTALL_TRACES}, {TOOL_LIST_VAULT_ENTRIES}, {TOOL_SPACE_RECLAIMED_ANALYTICS}, {TOOL_SMART_CARE_CONTEXT}, {TOOL_LINT_CLEANERML}, {TOOL_PACKAGE_DISK_OWNERSHIP}."
         ))),
     }
 }
@@ -1021,6 +1169,7 @@ struct ListAgentsOutput {
     runaway_count: usize,
     returned_count: usize,
     roots: Vec<AgentNode>,
+    duplicate_mcp_alerts: Vec<DuplicateMcpAlert>,
 }
 
 async fn handle_list_agents(
@@ -1064,6 +1213,7 @@ async fn handle_list_agents(
         runaway_count: snapshot.runaway_count,
         returned_count,
         roots,
+        duplicate_mcp_alerts: snapshot.duplicate_mcp_alerts,
     };
     Ok(CallToolResult::ok_json(&output)?)
 }
@@ -2334,6 +2484,313 @@ async fn handle_profile_boot_time(
         },
     )
     .await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitArgs {
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ListInstallTracesOutput {
+    limit: usize,
+    count: usize,
+    traces: Vec<InstallTraceRecord>,
+}
+
+async fn handle_list_install_traces(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: LimitArgs = parse_args(arguments, TOOL_LIST_INSTALL_TRACES)?;
+    let limit = parse_positive_bounded_usize(
+        args.limit,
+        "limit",
+        TOOL_LIST_INSTALL_TRACES,
+        MAX_INSTALL_TRACES_LIMIT,
+    )?
+    .unwrap_or(DEFAULT_INSTALL_TRACES_LIMIT);
+
+    // Strictly read-only listing: NEVER dispatches DiffAndSaveInstallTrace or DeleteInstallTrace.
+    let events = run_command(backend, CoreCommand::ListInstallTraces { limit }, cancel).await?;
+    let traces: Vec<InstallTraceRecord> = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::InstallTracesReady(records) => Some(records),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("InstallTracesReady"))?;
+
+    let output = ListInstallTracesOutput {
+        limit,
+        count: traces.len(),
+        traces,
+    };
+    Ok(CallToolResult::ok_json(&output)?)
+}
+
+#[derive(Debug, Serialize)]
+struct ListVaultEntriesOutput {
+    limit: usize,
+    count: usize,
+    entries: Vec<VaultEntryRecord>,
+}
+
+async fn handle_list_vault_entries(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: LimitArgs = parse_args(arguments, TOOL_LIST_VAULT_ENTRIES)?;
+    let limit = parse_positive_bounded_usize(
+        args.limit,
+        "limit",
+        TOOL_LIST_VAULT_ENTRIES,
+        MAX_VAULT_ENTRIES_LIMIT,
+    )?
+    .unwrap_or(DEFAULT_VAULT_ENTRIES_LIMIT);
+
+    // Strictly read-only listing: NEVER dispatches ProtectFileInVault, RestoreVaultEntry, or PruneVaultExpired.
+    let events = run_command(backend, CoreCommand::ListVaultEntries { limit }, cancel).await?;
+    let entries: Vec<VaultEntryRecord> = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::VaultEntriesReady(records) => Some(records),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("VaultEntriesReady"))?;
+
+    let output = ListVaultEntriesOutput {
+        limit,
+        count: entries.len(),
+        entries,
+    };
+    Ok(CallToolResult::ok_json(&output)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpaceReclaimedAnalyticsArgs {
+    #[serde(default)]
+    days: Option<i64>,
+}
+
+async fn handle_space_reclaimed_analytics(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: SpaceReclaimedAnalyticsArgs = parse_args(arguments, TOOL_SPACE_RECLAIMED_ANALYTICS)?;
+    let days = match args.days {
+        None => DEFAULT_ANALYTICS_DAYS,
+        Some(v) if v >= 1 => v.clamp(1, MAX_ANALYTICS_DAYS),
+        Some(_) => {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_SPACE_RECLAIMED_ANALYTICS}: 'days' must be at least 1"
+            )));
+        }
+    };
+
+    let events = run_command(
+        backend,
+        CoreCommand::GetSpaceReclaimedAnalytics { days },
+        cancel,
+    )
+    .await?;
+    let analytics: SpaceReclaimedAnalytics = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SpaceReclaimedAnalyticsReady(analytics) => Some(*analytics),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("SpaceReclaimedAnalyticsReady"))?;
+
+    Ok(CallToolResult::ok_json(&analytics)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct SmartCarePolicyOverrideArgs {
+    enabled: bool,
+    interval_hours: u64,
+    defer_on_battery: bool,
+    quiet_hours_start: Option<u8>,
+    quiet_hours_end: Option<u8>,
+    defer_when_agents_active: bool,
+    low_disk_alert_free_percent: u8,
+}
+
+impl Default for SmartCarePolicyOverrideArgs {
+    fn default() -> Self {
+        let d = SmartCareSchedulePolicy::default();
+        Self {
+            enabled: d.enabled,
+            interval_hours: d.interval_hours,
+            defer_on_battery: d.defer_on_battery,
+            quiet_hours_start: d.quiet_hours_start,
+            quiet_hours_end: d.quiet_hours_end,
+            defer_when_agents_active: d.defer_when_agents_active,
+            low_disk_alert_free_percent: d.low_disk_alert_free_percent,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SmartCareContextArgs {
+    #[serde(default)]
+    policy_override: Option<SmartCarePolicyOverrideArgs>,
+}
+
+async fn handle_smart_care_context(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: SmartCareContextArgs = parse_args(arguments, TOOL_SMART_CARE_CONTEXT)?;
+    let policy_override = if let Some(ov) = args.policy_override {
+        if ov.interval_hours < 1 {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_SMART_CARE_CONTEXT}: 'policy_override.interval_hours' must be at least 1"
+            )));
+        }
+        if ov.quiet_hours_start.is_some_and(|h| h > 23) {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_SMART_CARE_CONTEXT}: 'policy_override.quiet_hours_start' must be in 0..=23"
+            )));
+        }
+        if ov.quiet_hours_end.is_some_and(|h| h > 23) {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_SMART_CARE_CONTEXT}: 'policy_override.quiet_hours_end' must be in 0..=23"
+            )));
+        }
+        if ov.low_disk_alert_free_percent > 100 {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {TOOL_SMART_CARE_CONTEXT}: 'policy_override.low_disk_alert_free_percent' must be in 0..=100"
+            )));
+        }
+        Some(SmartCareSchedulePolicy {
+            enabled: ov.enabled,
+            interval_hours: ov.interval_hours,
+            defer_on_battery: ov.defer_on_battery,
+            quiet_hours_start: ov.quiet_hours_start,
+            quiet_hours_end: ov.quiet_hours_end,
+            defer_when_agents_active: ov.defer_when_agents_active,
+            low_disk_alert_free_percent: ov.low_disk_alert_free_percent,
+        })
+    } else {
+        None
+    };
+
+    let events = run_command(
+        backend,
+        CoreCommand::EvaluateSmartCareContext { policy_override },
+        cancel,
+    )
+    .await?;
+    let evaluation: SmartCareContextEvaluation = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SmartCareContextReady(eval) => Some(*eval),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("SmartCareContextReady"))?;
+
+    Ok(CallToolResult::ok_json(&evaluation)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LintCleanerMlArgs {
+    xml: String,
+    #[serde(default)]
+    source_label: Option<String>,
+}
+
+async fn handle_lint_cleanerml(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: LintCleanerMlArgs = parse_args(arguments, TOOL_LINT_CLEANERML)?;
+    if args.xml.trim().is_empty() {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid arguments for {TOOL_LINT_CLEANERML}: 'xml' must not be empty"
+        )));
+    }
+    if args.xml.len() > MAX_CLEANERML_XML_BYTES {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid arguments for {TOOL_LINT_CLEANERML}: 'xml' exceeds maximum allowed size of {MAX_CLEANERML_XML_BYTES} bytes"
+        )));
+    }
+    let source_label =
+        parse_optional_non_empty(args.source_label, "source_label", TOOL_LINT_CLEANERML)?
+            .unwrap_or_else(|| DEFAULT_CLEANERML_SOURCE_LABEL.to_string());
+
+    // Strictly read-only static XML parse + safety linter preview: NEVER dispatches InstallCommunityRulePack.
+    let events = run_command(
+        backend,
+        CoreCommand::ImportCleanerMlXml {
+            source_label,
+            xml: args.xml,
+        },
+        cancel,
+    )
+    .await?;
+    let report: CleanerMlImportReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::CleanerMlImported(report) => Some(*report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("CleanerMlImported"))?;
+
+    Ok(CallToolResult::ok_json(&report)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackageDiskOwnershipArgs {
+    #[serde(default)]
+    root: Option<String>,
+    #[serde(default)]
+    max_files: Option<i64>,
+}
+
+async fn handle_package_disk_ownership(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: PackageDiskOwnershipArgs = parse_args(arguments, TOOL_PACKAGE_DISK_OWNERSHIP)?;
+    let root = parse_optional_non_empty(args.root, "root", TOOL_PACKAGE_DISK_OWNERSHIP)?
+        .map_or_else(|| backend.paths().home, PathBuf::from);
+    let max_files = parse_positive_bounded_usize(
+        args.max_files,
+        "max_files",
+        TOOL_PACKAGE_DISK_OWNERSHIP,
+        MAX_PACKAGE_OWNERSHIP_MAX_FILES,
+    )?
+    .unwrap_or(DEFAULT_PACKAGE_OWNERSHIP_MAX_FILES);
+
+    let events = run_command(
+        backend,
+        CoreCommand::InspectPackageDiskOwnership { root, max_files },
+        cancel,
+    )
+    .await?;
+    let report: PackageOwnershipReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::PackageOwnershipReady(report) => Some(*report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("PackageOwnershipReady"))?;
+
+    Ok(CallToolResult::ok_json(&report)?)
 }
 
 #[cfg(test)]

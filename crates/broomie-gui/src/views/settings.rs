@@ -10,7 +10,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, SegmentedControl, Switch, Tex
 
 use crate::components::inspector::{kv_row, neutral_badge, section_card, status_pill};
 use crate::state::{
-    FolderPickTarget, GuiAction, GuiSection, GuiState, format_autostart_backend,
+    FilePickTarget, FolderPickTarget, GuiAction, GuiSection, GuiState, format_autostart_backend,
     format_autostart_mode, format_runtime_mode_badge, theme_i18n_key,
 };
 use crate::theme::BroomieTheme;
@@ -1058,6 +1058,426 @@ pub fn render<S: GuiHost>(
         about_col,
     );
 
+    // 5b. Opt-In CoW Recovery Vault Policy (F18)
+    let quota_mb = (draft.vault_config.max_total_bytes / (1024 * 1024)).max(64);
+    let mut quota_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
+        text(format!("Max Quota: {quota_mb} MB"))
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base),
+    );
+    for &mb in &[1024u64, 5120, 10240, 20480] {
+        quota_row = quota_row.child(
+            Button::new(format!("{mb} MB"))
+                .variant(if quota_mb == mb {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetVaultMaxQuotaMb(mb));
+                })
+                .build(k)
+                .key(format!("settings-vault-quota-{mb}mb")),
+        );
+    }
+
+    let mut retention_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
+        text(format!("Retention: {}d", draft.vault_config.retention_days))
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base),
+    );
+    for &days in &[7u32, 14, 30, 90] {
+        retention_row = retention_row.child(
+            Button::new(format!("{days}d"))
+                .variant(if draft.vault_config.retention_days == days {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetVaultRetentionDays(days));
+                })
+                .build(k)
+                .key(format!("settings-vault-retention-{days}d")),
+        );
+    }
+
+    let vault_config_card = section_card(
+        theme,
+        "settings-vault-config",
+        tr(lang, "vault.title"),
+        Some(tr(lang, "vault.subtitle").to_string()),
+        None,
+        None,
+        vec![],
+        col()
+            .gap(8.0)
+            .child(
+                Switch::new(draft.vault_config.enabled)
+                    .label(tr(lang, "vault.title"))
+                    .description(tr(lang, "vault.subtitle"))
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleVaultEnabled);
+                    })
+                    .build(k)
+                    .key("settings-vault-enabled-switch"),
+            )
+            .child(quota_row)
+            .child(retention_row)
+            .child(kv_row(
+                theme,
+                "Vault Root",
+                draft.vault_config.vault_root.display().to_string(),
+                true,
+            )),
+    );
+
+    // 5c. Context-Aware Smart Care Schedule Policy (F21)
+    let sched = &draft.smart_care_schedule;
+    let quiet_presets: [(&str, Option<u8>, Option<u8>); 4] = [
+        ("Off", None, None),
+        ("22:00–07:00", Some(22), Some(7)),
+        ("23:00–08:00", Some(23), Some(8)),
+        ("00:00–06:00", Some(0), Some(6)),
+    ];
+    let mut quiet_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
+        text(tr(lang, "smart_care.defer_quiet_hours"))
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base),
+    );
+    for (idx, (lbl, qs, qe)) in quiet_presets.into_iter().enumerate() {
+        let active = sched.quiet_hours_start == qs && sched.quiet_hours_end == qe;
+        quiet_row = quiet_row.child(
+            Button::new(lbl)
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetSmartCareQuietHours { start: qs, end: qe },
+                    );
+                })
+                .build(k)
+                .key(format!("settings-quiet-hours-{idx}")),
+        );
+    }
+
+    let mut threshold_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
+        text(format!(
+            "{}: {}%",
+            tr(lang, "smart_care.low_disk_alert"),
+            sched.low_disk_alert_free_percent
+        ))
+        .font(k.ty.ui_medium)
+        .color(k.c.text_base),
+    );
+    for &pct in &[0u8, 5, 10, 15, 20] {
+        threshold_row = threshold_row.child(
+            Button::new(if pct == 0 {
+                "Off".to_string()
+            } else {
+                format!("{pct}%")
+            })
+            .variant(if sched.low_disk_alert_free_percent == pct {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetSmartCareLowDiskThreshold(pct));
+            })
+            .build(k)
+            .key(format!("settings-low-disk-threshold-{pct}")),
+        );
+    }
+
+    let smart_care_policy_card = section_card(
+        theme,
+        "settings-smart-care-policy",
+        tr(lang, "dash.smart_care_label"),
+        Some(tr(lang, "smart_care.context_deferred").to_string()),
+        None,
+        None,
+        vec![],
+        col()
+            .gap(8.0)
+            .child(
+                Switch::new(sched.enabled)
+                    .label("Scheduled Smart Care")
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleSmartCareScheduleEnabled);
+                    })
+                    .build(k)
+                    .key("settings-smart-care-enabled"),
+            )
+            .child(
+                Switch::new(sched.defer_on_battery)
+                    .label(tr(lang, "smart_care.defer_battery"))
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleSmartCareDeferBattery);
+                    })
+                    .build(k)
+                    .key("settings-smart-care-battery"),
+            )
+            .child(
+                Switch::new(sched.defer_when_agents_active)
+                    .label(tr(lang, "smart_care.defer_active_agents"))
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleSmartCareDeferActiveAgents);
+                    })
+                    .build(k)
+                    .key("settings-smart-care-agents"),
+            )
+            .child(quiet_row)
+            .child(threshold_row),
+    );
+
+    // 5d. CleanerML & Community Rule Pack Linter Card (F22b)
+    let mut rules_body = col()
+        .w_full()
+        .gap(10.0)
+        .child(
+            text(tr(lang, "rules.import_cleanerml"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    TextInput::new(&state.widgets.cleanerml_xml_edit)
+                        .placeholder("<cleaner id=\"custom\"><label>Custom</label>...</cleaner>")
+                        .width(Some(320.0))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.cleanerml_xml_edit)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let val = s.gui().widgets.cleanerml_xml_edit.text.clone();
+                            dispatch(s, tx, GuiAction::SetCleanerMlXml(val));
+                        })
+                        .build(k)
+                        .key("settings-cleanerml-xml-input"),
+                )
+                .child(
+                    Button::new(tr(lang, "picker.choose_folder"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::PickFile(FilePickTarget::CleanerMlXmlFile));
+                        })
+                        .build(k)
+                        .key("settings-cleanerml-pick-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "rules.import_cleanerml"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .disabled(state.cleanerml_xml_draft.trim().is_empty())
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let xml = s.gui().cleanerml_xml_draft.clone();
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::ImportCleanerMlXml {
+                                    source_label: "settings-editor".to_string(),
+                                    xml,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("settings-cleanerml-import-btn"),
+                ),
+        );
+
+    if let Some(rep) = &state.cleanerml_import_report {
+        let mut rep_col = col()
+            .key("settings-cleanerml-report")
+            .w_full()
+            .padding(8.0)
+            .gap(6.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_muted)
+            .child(kv_row(
+                theme,
+                &rep.source_label,
+                format!(
+                    "{} imported • {} warning(s) • {} rejected",
+                    rep.imported_rules.len(),
+                    rep.warnings.len(),
+                    rep.rejected_entries.len(),
+                ),
+                true,
+            ));
+        for rule in &rep.imported_rules {
+            rep_col = rep_col.child(
+                text(format!(
+                    "✓ {} ({}) — {} target(s)",
+                    rule.id,
+                    rule.name,
+                    rule.targets.len()
+                ))
+                .font(k.ty.mono)
+                .color(k.c.success.fg),
+            );
+        }
+        for warn in &rep.warnings {
+            rep_col = rep_col.child(
+                text(format!("⚠ {warn}"))
+                    .font(k.ty.small)
+                    .color(k.c.warning.fg)
+                    .wrap(),
+            );
+        }
+        if !rep.rejected_entries.is_empty() {
+            let mut rej_box = col()
+                .key("settings-cleanerml-rejected")
+                .w_full()
+                .padding(8.0)
+                .gap(4.0)
+                .radius(k.radius.xs)
+                .fill(k.c.danger.bg)
+                .border(1.0, k.c.danger.border)
+                .child(
+                    text(tr(lang, "rules.linter_rejected"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.danger.fg),
+                );
+            for rej in &rep.rejected_entries {
+                rej_box = rej_box.child(text(rej).font(k.ty.mono).color(k.c.text_base).wrap());
+            }
+            rep_col = rep_col.child(rej_box);
+        }
+        rules_body = rules_body.child(rep_col);
+    }
+
+    rules_body = rules_body
+        .child(
+            text(tr(lang, "rules.community_packs"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    TextInput::new(&state.widgets.community_rule_filename_edit)
+                        .placeholder("pack-name.toml")
+                        .width(Some(180.0))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.community_rule_filename_edit)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let val = s.gui().widgets.community_rule_filename_edit.text.clone();
+                            dispatch(s, tx, GuiAction::SetCommunityRuleFilename(val));
+                        })
+                        .build(k)
+                        .key("settings-rule-pack-filename-input"),
+                )
+                .child(
+                    TextInput::new(&state.widgets.community_rule_toml_edit)
+                        .placeholder("TOML rule definition...")
+                        .width(Some(280.0))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.community_rule_toml_edit)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let val = s.gui().widgets.community_rule_toml_edit.text.clone();
+                            dispatch(s, tx, GuiAction::SetCommunityRuleToml(val));
+                        })
+                        .build(k)
+                        .key("settings-rule-pack-toml-input"),
+                )
+                .child(
+                    Button::new(tr(lang, "recovery.confirm.dry_run"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(
+                            state.community_rule_filename.trim().is_empty()
+                                || state.community_rule_toml_draft.trim().is_empty(),
+                        )
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::InstallCommunityRulePack {
+                                    filename: s.gui().community_rule_filename.clone(),
+                                    raw_toml: s.gui().community_rule_toml_draft.clone(),
+                                    dry_run: true,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("settings-rule-pack-dry-run-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "settings.add_item"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .disabled(
+                            state.community_rule_filename.trim().is_empty()
+                                || state.community_rule_toml_draft.trim().is_empty(),
+                        )
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::InstallCommunityRulePack {
+                                    filename: s.gui().community_rule_filename.clone(),
+                                    raw_toml: s.gui().community_rule_toml_draft.clone(),
+                                    dry_run: false,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("settings-rule-pack-install-btn"),
+                ),
+        );
+
+    if let Some((path, rule_id, warnings, dry_run)) = &state.community_rule_install_outcome {
+        let mut out_box = col()
+            .key("settings-rule-pack-outcome")
+            .w_full()
+            .padding(8.0)
+            .gap(4.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.success.border)
+            .child(kv_row(
+                theme,
+                rule_id,
+                format!(
+                    "{}{}",
+                    path.display(),
+                    if *dry_run { " [Dry-Run]" } else { "" }
+                ),
+                true,
+            ));
+        for w in warnings {
+            out_box = out_box.child(text(w).font(k.ty.small).color(k.c.warning.fg).wrap());
+        }
+        rules_body = rules_body.child(out_box);
+    }
+
+    let rules_linter_card = section_card(
+        theme,
+        "settings-rules-linter-card",
+        tr(lang, "rules.community_packs"),
+        Some(tr(lang, "rules.import_cleanerml").to_string()),
+        Some(k.c.info.fg),
+        None,
+        vec![],
+        rules_body,
+    );
+
     col()
         .key("view-settings")
         .w_full()
@@ -1069,6 +1489,9 @@ pub fn render<S: GuiHost>(
         .child(agents_radar_card)
         .child(daemon_tray_card)
         .child(daemon_control_card)
+        .child(vault_config_card)
+        .child(smart_care_policy_card)
+        .child(rules_linter_card)
         .child(security_card)
         .child(upgrades_telemetry_card)
         .child(about_card)

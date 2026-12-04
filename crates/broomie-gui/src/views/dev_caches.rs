@@ -953,6 +953,18 @@ fn render_git_hygiene_tab<S: GuiHost>(
                     k.c.warning.border,
                 ));
             }
+            if wt.is_stale_agent_worktree {
+                r = r.child(
+                    status_pill(
+                        theme,
+                        "Stale Agent Worktree",
+                        k.c.danger.fg,
+                        k.c.danger.bg,
+                        k.c.danger.border,
+                    )
+                    .key(format!("git-worktree-stale-agent-{idx}")),
+                );
+            }
             r = r
                 .child(spacer())
                 .child(
@@ -1233,6 +1245,15 @@ fn render_dev_infra_tab<S: GuiHost>(
             infra.containers.inactive_buildx_builders.join(", "),
             true,
         ));
+    }
+    for (idx, note) in infra.containers.notes.iter().enumerate() {
+        c_col = c_col.child(
+            text(note)
+                .key(format!("dev-infra-container-note-{idx}"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
     }
     out = out.child(section_card(
         theme,

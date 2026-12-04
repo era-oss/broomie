@@ -274,7 +274,9 @@ fn render_tree_master(
         body_area = chunks[0];
     }
 
-    if (state.volume_space_breakdown.is_some() || !state.collector_basket.is_empty())
+    if (state.volume_space_breakdown.is_some()
+        || state.package_ownership.is_some()
+        || !state.collector_basket.is_empty())
         && body_area.height >= 4
     {
         let chunks = Layout::default()
@@ -773,6 +775,7 @@ fn render_tree_inspector(
     append_cloud_storage_lines(&mut lines, state, &palette);
     append_disk_snapshots_lines(&mut lines, state, &palette);
     append_volume_space_breakdown_lines(&mut lines, state, &palette);
+    append_package_ownership_lines(&mut lines, state, &palette);
     append_collector_basket_lines(&mut lines, state, &palette);
 
     let max_scroll =
@@ -883,6 +886,21 @@ fn render_space_lens_summary_strip(
             Style::default().fg(palette.danger),
         ));
     }
+    if let Some(pkg) = &state.package_ownership {
+        if !spans.is_empty() {
+            spans.push(Span::raw(" │ "));
+        }
+        spans.push(Span::styled(
+            format!(
+                "{}: {} · {}: {} ",
+                tr(lang, "pkg_lens.packaged"),
+                pkg.pkg_owned_files,
+                tr(lang, "pkg_lens.unpackaged"),
+                pkg.unpackaged_files
+            ),
+            Style::default().fg(palette.info),
+        ));
+    }
     let basket_badge = format!(
         "Basket: {} items • {}",
         state.collector_basket.len(),
@@ -977,6 +995,96 @@ fn append_volume_space_breakdown_lines(
             Style::default().fg(palette.danger),
         ),
     ]));
+}
+
+fn append_package_ownership_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let lang = state.language;
+    if !lines.is_empty() {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{} ", tr(lang, "pkg_lens.title")),
+            Style::default()
+                .fg(palette.accent_secondary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("[P]", palette.muted_style()),
+    ]));
+    let Some(rep) = &state.package_ownership else {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "pkg_lens.empty"),
+            palette.muted_style(),
+        )));
+        return;
+    };
+    let mgr_label = rep.package_manager.as_deref().unwrap_or("—");
+    lines.push(Line::from(format!(
+        "  {} ({mgr_label} · {} files)",
+        rep.root.display(),
+        rep.total_files
+    )));
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("  • {}: ", tr(lang, "pkg_lens.packaged")),
+            palette.muted_style(),
+        ),
+        Span::styled(
+            format!(
+                "{} files ({})",
+                rep.pkg_owned_files,
+                format_bytes(rep.pkg_owned_bytes)
+            ),
+            Style::default().fg(palette.success),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("  • {}: ", tr(lang, "pkg_lens.unpackaged")),
+            palette.muted_style(),
+        ),
+        Span::styled(
+            format!(
+                "{} files ({})",
+                rep.unpackaged_files,
+                format_bytes(rep.unpackaged_bytes)
+            ),
+            Style::default().fg(palette.warning),
+        ),
+    ]));
+    for pkg in rep.top_packages.iter().take(4) {
+        lines.push(Line::from(vec![
+            Span::styled("    • ", Style::default().fg(palette.success)),
+            Span::styled(
+                format!("[{}] {} ", pkg.manager, pkg.package_name),
+                Style::default().fg(palette.fg),
+            ),
+            Span::styled(
+                format!("({} · {})", pkg.file_count, format_bytes(pkg.total_bytes)),
+                palette.muted_style(),
+            ),
+        ]));
+    }
+    for entry in rep.top_unpackaged.iter().take(3) {
+        lines.push(Line::from(vec![
+            Span::styled("    • ", Style::default().fg(palette.warning)),
+            Span::styled(
+                format!("{} ", format_bytes(entry.size_bytes)),
+                Style::default().fg(palette.info),
+            ),
+            Span::raw(entry.path.display().to_string()),
+        ]));
+    }
+    for note in &rep.notes {
+        lines.push(Line::from(Span::styled(
+            format!("  • {note}"),
+            palette.muted_style(),
+        )));
+    }
 }
 
 fn append_collector_basket_lines(

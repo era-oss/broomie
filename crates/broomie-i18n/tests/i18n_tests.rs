@@ -225,3 +225,63 @@ fn v0_5_0_feature_keys_present_in_both_languages() {
         assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
     }
 }
+
+#[test]
+fn v0_6_0_feature_keys_present_in_both_languages() {
+    let required_keys = [
+        "install_trace.title",
+        "install_trace.capture_before",
+        "install_trace.diff_after",
+        "install_trace.saved_traces",
+        "install_trace.clean_traced",
+        "install_trace.empty",
+        "vault.title",
+        "vault.subtitle",
+        "vault.protect_file",
+        "vault.restore",
+        "vault.prune_expired",
+        "vault.cow_badge",
+        "vault.copy_badge",
+        "vault.empty",
+        "recovery.mp4_repair.title",
+        "recovery.mp4_repair.reference",
+        "recovery.mp4_repair.broken",
+        "recovery.mp4_repair.run",
+        "recovery.carver.formats_badge",
+        "analytics.title",
+        "analytics.total_reclaimed",
+        "analytics.daily_trend",
+        "analytics.by_category",
+        "analytics.empty",
+        "smart_care.context_deferred",
+        "smart_care.defer_battery",
+        "smart_care.defer_quiet_hours",
+        "smart_care.defer_active_agents",
+        "smart_care.low_disk_alert",
+        "rules.import_cleanerml",
+        "rules.community_packs",
+        "rules.linter_rejected",
+        "pkg_lens.title",
+        "pkg_lens.packaged",
+        "pkg_lens.unpackaged",
+        "pkg_lens.empty",
+        "agents.duplicate_mcp_storm",
+        "agents.role_acp",
+        "agents.role_sandbox",
+        "agents.role_daemon",
+        "security.agent_mcp_secret",
+        "security.agent_yolo_flag",
+        "security.agent_untrusted_hook",
+        "security.agent_auth_perms",
+    ];
+
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    for key in required_keys {
+        assert!(all.contains(key), "missing v0.6.0 key in ALL_KEYS: {key}");
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        assert_ne!(en, "Unknown", "missing EN string for {key}");
+        assert_ne!(vi, "Không rõ", "missing VI string for {key}");
+        assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
+    }
+}

@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod boot_profile;
 mod cmd;
+pub mod context_guard;
 pub mod error;
 pub mod hardware;
 pub mod health;
@@ -14,13 +15,18 @@ pub mod sentinel;
 
 pub use agents::{
     AgentNode, AgentReaper, AgentRole, AgentSignatures, AgentState, AgentTreeSnapshot,
-    ClassifierThresholds, ReapAction, ReapReport, scan_agent_tree,
+    ClassifierThresholds, DuplicateMcpAlert, HarnessSignature, HelperSignature, ReapAction,
+    ReapReport, scan_agent_tree,
 };
 pub use boot_profile::{
     BootPhaseKind, BootPhaseSpan, BootProfileReport, parse_macos_boot_profile,
     parse_systemd_analyze_blame, parse_systemd_analyze_critical_chain,
     parse_systemd_analyze_summary, parse_systemd_duration_ms, parse_windows_boot_events_xml,
     profile_boot_time,
+};
+pub use context_guard::{
+    LowDiskAlert, SmartCareContextEvaluation, SmartCareDeferReason, SmartCareSchedulePolicy,
+    evaluate_smart_care_context, evaluate_smart_care_context_pure, is_in_quiet_hours,
 };
 pub use error::MonitorError;
 pub use hardware::{

@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod analytics;
 pub mod analyze;
 pub mod audit;
 pub mod autostart;
@@ -11,6 +12,7 @@ pub mod history;
 pub mod optimize;
 pub mod radar;
 pub mod recover;
+pub mod rules;
 pub mod scan_clean;
 pub mod sentinel;
 pub mod slim;
@@ -19,6 +21,7 @@ pub mod telemetry;
 pub mod tools;
 pub mod touchid;
 pub mod upgrade;
+pub mod vault;
 
 #[cfg(test)]
 use std::collections::VecDeque;
@@ -41,8 +44,9 @@ use crate::cli::{
     AgentsSubcommand, AuditSubcommand, AutostartSubcommand, BundleSubcommand, Cli, CloudSubcommand,
     Commands, DaemonSubcommand, DevSubcommand, ExtensionsSubcommand, HygieneSubcommand,
     OptimizeSubcommand, PrivacySubcommand, RadarSubcommand, RecoverSessionsSubcommand,
-    RecoverSnapshotsSubcommand, RecoverSubcommand, ReportFormatArg, SanitizeSubcommand,
-    SentinelSubcommand, StartupSubcommand, TelemetrySubcommand,
+    RecoverSnapshotsSubcommand, RecoverSubcommand, ReportFormatArg, RulesSubcommand,
+    SanitizeSubcommand, SentinelSubcommand, StartupSubcommand, TelemetrySubcommand,
+    UninstallSubcommand, UninstallTraceSubcommand, VaultSubcommand,
 };
 
 /// Policy governing interactive confirmation prompts for destructive operations.
@@ -398,11 +402,16 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
             Commands::Mcp | Commands::Completions(_) | Commands::Update(_) | Commands::Monitor,
         ) => false,
         Some(Commands::Care(a)) => !a.json,
+        Some(Commands::Analytics(a)) => !a.json,
         Some(Commands::Hygiene(a)) => match &a.command {
             HygieneSubcommand::List { json }
             | HygieneSubcommand::Run { json, .. }
             | HygieneSubcommand::InstallTimer { json, .. }
             | HygieneSubcommand::UninstallTimer { json, .. } => !*json,
+        },
+        Some(Commands::Rules(a)) => match &a.command {
+            RulesSubcommand::ImportCleanerml { json, .. }
+            | RulesSubcommand::Install { json, .. } => !*json,
         },
         Some(Commands::Doctor(a)) => !a.json,
         Some(Commands::Scan(a)) => !a.json,
@@ -456,7 +465,15 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
             | AutostartSubcommand::Enable { json, .. }
             | AutostartSubcommand::Disable { json } => !*json,
         },
-        Some(Commands::Uninstall(a)) => !a.json,
+        Some(Commands::Uninstall(a)) => match &a.command {
+            None => !a.json,
+            Some(UninstallSubcommand::Trace(t)) => match &t.command {
+                UninstallTraceSubcommand::Start { json, .. }
+                | UninstallTraceSubcommand::Diff { json, .. }
+                | UninstallTraceSubcommand::List { json, .. }
+                | UninstallTraceSubcommand::Delete { json, .. } => !*json,
+            },
+        },
         Some(Commands::Status(a)) => !a.json,
         Some(Commands::Telemetry(a)) => match &a.command {
             TelemetrySubcommand::Bandwidth { json, .. }
@@ -482,6 +499,12 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
             !a.json && !matches!(&a.command, Some(OptimizeSubcommand::Apply(sub)) if sub.json)
         }
         Some(Commands::History(a)) => !a.json,
+        Some(Commands::Vault(a)) => match &a.command {
+            VaultSubcommand::Protect { json, .. }
+            | VaultSubcommand::List { json, .. }
+            | VaultSubcommand::Restore { json, .. }
+            | VaultSubcommand::Prune { json, .. } => !*json,
+        },
         Some(Commands::Recover(a)) => match &a.command {
             RecoverSubcommand::Undo(u) => !u.json,
             RecoverSubcommand::Trash(t) => !t.json,
@@ -500,6 +523,7 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
                 | RecoverSessionsSubcommand::Show { json, .. }
                 | RecoverSessionsSubcommand::Delete { json, .. } => !*json,
             },
+            RecoverSubcommand::RepairMp4(r) => !r.json,
         },
         Some(Commands::Daemon(a)) => match &a.command {
             DaemonSubcommand::Run { .. } | DaemonSubcommand::Schema { .. } => false,
@@ -578,7 +602,9 @@ pub async fn execute_cli_with_policies(
             Ok(())
         }
         Some(Commands::Care(args)) => care::run_care(args, &backend, confirm, out).await,
+        Some(Commands::Analytics(args)) => analytics::run_analytics(args, &backend, out).await,
         Some(Commands::Hygiene(args)) => care::run_hygiene(args, &backend, out).await,
+        Some(Commands::Rules(args)) => rules::run_rules(args, &backend, confirm, out).await,
         Some(Commands::Doctor(args)) => doctor::run(args, &backend, out).await,
         Some(Commands::Scan(args)) => scan_clean::run_scan(args, &backend, standalone, out).await,
         Some(Commands::Clean(args)) => {
@@ -634,6 +660,7 @@ pub async fn execute_cli_with_policies(
             optimize::run(args, &backend, confirm, password, out).await
         }
         Some(Commands::History(args)) => history::run(args, &backend, out).await,
+        Some(Commands::Vault(args)) => vault::run_vault(args, &backend, confirm, out).await,
         Some(Commands::Recover(args)) => {
             recover::run_recover(args, &backend, standalone, confirm, out).await
         }

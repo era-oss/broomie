@@ -23,6 +23,7 @@ pub mod mock;
 mod monitor_agents;
 pub(crate) mod scan_clean;
 pub(crate) mod tools_optimize;
+mod v06;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use mock::MockCoreBackend;
@@ -573,6 +574,81 @@ impl CoreBackend for RealCoreBackend {
             }
             CoreCommand::SampleDeepSensors => self.cmd_sample_deep_sensors(events, cancel).await,
             CoreCommand::ProfileBootTime => self.cmd_profile_boot_time(events, cancel).await,
+            CoreCommand::CaptureInstallBaseline { label, roots } => {
+                self.cmd_capture_install_baseline(label, roots, events, cancel)
+                    .await
+            }
+            CoreCommand::DiffAndSaveInstallTrace { app_name, before } => {
+                self.cmd_diff_and_save_install_trace(app_name, *before, events, cancel)
+                    .await
+            }
+            CoreCommand::ListInstallTraces { limit } => {
+                self.cmd_list_install_traces(limit, events).await
+            }
+            CoreCommand::DeleteInstallTrace { id } => {
+                self.cmd_delete_install_trace(id, events).await
+            }
+            CoreCommand::ProtectFileInVault { path, watched_root } => {
+                self.cmd_protect_file_in_vault(path, watched_root, events)
+                    .await
+            }
+            CoreCommand::ListVaultEntries { limit } => {
+                self.cmd_list_vault_entries(limit, events).await
+            }
+            CoreCommand::RestoreVaultEntry {
+                entry_id,
+                dest_override,
+                conflict_policy,
+                dry_run,
+            } => {
+                self.cmd_restore_vault_entry(
+                    entry_id,
+                    dest_override,
+                    conflict_policy,
+                    dry_run,
+                    events,
+                )
+                .await
+            }
+            CoreCommand::PruneVaultExpired => self.cmd_prune_vault_expired(events).await,
+            CoreCommand::RepairMp4WithReference {
+                broken_path,
+                reference_path,
+                output_path,
+                dry_run,
+            } => {
+                self.cmd_repair_mp4_with_reference(
+                    broken_path,
+                    reference_path,
+                    output_path,
+                    dry_run,
+                    events,
+                )
+                .await
+            }
+            CoreCommand::GetSpaceReclaimedAnalytics { days } => {
+                self.cmd_get_space_reclaimed_analytics(days, events).await
+            }
+            CoreCommand::EvaluateSmartCareContext { policy_override } => {
+                self.cmd_evaluate_smart_care_context(policy_override, events, cancel)
+                    .await
+            }
+            CoreCommand::ImportCleanerMlXml { source_label, xml } => {
+                self.cmd_import_cleaner_ml_xml(source_label, xml, events)
+                    .await
+            }
+            CoreCommand::InstallCommunityRulePack {
+                filename,
+                raw_toml,
+                dry_run,
+            } => {
+                self.cmd_install_community_rule_pack(filename, raw_toml, dry_run, events)
+                    .await
+            }
+            CoreCommand::InspectPackageDiskOwnership { root, max_files } => {
+                self.cmd_inspect_package_disk_ownership(root, max_files, events, cancel)
+                    .await
+            }
 
             cmd @ (CoreCommand::ScanTrashAndAuditUndo
             | CoreCommand::RestoreTrashItems { .. }

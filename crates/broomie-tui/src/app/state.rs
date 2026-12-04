@@ -6,11 +6,12 @@ use broomie_core::analyzer::{
     AppPermissionEntry, AppRemnant, BadExtensionEntry, BasketItem, BrokenFileEntry,
     BrokenFilesReport, BrowserExtensionInfo, CollectorBasket, ConfigReference, DedupeAction,
     DiskColorMode, DiskSnapshotDiff, DiskTreeNode, DuplicateGroup, DuplicateReport,
-    HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry, MachineBundle,
-    MachineBundleDiff, MediaDuplicateGroup, MediaDuplicateReport, MediaItem, MediaKind,
-    NestedBarRow, OrphanedAppEntry, OutdatedReport, PersistenceAuditReport, PersistenceEntry,
-    PrivacyPermissionsReport, SecretHygieneFinding, SecretHygieneReport, StartupEntry, UpgradePlan,
-    UpgradePlanItem, VolumeSpaceBreakdown, ZeroLossDedupeReport, build_nested_bar_rows,
+    HiddenSpaceInsight, HygieneScanReport, InstallDiffReport, InstallSnapshot, InstalledApp,
+    LargeFileEntry, MachineBundle, MachineBundleDiff, MediaDuplicateGroup, MediaDuplicateReport,
+    MediaItem, MediaKind, NestedBarRow, OrphanedAppEntry, OutdatedReport, PackageOwnershipReport,
+    PersistenceAuditReport, PersistenceEntry, PrivacyPermissionsReport, SecretHygieneFinding,
+    SecretHygieneReport, StartupEntry, UpgradePlan, UpgradePlanItem, VolumeSpaceBreakdown,
+    ZeroLossDedupeReport, build_nested_bar_rows,
 };
 use broomie_core::cleaners::dev::docker::{
     DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
@@ -18,13 +19,15 @@ use broomie_core::cleaners::dev::docker::{
 use broomie_core::cleaners::privacy::{FileMetadataReport, MetadataScrubResult, OsTraceEntry};
 use broomie_core::cleaners::{
     AgentStorageEntry, AgentStorageReport, AiModelInventory, CleanItem, CleanMethod,
-    CleanerCategory, CloudStorageSummary, DomainStorageEntry, GitHygieneReport, RiskLevel,
+    CleanerCategory, CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry,
+    GitHygieneReport, RiskLevel,
 };
 use broomie_core::monitor::{
     AgentNode, AgentTreeSnapshot, BootProfileReport, DeepSensorsSnapshot, HardwareHealthSnapshot,
     JunkReport, ProcessBandwidthEntry, ProcessBandwidthSnapshot, ProcessSocketSummary, ReapAction,
-    ReapReport, ResourceSnapshot, SentinelStatus, SmartPredictiveReport, SmartTrendDelta,
-    SystemHealthScore, TimerStatus, TopProcessEntry, compute_health_score_with_hardware,
+    ReapReport, ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation,
+    SmartPredictiveReport, SmartTrendDelta, SystemHealthScore, TimerStatus, TopProcessEntry,
+    compute_health_score_with_hardware,
 };
 use broomie_core::platform::{
     ElevationPlan, ElevationTool, PlatformProfile, StandardPaths, TrustStatus,
@@ -33,12 +36,13 @@ use broomie_core::platform::{
 use broomie_core::recovery::{
     AuditUndoSession, DdrescueOptions, DdrescueProgress, DdrescueSummary, DestinationCheck,
     DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection, LostPartitionCandidate,
-    LostPartitionReport, PreviewPayload, RecoveryCandidate, RecoveryExportSummary,
+    LostPartitionReport, Mp4RepairReport, PreviewPayload, RecoveryCandidate, RecoveryExportSummary,
     RecoveryScanProgress, RecoveryScanSummary, ScanMode, SnapshotEntry, SnapshotInfo, TrashItem,
-    VirtualTreeNode,
+    VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome, VirtualTreeNode,
 };
 use broomie_core::storage::{
-    AuditRecord, DirGrowthRecord, DiskSnapshotSummary, ProcessWriteSummary, SentinelEventRecord,
+    AuditRecord, DirGrowthRecord, DiskSnapshotSummary, InstallTraceRecord, ProcessWriteSummary,
+    SentinelEventRecord, SpaceReclaimedAnalytics, VaultEntryRecord,
 };
 use broomie_core::{
     AutoStartStatus, BackendMode, BackendRuntimeInfo, BroomieConfig, CleanSummary, CleanupPlan,
@@ -299,6 +303,25 @@ pub enum ConfirmAction {
         mapfile_path: PathBuf,
         options: DdrescueOptions,
     },
+    DeleteInstallTrace {
+        id: String,
+        app_name: String,
+    },
+    CleanInstallTraceItems {
+        trace_id: String,
+        app_name: String,
+        items: Vec<CleanItem>,
+    },
+    RestoreVaultEntry {
+        entry_id: String,
+        original_path: PathBuf,
+    },
+    PruneVaultExpired,
+    RepairMp4WithReference {
+        broken_path: PathBuf,
+        reference_path: PathBuf,
+        output_path: PathBuf,
+    },
 }
 
 fn clean_items_eq(a: &[CleanItem], b: &[CleanItem]) -> bool {
@@ -475,6 +498,51 @@ impl PartialEq for ConfirmAction {
                     options: ob,
                 },
             ) => sa == sb && ia == ib && ma == mb && oa == ob,
+            (
+                Self::DeleteInstallTrace {
+                    id: ia,
+                    app_name: aa,
+                },
+                Self::DeleteInstallTrace {
+                    id: ib,
+                    app_name: ab,
+                },
+            ) => ia == ib && aa == ab,
+            (
+                Self::CleanInstallTraceItems {
+                    trace_id: ta,
+                    app_name: aa,
+                    items: ia,
+                },
+                Self::CleanInstallTraceItems {
+                    trace_id: tb,
+                    app_name: ab,
+                    items: ib,
+                },
+            ) => ta == tb && aa == ab && clean_items_eq(ia, ib),
+            (
+                Self::RestoreVaultEntry {
+                    entry_id: ea,
+                    original_path: pa,
+                },
+                Self::RestoreVaultEntry {
+                    entry_id: eb,
+                    original_path: pb,
+                },
+            ) => ea == eb && pa == pb,
+            (Self::PruneVaultExpired, Self::PruneVaultExpired) => true,
+            (
+                Self::RepairMp4WithReference {
+                    broken_path: broken_a,
+                    reference_path: ref_a,
+                    output_path: out_a,
+                },
+                Self::RepairMp4WithReference {
+                    broken_path: broken_b,
+                    reference_path: ref_b,
+                    output_path: out_b,
+                },
+            ) => broken_a == broken_b && ref_a == ref_b && out_a == out_b,
             _ => false,
         }
     }
@@ -1096,6 +1164,58 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             hint: "",
             action: Action::SelectMonitorSubView(MonitorSubView::Boot),
         },
+        // v0.6.0 actions
+        PaletteCommand {
+            id: "analytics.space",
+            label: tr(lang, "analytics.title"),
+            hint: "",
+            action: Action::RefreshSpaceAnalytics,
+        },
+        PaletteCommand {
+            id: "smart_care.context",
+            label: match lang {
+                Language::En => "Smart Care Context",
+                Language::Vi => "Ngữ cảnh Smart Care",
+            },
+            hint: "",
+            action: Action::EvaluateSmartCareContext,
+        },
+        PaletteCommand {
+            id: "recovery.vault",
+            label: tr(lang, "vault.title"),
+            hint: "",
+            action: Action::OpenRecoveryVault,
+        },
+        PaletteCommand {
+            id: "tools.install_traces",
+            label: tr(lang, "install_trace.title"),
+            hint: "b",
+            action: Action::OpenInstallTraces,
+        },
+        PaletteCommand {
+            id: "tools.install_baseline",
+            label: tr(lang, "install_trace.capture_before"),
+            hint: "b",
+            action: Action::CaptureInstallBaseline,
+        },
+        PaletteCommand {
+            id: "tools.install_diff",
+            label: tr(lang, "install_trace.diff_after"),
+            hint: "D",
+            action: Action::DiffInstallTrace,
+        },
+        PaletteCommand {
+            id: "disk.pkg_lens",
+            label: tr(lang, "pkg_lens.title"),
+            hint: "P",
+            action: Action::InspectPackageDiskOwnership,
+        },
+        PaletteCommand {
+            id: "recovery.mp4_repair",
+            label: tr(lang, "recovery.mp4_repair.title"),
+            hint: "M",
+            action: Action::RecoveryRepairMp4,
+        },
     ]
 }
 
@@ -1183,6 +1303,7 @@ pub enum RecoverySubView {
     DeepScan,
     SessionsImaging,
     Partitions,
+    Vault,
 }
 
 /// Side-effect returned by [`AppState::apply_action`] for the runtime loop to execute.
@@ -1273,6 +1394,20 @@ pub(super) enum BusyOp {
     MachineBundleDiff,
     RecoveryDdrescue,
     RecoveryLostPartitions,
+    InstallBaseline,
+    InstallDiff,
+    InstallTraces,
+    InstallTraceDelete,
+    VaultProtect,
+    VaultList,
+    VaultRestore,
+    VaultPrune,
+    Mp4Repair,
+    SpaceReclaimedAnalytics,
+    SmartCareContext,
+    CleanerMlImport,
+    CommunityRuleInstall,
+    PackageOwnership,
 }
 
 /// Summary of the most recent SSH key permission fix operation.
@@ -1534,6 +1669,24 @@ pub struct AppState {
     pub recovery_source_hex: Option<(PathBuf, u64, Vec<u8>)>,
     pub recovery_table_state: TableState,
     pub recovery_list_state: ListState,
+    pub recovery_vault_list_state: ListState,
+
+    // v0.6.0 state
+    pub install_baseline: Option<InstallSnapshot>,
+    pub last_install_diff: Option<InstallDiffReport>,
+    pub install_traces: Vec<InstallTraceRecord>,
+    pub install_trace_selected: usize,
+    pub vault_entries: Vec<VaultEntryRecord>,
+    pub vault_selected: usize,
+    pub last_vault_protect: Option<VaultProtectOutcome>,
+    pub last_vault_restore: Option<VaultRestoreOutcome>,
+    pub last_vault_prune: Option<VaultPruneSummary>,
+    pub last_mp4_repair: Option<Mp4RepairReport>,
+    pub space_analytics: Option<SpaceReclaimedAnalytics>,
+    pub smart_care_context: Option<SmartCareContextEvaluation>,
+    pub last_cleanerml_import: Option<CleanerMlImportReport>,
+    pub last_community_rule_install: Option<(PathBuf, String, Vec<String>, bool)>,
+    pub package_ownership: Option<PackageOwnershipReport>,
 
     pub(super) busy_ops: HashSet<BusyOp>,
     pub(super) cleaner_scanned: bool,
@@ -1796,6 +1949,22 @@ impl AppState {
             recovery_source_hex: None,
             recovery_table_state: TableState::default(),
             recovery_list_state: ListState::default(),
+            recovery_vault_list_state: ListState::default(),
+            install_baseline: None,
+            last_install_diff: None,
+            install_traces: Vec::new(),
+            install_trace_selected: 0,
+            vault_entries: Vec::new(),
+            vault_selected: 0,
+            last_vault_protect: None,
+            last_vault_restore: None,
+            last_vault_prune: None,
+            last_mp4_repair: None,
+            space_analytics: None,
+            smart_care_context: None,
+            last_cleanerml_import: None,
+            last_community_rule_install: None,
+            package_ownership: None,
             busy_ops: HashSet::new(),
             cleaner_scanned: false,
             dev_scanned: false,
@@ -3339,6 +3508,10 @@ impl AppState {
             clamp_index(self.recovery_session_selected, self.recovery_sessions.len());
         let part_len = self.filtered_lost_partitions().len();
         self.lost_partition_selected = clamp_index(self.lost_partition_selected, part_len);
+        self.install_trace_selected =
+            clamp_index(self.install_trace_selected, self.install_traces.len());
+        let vault_len = self.filtered_vault_entries().len();
+        self.vault_selected = clamp_index(self.vault_selected, vault_len);
     }
 
     pub fn filtered_recovery_trash_items(&self) -> Vec<&TrashItem> {
@@ -3541,6 +3714,20 @@ impl AppState {
             report.safe_reclaimable_bytes = dedup_safe_bytes;
         }
         self.mark_dirty_and_clamp_selections();
+    }
+
+    /// Returns recovery vault entries matching the active `/` search filter.
+    pub fn filtered_vault_entries(&self) -> Vec<&VaultEntryRecord> {
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        self.vault_entries
+            .iter()
+            .filter(|entry| {
+                needle.is_empty()
+                    || entry.id.to_ascii_lowercase().contains(&needle)
+                    || entry.original_path.to_ascii_lowercase().contains(&needle)
+                    || entry.watched_root.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
     }
 }
 

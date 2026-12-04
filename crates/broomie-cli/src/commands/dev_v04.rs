@@ -56,7 +56,10 @@ async fn run_dev_models(
     write_ai_models_human(out, &inventory)
 }
 
-fn write_ai_models_human(out: &mut dyn Write, inv: &AiModelInventory) -> miette::Result<()> {
+pub(crate) fn write_ai_models_human(
+    out: &mut dyn Write,
+    inv: &AiModelInventory,
+) -> miette::Result<()> {
     writeln!(
         out,
         "Local AI/LLM Models ({} model(s), total: {}, orphans: {} [{}], duplicate reclaimable: {})",
@@ -301,7 +304,10 @@ async fn run_dev_git(
     write_git_hygiene_human(out, &report)
 }
 
-fn write_git_hygiene_human(out: &mut dyn Write, report: &GitHygieneReport) -> miette::Result<()> {
+pub(crate) fn write_git_hygiene_human(
+    out: &mut dyn Write,
+    report: &GitHygieneReport,
+) -> miette::Result<()> {
     writeln!(
         out,
         "Git Repository & Worktree Hygiene (repos: {}, bloated .git: {}, worktrees: {}, orphaned worktrees: {})",
@@ -334,14 +340,20 @@ fn write_git_hygiene_human(out: &mut dyn Write, report: &GitHygieneReport) -> mi
             } else {
                 "active"
             };
+            let agent_badge = if wt.is_stale_agent_worktree {
+                " [stale-agent]"
+            } else {
+                ""
+            };
             writeln!(
                 out,
-                "{:<10} {} {} {:>10}  {}",
+                "{:<10} {} {} {:>10}  {}{}",
                 status,
                 pad_display(&wt.worktree_name, 20),
                 pad_display(wt.branch.as_deref().unwrap_or("-"), 18),
                 format_bytes(wt.size_bytes),
-                wt.worktree_path.display()
+                wt.worktree_path.display(),
+                agent_badge
             )
             .into_diagnostic()?;
         }
@@ -398,7 +410,10 @@ async fn run_dev_infra(
     write_dev_infra_human(out, &inventory)
 }
 
-fn write_dev_infra_human(out: &mut dyn Write, inv: &DevInfraInventory) -> miette::Result<()> {
+pub(crate) fn write_dev_infra_human(
+    out: &mut dyn Write,
+    inv: &DevInfraInventory,
+) -> miette::Result<()> {
     writeln!(out, "Developer Infrastructure Inventory").into_diagnostic()?;
 
     // 1. Xcode
@@ -518,6 +533,9 @@ fn write_dev_infra_human(out: &mut dyn Write, inv: &DevInfraInventory) -> miette
         }
     )
     .into_diagnostic()?;
+    for note in &inv.containers.notes {
+        writeln!(out, "  Note: {note}").into_diagnostic()?;
+    }
 
     // 5. VM Virtual Disks & Compaction Guidance
     writeln!(out).into_diagnostic()?;

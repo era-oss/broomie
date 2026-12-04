@@ -28,6 +28,10 @@ pub enum AiModelRuntime {
     LmStudio,
     Mlx,
     ComfyUi,
+    FastEmbed,
+    Chroma,
+    Tabnine,
+    Gpt4All,
 }
 
 impl AiModelRuntime {
@@ -39,6 +43,10 @@ impl AiModelRuntime {
             Self::LmStudio => "LM Studio",
             Self::Mlx => "MLX",
             Self::ComfyUi => "ComfyUI",
+            Self::FastEmbed => "FastEmbed",
+            Self::Chroma => "Chroma",
+            Self::Tabnine => "Tabnine",
+            Self::Gpt4All => "GPT4All",
         }
     }
 }
@@ -86,6 +94,10 @@ pub struct AiModelRoots {
     pub lm_studio_dirs: Vec<PathBuf>,
     pub mlx_dirs: Vec<PathBuf>,
     pub comfyui_dirs: Vec<PathBuf>,
+    pub fastembed_dirs: Vec<PathBuf>,
+    pub chroma_dirs: Vec<PathBuf>,
+    pub tabnine_dirs: Vec<PathBuf>,
+    pub gpt4all_dirs: Vec<PathBuf>,
 }
 
 impl AiModelRoots {
@@ -141,12 +153,67 @@ impl AiModelRoots {
             }
         }
 
+        let mut fastembed_dirs =
+            resolve_env_override_paths("FASTEMBED_CACHE_PATH", "", &paths.home);
+        for tmpl in [
+            "$XDG_CACHE_HOME/fastembed",
+            "~/.cache/fastembed",
+            "~/Library/Caches/fastembed",
+            "%LOCALAPPDATA%/fastembed",
+        ] {
+            if let Some(p) = paths.expand_template(tmpl) {
+                fastembed_dirs.push(p);
+            }
+        }
+
+        let mut chroma_dirs = Vec::new();
+        for tmpl in [
+            "$XDG_CACHE_HOME/chroma/onnx_models",
+            "~/.cache/chroma/onnx_models",
+            "~/Library/Caches/chroma/onnx_models",
+            "%LOCALAPPDATA%/chroma/onnx_models",
+        ] {
+            if let Some(p) = paths.expand_template(tmpl) {
+                chroma_dirs.push(p);
+            }
+        }
+
+        let mut tabnine_dirs = Vec::new();
+        for tmpl in [
+            "~/.tabnine",
+            "$XDG_DATA_HOME/TabNine",
+            "~/.local/share/TabNine",
+            "~/Library/Application Support/TabNine",
+            "%APPDATA%/TabNine",
+        ] {
+            if let Some(p) = paths.expand_template(tmpl) {
+                tabnine_dirs.push(p);
+            }
+        }
+
+        let mut gpt4all_dirs = Vec::new();
+        for tmpl in [
+            "~/.local/share/nomic.ai/GPT4All",
+            "~/Library/Application Support/nomic.ai/GPT4All",
+            "%LOCALAPPDATA%/nomic.ai/GPT4All",
+            "$XDG_CACHE_HOME/gpt4all",
+            "~/.cache/gpt4all",
+        ] {
+            if let Some(p) = paths.expand_template(tmpl) {
+                gpt4all_dirs.push(p);
+            }
+        }
+
         Self {
             ollama_models_dirs: dedup_existing_dirs(ollama_models_dirs),
             huggingface_hub_dirs: dedup_existing_dirs(huggingface_hub_dirs),
             lm_studio_dirs: dedup_existing_dirs(lm_studio_dirs),
             mlx_dirs: dedup_existing_dirs(mlx_dirs),
             comfyui_dirs: dedup_existing_dirs(comfyui_dirs),
+            fastembed_dirs: dedup_existing_dirs(fastembed_dirs),
+            chroma_dirs: dedup_existing_dirs(chroma_dirs),
+            tabnine_dirs: dedup_existing_dirs(tabnine_dirs),
+            gpt4all_dirs: dedup_existing_dirs(gpt4all_dirs),
         }
     }
 }
@@ -257,6 +324,20 @@ pub fn scan_ai_models_with_roots(
             &mut models,
             &mut dedup_candidates,
         );
+    }
+
+    for (dirs, runtime) in [
+        (&roots.fastembed_dirs, AiModelRuntime::FastEmbed),
+        (&roots.chroma_dirs, AiModelRuntime::Chroma),
+        (&roots.tabnine_dirs, AiModelRuntime::Tabnine),
+        (&roots.gpt4all_dirs, AiModelRuntime::Gpt4All),
+    ] {
+        for dir in dirs {
+            if cancel.is_cancelled() {
+                return AiModelInventory::default();
+            }
+            scan_weight_tree(dir, runtime, cancel, &mut models, &mut dedup_candidates);
+        }
     }
 
     if cancel.is_cancelled() {
@@ -884,6 +965,10 @@ fn scan_weight_tree(
         AiModelRuntime::ComfyUi => "ai.comfyui",
         AiModelRuntime::Ollama => "ai.ollama",
         AiModelRuntime::HuggingFace => "ai.huggingface",
+        AiModelRuntime::FastEmbed => "ai.fastembed",
+        AiModelRuntime::Chroma => "ai.chroma",
+        AiModelRuntime::Tabnine => "ai.tabnine",
+        AiModelRuntime::Gpt4All => "ai.gpt4all",
     };
 
     for path in weight_files {
@@ -1092,6 +1177,7 @@ pub fn is_weight_filename(filename: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
     lower.ends_with(".gguf")
         || lower.ends_with(".safetensors")
+        || lower.ends_with(".onnx")
         || lower.ends_with(".bin")
         || lower.ends_with(".ckpt")
 }

@@ -5,10 +5,11 @@ use std::sync::Arc;
 use broomie_core::recovery::{
     AuditUndoSession, BadSectorHeatmap, DdrescueOptions, DdrescuePhase, DdrescueSummary,
     DiskImageSummary, DriveEntry, DriveInspection, EncryptionStatus, LostPartitionCandidate,
-    LostPartitionReport, LostPartitionStatus, MediaCategory, PartitionConfidence,
+    LostPartitionReport, LostPartitionStatus, MediaCategory, Mp4RepairReport, PartitionConfidence,
     PartitionDiscoverySource, PartitionScheme, Recoverability, RecoveryCandidate,
     RecoveryExportSummary, RecoveryScanConfig, RecoveryScanSummary, RecoverySourceKind,
     ScanCategories, SnapshotEntry, SnapshotInfo, SnapshotProvider, TrashItem, VirtualTreeNode,
+    supported_carving_format_count,
 };
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent, RecoverySessionSummary};
 use miette::{IntoDiagnostic, miette};
@@ -16,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{
     RecoverArgs, RecoverDrivesArgs, RecoverExportArgs, RecoverImageArgs, RecoverPartitionsArgs,
-    RecoverScanArgs, RecoverSessionsSubcommand, RecoverSnapshotsSubcommand, RecoverSubcommand,
-    RecoverTrashArgs, RecoverUndoArgs,
+    RecoverRepairMp4Args, RecoverScanArgs, RecoverSessionsSubcommand, RecoverSnapshotsSubcommand,
+    RecoverSubcommand, RecoverTrashArgs, RecoverUndoArgs,
 };
 use crate::commands::daemon::submit_detached_job;
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
@@ -368,6 +369,7 @@ pub async fn run_recover(
                 json,
             } => run_sessions_delete(session_id, dry_run, yes, json, backend, confirm, out).await,
         },
+        RecoverSubcommand::RepairMp4(a) => run_repair_mp4(a, backend, confirm, out).await,
     }
 }
 
@@ -813,11 +815,12 @@ fn write_scan_summary_human(
 ) -> miette::Result<()> {
     writeln!(
         out,
-        "Recovery Scan Session: {} (FS: {}, Scanned: {} / {})",
+        "Recovery Scan Session: {} (FS: {}, Scanned: {} / {}, Carver Catalog: {} supported carving formats)",
         payload.session_id,
         payload.summary.filesystem,
         format_bytes(payload.summary.bytes_scanned),
         format_bytes(payload.summary.total_bytes),
+        supported_carving_format_count(),
     )
     .into_diagnostic()?;
     for w in &payload.summary.warnings {
@@ -1537,6 +1540,92 @@ async fn run_sessions_delete(
         writeln!(out, "Deleted recovery session '{}'.", payload.session_id).into_diagnostic()?;
     } else {
         writeln!(out, "Recovery session '{}' not found.", payload.session_id).into_diagnostic()?;
+    }
+    Ok(())
+}
+
+async fn run_repair_mp4(
+    args: RecoverRepairMp4Args,
+    backend: &Arc<dyn CoreBackend>,
+    confirm: &ConfirmPolicy,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let broken_path = resolve_cwd_path(args.broken)?;
+    let reference_path = resolve_cwd_path(args.reference)?;
+    let output_path = resolve_cwd_path(args.out)?;
+
+    if !args.dry_run && !args.yes {
+        let prompt = format!(
+            "Repair broken MP4 `{}` using reference `{}` into `{}`?",
+            broken_path.display(),
+            reference_path.display(),
+            output_path.display()
+        );
+        if !confirm.confirm_action(&prompt, "MP4 repair")? {
+            return Err(miette!("MP4 repair aborted by user"));
+        }
+    }
+
+    let events = run_command(
+        backend,
+        CoreCommand::RepairMp4WithReference {
+            broken_path,
+            reference_path,
+            output_path,
+            dry_run: args.dry_run,
+        },
+    )
+    .await?;
+
+    let report: Mp4RepairReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::Mp4RepairCompleted(r) => Some(*r),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit Mp4RepairCompleted event"))?;
+
+    if args.json {
+        return write_json(out, &report);
+    }
+
+    write_mp4_repair_human(out, &report)
+}
+
+fn write_mp4_repair_human(out: &mut dyn Write, report: &Mp4RepairReport) -> miette::Result<()> {
+    let mode_tag = if report.dry_run { " [DRY-RUN]" } else { "" };
+    writeln!(
+        out,
+        "MP4 Repair{mode_tag}: {} -> {}",
+        report.broken_path.display(),
+        report.output_path.display()
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "  Reference: {} ({} track(s))",
+        report.reference_path.display(),
+        report.reference_tracks
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "  Samples:   video={} | audio={} | est. duration={:.2}s",
+        report.reconstructed_video_samples,
+        report.reconstructed_audio_samples,
+        report.estimated_duration_secs
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "  Payload:   mdat offset={} size={} | written={}",
+        report.mdat_offset,
+        format_bytes(report.mdat_size),
+        format_bytes(report.bytes_written)
+    )
+    .into_diagnostic()?;
+    for note in &report.notes {
+        writeln!(out, "  Note: {note}").into_diagnostic()?;
     }
     Ok(())
 }

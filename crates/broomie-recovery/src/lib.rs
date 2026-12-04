@@ -17,11 +17,13 @@ pub mod drives;
 pub mod fs_meta;
 pub mod io_engine;
 pub mod model;
+pub mod mp4_repair;
 pub mod partitions;
 pub mod preview;
 pub mod safety;
 pub mod snapshots;
 pub mod trash_undo;
+pub mod vault;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -29,7 +31,10 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-pub use carver::export_candidates;
+pub use carver::{
+    export_candidates, extract_metadata_filename, supported_carving_format_count,
+    supported_carving_formats,
+};
 pub use drives::{
     check_destination, enforce_smart_recovery_gate, evaluate_smartctl_json_status, inspect_source,
     list_drives, open_source_readonly, probe_source_smart_status, read_sector_hex,
@@ -40,6 +45,10 @@ pub use io_engine::{
     create_disk_image, format_gnu_mapfile, parse_gnu_mapfile,
 };
 pub use model::*;
+pub use mp4_repair::{
+    Mp4AtomInfo, Mp4RepairReport, Mp4TrackTemplate, extract_reference_moov_templates,
+    parse_isobmff_atoms, repair_mp4_bytes, repair_mp4_file, scan_mdat_nalu_samples,
+};
 pub use partitions::{search_lost_partitions, search_lost_partitions_from_reader};
 pub use preview::preview_candidate;
 pub use safety::{
@@ -53,6 +62,10 @@ pub use trash_undo::{
     DsStorePutBack, correlate_audit_undo_sessions, list_linux_trash_in_dir,
     list_macos_trash_in_dir, list_trash_items, list_windows_trash_in_dir, parse_ds_store,
     parse_trashinfo, parse_windows_recycle_i, restore_trash_items,
+};
+pub use vault::{
+    VaultConfig, VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome, VaultSnapshotItem,
+    try_cow_clone_file, vault_protect_file, vault_prune_entries, vault_restore_entry,
 };
 
 use drives::detect_encryption_from_header;

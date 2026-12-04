@@ -6,13 +6,15 @@ use std::collections::HashMap;
 
 use broomie_core::AutoStartMode;
 use broomie_core::cleaners::CleanerCategory;
-use broomie_core::monitor::HealthGrade;
+use broomie_core::monitor::{HealthGrade, SmartCareDeferReason};
 use broomie_i18n::tr;
 use rune::{Cx, El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress, SegmentedControl, glyphs};
 
 use crate::components::charts::{health_radial_gauge, sparkline_chart};
-use crate::components::inspector::{kv_row, metric_tile, section_card, status_pill};
+use crate::components::inspector::{
+    empty_state, kv_row, metric_tile, neutral_badge, section_card, status_pill,
+};
 use crate::state::{
     GuiAction, GuiSection, GuiState, format_autostart_backend, format_autostart_mode, format_bytes,
     format_cleaner_category, format_deletion_mode, format_os, format_privilege_level, format_rate,
@@ -366,6 +368,215 @@ pub fn render<S: GuiHost>(
         smart_body,
     );
 
+    // 3b. Context-Aware Smart Care Deferral & Low-Disk Alert Banners (F21)
+    let mut context_banners = Vec::new();
+    if let Some(ctx) = &state.smart_care_context {
+        if !ctx.low_disk_alerts.is_empty() {
+            let mut alert_box = col()
+                .key("dashboard-low-disk-alert-banner")
+                .role("alert")
+                .label(tr(lang, "smart_care.low_disk_alert"))
+                .w_full()
+                .padding(10.0)
+                .gap(4.0)
+                .radius(k.radius.sm)
+                .fill(k.c.danger.bg)
+                .border(1.0, k.c.danger.border)
+                .child(
+                    text(tr(lang, "smart_care.low_disk_alert"))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.danger.fg),
+                );
+            for alert in &ctx.low_disk_alerts {
+                alert_box = alert_box.child(
+                    text(format!(
+                        "{}: {:.1}% free ({} available / {} total, threshold <= {}%)",
+                        alert.mount_point,
+                        alert.free_percent,
+                        format_bytes(alert.available_bytes),
+                        format_bytes(alert.total_bytes),
+                        alert.threshold_percent,
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .wrap(),
+                );
+            }
+            context_banners.push(alert_box);
+        }
+        if !ctx.should_run && !ctx.defer_reasons.is_empty() {
+            let mut defer_box = col()
+                .key("dashboard-smart-care-deferred-banner")
+                .role("status")
+                .label(tr(lang, "smart_care.context_deferred"))
+                .w_full()
+                .padding(10.0)
+                .gap(4.0)
+                .radius(k.radius.sm)
+                .fill(k.c.warning.bg)
+                .border(1.0, k.c.warning.border)
+                .child(
+                    text(tr(lang, "smart_care.context_deferred"))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.warning.fg),
+                );
+            for reason in &ctx.defer_reasons {
+                let reason_text = match reason {
+                    SmartCareDeferReason::OnBattery { percent } => match percent {
+                        Some(p) => format!("{} ({p:.0}%)", tr(lang, "smart_care.defer_battery")),
+                        None => tr(lang, "smart_care.defer_battery").to_string(),
+                    },
+                    SmartCareDeferReason::QuietHours {
+                        current_hour,
+                        start_hour,
+                        end_hour,
+                    } => format!(
+                        "{} ({current_hour:02}:00 in {start_hour:02}:00–{end_hour:02}:00)",
+                        tr(lang, "smart_care.defer_quiet_hours")
+                    ),
+                    SmartCareDeferReason::ActiveCodingAgents { count, harnesses } => format!(
+                        "{} ({count}: {})",
+                        tr(lang, "smart_care.defer_active_agents"),
+                        harnesses.join(", ")
+                    ),
+                };
+                defer_box = defer_box.child(
+                    text(reason_text)
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .wrap(),
+                );
+            }
+            context_banners.push(defer_box);
+        }
+    }
+
+    // 3c. Space-Reclaimed Analytics Card (F21)
+    let active_analytics_days = state
+        .space_reclaimed_analytics
+        .as_ref()
+        .map_or(30, |a| a.days);
+    let mut analytics_actions = Vec::new();
+    for &days in &[7i64, 30, 90] {
+        analytics_actions.push(
+            Button::new(format!("{days}d"))
+                .variant(if active_analytics_days == days {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RefreshSpaceReclaimedAnalytics { days });
+                })
+                .build(k)
+                .key(format!("dashboard-analytics-{days}d-btn")),
+        );
+    }
+
+    let mut analytics_body = col().w_full().gap(8.0);
+    if let Some(analytics) = &state.space_reclaimed_analytics {
+        if analytics.total_bytes == 0 && analytics.daily.is_empty() {
+            analytics_body = analytics_body.child(empty_state(
+                theme,
+                "dashboard-analytics-empty",
+                tr(lang, "analytics.title"),
+                tr(lang, "analytics.empty"),
+            ));
+        } else {
+            analytics_body = analytics_body.child(kv_row(
+                theme,
+                tr(lang, "analytics.total_reclaimed"),
+                format!(
+                    "{} ({} item(s) over {}d)",
+                    format_bytes(analytics.total_bytes),
+                    analytics.total_items,
+                    analytics.days
+                ),
+                true,
+            ));
+
+            if !analytics.daily.is_empty() {
+                let max_daily = analytics
+                    .daily
+                    .iter()
+                    .map(|d| d.bytes)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                let mut daily_col = col()
+                    .key("dashboard-analytics-daily-chart")
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        text(tr(lang, "analytics.daily_trend"))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_muted),
+                    );
+                for (idx, bucket) in analytics.daily.iter().rev().take(10).rev().enumerate() {
+                    let ratio = (bucket.bytes as f32 / max_daily as f32).clamp(0.0, 1.0);
+                    daily_col = daily_col.child(
+                        row()
+                            .key(format!("dashboard-analytics-day-{idx}"))
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                text(&bucket.date)
+                                    .font(k.ty.mono)
+                                    .color(k.c.text_muted)
+                                    .w(88.0),
+                            )
+                            .child(el().grow(1.0).child(Progress::new(Some(ratio)).build(k)))
+                            .child(
+                                text(format!(
+                                    "{} ({})",
+                                    format_bytes(bucket.bytes),
+                                    bucket.item_count
+                                ))
+                                .font(k.ty.mono)
+                                .color(k.c.text_accent),
+                            ),
+                    );
+                }
+                analytics_body = analytics_body.child(daily_col);
+            }
+
+            if !analytics.by_cleaner.is_empty() {
+                let mut cat_row = row().w_full().gap(6.0).flex_wrap().center_y().child(
+                    text(format!("{}:", tr(lang, "analytics.by_category")))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                );
+                for bucket in analytics.by_cleaner.iter().take(6) {
+                    cat_row = cat_row.child(neutral_badge(
+                        theme,
+                        format!("{}: {}", bucket.cleaner_id, format_bytes(bucket.bytes)),
+                    ));
+                }
+                analytics_body = analytics_body.child(cat_row);
+            }
+        }
+    } else {
+        analytics_body = analytics_body.child(empty_state(
+            theme,
+            "dashboard-analytics-empty",
+            tr(lang, "analytics.title"),
+            tr(lang, "analytics.empty"),
+        ));
+    }
+
+    let analytics_card = section_card(
+        theme,
+        "dashboard-analytics-card",
+        tr(lang, "analytics.title"),
+        Some(tr(lang, "analytics.daily_trend").to_string()),
+        Some(k.c.text_accent),
+        None,
+        analytics_actions,
+        analytics_body,
+    );
+
     // 4. Mini Live CPU Sparkline + Category Reclaimable Breakdown
     let cpu_spark_card = section_card(
         theme,
@@ -689,11 +900,11 @@ pub fn render<S: GuiHost>(
             )),
     );
 
-    col()
-        .key("view-dashboard")
-        .w_full()
-        .gap(14.0)
-        .child(metrics_row)
+    let mut root = col().key("view-dashboard").w_full().gap(14.0);
+    for banner in context_banners {
+        root = root.child(banner);
+    }
+    root.child(metrics_row)
         .child(
             row()
                 .w_full()
@@ -710,6 +921,7 @@ pub fn render<S: GuiHost>(
                         .child(autostart_card),
                 ),
         )
+        .child(analytics_card)
         .child(
             row()
                 .w_full()

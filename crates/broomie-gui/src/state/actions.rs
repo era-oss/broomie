@@ -386,6 +386,71 @@ pub enum GuiAction {
     RequestDeleteRecoverySession(String),
     StepRecoveryHexSector(i64),
     SetRecoveryHexOffset(u64),
+
+    // v0.6.0: F12 Install Trace
+    SetInstallTraceAppName(String),
+    CaptureInstallBaseline {
+        label: String,
+    },
+    DiffInstallTrace {
+        app_name: String,
+    },
+    RefreshInstallTraces,
+    RequestDeleteInstallTrace(String),
+    CleanInstallTrace(String),
+
+    // v0.6.0: F18 Opt-In CoW Recovery Vault
+    RefreshVaultEntries,
+    SetVaultProtectPath(PathBuf),
+    RequestProtectFileInVault {
+        path: PathBuf,
+        watched_root: Option<PathBuf>,
+    },
+    RequestRestoreVaultEntry {
+        entry_id: String,
+        dest_override: Option<PathBuf>,
+    },
+    RequestPruneVaultExpired,
+    ToggleVaultEnabled,
+    SetVaultMaxQuotaMb(u64),
+    SetVaultRetentionDays(u32),
+
+    // v0.6.0: F19 Reference-Guided MP4/MOV Repair
+    SetMp4BrokenPath(PathBuf),
+    SetMp4ReferencePath(PathBuf),
+    SetMp4OutputPath(PathBuf),
+    RunMp4Repair {
+        dry_run: bool,
+    },
+
+    // v0.6.0: F21 Analytics & Context-Aware Smart Care
+    RefreshSpaceReclaimedAnalytics {
+        days: i64,
+    },
+    EvaluateSmartCareContext,
+    ToggleSmartCareScheduleEnabled,
+    ToggleSmartCareDeferBattery,
+    ToggleSmartCareDeferActiveAgents,
+    SetSmartCareQuietHours {
+        start: Option<u8>,
+        end: Option<u8>,
+    },
+    SetSmartCareLowDiskThreshold(u8),
+
+    // v0.6.0: F22b CleanerML / Community Rules & Package Disk Ownership Lens
+    SetCleanerMlXml(String),
+    ImportCleanerMlXml {
+        source_label: String,
+        xml: String,
+    },
+    SetCommunityRuleFilename(String),
+    SetCommunityRuleToml(String),
+    InstallCommunityRulePack {
+        filename: String,
+        raw_toml: String,
+        dry_run: bool,
+    },
+    InspectPackageDiskOwnership,
 }
 
 /// Target slot for a native folder-picker dialog.
@@ -407,6 +472,10 @@ pub enum FilePickTarget {
     RecoveryDiskImageResumeMap,
     MetadataInspect,
     MachineBundleBaseline,
+    VaultProtectFile,
+    Mp4BrokenFile,
+    Mp4ReferenceFile,
+    CleanerMlXmlFile,
 }
 
 /// Risk level filter alias for clean type exports.

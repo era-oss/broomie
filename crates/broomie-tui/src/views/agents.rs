@@ -106,6 +106,50 @@ fn render_tree_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         inner
     };
 
+    let storm_alerts = state
+        .agents
+        .as_ref()
+        .map(|s| s.duplicate_mcp_alerts.as_slice())
+        .unwrap_or(&[]);
+    let body_area = if !storm_alerts.is_empty() && body_area.height >= 3 {
+        let first = &storm_alerts[0];
+        let storm_txt = if storm_alerts.len() > 1 {
+            format!(
+                " {} {} ({}): {} x{} ({}) +{} ",
+                g.warn,
+                tr(state.language, "agents.duplicate_mcp_storm"),
+                storm_alerts.len(),
+                first.server_signature,
+                first.pids.len(),
+                format_compact_bytes(first.total_rss_bytes),
+                storm_alerts.len() - 1
+            )
+        } else {
+            format!(
+                " {} {}: {} x{} ({}) ",
+                g.warn,
+                tr(state.language, "agents.duplicate_mcp_storm"),
+                first.server_signature,
+                first.pids.len(),
+                format_compact_bytes(first.total_rss_bytes),
+            )
+        };
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(body_area);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                storm_txt,
+                palette.pill_warning_style(),
+            ))),
+            chunks[0],
+        );
+        chunks[1]
+    } else {
+        body_area
+    };
+
     let needle = state.search_input.value().trim().to_ascii_lowercase();
     let lang = state.language;
     let tree_items = state
@@ -322,6 +366,38 @@ fn render_inspector_pane(
                 )),
             ]),
         ]);
+
+        if let Some(snap) = &state.agents
+            && !snap.duplicate_mcp_alerts.is_empty()
+        {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " {} {} ({}) ",
+                    g.warn,
+                    tr(state.language, "agents.duplicate_mcp_storm"),
+                    snap.duplicate_mcp_alerts.len()
+                ),
+                palette.pill_warning_style(),
+            )));
+            for alert in &snap.duplicate_mcp_alerts {
+                lines.push(Line::from(vec![
+                    Span::styled("  • ", Style::default().fg(palette.warning)),
+                    Span::styled(
+                        format!("{} x{} ", alert.server_signature, alert.pids.len()),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            "({}, {})",
+                            format_bytes(alert.total_rss_bytes),
+                            alert.harnesses.join(", ")
+                        ),
+                        palette.muted_style(),
+                    ),
+                ]));
+            }
+        }
 
         if let Some(report) = &state.last_reap_report {
             lines.push(Line::from(""));

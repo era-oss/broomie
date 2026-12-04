@@ -154,8 +154,8 @@ fn binary_mcp_stdio_initialize_list_and_call() {
         .as_array()
         .expect("tools array");
     assert!(
-        tools.len() >= 22,
-        "expected at least 22 MCP tools, got {}: {tools:?}",
+        tools.len() >= 29,
+        "expected at least 29 MCP tools, got {}: {tools:?}",
         tools.len()
     );
     assert!(
@@ -882,6 +882,447 @@ fn binary_v0_3_0_commands_end_to_end() {
         let _: Value = serde_json::from_slice(&out.stdout)
             .unwrap_or_else(|e| panic!("invalid JSON for {args:?}: {e}"));
     }
+}
+
+fn mp4_box(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let total = (8 + body.len()) as u32;
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(&total.to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(body);
+    out
+}
+
+fn mp4_full_box(fourcc: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+    let mut full_body = Vec::with_capacity(4 + body.len());
+    let vf = ((version as u32) << 24) | (flags & 0x00FF_FFFF);
+    full_body.extend_from_slice(&vf.to_be_bytes());
+    full_body.extend_from_slice(body);
+    mp4_box(fourcc, &full_body)
+}
+
+fn build_synthetic_mp4_pair() -> (Vec<u8>, Vec<u8>) {
+    let nalus: Vec<Vec<u8>> = vec![
+        vec![0x67, 0x42, 0x00, 0x1E, 0xAA, 0xBB],
+        vec![0x68, 0xCE, 0x3C, 0x80],
+        vec![0x65, 0x88, 0x84, 0x21, 0x11, 0x22, 0x33, 0x44],
+        vec![0x41, 0x9A, 0x01, 0x02, 0x03],
+    ];
+    let mut ftyp_body = Vec::new();
+    ftyp_body.extend_from_slice(b"isom");
+    ftyp_body.extend_from_slice(&512u32.to_be_bytes());
+    ftyp_body.extend_from_slice(b"isom");
+    ftyp_body.extend_from_slice(b"avc1");
+    let ftyp = mp4_box(b"ftyp", &ftyp_body);
+
+    let mut mdat_body = Vec::new();
+    let mut offsets = Vec::new();
+    let mut sizes = Vec::new();
+    let mdat_data_start = ftyp.len() + 8;
+    for nalu in &nalus {
+        offsets.push((mdat_data_start + mdat_body.len()) as u32);
+        sizes.push((4 + nalu.len()) as u32);
+        mdat_body.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
+        mdat_body.extend_from_slice(nalu);
+    }
+    let mdat = mp4_box(b"mdat", &mdat_body);
+
+    let mut broken = Vec::with_capacity(ftyp.len() + mdat.len());
+    broken.extend_from_slice(&ftyp);
+    broken.extend_from_slice(&mdat);
+
+    let mut avc1_body = vec![0u8; 78];
+    avc1_body[6..8].copy_from_slice(&1u16.to_be_bytes());
+    avc1_body[24..26].copy_from_slice(&1280u16.to_be_bytes());
+    avc1_body[26..28].copy_from_slice(&720u16.to_be_bytes());
+    let avc1 = mp4_box(b"avc1", &avc1_body);
+    let mut stsd_body = Vec::new();
+    stsd_body.extend_from_slice(&1u32.to_be_bytes());
+    stsd_body.extend_from_slice(&avc1);
+    let stsd = mp4_full_box(b"stsd", 0, 0, &stsd_body);
+
+    let mut stts_body = Vec::new();
+    stts_body.extend_from_slice(&1u32.to_be_bytes());
+    stts_body.extend_from_slice(&(nalus.len() as u32).to_be_bytes());
+    stts_body.extend_from_slice(&3000u32.to_be_bytes());
+    let stts = mp4_full_box(b"stts", 0, 0, &stts_body);
+
+    let mut stsc_body = Vec::new();
+    stsc_body.extend_from_slice(&1u32.to_be_bytes());
+    stsc_body.extend_from_slice(&1u32.to_be_bytes());
+    stsc_body.extend_from_slice(&1u32.to_be_bytes());
+    stsc_body.extend_from_slice(&1u32.to_be_bytes());
+    let stsc = mp4_full_box(b"stsc", 0, 0, &stsc_body);
+
+    let mut stsz_body = Vec::new();
+    stsz_body.extend_from_slice(&0u32.to_be_bytes());
+    stsz_body.extend_from_slice(&(sizes.len() as u32).to_be_bytes());
+    for sz in sizes {
+        stsz_body.extend_from_slice(&sz.to_be_bytes());
+    }
+    let stsz = mp4_full_box(b"stsz", 0, 0, &stsz_body);
+
+    let mut stco_body = Vec::new();
+    stco_body.extend_from_slice(&(offsets.len() as u32).to_be_bytes());
+    for off in offsets {
+        stco_body.extend_from_slice(&off.to_be_bytes());
+    }
+    let stco = mp4_full_box(b"stco", 0, 0, &stco_body);
+
+    let mut stbl_body = Vec::new();
+    stbl_body.extend_from_slice(&stsd);
+    stbl_body.extend_from_slice(&stts);
+    stbl_body.extend_from_slice(&stsc);
+    stbl_body.extend_from_slice(&stsz);
+    stbl_body.extend_from_slice(&stco);
+    let stbl = mp4_box(b"stbl", &stbl_body);
+    let minf = mp4_box(b"minf", &stbl);
+
+    let mut mdhd_body = vec![0u8; 20];
+    mdhd_body[8..12].copy_from_slice(&90_000u32.to_be_bytes());
+    mdhd_body[12..16].copy_from_slice(&((nalus.len() as u32) * 3000).to_be_bytes());
+    let mdhd = mp4_full_box(b"mdhd", 0, 0, &mdhd_body);
+
+    let mut hdlr_body = vec![0u8; 24];
+    hdlr_body[4..8].copy_from_slice(b"vide");
+    let hdlr = mp4_full_box(b"hdlr", 0, 0, &hdlr_body);
+
+    let mut mdia_body = Vec::new();
+    mdia_body.extend_from_slice(&mdhd);
+    mdia_body.extend_from_slice(&hdlr);
+    mdia_body.extend_from_slice(&minf);
+    let mdia = mp4_box(b"mdia", &mdia_body);
+
+    let mut tkhd_body = vec![0u8; 80];
+    tkhd_body[8..12].copy_from_slice(&1u32.to_be_bytes());
+    let tkhd = mp4_full_box(b"tkhd", 0, 7, &tkhd_body);
+
+    let mut trak_body = Vec::new();
+    trak_body.extend_from_slice(&tkhd);
+    trak_body.extend_from_slice(&mdia);
+    let trak = mp4_box(b"trak", &trak_body);
+
+    let mut mvhd_body = vec![0u8; 96];
+    mvhd_body[8..12].copy_from_slice(&1000u32.to_be_bytes());
+    let mvhd = mp4_full_box(b"mvhd", 0, 0, &mvhd_body);
+
+    let mut moov_body = Vec::new();
+    moov_body.extend_from_slice(&mvhd);
+    moov_body.extend_from_slice(&trak);
+    let moov = mp4_box(b"moov", &moov_body);
+
+    let mut reference = broken.clone();
+    reference.extend_from_slice(&moov);
+    (reference, broken)
+}
+
+#[test]
+fn binary_v0_6_0_analytics_care_vault_trace_mp4_rules_and_packages() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let work = home.path().join("workspace");
+    std::fs::create_dir_all(&work).expect("create work dir");
+
+    // 1. analytics --days 30 --json
+    let ana_out = broomie_cmd(home.path())
+        .args(["analytics", "--days", "30", "--json"])
+        .output()
+        .expect("run analytics");
+    assert!(
+        ana_out.status.success(),
+        "analytics failed: {}",
+        String::from_utf8_lossy(&ana_out.stderr)
+    );
+    let ana_val: Value = serde_json::from_slice(&ana_out.stdout).expect("valid analytics json");
+    assert_eq!(ana_val["days"], 30);
+    assert!(ana_val["daily"].is_array());
+    assert!(ana_val["by_cleaner"].is_array());
+
+    // 2. care --check-context --json
+    let ctx_out = broomie_cmd(home.path())
+        .args(["care", "--check-context", "--json"])
+        .output()
+        .expect("run care --check-context");
+    assert!(
+        ctx_out.status.success(),
+        "care --check-context failed: {}",
+        String::from_utf8_lossy(&ctx_out.stderr)
+    );
+    let ctx_val: Value = serde_json::from_slice(&ctx_out.stdout).expect("valid context json");
+    assert!(ctx_val["should_run"].is_boolean());
+    assert!(ctx_val["defer_reasons"].is_array());
+    assert!(ctx_val["low_disk_alerts"].is_array());
+
+    // 3. vault protect -> list -> restore (non-interactive refusal + --dry-run + -y) -> prune
+    let watched = work.join("watched");
+    std::fs::create_dir_all(&watched).expect("create watched dir");
+    let doc = watched.join("notes.txt");
+    std::fs::write(&doc, b"vault payload v0.6.0").expect("write doc");
+
+    let test_paths = broomie_core::platform::StandardPaths::for_home(home.path().to_path_buf());
+    let mut cfg = broomie_core::BroomieConfig::default();
+    cfg.vault_config.enabled = true;
+    cfg.vault_config.watched_dirs = vec![watched.clone()];
+    cfg.vault_config.vault_root = test_paths.data_dir.join("vault");
+    cfg.save(&test_paths)
+        .expect("save config with vault enabled");
+
+    let prot_out = broomie_cmd(home.path())
+        .args([
+            "vault",
+            "protect",
+            &doc.to_string_lossy(),
+            "--watched-root",
+            &watched.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .expect("run vault protect");
+    assert!(
+        prot_out.status.success(),
+        "vault protect failed: {}",
+        String::from_utf8_lossy(&prot_out.stderr)
+    );
+    let prot_val: Value = serde_json::from_slice(&prot_out.stdout).expect("valid protect json");
+    let vault_id = prot_val["entry"]["id"]
+        .as_str()
+        .expect("vault entry id")
+        .to_string();
+
+    let vlist_out = broomie_cmd(home.path())
+        .args(["vault", "list", "--json"])
+        .output()
+        .expect("run vault list");
+    assert!(vlist_out.status.success());
+    let vlist_val: Value = serde_json::from_slice(&vlist_out.stdout).expect("valid list json");
+    assert!(
+        vlist_val
+            .as_array()
+            .expect("array")
+            .iter()
+            .any(|e| e["id"].as_str() == Some(vault_id.as_str()))
+    );
+
+    let vrest_no_y = broomie_cmd(home.path())
+        .args(["vault", "restore", &vault_id])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run vault restore without -y");
+    assert!(!vrest_no_y.status.success());
+
+    let restored_dest = work.join("restored_notes.txt");
+    let vrest_yes = broomie_cmd(home.path())
+        .args([
+            "vault",
+            "restore",
+            &vault_id,
+            "--dest",
+            &restored_dest.to_string_lossy(),
+            "-y",
+            "--json",
+        ])
+        .output()
+        .expect("run vault restore -y");
+    assert!(
+        vrest_yes.status.success(),
+        "vault restore -y failed: {}",
+        String::from_utf8_lossy(&vrest_yes.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&restored_dest).expect("read restored"),
+        b"vault payload v0.6.0"
+    );
+
+    let vprune_yes = broomie_cmd(home.path())
+        .args(["vault", "prune", "-y", "--json"])
+        .output()
+        .expect("run vault prune -y");
+    assert!(vprune_yes.status.success());
+
+    // 4. uninstall trace start -> install file -> diff -> list -> delete
+    let app_root = work.join("app_root");
+    std::fs::create_dir_all(&app_root).expect("create app root");
+    let baseline_json = work.join("trace_baseline.json");
+
+    let tr_start = broomie_cmd(home.path())
+        .args([
+            "uninstall",
+            "trace",
+            "start",
+            "pre-demo",
+            "--root",
+            &app_root.to_string_lossy(),
+            "--out",
+            &baseline_json.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .expect("run trace start");
+    assert!(
+        tr_start.status.success(),
+        "trace start failed: {}",
+        String::from_utf8_lossy(&tr_start.stderr)
+    );
+
+    let dropped_dir = app_root.join("DemoApp");
+    std::fs::create_dir_all(&dropped_dir).expect("create dropped dir");
+    std::fs::write(dropped_dir.join("payload.dat"), vec![1u8; 2048]).expect("write payload");
+
+    let tr_diff = broomie_cmd(home.path())
+        .args([
+            "uninstall",
+            "trace",
+            "diff",
+            "DemoApp",
+            "--baseline",
+            &baseline_json.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .expect("run trace diff");
+    assert!(
+        tr_diff.status.success(),
+        "trace diff failed: {}",
+        String::from_utf8_lossy(&tr_diff.stderr)
+    );
+    let diff_val: Value = serde_json::from_slice(&tr_diff.stdout).expect("valid diff json");
+    let trace_id = diff_val["trace_id"].as_str().expect("trace_id").to_string();
+    assert_eq!(diff_val["total_added_bytes"], 2048);
+
+    let tr_list = broomie_cmd(home.path())
+        .args(["uninstall", "trace", "list", "--json"])
+        .output()
+        .expect("run trace list");
+    assert!(tr_list.status.success());
+    let tr_list_val: Value = serde_json::from_slice(&tr_list.stdout).expect("valid list json");
+    assert!(
+        tr_list_val
+            .as_array()
+            .expect("array")
+            .iter()
+            .any(|t| t["id"].as_str() == Some(trace_id.as_str()))
+    );
+
+    let tr_del = broomie_cmd(home.path())
+        .args(["uninstall", "trace", "delete", &trace_id, "--json"])
+        .output()
+        .expect("run trace delete");
+    assert!(tr_del.status.success());
+    let tr_del_val: Value = serde_json::from_slice(&tr_del.stdout).expect("valid delete json");
+    assert_eq!(tr_del_val["deleted"], true);
+
+    // 5. recover repair-mp4 end-to-end
+    let (ref_bytes, broken_bytes) = build_synthetic_mp4_pair();
+    let ref_mp4 = work.join("reference.mp4");
+    let broken_mp4 = work.join("broken.mp4");
+    let fixed_mp4 = work.join("fixed.mp4");
+    std::fs::write(&ref_mp4, &ref_bytes).expect("write ref mp4");
+    std::fs::write(&broken_mp4, &broken_bytes).expect("write broken mp4");
+
+    let mp4_out = broomie_cmd(home.path())
+        .args([
+            "recover",
+            "repair-mp4",
+            "--broken",
+            &broken_mp4.to_string_lossy(),
+            "--reference",
+            &ref_mp4.to_string_lossy(),
+            "--out",
+            &fixed_mp4.to_string_lossy(),
+            "-y",
+            "--json",
+        ])
+        .output()
+        .expect("run recover repair-mp4");
+    assert!(
+        mp4_out.status.success(),
+        "recover repair-mp4 failed: {}",
+        String::from_utf8_lossy(&mp4_out.stderr)
+    );
+    let mp4_val: Value = serde_json::from_slice(&mp4_out.stdout).expect("valid mp4 repair json");
+    assert_eq!(mp4_val["reconstructed_video_samples"], 4);
+    assert!(fixed_mp4.exists());
+
+    // 6. rules import-cleanerml & rules install --dry-run
+    let xml_file = work.join("demo_cleaner.xml");
+    std::fs::write(
+        &xml_file,
+        r#"<cleaner id="demo"><label>Demo</label><option id="c"><label>C</label><action command="delete" search="walk.files" path="~/.cache/demo"/></option></cleaner>"#,
+    )
+    .expect("write xml");
+    let cml_out = broomie_cmd(home.path())
+        .args([
+            "rules",
+            "import-cleanerml",
+            &xml_file.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .expect("run rules import-cleanerml");
+    assert!(
+        cml_out.status.success(),
+        "rules import-cleanerml failed: {}",
+        String::from_utf8_lossy(&cml_out.stderr)
+    );
+    let cml_val: Value = serde_json::from_slice(&cml_out.stdout).expect("valid cleanerml json");
+    assert_eq!(cml_val["imported_rules"].as_array().map(Vec::len), Some(1));
+
+    let toml_file = work.join("demo_pack.toml");
+    std::fs::write(
+        &toml_file,
+        r#"
+id = "community.demo_pack"
+name = "Demo Pack"
+description = "Demo community pack"
+category = "App"
+risk = "Safe"
+
+[[targets]]
+label = "Demo cache"
+paths = ["~/.cache/demo-pack"]
+"#,
+    )
+    .expect("write toml");
+    let rule_dry = broomie_cmd(home.path())
+        .args([
+            "rules",
+            "install",
+            &toml_file.to_string_lossy(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .expect("run rules install --dry-run");
+    assert!(
+        rule_dry.status.success(),
+        "rules install --dry-run failed: {}",
+        String::from_utf8_lossy(&rule_dry.stderr)
+    );
+    let rule_val: Value =
+        serde_json::from_slice(&rule_dry.stdout).expect("valid rule install json");
+    assert_eq!(rule_val["dry_run"], true);
+    assert_eq!(rule_val["rule_id"], "community.demo_pack");
+
+    // 7. analyze --packages
+    let pkg_out = broomie_cmd(home.path())
+        .args([
+            "analyze",
+            "--packages",
+            &work.to_string_lossy(),
+            "--max-files",
+            "500",
+            "--json",
+        ])
+        .output()
+        .expect("run analyze --packages");
+    assert!(
+        pkg_out.status.success(),
+        "analyze --packages failed: {}",
+        String::from_utf8_lossy(&pkg_out.stderr)
+    );
+    let pkg_val: Value = serde_json::from_slice(&pkg_out.stdout).expect("valid pkg lens json");
+    assert!(pkg_val["total_files"].as_u64().unwrap_or(0) >= 1);
+    assert!(pkg_val["top_packages"].is_array());
+    assert!(pkg_val["top_unpackaged"].is_array());
 }
 
 #[test]

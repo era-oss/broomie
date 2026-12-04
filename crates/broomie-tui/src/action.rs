@@ -106,6 +106,17 @@ pub enum Action {
     AuditPrivacyPermissions,
     InspectFileMetadata,
     ScrubFileMetadata,
+    CaptureInstallBaseline,
+    DiffInstallTrace,
+    DeleteSelectedInstallTrace,
+    OpenInstallTraces,
+    OpenRecoveryVault,
+    RecoveryVaultRestore,
+    RecoveryVaultPrune,
+    RecoveryRepairMp4,
+    RefreshSpaceAnalytics,
+    EvaluateSmartCareContext,
+    InspectPackageDiskOwnership,
     MouseClick(u16, u16),
     MouseScroll(i16),
     InputEvent(KeyEvent),
@@ -321,6 +332,9 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('n') if state.active_tab == TabId::Disk => Action::SaveDiskSnapshot,
         KeyCode::Char('D') if state.active_tab == TabId::Disk => Action::DiffDiskSnapshots,
         KeyCode::Char('E') if state.active_tab == TabId::Disk => Action::ExportDiskSnapshotNcdu,
+        KeyCode::Char('P') if state.active_tab == TabId::Disk => {
+            Action::InspectPackageDiskOwnership
+        }
         KeyCode::Char('t') => Action::CycleTheme,
         KeyCode::Char('L') => Action::CycleLanguage,
         KeyCode::Char('I') => Action::CycleIconSet,
@@ -394,6 +408,21 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Apps =>
         {
             Action::ToggleAppsSortDir
+        }
+        KeyCode::Char('b')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Apps =>
+        {
+            Action::CaptureInstallBaseline
+        }
+        KeyCode::Char('D')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Apps =>
+        {
+            Action::DiffInstallTrace
+        }
+        KeyCode::Char('X')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Apps =>
+        {
+            Action::DeleteSelectedInstallTrace
         }
 
         // Agents-specific keys (`x` graceful reap, `X` force tree kill, `z` zombie parent, `R` reap all orphans)
@@ -472,6 +501,13 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         {
             Action::RecoveryDeleteSession
         }
+        KeyCode::Char('x')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::Vault =>
+        {
+            Action::RecoveryVaultPrune
+        }
+        KeyCode::Char('M') if state.active_tab == TabId::Recovery => Action::RecoveryRepairMp4,
 
         _ => Action::Noop,
     }

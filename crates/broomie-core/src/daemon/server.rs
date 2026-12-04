@@ -342,6 +342,13 @@ pub fn is_background_job_allowed(cmd: &CoreCommand) -> bool {
             | CoreCommand::SampleProcessBandwidth { .. }
             | CoreCommand::SampleDeepSensors
             | CoreCommand::ProfileBootTime
+            | CoreCommand::CaptureInstallBaseline { .. }
+            | CoreCommand::ListInstallTraces { .. }
+            | CoreCommand::ListVaultEntries { .. }
+            | CoreCommand::GetSpaceReclaimedAnalytics { .. }
+            | CoreCommand::EvaluateSmartCareContext { .. }
+            | CoreCommand::ImportCleanerMlXml { .. }
+            | CoreCommand::InspectPackageDiskOwnership { .. }
     )
 }
 

@@ -1113,14 +1113,28 @@ fn render_git_hygiene_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                     Span::styled("[Worktree] ", Style::default().fg(palette.info))
                 };
                 let branch = wt.branch.as_deref().unwrap_or("detached");
-                ListItem::new(Line::from(vec![
-                    badge,
-                    Span::styled(
-                        format!("{} ({branch}) ", wt.worktree_name),
-                        Style::default().fg(palette.fg),
-                    ),
-                    Span::styled(format_bytes(wt.size_bytes), palette.muted_style()),
-                ]))
+                let agent_stale_lbl = match state.language {
+                    broomie_core::Language::En => "[Agent Stale] ",
+                    broomie_core::Language::Vi => "[Worktree Agent cũ] ",
+                };
+                let mut spans = vec![badge];
+                if wt.is_stale_agent_worktree {
+                    spans.push(Span::styled(
+                        agent_stale_lbl,
+                        Style::default()
+                            .fg(palette.warning)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                spans.push(Span::styled(
+                    format!("{} ({branch}) ", wt.worktree_name),
+                    Style::default().fg(palette.fg),
+                ));
+                spans.push(Span::styled(
+                    format_bytes(wt.size_bytes),
+                    palette.muted_style(),
+                ));
+                ListItem::new(Line::from(spans))
             }
             GitHygieneRow::Repo(idx) => {
                 let repo = &report.repos[idx];
@@ -1232,6 +1246,22 @@ fn render_git_hygiene_inspector(
                 lines.push(Line::from(format!("Branch: {branch}")));
             }
             lines.push(Line::from(format!("Size: {}", format_bytes(wt.size_bytes))));
+            if wt.is_stale_agent_worktree {
+                let stale_msg = match state.language {
+                    broomie_core::Language::En => {
+                        "Stale coding-agent worktree (merged/clean and idle)"
+                    }
+                    broomie_core::Language::Vi => {
+                        "Worktree của coding-agent đã cũ (đã gộp/sạch và nhàn rỗi)"
+                    }
+                };
+                lines.push(Line::from(Span::styled(
+                    stale_msg,
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
             if !wt.is_orphaned || !wt.is_prunable {
                 lines.push(Line::from(Span::styled(
                     tr(state.language, "git_hygiene.dirty_guard"),

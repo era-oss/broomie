@@ -1,0 +1,21 @@
+id = "agent.junie"
+name = "JetBrains Junie & Matterhorn Caches"
+description = "JetBrains Junie coding agent caches and logs"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["junie", "matterhorn"]
+
+[[targets]]
+label = "Junie Caches & Logs"
+paths = [
+  "~/.junie/logs",
+  "~/.junie/cache",
+  "$XDG_CACHE_HOME/junie",
+  "~/.cache/junie",
+  "~/Library/Caches/JetBrains/Junie",
+  "~/Library/Logs/JetBrains/Junie",
+  "%LOCALAPPDATA%/JetBrains/Junie/cache",
+  "%LOCALAPPDATA%/JetBrains/Junie/log",
+]
+risk = "Safe"

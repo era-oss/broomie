@@ -102,6 +102,17 @@ pub struct ContainerInventory {
     pub buildx_builders: Vec<BuildxBuilderInfo>,
     pub images: Vec<ContainerImageInfo>,
     pub volumes: Vec<ContainerVolumeInfo>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+/// Classifies a container image, repository, volume, or builder name against known coding-agent
+/// sandbox signatures (`openhands-runtime`, `sweb.eval`, `nanoclaw`, `sandbox`).
+pub fn classify_agent_sandbox_tag(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    ["openhands-runtime", "sweb.eval", "nanoclaw", "sandbox"]
+        .into_iter()
+        .find(|&tag| lower.contains(tag))
 }
 
 impl DockerDfBreakdown {
@@ -493,6 +504,29 @@ pub fn build_container_inventory_from_outputs(
         .map(parse_docker_volumes_json)
         .unwrap_or_default();
 
+    let mut notes = Vec::new();
+    for img in &images {
+        let full = format!("{}:{}", img.repository, img.tag);
+        if let Some(tag) = classify_agent_sandbox_tag(&full) {
+            notes.push(format!(
+                "Agent sandbox image [{tag}]: {full} ({})",
+                img.image_id
+            ));
+        }
+    }
+    for vol in &volumes {
+        if let Some(tag) = classify_agent_sandbox_tag(&vol.name) {
+            notes.push(format!("Agent sandbox volume [{tag}]: {}", vol.name));
+        }
+    }
+    for builder in &buildx_builders {
+        if let Some(tag) = classify_agent_sandbox_tag(&builder.name) {
+            notes.push(format!("Agent sandbox builder [{tag}]: {}", builder.name));
+        }
+    }
+    notes.sort();
+    notes.dedup();
+
     ContainerInventory {
         runtime: Some(runtime),
         images_reclaimable_bytes: breakdown.images_bytes,
@@ -505,6 +539,7 @@ pub fn build_container_inventory_from_outputs(
         buildx_builders,
         images,
         volumes,
+        notes,
     }
 }
 

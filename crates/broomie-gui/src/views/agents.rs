@@ -2,16 +2,53 @@
 //! hierarchical harness/helper tree, full Agent Inspector, and `last_reap` outcome card.
 
 use broomie_core::Language;
-use broomie_core::monitor::{AgentNode, AgentState, ReapAction, ReapReport};
+use broomie_core::monitor::{AgentNode, AgentRole, AgentState, ReapAction, ReapReport};
 use broomie_i18n::tr;
 use rune::{Cx, El, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, SplitPane, glyphs};
 
-use crate::components::inspector::{empty_state, kv_row, section_card, status_pill};
+use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
 use crate::state::{
     FlatAgentRow, GuiAction, GuiListKind, GuiState, format_agent_role, format_agent_state,
     format_bytes,
 };
+
+fn localized_agent_role(lang: Language, role: AgentRole) -> &'static str {
+    match role {
+        AgentRole::AcpAdapter => tr(lang, "agents.role_acp"),
+        AgentRole::SandboxRuntime => tr(lang, "agents.role_sandbox"),
+        AgentRole::AgentDaemon => tr(lang, "agents.role_daemon"),
+        other => format_agent_role(other),
+    }
+}
+
+fn role_badge_el(theme: &BroomieTheme, lang: Language, role: AgentRole) -> Option<El> {
+    let k = &theme.kit;
+    match role {
+        AgentRole::AcpAdapter => Some(status_pill(
+            theme,
+            tr(lang, "agents.role_acp"),
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+        )),
+        AgentRole::SandboxRuntime => Some(status_pill(
+            theme,
+            tr(lang, "agents.role_sandbox"),
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+        )),
+        AgentRole::AgentDaemon => Some(status_pill(
+            theme,
+            tr(lang, "agents.role_daemon"),
+            k.c.text_accent,
+            k.c.layer_02,
+            k.c.border_focus,
+        )),
+        _ => None,
+    }
+}
 use crate::theme::BroomieTheme;
 use crate::views::pagination_bar;
 use crate::widgets::GuiHost;
@@ -42,13 +79,70 @@ pub fn render<S: GuiHost>(
     })
     .build(&theme.kit);
 
-    col()
+    let mut out = col()
         .key("view-agents")
         .w_full()
         .min_h(0.0)
         .gap(12.0)
-        .child(toolbar)
-        .child(split)
+        .child(toolbar);
+
+    if let Some(snapshot) = &state.agents
+        && !snapshot.duplicate_mcp_alerts.is_empty()
+    {
+        let mut storm_box = col()
+            .key("agents-duplicate-mcp-storm-banner")
+            .role("alert")
+            .label(tr(lang, "agents.duplicate_mcp_storm"))
+            .w_full()
+            .padding(10.0)
+            .gap(6.0)
+            .radius(theme.kit.radius.md)
+            .fill(theme.kit.c.danger.bg)
+            .border(1.0, theme.kit.c.danger.border)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(tr(lang, "agents.duplicate_mcp_storm"))
+                            .font(theme.kit.ty.ui_medium)
+                            .color(theme.kit.c.danger.fg),
+                    )
+                    .child(neutral_badge(
+                        theme,
+                        format!("{} storm(s)", snapshot.duplicate_mcp_alerts.len()),
+                    )),
+            );
+        for (idx, alert) in snapshot.duplicate_mcp_alerts.iter().enumerate() {
+            let pid_list = alert
+                .pids
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let harness_list = if alert.harnesses.is_empty() {
+                "—".to_string()
+            } else {
+                alert.harnesses.join(", ")
+            };
+            storm_box = storm_box.child(
+                text(format!(
+                    "{} • {} instances • {} RSS • harnesses: [{harness_list}] • PIDs: [{pid_list}]",
+                    alert.server_signature,
+                    alert.pids.len(),
+                    format_bytes(alert.total_rss_bytes),
+                ))
+                .key(format!("agents-mcp-storm-row-{idx}"))
+                .font(theme.kit.ty.small)
+                .color(theme.kit.c.text_base)
+                .wrap(),
+            );
+        }
+        out = out.child(storm_box);
+    }
+
+    out.child(split)
 }
 
 fn render_summary_toolbar<S: GuiHost>(
@@ -219,13 +313,14 @@ fn render_agent_tree_list<S: GuiHost>(
     for r in &rows[start..end] {
         let selected =
             state.selected_agent_pid == Some(r.pid) || selected_fallback_pid == Some(r.pid);
-        table_col = table_col.child(render_agent_row(theme, r, selected, dispatch));
+        table_col = table_col.child(render_agent_row(theme, lang, r, selected, dispatch));
     }
     table_col
 }
 
 fn render_agent_row<S: GuiHost>(
     theme: &BroomieTheme,
+    lang: Language,
     r: &FlatAgentRow,
     selected: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
@@ -273,34 +368,32 @@ fn render_agent_row<S: GuiHost>(
         row_el = row_el.child(text("└─").font(k.ty.mono).color(k.c.text_faint));
     }
 
+    let mut title_row = row()
+        .gap(6.0)
+        .center_y()
+        .child(text(&r.name).font(k.ty.ui_medium).color(k.c.text_base))
+        .child(
+            text(format!("[{}]", r.harness_id))
+                .font(k.ty.mono)
+                .color(k.c.text_accent),
+        );
+    if let Some(rb) = role_badge_el(theme, lang, r.role) {
+        title_row = title_row.child(rb.key(format!("agent-role-badge-{pid}")));
+    }
+
     row_el
         .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .gap(2.0)
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(text(&r.name).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(
-                            text(format!("[{}]", r.harness_id))
-                                .font(k.ty.mono)
-                                .color(k.c.text_accent),
-                        ),
-                )
-                .child(
-                    text(format!(
-                        "PID {pid} • {} • {:.1}% CPU • {}{branch_suffix}",
-                        r.role_label,
-                        r.cpu_percent,
-                        format_bytes(r.memory_bytes)
-                    ))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .truncate(),
-                ),
+            col().grow(1.0).shrink().gap(2.0).child(title_row).child(
+                text(format!(
+                    "PID {pid} • {} • {:.1}% CPU • {}{branch_suffix}",
+                    localized_agent_role(lang, r.role),
+                    r.cpu_percent,
+                    format_bytes(r.memory_bytes)
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate(),
+            ),
         )
         .child(status_pill(
             theme,
@@ -451,6 +544,16 @@ fn render_selected_inspector<S: GuiHost>(
     );
 
     let state_color = theme.agent_state_color(node.state);
+    let mut header_pills = vec![status_pill(
+        theme,
+        format_agent_state(node.state),
+        state_color,
+        k.c.layer_02,
+        state_color.alpha(0.45),
+    )];
+    if let Some(rb) = role_badge_el(theme, lang, node.role) {
+        header_pills.push(rb.key("agent-inspector-role-badge"));
+    }
     section_card(
         theme,
         "agent-inspector",
@@ -462,13 +565,7 @@ fn render_selected_inspector<S: GuiHost>(
         )),
         Some(state_color),
         Some(&glyphs::FILE_CODE),
-        vec![status_pill(
-            theme,
-            format_agent_state(node.state),
-            state_color,
-            k.c.layer_02,
-            state_color.alpha(0.45),
-        )],
+        header_pills,
         col()
             .w_full()
             .gap(8.0)
@@ -481,7 +578,7 @@ fn render_selected_inspector<S: GuiHost>(
             .child(kv_row(
                 theme,
                 tr(lang, "gui.agents.field_role"),
-                format_agent_role(node.role),
+                localized_agent_role(lang, node.role),
                 false,
             ))
             .child(kv_row(

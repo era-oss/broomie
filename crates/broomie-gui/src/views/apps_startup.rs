@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use broomie_core::analyzer::{
-    BrowserExtensionInfo, RemnantConfidence, StartupBackend, UpgradeDecision,
+    BrowserExtensionInfo, PersistenceCategory, RemnantConfidence, StartupBackend, UpgradeDecision,
 };
 use broomie_core::platform::TrustStatus;
 use broomie_i18n::tr;
@@ -768,10 +768,251 @@ fn render_uninstaller<S: GuiHost>(
     col()
         .w_full()
         .min_h(0.0)
-        .gap(8.0)
+        .gap(12.0)
         .child(search_sort_row)
         .child(filter_row)
         .child(split)
+        .child(render_install_trace_card(state, theme, dispatch))
+}
+
+fn render_install_trace_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+
+    let controls = row()
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            TextInput::new(&state.widgets.install_trace_app_edit)
+                .placeholder("Application name (e.g. MyApp)...")
+                .width(Some(240.0))
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.install_trace_app_edit)
+                .on_change(move |s: &mut S, tx: &mut Tx| {
+                    let val = s.gui().widgets.install_trace_app_edit.text.clone();
+                    dispatch(s, tx, GuiAction::SetInstallTraceAppName(val));
+                })
+                .build(k)
+                .key("install-trace-app-input"),
+        )
+        .child(
+            Button::new(tr(lang, "install_trace.capture_before"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let label = s.gui().install_trace_app_name.trim().to_string();
+                    let resolved = if label.is_empty() {
+                        "pre-install".to_string()
+                    } else {
+                        label
+                    };
+                    dispatch(s, tx, GuiAction::CaptureInstallBaseline { label: resolved });
+                })
+                .build(k)
+                .key("install-trace-capture-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "install_trace.diff_after"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(state.install_baseline.is_none())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let app_name = s.gui().install_trace_app_name.trim().to_string();
+                    let resolved = if app_name.is_empty() {
+                        s.gui()
+                            .install_baseline
+                            .as_ref()
+                            .map(|b| b.label.clone())
+                            .unwrap_or_else(|| "Traced App".to_string())
+                    } else {
+                        app_name
+                    };
+                    dispatch(s, tx, GuiAction::DiffInstallTrace { app_name: resolved });
+                })
+                .build(k)
+                .key("install-trace-diff-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RefreshInstallTraces);
+                })
+                .build(k)
+                .key("install-trace-refresh-btn"),
+        );
+
+    let mut body = col().w_full().gap(8.0).child(controls);
+
+    if let Some(baseline) = &state.install_baseline {
+        body = body.child(
+            row()
+                .key("install-trace-baseline-active")
+                .w_full()
+                .padding(8.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .radius(k.radius.sm)
+                .fill(k.c.info.bg)
+                .border(1.0, k.c.info.border)
+                .child(status_pill(
+                    theme,
+                    tr(lang, "install_trace.capture_before"),
+                    k.c.info.fg,
+                    k.c.info.bg,
+                    k.c.info.border,
+                ))
+                .child(
+                    text(format!(
+                        "{} • {} tracked entries • {} root(s) • {}",
+                        baseline.label,
+                        baseline.entries.len(),
+                        baseline.roots.len(),
+                        baseline.captured_at.format("%H:%M:%S UTC"),
+                    ))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base),
+                ),
+        );
+    }
+
+    if let Some(diff) = &state.install_diff_report {
+        let mut diff_box = col()
+            .key("install-trace-diff-summary")
+            .w_full()
+            .padding(8.0)
+            .gap(4.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.success.border)
+            .child(kv_row(
+                theme,
+                &diff.app_name,
+                format!(
+                    "{} added ({}) • {} modified",
+                    diff.added_paths.len(),
+                    format_bytes(diff.total_added_bytes),
+                    diff.modified_paths.len(),
+                ),
+                true,
+            ));
+        for entry in diff.added_paths.iter().take(6) {
+            diff_box = diff_box.child(
+                text(format!(
+                    "+ {} ({})",
+                    entry.path.display(),
+                    format_bytes(entry.size_bytes)
+                ))
+                .font(k.ty.mono)
+                .color(k.c.text_muted)
+                .truncate(),
+            );
+        }
+        body = body.child(diff_box);
+    }
+
+    body = body.child(
+        text(tr(lang, "install_trace.saved_traces"))
+            .font(k.ty.small_medium)
+            .color(k.c.text_muted),
+    );
+
+    if state.install_traces.is_empty() {
+        body = body.child(empty_state(
+            theme,
+            "install-trace-empty",
+            tr(lang, "install_trace.saved_traces"),
+            tr(lang, "install_trace.empty"),
+        ));
+    } else {
+        let mut traces_col = col().w_full().gap(6.0);
+        for (idx, trace) in state.install_traces.iter().enumerate() {
+            let tid_clean = trace.id.clone();
+            let tid_delete = trace.id.clone();
+            let can_clean = !trace.added_paths.is_empty();
+            traces_col = traces_col.child(
+                row()
+                    .key(format!("install-trace-row-{idx}"))
+                    .w_full()
+                    .padding(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_muted)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .gap(2.0)
+                            .child(
+                                text(&trace.app_name)
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(
+                                text(format!(
+                                    "{} added ({}) • {} modified • {}",
+                                    trace.added_paths.len(),
+                                    format_bytes(trace.total_added_bytes),
+                                    trace.modified_paths.len(),
+                                    trace.created_at.format("%Y-%m-%d %H:%M UTC"),
+                                ))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                            ),
+                    )
+                    .child(
+                        Button::new(tr(lang, "install_trace.clean_traced"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .disabled(!can_clean)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::CleanInstallTrace(tid_clean.clone()));
+                            })
+                            .build(k)
+                            .key(format!("install-trace-clean-btn-{idx}")),
+                    )
+                    .child(
+                        Button::new(tr(lang, "settings.remove_item"))
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::RequestDeleteInstallTrace(tid_delete.clone()),
+                                );
+                            })
+                            .build(k)
+                            .key(format!("install-trace-delete-btn-{idx}")),
+                    ),
+            );
+        }
+        body = body.child(traces_col);
+    }
+
+    section_card(
+        theme,
+        "apps-install-trace-card",
+        tr(lang, "install_trace.title"),
+        Some(tr(lang, "install_trace.saved_traces").to_string()),
+        Some(k.c.info.fg),
+        None,
+        vec![neutral_badge(
+            theme,
+            format!("{} traces", state.install_traces.len()),
+        )],
+        body,
+    )
 }
 
 fn el_wrap_mono(theme: &BroomieTheme, value: String) -> El {
@@ -2017,7 +2258,18 @@ fn render_persistence<S: GuiHost>(
             .center_y()
             .child(text(&entry.name).font(k.ty.ui_medium).color(k.c.text_base))
             .child(trust_badge(theme, lang, entry.trust.status))
-            .child(neutral_badge(theme, format!("{:?}", entry.category)))
+            .child(if entry.category == PersistenceCategory::AgentHook {
+                status_pill(
+                    theme,
+                    "AgentHook",
+                    k.c.warning.fg,
+                    k.c.warning.bg,
+                    k.c.warning.border,
+                )
+                .key(format!("persistence-agent-hook-badge-{idx}"))
+            } else {
+                neutral_badge(theme, format!("{:?}", entry.category))
+            })
             .child(neutral_badge(theme, format!("{:?}", entry.scope)));
 
         if let Some(pub_name) = &entry.trust.publisher {

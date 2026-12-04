@@ -2,7 +2,7 @@ use broomie_core::Language;
 use broomie_core::recovery::{
     DdrescuePhase, DestinationCheck, EncryptionStatus, HeatmapBin, LostPartitionStatus,
     PartitionConfidence, PartitionDiscoverySource, PartitionScheme, PreviewKind, Recoverability,
-    ScanMode, SnapshotProvider, ValidationLevel,
+    ScanMode, SnapshotProvider, ValidationLevel, supported_carving_format_count,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -33,7 +33,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .constraints([Constraint::Length(1), Constraint::Min(3)])
         .split(area);
 
-    let part_lbl = if area.width >= 120 {
+    let part_lbl = if area.width >= 130 {
         tr(state.language, "recovery.partitions.title")
     } else {
         match state.language {
@@ -41,19 +41,35 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             Language::Vi => "Phân vùng",
         }
     };
-    let sub_labels = [
-        tr(state.language, "recovery.tab.trash_undo"),
-        tr(state.language, "recovery.tab.snapshots"),
-        tr(state.language, "recovery.tab.deep_scan"),
-        tr(state.language, "recovery.tab.imaging"),
-        part_lbl,
-    ];
+    let vault_lbl = if area.width >= 140 {
+        tr(state.language, "vault.title")
+    } else {
+        match state.language {
+            Language::En => "Vault",
+            Language::Vi => "Kho CoW",
+        }
+    };
+    let (trash_lbl, snap_lbl, deep_lbl, img_lbl) = if area.width < 110 {
+        match state.language {
+            Language::En => ("Trash", "Snapshots", "Deep Scan", "Imaging"),
+            Language::Vi => ("Thùng rác", "Bản chụp", "Quét sâu", "Ảnh đĩa"),
+        }
+    } else {
+        (
+            tr(state.language, "recovery.tab.trash_undo"),
+            tr(state.language, "recovery.tab.snapshots"),
+            tr(state.language, "recovery.tab.deep_scan"),
+            tr(state.language, "recovery.tab.imaging"),
+        )
+    };
+    let sub_labels = [trash_lbl, snap_lbl, deep_lbl, img_lbl, part_lbl, vault_lbl];
     let active_idx = match state.recovery_subview {
         RecoverySubView::TrashUndo => 0,
         RecoverySubView::Snapshots => 1,
         RecoverySubView::DeepScan => 2,
         RecoverySubView::SessionsImaging => 3,
         RecoverySubView::Partitions => 4,
+        RecoverySubView::Vault => 5,
     };
 
     let right_badge = match state.recovery_subview {
@@ -73,9 +89,29 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 ScanMode::UnusedOnly => tr(state.language, "recovery.scan.mode_unused"),
                 ScanMode::FullRaw => tr(state.language, "recovery.scan.mode_full"),
             };
+            let fmt_count = supported_carving_format_count();
             Some(Span::styled(
-                format!(" [m] {mode_lbl} "),
+                format!(
+                    " {fmt_count} {} · [m] {mode_lbl} ",
+                    tr(state.language, "recovery.carver.formats_badge")
+                ),
                 palette.pill_accent_style(),
+            ))
+        }
+        RecoverySubView::Vault => {
+            let cow_count = state
+                .vault_entries
+                .iter()
+                .filter(|e| e.used_cow_clone)
+                .count();
+            Some(Span::styled(
+                format!(
+                    " {} ({} {}) ",
+                    state.vault_entries.len(),
+                    cow_count,
+                    tr(state.language, "vault.cow_badge")
+                ),
+                palette.pill_success_style(),
             ))
         }
         _ => None,
@@ -99,6 +135,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         RecoverySubView::DeepScan => render_deep_scan(frame, rows[1], state),
         RecoverySubView::SessionsImaging => render_sessions_imaging(frame, rows[1], state),
         RecoverySubView::Partitions => render_lost_partitions(frame, rows[1], state),
+        RecoverySubView::Vault => render_vault(frame, rows[1], state),
     }
 }
 
@@ -732,6 +769,15 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
             format!("[s] {}", tr(state.language, "recovery.scan.start")),
             palette.pill_accent_style(),
         ),
+        Span::raw(" "),
+        Span::styled(
+            format!(
+                " {} {} ",
+                supported_carving_format_count(),
+                tr(state.language, "recovery.carver.formats_badge")
+            ),
+            palette.pill_secondary_style(),
+        ),
     ];
     if state.recovery_allow_failing_drive {
         header_spans.push(Span::raw(" "));
@@ -1045,6 +1091,8 @@ fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut App
         )));
     }
 
+    append_mp4_repair_lines(&mut lines, state, &palette);
+
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
     if focused {
@@ -1218,6 +1266,8 @@ fn render_imaging_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
             }
         }
     }
+
+    append_mp4_repair_lines(&mut lines, state, &palette);
 
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
@@ -1676,6 +1726,321 @@ fn render_partitions_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
         lines.push(Line::from(Span::styled(
             tr(lang, "recovery.partitions.empty"),
             palette.muted_style(),
+        )));
+    }
+
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    if focused {
+        state.inspector_max_scroll = Some(max_scroll);
+    }
+}
+
+fn append_mp4_repair_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let lang = state.language;
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{} ", tr(lang, "recovery.mp4_repair.title")),
+            Style::default()
+                .fg(palette.accent_secondary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("[M] {}", tr(lang, "recovery.mp4_repair.run")),
+            Style::default().fg(palette.info),
+        ),
+    ]));
+    if let Some(rep) = &state.last_mp4_repair {
+        lines.push(Line::from(format!(
+            "  {}: {}",
+            tr(lang, "recovery.mp4_repair.broken"),
+            rep.broken_path.display()
+        )));
+        lines.push(Line::from(format!(
+            "  {}: {}",
+            tr(lang, "recovery.mp4_repair.reference"),
+            rep.reference_path.display()
+        )));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  -> {} ({} tracks, {}v/{}a, {:.1}s, {})",
+                rep.output_path.display(),
+                rep.reference_tracks,
+                rep.reconstructed_video_samples,
+                rep.reconstructed_audio_samples,
+                rep.estimated_duration_secs,
+                format_bytes(rep.bytes_written)
+            ),
+            Style::default().fg(palette.success),
+        )));
+        for note in &rep.notes {
+            lines.push(Line::from(Span::styled(
+                format!("  • {note}"),
+                palette.muted_style(),
+            )));
+        }
+    }
+}
+
+fn render_vault(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let (split_inspector, compact_inspector) = split_master_detail(area, state);
+    if compact_inspector {
+        state.list_body_area = Rect::default();
+        render_vault_inspector(frame, area, state, true);
+        return;
+    }
+    if split_inspector {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+            .split(area);
+        render_vault_master(frame, cols[0], state);
+        render_vault_inspector(frame, cols[1], state, false);
+    } else {
+        render_vault_master(frame, area, state);
+    }
+}
+
+fn render_vault_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(
+                " {} ({}) ",
+                tr(lang, "vault.title"),
+                state.vault_entries.len()
+            ),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let hdr_h: u16 = if inner.height >= 8 { 2 } else { 1 };
+    let search_h: u16 = u16::from(searching && inner.height >= hdr_h + 3);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(hdr_h),
+            Constraint::Length(search_h),
+            Constraint::Min(1),
+        ])
+        .split(inner);
+
+    let hdr_lines = vec![
+        Line::from(Span::styled(
+            tr(lang, "vault.subtitle"),
+            palette.muted_style(),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "[Enter/c] {}  ·  [x] {}  ·  {}",
+                tr(lang, "vault.restore"),
+                tr(lang, "vault.prune_expired"),
+                tr(lang, "vault.protect_file"),
+            ),
+            Style::default().fg(palette.info),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(hdr_lines).wrap(Wrap { trim: false }),
+        chunks[0],
+    );
+
+    if search_h > 0 {
+        let matched = state.filtered_vault_entries().len();
+        render_inline_search_bar(
+            frame,
+            chunks[1],
+            state.search_input.value(),
+            state.search_active,
+            matched,
+            state.vault_entries.len(),
+            state.icon_set,
+            lang,
+            &palette,
+        );
+    }
+
+    let filtered = state.filtered_vault_entries();
+    if filtered.is_empty() {
+        state.list_body_area = Rect::default();
+        state.recovery_vault_list_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(lang, "vault.empty"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            chunks[2],
+        );
+        return;
+    }
+
+    let items: Vec<ListItem<'_>> = filtered
+        .iter()
+        .map(|entry| {
+            let (badge_lbl, badge_style) = if entry.used_cow_clone {
+                (tr(lang, "vault.cow_badge"), palette.pill_success_style())
+            } else {
+                (tr(lang, "vault.copy_badge"), palette.pill_secondary_style())
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!(" {badge_lbl} "), badge_style),
+                Span::raw(" "),
+                Span::styled(
+                    format!("{} ", entry.original_path),
+                    Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "({} · exp {})",
+                        format_bytes(entry.size_bytes),
+                        entry.expires_at.format("%Y-%m-%d")
+                    ),
+                    palette.muted_style(),
+                ),
+            ]))
+        })
+        .collect();
+
+    let sel = state.vault_selected.min(items.len().saturating_sub(1));
+    state.vault_selected = sel;
+    state.recovery_vault_list_state.select(Some(sel));
+    state.list_body_area = chunks[2];
+    let list = List::new(items)
+        .highlight_style(palette.highlight_style())
+        .highlight_symbol("▶ ");
+    frame.render_stateful_widget(list, chunks[2], &mut state.recovery_vault_list_state);
+}
+
+fn render_vault_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let lang = state.language;
+    let focused = state.focus_pane == FocusPane::Inspector;
+    let border_style = if focused {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "vault.title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    let filtered = state.filtered_vault_entries();
+    if let Some(entry) = filtered
+        .get(state.vault_selected.min(filtered.len().saturating_sub(1)))
+        .copied()
+    {
+        let (badge_lbl, badge_style) = if entry.used_cow_clone {
+            (tr(lang, "vault.cow_badge"), palette.pill_success_style())
+        } else {
+            (tr(lang, "vault.copy_badge"), palette.pill_secondary_style())
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {badge_lbl} "), badge_style),
+            Span::raw(" "),
+            Span::styled(entry.id.clone(), palette.title_style()),
+        ]));
+        lines.push(Line::from(format!("Original: {}", entry.original_path)));
+        lines.push(Line::from(format!("Vault: {}", entry.vault_path)));
+        lines.push(Line::from(format!("Watched Root: {}", entry.watched_root)));
+        lines.push(Line::from(format!(
+            "Size: {}",
+            format_bytes(entry.size_bytes)
+        )));
+        lines.push(Line::from(format!(
+            "BLAKE3: {}",
+            entry.blake3_hex.chars().take(16).collect::<String>()
+        )));
+        lines.push(Line::from(format!(
+            "Created: {}  ·  Expires: {}",
+            entry.created_at.format("%Y-%m-%d %H:%M"),
+            entry.expires_at.format("%Y-%m-%d %H:%M")
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "[Enter/c] {}  ·  [x] {}",
+                tr(lang, "vault.restore"),
+                tr(lang, "vault.prune_expired")
+            ),
+            Style::default().fg(palette.info),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "vault.empty"),
+            palette.muted_style(),
+        )));
+    }
+
+    if let Some(restore) = &state.last_vault_restore {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{}: {} -> {} ({})",
+                tr(lang, "vault.restore"),
+                restore.entry_id,
+                restore.destination.display(),
+                format_bytes(restore.bytes_written)
+            ),
+            Style::default().fg(palette.success),
+        )));
+    }
+    if let Some(prune) = &state.last_vault_prune {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{}: {} removed ({})",
+                tr(lang, "vault.prune_expired"),
+                prune.removed_count,
+                format_bytes(prune.freed_bytes)
+            ),
+            Style::default().fg(palette.info),
         )));
     }
 

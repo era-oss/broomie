@@ -5,5 +5,5 @@ pub mod tree;
 
 pub use classifier::{AgentState, ClassifierThresholds};
 pub use reaper::{AgentReaper, ReapAction, ReapReport};
-pub use signatures::{AgentRole, AgentSignatures};
-pub use tree::{AgentNode, AgentTreeSnapshot, scan_agent_tree};
+pub use signatures::{AgentRole, AgentSignatures, HarnessSignature, HelperSignature};
+pub use tree::{AgentNode, AgentTreeSnapshot, DuplicateMcpAlert, scan_agent_tree};

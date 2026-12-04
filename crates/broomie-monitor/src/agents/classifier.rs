@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use broomie_platform::{ProcessInfo, ProcessStatus};
 use serde::{Deserialize, Serialize};
 
-use crate::agents::signatures::AgentRole;
+use crate::agents::signatures::{AgentRole, AgentSignatures};
 use crate::agents::tree::is_valid_parent_link;
 
 const DEFAULT_RUNAWAY_RSS_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
@@ -50,6 +50,7 @@ pub(crate) fn classify_process(
     procs_by_pid: &HashMap<u32, &ProcessInfo>,
     live_pids: &HashSet<u32>,
     thresholds: &ClassifierThresholds,
+    signatures: &AgentSignatures,
 ) -> (AgentState, String) {
     if proc.status == ProcessStatus::Zombie {
         let ppid_str = proc
@@ -64,10 +65,10 @@ pub(crate) fn classify_process(
     let requires_provenance = matches!(role, AgentRole::Lsp | AgentRole::DevServer)
         || is_service_manager_parent(proc, procs_by_pid);
 
-    if role != AgentRole::Harness
+    if !matches!(role, AgentRole::Harness | AgentRole::AgentDaemon)
         && !has_live_harness_ancestor
         && is_orphaned(proc, procs_by_pid, live_pids)
-        && (!requires_provenance || has_coding_agent_provenance(proc, procs_by_pid))
+        && (!requires_provenance || has_coding_agent_provenance(proc, procs_by_pid, signatures))
     {
         let reason = match proc.ppid {
             None => "Helper has no parent PID".to_string(),
@@ -169,8 +170,9 @@ fn is_service_manager_parent(
 fn has_coding_agent_provenance(
     proc: &ProcessInfo,
     procs_by_pid: &HashMap<u32, &ProcessInfo>,
+    signatures: &AgentSignatures,
 ) -> bool {
-    if process_has_agent_markers(proc) {
+    if process_has_agent_markers(proc, signatures) {
         return true;
     }
 
@@ -192,7 +194,7 @@ fn has_coding_agent_provenance(
         if is_subreaper_service_manager(parent) || is_service_manager_parent(child, procs_by_pid) {
             break;
         }
-        if process_has_agent_markers(parent) {
+        if process_has_agent_markers(parent, signatures) {
             return true;
         }
         child = parent;
@@ -202,59 +204,16 @@ fn has_coding_agent_provenance(
     false
 }
 
-fn process_has_agent_markers(proc: &ProcessInfo) -> bool {
-    const AGENT_PATH_MARKERS: &[&str] = &[
-        "/.claude/",
-        "/.codex/",
-        "/.cursor/",
-        "/.opencode/",
-        "/.gemini/",
-        "/.antigravity/",
-        "/.windsurf/",
-        "/.aider/",
-        "/.goose/",
-        "/.cline/",
-        "/.roo/",
-        "/.orca/",
-        ".claude/worktrees",
-        ".codex/worktrees",
-    ];
-    const AGENT_CMD_MARKERS: &[&str] = &[
-        "claude-code",
-        "@anthropic-ai/claude-code",
-        "@openai/codex",
-        "codex-cli",
-        "opencode-ai",
-        "@google/gemini-cli",
-        "gemini-cli",
-        "antigravity-agent",
-        "cursor-agent",
-        "goose-cli",
-        "cline-core",
-        "roo-code",
-        "copilot-agent",
-        "orca-agent",
-        "orca-worker",
-        "agent-helper",
-        "claude_",
-        "codex_",
-        "opencode_",
-        "gemini_",
-        "antigravity_",
-        "cursor_agent",
-        "windsurf_",
-        "aider_",
-        "goose_",
-        "cline_",
-        "orca_",
-    ];
+fn process_has_agent_markers(proc: &ProcessInfo, signatures: &AgentSignatures) -> bool {
+    let path_markers = signatures.path_markers();
+    let cmd_markers = signatures.cmd_markers();
 
     if let Some(ref cwd) = proc.cwd {
         let cwd_norm = cwd
             .to_string_lossy()
             .replace('\\', "/")
             .to_ascii_lowercase();
-        if AGENT_PATH_MARKERS
+        if path_markers
             .iter()
             .any(|m| cwd_norm.contains(m) || cwd_norm.ends_with(m.trim_end_matches('/')))
         {
@@ -267,8 +226,8 @@ fn process_has_agent_markers(proc: &ProcessInfo) -> bool {
             .to_string_lossy()
             .replace('\\', "/")
             .to_ascii_lowercase();
-        if AGENT_PATH_MARKERS.iter().any(|m| exe_norm.contains(m))
-            || AGENT_CMD_MARKERS.iter().any(|m| exe_norm.contains(m))
+        if path_markers.iter().any(|m| exe_norm.contains(m))
+            || cmd_markers.iter().any(|m| exe_norm.contains(m))
         {
             return true;
         }
@@ -281,8 +240,8 @@ fn process_has_agent_markers(proc: &ProcessInfo) -> bool {
             .map(|s| s.replace('\\', "/").to_ascii_lowercase())
             .collect::<Vec<_>>()
             .join(" ");
-        if AGENT_PATH_MARKERS.iter().any(|m| cmd_joined.contains(m))
-            || AGENT_CMD_MARKERS.iter().any(|m| cmd_joined.contains(m))
+        if path_markers.iter().any(|m| cmd_joined.contains(m))
+            || cmd_markers.iter().any(|m| cmd_joined.contains(m))
         {
             return true;
         }

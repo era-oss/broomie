@@ -1,0 +1,22 @@
+id = "agent.warp"
+name = "Warp Terminal & Oz Agent Caches"
+description = "Warp terminal and Oz agent caches and logs (preserves warp.sqlite database)"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["warp", "warp-terminal", "Warp", "oz"]
+
+[[targets]]
+label = "Warp Terminal & Oz Caches & Logs"
+paths = [
+  "$XDG_CACHE_HOME/warp-terminal",
+  "~/.cache/warp-terminal",
+  "$XDG_STATE_HOME/warp-terminal/logs",
+  "~/.local/state/warp-terminal/logs",
+  "~/Library/Caches/dev.warp.Warp-Stable",
+  "~/Library/Logs/warp.log*",
+  "%LOCALAPPDATA%/warp/Warp/cache",
+  "%LOCALAPPDATA%/warp/Warp/logs",
+]
+risk = "Safe"
+notes = "Preserves warp.sqlite"

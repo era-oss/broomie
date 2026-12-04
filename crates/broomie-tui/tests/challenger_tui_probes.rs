@@ -132,6 +132,7 @@ fn render_every_tab_subview_and_modal(state: &mut AppState, sizes: &[(u16, u16)]
                         RecoverySubView::DeepScan,
                         RecoverySubView::SessionsImaging,
                         RecoverySubView::Partitions,
+                        RecoverySubView::Vault,
                     ] {
                         state.recovery_subview = sub;
                         draw_at_size(state, w, h);

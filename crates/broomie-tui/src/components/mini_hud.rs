@@ -1253,6 +1253,8 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                     ("w", "key.inspector"),
                     ("W", "key.sentinel"),
                     ("o/O", "key.sort"),
+                    ("b", "install_trace.capture_before"),
+                    ("D", "install_trace.diff_after"),
                     ("h/l", "key.subview"),
                     ("s", "key.refresh"),
                 ],
@@ -1377,6 +1379,14 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                     ("Enter/v", "recovery.partitions.virtual_scan"),
                     ("[/]", "key.subview"),
                     ("w", "key.inspector"),
+                ],
+                RecoverySubView::Vault => vec![
+                    ("Enter/c", "vault.restore"),
+                    ("x", "vault.prune_expired"),
+                    ("[/]", "key.subview"),
+                    ("r", "key.refresh"),
+                    ("w", "key.inspector"),
+                    ("/", "key.filter"),
                 ],
             },
         }

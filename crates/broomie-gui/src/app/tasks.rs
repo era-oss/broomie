@@ -384,6 +384,10 @@ pub(super) fn build_section_commands(
                 CoreCommand::SampleHardwareHealth,
                 CoreCommand::ScanAgents,
                 CoreCommand::GetAutoStartStatus,
+                CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
+                CoreCommand::EvaluateSmartCareContext {
+                    policy_override: None,
+                },
             ],
         ),
         GuiSection::Cleaner => (
@@ -451,8 +455,12 @@ pub(super) fn build_section_commands(
                     },
                     CoreCommand::ScanCloudStorage,
                     CoreCommand::ListDiskSnapshots {
-                        root: Some(root),
+                        root: Some(root.clone()),
                         limit: 30,
+                    },
+                    CoreCommand::InspectPackageDiskOwnership {
+                        root,
+                        max_files: 5_000,
                     },
                 ],
             )
@@ -465,6 +473,7 @@ pub(super) fn build_section_commands(
                 CoreCommand::ListRecoveryDrives,
                 CoreCommand::ListRecoverySessions { limit: 30 },
                 CoreCommand::SamplePredictiveSmart,
+                CoreCommand::ListVaultEntries { limit: 100 },
             ],
         ),
         GuiSection::Monitor => (
@@ -509,6 +518,7 @@ pub(super) fn build_section_commands(
                 CoreCommand::AuditPersistence {
                     hide_verified_os: gui.persistence_hide_verified_os,
                 },
+                CoreCommand::ListInstallTraces { limit: 50 },
             ],
         ),
         GuiSection::Optimize => {

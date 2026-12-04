@@ -12,11 +12,13 @@ use broomie_mcp::{
     MAX_JSON_RPC_LINE_BYTES, MCP_PROTOCOL_VERSION, TOOL_AUDIT_PERMISSIONS, TOOL_AUDIT_PERSISTENCE,
     TOOL_AUDIT_SECRET_HYGIENE, TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DEV_INFRA_SUMMARY,
     TOOL_DIFF_DISK_SNAPSHOTS, TOOL_EXPORT_MACHINE_BUNDLE, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT,
-    TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS, TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES,
-    TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_PLAN_CLEANUP, TOOL_PLAN_UNIVERSAL_UPGRADE,
-    TOOL_PROFILE_BOOT_TIME, TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH,
-    TOOL_SCAN_AGENT_STORAGE, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES,
-    TOOL_SCAN_OPTIMIZATIONS, TOOL_SEARCH_LOST_PARTITIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH,
+    TOOL_LINT_CLEANERML, TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS, TOOL_LIST_BROWSER_EXTENSIONS,
+    TOOL_LIST_GIT_WORKTREES, TOOL_LIST_INSTALL_TRACES, TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH,
+    TOOL_LIST_VAULT_ENTRIES, TOOL_PACKAGE_DISK_OWNERSHIP, TOOL_PLAN_CLEANUP,
+    TOOL_PLAN_UNIVERSAL_UPGRADE, TOOL_PROFILE_BOOT_TIME, TOOL_SAMPLE_DEEP_SENSORS,
+    TOOL_SAMPLE_PROCESS_BANDWIDTH, TOOL_SCAN_AGENT_STORAGE, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK,
+    TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS, TOOL_SEARCH_LOST_PARTITIONS,
+    TOOL_SMART_CARE, TOOL_SMART_CARE_CONTEXT, TOOL_SPACE_RECLAIMED_ANALYTICS, TOOL_SYSTEM_HEALTH,
     TOOL_VOLUME_SPACE_BREAKDOWN, error_codes, handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
@@ -150,6 +152,13 @@ async fn destructive_tools_and_invalid_arguments_are_rejected() {
         "broomie_prune_git_worktrees",
         "broomie_compact_vm_disk",
         "broomie_sanitize_volume",
+        "broomie_diff_and_save_install_trace",
+        "broomie_delete_install_trace",
+        "broomie_protect_file_in_vault",
+        "broomie_restore_vault_entry",
+        "broomie_prune_vault_expired",
+        "broomie_repair_mp4_with_reference",
+        "broomie_install_community_rule_pack",
         "",
     ] {
         let req = json!({
@@ -569,7 +578,7 @@ async fn sequential_multi_message_session_full_handshake_and_all_twenty_two_tool
     assert_eq!(responses[1]["id"], 2);
     assert_eq!(
         responses[1]["result"]["tools"].as_array().map(Vec::len),
-        Some(29)
+        Some(35)
     );
 
     for (idx, expected_id) in (2..24).zip(3_i64..=24) {
@@ -1638,6 +1647,12 @@ impl CoreBackend for RecordingReadOnlyAuditBackend {
             } => "SampleProcessBandwidth",
             CoreCommand::SampleDeepSensors => "SampleDeepSensors",
             CoreCommand::ProfileBootTime => "ProfileBootTime",
+            CoreCommand::ListInstallTraces { .. } => "ListInstallTraces",
+            CoreCommand::ListVaultEntries { .. } => "ListVaultEntries",
+            CoreCommand::GetSpaceReclaimedAnalytics { .. } => "GetSpaceReclaimedAnalytics",
+            CoreCommand::EvaluateSmartCareContext { .. } => "EvaluateSmartCareContext",
+            CoreCommand::ImportCleanerMlXml { .. } => "ImportCleanerMlXml",
+            CoreCommand::InspectPackageDiskOwnership { .. } => "InspectPackageDiskOwnership",
             other => {
                 let msg = format!("mutating or disallowed CoreCommand in MCP: {other:?}");
                 if let Ok(mut guard) = self.recorded_commands.lock() {
@@ -1666,7 +1681,7 @@ impl CoreBackend for RecordingReadOnlyAuditBackend {
 }
 
 #[tokio::test]
-async fn all_twenty_nine_mcp_tools_dispatch_only_strictly_read_only_core_commands() {
+async fn all_thirty_five_mcp_tools_dispatch_only_strictly_read_only_core_commands() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let img_path = tmp.path().join("probe.img");
     std::fs::write(&img_path, vec![0u8; 4096]).expect("write probe.img");
@@ -1724,6 +1739,18 @@ async fn all_twenty_nine_mcp_tools_dispatch_only_strictly_read_only_core_command
         (TOOL_SAMPLE_PROCESS_BANDWIDTH, json!({ "top": 10 })),
         (TOOL_SAMPLE_DEEP_SENSORS, json!({})),
         (TOOL_PROFILE_BOOT_TIME, json!({})),
+        (TOOL_LIST_INSTALL_TRACES, json!({ "limit": 10 })),
+        (TOOL_LIST_VAULT_ENTRIES, json!({ "limit": 10 })),
+        (TOOL_SPACE_RECLAIMED_ANALYTICS, json!({ "days": 30 })),
+        (TOOL_SMART_CARE_CONTEXT, json!({})),
+        (
+            TOOL_LINT_CLEANERML,
+            json!({ "xml": "<cleaner id=\"test\"><label>T</label><option id=\"o\"><label>O</label><action command=\"delete\" search=\"file\" path=\"~/.cache/test.log\"/></option></cleaner>" }),
+        ),
+        (
+            TOOL_PACKAGE_DISK_OWNERSHIP,
+            json!({ "root": tmp.path().to_string_lossy(), "max_files": 100 }),
+        ),
     ];
 
     for (idx, (name, args)) in calls.into_iter().enumerate() {
@@ -1766,7 +1793,7 @@ async fn all_twenty_nine_mcp_tools_dispatch_only_strictly_read_only_core_command
     let commands = recorded.lock().expect("lock recorded").clone();
     assert!(
         !commands.is_empty(),
-        "expected recorded CoreCommands across 29 tools"
+        "expected recorded CoreCommands across 35 tools"
     );
     for cmd in &commands {
         assert!(
@@ -1796,6 +1823,12 @@ async fn all_twenty_nine_mcp_tools_dispatch_only_strictly_read_only_core_command
         "SampleProcessBandwidth",
         "SampleDeepSensors",
         "ProfileBootTime",
+        "ListInstallTraces",
+        "ListVaultEntries",
+        "GetSpaceReclaimedAnalytics",
+        "EvaluateSmartCareContext",
+        "ImportCleanerMlXml",
+        "InspectPackageDiskOwnership",
     ] {
         assert!(
             commands.iter().any(|c| c == expected),

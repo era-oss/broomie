@@ -469,11 +469,165 @@ fn render_space_lens<S: GuiHost>(
 
     out = out
         .child(render_volume_breakdown_card(state, theme, dispatch))
+        .child(render_package_lens_card(state, theme, dispatch))
         .child(render_collector_basket_card(state, theme, dispatch))
         .child(render_disk_snapshots_panel(state, theme, dispatch))
         .child(render_cloud_storage_card(state, theme, dispatch));
 
     out
+}
+
+fn render_package_lens_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::InspectPackageDiskOwnership);
+        })
+        .build(k)
+        .key("disk-pkg-lens-refresh-btn");
+
+    let mut body = col().w_full().gap(8.0);
+    if let Some(rep) = &state.package_ownership {
+        let mut header_badges = row()
+            .w_full()
+            .gap(6.0)
+            .flex_wrap()
+            .center_y()
+            .child(neutral_badge(
+                theme,
+                format!(
+                    "Manager: {}",
+                    rep.package_manager.as_deref().unwrap_or("none")
+                ),
+            ))
+            .child(status_pill(
+                theme,
+                format!(
+                    "{}: {} ({})",
+                    tr(lang, "pkg_lens.packaged"),
+                    rep.pkg_owned_files,
+                    format_bytes(rep.pkg_owned_bytes)
+                ),
+                k.c.info.fg,
+                k.c.info.bg,
+                k.c.info.border,
+            ))
+            .child(status_pill(
+                theme,
+                format!(
+                    "{}: {} ({})",
+                    tr(lang, "pkg_lens.unpackaged"),
+                    rep.unpackaged_files,
+                    format_bytes(rep.unpackaged_bytes)
+                ),
+                k.c.warning.fg,
+                k.c.warning.bg,
+                k.c.warning.border,
+            ));
+        if rep.total_files == 0 && rep.notes.is_empty() {
+            header_badges = header_badges.child(neutral_badge(theme, "0 files"));
+        }
+        body = body.child(header_badges);
+
+        if !rep.top_packages.is_empty() {
+            let mut pkg_col = col().w_full().gap(4.0).child(
+                text(tr(lang, "pkg_lens.packaged"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            );
+            for (idx, pkg) in rep.top_packages.iter().take(12).enumerate() {
+                pkg_col = pkg_col.child(
+                    row()
+                        .key(format!("disk-pkg-lens-pkg-{idx}"))
+                        .w_full()
+                        .padding(6.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(k.radius.xs)
+                        .fill(k.c.layer_02)
+                        .child(neutral_badge(theme, &pkg.manager))
+                        .child(
+                            text(&pkg.package_name)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(spacer())
+                        .child(
+                            text(format!(
+                                "{} files • {}",
+                                pkg.file_count,
+                                format_bytes(pkg.total_bytes)
+                            ))
+                            .font(k.ty.mono)
+                            .color(k.c.text_accent),
+                        ),
+                );
+            }
+            body = body.child(pkg_col);
+        }
+
+        if !rep.top_unpackaged.is_empty() {
+            let mut unpkg_col = col().w_full().gap(4.0).child(
+                text(tr(lang, "pkg_lens.unpackaged"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            );
+            for (idx, entry) in rep.top_unpackaged.iter().take(12).enumerate() {
+                unpkg_col = unpkg_col.child(
+                    row()
+                        .key(format!("disk-pkg-lens-unpackaged-{idx}"))
+                        .w_full()
+                        .padding(6.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(k.radius.xs)
+                        .fill(k.c.layer_02)
+                        .child(
+                            text(entry.path.display().to_string())
+                                .font(k.ty.mono)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0),
+                        )
+                        .child(
+                            text(format_bytes(entry.size_bytes))
+                                .font(k.ty.mono)
+                                .color(k.c.warning.fg),
+                        ),
+                );
+            }
+            body = body.child(unpkg_col);
+        }
+
+        for note in &rep.notes {
+            body = body.child(text(note).font(k.ty.small).color(k.c.text_muted).wrap());
+        }
+    } else {
+        body = body.child(empty_state(
+            theme,
+            "disk-pkg-lens-empty",
+            tr(lang, "pkg_lens.title"),
+            tr(lang, "pkg_lens.empty"),
+        ));
+    }
+
+    section_card(
+        theme,
+        "disk-pkg-lens-card",
+        tr(lang, "pkg_lens.title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        vec![refresh_btn],
+        body,
+    )
 }
 
 fn render_volume_breakdown_card<S: GuiHost>(

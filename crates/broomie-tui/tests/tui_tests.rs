@@ -485,6 +485,7 @@ async fn key_and_mouse_actions_drive_state_and_headless_clipboard_fallback() {
         zombie_count: 1,
         orphan_count: 0,
         runaway_count: 0,
+        duplicate_mcp_alerts: Vec::new(),
     });
     state.agent_selected = 0;
     state.apply_action(Action::ReapParent);
@@ -7011,4 +7012,531 @@ async fn v0_5_0_f20_bandwidth_deep_sensors_and_boot_gantt() {
     );
     assert!(palette.iter().any(|c| c.label.contains("Lost Partition")));
     assert!(palette.iter().any(|c| c.label.contains("Boot-Time Gantt")));
+}
+
+#[tokio::test]
+async fn v0_6_0_f12_install_trace_workflow_and_i18n() {
+    let (backend, mut state) = populated_mock_state().await;
+    state.active_tab = TabId::Tools;
+    state.tools_subview = ToolsSubView::Apps;
+
+    // 1. Capture baseline via 'b'
+    let cap_action = map_key_event(
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(cap_action, Action::CaptureInstallBaseline);
+    let cap_eff = state.apply_action(cap_action);
+    for eff in cap_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.install_baseline.is_some());
+
+    // 2. Diff & save via 'D'
+    let diff_action = map_key_event(
+        KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(diff_action, Action::DiffInstallTrace);
+    let diff_eff = state.apply_action(diff_action);
+    for eff in diff_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.last_install_diff.is_some());
+    assert!(!state.install_traces.is_empty());
+
+    let (_b_en, txt_en) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_en.contains("Install Trace Snapshots"));
+    assert!(txt_en.contains("Capture Pre-Install Snapshot"));
+    assert!(txt_en.contains("Diff Post-Install Changes"));
+    assert!(txt_en.contains("Saved Install Traces"));
+    assert!(txt_en.contains("Clean Traced Remnants"));
+
+    state.language = Language::Vi;
+    let (_b_vi, txt_vi) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_vi.contains("Theo dõi cài đặt (Install Trace)"));
+    assert!(txt_vi.contains("Bản theo dõi cài đặt đã lưu"));
+    state.language = Language::En;
+
+    // 3. Delete selected trace with ConfirmModal via 'X'
+    let del_action = map_key_event(
+        KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(del_action, Action::DeleteSelectedInstallTrace);
+    state.apply_action(del_action);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::DeleteInstallTrace { .. })
+    ));
+    let confirm_eff = state.apply_action(Action::Confirm);
+    for eff in confirm_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.install_traces.is_empty());
+}
+
+#[tokio::test]
+async fn v0_6_0_f18_f19_vault_mp4_repair_and_carver_formats() {
+    let (backend, mut state) = populated_mock_state().await;
+
+    // 1. F18 Recovery Vault subview + CoW Reflink vs Full Copy badges
+    let open_fx = state.apply_action(Action::OpenRecoveryVault);
+    assert_eq!(state.active_tab, TabId::Recovery);
+    assert_eq!(state.recovery_subview, RecoverySubView::Vault);
+    for eff in open_fx {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::ProtectFileInVault {
+            path: backend.paths().home.join("Documents/important.txt"),
+            watched_root: None,
+        },
+    )
+    .await;
+    state
+        .vault_entries
+        .push(broomie_core::storage::VaultEntryRecord {
+            id: "vault-copy-1".to_string(),
+            original_path: "/tmp/fallback-copy.bin".to_string(),
+            vault_path: "/tmp/vault/fallback-copy.bin".to_string(),
+            size_bytes: 4096,
+            blake3_hex: "a".repeat(64),
+            created_at: Utc::now(),
+            expires_at: Utc::now() + chrono::Duration::days(7),
+            watched_root: "/tmp".to_string(),
+            used_cow_clone: false,
+        });
+    let (_b_v_en, txt_v_en) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_v_en.contains("Opt-In CoW Recovery Vault"));
+    assert!(txt_v_en.contains("CoW Reflink"));
+    assert!(txt_v_en.contains("Full Copy"));
+    assert!(txt_v_en.contains("Restore from Vault"));
+    assert!(txt_v_en.contains("Prune Expired Vault Entries"));
+
+    state.language = Language::Vi;
+    let (_b_v_vi, txt_v_vi) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_v_vi.contains("Kho bảo vệ khôi phục CoW (Tùy chọn)"));
+    assert!(txt_v_vi.contains("Bản sao đầy đủ"));
+    state.language = Language::En;
+
+    // Restore via ConfirmModal
+    state.vault_selected = 0;
+    state.apply_action(Action::RecoveryVaultRestore);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::RestoreVaultEntry { .. })
+    ));
+    for eff in state.apply_action(Action::Confirm) {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.last_vault_restore.is_some());
+
+    // Prune expired via 'x' + ConfirmModal
+    let prune_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(prune_act, Action::RecoveryVaultPrune);
+    state.apply_action(prune_act);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::PruneVaultExpired)
+    ));
+    for eff in state.apply_action(Action::Confirm) {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.last_vault_prune.is_some());
+
+    // 2. F19: 79 Carver Formats badge + MP4 moov Repair
+    state.recovery_subview = RecoverySubView::DeepScan;
+    let rep_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(rep_act, Action::RecoveryRepairMp4);
+    state.apply_action(rep_act);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::RepairMp4WithReference { .. })
+    ));
+    for eff in state.apply_action(Action::Confirm) {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    assert!(state.last_mp4_repair.is_some());
+
+    let (_b_ds, txt_ds) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_ds.contains("79 Carver Formats"));
+    assert!(txt_ds.contains("MP4 / MOV Header Repair"));
+    assert!(txt_ds.contains("180v/240a"));
+
+    state.language = Language::Vi;
+    let (_b_ds_vi, txt_ds_vi) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_ds_vi.contains("79 Định dạng khôi phục thô"));
+    assert!(txt_ds_vi.contains("Sửa Header MP4 / MOV"));
+}
+
+#[tokio::test]
+async fn v0_6_0_f21_f22b_analytics_context_rules_and_pkg_lens() {
+    use broomie_core::cleaners::CleanerMlImportReport;
+    use broomie_core::monitor::{LowDiskAlert, SmartCareContextEvaluation, SmartCareDeferReason};
+
+    let (backend, mut state) = populated_mock_state().await;
+
+    // 1. F21 Dashboard Analytics + Context-Aware Smart Care
+    state.active_tab = TabId::Dashboard;
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
+    )
+    .await;
+    state.apply_event(CoreEvent::SmartCareContextReady(Box::new(
+        SmartCareContextEvaluation {
+            should_run: false,
+            defer_reasons: vec![
+                SmartCareDeferReason::OnBattery {
+                    percent: Some(38.0),
+                },
+                SmartCareDeferReason::QuietHours {
+                    current_hour: 23,
+                    start_hour: 22,
+                    end_hour: 7,
+                },
+                SmartCareDeferReason::ActiveCodingAgents {
+                    count: 2,
+                    harnesses: vec!["claude".to_string(), "codex".to_string()],
+                },
+            ],
+            low_disk_alerts: vec![LowDiskAlert {
+                mount_point: "/".to_string(),
+                total_bytes: 500 * 1024 * 1024 * 1024,
+                available_bytes: 30 * 1024 * 1024 * 1024,
+                free_percent: 6.0,
+                threshold_percent: 10,
+            }],
+            evaluated_at: Utc::now(),
+        },
+    )));
+    let (_b_d_en, txt_d_en) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_d_en.contains("Space-Reclaimed Analytics"));
+    assert!(txt_d_en.contains("Total Space Reclaimed"));
+    assert!(txt_d_en.contains("Low Disk Space Alert"));
+    assert!(txt_d_en.contains("Scheduled Smart Care Deferred"));
+    assert!(txt_d_en.contains("running on battery power"));
+
+    state.language = Language::Vi;
+    let (_b_d_vi, txt_d_vi) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_d_vi.contains("Thống kê dung lượng đã thu hồi"));
+    assert!(txt_d_vi.contains("Cảnh báo dung lượng ổ đĩa thấp"));
+    assert!(txt_d_vi.contains("Đã hoãn lịch chạy Smart Care"));
+    state.language = Language::En;
+
+    // 2. F22b Package-Aware Linux Lens in Disk
+    state.active_tab = TabId::Disk;
+    state.disk_subview = DiskSubView::Tree;
+    let pkg_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(pkg_act, Action::InspectPackageDiskOwnership);
+    for eff in state.apply_action(pkg_act) {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    let (_b_pkg_en, txt_pkg_en) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_pkg_en.contains("System Package File Lens"));
+    assert!(txt_pkg_en.contains("Owned by Package"));
+    assert!(txt_pkg_en.contains("Unpackaged / Orphaned"));
+    assert!(txt_pkg_en.contains("llvm-libs"));
+
+    state.language = Language::Vi;
+    let (_b_pkg_vi, txt_pkg_vi) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_pkg_vi.contains("Phân loại tệp theo Gói hệ thống"));
+    assert!(txt_pkg_vi.contains("Thuộc gói cài đặt"));
+    assert!(txt_pkg_vi.contains("Không thuộc gói / Mồ côi"));
+    state.language = Language::En;
+
+    // 3. F22b CleanerML & Community Rule Pack linter summary in Tools -> Settings
+    state.active_tab = TabId::Tools;
+    state.tools_subview = ToolsSubView::Settings;
+    state.apply_event(CoreEvent::CleanerMlImported(Box::new(
+        CleanerMlImportReport {
+            source_label: "bleachbit-custom.xml".to_string(),
+            imported_rules: Vec::new(),
+            warnings: vec!["wide glob".to_string()],
+            rejected_entries: vec!["forbidden /etc/*".to_string()],
+        },
+    )));
+    state.apply_event(CoreEvent::CommunityRuleInstalled {
+        path: backend.paths().broomie_user_rules_dir().join("custom.toml"),
+        rule_id: "community.custom".to_string(),
+        warnings: vec!["high blast radius".to_string()],
+        dry_run: true,
+    });
+    let (_b_set_en, txt_set_en) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_set_en.contains("Community Rule Packs"));
+    assert!(txt_set_en.contains("Import CleanerML Rule Pack"));
+    assert!(txt_set_en.contains("Rule Rejected by Safety Linter"));
+}
+
+#[tokio::test]
+async fn v0_6_0_coding_agent_expansion_and_command_palette() {
+    use broomie_core::analyzer::{
+        PersistenceAuditReport, PersistenceCategory, PersistenceEntry, PersistenceScope,
+        SecretFindingKind, SecretHygieneFinding, SecretHygieneReport, SecretSeverity,
+    };
+    use broomie_core::cleaners::{
+        AiModelEntry, AiModelInventory, AiModelRuntime, GitHygieneReport, GitWorktreeInfo,
+    };
+    use broomie_core::monitor::DuplicateMcpAlert;
+    use broomie_core::platform::{BinaryTrustInfo, TrustStatus};
+
+    let (backend, mut state) = populated_mock_state().await;
+
+    // 1. Agents: DuplicateMcpAlert storm banner + 3 new AgentRoles
+    state.active_tab = TabId::Agents;
+    let make_child = |pid: u32, name: &str, role: AgentRole| AgentNode {
+        pid,
+        ppid: Some(100),
+        pgid: Some(100),
+        harness_id: "claude".to_string(),
+        name: name.to_string(),
+        role,
+        state: AgentState::Active,
+        reason: "Running".to_string(),
+        cwd: Some(PathBuf::from("/tmp")),
+        git_branch: None,
+        is_git_worktree: false,
+        listening_ports: Vec::new(),
+        cpu_percent: 1.0,
+        memory_bytes: 10 * 1024 * 1024,
+        age_secs: 60,
+        start_time_secs: 1_700_000_000,
+        children: Vec::new(),
+    };
+    state.apply_event(CoreEvent::AgentTick(AgentTreeSnapshot {
+        captured_at: Utc::now(),
+        roots: vec![AgentNode {
+            pid: 100,
+            ppid: Some(1),
+            pgid: Some(100),
+            harness_id: "claude".to_string(),
+            name: "claude".to_string(),
+            role: AgentRole::Harness,
+            state: AgentState::Active,
+            reason: "Active".to_string(),
+            cwd: Some(PathBuf::from("/tmp")),
+            git_branch: None,
+            is_git_worktree: false,
+            listening_ports: Vec::new(),
+            cpu_percent: 2.0,
+            memory_bytes: 64 * 1024 * 1024,
+            age_secs: 120,
+            start_time_secs: 1_700_000_000,
+            children: vec![
+                make_child(101, "acp-bridge", AgentRole::AcpAdapter),
+                make_child(102, "nsjail", AgentRole::SandboxRuntime),
+                make_child(103, "agentd", AgentRole::AgentDaemon),
+            ],
+        }],
+        total_agents: 4,
+        active_count: 4,
+        zombie_count: 0,
+        orphan_count: 0,
+        runaway_count: 0,
+        duplicate_mcp_alerts: vec![DuplicateMcpAlert {
+            server_signature: "playwright-mcp".to_string(),
+            pids: vec![201, 202, 203],
+            total_rss_bytes: 384 * 1024 * 1024,
+            harnesses: vec!["claude".to_string(), "codex".to_string()],
+        }],
+    }));
+    let (_b_ag_en, txt_ag_en) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_ag_en.contains("Duplicate MCP Server Storm"));
+    assert!(txt_ag_en.contains("playwright-mcp x3"));
+    assert!(txt_ag_en.contains("ACP Adapter"));
+    assert!(txt_ag_en.contains("Sandbox Runtime"));
+    assert!(txt_ag_en.contains("Agent Daemon"));
+
+    state.language = Language::Vi;
+    let (_b_ag_vi, txt_ag_vi) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_ag_vi.contains("Bão tiến trình MCP Server trùng lặp"));
+    assert!(txt_ag_vi.contains("Bộ chuyển đổi ACP"));
+    assert!(txt_ag_vi.contains("Môi trường Sandbox"));
+    assert!(txt_ag_vi.contains("Daemon Agent"));
+    state.language = Language::En;
+
+    // 2. Tools -> Persistence (AgentHook) + Tools -> Secrets (4 new SecretFindingKinds)
+    state.active_tab = TabId::Tools;
+    state.tools_subview = ToolsSubView::Persistence;
+    state.persistence_audit = Some(PersistenceAuditReport {
+        entries: vec![PersistenceEntry {
+            id: "hook-1".to_string(),
+            name: "pre-tool-use.sh".to_string(),
+            category: PersistenceCategory::AgentHook,
+            scope: PersistenceScope::User,
+            enabled: true,
+            executable_path: Some(PathBuf::from("/home/u/.claude/hooks/pre-tool-use.sh")),
+            definition_path: Some(PathBuf::from("/home/u/.claude/settings.json")),
+            command_line: Some("/home/u/.claude/hooks/pre-tool-use.sh".to_string()),
+            trust: BinaryTrustInfo {
+                status: TrustStatus::Unsigned,
+                publisher: None,
+                authority: None,
+                sha256: None,
+                detail: "Unsigned user hook script".to_string(),
+            },
+            risk_notes: vec!["Runs on every tool call".to_string()],
+        }],
+        total_count: 1,
+        verified_os_count: 0,
+        verified_third_party_count: 0,
+        unsigned_count: 1,
+        invalid_sig_count: 0,
+        missing_binary_count: 0,
+    });
+    let (_b_per, txt_per) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_per.contains("Agent Hook"));
+
+    state.tools_subview = ToolsSubView::Secrets;
+    let mk_secret = |id: &str, kind: SecretFindingKind| SecretHygieneFinding {
+        id: id.to_string(),
+        kind,
+        severity: SecretSeverity::High,
+        path: backend.paths().home.join(".claude/settings.json"),
+        line_number: Some(12),
+        rule_id: id.to_string(),
+        redacted_preview: "sk-****abcd".to_string(),
+        remediation: "Move token to OS keychain".to_string(),
+        can_fix_permissions: false,
+    };
+    state.secret_hygiene = Some(SecretHygieneReport {
+        findings: vec![
+            mk_secret("mcp_sec", SecretFindingKind::AgentMcpPlaintextSecret),
+            mk_secret("auth_perm", SecretFindingKind::WeakAgentAuthPermissions),
+            mk_secret("yolo", SecretFindingKind::AgentDangerousAutoApprove),
+            mk_secret("untrusted", SecretFindingKind::UntrustedAgentMcpOrHook),
+        ],
+        scanned_files: 4,
+        high_count: 4,
+        medium_count: 0,
+        low_count: 0,
+    });
+    let expected_en = [
+        "Plaintext Secret in MCP Config",
+        "Overly Permissive Agent Auth File",
+        "Unattended Auto-Approve (YOLO) Flag",
+        "Untrusted Agent Hook Script",
+    ];
+    let expected_vi = [
+        "Lộ khóa bí mật dạng rõ trong cấu hình MCP",
+        "Quyền truy cập tệp xác thực Agent quá rộng",
+        "Cờ tự động phê duyệt không giám sát (YOLO)",
+        "Tệp hook Agent chưa được tin cậy",
+    ];
+    for (idx, (en_lbl, vi_lbl)) in expected_en.iter().zip(expected_vi.iter()).enumerate() {
+        state.secret_selected = idx;
+        state.language = Language::En;
+        let (_b_sec_en, txt_sec_en) = draw_to_string(&mut state, 140, 40);
+        assert!(
+            txt_sec_en.contains(en_lbl),
+            "EN secret finding #{idx} missing `{en_lbl}`:\n{txt_sec_en}"
+        );
+        state.language = Language::Vi;
+        let (_b_sec_vi, txt_sec_vi) = draw_to_string(&mut state, 140, 40);
+        assert!(
+            txt_sec_vi.contains(vi_lbl),
+            "VI secret finding #{idx} missing `{vi_lbl}`:\n{txt_sec_vi}"
+        );
+    }
+    state.language = Language::En;
+
+    // 3. Tools -> Dev (is_stale_agent_worktree + 4 new AiModelRuntimes)
+    state.active_tab = TabId::DevCaches;
+    state.dev_subview = DevSubView::GitHygiene;
+    state.git_hygiene = Some(GitHygieneReport {
+        repos: Vec::new(),
+        worktrees: vec![GitWorktreeInfo {
+            repo_root: PathBuf::from("/tmp/repo"),
+            worktree_name: "agent-wt-1".to_string(),
+            worktree_path: PathBuf::from("/tmp/repo/.claude/worktrees/wt-1"),
+            gitdir_admin_path: PathBuf::from("/tmp/repo/.git/worktrees/wt-1"),
+            is_orphaned: false,
+            is_prunable: false,
+            is_stale_agent_worktree: true,
+            size_bytes: 16 * 1024 * 1024,
+            branch: Some("agent/fix".to_string()),
+        }],
+        total_orphaned_worktree_bytes: 0,
+        total_bloated_git_bytes: 0,
+    });
+    let (_b_git, txt_git) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_git.contains("[Agent Stale]"));
+
+    state.dev_subview = DevSubView::AiModels;
+    let mk_model = |name: &str, runtime: AiModelRuntime| AiModelEntry {
+        id: name.to_string(),
+        runtime,
+        model_name: name.to_string(),
+        quant: None,
+        size_bytes: 1024 * 1024,
+        last_used: None,
+        path: PathBuf::from(format!("/tmp/models/{name}")),
+        blob_paths: Vec::new(),
+        sha256: None,
+        is_orphan: false,
+    };
+    state.ai_models = Some(AiModelInventory {
+        models: vec![
+            mk_model("bge-small", AiModelRuntime::FastEmbed),
+            mk_model("all-minilm", AiModelRuntime::Chroma),
+            mk_model("tabnine-local", AiModelRuntime::Tabnine),
+            mk_model("orca-mini", AiModelRuntime::Gpt4All),
+        ],
+        orphan_blobs: Vec::new(),
+        duplicate_clusters: Vec::new(),
+        total_bytes: 4 * 1024 * 1024,
+        orphan_bytes: 0,
+        duplicate_reclaimable_bytes: 0,
+    });
+    let (_b_ai, txt_ai) = draw_to_string(&mut state, 140, 40);
+    assert!(txt_ai.contains("FastEmbed"));
+    assert!(txt_ai.contains("Chroma"));
+    assert!(txt_ai.contains("Tabnine"));
+    assert!(txt_ai.contains("GPT4All"));
+
+    // 4. Command Palette contains all v0.6.0 entries
+    state.apply_action(Action::OpenCommandPalette);
+    let palette = state.filtered_palette_commands();
+    for needle in [
+        "Space-Reclaimed Analytics",
+        "Smart Care Context",
+        "Opt-In CoW Recovery Vault",
+        "Install Trace Snapshots",
+        "System Package File Lens",
+        "MP4 / MOV Header Repair",
+    ] {
+        assert!(
+            palette.iter().any(|c| c.label.contains(needle)),
+            "Command palette missing v0.6.0 entry `{needle}`"
+        );
+    }
 }

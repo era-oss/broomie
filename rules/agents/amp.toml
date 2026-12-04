@@ -1,0 +1,20 @@
+id = "agent.amp"
+name = "Sourcegraph Amp Caches & Logs"
+description = "Amp coding agent caches and logs (strictly preserves amp/secrets.json)"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["amp"]
+
+[[targets]]
+label = "Amp Caches & Logs"
+paths = [
+  "$XDG_CACHE_HOME/amp",
+  "~/.cache/amp",
+  "$XDG_STATE_HOME/amp/logs",
+  "~/.local/state/amp/logs",
+  "~/Library/Caches/amp",
+  "%LOCALAPPDATA%/amp/cache",
+]
+risk = "Safe"
+notes = "Preserves amp/secrets.json"

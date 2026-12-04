@@ -23,6 +23,12 @@ pub enum AgentRole {
     DevServer,
     /// Auxiliary helper, sandbox wrapper, or PTY child process.
     Helper,
+    /// Agent Client Protocol adapter bridging an editor and a coding agent (e.g. `claude-code-acp`).
+    AcpAdapter,
+    /// Agent sandbox or microVM runtime (e.g. `srt`, `openhands-runtime`, `cowork_vm_node`).
+    SandboxRuntime,
+    /// Persistent background agent daemon or gateway (e.g. `openclaw-gateway`, `goosed`).
+    AgentDaemon,
 }
 
 /// Signature rule matching a coding agent harness.
@@ -38,6 +44,12 @@ pub struct HarnessSignature {
     /// Substring patterns matched case-insensitively against command line arguments.
     #[serde(default)]
     pub cmd_patterns: Vec<String>,
+    /// Substring path markers used to attribute detached helpers to coding agents.
+    #[serde(default)]
+    pub path_markers: Vec<String>,
+    /// Whether this harness runs as a persistent background daemon rather than an interactive session.
+    #[serde(default)]
+    pub is_persistent_daemon: bool,
 }
 
 /// Signature rule matching a coding agent helper process.
@@ -166,6 +178,7 @@ struct CompiledHarnessRule {
     cmd_patterns: Vec<CompiledCmdPattern>,
     sandbox_proc_patterns: Vec<CompiledCmdPattern>,
     has_whitespace_pattern: bool,
+    is_persistent_daemon: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +197,8 @@ pub struct AgentSignatures {
     helpers: Vec<HelperSignature>,
     compiled_harnesses: Vec<CompiledHarnessRule>,
     compiled_helpers: Vec<CompiledHelperRule>,
+    compiled_path_markers: Vec<String>,
+    compiled_cmd_markers: Vec<String>,
 }
 
 impl Default for AgentSignatures {
@@ -193,6 +208,8 @@ impl Default for AgentSignatures {
             helpers: Vec::new(),
             compiled_harnesses: Vec::new(),
             compiled_helpers: Vec::new(),
+            compiled_path_markers: Vec::new(),
+            compiled_cmd_markers: Vec::new(),
         })
     }
 }
@@ -237,6 +254,7 @@ fn compile_harness(h: &HarnessSignature) -> CompiledHarnessRule {
         cmd_patterns,
         sandbox_proc_patterns,
         has_whitespace_pattern,
+        is_persistent_daemon: h.is_persistent_daemon,
     }
 }
 
@@ -291,11 +309,15 @@ impl AgentSignatures {
         let parsed: SignaturesFile = toml::from_str(content)?;
         let compiled_harnesses = parsed.harnesses.iter().map(compile_harness).collect();
         let compiled_helpers = parsed.helpers.iter().map(compile_helper).collect();
+        let (compiled_path_markers, compiled_cmd_markers) =
+            compile_attribution_markers(&parsed.harnesses, &parsed.helpers);
         Ok(Self {
             harnesses: parsed.harnesses,
             helpers: parsed.helpers,
             compiled_harnesses,
             compiled_helpers,
+            compiled_path_markers,
+            compiled_cmd_markers,
         })
     }
 
@@ -321,6 +343,10 @@ impl AgentSignatures {
                 self.compiled_helpers.push(compiled);
             }
         }
+        let (path_markers, cmd_markers) =
+            compile_attribution_markers(&self.harnesses, &self.helpers);
+        self.compiled_path_markers = path_markers;
+        self.compiled_cmd_markers = cmd_markers;
     }
 
     /// Returns all configured harness signatures.
@@ -331,6 +357,23 @@ impl AgentSignatures {
     /// Returns all configured helper signatures.
     pub fn helpers(&self) -> &[HelperSignature] {
         &self.helpers
+    }
+
+    /// Returns compiled path attribution markers derived from all harness signatures.
+    pub fn path_markers(&self) -> &[String] {
+        &self.compiled_path_markers
+    }
+
+    /// Returns compiled command attribution markers derived from harness and helper signatures.
+    pub fn cmd_markers(&self) -> &[String] {
+        &self.compiled_cmd_markers
+    }
+
+    /// Returns `true` if `harness_id` is configured as a persistent background daemon.
+    pub fn is_persistent_daemon(&self, harness_id: &str) -> bool {
+        self.compiled_harnesses
+            .iter()
+            .any(|h| h.id == harness_id && h.is_persistent_daemon)
     }
 
     /// Attempts to classify a [`ProcessInfo`] directly via harness and helper signatures.
@@ -347,6 +390,28 @@ impl AgentSignatures {
         let allow_cmd = !cmd_lower.is_empty() && !is_non_agent_inspection_tool(&names);
         let mut cmd_joined_cache: Option<String> = None;
 
+        // Specialized agent helper roles (ACP adapters, persistent agent daemons, and dedicated
+        // sandbox runtimes) must match before generic parent harnesses so e.g. `openclaw-gateway`
+        // or `claude-code-acp` is never swallowed by `openclaw` or `claude`.
+        for helper in self.compiled_helpers.iter().filter(|h| {
+            matches!(
+                h.role,
+                AgentRole::AcpAdapter | AgentRole::AgentDaemon | AgentRole::SandboxRuntime
+            )
+        }) {
+            if matches_compiled_rule(
+                &names,
+                &cmd_lower,
+                allow_cmd,
+                &mut cmd_joined_cache,
+                &helper.proc_names,
+                &helper.cmd_patterns,
+                helper.has_whitespace_pattern,
+            ) {
+                return Some((helper.harness_id.clone(), helper.role));
+            }
+        }
+
         for harness in &self.compiled_harnesses {
             if matches_compiled_rule(
                 &names,
@@ -361,7 +426,12 @@ impl AgentSignatures {
             }
         }
 
-        for helper in &self.compiled_helpers {
+        for helper in self.compiled_helpers.iter().filter(|h| {
+            !matches!(
+                h.role,
+                AgentRole::AcpAdapter | AgentRole::AgentDaemon | AgentRole::SandboxRuntime
+            )
+        }) {
             if matches_compiled_rule(
                 &names,
                 &cmd_lower,
@@ -373,6 +443,10 @@ impl AgentSignatures {
             ) {
                 return Some((helper.harness_id.clone(), helper.role));
             }
+        }
+
+        if is_mcp_binary_name(&names) {
+            return Some(("mcp.server".to_string(), AgentRole::McpServer));
         }
 
         // Generic OS sandbox wrappers (bwrap, bubblewrap, sandbox-exec) are only matched
@@ -415,29 +489,80 @@ impl AgentSignatures {
                 return Some(harness.id.clone());
             }
         }
-        const SANDBOX_AGENT_MARKERS: &[&str] = &[
-            "claude_",
-            "codex_",
-            "opencode_",
-            "gemini_",
-            "antigravity_",
-            "cursor_agent",
-            "orca_",
-            "/.claude/",
-            "/.codex/",
-            "/.opencode/",
-            "/.cursor/",
-            "/.gemini/",
-            "agent-helper",
-        ];
-        if SANDBOX_AGENT_MARKERS
+        let joined_norm = normalize_slashes(joined);
+        if self
+            .compiled_path_markers
             .iter()
-            .any(|marker| joined.contains(marker))
+            .any(|marker| joined_norm.contains(marker))
+            || self
+                .compiled_cmd_markers
+                .iter()
+                .any(|marker| joined_norm.contains(marker))
         {
             return Some("agent.helper".to_string());
         }
         None
     }
+}
+
+fn compile_attribution_markers(
+    harnesses: &[HarnessSignature],
+    helpers: &[HelperSignature],
+) -> (Vec<String>, Vec<String>) {
+    let mut path_markers = Vec::new();
+    let mut cmd_markers = Vec::new();
+
+    for harness in harnesses {
+        for raw in &harness.path_markers {
+            push_normalized_marker(&mut path_markers, raw);
+        }
+        for raw in &harness.cmd_patterns {
+            let trimmed = raw.trim();
+            if trimmed.len() >= 5 {
+                push_normalized_marker(&mut cmd_markers, trimmed);
+            }
+        }
+        let id_lower = harness.id.trim().to_ascii_lowercase();
+        if id_lower.len() >= 3 {
+            push_normalized_marker(&mut cmd_markers, &format!("{id_lower}_"));
+        }
+    }
+
+    for helper in helpers {
+        if matches!(
+            helper.role,
+            AgentRole::Helper
+                | AgentRole::AcpAdapter
+                | AgentRole::AgentDaemon
+                | AgentRole::SandboxRuntime
+        ) {
+            for raw in &helper.cmd_patterns {
+                let trimmed = raw.trim();
+                if trimmed.len() >= 5 {
+                    push_normalized_marker(&mut cmd_markers, trimmed);
+                }
+            }
+        }
+    }
+
+    push_normalized_marker(&mut cmd_markers, "cursor_agent");
+    push_normalized_marker(&mut cmd_markers, "agent-helper");
+
+    (path_markers, cmd_markers)
+}
+
+fn push_normalized_marker(out: &mut Vec<String>, raw: &str) {
+    let norm = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    if !norm.is_empty() && !out.contains(&norm) {
+        out.push(norm);
+    }
+}
+
+fn is_mcp_binary_name(proc_names: &[String]) -> bool {
+    proc_names.iter().any(|name| {
+        let base = strip_script_ext(name);
+        base.starts_with("mcp-") || base.ends_with("-mcp")
+    })
 }
 
 fn is_generic_sandbox_binary(proc_names: &[String]) -> bool {

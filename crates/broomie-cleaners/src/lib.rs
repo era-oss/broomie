@@ -1,6 +1,7 @@
 //! Hybrid modular cleaner system, TOML rule engine, and single-pass dev cache scanner.
 
 pub mod browser;
+pub mod cleanerml;
 pub mod cloud;
 pub mod dev;
 pub mod error;
@@ -12,17 +13,22 @@ pub mod system;
 pub mod traits;
 
 pub use browser::{PROTECTED_SW_DOMAINS, ServiceWorkerCacheCleaner, is_protected_sw_origin};
+pub use cleanerml::{
+    CleanerMlImportReport, CommunityRulePackManifest, import_cleanerml_xml,
+    install_validated_rule_toml, lint_rule_definition, validate_community_rule_toml,
+};
 pub use cloud::{
     CloudDehydrationCleaner, CloudProviderSummary, CloudStorageSummary,
     DEFAULT_CLOUD_DEHYDRATE_MIN_AGE_DAYS, DEFAULT_CLOUD_DEHYDRATE_MIN_BYTES,
     scan_cloud_storage_summary, scan_hydratable_cloud_files_in,
 };
-pub use dev::HomeProjectScanner;
 pub use dev::agent_storage::{
-    AgentStorageEntry, AgentStorageKind, AgentStorageReport, CLAUDE_TRANSCRIPT_STALE_DAYS,
-    CURSOR_STATE_DB_VACUUM_THRESHOLD_BYTES, agent_storage_to_clean_items,
-    agent_storage_to_clean_items_with_inspector, scan_agent_storage,
-    scan_agent_storage_with_inspector, scan_agent_storage_with_root,
+    ANTIGRAVITY_RECORDING_STALE_DAYS, AgentStorageCleaner, AgentStorageEntry, AgentStorageKind,
+    AgentStorageReport, CLAUDE_TRANSCRIPT_STALE_DAYS, CODEX_LOGS_SQLITE_ADVISORY_BYTES,
+    CURSOR_STATE_DB_VACUUM_THRESHOLD_BYTES, OPENCODE_GIANT_SNAPSHOT_BYTES,
+    agent_storage_to_clean_items, agent_storage_to_clean_items_with_inspector,
+    is_valid_sqlite_file, scan_agent_storage, scan_agent_storage_with_inspector,
+    scan_agent_storage_with_root,
 };
 pub use dev::ai_models::{
     AiModelDuplicateCluster, AiModelEntry, AiModelInventory, AiModelRoots, AiModelRuntime,
@@ -35,8 +41,8 @@ pub use dev::android_gradle::{
 pub use dev::docker::{
     BuildxBuilderInfo, ContainerImageInfo, ContainerInventory, ContainerRuntimeKind,
     ContainerVolumeInfo, DockerDfBreakdown, build_container_inventory_from_outputs,
-    parse_buildx_builders, parse_docker_images_json, parse_docker_volumes_json,
-    probe_container_inventory,
+    classify_agent_sandbox_tag, parse_buildx_builders, parse_docker_images_json,
+    parse_docker_volumes_json, probe_container_inventory,
 };
 pub use dev::git_hygiene::{
     GitHygieneReport, GitRepoBloatInfo, GitWorktreeInfo, git_worktrees_to_clean_items,
@@ -59,6 +65,7 @@ pub use dev::xcode::{
     XcodeArtifactEntry, XcodeArtifactKind, XcodeInventory, scan_xcode_inventory,
     xcode_inventory_to_clean_items,
 };
+pub use dev::{AGENT_WORKTREE_ROOTS, HomeProjectScanner};
 pub use error::CleanerError;
 pub use fs_util::measure_path_dedup_inodes;
 pub use privacy::{

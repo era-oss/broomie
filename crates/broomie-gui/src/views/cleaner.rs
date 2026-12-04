@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use broomie_core::analyzer::SecretSeverity;
+use broomie_core::analyzer::{SecretFindingKind, SecretSeverity};
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory};
 use broomie_core::platform::CloudProvider;
 use broomie_core::{DeletionMode, verify_cleanup_plan};
@@ -795,6 +795,48 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
                     Some(line) => format!("{}:{}", finding.path.display(), line),
                     None => finding.path.display().to_string(),
                 };
+                let kind_badge = match finding.kind {
+                    SecretFindingKind::AgentMcpPlaintextSecret => status_pill(
+                        theme,
+                        tr(lang, "security.agent_mcp_secret"),
+                        k.c.danger.fg,
+                        k.c.danger.bg,
+                        k.c.danger.border,
+                    ),
+                    SecretFindingKind::AgentDangerousAutoApprove => status_pill(
+                        theme,
+                        tr(lang, "security.agent_yolo_flag"),
+                        k.c.danger.fg,
+                        k.c.danger.bg,
+                        k.c.danger.border,
+                    ),
+                    SecretFindingKind::UntrustedAgentMcpOrHook => status_pill(
+                        theme,
+                        tr(lang, "security.agent_untrusted_hook"),
+                        k.c.warning.fg,
+                        k.c.warning.bg,
+                        k.c.warning.border,
+                    ),
+                    SecretFindingKind::WeakAgentAuthPermissions => status_pill(
+                        theme,
+                        tr(lang, "security.agent_auth_perms"),
+                        k.c.warning.fg,
+                        k.c.warning.bg,
+                        k.c.warning.border,
+                    ),
+                    SecretFindingKind::ShellHistoryToken => {
+                        neutral_badge(theme, "Shell History Token")
+                    }
+                    SecretFindingKind::WeakSshKeyPermissions => {
+                        neutral_badge(theme, "Weak SSH Key Perms")
+                    }
+                    SecretFindingKind::StaleEnvBackup => neutral_badge(theme, "Stale .env Backup"),
+                    SecretFindingKind::PlaintextCloudCredentialCache => {
+                        neutral_badge(theme, "Cloud Credential Cache")
+                    }
+                }
+                .key(format!("secret-finding-kind-{idx}"));
+
                 let mut frow = row()
                     .key(format!("secret-finding-row-{idx}"))
                     .w_full()
@@ -811,6 +853,7 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
                         sev_role.bg,
                         sev_role.border,
                     ))
+                    .child(kind_badge)
                     .child(neutral_badge(theme, &finding.rule_id))
                     .child(
                         col()

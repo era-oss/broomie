@@ -1,6 +1,6 @@
 id = "agent.caches"
-name = "AI Agent Headless Browser & MCP Caches"
-description = "Headless browser and npx MCP temporary caches spawned by AI coding agents"
+name = "AI Agent Headless Browser, MCP & Embedding Caches"
+description = "Headless browser, npx MCP, and local ONNX embedding caches spawned by AI coding agents"
 category = "AiAgent"
 risk = "Moderate"
 os = ["linux", "macos", "windows"]
@@ -8,5 +8,35 @@ process_names = ["chrome-headless", "headless_shell", "mcp-server"]
 
 [[targets]]
 label = "Agent Headless Browser & MCP Temp Caches"
-paths = ["$XDG_CACHE_HOME/puppeteer", "~/.npm/_npx"]
+paths = [
+  "$XDG_CACHE_HOME/ms-playwright",
+  "~/.cache/ms-playwright",
+  "~/Library/Caches/ms-playwright",
+  "%LOCALAPPDATA%/ms-playwright",
+  "$XDG_CACHE_HOME/puppeteer",
+  "~/.cache/puppeteer",
+  "~/Library/Caches/puppeteer",
+  "%USERPROFILE%/.cache/puppeteer",
+  "$XDG_CACHE_HOME/chrome-devtools-mcp/chrome-profile/Default/Cache",
+  "~/.cache/chrome-devtools-mcp/chrome-profile/Default/Cache",
+  "~/Library/Caches/chrome-devtools-mcp/chrome-profile/Default/Cache",
+  "%LOCALAPPDATA%/chrome-devtools-mcp/chrome-profile/Default/Cache",
+  "~/.npm/_npx",
+  "%LOCALAPPDATA%/npm-cache/_npx",
+]
 risk = "Moderate"
+
+[[targets]]
+label = "Agent Local Embedding Model Caches (FastEmbed & Chroma ONNX)"
+paths = [
+  "$XDG_CACHE_HOME/fastembed",
+  "~/.cache/fastembed",
+  "~/Library/Caches/fastembed",
+  "%LOCALAPPDATA%/fastembed",
+  "$XDG_CACHE_HOME/chroma/onnx_models",
+  "~/.cache/chroma/onnx_models",
+  "~/Library/Caches/chroma/onnx_models",
+  "%LOCALAPPDATA%/chroma/onnx_models",
+]
+risk = "Moderate"
+notes = "Re-downloaded on demand when MCP/agent vector indexing runs"

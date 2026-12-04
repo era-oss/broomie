@@ -10,8 +10,9 @@ use tokio_util::sync::CancellationToken;
 use crate::browser::ServiceWorkerCacheCleaner;
 use crate::cloud::CloudDehydrationCleaner;
 use crate::dev::{
-    AiDevCleaner, DockerDevCleaner, GoDevCleaner, HomeProjectScanner, JvmMobileDevCleaner,
-    MiseDevCleaner, NodeDevCleaner, OtherLangsDevCleaner, PythonDevCleaner, RustDevCleaner,
+    AgentStorageCleaner, AiDevCleaner, DockerDevCleaner, GoDevCleaner, HomeProjectScanner,
+    JvmMobileDevCleaner, MiseDevCleaner, NodeDevCleaner, OtherLangsDevCleaner, PythonDevCleaner,
+    RustDevCleaner,
 };
 use crate::error::CleanerError;
 use crate::privacy::{BrowserPrivacyCleaner, SqliteVacuumCleaner};
@@ -84,6 +85,9 @@ impl CleanerRegistry {
         for rule in load_rules(paths)? {
             registry.register(Arc::new(RuleCleaner::new(rule)));
         }
+
+        // Specialized AI coding agent storage, SQLite VACUUM, and revision/checkpoint pruner.
+        registry.register(Arc::new(AgentStorageCleaner));
 
         Ok(registry)
     }

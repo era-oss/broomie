@@ -685,6 +685,60 @@ impl AppState {
                                 },
                             ));
                         }
+                        ConfirmAction::DeleteInstallTrace { id, app_name: _ } => {
+                            let label = tr(self.language, "install_trace.saved_traces").to_string();
+                            self.start_busy(BusyOp::InstallTraceDelete, Some(label));
+                            effects.push(TuiEffect::DispatchCore(
+                                CoreCommand::DeleteInstallTrace { id },
+                            ));
+                        }
+                        ConfirmAction::CleanInstallTraceItems {
+                            trace_id: _,
+                            app_name: _,
+                            items,
+                        } => {
+                            let label = tr(self.language, "status.cleaning").to_string();
+                            self.start_busy(BusyOp::Clean, Some(label));
+                            effects.push(TuiEffect::DispatchCore(CoreCommand::CleanItems {
+                                items,
+                                mode: DeletionMode::Trash,
+                                allow_active: false,
+                            }));
+                        }
+                        ConfirmAction::RestoreVaultEntry {
+                            entry_id,
+                            original_path: _,
+                        } => {
+                            let label = tr(self.language, "vault.restore").to_string();
+                            self.start_busy(BusyOp::VaultRestore, Some(label));
+                            effects.push(TuiEffect::DispatchCore(CoreCommand::RestoreVaultEntry {
+                                entry_id,
+                                dest_override: None,
+                                conflict_policy: ConflictPolicy::Rename,
+                                dry_run: false,
+                            }));
+                        }
+                        ConfirmAction::PruneVaultExpired => {
+                            let label = tr(self.language, "vault.prune_expired").to_string();
+                            self.start_busy(BusyOp::VaultPrune, Some(label));
+                            effects.push(TuiEffect::DispatchCore(CoreCommand::PruneVaultExpired));
+                        }
+                        ConfirmAction::RepairMp4WithReference {
+                            broken_path,
+                            reference_path,
+                            output_path,
+                        } => {
+                            let label = tr(self.language, "recovery.mp4_repair.run").to_string();
+                            self.start_busy(BusyOp::Mp4Repair, Some(label));
+                            effects.push(TuiEffect::DispatchCore(
+                                CoreCommand::RepairMp4WithReference {
+                                    broken_path,
+                                    reference_path,
+                                    output_path,
+                                    dry_run: false,
+                                },
+                            ));
+                        }
                     }
                 }
             }
@@ -906,6 +960,9 @@ impl AppState {
                         }
                         RecoverySubView::DeepScan => {
                             effects.extend(self.request_recovery_export());
+                        }
+                        RecoverySubView::Vault => {
+                            self.request_restore_vault_entry();
                         }
                         RecoverySubView::SessionsImaging | RecoverySubView::Partitions => {}
                     }
@@ -1937,6 +1994,112 @@ impl AppState {
             Action::ScrubFileMetadata => {
                 self.request_scrub_file_metadata();
             }
+            Action::CaptureInstallBaseline => {
+                self.active_tab = TabId::Tools;
+                self.tools_subview = ToolsSubView::Apps;
+                let label = tr(self.language, "install_trace.capture_before").to_string();
+                self.start_busy(BusyOp::InstallBaseline, Some(label));
+                effects.push(TuiEffect::DispatchCore(
+                    CoreCommand::CaptureInstallBaseline {
+                        label: format!("baseline-{}", Utc::now().format("%Y%m%d-%H%M%S")),
+                        roots: None,
+                    },
+                ));
+            }
+            Action::DiffInstallTrace => {
+                self.active_tab = TabId::Tools;
+                self.tools_subview = ToolsSubView::Apps;
+                if let Some(before) = self.install_baseline.clone() {
+                    let app_name = self
+                        .selected_installed_app()
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "TracedApp".to_string());
+                    let label = tr(self.language, "install_trace.diff_after").to_string();
+                    self.start_busy(BusyOp::InstallDiff, Some(label));
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::DiffAndSaveInstallTrace {
+                            app_name,
+                            before: Box::new(before),
+                        },
+                    ));
+                } else {
+                    self.set_banner(
+                        StatusLevel::Warning,
+                        tr(self.language, "install_trace.empty"),
+                    );
+                }
+            }
+            Action::DeleteSelectedInstallTrace => {
+                self.request_delete_install_trace();
+            }
+            Action::OpenInstallTraces => {
+                self.active_tab = TabId::Tools;
+                self.tools_subview = ToolsSubView::Apps;
+                self.focus_pane = FocusPane::Inspector;
+                self.start_busy(
+                    BusyOp::InstallTraces,
+                    Some(tr(self.language, "install_trace.title").to_string()),
+                );
+                effects.push(TuiEffect::DispatchCore(CoreCommand::ListInstallTraces {
+                    limit: 50,
+                }));
+            }
+            Action::OpenRecoveryVault => {
+                self.active_tab = TabId::Recovery;
+                self.recovery_subview = RecoverySubView::Vault;
+                self.focus_pane = FocusPane::Master;
+                self.inspector_scroll = 0;
+                self.inspector_max_scroll = None;
+                effects.extend(self.effects_for_recovery_subview());
+            }
+            Action::RecoveryVaultRestore => {
+                self.request_restore_vault_entry();
+            }
+            Action::RecoveryVaultPrune => {
+                self.request_prune_vault_expired();
+            }
+            Action::RecoveryRepairMp4 => {
+                self.active_tab = TabId::Recovery;
+                self.request_repair_mp4();
+            }
+            Action::RefreshSpaceAnalytics => {
+                self.active_tab = TabId::Dashboard;
+                self.focus_pane = FocusPane::Master;
+                self.start_busy(
+                    BusyOp::SpaceReclaimedAnalytics,
+                    Some(tr(self.language, "analytics.title").to_string()),
+                );
+                effects.push(TuiEffect::DispatchCore(
+                    CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
+                ));
+            }
+            Action::EvaluateSmartCareContext => {
+                self.active_tab = TabId::Dashboard;
+                self.focus_pane = FocusPane::Master;
+                self.start_busy(BusyOp::SmartCareContext, None);
+                effects.push(TuiEffect::DispatchCore(
+                    CoreCommand::EvaluateSmartCareContext {
+                        policy_override: None,
+                    },
+                ));
+            }
+            Action::InspectPackageDiskOwnership => {
+                self.active_tab = TabId::Disk;
+                let root = self
+                    .current_disk_node()
+                    .map(|n| n.path.clone())
+                    .unwrap_or_else(|| self.paths.home.clone());
+                self.start_busy(
+                    BusyOp::PackageOwnership,
+                    Some(tr(self.language, "pkg_lens.title").to_string()),
+                );
+                effects.push(TuiEffect::DispatchCore(
+                    CoreCommand::InspectPackageDiskOwnership {
+                        root,
+                        max_files: 5000,
+                    },
+                ));
+            }
             Action::MouseClick(col, row) => {
                 if self.show_help
                     || self.command_palette.is_some()
@@ -2164,6 +2327,12 @@ impl AppState {
                     Vec::new()
                 }
             }
+            RecoverySubView::Vault => {
+                self.start_busy(BusyOp::VaultList, Some(label));
+                vec![TuiEffect::DispatchCore(CoreCommand::ListVaultEntries {
+                    limit: 100,
+                })]
+            }
         }
     }
 
@@ -2174,6 +2343,18 @@ impl AppState {
                 if self.optimizations.is_none() {
                     self.start_busy(BusyOp::Optimizations, None);
                     eff.push(TuiEffect::DispatchCore(CoreCommand::ScanOptimizations));
+                }
+                if self.space_analytics.is_none() {
+                    eff.push(TuiEffect::DispatchCore(
+                        CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
+                    ));
+                }
+                if self.smart_care_context.is_none() {
+                    eff.push(TuiEffect::DispatchCore(
+                        CoreCommand::EvaluateSmartCareContext {
+                            policy_override: None,
+                        },
+                    ));
                 }
                 eff
             }
@@ -2311,6 +2492,7 @@ impl AppState {
                     TuiEffect::DispatchCore(CoreCommand::ScanOptimizations),
                     TuiEffect::DispatchCore(CoreCommand::ListBrowserExtensions),
                     TuiEffect::DispatchCore(CoreCommand::InspectBrowserDomainStorage),
+                    TuiEffect::DispatchCore(CoreCommand::ListInstallTraces { limit: 50 }),
                 ]
             }
             TabId::Logs => {
@@ -2349,7 +2531,7 @@ impl AppState {
                     vec![TuiEffect::DispatchCore(CoreCommand::ScanOsTraces)]
                 } else {
                     self.start_busy(BusyOp::CleanerScan, Some(scan_label));
-                    vec![
+                    let mut eff = vec![
                         TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
                             profile: ScanProfile::Deep,
                             filter: None,
@@ -2359,7 +2541,18 @@ impl AppState {
                         }),
                         TuiEffect::DispatchCore(CoreCommand::ScanCloudStorage),
                         TuiEffect::DispatchCore(CoreCommand::InspectBrowserDomainStorage),
-                    ]
+                    ];
+                    if self.active_tab == TabId::Dashboard {
+                        eff.push(TuiEffect::DispatchCore(
+                            CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
+                        ));
+                        eff.push(TuiEffect::DispatchCore(
+                            CoreCommand::EvaluateSmartCareContext {
+                                policy_override: None,
+                            },
+                        ));
+                    }
+                    eff
                 }
             }
             TabId::DevCaches => match self.dev_subview {
@@ -2556,6 +2749,7 @@ impl AppState {
                         TuiEffect::DispatchCore(CoreCommand::ScanOptimizations),
                         TuiEffect::DispatchCore(CoreCommand::ListBrowserExtensions),
                         TuiEffect::DispatchCore(CoreCommand::InspectBrowserDomainStorage),
+                        TuiEffect::DispatchCore(CoreCommand::ListInstallTraces { limit: 50 }),
                     ]
                 }
             },
@@ -2620,6 +2814,12 @@ impl AppState {
                     ]
                 }
                 RecoverySubView::Partitions => self.request_search_lost_partitions(),
+                RecoverySubView::Vault => {
+                    self.start_busy(BusyOp::VaultList, Some(scan_label));
+                    vec![TuiEffect::DispatchCore(CoreCommand::ListVaultEntries {
+                        limit: 100,
+                    })]
+                }
             },
         }
     }
@@ -2840,6 +3040,10 @@ impl AppState {
                     self.lost_partition_selected =
                         shift_index(self.lost_partition_selected, delta, len);
                 }
+                RecoverySubView::Vault => {
+                    let len = self.filtered_vault_entries().len();
+                    self.vault_selected = shift_index(self.vault_selected, delta, len);
+                }
             },
         }
     }
@@ -2905,6 +3109,7 @@ impl AppState {
                     self.recovery_table_state.offset()
                 }
                 RecoverySubView::Partitions => self.recovery_partitions_table_state.offset(),
+                RecoverySubView::Vault => self.recovery_vault_list_state.offset(),
                 _ => self.recovery_list_state.offset(),
             },
         }
@@ -3016,6 +3221,7 @@ impl AppState {
                     RecoverySubView::DeepScan,
                     RecoverySubView::SessionsImaging,
                     RecoverySubView::Partitions,
+                    RecoverySubView::Vault,
                 ];
                 if let Some(&sub) = order.get(idx) {
                     self.recovery_subview = sub;
@@ -3223,6 +3429,12 @@ impl AppState {
                         self.lost_partition_selected = index.min(len - 1);
                     }
                 }
+                RecoverySubView::Vault => {
+                    let len = self.filtered_vault_entries().len();
+                    if len > 0 {
+                        self.vault_selected = index.min(len - 1);
+                    }
+                }
             },
             _ => {}
         }
@@ -3361,6 +3573,7 @@ impl AppState {
                     RecoverySubView::DeepScan,
                     RecoverySubView::SessionsImaging,
                     RecoverySubView::Partitions,
+                    RecoverySubView::Vault,
                 ];
                 let idx = order
                     .iter()
@@ -3693,6 +3906,10 @@ impl AppState {
                     }
                 }
                 RecoverySubView::Partitions => self.request_scan_selected_lost_partition(),
+                RecoverySubView::Vault => {
+                    self.request_restore_vault_entry();
+                    Vec::new()
+                }
             },
             _ => Vec::new(),
         }
@@ -3910,7 +4127,9 @@ impl AppState {
                     }
                     Vec::new()
                 }
-                RecoverySubView::SessionsImaging | RecoverySubView::Partitions => Vec::new(),
+                RecoverySubView::SessionsImaging
+                | RecoverySubView::Partitions
+                | RecoverySubView::Vault => Vec::new(),
             },
             _ => Vec::new(),
         }
@@ -5370,6 +5589,125 @@ impl AppState {
             title: tr(self.language, "privacy.scrub_metadata").to_string(),
             message,
             action: ConfirmAction::ScrubFileMetadata { paths: vec![path] },
+        });
+    }
+
+    fn request_delete_install_trace(&mut self) {
+        if self.install_traces.is_empty() {
+            self.set_banner(StatusLevel::Info, tr(self.language, "install_trace.empty"));
+            return;
+        }
+        let idx = clamp_index(self.install_trace_selected, self.install_traces.len());
+        let rec = &self.install_traces[idx];
+        let id = rec.id.clone();
+        let app_name = rec.app_name.clone();
+        let message = match self.language {
+            Language::En => format!(
+                "Delete saved install trace for '{app_name}' ({} added paths)?",
+                rec.added_paths.len()
+            ),
+            Language::Vi => format!(
+                "Xóa bản theo dõi cài đặt đã lưu của '{app_name}' ({} đường dẫn)?",
+                rec.added_paths.len()
+            ),
+        };
+        self.confirm_modal = Some(ConfirmModal {
+            title: tr(self.language, "install_trace.saved_traces").to_string(),
+            message,
+            action: ConfirmAction::DeleteInstallTrace { id, app_name },
+        });
+    }
+
+    fn request_restore_vault_entry(&mut self) {
+        let entries = self.filtered_vault_entries();
+        let Some(entry) = entries
+            .get(clamp_index(self.vault_selected, entries.len()))
+            .copied()
+        else {
+            self.set_banner(StatusLevel::Info, tr(self.language, "vault.empty"));
+            return;
+        };
+        let entry_id = entry.id.clone();
+        let original_path = PathBuf::from(&entry.original_path);
+        let badge = if entry.used_cow_clone {
+            tr(self.language, "vault.cow_badge")
+        } else {
+            tr(self.language, "vault.copy_badge")
+        };
+        let message = match self.language {
+            Language::En => format!(
+                "Restore vault snapshot [{badge}] ({}) to:\n{}",
+                format_bytes(entry.size_bytes),
+                original_path.display()
+            ),
+            Language::Vi => format!(
+                "Khôi phục bản sao Kho [{badge}] ({}) về:\n{}",
+                format_bytes(entry.size_bytes),
+                original_path.display()
+            ),
+        };
+        self.confirm_modal = Some(ConfirmModal {
+            title: tr(self.language, "vault.restore").to_string(),
+            message,
+            action: ConfirmAction::RestoreVaultEntry {
+                entry_id,
+                original_path,
+            },
+        });
+    }
+
+    fn request_prune_vault_expired(&mut self) {
+        let now = Utc::now();
+        let expired_count = self
+            .vault_entries
+            .iter()
+            .filter(|e| e.expires_at <= now)
+            .count();
+        let message = match self.language {
+            Language::En => format!(
+                "Prune expired Recovery Vault entries ({expired_count} expired of {} total)?",
+                self.vault_entries.len()
+            ),
+            Language::Vi => format!(
+                "Dọn các mục Kho khôi phục đã hết hạn ({expired_count} hết hạn / {} tổng)?",
+                self.vault_entries.len()
+            ),
+        };
+        self.confirm_modal = Some(ConfirmModal {
+            title: tr(self.language, "vault.prune_expired").to_string(),
+            message,
+            action: ConfirmAction::PruneVaultExpired,
+        });
+    }
+
+    fn request_repair_mp4(&mut self) {
+        let broken_path = self
+            .recovery_candidates
+            .iter()
+            .find(|c| {
+                c.extension.eq_ignore_ascii_case("mp4") || c.extension.eq_ignore_ascii_case("mov")
+            })
+            .and_then(|c| c.original_name.as_deref())
+            .map(|name| self.recovery_export_dest.join(name))
+            .unwrap_or_else(|| self.recovery_export_dest.join("broken.mp4"));
+        let reference_path = broken_path.with_file_name("reference.mp4");
+        let output_path = broken_path.with_file_name("repaired.mp4");
+        let message = format!(
+            "{}: {}\n{}: {}\n-> {}",
+            tr(self.language, "recovery.mp4_repair.broken"),
+            broken_path.display(),
+            tr(self.language, "recovery.mp4_repair.reference"),
+            reference_path.display(),
+            output_path.display()
+        );
+        self.confirm_modal = Some(ConfirmModal {
+            title: tr(self.language, "recovery.mp4_repair.title").to_string(),
+            message,
+            action: ConfirmAction::RepairMp4WithReference {
+                broken_path,
+                reference_path,
+                output_path,
+            },
         });
     }
 }

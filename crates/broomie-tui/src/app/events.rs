@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use broomie_core::cleaners::{CleanItem, CleanerCategory};
 use broomie_core::recovery::DdrescuePhase;
+use broomie_core::storage::{InstallTraceRecord, VaultEntryRecord};
 use broomie_core::{
     CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, Language, OptimizationOutcome,
     ScanProfile, clean_item_from_remnant, verify_cleanup_plan,
@@ -1763,6 +1764,220 @@ impl AppState {
             }
             CoreEvent::BootProfileReady(report) => {
                 self.boot_profile = Some(*report);
+            }
+            CoreEvent::InstallBaselineReady(snapshot) => {
+                self.finish_busy(BusyOp::InstallBaseline);
+                let msg = format!(
+                    "{}: {} ({} items)",
+                    tr(self.language, "install_trace.capture_before"),
+                    snapshot.label,
+                    snapshot.entries.len()
+                );
+                self.install_baseline = Some(*snapshot);
+                self.set_banner(StatusLevel::Success, msg);
+            }
+            CoreEvent::InstallDiffReady(report) => {
+                self.finish_busy(BusyOp::InstallDiff);
+                let record = InstallTraceRecord {
+                    id: report.trace_id.clone(),
+                    app_name: report.app_name.clone(),
+                    created_at: report.completed_at,
+                    roots: report
+                        .roots
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect(),
+                    added_paths: report
+                        .added_paths
+                        .iter()
+                        .map(|e| e.path.to_string_lossy().into_owned())
+                        .collect(),
+                    modified_paths: report
+                        .modified_paths
+                        .iter()
+                        .map(|e| e.path.to_string_lossy().into_owned())
+                        .collect(),
+                    total_added_bytes: report.total_added_bytes,
+                };
+                self.install_traces.retain(|t| t.id != record.id);
+                self.install_traces.insert(0, record);
+                self.install_trace_selected = 0;
+                let msg = format!(
+                    "{}: {} (+{} / ~{}, {})",
+                    tr(self.language, "install_trace.diff_after"),
+                    report.app_name,
+                    report.added_paths.len(),
+                    report.modified_paths.len(),
+                    format_bytes(report.total_added_bytes)
+                );
+                self.last_install_diff = Some(*report);
+                self.mark_dirty_and_clamp_selections();
+                self.set_banner(StatusLevel::Success, msg);
+            }
+            CoreEvent::InstallTracesReady(records) => {
+                self.finish_busy(BusyOp::InstallTraces);
+                self.install_traces = records;
+                self.install_trace_selected =
+                    clamp_index(self.install_trace_selected, self.install_traces.len());
+                self.mark_dirty_and_clamp_selections();
+            }
+            CoreEvent::InstallTraceDeleted { id, deleted } => {
+                self.finish_busy(BusyOp::InstallTraceDelete);
+                if deleted {
+                    self.install_traces.retain(|t| t.id != id);
+                    self.install_trace_selected =
+                        clamp_index(self.install_trace_selected, self.install_traces.len());
+                    self.mark_dirty_and_clamp_selections();
+                    let msg = format!("{}: {id}", tr(self.language, "install_trace.saved_traces"));
+                    self.set_banner_only(StatusLevel::Success, msg);
+                } else {
+                    self.set_banner_only(StatusLevel::Warning, format!("Trace {id} not found"));
+                }
+            }
+            CoreEvent::VaultProtected(outcome) => {
+                self.finish_busy(BusyOp::VaultProtect);
+                let badge = if outcome.entry.used_cow_clone {
+                    tr(self.language, "vault.cow_badge")
+                } else {
+                    tr(self.language, "vault.copy_badge")
+                };
+                let rec = VaultEntryRecord {
+                    id: outcome.entry.id.clone(),
+                    original_path: outcome.entry.original_path.to_string_lossy().into_owned(),
+                    vault_path: outcome.entry.vault_path.to_string_lossy().into_owned(),
+                    size_bytes: outcome.entry.size_bytes,
+                    blake3_hex: outcome.entry.content_hash.clone(),
+                    created_at: outcome.entry.created_at,
+                    expires_at: outcome.entry.expires_at,
+                    watched_root: outcome.entry.watched_root.to_string_lossy().into_owned(),
+                    used_cow_clone: outcome.entry.used_cow_clone,
+                };
+                self.vault_entries.retain(|e| e.id != rec.id);
+                self.vault_entries.insert(0, rec);
+                self.vault_selected = 0;
+                let msg = format!(
+                    "{}: {} [{badge}] ({})",
+                    tr(self.language, "vault.protect_file"),
+                    outcome.entry.original_path.display(),
+                    format_bytes(outcome.entry.size_bytes)
+                );
+                self.last_vault_protect = Some(*outcome);
+                self.mark_dirty_and_clamp_selections();
+                self.set_banner(StatusLevel::Success, msg);
+            }
+            CoreEvent::VaultEntriesReady(entries) => {
+                self.finish_busy(BusyOp::VaultList);
+                self.vault_entries = entries;
+                self.vault_selected = clamp_index(self.vault_selected, self.vault_entries.len());
+                self.mark_dirty_and_clamp_selections();
+            }
+            CoreEvent::VaultRestored(outcome) => {
+                self.finish_busy(BusyOp::VaultRestore);
+                let msg = format!(
+                    "{}: {} ({})",
+                    tr(self.language, "vault.restore"),
+                    outcome.destination.display(),
+                    format_bytes(outcome.bytes_written)
+                );
+                self.last_vault_restore = Some(*outcome);
+                self.set_banner(StatusLevel::Success, msg);
+            }
+            CoreEvent::VaultPruned(summary) => {
+                self.finish_busy(BusyOp::VaultPrune);
+                let now = Utc::now();
+                self.vault_entries.retain(|e| e.expires_at > now);
+                self.vault_selected = clamp_index(self.vault_selected, self.vault_entries.len());
+                self.mark_dirty_and_clamp_selections();
+                let msg = format!(
+                    "{}: {} ({})",
+                    tr(self.language, "vault.prune_expired"),
+                    summary.removed_count,
+                    format_bytes(summary.freed_bytes)
+                );
+                self.last_vault_prune = Some(summary);
+                self.set_banner(StatusLevel::Info, msg);
+            }
+            CoreEvent::Mp4RepairCompleted(report) => {
+                self.finish_busy(BusyOp::Mp4Repair);
+                let msg = format!(
+                    "{}: {} ({}v/{}a, {:.1}s, {})",
+                    tr(self.language, "recovery.mp4_repair.title"),
+                    report.output_path.display(),
+                    report.reconstructed_video_samples,
+                    report.reconstructed_audio_samples,
+                    report.estimated_duration_secs,
+                    format_bytes(report.bytes_written)
+                );
+                self.last_mp4_repair = Some(*report);
+                self.set_banner(StatusLevel::Success, msg);
+            }
+            CoreEvent::SpaceReclaimedAnalyticsReady(analytics) => {
+                self.finish_busy(BusyOp::SpaceReclaimedAnalytics);
+                self.space_analytics = Some(*analytics);
+            }
+            CoreEvent::SmartCareContextReady(evaluation) => {
+                self.finish_busy(BusyOp::SmartCareContext);
+                self.smart_care_context = Some(*evaluation);
+            }
+            CoreEvent::CleanerMlImported(report) => {
+                self.finish_busy(BusyOp::CleanerMlImport);
+                let (level, msg) = if !report.rejected_entries.is_empty() {
+                    (
+                        StatusLevel::Warning,
+                        format!(
+                            "{}: {} ({} {}, {} rejected)",
+                            tr(self.language, "rules.linter_rejected"),
+                            report.source_label,
+                            report.imported_rules.len(),
+                            tr(self.language, "dash.items"),
+                            report.rejected_entries.len()
+                        ),
+                    )
+                } else {
+                    (
+                        StatusLevel::Success,
+                        format!(
+                            "{}: {} ({} rules)",
+                            tr(self.language, "rules.import_cleanerml"),
+                            report.source_label,
+                            report.imported_rules.len()
+                        ),
+                    )
+                };
+                self.last_cleanerml_import = Some(*report);
+                self.set_banner(level, msg);
+            }
+            CoreEvent::CommunityRuleInstalled {
+                path,
+                rule_id,
+                warnings,
+                dry_run,
+            } => {
+                self.finish_busy(BusyOp::CommunityRuleInstall);
+                let msg = format!(
+                    "{}: {} -> {} ({} warnings)",
+                    tr(self.language, "rules.community_packs"),
+                    rule_id,
+                    path.display(),
+                    warnings.len()
+                );
+                self.last_community_rule_install = Some((path, rule_id, warnings, dry_run));
+                self.set_banner(StatusLevel::Success, msg);
+            }
+            CoreEvent::PackageOwnershipReady(report) => {
+                self.finish_busy(BusyOp::PackageOwnership);
+                let msg = format!(
+                    "{}: {} {} / {} {}",
+                    tr(self.language, "pkg_lens.title"),
+                    report.pkg_owned_files,
+                    tr(self.language, "pkg_lens.packaged"),
+                    report.unpackaged_files,
+                    tr(self.language, "pkg_lens.unpackaged")
+                );
+                self.package_ownership = Some(*report);
+                self.inspector_scroll = 0;
+                self.inspector_max_scroll = None;
+                self.set_banner_only(StatusLevel::Info, msg);
             }
             CoreEvent::Error(msg) => {
                 self.clear_busy();

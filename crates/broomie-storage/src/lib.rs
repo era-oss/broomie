@@ -5,18 +5,22 @@
 //! ([`MediaHashRecord`]), sentinel events ([`SentinelEventRecord`]), file recovery
 //! sessions/candidates ([`RecoverySessionRecord`], [`RecoveryCandidateRecord`]),
 //! exportable disk tree snapshots ([`DiskSnapshotRecord`]), predictive S.M.A.R.T.
-//! health samples ([`SmartSampleRecord`]), and privacy hardening rollback entries
-//! ([`PrivacyRollbackRecord`]) in `telemetry.db`.
+//! health samples ([`SmartSampleRecord`]), privacy hardening rollback entries
+//! ([`PrivacyRollbackRecord`]), install trace snapshots ([`InstallTraceRecord`]),
+//! and CoW recovery vault entries ([`VaultEntryRecord`]) in `telemetry.db`.
 
+pub mod analytics;
 pub mod audit;
 pub mod disk_snapshots;
 pub mod error;
+pub mod install_traces;
 pub mod media_cache;
 pub mod privacy_rollback;
 pub mod recovery;
 pub mod sentinel;
 pub mod smart_samples;
 pub mod snapshots;
+pub mod vault;
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -26,17 +30,20 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 
+pub use analytics::{CleanerReclaimedBucket, DailyReclaimedBucket, SpaceReclaimedAnalytics};
 pub use audit::AuditRecord;
 /// Alias for [`AuditRecord`].
 pub type AuditEntry = AuditRecord;
 pub use disk_snapshots::{DiskSnapshotRecord, DiskSnapshotSummary};
 pub use error::StorageError;
+pub use install_traces::InstallTraceRecord;
 pub use media_cache::MediaHashRecord;
 pub use privacy_rollback::PrivacyRollbackRecord;
 pub use recovery::{RecoveryCandidateFilter, RecoveryCandidateRecord, RecoverySessionRecord};
 pub use sentinel::SentinelEventRecord;
 pub use smart_samples::SmartSampleRecord;
 pub use snapshots::{DirGrowthRecord, DirSnapshot, ProcessWriteSample, ProcessWriteSummary};
+pub use vault::VaultEntryRecord;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -218,8 +225,38 @@ CREATE INDEX IF NOT EXISTS idx_privacy_rollback_rule_time
     ON privacy_rollback_entries (rule_id, applied_at_ms DESC);
 "#;
 
+const SCHEMA_V7: &str = r#"
+CREATE TABLE IF NOT EXISTS install_traces (
+    id                  TEXT PRIMARY KEY,
+    app_name            TEXT NOT NULL,
+    created_at          TEXT NOT NULL,
+    roots_json          TEXT NOT NULL,
+    added_paths_json    TEXT NOT NULL,
+    modified_paths_json TEXT NOT NULL,
+    total_added_bytes   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_install_traces_created_at
+    ON install_traces (created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS vault_entries (
+    id             TEXT PRIMARY KEY,
+    original_path  TEXT NOT NULL,
+    vault_path     TEXT NOT NULL,
+    size_bytes     INTEGER NOT NULL,
+    blake3_hex     TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    expires_at     TEXT NOT NULL,
+    watched_root   TEXT NOT NULL,
+    used_cow_clone INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_vault_entries_expires_at
+    ON vault_entries (expires_at ASC);
+CREATE INDEX IF NOT EXISTS idx_vault_entries_created_at
+    ON vault_entries (created_at DESC, id DESC);
+"#;
+
 /// Current SQLite schema version supported by this build.
-pub const LATEST_SCHEMA_VERSION: i64 = 6;
+pub const LATEST_SCHEMA_VERSION: i64 = 7;
 
 const DEFAULT_TELEMETRY_RETENTION_DAYS: i64 = 30;
 const DISK_SNAPSHOT_RETENTION_DAYS: i64 = 90;
@@ -275,18 +312,53 @@ impl StorageDb {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(StorageError::Io(err)),
         }
-        let conn = Connection::open_with_flags(
+        let open_and_validate = |conn: Connection| -> Result<Self, StorageError> {
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            conn.pragma_update(None, "query_only", "ON")?;
+            register_unicode_lower(&conn)?;
+            check_not_newer_schema(&conn)?;
+            Ok(Self {
+                conn: Mutex::new(conn),
+            })
+        };
+
+        let first = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.pragma_update(None, "query_only", "ON")?;
-        register_unicode_lower(&conn)?;
-        check_not_newer_schema(&conn)?;
-        tracing::debug!(path = %path.display(), "opened broomie storage database read-only");
-        Ok(Some(Self {
-            conn: Mutex::new(conn),
-        }))
+        )
+        .map_err(StorageError::from)
+        .and_then(&open_and_validate);
+
+        match first {
+            Ok(db) => {
+                tracing::debug!(path = %path.display(), "opened broomie storage database read-only");
+                Ok(Some(db))
+            }
+            Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(err, _)))
+                if matches!(
+                    err.code,
+                    rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen
+                ) =>
+            {
+                // WAL-mode databases opened strictly read-only fail with SQLITE_READONLY_DIRECTORY
+                // (extended code 776) if SQLite tries to create or recover the `-shm` index file.
+                // Retry with `immutable=1` so read-only MCP/sandbox readers never attempt writes.
+                let uri = Self::sqlite_readonly_immutable_uri(path);
+                let conn = Connection::open_with_flags(
+                    uri,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | OpenFlags::SQLITE_OPEN_URI
+                        | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                let db = open_and_validate(conn)?;
+                tracing::debug!(
+                    path = %path.display(),
+                    "opened broomie storage database read-only via immutable URI fallback"
+                );
+                Ok(Some(db))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Opens an isolated in-memory SQLite database with all schema migrations applied.
@@ -298,6 +370,26 @@ impl StorageDb {
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    fn sqlite_readonly_immutable_uri(path: &Path) -> String {
+        let raw = path.to_string_lossy();
+        let normalized = raw.replace('\\', "/");
+        let mut encoded = String::with_capacity(normalized.len() + 32);
+        encoded.push_str("file:");
+        if !normalized.starts_with('/') {
+            encoded.push('/');
+        }
+        for ch in normalized.chars() {
+            match ch {
+                '%' => encoded.push_str("%25"),
+                '?' => encoded.push_str("%3F"),
+                '#' => encoded.push_str("%23"),
+                _ => encoded.push(ch),
+            }
+        }
+        encoded.push_str("?mode=ro&immutable=1");
+        encoded
     }
 
     /// Deletes telemetry rows (`dir_snapshots`, `process_write_samples`) and finished
@@ -772,6 +864,117 @@ impl StorageDb {
             .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
         privacy_rollback::mark_privacy_rollback_reverted(&guard, id, reverted_at_ms)
     }
+
+    /// Inserts or updates an [`InstallTraceRecord`] keyed by `id`.
+    pub fn save_install_trace(&self, rec: &InstallTraceRecord) -> Result<(), StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        install_traces::save_install_trace(&guard, rec)
+    }
+
+    /// Lists up to `limit` [`InstallTraceRecord`] entries ordered newest first.
+    ///
+    /// Returns `Ok(Vec::new())` if `install_traces` is absent in a legacy read-only DB.
+    pub fn list_install_traces(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<InstallTraceRecord>, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        install_traces::list_install_traces(&guard, limit)
+    }
+
+    /// Fetches a single [`InstallTraceRecord`] by `id`.
+    ///
+    /// Returns `Ok(None)` if not found or if `install_traces` is absent in a legacy read-only DB.
+    pub fn get_install_trace(&self, id: &str) -> Result<Option<InstallTraceRecord>, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        install_traces::get_install_trace(&guard, id)
+    }
+
+    /// Deletes an install trace by `id`.
+    ///
+    /// Returns `Ok(true)` if a matching row was deleted, or `Ok(false)` otherwise.
+    pub fn delete_install_trace(&self, id: &str) -> Result<bool, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        install_traces::delete_install_trace(&guard, id)
+    }
+
+    /// Inserts or updates a [`VaultEntryRecord`] keyed by `id`.
+    pub fn insert_vault_entry(&self, rec: &VaultEntryRecord) -> Result<(), StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        vault::insert_vault_entry(&guard, rec)
+    }
+
+    /// Lists up to `limit` [`VaultEntryRecord`] entries ordered newest first.
+    ///
+    /// Returns `Ok(Vec::new())` if `vault_entries` is absent in a legacy read-only DB.
+    pub fn list_vault_entries(&self, limit: usize) -> Result<Vec<VaultEntryRecord>, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        vault::list_vault_entries(&guard, limit)
+    }
+
+    /// Fetches a single [`VaultEntryRecord`] by `id`.
+    ///
+    /// Returns `Ok(None)` if not found or if `vault_entries` is absent in a legacy read-only DB.
+    pub fn get_vault_entry(&self, id: &str) -> Result<Option<VaultEntryRecord>, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        vault::get_vault_entry(&guard, id)
+    }
+
+    /// Deletes a recovery vault entry by `id`.
+    ///
+    /// Returns `Ok(true)` if a matching row was deleted, or `Ok(false)` otherwise.
+    pub fn delete_vault_entry(&self, id: &str) -> Result<bool, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        vault::delete_vault_entry(&guard, id)
+    }
+
+    /// Atomically removes all recovery vault entries whose `expires_at <= now` and returns them.
+    pub fn prune_expired_vault_entries(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<VaultEntryRecord>, StorageError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        vault::prune_expired_vault_entries(&mut guard, now)
+    }
+
+    /// Aggregates actual non-dry-run reclaimed space from `audit_logs` within the last `days` days.
+    pub fn reclaimed_space_analytics(
+        &self,
+        days: i64,
+    ) -> Result<SpaceReclaimedAnalytics, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::Lock("storage mutex poisoned".to_string()))?;
+        analytics::query_reclaimed_space_analytics(&guard, days)
+    }
 }
 
 pub(crate) fn is_missing_table_error(err: &rusqlite::Error) -> bool {
@@ -961,6 +1164,10 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
     if current_version < 6 {
         tx.execute_batch(SCHEMA_V6)?;
         tx.execute("INSERT INTO schema_migrations (version) VALUES (6)", [])?;
+    }
+    if current_version < 7 {
+        tx.execute_batch(SCHEMA_V7)?;
+        tx.execute("INSERT INTO schema_migrations (version) VALUES (7)", [])?;
     }
     tx.commit()?;
     Ok(())
@@ -2880,5 +3087,127 @@ mod tests {
         let decoded: PrivacyRollbackRecord =
             serde_json::from_str(&json).expect("deserialize PrivacyRollbackRecord");
         assert_eq!(decoded, ssh_after[0]);
+    }
+
+    #[test]
+    fn schema_v6_to_v7_upgrade_is_idempotent_and_readonly_v6_degrades_gracefully() {
+        let tmp = TempDir::new().expect("tempdir");
+        let v6_path = tmp.path().join("legacy_v6.db");
+
+        {
+            let conn = Connection::open(&v6_path).expect("create raw v6");
+            conn.execute_batch(SCHEMA_V1).expect("v1");
+            conn.execute_batch(SCHEMA_V2).expect("v2");
+            conn.execute_batch(SCHEMA_V3).expect("v3");
+            conn.execute(
+                "ALTER TABLE recovery_sessions ADD COLUMN last_scanned_offset INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .expect("v4 col 1");
+            conn.execute(
+                "ALTER TABLE media_hashes ADD COLUMN is_lossless INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .expect("v4 col 2");
+            conn.execute_batch(SCHEMA_V4_INDEXES).expect("v4 indexes");
+            conn.execute_batch(SCHEMA_V5).expect("v5");
+            conn.execute_batch(SCHEMA_V6).expect("v6");
+            for v in 1..=6 {
+                conn.execute("INSERT INTO schema_migrations (version) VALUES (?1)", [v])
+                    .expect("record migration");
+            }
+            conn.execute(
+                "INSERT INTO privacy_rollback_entries (
+                    rule_id, target_key, previous_value, applied_value, applied_at_ms, reverted_at_ms
+                 ) VALUES ('privacy.test', 'k', '1', '0', 1000, NULL)",
+                [],
+            )
+            .expect("seed v6 row");
+        }
+
+        // Read-only V6 database opens cleanly and V7 queries degrade gracefully.
+        let ro_v6 = StorageDb::open_read_only(&v6_path)
+            .expect("open v6 ro")
+            .expect("v6 exists");
+        assert!(
+            ro_v6
+                .list_install_traces(10)
+                .expect("v6 ro traces")
+                .is_empty()
+        );
+        assert!(
+            ro_v6
+                .get_install_trace("x")
+                .expect("v6 ro get trace")
+                .is_none()
+        );
+        assert!(
+            ro_v6
+                .list_vault_entries(10)
+                .expect("v6 ro vault")
+                .is_empty()
+        );
+        assert!(
+            ro_v6
+                .get_vault_entry("x")
+                .expect("v6 ro get vault")
+                .is_none()
+        );
+        let now = utc_ms(Utc::now());
+        assert!(ro_v6.prune_expired_vault_entries(now).is_err());
+        drop(ro_v6);
+
+        // RW open upgrades V6 -> V7 and preserves existing V6 rows.
+        let db1 = StorageDb::open(&v6_path).expect("upgrade v6 -> v7");
+        assert_eq!(
+            db1.list_privacy_rollbacks(None, 10)
+                .expect("v6 row preserved")
+                .len(),
+            1
+        );
+        db1.save_install_trace(&InstallTraceRecord {
+            id: "tr-v7".to_string(),
+            app_name: "Demo".to_string(),
+            created_at: now,
+            roots: vec!["/Applications".to_string()],
+            added_paths: vec!["/Applications/Demo.app".to_string()],
+            modified_paths: vec![],
+            total_added_bytes: 1024,
+        })
+        .expect("insert v7 trace");
+        drop(db1);
+
+        // Reopening is idempotent and registers schema v7 + new indexes once.
+        let db2 = StorageDb::open(&v6_path).expect("reopen v7");
+        let guard = db2.conn.lock().expect("lock");
+        let max_ver: i64 = guard
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .expect("max version");
+        assert_eq!(max_ver, LATEST_SCHEMA_VERSION);
+        let v7_count: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = 7",
+                [],
+                |r| r.get(0),
+            )
+            .expect("v7 count");
+        assert_eq!(v7_count, 1);
+
+        for idx_name in [
+            "idx_install_traces_created_at",
+            "idx_vault_entries_expires_at",
+            "idx_vault_entries_created_at",
+        ] {
+            let exists: i64 = guard
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [idx_name],
+                    |r| r.get(0),
+                )
+                .expect("check v7 index");
+            assert_eq!(exists, 1, "index {idx_name} must exist");
+        }
     }
 }

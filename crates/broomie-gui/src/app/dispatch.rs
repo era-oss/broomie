@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use broomie_core::analyzer::{BasketAddOutcome, DedupeAction, LargeOldFilter, UpgradePlan};
-use broomie_core::cleaners::CleanItem;
+use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_core::platform::{ElevationCredential, ElevationPassword, PrivilegeLevel};
 use broomie_core::recovery::{
     DdrescueOptions, MediaCategory, RecoveryScanConfig, RecoverySourceKind, ScanCategories,
@@ -257,6 +257,141 @@ fn build_delete_recovery_session_modal(
         total_bytes: 0,
         mode: None,
         action: GuiConfirmAction::DeleteRecoverySession { session_id },
+    }
+}
+
+fn build_delete_install_trace_modal(
+    lang: broomie_core::Language,
+    id: String,
+    app_name: &str,
+) -> GuiConfirmModal {
+    GuiConfirmModal {
+        title: tr(lang, "install_trace.saved_traces").to_string(),
+        message: format!("Delete saved install trace for '{app_name}' ({id})?"),
+        is_danger: true,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::DeleteInstallTrace { id },
+    }
+}
+
+fn build_clean_install_trace_modal(gui: &GuiState, trace_id: &str) -> Option<GuiConfirmModal> {
+    let trace = gui.install_traces.iter().find(|t| t.id == trace_id)?;
+    let items: Vec<CleanItem> = trace
+        .added_paths
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| CleanItem {
+            id: format!("install_trace:{}:{}", trace.id, idx),
+            cleaner_id: "install_trace".to_string(),
+            category: CleanerCategory::Remnant,
+            label: format!("{} ({})", trace.app_name, p),
+            path: PathBuf::from(p),
+            allowed_root: None,
+            size_bytes: 0,
+            file_count: 1,
+            risk: RiskLevel::Caution,
+            method: CleanMethod::FileDelete,
+            requires_elevation: None,
+            selected_by_default: false,
+            active_pids: Vec::new(),
+            notes: Some(format!("Captured by Install Trace '{}'", trace.app_name)),
+            activity: None,
+        })
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    let mode = gui.deletion_mode;
+    Some(confirm_modal_for_clean(
+        gui,
+        items.clone(),
+        mode,
+        GuiConfirmAction::CleanItems {
+            section: GuiSection::AppsStartup,
+            items,
+            mode,
+        },
+    ))
+}
+
+fn build_restore_vault_entry_modal(
+    gui: &GuiState,
+    entry_id: String,
+    dest_override: Option<PathBuf>,
+) -> Option<GuiConfirmModal> {
+    let entry = gui
+        .recovery
+        .vault_entries
+        .iter()
+        .find(|e| e.id == entry_id)?;
+    let lang = gui.active_lang();
+    let dry_run = gui.recovery.dry_run;
+    let dest_label = dest_override
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| entry.original_path.clone());
+    Some(GuiConfirmModal {
+        title: tr(lang, "vault.restore").to_string(),
+        message: format!(
+            "Restore vault snapshot ({}) to {dest_label}{}?",
+            format_bytes(entry.size_bytes),
+            if dry_run { " [Dry-Run]" } else { "" }
+        ),
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: entry.size_bytes,
+        mode: None,
+        action: GuiConfirmAction::RestoreVaultEntry {
+            entry_id,
+            dest_override,
+            conflict_policy: gui.recovery.conflict_policy,
+            dry_run,
+        },
+    })
+}
+
+fn build_prune_vault_expired_modal(lang: broomie_core::Language) -> GuiConfirmModal {
+    GuiConfirmModal {
+        title: tr(lang, "vault.prune_expired").to_string(),
+        message: "Remove expired Recovery Vault snapshots and reclaim vault quota space?"
+            .to_string(),
+        is_danger: true,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: 0,
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::PruneVaultExpired,
+    }
+}
+
+fn build_install_community_rule_modal(
+    lang: broomie_core::Language,
+    filename: String,
+    raw_toml: String,
+) -> GuiConfirmModal {
+    GuiConfirmModal {
+        title: tr(lang, "rules.community_packs").to_string(),
+        message: format!(
+            "Validate with safety linter and install community rule pack '{filename}'?"
+        ),
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: raw_toml.len() as u64,
+        mode: None,
+        action: GuiConfirmAction::InstallCommunityRulePack {
+            filename,
+            raw_toml,
+            dry_run: false,
+        },
     }
 }
 
@@ -1020,6 +1155,129 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
                 !gui.settings_draft.enable_packet_bandwidth_probe;
             gui.settings_dirty = true;
         }
+        GuiAction::SetInstallTraceAppName(name) => {
+            gui.install_trace_app_name = name.clone();
+        }
+        GuiAction::SetVaultProtectPath(path) => {
+            gui.recovery.vault_protect_path = if path.as_os_str().is_empty() {
+                None
+            } else {
+                Some(path.clone())
+            };
+            #[cfg(feature = "rune-ui")]
+            {
+                let disp = path.to_string_lossy().into_owned();
+                if gui.widgets.vault_protect_path_edit.text != disp {
+                    gui.widgets.vault_protect_path_edit.text = disp;
+                }
+            }
+        }
+        GuiAction::ToggleVaultEnabled => {
+            gui.settings_draft.vault_config.enabled = !gui.settings_draft.vault_config.enabled;
+            gui.settings_dirty = true;
+        }
+        GuiAction::SetVaultMaxQuotaMb(mb) => {
+            let clamped = (*mb).max(64);
+            gui.settings_draft.vault_config.max_total_bytes = clamped.saturating_mul(1024 * 1024);
+            gui.settings_dirty = true;
+        }
+        GuiAction::SetVaultRetentionDays(days) => {
+            gui.settings_draft.vault_config.retention_days = (*days).max(1);
+            gui.settings_dirty = true;
+        }
+        GuiAction::SetMp4BrokenPath(path) => {
+            gui.recovery.mp4_broken_path = if path.as_os_str().is_empty() {
+                None
+            } else {
+                Some(path.clone())
+            };
+            #[cfg(feature = "rune-ui")]
+            {
+                let disp = path.to_string_lossy().into_owned();
+                if gui.widgets.mp4_broken_path_edit.text != disp {
+                    gui.widgets.mp4_broken_path_edit.text = disp;
+                }
+            }
+        }
+        GuiAction::SetMp4ReferencePath(path) => {
+            gui.recovery.mp4_reference_path = if path.as_os_str().is_empty() {
+                None
+            } else {
+                Some(path.clone())
+            };
+            #[cfg(feature = "rune-ui")]
+            {
+                let disp = path.to_string_lossy().into_owned();
+                if gui.widgets.mp4_reference_path_edit.text != disp {
+                    gui.widgets.mp4_reference_path_edit.text = disp;
+                }
+            }
+        }
+        GuiAction::SetMp4OutputPath(path) => {
+            gui.recovery.mp4_output_path = if path.as_os_str().is_empty() {
+                None
+            } else {
+                Some(path.clone())
+            };
+            #[cfg(feature = "rune-ui")]
+            {
+                let disp = path.to_string_lossy().into_owned();
+                if gui.widgets.mp4_output_path_edit.text != disp {
+                    gui.widgets.mp4_output_path_edit.text = disp;
+                }
+            }
+        }
+        GuiAction::ToggleSmartCareScheduleEnabled => {
+            gui.settings_draft.smart_care_schedule.enabled =
+                !gui.settings_draft.smart_care_schedule.enabled;
+            gui.settings_dirty = true;
+        }
+        GuiAction::ToggleSmartCareDeferBattery => {
+            gui.settings_draft.smart_care_schedule.defer_on_battery =
+                !gui.settings_draft.smart_care_schedule.defer_on_battery;
+            gui.settings_dirty = true;
+        }
+        GuiAction::ToggleSmartCareDeferActiveAgents => {
+            gui.settings_draft
+                .smart_care_schedule
+                .defer_when_agents_active = !gui
+                .settings_draft
+                .smart_care_schedule
+                .defer_when_agents_active;
+            gui.settings_dirty = true;
+        }
+        GuiAction::SetSmartCareQuietHours { start, end } => {
+            gui.settings_draft.smart_care_schedule.quiet_hours_start = start.map(|h| h % 24);
+            gui.settings_draft.smart_care_schedule.quiet_hours_end = end.map(|h| h % 24);
+            gui.settings_dirty = true;
+        }
+        GuiAction::SetSmartCareLowDiskThreshold(pct) => {
+            gui.settings_draft
+                .smart_care_schedule
+                .low_disk_alert_free_percent = (*pct).min(95);
+            gui.settings_dirty = true;
+        }
+        GuiAction::SetCleanerMlXml(xml) => {
+            gui.cleanerml_xml_draft = xml.clone();
+            #[cfg(feature = "rune-ui")]
+            if gui.widgets.cleanerml_xml_edit.text != *xml {
+                gui.widgets.cleanerml_xml_edit.text = xml.clone();
+            }
+        }
+        GuiAction::SetCommunityRuleFilename(name) => {
+            gui.community_rule_filename = name.clone();
+            #[cfg(feature = "rune-ui")]
+            if gui.widgets.community_rule_filename_edit.text != *name {
+                gui.widgets.community_rule_filename_edit.text = name.clone();
+            }
+        }
+        GuiAction::SetCommunityRuleToml(toml) => {
+            gui.community_rule_toml_draft = toml.clone();
+            #[cfg(feature = "rune-ui")]
+            if gui.widgets.community_rule_toml_edit.text != *toml {
+                gui.widgets.community_rule_toml_edit.text = toml.clone();
+            }
+        }
         GuiAction::ResetSettingsDraft => {
             gui.settings_draft = gui.config.clone();
             gui.settings_dirty = false;
@@ -1437,6 +1695,30 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
                             if dry_run { " (dry-run)" } else { "" }
                         );
                     }
+                    GuiConfirmAction::DeleteInstallTrace { id } => {
+                        gui.install_traces.retain(|t| t.id != id);
+                        gui.status_message = format!("Deleted install trace {id}");
+                    }
+                    GuiConfirmAction::RestoreVaultEntry {
+                        entry_id, dry_run, ..
+                    } => {
+                        gui.status_message = format!(
+                            "Restoring vault entry {entry_id}{}...",
+                            if dry_run { " (dry-run)" } else { "" }
+                        );
+                    }
+                    GuiConfirmAction::PruneVaultExpired => {
+                        gui.status_message =
+                            "Pruning expired Recovery Vault entries...".to_string();
+                    }
+                    GuiConfirmAction::InstallCommunityRulePack {
+                        filename, dry_run, ..
+                    } => {
+                        gui.status_message = format!(
+                            "Installing community rule '{filename}'{}...",
+                            if dry_run { " (dry-run)" } else { "" }
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -1711,6 +1993,86 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
         }
         GuiAction::InspectFileMetadata(path) => {
             gui.status_message = format!("Inspecting metadata for {}...", path.display());
+        }
+        GuiAction::CaptureInstallBaseline { label } => {
+            gui.status_message = format!("Capturing install baseline '{label}'...");
+        }
+        GuiAction::DiffInstallTrace { app_name } => {
+            gui.status_message = format!("Diffing install changes for '{app_name}'...");
+        }
+        GuiAction::RefreshInstallTraces => {
+            gui.status_message = tr(gui.active_lang(), "install_trace.saved_traces").to_string();
+        }
+        GuiAction::RequestDeleteInstallTrace(id) => {
+            let app_name = gui
+                .install_traces
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.app_name.clone())
+                .unwrap_or_else(|| id.clone());
+            gui.confirm_modal = Some(build_delete_install_trace_modal(
+                gui.active_lang(),
+                id,
+                &app_name,
+            ));
+        }
+        GuiAction::CleanInstallTrace(id) => {
+            if let Some(modal) = build_clean_install_trace_modal(gui, &id) {
+                gui.confirm_modal = Some(modal);
+            } else {
+                gui.status_message = "No added files to clean in this trace".to_string();
+            }
+        }
+        GuiAction::RefreshVaultEntries => {
+            gui.status_message = tr(gui.active_lang(), "vault.title").to_string();
+        }
+        GuiAction::RequestProtectFileInVault { path, .. } => {
+            gui.status_message = format!("Protecting {} in Recovery Vault...", path.display());
+        }
+        GuiAction::RequestRestoreVaultEntry {
+            entry_id,
+            dest_override,
+        } => {
+            if let Some(modal) = build_restore_vault_entry_modal(gui, entry_id, dest_override) {
+                gui.confirm_modal = Some(modal);
+            }
+        }
+        GuiAction::RequestPruneVaultExpired => {
+            gui.confirm_modal = Some(build_prune_vault_expired_modal(gui.active_lang()));
+        }
+        GuiAction::RunMp4Repair { dry_run } => {
+            gui.status_message = format!(
+                "{}{}...",
+                tr(gui.active_lang(), "recovery.mp4_repair.run"),
+                if dry_run { " (dry-run)" } else { "" }
+            );
+        }
+        GuiAction::RefreshSpaceReclaimedAnalytics { days } => {
+            gui.status_message = format!("Loading space-reclaimed analytics ({days}d)...");
+        }
+        GuiAction::EvaluateSmartCareContext => {
+            gui.status_message = "Evaluating Smart Care context policy...".to_string();
+        }
+        GuiAction::ImportCleanerMlXml { source_label, .. } => {
+            gui.status_message = format!("Linting CleanerML '{source_label}'...");
+        }
+        GuiAction::InstallCommunityRulePack {
+            filename,
+            raw_toml,
+            dry_run,
+        } => {
+            if dry_run {
+                gui.status_message = format!("Dry-run linting rule pack '{filename}'...");
+            } else {
+                gui.confirm_modal = Some(build_install_community_rule_modal(
+                    gui.active_lang(),
+                    filename,
+                    raw_toml,
+                ));
+            }
+        }
+        GuiAction::InspectPackageDiskOwnership => {
+            gui.status_message = tr(gui.active_lang(), "pkg_lens.title").to_string();
         }
         _ => {}
     }
@@ -3490,6 +3852,162 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 );
             }
         }
+        GuiAction::CaptureInstallBaseline { label } => {
+            let clean_label = if label.trim().is_empty() {
+                "pre-install".to_string()
+            } else {
+                label.trim().to_string()
+            };
+            s.gui.busy = true;
+            s.spawn_command(
+                TaskSlot::Apps,
+                CoreCommand::CaptureInstallBaseline {
+                    label: clean_label,
+                    roots: None,
+                },
+            );
+        }
+        GuiAction::DiffInstallTrace { app_name } => {
+            if let Some(before) = s.gui.install_baseline.clone() {
+                let resolved_name = if app_name.trim().is_empty() {
+                    before.label.clone()
+                } else {
+                    app_name.trim().to_string()
+                };
+                s.gui.busy = true;
+                s.spawn_command(
+                    TaskSlot::Apps,
+                    CoreCommand::DiffAndSaveInstallTrace {
+                        app_name: resolved_name,
+                        before: Box::new(before),
+                    },
+                );
+            }
+        }
+        GuiAction::RefreshInstallTraces => {
+            s.spawn_command(TaskSlot::Apps, CoreCommand::ListInstallTraces { limit: 50 });
+        }
+        GuiAction::RequestDeleteInstallTrace(id) => {
+            let app_name = s
+                .gui
+                .install_traces
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.app_name.clone())
+                .unwrap_or_else(|| id.clone());
+            s.gui.confirm_modal = Some(build_delete_install_trace_modal(
+                s.gui.active_lang(),
+                id,
+                &app_name,
+            ));
+        }
+        GuiAction::CleanInstallTrace(id) => {
+            if let Some(modal) = build_clean_install_trace_modal(&s.gui, &id) {
+                s.gui.confirm_modal = Some(modal);
+            } else {
+                s.gui.status_message = "No added files to clean in this trace".to_string();
+            }
+        }
+        GuiAction::RefreshVaultEntries => {
+            s.spawn_command(
+                TaskSlot::RecoveryMeta,
+                CoreCommand::ListVaultEntries { limit: 100 },
+            );
+        }
+        GuiAction::RequestProtectFileInVault { path, watched_root } => {
+            s.gui.busy = true;
+            s.spawn_command(
+                TaskSlot::RecoveryMeta,
+                CoreCommand::ProtectFileInVault { path, watched_root },
+            );
+        }
+        GuiAction::RequestRestoreVaultEntry {
+            entry_id,
+            dest_override,
+        } => {
+            if let Some(modal) = build_restore_vault_entry_modal(&s.gui, entry_id, dest_override) {
+                s.gui.confirm_modal = Some(modal);
+            }
+        }
+        GuiAction::RequestPruneVaultExpired => {
+            s.gui.confirm_modal = Some(build_prune_vault_expired_modal(s.gui.active_lang()));
+        }
+        GuiAction::RunMp4Repair { dry_run } => {
+            if let (Some(broken_path), Some(reference_path), Some(output_path)) = (
+                s.gui.recovery.mp4_broken_path.clone(),
+                s.gui.recovery.mp4_reference_path.clone(),
+                s.gui.recovery.effective_mp4_output_path(),
+            ) {
+                s.gui.busy = true;
+                s.spawn_command(
+                    TaskSlot::RecoveryExport,
+                    CoreCommand::RepairMp4WithReference {
+                        broken_path,
+                        reference_path,
+                        output_path,
+                        dry_run,
+                    },
+                );
+            }
+        }
+        GuiAction::RefreshSpaceReclaimedAnalytics { days } => {
+            s.spawn_command(
+                TaskSlot::DashboardInit,
+                CoreCommand::GetSpaceReclaimedAnalytics { days },
+            );
+        }
+        GuiAction::EvaluateSmartCareContext => {
+            s.spawn_command(
+                TaskSlot::DashboardInit,
+                CoreCommand::EvaluateSmartCareContext {
+                    policy_override: None,
+                },
+            );
+        }
+        GuiAction::ImportCleanerMlXml { source_label, xml } => {
+            if !xml.trim().is_empty() {
+                s.spawn_command(
+                    TaskSlot::Optimize,
+                    CoreCommand::ImportCleanerMlXml { source_label, xml },
+                );
+            }
+        }
+        GuiAction::InstallCommunityRulePack {
+            filename,
+            raw_toml,
+            dry_run,
+        } => {
+            if dry_run {
+                s.spawn_command(
+                    TaskSlot::Optimize,
+                    CoreCommand::InstallCommunityRulePack {
+                        filename,
+                        raw_toml,
+                        dry_run: true,
+                    },
+                );
+            } else {
+                s.gui.confirm_modal = Some(build_install_community_rule_modal(
+                    s.gui.active_lang(),
+                    filename,
+                    raw_toml,
+                ));
+            }
+        }
+        GuiAction::InspectPackageDiskOwnership => {
+            let root = if s.gui.disk_root.as_os_str().is_empty() {
+                s.home_dir.clone()
+            } else {
+                s.gui.disk_root.clone()
+            };
+            s.spawn_command(
+                TaskSlot::DiskTree,
+                CoreCommand::InspectPackageDiskOwnership {
+                    root,
+                    max_files: 5_000,
+                },
+            );
+        }
         _ => {}
     }
 
@@ -3763,6 +4281,44 @@ fn execute_confirmed_action(s: &mut RuneAppState, action: GuiConfirmAction) {
             s.tasks.spawn_command(
                 TaskSlot::Mutation,
                 CoreCommand::ApplyUniversalUpgrade { plan, dry_run },
+            );
+        }
+        GuiConfirmAction::DeleteInstallTrace { id } => {
+            s.tasks
+                .spawn_command(TaskSlot::Apps, CoreCommand::DeleteInstallTrace { id });
+        }
+        GuiConfirmAction::RestoreVaultEntry {
+            entry_id,
+            dest_override,
+            conflict_policy,
+            dry_run,
+        } => {
+            s.tasks.spawn_command(
+                TaskSlot::RecoveryExport,
+                CoreCommand::RestoreVaultEntry {
+                    entry_id,
+                    dest_override,
+                    conflict_policy,
+                    dry_run,
+                },
+            );
+        }
+        GuiConfirmAction::PruneVaultExpired => {
+            s.tasks
+                .spawn_command(TaskSlot::RecoveryMeta, CoreCommand::PruneVaultExpired);
+        }
+        GuiConfirmAction::InstallCommunityRulePack {
+            filename,
+            raw_toml,
+            dry_run,
+        } => {
+            s.tasks.spawn_command(
+                TaskSlot::Mutation,
+                CoreCommand::InstallCommunityRulePack {
+                    filename,
+                    raw_toml,
+                    dry_run,
+                },
             );
         }
         GuiConfirmAction::ApplyUpdate => {

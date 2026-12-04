@@ -539,11 +539,33 @@ pub fn is_protected_cleaner_target(path: &Path) -> bool {
         &[".claude", "tasks"],
         &[".claude", "plugins"],
         &[".claude", "skills"],
+        &[".claude", "commands"],
+        &[".claude", "agents"],
+        &[".claude", "hooks"],
+        &[".codex", "auth.json"],
+        &[".codex", "config.toml"],
         &[".codex", "sessions"],
         &[".codex", "sqlite"],
         &[".codex", "memories"],
+        &[".codex", "skills"],
         &["devin", "cli"],
+        &[".gemini", "oauth_creds.json"],
+        &[".gemini", "google_accounts.json"],
+        &[".gemini", "config", "mcp_config.json"],
+        &[".gemini", "antigravity", "brain"],
         &[".gemini", "antigravity-cli"],
+        &["opencode", "auth.json"],
+        &["amp", "secrets.json"],
+        &["goose", "secrets.yaml"],
+        &[".factory", "auth.json"],
+        &[".pi", "agent", "auth.json"],
+        &[".augment", "session.json"],
+        &[".qwen", "oauth_creds.json"],
+        &[".openclaw", "credentials"],
+        &[".openclaw", "workspace"],
+        &[".copilot", "mcp-secrets"],
+        &[".copilot", "mcp-oauth-config"],
+        &[".continue", "config.yaml"],
         &["service worker", "scriptcache"],
         &["service worker", "database"],
     ];
@@ -556,7 +578,14 @@ pub fn is_protected_cleaner_target(path: &Path) -> bool {
     }
 
     for seg in &segs {
-        if *seg == "extension settings"
+        if *seg == ".claude.json"
+            || *seg == ".credentials.json"
+            || *seg == ".mcp-auth"
+            || *seg == "claude.md"
+            || *seg == "agents.md"
+            || *seg == "gemini.md"
+            || *seg == "threads-db.0.mdb"
+            || *seg == "extension settings"
             || seg.contains("extension settings")
             || seg.contains("dev.orbstack")
             || *seg == "com.apple.e5rt.e5bundlecache"

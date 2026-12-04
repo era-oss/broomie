@@ -15,11 +15,13 @@ use broomie_mcp::{
     MCP_PROTOCOL_VERSION, TOOL_AUDIT_PERMISSIONS, TOOL_AUDIT_PERSISTENCE,
     TOOL_AUDIT_SECRET_HYGIENE, TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DEV_INFRA_SUMMARY,
     TOOL_DIFF_DISK_SNAPSHOTS, TOOL_EXPORT_MACHINE_BUNDLE, TOOL_FIND_LARGE_FILES, TOOL_JUNK_REPORT,
-    TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS, TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES,
-    TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_PLAN_CLEANUP, TOOL_PLAN_UNIVERSAL_UPGRADE,
-    TOOL_PROFILE_BOOT_TIME, TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH,
-    TOOL_SCAN_AGENT_STORAGE, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES,
-    TOOL_SCAN_OPTIMIZATIONS, TOOL_SEARCH_LOST_PARTITIONS, TOOL_SMART_CARE, TOOL_SYSTEM_HEALTH,
+    TOOL_LINT_CLEANERML, TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS, TOOL_LIST_BROWSER_EXTENSIONS,
+    TOOL_LIST_GIT_WORKTREES, TOOL_LIST_INSTALL_TRACES, TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH,
+    TOOL_LIST_VAULT_ENTRIES, TOOL_PACKAGE_DISK_OWNERSHIP, TOOL_PLAN_CLEANUP,
+    TOOL_PLAN_UNIVERSAL_UPGRADE, TOOL_PROFILE_BOOT_TIME, TOOL_SAMPLE_DEEP_SENSORS,
+    TOOL_SAMPLE_PROCESS_BANDWIDTH, TOOL_SCAN_AGENT_STORAGE, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK,
+    TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS, TOOL_SEARCH_LOST_PARTITIONS,
+    TOOL_SMART_CARE, TOOL_SMART_CARE_CONTEXT, TOOL_SPACE_RECLAIMED_ANALYTICS, TOOL_SYSTEM_HEALTH,
     TOOL_VOLUME_SPACE_BREAKDOWN, error_codes, handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
@@ -105,7 +107,7 @@ async fn initialize_ping_and_notifications() {
 }
 
 #[tokio::test]
-async fn tools_list_exposes_only_twenty_nine_read_only_tools() {
+async fn tools_list_exposes_only_thirty_five_read_only_tools() {
     let backend = mock_backend();
 
     let resp = rpc(
@@ -121,7 +123,7 @@ async fn tools_list_exposes_only_twenty_nine_read_only_tools() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools should be an array");
-    assert_eq!(tools.len(), 29);
+    assert_eq!(tools.len(), 35);
 
     let names: HashSet<&str> = tools
         .iter()
@@ -159,6 +161,12 @@ async fn tools_list_exposes_only_twenty_nine_read_only_tools() {
             TOOL_SAMPLE_PROCESS_BANDWIDTH,
             TOOL_SAMPLE_DEEP_SENSORS,
             TOOL_PROFILE_BOOT_TIME,
+            TOOL_LIST_INSTALL_TRACES,
+            TOOL_LIST_VAULT_ENTRIES,
+            TOOL_SPACE_RECLAIMED_ANALYTICS,
+            TOOL_SMART_CARE_CONTEXT,
+            TOOL_LINT_CLEANERML,
+            TOOL_PACKAGE_DISK_OWNERSHIP,
         ])
     );
 
@@ -166,7 +174,9 @@ async fn tools_list_exposes_only_twenty_nine_read_only_tools() {
         let lower = name.to_ascii_lowercase();
         assert!(
             !lower.contains("apply")
-                && (!lower.contains("clean") || *name == TOOL_PLAN_CLEANUP)
+                && (!lower.contains("clean")
+                    || *name == TOOL_PLAN_CLEANUP
+                    || *name == TOOL_LINT_CLEANERML)
                 && !lower.contains("reap")
                 && !lower.contains("delete")
                 && !lower.contains("shred")
@@ -174,6 +184,10 @@ async fn tools_list_exposes_only_twenty_nine_read_only_tools() {
                 && !lower.contains("restore")
                 && (!lower.contains("export") || *name == TOOL_EXPORT_MACHINE_BUNDLE)
                 && (!lower.contains("upgrade") || *name == TOOL_PLAN_UNIVERSAL_UPGRADE)
+                && (!lower.contains("install") || *name == TOOL_LIST_INSTALL_TRACES)
+                && !lower.contains("protect")
+                && !lower.contains("prune")
+                && !lower.contains("repair")
                 && !lower.contains("ddrescue")
                 && !lower.contains("basket")
                 && !lower.contains("write")
@@ -398,6 +412,61 @@ async fn tools_list_exposes_only_twenty_nine_read_only_tools() {
     assert_eq!(
         plan_props["deletion_mode"]["enum"],
         json!(["trash", "dry_run"])
+    );
+
+    let list_traces = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_LIST_INSTALL_TRACES)
+        .expect("broomie_list_install_traces descriptor");
+    assert_eq!(
+        list_traces["inputSchema"]["properties"]["limit"]["maximum"],
+        200
+    );
+
+    let list_vault = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_LIST_VAULT_ENTRIES)
+        .expect("broomie_list_vault_entries descriptor");
+    assert_eq!(
+        list_vault["inputSchema"]["properties"]["limit"]["maximum"],
+        500
+    );
+
+    let reclaimed = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_SPACE_RECLAIMED_ANALYTICS)
+        .expect("broomie_space_reclaimed_analytics descriptor");
+    assert_eq!(
+        reclaimed["inputSchema"]["properties"]["days"]["maximum"],
+        365
+    );
+
+    let smart_ctx = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_SMART_CARE_CONTEXT)
+        .expect("broomie_smart_care_context descriptor");
+    assert_eq!(
+        smart_ctx["inputSchema"]["properties"]["policy_override"]["type"],
+        "object"
+    );
+
+    let lint_ml = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_LINT_CLEANERML)
+        .expect("broomie_lint_cleanerml descriptor");
+    assert_eq!(lint_ml["inputSchema"]["required"], json!(["xml"]));
+    assert_eq!(
+        lint_ml["inputSchema"]["properties"]["xml"]["maxLength"],
+        262_144
+    );
+
+    let pkg_own = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_PACKAGE_DISK_OWNERSHIP)
+        .expect("broomie_package_disk_ownership descriptor");
+    assert_eq!(
+        pkg_own["inputSchema"]["properties"]["max_files"]["maximum"],
+        50_000
     );
 }
 
@@ -873,7 +942,7 @@ async fn run_reader_writer_streams_newline_delimited_json_rpc() {
     assert_eq!(r2["id"], 2);
     assert_eq!(r2["result"], json!({}));
     assert_eq!(r3["id"], 3);
-    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(29));
+    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(35));
 }
 
 fn collect_tree_snapshot(
@@ -1058,8 +1127,13 @@ async fn tool_find_large_files_real_read_only_backend_creates_zero_files() {
 
     let before_snapshot = collect_tree_snapshot(tmp.path()).expect("snapshot before");
 
-    let real_backend: Arc<dyn CoreBackend> =
-        Arc::new(RealCoreBackend::new_read_only().expect("construct read-only RealCoreBackend"));
+    let home_tmp = TempDir::new().expect("isolated home");
+    let real_backend: Arc<dyn CoreBackend> = Arc::new(
+        RealCoreBackend::new_read_only_with_paths(StandardPaths::for_home(
+            home_tmp.path().to_path_buf(),
+        ))
+        .expect("construct read-only RealCoreBackend"),
+    );
 
     let resp = rpc(
         &real_backend,
@@ -1179,9 +1253,14 @@ async fn tool_scan_optimizations_returns_structured_recommendations_with_four_su
 
 #[tokio::test]
 async fn tool_scan_optimizations_real_read_only_backend_creates_zero_files() {
-    // 1. RealCoreBackend::new_read_only() works cleanly and returns a valid OptimizationReport.
-    let read_only_backend: Arc<dyn CoreBackend> =
-        Arc::new(RealCoreBackend::new_read_only().expect("construct read-only RealCoreBackend"));
+    // 1. RealCoreBackend::new_read_only_with_paths() works cleanly and returns a valid OptimizationReport.
+    let home_tmp = TempDir::new().expect("isolated home");
+    let read_only_backend: Arc<dyn CoreBackend> = Arc::new(
+        RealCoreBackend::new_read_only_with_paths(StandardPaths::for_home(
+            home_tmp.path().to_path_buf(),
+        ))
+        .expect("construct read-only RealCoreBackend"),
+    );
 
     let ro_resp = rpc(
         &read_only_backend,
@@ -3594,4 +3673,333 @@ async fn tool_v0_5_0_process_bandwidth_deep_sensors_and_boot_profile() {
             "expected INVALID_PARAMS for id {case_id}, got {bad}"
         );
     }
+}
+
+#[tokio::test]
+async fn tool_v0_6_0_read_only_tools_and_zero_disk_mutations() {
+    let backend = mock_backend();
+
+    // 1. broomie_list_install_traces (F12)
+    let traces_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 500,
+            "method": "tools/call",
+            "params": { "name": TOOL_LIST_INSTALL_TRACES, "arguments": { "limit": 999 } }
+        }),
+    )
+    .await;
+    assert_eq!(traces_resp["result"]["isError"], false);
+    let traces_payload: Value = serde_json::from_str(
+        traces_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("traces text"),
+    )
+    .expect("traces json");
+    assert_eq!(traces_payload["limit"], 200);
+    assert_eq!(traces_payload["count"], 1);
+    assert_eq!(traces_payload["traces"][0]["id"], "mock-trace-1");
+    assert_eq!(traces_payload["traces"][0]["app_name"], "SampleTool");
+
+    // 2. broomie_list_vault_entries (F18)
+    let vault_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 501,
+            "method": "tools/call",
+            "params": { "name": TOOL_LIST_VAULT_ENTRIES, "arguments": { "limit": 1000 } }
+        }),
+    )
+    .await;
+    assert_eq!(vault_resp["result"]["isError"], false);
+    let vault_payload: Value = serde_json::from_str(
+        vault_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("vault text"),
+    )
+    .expect("vault json");
+    assert_eq!(vault_payload["limit"], 500);
+    assert_eq!(vault_payload["count"], 2);
+    assert_eq!(vault_payload["entries"][0]["id"], "mock-vault-1");
+
+    // 3. broomie_space_reclaimed_analytics (F21)
+    let analytics_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 502,
+            "method": "tools/call",
+            "params": { "name": TOOL_SPACE_RECLAIMED_ANALYTICS, "arguments": { "days": 999 } }
+        }),
+    )
+    .await;
+    assert_eq!(analytics_resp["result"]["isError"], false);
+    let analytics_payload: Value = serde_json::from_str(
+        analytics_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("analytics text"),
+    )
+    .expect("analytics json");
+    assert_eq!(analytics_payload["days"], 365);
+    assert!(analytics_payload["total_bytes"].as_u64().is_some());
+    assert!(analytics_payload["daily"].is_array());
+    assert!(analytics_payload["by_cleaner"].is_array());
+
+    // 4. broomie_smart_care_context (F21) with default and policy_override
+    let ctx_default_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 503,
+            "method": "tools/call",
+            "params": { "name": TOOL_SMART_CARE_CONTEXT, "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(ctx_default_resp["result"]["isError"], false);
+    let ctx_default: Value = serde_json::from_str(
+        ctx_default_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("ctx default text"),
+    )
+    .expect("ctx default json");
+    assert_eq!(ctx_default["should_run"], false);
+    assert!(
+        ctx_default["defer_reasons"]
+            .as_array()
+            .is_some_and(|r| !r.is_empty())
+    );
+
+    let ctx_override_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 504,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SMART_CARE_CONTEXT,
+                "arguments": {
+                    "policy_override": {
+                        "defer_when_agents_active": false,
+                        "low_disk_alert_free_percent": 60
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ctx_override_resp["result"]["isError"], false);
+    let ctx_override: Value = serde_json::from_str(
+        ctx_override_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("ctx override text"),
+    )
+    .expect("ctx override json");
+    assert_eq!(ctx_override["should_run"], true);
+    assert_eq!(
+        ctx_override["low_disk_alerts"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    // 5. broomie_lint_cleanerml (F22b): valid XML + rejected unsafe XML
+    let safe_xml = r#"
+        <cleaner id="custom_app_cache" os="linux">
+          <label>Custom App Cache</label>
+          <description>Safe cache preview</description>
+          <option id="cache">
+            <label>Cache</label>
+            <action command="delete" search="glob" path="~/.cache/custom-app/*.tmp"/>
+          </option>
+        </cleaner>
+    "#;
+    let lint_ok_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 505,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_LINT_CLEANERML,
+                "arguments": { "xml": safe_xml, "source_label": "ci-preview" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(lint_ok_resp["result"]["isError"], false);
+    let lint_ok: Value = serde_json::from_str(
+        lint_ok_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("lint ok text"),
+    )
+    .expect("lint ok json");
+    assert_eq!(lint_ok["source_label"], "ci-preview");
+    assert_eq!(lint_ok["imported_rules"].as_array().map(Vec::len), Some(1));
+    assert!(
+        lint_ok["rejected_entries"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
+
+    let unsafe_xml = r#"
+        <cleaner id="unsafe_exec">
+          <label>Unsafe</label>
+          <option id="bad">
+            <label>Bad</label>
+            <action command="exec" path="/bin/sh"/>
+          </option>
+        </cleaner>
+    "#;
+    let lint_unsafe_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 506,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_LINT_CLEANERML,
+                "arguments": { "xml": unsafe_xml }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(lint_unsafe_resp["result"]["isError"], false);
+    let lint_unsafe: Value = serde_json::from_str(
+        lint_unsafe_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("lint unsafe text"),
+    )
+    .expect("lint unsafe json");
+    assert_eq!(lint_unsafe["source_label"], "mcp-lint");
+    assert!(
+        lint_unsafe["rejected_entries"]
+            .as_array()
+            .is_some_and(|r| !r.is_empty())
+    );
+
+    // 6. broomie_package_disk_ownership (F22b)
+    let pkg_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 507,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_PACKAGE_DISK_OWNERSHIP,
+                "arguments": { "root": "/usr/lib", "max_files": 60_000 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(pkg_resp["result"]["isError"], false);
+    let pkg_payload: Value = serde_json::from_str(
+        pkg_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("pkg text"),
+    )
+    .expect("pkg json");
+    assert_eq!(pkg_payload["root"], "/usr/lib");
+    assert_eq!(pkg_payload["total_files"], 120);
+
+    // 7. Invalid parameter rejections
+    let oversized_xml = "x".repeat(256 * 1024 + 1);
+    for (case_id, tool_name, bad_args) in [
+        (510, TOOL_LIST_INSTALL_TRACES, json!({ "limit": 0 })),
+        (511, TOOL_LIST_INSTALL_TRACES, json!({ "delete": true })),
+        (512, TOOL_LIST_VAULT_ENTRIES, json!({ "limit": -5 })),
+        (513, TOOL_LIST_VAULT_ENTRIES, json!({ "restore": "id" })),
+        (514, TOOL_SPACE_RECLAIMED_ANALYTICS, json!({ "days": 0 })),
+        (515, TOOL_SPACE_RECLAIMED_ANALYTICS, json!({ "days": -1 })),
+        (
+            516,
+            TOOL_SMART_CARE_CONTEXT,
+            json!({ "policy_override": { "quiet_hours_start": 25 } }),
+        ),
+        (
+            517,
+            TOOL_SMART_CARE_CONTEXT,
+            json!({ "policy_override": { "low_disk_alert_free_percent": 101 } }),
+        ),
+        (518, TOOL_SMART_CARE_CONTEXT, json!({ "run_now": true })),
+        (519, TOOL_LINT_CLEANERML, json!({})),
+        (520, TOOL_LINT_CLEANERML, json!({ "xml": "   " })),
+        (521, TOOL_LINT_CLEANERML, json!({ "xml": oversized_xml })),
+        (
+            522,
+            TOOL_LINT_CLEANERML,
+            json!({ "xml": safe_xml, "source_label": "" }),
+        ),
+        (
+            523,
+            TOOL_LINT_CLEANERML,
+            json!({ "xml": safe_xml, "install": true }),
+        ),
+        (524, TOOL_PACKAGE_DISK_OWNERSHIP, json!({ "root": "  " })),
+        (525, TOOL_PACKAGE_DISK_OWNERSHIP, json!({ "max_files": 0 })),
+    ] {
+        let bad = rpc(
+            &backend,
+            json!({
+                "jsonrpc": "2.0",
+                "id": case_id,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": bad_args }
+            }),
+        )
+        .await;
+        assert_eq!(
+            bad["error"]["code"],
+            error_codes::INVALID_PARAMS,
+            "expected INVALID_PARAMS for id {case_id}, got {bad}"
+        );
+    }
+
+    // 8. Isolated read-only RealCoreBackend exercises all 6 tools and creates ZERO files on disk.
+    let home_tmp = TempDir::new().expect("isolated home");
+    let sample_dir = home_tmp.path().join("workspace");
+    std::fs::create_dir_all(&sample_dir).expect("create sample_dir");
+    std::fs::write(sample_dir.join("artifact.bin"), b"test-payload").expect("write artifact");
+    let before = collect_tree_snapshot(home_tmp.path()).expect("before snapshot");
+
+    let ro_backend: Arc<dyn CoreBackend> = Arc::new(
+        RealCoreBackend::new_read_only_with_paths(StandardPaths::for_home(
+            home_tmp.path().to_path_buf(),
+        ))
+        .expect("construct read-only RealCoreBackend"),
+    );
+
+    for (req_id, tool_name, args) in [
+        (530, TOOL_LIST_INSTALL_TRACES, json!({})),
+        (531, TOOL_LIST_VAULT_ENTRIES, json!({})),
+        (532, TOOL_SPACE_RECLAIMED_ANALYTICS, json!({ "days": 30 })),
+        (533, TOOL_SMART_CARE_CONTEXT, json!({})),
+        (534, TOOL_LINT_CLEANERML, json!({ "xml": safe_xml })),
+        (
+            535,
+            TOOL_PACKAGE_DISK_OWNERSHIP,
+            json!({ "root": sample_dir.to_string_lossy(), "max_files": 100 }),
+        ),
+    ] {
+        let resp = rpc(
+            &ro_backend,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": args }
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "real read-only {tool_name} failed: {resp}"
+        );
+    }
+
+    let after = collect_tree_snapshot(home_tmp.path()).expect("after snapshot");
+    assert_eq!(
+        before, after,
+        "all 6 v0.6.0 MCP tools must create zero files on disk"
+    );
 }

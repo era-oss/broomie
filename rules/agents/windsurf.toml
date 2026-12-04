@@ -1,0 +1,37 @@
+id = "agent.windsurf"
+name = "Windsurf IDE & Cascade Caches"
+description = "Windsurf Electron caches and Cascade logs (preserves memories, MCP config, and state.vscdb)"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["windsurf", "Windsurf", "Windsurf.exe"]
+
+[[targets]]
+label = "Windsurf IDE Caches & Logs"
+paths = [
+  "$XDG_CONFIG_HOME/Windsurf/Cache",
+  "$XDG_CONFIG_HOME/Windsurf/CachedData",
+  "$XDG_CONFIG_HOME/Windsurf/Code Cache",
+  "$XDG_CONFIG_HOME/Windsurf/GPUCache",
+  "$XDG_CONFIG_HOME/Windsurf/logs",
+  "~/.config/Windsurf/Cache",
+  "~/.config/Windsurf/CachedData",
+  "~/.config/Windsurf/Code Cache",
+  "~/.config/Windsurf/GPUCache",
+  "~/.config/Windsurf/logs",
+  "~/Library/Application Support/Windsurf/Cache",
+  "~/Library/Application Support/Windsurf/CachedData",
+  "~/Library/Application Support/Windsurf/Code Cache",
+  "~/Library/Application Support/Windsurf/GPUCache",
+  "~/Library/Logs/Windsurf",
+  "%APPDATA%/Windsurf/Cache",
+  "%APPDATA%/Windsurf/CachedData",
+  "%APPDATA%/Windsurf/Code Cache",
+  "%APPDATA%/Windsurf/GPUCache",
+  "%APPDATA%/Windsurf/logs",
+  "~/.codeium/windsurf/logs",
+  "$XDG_CACHE_HOME/windsurf",
+  "~/.cache/windsurf",
+]
+risk = "Safe"
+notes = "Preserves ~/.codeium/windsurf/memories and mcp_config.json"

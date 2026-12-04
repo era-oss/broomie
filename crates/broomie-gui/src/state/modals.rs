@@ -139,6 +139,21 @@ pub enum GuiConfirmAction {
         plan: Box<UpgradePlan>,
         dry_run: bool,
     },
+    DeleteInstallTrace {
+        id: String,
+    },
+    RestoreVaultEntry {
+        entry_id: String,
+        dest_override: Option<PathBuf>,
+        conflict_policy: ConflictPolicy,
+        dry_run: bool,
+    },
+    PruneVaultExpired,
+    InstallCommunityRulePack {
+        filename: String,
+        raw_toml: String,
+        dry_run: bool,
+    },
     ApplyUpdate,
     StopDaemon,
 }

@@ -317,12 +317,21 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
     assert_eq!(dry_res.succeeded, 1);
     assert_eq!(dry_res.failed, 0);
     assert_eq!(dry_res.skipped, 6);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert!(
         dry_res
             .snapshot
             .as_ref()
             .is_some_and(|s| !s.attempted && s.succeeded),
         "dry_run snapshot should be advisory/simulated"
+    );
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(
+        dry_res
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| !s.attempted && !s.succeeded && s.provider == "none"),
+        "dry_run snapshot on Windows/other OS should be advisory unavailable"
     );
     assert!(
         db.list_audit_logs(50).expect("list audits").is_empty(),
@@ -672,10 +681,14 @@ async fn v050_ddrescue_lost_partitions_and_scan_lost_partition_real_and_mock() {
 
     // If a separate writable mount exists (e.g. /dev/shm vs disk or /tmp vs workspace target),
     // verify full end-to-end CreateDdrescueImage on RealCoreBackend as well.
-    let separate_candidates = [
-        PathBuf::from("/dev/shm"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"),
-    ];
+    let mut separate_candidates = vec![PathBuf::from("/dev/shm")];
+    if let Some(workspace_target) = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("target"))
+    {
+        separate_candidates.push(workspace_target);
+    }
     if let Some(sep_parent) = separate_candidates.into_iter().find(|cand| {
         cand.is_dir()
             && matches!(

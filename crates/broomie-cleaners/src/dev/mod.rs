@@ -30,10 +30,12 @@ use crate::fs_util::{
 use crate::traits::{CleanItem, CleanMethod, CleanerCategory, RiskLevel, ScanContext};
 
 pub use agent_storage::{
-    AgentStorageEntry, AgentStorageKind, AgentStorageReport, CLAUDE_TRANSCRIPT_STALE_DAYS,
-    CURSOR_STATE_DB_VACUUM_THRESHOLD_BYTES, agent_storage_to_clean_items,
-    agent_storage_to_clean_items_with_inspector, scan_agent_storage,
-    scan_agent_storage_with_inspector, scan_agent_storage_with_root,
+    ANTIGRAVITY_RECORDING_STALE_DAYS, AgentStorageCleaner, AgentStorageEntry, AgentStorageKind,
+    AgentStorageReport, CLAUDE_TRANSCRIPT_STALE_DAYS, CODEX_LOGS_SQLITE_ADVISORY_BYTES,
+    CURSOR_STATE_DB_VACUUM_THRESHOLD_BYTES, OPENCODE_GIANT_SNAPSHOT_BYTES,
+    agent_storage_to_clean_items, agent_storage_to_clean_items_with_inspector,
+    is_valid_sqlite_file, scan_agent_storage, scan_agent_storage_with_inspector,
+    scan_agent_storage_with_root,
 };
 pub use ai_dev::AiDevCleaner;
 pub use ai_models::{
@@ -47,8 +49,8 @@ pub use android_gradle::{
 pub use docker::{
     BuildxBuilderInfo, ContainerImageInfo, ContainerInventory, ContainerRuntimeKind,
     ContainerVolumeInfo, DockerDevCleaner, DockerDfBreakdown,
-    build_container_inventory_from_outputs, parse_buildx_builders, parse_docker_images_json,
-    parse_docker_volumes_json, probe_container_inventory,
+    build_container_inventory_from_outputs, classify_agent_sandbox_tag, parse_buildx_builders,
+    parse_docker_images_json, parse_docker_volumes_json, probe_container_inventory,
 };
 pub use git_hygiene::{
     GitHygieneReport, GitRepoBloatInfo, GitWorktreeInfo, git_worktrees_to_clean_items,
@@ -59,7 +61,7 @@ pub use jvm_mobile::JvmMobileDevCleaner;
 pub use mise::MiseDevCleaner;
 pub use nodejs::NodeDevCleaner;
 pub use other_langs::OtherLangsDevCleaner;
-pub use project_scan::HomeProjectScanner;
+pub use project_scan::{AGENT_WORKTREE_ROOTS, HomeProjectScanner};
 pub use python::PythonDevCleaner;
 pub use rust::{
     CargoSweepCandidate, DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS, RustDevCleaner,

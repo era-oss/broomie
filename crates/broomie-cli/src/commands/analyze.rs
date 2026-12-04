@@ -6,7 +6,7 @@ use broomie_core::analyzer::{
     BrokenFilesReport, DedupeAction, DiskColorMode, DiskPathDelta, DiskSnapshotDiff, DiskTreeNode,
     DuplicateReport, FileAgeBucket, FileVisualCategory, HiddenSpaceInsight, HygieneScanReport,
     LargeFileEntry, LargeOldFilter, MediaDuplicateReport, MediaItem, MediaKind,
-    VolumeSpaceBreakdown, ZeroLossDedupeReport, classify_file_age_bucket,
+    PackageOwnershipReport, VolumeSpaceBreakdown, ZeroLossDedupeReport, classify_file_age_bucket,
     classify_file_visual_category,
 };
 use broomie_core::storage::DiskSnapshotSummary;
@@ -103,9 +103,10 @@ pub async fn run_analyze_detached(
         || args.diff.is_some()
         || args.delete_snapshot.is_some()
         || args.export_ncdu.is_some()
+        || args.packages
     {
         return Err(miette!(
-            "--detach cannot be combined with snapshot or ncdu export flags"
+            "--detach cannot be combined with snapshot, --export-ncdu, or --packages flags"
         ));
     }
     let root = resolve_target_path(args.path)?;
@@ -127,16 +128,40 @@ pub async fn run_analyze(
         + usize::from(args.list_snapshots)
         + usize::from(args.diff.is_some())
         + usize::from(args.delete_snapshot.is_some())
-        + usize::from(args.export_ncdu.is_some());
+        + usize::from(args.export_ncdu.is_some())
+        + usize::from(args.packages);
 
     if snapshot_mode_count > 1 {
         return Err(miette!(
-            "use only one snapshot operation at a time (--save-snapshot, --list-snapshots, --diff, --delete-snapshot, or --export-ncdu)"
+            "use only one mode at a time (--save-snapshot, --list-snapshots, --diff, --delete-snapshot, --export-ncdu, or --packages)"
         ));
     }
 
     if args.detach {
         return run_analyze_detached(args, standalone, out).await;
+    }
+
+    if args.packages {
+        let root = resolve_target_path(args.path)?;
+        let events = run_command(
+            backend,
+            CoreCommand::InspectPackageDiskOwnership {
+                root,
+                max_files: args.max_files,
+            },
+        )
+        .await?;
+        let report = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::PackageOwnershipReady(r) => Some(*r),
+                _ => None,
+            })
+            .ok_or_else(|| miette!("backend did not emit PackageOwnershipReady event"))?;
+        if args.json {
+            return write_json(out, &report);
+        }
+        return write_package_ownership_human(out, &report);
     }
 
     if let Some(label_opt) = args.save_snapshot {
@@ -882,6 +907,92 @@ fn write_analyze_human(
             .into_diagnostic()?;
             writeln!(out, "              Hint: {}", insight.hint).into_diagnostic()?;
         }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn write_package_ownership_human(
+    out: &mut dyn Write,
+    report: &PackageOwnershipReport,
+) -> miette::Result<()> {
+    let manager = report.package_manager.as_deref().unwrap_or("unavailable");
+    writeln!(
+        out,
+        "Package Disk Ownership Lens: {} (manager: {}, files: {})",
+        report.root.display(),
+        manager,
+        report.total_files
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "  Packaged:   {} file(s) ({})",
+        report.pkg_owned_files,
+        format_bytes(report.pkg_owned_bytes)
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "  Unpackaged: {} file(s) ({})",
+        report.unpackaged_files,
+        format_bytes(report.unpackaged_bytes)
+    )
+    .into_diagnostic()?;
+
+    writeln!(out).into_diagnostic()?;
+    writeln!(
+        out,
+        "== Top Package-Owned Buckets ({}) ==",
+        report.top_packages.len()
+    )
+    .into_diagnostic()?;
+    if report.top_packages.is_empty() {
+        writeln!(out, "(no package-owned buckets)").into_diagnostic()?;
+    } else {
+        writeln!(
+            out,
+            "{:<28} {:<10} {:>8} {:>12}",
+            "PACKAGE", "MANAGER", "FILES", "SIZE"
+        )
+        .into_diagnostic()?;
+        for pkg in &report.top_packages {
+            writeln!(
+                out,
+                "{} {} {:>8} {:>12}",
+                pad_display(&pkg.package_name, 28),
+                pad_display(&pkg.manager, 10),
+                pkg.file_count,
+                format_bytes(pkg.total_bytes)
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    writeln!(out).into_diagnostic()?;
+    writeln!(
+        out,
+        "== Top Unpackaged Files ({}) ==",
+        report.top_unpackaged.len()
+    )
+    .into_diagnostic()?;
+    if report.top_unpackaged.is_empty() {
+        writeln!(out, "(no unpackaged files)").into_diagnostic()?;
+    } else {
+        writeln!(out, "{:>12}  PATH", "SIZE").into_diagnostic()?;
+        for entry in &report.top_unpackaged {
+            writeln!(
+                out,
+                "{:>12}  {}",
+                format_bytes(entry.size_bytes),
+                entry.path.display()
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    for note in &report.notes {
+        writeln!(out, "Note: {note}").into_diagnostic()?;
     }
 
     Ok(())

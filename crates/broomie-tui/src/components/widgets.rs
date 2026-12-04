@@ -860,6 +860,9 @@ pub fn format_agent_role_label(role: AgentRole, lang: Language) -> &'static str 
         (AgentRole::Lsp, Language::Vi) => "Máy chủ LSP",
         (AgentRole::DevServer, Language::En) => "Dev Server",
         (AgentRole::DevServer, Language::Vi) => "Máy chủ Dev",
+        (AgentRole::AcpAdapter, _) => tr(lang, "agents.role_acp"),
+        (AgentRole::SandboxRuntime, _) => tr(lang, "agents.role_sandbox"),
+        (AgentRole::AgentDaemon, _) => tr(lang, "agents.role_daemon"),
         (AgentRole::Helper, Language::En) => "Helper",
         (AgentRole::Helper, Language::Vi) => "Tiến trình phụ",
     }

@@ -1,10 +1,10 @@
 use broomie_core::cleaners::CleanerCategory;
-use broomie_core::monitor::HealthGrade;
+use broomie_core::monitor::{HealthGrade, SmartCareDeferReason};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Sparkline, Wrap};
 
 use crate::app::AppState;
 use crate::components::widgets::{
@@ -24,14 +24,102 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     let palette = state.palette();
     let tier = state.last_layout_tier;
+    let g = glyphs(state.icon_set);
 
-    let row_constraints = if tier == LayoutTier::Compact || area.height <= 22 {
+    let (has_low_disk, has_defer) = state
+        .smart_care_context
+        .as_ref()
+        .map(|ctx| {
+            (
+                !ctx.low_disk_alerts.is_empty(),
+                !ctx.defer_reasons.is_empty(),
+            )
+        })
+        .unwrap_or((false, false));
+    let banner_h: u16 = if area.height >= 18 {
+        u16::from(has_low_disk) + u16::from(has_defer)
+    } else {
+        0
+    };
+    let main_area = if banner_h > 0 {
+        let banner_split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(banner_h), Constraint::Min(12)])
+            .split(area);
+        if let Some(ctx) = &state.smart_care_context {
+            let mut banner_lines = Vec::new();
+            if let Some(alert) = ctx.low_disk_alerts.first() {
+                let extra = if ctx.low_disk_alerts.len() > 1 {
+                    format!(" +{}", ctx.low_disk_alerts.len() - 1)
+                } else {
+                    String::new()
+                };
+                banner_lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(
+                            " {} {} ",
+                            g.warn,
+                            tr(state.language, "smart_care.low_disk_alert")
+                        ),
+                        palette.pill_danger_style(),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        truncate_display(
+                            &format!(
+                                "{} ({:.1}% free <= {}%, {} free){extra}",
+                                alert.mount_point,
+                                alert.free_percent,
+                                alert.threshold_percent,
+                                format_compact_bytes(alert.available_bytes)
+                            ),
+                            area.width.saturating_sub(26) as usize,
+                        ),
+                        Style::default()
+                            .fg(palette.danger)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            }
+            if !ctx.defer_reasons.is_empty() {
+                let reasons: Vec<String> = ctx
+                    .defer_reasons
+                    .iter()
+                    .map(|r| format_smart_care_defer_reason(r, state.language))
+                    .collect();
+                banner_lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(
+                            " {} {} ",
+                            g.warn,
+                            tr(state.language, "smart_care.context_deferred")
+                        ),
+                        palette.pill_warning_style(),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        truncate_display(
+                            &reasons.join(" · "),
+                            area.width.saturating_sub(32) as usize,
+                        ),
+                        Style::default().fg(palette.warning),
+                    ),
+                ]));
+            }
+            frame.render_widget(Paragraph::new(banner_lines), banner_split[0]);
+        }
+        banner_split[1]
+    } else {
+        area
+    };
+
+    let row_constraints = if tier == LayoutTier::Compact || main_area.height <= 22 {
         [
             Constraint::Length(6),
             Constraint::Length(5),
             Constraint::Min(7),
         ]
-    } else if tier == LayoutTier::Wide && area.height >= 28 {
+    } else if tier == LayoutTier::Wide && main_area.height >= 28 {
         [
             Constraint::Percentage(40),
             Constraint::Percentage(28),
@@ -48,7 +136,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints(row_constraints)
-        .split(area);
+        .split(main_area);
 
     // Top row: System & Disks Overview | Reclaimable Junk & Category Breakdown
     let top_cols = Layout::default()
@@ -59,15 +147,28 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     render_disk_overview(frame, top_cols[0], state);
     render_reclaimable_summary(frame, top_cols[1], state);
 
-    // Middle row: CPU mini-card | RAM & Swap | Net mini-card
-    let mid_cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(34),
-            Constraint::Percentage(33),
-            Constraint::Percentage(33),
-        ])
-        .split(rows[1]);
+    // Middle row: CPU mini-card | RAM & Swap | Net mini-card (+ Space-Reclaimed Analytics on >= 100 cols)
+    let show_analytics_card = tier != LayoutTier::Compact && main_area.width >= 100;
+    let mid_cols = if show_analytics_card {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(21),
+                Constraint::Percentage(22),
+                Constraint::Percentage(21),
+                Constraint::Percentage(36),
+            ])
+            .split(rows[1])
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(34),
+                Constraint::Percentage(33),
+                Constraint::Percentage(33),
+            ])
+            .split(rows[1])
+    };
 
     let cpu_summary = state
         .resources
@@ -121,6 +222,10 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         palette.accent_secondary,
         &palette,
     );
+
+    if show_analytics_card {
+        render_analytics_card(frame, mid_cols[3], state);
+    }
 
     // Bottom row: Agent Health & Env | Interactive Quick Actions
     let bot_cols = Layout::default()
@@ -631,7 +736,161 @@ fn render_agent_health_card(frame: &mut Frame<'_>, area: Rect, state: &AppState)
         )));
     }
 
+    if state.last_layout_tier == LayoutTier::Compact
+        && lines.len() < inner.height as usize
+        && let Some(analytics) = &state.space_analytics
+    {
+        let line = if analytics.total_bytes == 0 && analytics.daily.is_empty() {
+            format!(
+                "{}: {}",
+                tr(state.language, "analytics.title"),
+                tr(state.language, "analytics.empty")
+            )
+        } else {
+            let top_cat = analytics
+                .by_cleaner
+                .first()
+                .map(|c| format!(" · {}: {}", c.cleaner_id, format_compact_bytes(c.bytes)))
+                .unwrap_or_default();
+            format!(
+                "{}: {} ({}d){top_cat}",
+                tr(state.language, "analytics.total_reclaimed"),
+                format_compact_bytes(analytics.total_bytes),
+                analytics.days
+            )
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_display(&line, inner.width as usize),
+            Style::default().fg(palette.info),
+        )));
+    }
+
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn format_smart_care_defer_reason(
+    reason: &SmartCareDeferReason,
+    lang: broomie_core::Language,
+) -> String {
+    match reason {
+        SmartCareDeferReason::OnBattery { percent } => match percent {
+            Some(pct) => format!("{} ({pct:.0}%)", tr(lang, "smart_care.defer_battery")),
+            None => tr(lang, "smart_care.defer_battery").to_string(),
+        },
+        SmartCareDeferReason::QuietHours {
+            current_hour,
+            start_hour,
+            end_hour,
+        } => format!(
+            "{} ({current_hour:02}h / {start_hour:02}–{end_hour:02})",
+            tr(lang, "smart_care.defer_quiet_hours")
+        ),
+        SmartCareDeferReason::ActiveCodingAgents { count, harnesses } => {
+            if harnesses.is_empty() {
+                format!("{} ({count})", tr(lang, "smart_care.defer_active_agents"))
+            } else {
+                format!(
+                    "{} ({count}: {})",
+                    tr(lang, "smart_care.defer_active_agents"),
+                    harnesses.join(", ")
+                )
+            }
+        }
+    }
+}
+
+fn render_analytics_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.border_style())
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "analytics.title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let Some(analytics) = &state.space_analytics else {
+        frame.render_widget(
+            Paragraph::new(tr(lang, "analytics.empty"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    };
+
+    if analytics.total_bytes == 0 && analytics.daily.is_empty() {
+        frame.render_widget(
+            Paragraph::new(tr(lang, "analytics.empty"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+
+    let summary_h = if inner.height >= 4 { 2 } else { 1 };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(summary_h), Constraint::Min(1)])
+        .split(inner);
+
+    let mut hdr_lines = vec![Line::from(vec![
+        Span::styled(
+            format!("{}: ", tr(lang, "analytics.total_reclaimed")),
+            palette.muted_style(),
+        ),
+        Span::styled(
+            format!(
+                "{} ({}d)",
+                format_compact_bytes(analytics.total_bytes),
+                analytics.days
+            ),
+            Style::default()
+                .fg(palette.success)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])];
+    if summary_h >= 2 {
+        let top_part = analytics
+            .by_cleaner
+            .first()
+            .map(|c| {
+                format!(
+                    "{}: {} ({})",
+                    tr(lang, "analytics.by_category"),
+                    c.cleaner_id,
+                    format_compact_bytes(c.bytes)
+                )
+            })
+            .unwrap_or_else(|| tr(lang, "analytics.daily_trend").to_string());
+        hdr_lines.push(Line::from(Span::styled(
+            truncate_display(&top_part, chunks[0].width as usize),
+            palette.muted_style(),
+        )));
+    }
+    frame.render_widget(Paragraph::new(hdr_lines), chunks[0]);
+
+    let series: Vec<u64> = analytics
+        .daily
+        .iter()
+        .map(|d| (d.bytes / 1024).max(1))
+        .collect();
+    if !series.is_empty() && chunks[1].height >= 1 {
+        let spark = Sparkline::default()
+            .data(&series)
+            .style(Style::default().fg(palette.success));
+        frame.render_widget(spark, chunks[1]);
+    }
 }
 
 fn render_quick_actions_card(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {

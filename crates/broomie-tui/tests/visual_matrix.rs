@@ -54,6 +54,21 @@ const FORBIDDEN_DEBUG_STRINGS: &[&str] = &[
     "Daemon {",
     "StandaloneBinary",
     "PackagedBundle",
+    "AcpAdapter",
+    "SandboxRuntime",
+    "AgentDaemon",
+    "AgentHook",
+    "AgentMcpPlaintextSecret",
+    "WeakAgentAuthPermissions",
+    "AgentDangerousAutoApprove",
+    "UntrustedAgentMcpOrHook",
+    "InstallSnapshot",
+    "InstallDiffReport",
+    "VaultEntryRecord",
+    "Mp4RepairReport",
+    "SpaceReclaimedAnalytics",
+    "SmartCareContextEvaluation",
+    "PackageOwnershipReport",
 ];
 
 fn buffer_to_string(buf: &Buffer) -> String {
@@ -204,6 +219,16 @@ async fn populated_state_with(backend: Arc<dyn CoreBackend>) -> (Arc<dyn CoreBac
         CoreCommand::ScanOsTraces,
         CoreCommand::AuditSecretHygiene { max_files: 200 },
         CoreCommand::AuditPrivacyPermissions,
+        CoreCommand::ListInstallTraces { limit: 20 },
+        CoreCommand::ListVaultEntries { limit: 20 },
+        CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
+        CoreCommand::EvaluateSmartCareContext {
+            policy_override: None,
+        },
+        CoreCommand::InspectPackageDiskOwnership {
+            root: backend.paths().home,
+            max_files: 1000,
+        },
     ];
     for cmd in cmds {
         dispatch_into_state(&backend, &mut state, cmd)
@@ -401,6 +426,7 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             RecoverySubView::DeepScan,
                             RecoverySubView::SessionsImaging,
                             RecoverySubView::Partitions,
+                            RecoverySubView::Vault,
                         ] {
                             empty_state.recovery_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
@@ -533,6 +559,7 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             RecoverySubView::DeepScan,
                             RecoverySubView::SessionsImaging,
                             RecoverySubView::Partitions,
+                            RecoverySubView::Vault,
                         ] {
                             pop_state.recovery_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
@@ -1054,4 +1081,85 @@ async fn wave3_visual_compact_monitor_hw_net_and_vi_localization_matrix() {
     assert!(txt_el.contains("[Esc] Đóng"));
     assert_no_debug_leaks(&txt_el, "VI ElevationModal");
     state.elevation_modal = None;
+}
+
+#[tokio::test]
+async fn v0_6_0_visual_matrix_zero_debug_leaks_and_overflow() {
+    let (backend, mut state) = populated_state_with(Arc::new(MockCoreBackend::new())).await;
+
+    // Populate additional v0.6.0 state variants for full visual matrix coverage.
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::ProtectFileInVault {
+            path: backend.paths().home.join("Documents/protected.docx"),
+            watched_root: None,
+        },
+    )
+    .await
+    .unwrap();
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::CaptureInstallBaseline {
+            label: "matrix-base".to_string(),
+            roots: None,
+        },
+    )
+    .await
+    .unwrap();
+    if let Some(before) = state.install_baseline.clone() {
+        dispatch_into_state(
+            &backend,
+            &mut state,
+            CoreCommand::DiffAndSaveInstallTrace {
+                app_name: "MatrixApp".to_string(),
+                before: Box::new(before),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::RepairMp4WithReference {
+            broken_path: backend.paths().home.join("broken.mp4"),
+            reference_path: backend.paths().home.join("ref.mp4"),
+            output_path: backend.paths().home.join("out.mp4"),
+            dry_run: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        for (w, h) in VIEWPORTS {
+            for (tab, sub_rec, sub_tools, sub_disk) in [
+                (TabId::Dashboard, None, None, None),
+                (TabId::Disk, None, None, Some(DiskSubView::Tree)),
+                (TabId::Agents, None, None, None),
+                (TabId::Tools, None, Some(ToolsSubView::Apps), None),
+                (TabId::Tools, None, Some(ToolsSubView::Settings), None),
+                (TabId::Recovery, Some(RecoverySubView::DeepScan), None, None),
+                (TabId::Recovery, Some(RecoverySubView::Vault), None, None),
+            ] {
+                state.active_tab = tab;
+                state.focus_pane = FocusPane::Master;
+                if let Some(r) = sub_rec {
+                    state.recovery_subview = r;
+                }
+                if let Some(t) = sub_tools {
+                    state.tools_subview = t;
+                }
+                if let Some(d) = sub_disk {
+                    state.disk_subview = d;
+                }
+                let (_buf, txt) = draw_to_string(&mut state, w, h);
+                assert_chrome_geometry(&state, w);
+                assert_no_debug_leaks(&txt, &format!("v0.6 {tab:?} {lang:?} {w}x{h}"));
+            }
+        }
+    }
 }

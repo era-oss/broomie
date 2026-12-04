@@ -892,7 +892,7 @@ fn render_candidate_inspector<S: GuiHost>(
             .key("recovery-export-btn"),
     );
 
-    insp_col.child(section_card(
+    let export_card = section_card(
         theme,
         "recovery-export-card",
         tr(lang, "recovery.confirm.export_title"),
@@ -901,5 +901,170 @@ fn render_candidate_inspector<S: GuiHost>(
         None,
         Vec::new(),
         gate_col,
-    ))
+    );
+
+    insp_col
+        .child(export_card)
+        .child(render_mp4_repair_card(state, theme, lang, dispatch))
+}
+
+fn render_mp4_repair_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let rec = &state.recovery;
+    let can_repair = rec.mp4_broken_path.is_some() && rec.mp4_reference_path.is_some();
+
+    let mut body = col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    TextInput::new(&state.widgets.mp4_broken_path_edit)
+                        .placeholder(tr(lang, "recovery.mp4_repair.broken"))
+                        .width(Some(240.0))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.mp4_broken_path_edit)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let raw = s.gui().widgets.mp4_broken_path_edit.text.clone();
+                            dispatch(s, tx, GuiAction::SetMp4BrokenPath(PathBuf::from(raw)));
+                        })
+                        .build(k)
+                        .key("recovery-mp4-broken-input"),
+                )
+                .child(
+                    Button::new(tr(lang, "recovery.mp4_repair.broken"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::PickFile(FilePickTarget::Mp4BrokenFile));
+                        })
+                        .build(k)
+                        .key("recovery-mp4-broken-pick-btn"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    TextInput::new(&state.widgets.mp4_reference_path_edit)
+                        .placeholder(tr(lang, "recovery.mp4_repair.reference"))
+                        .width(Some(240.0))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.mp4_reference_path_edit)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let raw = s.gui().widgets.mp4_reference_path_edit.text.clone();
+                            dispatch(s, tx, GuiAction::SetMp4ReferencePath(PathBuf::from(raw)));
+                        })
+                        .build(k)
+                        .key("recovery-mp4-ref-input"),
+                )
+                .child(
+                    Button::new(tr(lang, "recovery.mp4_repair.reference"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::PickFile(FilePickTarget::Mp4ReferenceFile));
+                        })
+                        .build(k)
+                        .key("recovery-mp4-ref-pick-btn"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    TextInput::new(&state.widgets.mp4_output_path_edit)
+                        .placeholder("Output .mp4 path (optional, defaults beside broken file)...")
+                        .width(Some(240.0))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.mp4_output_path_edit)
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            let raw = s.gui().widgets.mp4_output_path_edit.text.clone();
+                            dispatch(s, tx, GuiAction::SetMp4OutputPath(PathBuf::from(raw)));
+                        })
+                        .build(k)
+                        .key("recovery-mp4-output-input"),
+                )
+                .child(
+                    Button::new(tr(lang, "recovery.confirm.dry_run"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(!can_repair)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RunMp4Repair { dry_run: true });
+                        })
+                        .build(k)
+                        .key("recovery-mp4-dry-run-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "recovery.mp4_repair.run"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .disabled(!can_repair)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RunMp4Repair { dry_run: false });
+                        })
+                        .build(k)
+                        .key("recovery-mp4-run-btn"),
+                ),
+        );
+
+    if let Some(report) = &rec.last_mp4_repair {
+        let mut rep_box = col()
+            .key("recovery-mp4-repair-report")
+            .w_full()
+            .padding(8.0)
+            .gap(4.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.success.border)
+            .child(kv_row(
+                theme,
+                "Output",
+                format!(
+                    "{}{}",
+                    report.output_path.display(),
+                    if report.dry_run { " [Dry-Run]" } else { "" }
+                ),
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                "Reconstructed",
+                format!(
+                    "{} track(s) • {} video / {} audio samples • {:.1}s • {}",
+                    report.reference_tracks,
+                    report.reconstructed_video_samples,
+                    report.reconstructed_audio_samples,
+                    report.estimated_duration_secs,
+                    format_bytes(report.bytes_written),
+                ),
+                true,
+            ));
+        for note in &report.notes {
+            rep_box = rep_box.child(text(note).font(k.ty.small).color(k.c.text_muted).wrap());
+        }
+        body = body.child(rep_box);
+    }
+
+    section_card(
+        theme,
+        "recovery-mp4-repair-card",
+        tr(lang, "recovery.mp4_repair.title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        Vec::new(),
+        body,
+    )
 }

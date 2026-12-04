@@ -82,6 +82,10 @@ impl GuiAdapter {
                     CoreCommand::SampleHardwareHealth,
                     CoreCommand::ScanAgents,
                     CoreCommand::GetAutoStartStatus,
+                    CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
+                    CoreCommand::EvaluateSmartCareContext {
+                        policy_override: None,
+                    },
                 ];
                 self.dispatch_section_commands(state, "Dashboard", cmds, cancel)
                     .await?;
@@ -151,8 +155,12 @@ impl GuiAdapter {
                     },
                     CoreCommand::ScanCloudStorage,
                     CoreCommand::ListDiskSnapshots {
-                        root: Some(root),
+                        root: Some(root.clone()),
                         limit: 30,
+                    },
+                    CoreCommand::InspectPackageDiskOwnership {
+                        root,
+                        max_files: 5_000,
                     },
                 ];
                 self.dispatch_section_commands(state, "Disk scan", cmds, cancel)
@@ -167,6 +175,7 @@ impl GuiAdapter {
                     CoreCommand::ListRecoveryDrives,
                     CoreCommand::ListRecoverySessions { limit: 30 },
                     CoreCommand::SamplePredictiveSmart,
+                    CoreCommand::ListVaultEntries { limit: 100 },
                 ];
                 self.dispatch_section_commands(state, "Recovery", cmds, cancel.clone())
                     .await?;
@@ -253,6 +262,7 @@ impl GuiAdapter {
                     CoreCommand::AuditPersistence {
                         hide_verified_os: state.persistence_hide_verified_os,
                     },
+                    CoreCommand::ListInstallTraces { limit: 50 },
                 ];
                 self.dispatch_section_commands(state, "Apps & Startup", cmds, cancel)
                     .await?;

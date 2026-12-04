@@ -1,0 +1,40 @@
+id = "agent.kiro"
+name = "Kiro & Amazon Q Developer Caches"
+description = "Kiro IDE Electron caches and Kiro / Amazon Q CLI logs (preserves db.sqlite and AWS credentials)"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["kiro", "Kiro", "Kiro.exe", "kiro-cli", "q", "qchat"]
+
+[[targets]]
+label = "Kiro IDE & Amazon Q Caches & Logs"
+paths = [
+  "$XDG_CONFIG_HOME/Kiro/Cache",
+  "$XDG_CONFIG_HOME/Kiro/CachedData",
+  "$XDG_CONFIG_HOME/Kiro/Code Cache",
+  "$XDG_CONFIG_HOME/Kiro/GPUCache",
+  "$XDG_CONFIG_HOME/Kiro/logs",
+  "~/.config/Kiro/Cache",
+  "~/.config/Kiro/CachedData",
+  "~/.config/Kiro/Code Cache",
+  "~/.config/Kiro/GPUCache",
+  "~/.config/Kiro/logs",
+  "~/Library/Application Support/Kiro/Cache",
+  "~/Library/Application Support/Kiro/CachedData",
+  "~/Library/Application Support/Kiro/Code Cache",
+  "~/Library/Application Support/Kiro/GPUCache",
+  "~/Library/Logs/Kiro",
+  "%APPDATA%/Kiro/Cache",
+  "%APPDATA%/Kiro/CachedData",
+  "%APPDATA%/Kiro/Code Cache",
+  "%APPDATA%/Kiro/GPUCache",
+  "%APPDATA%/Kiro/logs",
+  "$XDG_CACHE_HOME/kiro",
+  "~/.cache/kiro",
+  "~/.kiro/logs",
+  "$XDG_CACHE_HOME/amazon-q",
+  "~/.cache/amazon-q",
+  "~/.aws/amazonq/logs",
+]
+risk = "Safe"
+notes = "Preserves ~/.kiro/db.sqlite, ~/.aws/amazonq/db.sqlite, and ~/.aws credentials"

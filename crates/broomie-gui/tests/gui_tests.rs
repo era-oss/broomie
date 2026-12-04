@@ -25,7 +25,8 @@ use broomie_core::{
 use broomie_gui::{
     GUI_LARGE_FILE_THRESHOLDS_MB, GuiAdapter, GuiCleanAction, GuiError, GuiLogFilter,
     GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToastLevel,
-    format_autostart_mode, format_runtime_mode_badge, next_autostart_toggle_target,
+    format_autostart_mode, format_runtime_mode_badge, format_tray_menu_summary,
+    format_tray_tooltip, next_autostart_toggle_target,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -4850,6 +4851,7 @@ fn agent_cache_and_treemap_memoization_work_across_repeated_queries() {
         zombie_count: 1,
         orphan_count: 0,
         runaway_count: 0,
+        duplicate_mcp_alerts: Vec::new(),
         roots: vec![AgentNode {
             pid: 101,
             ppid: Some(1),
@@ -5535,4 +5537,331 @@ async fn gui_v0_5_0_commands_uninstall_ux_and_error_traceability() {
         .await
         .expect("profile boot time");
     assert!(state.boot_profile.is_some());
+}
+
+#[tokio::test]
+async fn v0_6_0_all_14_core_commands_and_tray_formatting_headless() {
+    use broomie_core::Language;
+    use broomie_core::monitor::{
+        AgentNode, AgentRole, AgentState, AgentTreeSnapshot, DuplicateMcpAlert, LowDiskAlert,
+        SmartCareContextEvaluation, SmartCareSchedulePolicy,
+    };
+    use broomie_core::recovery::ConflictPolicy;
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+    let home = adapter.backend().paths().home;
+
+    // Section refreshes populate v0.6.0 state
+    adapter
+        .refresh_section(&mut state, GuiSection::Dashboard)
+        .await
+        .expect("refresh dashboard");
+    assert!(state.space_reclaimed_analytics.is_some());
+    assert!(state.smart_care_context.is_some());
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Disk)
+        .await
+        .expect("refresh disk");
+    assert!(state.package_ownership.is_some());
+
+    adapter
+        .refresh_section(&mut state, GuiSection::Recovery)
+        .await
+        .expect("refresh recovery");
+
+    adapter
+        .refresh_section(&mut state, GuiSection::AppsStartup)
+        .await
+        .expect("refresh apps");
+
+    // 1-4. F12 Install Trace lifecycle
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::CaptureInstallBaseline {
+                label: "TestApp".to_string(),
+                roots: None,
+            },
+        )
+        .await
+        .expect("capture baseline");
+    let before = state
+        .install_baseline
+        .clone()
+        .expect("install baseline ready");
+
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::DiffAndSaveInstallTrace {
+                app_name: "TestApp".to_string(),
+                before: Box::new(before),
+            },
+        )
+        .await
+        .expect("diff install trace");
+    assert!(state.install_diff_report.is_some());
+
+    adapter
+        .dispatch_command(&mut state, CoreCommand::ListInstallTraces { limit: 20 })
+        .await
+        .expect("list install traces");
+    assert!(!state.install_traces.is_empty());
+    let trace_id = state.install_traces[0].id.clone();
+
+    let deleted_id = trace_id.clone();
+    adapter
+        .dispatch_command(&mut state, CoreCommand::DeleteInstallTrace { id: trace_id })
+        .await
+        .expect("delete install trace");
+    assert!(!state.install_traces.iter().any(|t| t.id == deleted_id));
+
+    // 5-8. F18 Opt-In CoW Recovery Vault lifecycle
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::ProtectFileInVault {
+                path: home.join("Documents/important.txt"),
+                watched_root: Some(home.join("Documents")),
+            },
+        )
+        .await
+        .expect("protect file in vault");
+    assert!(state.recovery.last_vault_protect.is_some());
+
+    adapter
+        .dispatch_command(&mut state, CoreCommand::ListVaultEntries { limit: 50 })
+        .await
+        .expect("list vault entries");
+    assert!(!state.recovery.vault_entries.is_empty());
+    let entry_id = state.recovery.vault_entries[0].id.clone();
+
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::RestoreVaultEntry {
+                entry_id,
+                dest_override: None,
+                conflict_policy: ConflictPolicy::Rename,
+                dry_run: true,
+            },
+        )
+        .await
+        .expect("restore vault entry");
+    assert!(state.recovery.last_vault_restore.is_some());
+
+    adapter
+        .dispatch_command(&mut state, CoreCommand::PruneVaultExpired)
+        .await
+        .expect("prune vault expired");
+    assert!(state.recovery.last_vault_prune.is_some());
+
+    // 9. F19 Reference-Guided MP4 Repair
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::RepairMp4WithReference {
+                broken_path: home.join("broken.mp4"),
+                reference_path: home.join("reference.mp4"),
+                output_path: home.join("repaired.mp4"),
+                dry_run: true,
+            },
+        )
+        .await
+        .expect("repair mp4");
+    assert!(state.recovery.last_mp4_repair.is_some());
+
+    // 10-11. F21 Analytics & Smart Care Context
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
+        )
+        .await
+        .expect("get analytics");
+    let analytics = state
+        .space_reclaimed_analytics
+        .as_ref()
+        .expect("analytics present");
+    assert_eq!(analytics.days, 30);
+
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::EvaluateSmartCareContext {
+                policy_override: Some(SmartCareSchedulePolicy {
+                    low_disk_alert_free_percent: 90,
+                    ..SmartCareSchedulePolicy::default()
+                }),
+            },
+        )
+        .await
+        .expect("evaluate smart care context");
+    assert!(
+        state
+            .smart_care_context
+            .as_ref()
+            .is_some_and(|c| !c.low_disk_alerts.is_empty())
+    );
+
+    // 12-14. F22b CleanerML, Community Rule Pack, Package Disk Ownership
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::ImportCleanerMlXml {
+                source_label: "sample.xml".to_string(),
+                xml: "<cleaner id=\"sample\"><label>Sample</label><option id=\"cache\"><label>Cache</label><action command=\"delete\" search=\"glob\" path=\"~/.cache/sample/*.tmp\"/></option></cleaner>".to_string(),
+            },
+        )
+        .await
+        .expect("import cleanerml");
+    assert!(state.cleanerml_import_report.is_some());
+
+    let valid_toml = r#"
+id = "community.demo_pack"
+name = "Demo Pack"
+description = "Demo cache rule"
+category = "App"
+risk = "Safe"
+
+[[targets]]
+label = "Demo cache"
+paths = ["~/.cache/demo-pack/*.tmp"]
+"#;
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::InstallCommunityRulePack {
+                filename: "demo-pack.toml".to_string(),
+                raw_toml: valid_toml.to_string(),
+                dry_run: true,
+            },
+        )
+        .await
+        .expect("install community rule pack dry run");
+    assert!(
+        state
+            .community_rule_install_outcome
+            .as_ref()
+            .is_some_and(|(_, id, _, dry)| id == "community.demo_pack" && *dry)
+    );
+
+    adapter
+        .dispatch_command(
+            &mut state,
+            CoreCommand::InspectPackageDiskOwnership {
+                root: home.clone(),
+                max_files: 1_000,
+            },
+        )
+        .await
+        .expect("inspect package ownership");
+    assert!(state.package_ownership.is_some());
+
+    // Tray formatting (both EN & VI) reflects Health Score, 30d Reclaimed, Low-Disk Alert
+    state.smart_care_context = Some(SmartCareContextEvaluation {
+        should_run: false,
+        defer_reasons: Vec::new(),
+        low_disk_alerts: vec![LowDiskAlert {
+            mount_point: "/".to_string(),
+            total_bytes: 100 * 1024 * 1024 * 1024,
+            available_bytes: 5 * 1024 * 1024 * 1024,
+            free_percent: 5.0,
+            threshold_percent: 10,
+        }],
+        evaluated_at: chrono::Utc::now(),
+    });
+    let tooltip_en = format_tray_tooltip(&state);
+    assert!(tooltip_en.contains("Total Space Reclaimed"));
+    assert!(tooltip_en.contains("Low Disk Space Alert"));
+    let menu_en = format_tray_menu_summary(&state);
+    assert!(menu_en.low_disk_text.is_some());
+    assert!(menu_en.reclaimed_30d_text.contains("30d"));
+
+    state.config.lang = Language::Vi;
+    let tooltip_vi = format_tray_tooltip(&state);
+    assert!(tooltip_vi.contains("Cảnh báo dung lượng ổ đĩa thấp"));
+
+    // Coding Agent Expansion roles + DuplicateMcpAlert in headless GuiState
+    state.apply_event(CoreEvent::AgentTick(AgentTreeSnapshot {
+        captured_at: chrono::Utc::now(),
+        total_agents: 3,
+        active_count: 3,
+        zombie_count: 0,
+        orphan_count: 0,
+        runaway_count: 0,
+        duplicate_mcp_alerts: vec![DuplicateMcpAlert {
+            server_signature: "mcp-storm".to_string(),
+            pids: vec![11, 12, 13],
+            total_rss_bytes: 128 * 1024 * 1024,
+            harnesses: vec!["claude".to_string()],
+        }],
+        roots: vec![
+            AgentNode {
+                pid: 1,
+                ppid: None,
+                pgid: None,
+                name: "acp".to_string(),
+                harness_id: "claude".to_string(),
+                role: AgentRole::AcpAdapter,
+                state: AgentState::Active,
+                cpu_percent: 1.0,
+                memory_bytes: 1024,
+                age_secs: 10,
+                start_time_secs: 10,
+                cwd: None,
+                git_branch: None,
+                is_git_worktree: false,
+                listening_ports: Vec::new(),
+                reason: "acp".to_string(),
+                children: Vec::new(),
+            },
+            AgentNode {
+                pid: 2,
+                ppid: None,
+                pgid: None,
+                name: "sandbox".to_string(),
+                harness_id: "openhands".to_string(),
+                role: AgentRole::SandboxRuntime,
+                state: AgentState::Active,
+                cpu_percent: 1.0,
+                memory_bytes: 1024,
+                age_secs: 10,
+                start_time_secs: 10,
+                cwd: None,
+                git_branch: None,
+                is_git_worktree: false,
+                listening_ports: Vec::new(),
+                reason: "sandbox".to_string(),
+                children: Vec::new(),
+            },
+            AgentNode {
+                pid: 3,
+                ppid: None,
+                pgid: None,
+                name: "daemon".to_string(),
+                harness_id: "openclaw".to_string(),
+                role: AgentRole::AgentDaemon,
+                state: AgentState::Active,
+                cpu_percent: 1.0,
+                memory_bytes: 1024,
+                age_secs: 10,
+                start_time_secs: 10,
+                cwd: None,
+                git_branch: None,
+                is_git_worktree: false,
+                listening_ports: Vec::new(),
+                reason: "daemon".to_string(),
+                children: Vec::new(),
+            },
+        ],
+    }));
+    let rows = state.flattened_agents();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].role_label, "ACP Adapter");
+    assert_eq!(rows[1].role_label, "Sandbox Runtime");
+    assert_eq!(rows[2].role_label, "Agent Daemon");
 }

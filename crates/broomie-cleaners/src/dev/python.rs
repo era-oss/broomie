@@ -4,7 +4,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::dev::{DevTargetSpec, scan_dev_targets};
 use crate::error::CleanerError;
-use crate::fs_util::is_program_in_path;
+use crate::fs_util::{is_program_in_path, make_item_id};
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
 };
@@ -93,18 +93,40 @@ impl CleanerModule for PythonDevCleaner {
         )
         .await?;
         if ctx.profile.has_toolchain(DevToolchain::Uv) {
+            let mut prune_items = Vec::new();
             for item in &mut uv_items {
+                item.risk = RiskLevel::Moderate;
+                item.selected_by_default = false;
                 item.method = CleanMethod::CliCommand {
                     program: "uv".to_string(),
                     args: vec!["cache".to_string(), "clean".to_string()],
                 };
                 item.allowed_root = None;
-                let base_note = "Uses `uv cache clean` so active uv environments remain intact";
+                let base_note = "Uses `uv cache clean` (removes full cache; active uv environments remain intact)";
                 item.notes = Some(match item.notes.take() {
                     Some(existing) => format!("{base_note}; {existing}"),
                     None => base_note.to_string(),
                 });
+
+                let mut prune_item = item.clone();
+                prune_item.id = make_item_id(
+                    "dev.python",
+                    &format!("{}:uv_cache_prune", item.path.to_string_lossy()),
+                );
+                prune_item.label = "uv Cache Prune (Unreferenced Only)".to_string();
+                prune_item.risk = RiskLevel::Safe;
+                prune_item.selected_by_default = prune_item.active_pids.is_empty();
+                prune_item.method = CleanMethod::CliCommand {
+                    program: "uv".to_string(),
+                    args: vec!["cache".to_string(), "prune".to_string()],
+                };
+                prune_item.notes = Some(
+                    "Non-destructive: runs `uv cache prune` to remove only unreferenced entries"
+                        .to_string(),
+                );
+                prune_items.push(prune_item);
             }
+            uv_items.extend(prune_items);
         }
         items.extend(uv_items);
 

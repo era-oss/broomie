@@ -1,0 +1,36 @@
+id = "agent.orchestrators"
+name = "Multi-Agent Orchestrator Caches"
+description = "Caches and logs for Conductor, Superset, Claude Squad, Vibe Kanban, and Gas Town (preserves active workspaces and worktrees)"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = [
+  "Conductor",
+  "conductor",
+  "superset",
+  "claude-squad",
+  "vibe-kanban",
+  "gastown",
+]
+
+[[targets]]
+label = "Multi-Agent Orchestrator Caches & Logs"
+paths = [
+  "~/Library/Caches/com.conductor.app",
+  "~/Library/Logs/Conductor",
+  "$XDG_CACHE_HOME/conductor",
+  "~/.cache/conductor",
+  "$XDG_CACHE_HOME/superset",
+  "~/.cache/superset",
+  "~/.superset/logs",
+  "$XDG_CACHE_HOME/claude-squad",
+  "~/.cache/claude-squad",
+  "~/.claude-squad/logs",
+  "$XDG_CACHE_HOME/vibe-kanban",
+  "~/.cache/vibe-kanban",
+  "~/.local/share/vibe-kanban/logs",
+  "$XDG_CACHE_HOME/gastown",
+  "~/.cache/gastown",
+]
+risk = "Safe"
+notes = "Preserves conductor/workspaces, .superset/worktrees, .claude-squad/worktrees, and vibe-kanban/worktrees"

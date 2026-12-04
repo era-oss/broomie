@@ -1,0 +1,38 @@
+id = "agent.antigravity"
+name = "Antigravity IDE & Agent Caches"
+description = "Antigravity IDE Electron caches and temporary logs (preserves brain artifacts, OAuth credentials, and MCP config)"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["antigravity", "Antigravity", "Antigravity.exe"]
+
+[[targets]]
+label = "Antigravity IDE Caches & Logs"
+paths = [
+  "$XDG_CONFIG_HOME/Antigravity/Cache",
+  "$XDG_CONFIG_HOME/Antigravity/CachedData",
+  "$XDG_CONFIG_HOME/Antigravity/Code Cache",
+  "$XDG_CONFIG_HOME/Antigravity/GPUCache",
+  "$XDG_CONFIG_HOME/Antigravity/logs",
+  "~/.config/Antigravity/Cache",
+  "~/.config/Antigravity/CachedData",
+  "~/.config/Antigravity/Code Cache",
+  "~/.config/Antigravity/GPUCache",
+  "~/.config/Antigravity/logs",
+  "~/Library/Application Support/Antigravity/Cache",
+  "~/Library/Application Support/Antigravity/CachedData",
+  "~/Library/Application Support/Antigravity/Code Cache",
+  "~/Library/Application Support/Antigravity/GPUCache",
+  "~/Library/Caches/Antigravity",
+  "~/Library/Logs/Antigravity",
+  "%APPDATA%/Antigravity/Cache",
+  "%APPDATA%/Antigravity/CachedData",
+  "%APPDATA%/Antigravity/Code Cache",
+  "%APPDATA%/Antigravity/GPUCache",
+  "%APPDATA%/Antigravity/logs",
+  "~/.gemini/antigravity/cache",
+  "~/.gemini/antigravity/tmp",
+  "~/.gemini/antigravity/logs",
+]
+risk = "Safe"
+notes = "Preserves ~/.gemini/antigravity/brain, ~/.gemini/antigravity-cli, oauth_creds.json, and mcp_config.json"

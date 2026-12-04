@@ -8,10 +8,12 @@ use broomie_core::monitor::{SmartPredictiveReport, SmartTrendDelta};
 use broomie_core::recovery::{
     AuditUndoSession, ConflictPolicy, DdrescueProgress, DdrescueSummary, DestinationCheck,
     DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection, EncryptionStatus,
-    LostPartitionReport, MediaCategory, PreviewPayload, Recoverability, RecoveryCandidate,
-    RecoveryExportSummary, RecoveryScanProgress, RecoveryScanSummary, ScanMode, SnapshotEntry,
-    SnapshotInfo, TrashItem, VirtualTreeNode,
+    LostPartitionReport, MediaCategory, Mp4RepairReport, PreviewPayload, Recoverability,
+    RecoveryCandidate, RecoveryExportSummary, RecoveryScanProgress, RecoveryScanSummary, ScanMode,
+    SnapshotEntry, SnapshotInfo, TrashItem, VaultProtectOutcome, VaultPruneSummary,
+    VaultRestoreOutcome, VirtualTreeNode,
 };
+use broomie_core::storage::VaultEntryRecord;
 
 /// Top-level sub-tabs inside the Recovery view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -125,6 +127,19 @@ pub struct RecoveryState {
     pub sessions: Vec<RecoverySessionSummary>,
     pub sector_hex_offset: u64,
     pub sector_hex_bytes: Vec<u8>,
+
+    // F18: Opt-In CoW Recovery Vault
+    pub vault_entries: Vec<VaultEntryRecord>,
+    pub vault_protect_path: Option<PathBuf>,
+    pub last_vault_protect: Option<VaultProtectOutcome>,
+    pub last_vault_restore: Option<VaultRestoreOutcome>,
+    pub last_vault_prune: Option<VaultPruneSummary>,
+
+    // F19: Reference-Guided MP4/MOV Header Repair
+    pub mp4_broken_path: Option<PathBuf>,
+    pub mp4_reference_path: Option<PathBuf>,
+    pub mp4_output_path: Option<PathBuf>,
+    pub last_mp4_repair: Option<Mp4RepairReport>,
 }
 
 impl Default for RecoveryState {
@@ -184,6 +199,15 @@ impl Default for RecoveryState {
             sessions: Vec::new(),
             sector_hex_offset: 0,
             sector_hex_bytes: Vec::new(),
+            vault_entries: Vec::new(),
+            vault_protect_path: None,
+            last_vault_protect: None,
+            last_vault_restore: None,
+            last_vault_prune: None,
+            mp4_broken_path: None,
+            mp4_reference_path: None,
+            mp4_output_path: None,
+            last_mp4_repair: None,
         }
     }
 }
@@ -397,6 +421,28 @@ impl RecoveryState {
             }
         }
         best.map(|(idx, _, rep)| (rep, trends.get(idx)))
+    }
+
+    /// Resolves the effective output path for MP4/MOV `moov` repair, defaulting to
+    /// `<broken_stem>.repaired.mp4` beside `mp4_broken_path`.
+    pub fn effective_mp4_output_path(&self) -> Option<PathBuf> {
+        if let Some(out) = &self.mp4_output_path
+            && !out.as_os_str().is_empty()
+        {
+            return Some(out.clone());
+        }
+        let broken = self.mp4_broken_path.as_ref()?;
+        let stem = broken
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("video");
+        let ext = broken
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+            .unwrap_or("mp4");
+        Some(broken.with_file_name(format!("{stem}.repaired.{ext}")))
     }
 }
 

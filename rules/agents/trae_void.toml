@@ -1,0 +1,55 @@
+id = "agent.trae_void"
+name = "Trae & Void AI IDE Caches"
+description = "Trae and Void Electron IDE caches and logs (preserves user settings and state.vscdb)"
+category = "AiAgent"
+risk = "Safe"
+os = ["linux", "macos", "windows"]
+process_names = ["trae", "Trae", "Trae CN", "Void", "void"]
+
+[[targets]]
+label = "Trae & Void IDE Caches & Logs"
+paths = [
+  "$XDG_CONFIG_HOME/Trae/Cache",
+  "$XDG_CONFIG_HOME/Trae/CachedData",
+  "$XDG_CONFIG_HOME/Trae/Code Cache",
+  "$XDG_CONFIG_HOME/Trae/GPUCache",
+  "$XDG_CONFIG_HOME/Trae/logs",
+  "~/.config/Trae/Cache",
+  "~/.config/Trae/CachedData",
+  "~/.config/Trae/Code Cache",
+  "~/.config/Trae/GPUCache",
+  "~/.config/Trae/logs",
+  "~/Library/Application Support/Trae/Cache",
+  "~/Library/Application Support/Trae/CachedData",
+  "~/Library/Application Support/Trae/Code Cache",
+  "~/Library/Application Support/Trae/GPUCache",
+  "~/Library/Logs/Trae",
+  "%APPDATA%/Trae/Cache",
+  "%APPDATA%/Trae/CachedData",
+  "%APPDATA%/Trae/Code Cache",
+  "%APPDATA%/Trae/GPUCache",
+  "%APPDATA%/Trae/logs",
+  "~/.trae/logs",
+  "$XDG_CONFIG_HOME/Void/Cache",
+  "$XDG_CONFIG_HOME/Void/CachedData",
+  "$XDG_CONFIG_HOME/Void/Code Cache",
+  "$XDG_CONFIG_HOME/Void/GPUCache",
+  "$XDG_CONFIG_HOME/Void/logs",
+  "~/.config/Void/Cache",
+  "~/.config/Void/CachedData",
+  "~/.config/Void/Code Cache",
+  "~/.config/Void/GPUCache",
+  "~/.config/Void/logs",
+  "~/Library/Application Support/Void/Cache",
+  "~/Library/Application Support/Void/CachedData",
+  "~/Library/Application Support/Void/Code Cache",
+  "~/Library/Application Support/Void/GPUCache",
+  "~/Library/Logs/Void",
+  "%APPDATA%/Void/Cache",
+  "%APPDATA%/Void/CachedData",
+  "%APPDATA%/Void/Code Cache",
+  "%APPDATA%/Void/GPUCache",
+  "%APPDATA%/Void/logs",
+  "~/.void-editor/logs",
+]
+risk = "Safe"

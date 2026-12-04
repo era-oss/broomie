@@ -49,6 +49,19 @@ pub struct AgentNode {
     pub children: Vec<AgentNode>,
 }
 
+/// Alert indicating a duplicate MCP server storm (`>= 3` concurrent identical instances).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateMcpAlert {
+    /// Normalized MCP server signature or binary/package identifier (e.g. `"playwright-mcp"`).
+    pub server_signature: String,
+    /// Process IDs of all concurrent instances matching this signature.
+    pub pids: Vec<u32>,
+    /// Combined resident memory usage across all duplicate instances, in bytes.
+    pub total_rss_bytes: u64,
+    /// Distinct parent/associated agent harness IDs running these instances.
+    pub harnesses: Vec<String>,
+}
+
 /// Complete snapshot of all detected coding agent harnesses, helpers, and state tallies.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentTreeSnapshot {
@@ -66,6 +79,9 @@ pub struct AgentTreeSnapshot {
     pub orphan_count: usize,
     /// Count of nodes in [`AgentState::Runaway`].
     pub runaway_count: usize,
+    /// Alerts for duplicate MCP server storms (`>= 3` concurrent identical MCP servers).
+    #[serde(default)]
+    pub duplicate_mcp_alerts: Vec<DuplicateMcpAlert>,
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +198,7 @@ pub fn scan_agent_tree(
             &procs_by_pid,
             &live_pids,
             thresholds,
+            signatures,
         );
         let (git_branch, is_git_worktree) = match proc.cwd.as_ref() {
             Some(cwd) => git_cache
@@ -221,6 +238,8 @@ pub fn scan_agent_tree(
             root_pids.push(pid);
         }
     }
+
+    let duplicate_mcp_alerts = detect_duplicate_mcp_storms(&nodes_by_pid, &procs_by_pid);
 
     root_pids.sort_unstable();
     let mut roots = Vec::with_capacity(root_pids.len());
@@ -267,6 +286,7 @@ pub fn scan_agent_tree(
         zombie_count: counts.zombie,
         orphan_count: counts.orphan,
         runaway_count: counts.runaway,
+        duplicate_mcp_alerts,
     })
 }
 
@@ -396,6 +416,185 @@ fn tally_counts(nodes: &[AgentNode], counts: &mut StateCounts) {
         }
         tally_counts(&node.children, counts);
     }
+}
+
+const DUPLICATE_MCP_STORM_THRESHOLD: usize = 3;
+
+fn detect_duplicate_mcp_storms(
+    nodes_by_pid: &HashMap<u32, AgentNode>,
+    procs_by_pid: &HashMap<u32, &ProcessInfo>,
+) -> Vec<DuplicateMcpAlert> {
+    let mut groups: HashMap<String, Vec<(u32, u64, String)>> = HashMap::new();
+    for (&pid, node) in nodes_by_pid {
+        if node.role != AgentRole::McpServer {
+            continue;
+        }
+        let sig = procs_by_pid
+            .get(&pid)
+            .map(|proc| extract_mcp_server_signature(proc))
+            .unwrap_or_else(|| normalize_binary_token(&node.name));
+        groups
+            .entry(sig)
+            .or_default()
+            .push((pid, node.memory_bytes, node.harness_id.clone()));
+    }
+
+    let mut alerts: Vec<DuplicateMcpAlert> = groups
+        .into_iter()
+        .filter(|(_, entries)| entries.len() >= DUPLICATE_MCP_STORM_THRESHOLD)
+        .map(|(server_signature, entries)| {
+            let mut pids = Vec::with_capacity(entries.len());
+            let mut total_rss_bytes: u64 = 0;
+            let mut harnesses = Vec::new();
+            for (pid, rss, harness_id) in entries {
+                pids.push(pid);
+                total_rss_bytes = total_rss_bytes.saturating_add(rss);
+                if !harness_id.is_empty() && !harnesses.contains(&harness_id) {
+                    harnesses.push(harness_id);
+                }
+            }
+            pids.sort_unstable();
+            harnesses.sort();
+            DuplicateMcpAlert {
+                server_signature,
+                pids,
+                total_rss_bytes,
+                harnesses,
+            }
+        })
+        .collect();
+
+    alerts.sort_by(|a, b| {
+        b.total_rss_bytes
+            .cmp(&a.total_rss_bytes)
+            .then_with(|| a.server_signature.cmp(&b.server_signature))
+    });
+    alerts
+}
+
+fn extract_mcp_server_signature(proc: &ProcessInfo) -> String {
+    let proc_base = normalize_binary_token(&proc.name);
+    if !proc_base.is_empty() && !is_generic_runtime_name(&proc_base) {
+        return proc_base;
+    }
+
+    let mut expect_python_module = false;
+    for raw_arg in &proc.cmd {
+        let trimmed = raw_arg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if expect_python_module {
+            expect_python_module = false;
+            if !trimmed.starts_with('-') {
+                return trimmed.to_ascii_lowercase();
+            }
+        }
+        if trimmed == "-m" {
+            expect_python_module = true;
+            continue;
+        }
+        if trimmed.starts_with('-') {
+            continue;
+        }
+
+        let norm = trimmed.replace('\\', "/").to_ascii_lowercase();
+        if let Some(idx) = norm.rfind("/node_modules/") {
+            let rest = &norm[idx + "/node_modules/".len()..];
+            let mut parts = rest.split('/').filter(|s| !s.is_empty());
+            if let Some(first) = parts.next() {
+                if first.starts_with('@')
+                    && let Some(second) = parts.next()
+                {
+                    return strip_npm_version(&format!("{first}/{second}"));
+                }
+                return strip_npm_version(first);
+            }
+        }
+
+        if norm.starts_with('@') && norm.contains('/') {
+            return strip_npm_version(&norm);
+        }
+
+        let base = norm.rsplit('/').next().unwrap_or(&norm);
+        let base_no_ext = strip_script_ext(base);
+        if is_generic_runtime_name(base_no_ext) {
+            continue;
+        }
+        if matches!(
+            base_no_ext,
+            "cli" | "index" | "main" | "server" | "bin" | "run"
+        ) {
+            let parent = norm
+                .rsplit('/')
+                .nth(1)
+                .map(strip_script_ext)
+                .filter(|p| !p.is_empty() && !is_generic_runtime_name(p));
+            if let Some(parent_name) = parent {
+                return strip_npm_version(parent_name);
+            }
+        }
+        if !base_no_ext.is_empty() {
+            return strip_npm_version(base_no_ext);
+        }
+    }
+
+    if proc_base.is_empty() {
+        "mcp-server".to_string()
+    } else {
+        proc_base
+    }
+}
+
+fn normalize_binary_token(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    strip_script_ext(&lower).to_string()
+}
+
+fn is_generic_runtime_name(name: &str) -> bool {
+    matches!(
+        name,
+        "node"
+            | "nodejs"
+            | "npx"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "bun"
+            | "bunx"
+            | "deno"
+            | "python"
+            | "python3"
+            | "uv"
+            | "uvx"
+            | "pipx"
+            | "ruby"
+            | "sh"
+            | "bash"
+            | "zsh"
+    )
+}
+
+fn strip_script_ext(name: &str) -> &str {
+    for ext in [".exe", ".js", ".mjs", ".cjs", ".py", ".sh", ".cmd", ".bat"] {
+        if let Some(stripped) = name.strip_suffix(ext) {
+            return stripped;
+        }
+    }
+    name
+}
+
+fn strip_npm_version(pkg: &str) -> String {
+    if let Some(rest) = pkg.strip_prefix('@') {
+        if let Some(at_idx) = rest.find('@') {
+            return pkg[..at_idx + 1].to_string();
+        }
+        return pkg.to_string();
+    }
+    if let Some(at_idx) = pkg.find('@') {
+        return pkg[..at_idx].to_string();
+    }
+    pkg.to_string()
 }
 
 /// Reads Git branch and worktree status from `cwd` (walking ancestor directories) without spawning `git`.

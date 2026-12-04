@@ -15,26 +15,29 @@ use std::path::PathBuf;
 use broomie_core::analyzer::{
     AppRemnant, BrokenFilesReport, BrowserExtensionInfo, CollectorBasket, ConfigReference,
     DiskColorMode, DiskSnapshotDiff, DiskTreeNode, DuplicateReport, HiddenSpaceInsight,
-    HygieneScanReport, InstalledApp, LargeFileEntry, MachineBundle, MachineBundleDiff,
-    MediaDuplicateReport, OrphanedAppEntry, OutdatedReport, PersistenceAuditReport,
-    PrivacyPermissionsReport, SecretHygieneReport, StartupEntry, UpgradePlan, VolumeSpaceBreakdown,
-    ZeroLossDedupeReport,
+    HygieneScanReport, InstallDiffReport, InstallSnapshot, InstalledApp, LargeFileEntry,
+    MachineBundle, MachineBundleDiff, MediaDuplicateReport, OrphanedAppEntry, OutdatedReport,
+    PackageOwnershipReport, PersistenceAuditReport, PrivacyPermissionsReport, SecretHygieneReport,
+    StartupEntry, UpgradePlan, VolumeSpaceBreakdown, ZeroLossDedupeReport,
 };
 use broomie_core::cleaners::privacy::{FileMetadataReport, MetadataScrubResult, OsTraceEntry};
 use broomie_core::cleaners::{
-    AgentStorageReport, AiModelInventory, CleanItem, CleanerCategory, CloudStorageSummary,
-    DomainStorageEntry, GitHygieneReport, ProjectActivityStatus, RiskLevel,
+    AgentStorageReport, AiModelInventory, CleanItem, CleanerCategory, CleanerMlImportReport,
+    CloudStorageSummary, DomainStorageEntry, GitHygieneReport, ProjectActivityStatus, RiskLevel,
 };
 use broomie_core::monitor::{
     AgentRole, AgentState, AgentTreeSnapshot, BootProfileReport, DeepSensorsSnapshot,
     HardwareHealthSnapshot, JunkReport, ProcessBandwidthSnapshot, ProcessSocketSummary, ReapReport,
-    ResourceSnapshot, SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartTrendDelta,
-    TimerStatus,
+    ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation, SmartHealthGrade,
+    SmartPredictiveReport, SmartTrendDelta, TimerStatus,
 };
 use broomie_core::platform::{
     LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel, VolumeSanitizationProfile,
 };
-use broomie_core::storage::{AuditRecord, DiskSnapshotSummary, SentinelEventRecord};
+use broomie_core::storage::{
+    AuditRecord, DiskSnapshotSummary, InstallTraceRecord, SentinelEventRecord,
+    SpaceReclaimedAnalytics, VaultEntryRecord,
+};
 use broomie_core::{
     AutoStartBackend, AutoStartMode, AutoStartStatus, BackendMode, BackendRuntimeInfo,
     BackgroundJobInfo, BroomieConfig, CleanSummary, CleanupPlan, CoreBackend, CoreEvent,
@@ -445,6 +448,20 @@ pub struct GuiState {
     // Data Recovery & Disk Imaging
     pub recovery: RecoveryState,
 
+    // v0.6.0: F12 Install Trace, F21 Analytics & Smart Care Context, F22b Rules & Package Lens
+    pub install_baseline: Option<InstallSnapshot>,
+    pub install_diff_report: Option<InstallDiffReport>,
+    pub install_traces: Vec<InstallTraceRecord>,
+    pub install_trace_app_name: String,
+    pub space_reclaimed_analytics: Option<SpaceReclaimedAnalytics>,
+    pub smart_care_context: Option<SmartCareContextEvaluation>,
+    pub cleanerml_xml_draft: String,
+    pub cleanerml_import_report: Option<CleanerMlImportReport>,
+    pub community_rule_filename: String,
+    pub community_rule_toml_draft: String,
+    pub community_rule_install_outcome: Option<(PathBuf, String, Vec<String>, bool)>,
+    pub package_ownership: Option<PackageOwnershipReport>,
+
     // Diagnostics & Toasts
     pub diagnostic_logs: Vec<DiagnosticEntry>,
     pub log_filter: GuiLogFilter,
@@ -636,6 +653,18 @@ impl GuiState {
             update_applying: false,
             update_banner_dismissed: false,
             recovery: RecoveryState::default(),
+            install_baseline: None,
+            install_diff_report: None,
+            install_traces: Vec::new(),
+            install_trace_app_name: String::new(),
+            space_reclaimed_analytics: None,
+            smart_care_context: None,
+            cleanerml_xml_draft: String::new(),
+            cleanerml_import_report: None,
+            community_rule_filename: String::new(),
+            community_rule_toml_draft: String::new(),
+            community_rule_install_outcome: None,
+            package_ownership: None,
             diagnostic_logs: Vec::new(),
             log_filter: GuiLogFilter::default(),
             selected_log_id: None,
@@ -2268,6 +2297,243 @@ impl GuiState {
                 self.boot_profile = Some(*report);
                 self.busy = false;
             }
+            CoreEvent::InstallBaselineReady(snapshot) => {
+                self.status_message = format!(
+                    "Captured install baseline '{}' ({} entries)",
+                    snapshot.label,
+                    snapshot.entries.len(),
+                );
+                self.install_baseline = Some(*snapshot);
+                self.busy = false;
+            }
+            CoreEvent::InstallDiffReady(report) => {
+                self.status_message = format!(
+                    "Install diff '{}': {} added, {} modified ({})",
+                    report.app_name,
+                    report.added_paths.len(),
+                    report.modified_paths.len(),
+                    format_bytes(report.total_added_bytes),
+                );
+                let rec = InstallTraceRecord {
+                    id: report.trace_id.clone(),
+                    app_name: report.app_name.clone(),
+                    created_at: report.completed_at,
+                    roots: report
+                        .roots
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect(),
+                    added_paths: report
+                        .added_paths
+                        .iter()
+                        .map(|p| p.path.to_string_lossy().into_owned())
+                        .collect(),
+                    modified_paths: report
+                        .modified_paths
+                        .iter()
+                        .map(|p| p.path.to_string_lossy().into_owned())
+                        .collect(),
+                    total_added_bytes: report.total_added_bytes,
+                };
+                self.install_traces.retain(|t| t.id != rec.id);
+                self.install_traces.insert(0, rec);
+                self.install_diff_report = Some(*report);
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    "Install Trace",
+                    self.status_message.clone(),
+                    None,
+                );
+                self.busy = false;
+            }
+            CoreEvent::InstallTracesReady(records) => {
+                self.status_message = format!("Loaded {} install trace(s)", records.len());
+                self.install_traces = records;
+                self.busy = false;
+            }
+            CoreEvent::InstallTraceDeleted { id, deleted } => {
+                if deleted {
+                    self.install_traces.retain(|t| t.id != id);
+                    self.status_message = format!("Deleted install trace {id}");
+                } else {
+                    self.status_message = format!("Install trace {id} not found");
+                }
+                self.busy = false;
+            }
+            CoreEvent::VaultProtected(outcome) => {
+                let item = &outcome.entry;
+                let rec = VaultEntryRecord {
+                    id: item.id.clone(),
+                    original_path: item.original_path.to_string_lossy().into_owned(),
+                    vault_path: item.vault_path.to_string_lossy().into_owned(),
+                    size_bytes: item.size_bytes,
+                    blake3_hex: item.content_hash.clone(),
+                    created_at: item.created_at,
+                    expires_at: item.expires_at,
+                    watched_root: item.watched_root.to_string_lossy().into_owned(),
+                    used_cow_clone: item.used_cow_clone,
+                };
+                self.recovery.vault_entries.retain(|e| e.id != rec.id);
+                self.recovery.vault_entries.insert(0, rec);
+                self.status_message = format!(
+                    "Protected {} in Recovery Vault ({}, {})",
+                    item.original_path.display(),
+                    format_bytes(item.size_bytes),
+                    if item.used_cow_clone {
+                        "CoW Reflink"
+                    } else {
+                        "Full Copy"
+                    },
+                );
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    "Recovery Vault",
+                    self.status_message.clone(),
+                    None,
+                );
+                self.recovery.last_vault_protect = Some(*outcome);
+                self.busy = false;
+            }
+            CoreEvent::VaultEntriesReady(entries) => {
+                self.status_message = format!("Loaded {} Recovery Vault entry(s)", entries.len());
+                self.recovery.vault_entries = entries;
+                self.busy = false;
+            }
+            CoreEvent::VaultRestored(outcome) => {
+                self.status_message = format!(
+                    "Vault restore {}: {} ({})",
+                    if outcome.dry_run {
+                        "preview"
+                    } else {
+                        "complete"
+                    },
+                    outcome.destination.display(),
+                    format_bytes(outcome.bytes_written),
+                );
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    "Recovery Vault",
+                    self.status_message.clone(),
+                    None,
+                );
+                self.recovery.last_vault_restore = Some(*outcome);
+                self.busy = false;
+            }
+            CoreEvent::VaultPruned(summary) => {
+                self.status_message = format!(
+                    "Pruned {} expired vault entry(s) ({} freed)",
+                    summary.removed_count,
+                    format_bytes(summary.freed_bytes),
+                );
+                self.push_toast(
+                    GuiToastLevel::Info,
+                    "Recovery Vault",
+                    self.status_message.clone(),
+                    None,
+                );
+                self.recovery.last_vault_prune = Some(summary);
+                self.busy = false;
+            }
+            CoreEvent::Mp4RepairCompleted(report) => {
+                self.status_message = format!(
+                    "MP4/MOV repair {}: {} video / {} audio samples ({})",
+                    if report.dry_run {
+                        "dry-run"
+                    } else {
+                        "complete"
+                    },
+                    report.reconstructed_video_samples,
+                    report.reconstructed_audio_samples,
+                    format_bytes(report.bytes_written),
+                );
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    "MP4 Repair",
+                    self.status_message.clone(),
+                    Some(report.output_path.display().to_string()),
+                );
+                self.recovery.last_mp4_repair = Some(*report);
+                self.busy = false;
+            }
+            CoreEvent::SpaceReclaimedAnalyticsReady(analytics) => {
+                self.status_message = format!(
+                    "Reclaimed analytics ({}d): {} across {} item(s)",
+                    analytics.days,
+                    format_bytes(analytics.total_bytes),
+                    analytics.total_items,
+                );
+                self.space_reclaimed_analytics = Some(*analytics);
+                self.busy = false;
+            }
+            CoreEvent::SmartCareContextReady(evaluation) => {
+                self.status_message = if evaluation.should_run {
+                    format!(
+                        "Smart Care context ready ({} low-disk alert(s))",
+                        evaluation.low_disk_alerts.len()
+                    )
+                } else {
+                    format!(
+                        "Smart Care context deferred ({} reason(s), {} low-disk alert(s))",
+                        evaluation.defer_reasons.len(),
+                        evaluation.low_disk_alerts.len()
+                    )
+                };
+                self.smart_care_context = Some(*evaluation);
+                self.busy = false;
+            }
+            CoreEvent::CleanerMlImported(report) => {
+                self.status_message = format!(
+                    "CleanerML '{}': {} rule(s) imported, {} warning(s), {} rejected",
+                    report.source_label,
+                    report.imported_rules.len(),
+                    report.warnings.len(),
+                    report.rejected_entries.len(),
+                );
+                let level = if report.rejected_entries.is_empty() {
+                    GuiToastLevel::Success
+                } else {
+                    GuiToastLevel::Warn
+                };
+                self.push_toast(level, "Rule Linter", self.status_message.clone(), None);
+                self.cleanerml_import_report = Some(*report);
+                self.busy = false;
+            }
+            CoreEvent::CommunityRuleInstalled {
+                path,
+                rule_id,
+                warnings,
+                dry_run,
+            } => {
+                self.status_message = format!(
+                    "Community rule '{}' {} ({} warning(s))",
+                    rule_id,
+                    if dry_run {
+                        "validated (dry-run)"
+                    } else {
+                        "installed"
+                    },
+                    warnings.len(),
+                );
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    "Community Rules",
+                    self.status_message.clone(),
+                    Some(path.display().to_string()),
+                );
+                self.community_rule_install_outcome = Some((path, rule_id, warnings, dry_run));
+                self.busy = false;
+            }
+            CoreEvent::PackageOwnershipReady(report) => {
+                self.status_message = format!(
+                    "Package Lens: {} packaged ({}), {} unpackaged ({})",
+                    report.pkg_owned_files,
+                    format_bytes(report.pkg_owned_bytes),
+                    report.unpackaged_files,
+                    format_bytes(report.unpackaged_bytes),
+                );
+                self.package_ownership = Some(*report);
+                self.busy = false;
+            }
             CoreEvent::Error(msg) => {
                 if let Some(prompt) = &mut self.elevation_prompt
                     && prompt.submitting
@@ -2530,6 +2796,135 @@ pub fn format_agent_role(role: AgentRole) -> &'static str {
         AgentRole::Lsp => "Language Server",
         AgentRole::DevServer => "Dev Server",
         AgentRole::Helper => "Helper",
+        AgentRole::AcpAdapter => "ACP Adapter",
+        AgentRole::SandboxRuntime => "Sandbox Runtime",
+        AgentRole::AgentDaemon => "Agent Daemon",
+    }
+}
+
+/// Structured live status labels rendered into the OS system tray menu and tooltip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayMenuSummary {
+    pub health_text: String,
+    pub reclaimed_30d_text: String,
+    pub low_disk_text: Option<String>,
+    pub daemon_text: String,
+    pub sentinel_text: String,
+    pub open_label: String,
+    pub smart_care_label: String,
+    pub quit_label: String,
+}
+
+/// Formats the live OS system tray tooltip reflecting Health Score, 30-day Space Reclaimed,
+/// and Low-Disk Alert status.
+pub fn format_tray_tooltip(gui: &GuiState) -> String {
+    let lang = gui.active_lang();
+    let health = gui
+        .health_score()
+        .map(|h| {
+            format!(
+                " • {}: {}/100",
+                broomie_i18n::tr(lang, "tray.health_label"),
+                h.score
+            )
+        })
+        .unwrap_or_default();
+    let reclaimed = gui
+        .space_reclaimed_analytics
+        .as_ref()
+        .map(|a| {
+            format!(
+                " • {}: {}",
+                broomie_i18n::tr(lang, "analytics.total_reclaimed"),
+                format_bytes(a.total_bytes)
+            )
+        })
+        .unwrap_or_default();
+    let low_disk = gui
+        .smart_care_context
+        .as_ref()
+        .and_then(|ctx| ctx.low_disk_alerts.first())
+        .map(|alert| {
+            format!(
+                " • {}: {} ({:.0}%)",
+                broomie_i18n::tr(lang, "smart_care.low_disk_alert"),
+                alert.mount_point,
+                alert.free_percent
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "{}{health}{reclaimed}{low_disk}",
+        broomie_i18n::tr(lang, "tray.tooltip")
+    )
+}
+
+/// Builds localized status and action labels for the OS system tray menu.
+pub fn format_tray_menu_summary(gui: &GuiState) -> TrayMenuSummary {
+    let lang = gui.active_lang();
+    let health_text = gui
+        .health_score()
+        .map(|h| {
+            format!(
+                "{}: {}/100",
+                broomie_i18n::tr(lang, "tray.health_label"),
+                h.score
+            )
+        })
+        .unwrap_or_else(|| format!("{}: —", broomie_i18n::tr(lang, "tray.health_label")));
+    let reclaimed_30d_text = gui
+        .space_reclaimed_analytics
+        .as_ref()
+        .map(|a| {
+            format!(
+                "{} ({}d): {}",
+                broomie_i18n::tr(lang, "analytics.total_reclaimed"),
+                a.days,
+                format_bytes(a.total_bytes)
+            )
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "{} (30d): —",
+                broomie_i18n::tr(lang, "analytics.total_reclaimed")
+            )
+        });
+    let low_disk_text = gui
+        .smart_care_context
+        .as_ref()
+        .filter(|ctx| !ctx.low_disk_alerts.is_empty())
+        .map(|ctx| {
+            let first = &ctx.low_disk_alerts[0];
+            format!(
+                "{}: {} ({:.0}% free)",
+                broomie_i18n::tr(lang, "smart_care.low_disk_alert"),
+                first.mount_point,
+                first.free_percent
+            )
+        });
+    let daemon_text = match &gui.runtime_info.mode {
+        BackendMode::Daemon { .. } => broomie_i18n::tr(lang, "tray.status_daemon").to_string(),
+        BackendMode::Standalone => broomie_i18n::tr(lang, "tray.status_standalone").to_string(),
+    };
+    let sentinel_text = if gui
+        .sentinel_status
+        .as_ref()
+        .is_some_and(|s| s.service_installed)
+    {
+        broomie_i18n::tr(lang, "tray.sentinel_active").to_string()
+    } else {
+        broomie_i18n::tr(lang, "tray.sentinel_off").to_string()
+    };
+
+    TrayMenuSummary {
+        health_text,
+        reclaimed_30d_text,
+        low_disk_text,
+        daemon_text,
+        sentinel_text,
+        open_label: broomie_i18n::tr(lang, "tray.open").to_string(),
+        smart_care_label: broomie_i18n::tr(lang, "tray.smart_care_scan").to_string(),
+        quit_label: broomie_i18n::tr(lang, "tray.quit").to_string(),
     }
 }
 

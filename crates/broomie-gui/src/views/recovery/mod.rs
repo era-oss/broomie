@@ -10,12 +10,12 @@ mod snapshots;
 mod trash_undo;
 
 use broomie_core::Language;
-use broomie_core::recovery::{ConflictPolicy, Recoverability};
+use broomie_core::recovery::{ConflictPolicy, Recoverability, supported_carving_format_count};
 use broomie_i18n::tr;
 use rune::{Cx, El, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, SegmentedControl};
 
-use crate::components::inspector::status_pill;
+use crate::components::inspector::{neutral_badge, status_pill};
 use crate::state::{GuiAction, GuiState, RecoverySubTab};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -68,6 +68,17 @@ pub fn render<S: GuiHost>(
                 })
                 .build(k)
                 .key("recovery-subtab-tabs"),
+        )
+        .child(
+            neutral_badge(
+                theme,
+                format!(
+                    "{}: {}",
+                    tr(lang, "recovery.carver.formats_badge"),
+                    supported_carving_format_count()
+                ),
+            )
+            .key("recovery-carver-formats-badge"),
         )
         .child(spacer())
         .child(

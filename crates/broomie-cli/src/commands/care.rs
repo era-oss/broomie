@@ -1,7 +1,9 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use broomie_core::monitor::{SystemHealthScore, TimerStatus};
+use broomie_core::monitor::{
+    SmartCareContextEvaluation, SmartCareDeferReason, SystemHealthScore, TimerStatus,
+};
 use broomie_core::{
     CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, HygieneProfile,
     SmartCareApplyResult, SmartCareReport, install_hygiene_timer, uninstall_hygiene_timer,
@@ -27,13 +29,28 @@ pub struct HygieneRunOutput {
     pub summary: CleanSummary,
 }
 
-/// Runs `broomie care [--apply] [--dry-run] [-y] [--json]`.
+/// Runs `broomie care [--apply] [--check-context] [--dry-run] [-y] [--json]`.
 pub async fn run_care(
     args: CareArgs,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    if args.check_context {
+        let events = run_command(
+            backend,
+            CoreCommand::EvaluateSmartCareContext {
+                policy_override: None,
+            },
+        )
+        .await?;
+        let evaluation = extract_smart_care_context(events)?;
+        if args.json {
+            return write_json(out, &evaluation);
+        }
+        return write_care_context_human(out, &evaluation);
+    }
+
     let scan_events = run_command(backend, CoreCommand::RunSmartCareScan).await?;
     let report = extract_smart_care_report(scan_events)?;
 
@@ -152,6 +169,120 @@ pub async fn run_hygiene(
             write_hygiene_timer_human(out, &profile, &status)
         }
     }
+}
+
+fn extract_smart_care_context(
+    events: Vec<CoreEvent>,
+) -> miette::Result<SmartCareContextEvaluation> {
+    events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::SmartCareContextReady(eval) => Some(*eval),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit SmartCareContextReady event"))
+}
+
+pub(crate) fn write_care_context_human(
+    out: &mut dyn Write,
+    eval: &SmartCareContextEvaluation,
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "Smart Care Context Evaluation (should_run: {}, evaluated_at: {})",
+        if eval.should_run { "yes" } else { "no" },
+        eval.evaluated_at.to_rfc3339()
+    )
+    .into_diagnostic()?;
+
+    let mut battery_status = "ok".to_string();
+    let mut quiet_status = "ok".to_string();
+    let mut agents_status = "ok".to_string();
+    for reason in &eval.defer_reasons {
+        match reason {
+            SmartCareDeferReason::OnBattery { percent } => {
+                battery_status = match percent {
+                    Some(pct) => format!("deferred ({pct:.1}% battery)"),
+                    None => "deferred (on battery)".to_string(),
+                };
+            }
+            SmartCareDeferReason::QuietHours {
+                current_hour,
+                start_hour,
+                end_hour,
+            } => {
+                quiet_status =
+                    format!("deferred (hour {current_hour}:00 in {start_hour}:00..{end_hour}:00)");
+            }
+            SmartCareDeferReason::ActiveCodingAgents { count, harnesses } => {
+                let list = if harnesses.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    harnesses.join(", ")
+                };
+                agents_status = format!("deferred ({count} active: {list})");
+            }
+        }
+    }
+
+    writeln!(out, "  Battery Guard:          {battery_status}").into_diagnostic()?;
+    writeln!(out, "  Quiet Hours Guard:      {quiet_status}").into_diagnostic()?;
+    writeln!(out, "  Active Agents Guard:    {agents_status}").into_diagnostic()?;
+
+    if eval.defer_reasons.is_empty() {
+        writeln!(out, "  Deferral Reasons:       none").into_diagnostic()?;
+    } else {
+        writeln!(out, "  Deferral Reasons ({}):", eval.defer_reasons.len()).into_diagnostic()?;
+        for reason in &eval.defer_reasons {
+            match reason {
+                SmartCareDeferReason::OnBattery { percent } => match percent {
+                    Some(pct) => {
+                        writeln!(out, "    - On battery power ({pct:.1}%)").into_diagnostic()?
+                    }
+                    None => writeln!(out, "    - On battery power").into_diagnostic()?,
+                },
+                SmartCareDeferReason::QuietHours {
+                    current_hour,
+                    start_hour,
+                    end_hour,
+                } => {
+                    writeln!(
+                        out,
+                        "    - Quiet hours active (current hour {current_hour:02}:00 within {start_hour:02}:00-{end_hour:02}:00)"
+                    )
+                    .into_diagnostic()?;
+                }
+                SmartCareDeferReason::ActiveCodingAgents { count, harnesses } => {
+                    writeln!(
+                        out,
+                        "    - {count} active coding agent(s): {}",
+                        harnesses.join(", ")
+                    )
+                    .into_diagnostic()?;
+                }
+            }
+        }
+    }
+
+    if eval.low_disk_alerts.is_empty() {
+        writeln!(out, "  Low-Disk Alerts:        none").into_diagnostic()?;
+    } else {
+        writeln!(out, "  Low-Disk Alerts ({}):", eval.low_disk_alerts.len()).into_diagnostic()?;
+        for alert in &eval.low_disk_alerts {
+            writeln!(
+                out,
+                "    - {} free={:.1}% (threshold <= {}%, avail={} / {})",
+                alert.mount_point,
+                alert.free_percent,
+                alert.threshold_percent,
+                format_bytes(alert.available_bytes),
+                format_bytes(alert.total_bytes),
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    Ok(())
 }
 
 fn extract_smart_care_report(events: Vec<CoreEvent>) -> miette::Result<SmartCareReport> {

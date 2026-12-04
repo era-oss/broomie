@@ -1,7 +1,9 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use broomie_core::monitor::{AgentNode, AgentState, AgentTreeSnapshot, ReapAction, ReapReport};
+use broomie_core::monitor::{
+    AgentNode, AgentRole, AgentState, AgentTreeSnapshot, DuplicateMcpAlert, ReapAction, ReapReport,
+};
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent};
 use miette::{IntoDiagnostic, miette};
 
@@ -18,8 +20,9 @@ pub async fn run(
     match args.command {
         AgentsSubcommand::List {
             anomalies_only,
+            duplicates,
             json,
-        } => run_list(anomalies_only, json, backend, out).await,
+        } => run_list(anomalies_only, duplicates, json, backend, out).await,
         AgentsSubcommand::Reap {
             pid,
             dry_run,
@@ -48,6 +51,7 @@ pub async fn run(
 
 async fn run_list(
     anomalies_only: bool,
+    duplicates: bool,
     json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
@@ -63,7 +67,7 @@ async fn run_list(
         return write_json(out, &snapshot);
     }
 
-    write_agents_human(out, &snapshot, anomalies_only)
+    write_agents_human(out, &snapshot, anomalies_only, duplicates)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -202,19 +206,73 @@ fn find_node_by_pid(nodes: &[AgentNode], pid: u32) -> Option<&AgentNode> {
     None
 }
 
-fn write_agents_human(
+pub(crate) fn format_agent_role(role: AgentRole) -> &'static str {
+    match role {
+        AgentRole::Harness => "Harness",
+        AgentRole::McpServer => "MCP Server",
+        AgentRole::HeadlessBrowser => "Headless Browser",
+        AgentRole::Lsp => "LSP",
+        AgentRole::DevServer => "Dev Server",
+        AgentRole::Helper => "Helper",
+        AgentRole::AcpAdapter => "ACP Adapter",
+        AgentRole::SandboxRuntime => "Sandbox Runtime",
+        AgentRole::AgentDaemon => "Agent Daemon",
+    }
+}
+
+fn write_duplicate_mcp_alerts(
+    out: &mut dyn Write,
+    alerts: &[DuplicateMcpAlert],
+    prominent: bool,
+) -> miette::Result<()> {
+    if alerts.is_empty() {
+        if prominent {
+            writeln!(out, "(no duplicate MCP server storms detected)").into_diagnostic()?;
+        }
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "== Duplicate MCP Server Storm Alerts ({}) ==",
+        alerts.len()
+    )
+    .into_diagnostic()?;
+    for alert in alerts {
+        let harnesses = if alert.harnesses.is_empty() {
+            "-".to_string()
+        } else {
+            alert.harnesses.join(", ")
+        };
+        writeln!(
+            out,
+            "  [STORM] {} ({} instances, rss={}, pids={:?}, harnesses={})",
+            alert.server_signature,
+            alert.pids.len(),
+            format_bytes(alert.total_rss_bytes),
+            alert.pids,
+            harnesses
+        )
+        .into_diagnostic()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_agents_human(
     out: &mut dyn Write,
     snapshot: &AgentTreeSnapshot,
     anomalies_only: bool,
+    duplicates: bool,
 ) -> miette::Result<()> {
     writeln!(
         out,
-        "Coding Agents (total: {}, active: {}, zombie: {}, orphan: {}, runaway: {}){}",
+        "Coding Agents (total: {}, active: {}, zombie: {}, orphan: {}, runaway: {}, dup_mcp_storms: {}){}",
         snapshot.total_agents,
         snapshot.active_count,
         snapshot.zombie_count,
         snapshot.orphan_count,
         snapshot.runaway_count,
+        snapshot.duplicate_mcp_alerts.len(),
         if anomalies_only {
             " [anomalies only]"
         } else {
@@ -223,14 +281,23 @@ fn write_agents_human(
     )
     .into_diagnostic()?;
 
-    if snapshot.roots.is_empty() {
-        writeln!(out, "(no matching coding-agent processes detected)").into_diagnostic()?;
-        return Ok(());
+    if duplicates {
+        write_duplicate_mcp_alerts(out, &snapshot.duplicate_mcp_alerts, true)?;
     }
 
-    for root in &snapshot.roots {
-        write_agent_node(out, root, 0)?;
+    if snapshot.roots.is_empty() {
+        writeln!(out, "(no matching coding-agent processes detected)").into_diagnostic()?;
+    } else {
+        for root in &snapshot.roots {
+            write_agent_node(out, root, 0)?;
+        }
     }
+
+    if !duplicates && !snapshot.duplicate_mcp_alerts.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        write_duplicate_mcp_alerts(out, &snapshot.duplicate_mcp_alerts, false)?;
+    }
+
     Ok(())
 }
 
@@ -255,12 +322,12 @@ fn write_agent_node(out: &mut dyn Write, node: &AgentNode, depth: usize) -> miet
 
     writeln!(
         out,
-        "{indent}{prefix}[{:?}] pid={} {} ({}, {:?}) cpu={:.1}% mem={} age={}{}{}{} — {}",
+        "{indent}{prefix}[{:?}] pid={} {} ({}, {}) cpu={:.1}% mem={} age={}{}{}{} — {}",
         node.state,
         node.pid,
         node.name,
         node.harness_id,
-        node.role,
+        format_agent_role(node.role),
         node.cpu_percent,
         format_bytes(node.memory_bytes),
         format_age_secs(node.age_secs),

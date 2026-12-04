@@ -17,7 +17,8 @@ use super::dispatch::dispatch_live;
 use super::tasks::{GuiTaskManager, TaskSlot, on_slot_cancelled};
 use crate::components::modals::filtered_palette_entries;
 use crate::state::{
-    FilePickTarget, FolderPickTarget, GuiAction, GuiSection, GuiState, GuiToastLevel, now_epoch_ms,
+    FilePickTarget, FolderPickTarget, GuiAction, GuiSection, GuiState, GuiToastLevel,
+    format_tray_menu_summary, format_tray_tooltip, now_epoch_ms,
 };
 use crate::widgets::GuiHost;
 
@@ -102,6 +103,8 @@ pub(crate) struct TrayFingerprint {
     pub sentinel_installed: bool,
     pub window_visible: bool,
     pub update_available: bool,
+    pub reclaimed_30d_bytes: Option<u64>,
+    pub low_disk_alert_count: usize,
 }
 
 impl TrayFingerprint {
@@ -119,6 +122,14 @@ impl TrayFingerprint {
                 .update_check
                 .as_ref()
                 .is_some_and(|u| u.update_available),
+            reclaimed_30d_bytes: gui
+                .space_reclaimed_analytics
+                .as_ref()
+                .map(|a| a.total_bytes),
+            low_disk_alert_count: gui
+                .smart_care_context
+                .as_ref()
+                .map_or(0, |ctx| ctx.low_disk_alerts.len()),
         }
     }
 }
@@ -401,44 +412,28 @@ fn load_tray_icon() -> TrayIcon {
 }
 
 fn build_tray_tooltip(gui: &GuiState) -> String {
-    let lang = gui.active_lang();
-    let health = gui
-        .health_score()
-        .map(|h| format!(" • {}: {}/100", tr(lang, "tray.health_label"), h.score))
-        .unwrap_or_default();
-    format!("{}{health}", tr(lang, "tray.tooltip"))
+    format_tray_tooltip(gui)
 }
 
 fn build_tray_menu(gui: &GuiState) -> Vec<TrayItem> {
-    let lang = gui.active_lang();
-    let health_text = gui
-        .health_score()
-        .map(|h| format!("{}: {}/100", tr(lang, "tray.health_label"), h.score))
-        .unwrap_or_else(|| format!("{}: —", tr(lang, "tray.health_label")));
-    let daemon_text = match &gui.runtime_info.mode {
-        BackendMode::Daemon { .. } => tr(lang, "tray.status_daemon"),
-        BackendMode::Standalone => tr(lang, "tray.status_standalone"),
-    };
-    let sentinel_text = if gui
-        .sentinel_status
-        .as_ref()
-        .is_some_and(|s| s.service_installed)
-    {
-        tr(lang, "tray.sentinel_active")
-    } else {
-        tr(lang, "tray.sentinel_off")
-    };
-
-    vec![
-        TrayItem::action("status_health", health_text).enabled(false),
-        TrayItem::action("status_daemon", daemon_text).enabled(false),
-        TrayItem::action("status_sentinel", sentinel_text).enabled(false),
+    let summary = format_tray_menu_summary(gui);
+    let mut items = vec![
+        TrayItem::action("status_health", summary.health_text).enabled(false),
+        TrayItem::action("status_reclaimed_30d", summary.reclaimed_30d_text).enabled(false),
+    ];
+    if let Some(low_disk) = summary.low_disk_text {
+        items.push(TrayItem::action("status_low_disk", low_disk).enabled(false));
+    }
+    items.extend([
+        TrayItem::action("status_daemon", summary.daemon_text).enabled(false),
+        TrayItem::action("status_sentinel", summary.sentinel_text).enabled(false),
         TrayItem::Separator,
-        TrayItem::action("open", tr(lang, "tray.open")),
-        TrayItem::action("smart_care", tr(lang, "tray.smart_care_scan")),
+        TrayItem::action("open", summary.open_label),
+        TrayItem::action("smart_care", summary.smart_care_label),
         TrayItem::Separator,
-        TrayItem::action("quit", tr(lang, "tray.quit")),
-    ]
+        TrayItem::action("quit", summary.quit_label),
+    ]);
+    items
 }
 
 fn surface_file_dialog_error(app: &mut RuneAppState, title: &str, detail: &str, tx: &mut Tx) {
@@ -554,8 +549,16 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
     } else if !s.window_visible && s.tray.is_some() {
         if now.duration_since(s.last_tray_poll) >= TRAY_POLL_INTERVAL {
             s.last_tray_poll = now;
-            s.tasks
-                .spawn_command(TaskSlot::MonitorTick, CoreCommand::SampleResources);
+            s.tasks.spawn_commands(
+                TaskSlot::MonitorTick,
+                vec![
+                    CoreCommand::SampleResources,
+                    CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
+                    CoreCommand::EvaluateSmartCareContext {
+                        policy_override: None,
+                    },
+                ],
+            );
         }
         tx.wake_after(TRAY_POLL_INTERVAL);
     }
@@ -639,6 +642,21 @@ pub(super) fn handle_pick_file(s: &mut RuneAppState, tx: &mut Tx, target: FilePi
             opts.title = tr(s.gui.active_lang(), "upgrade.bundle_diff").to_string();
             opts = opts.filter("Machine Bundle JSON", &["json"]);
         }
+        FilePickTarget::VaultProtectFile => {
+            opts.title = tr(s.gui.active_lang(), "vault.protect_file").to_string();
+        }
+        FilePickTarget::Mp4BrokenFile => {
+            opts.title = tr(s.gui.active_lang(), "recovery.mp4_repair.broken").to_string();
+            opts = opts.filter("MP4 / MOV Video", &["mp4", "mov", "m4v", "3gp"]);
+        }
+        FilePickTarget::Mp4ReferenceFile => {
+            opts.title = tr(s.gui.active_lang(), "recovery.mp4_repair.reference").to_string();
+            opts = opts.filter("MP4 / MOV Video", &["mp4", "mov", "m4v", "3gp"]);
+        }
+        FilePickTarget::CleanerMlXmlFile => {
+            opts.title = tr(s.gui.active_lang(), "rules.import_cleanerml").to_string();
+            opts = opts.filter("CleanerML XML", &["xml"]);
+        }
     }
     tx.open_file(
         opts,
@@ -666,6 +684,41 @@ pub(super) fn handle_pick_file(s: &mut RuneAppState, tx: &mut Tx, target: FilePi
                         },
                     );
                 }
+                FilePickTarget::VaultProtectFile => {
+                    dispatch_live(app, inner_tx, GuiAction::SetVaultProtectPath(path));
+                }
+                FilePickTarget::Mp4BrokenFile => {
+                    dispatch_live(app, inner_tx, GuiAction::SetMp4BrokenPath(path));
+                }
+                FilePickTarget::Mp4ReferenceFile => {
+                    dispatch_live(app, inner_tx, GuiAction::SetMp4ReferencePath(path));
+                }
+                FilePickTarget::CleanerMlXmlFile => match std::fs::read_to_string(&path) {
+                    Ok(xml) => {
+                        let label = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("cleanerml.xml")
+                            .to_string();
+                        dispatch_live(app, inner_tx, GuiAction::SetCleanerMlXml(xml.clone()));
+                        dispatch_live(
+                            app,
+                            inner_tx,
+                            GuiAction::ImportCleanerMlXml {
+                                source_label: label,
+                                xml,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        surface_file_dialog_error(
+                            app,
+                            "CleanerML read failed",
+                            &err.to_string(),
+                            inner_tx,
+                        );
+                    }
+                },
             },
             Ok(None) => {}
             Err(err) => {

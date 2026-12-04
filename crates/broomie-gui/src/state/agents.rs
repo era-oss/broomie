@@ -1,4 +1,4 @@
-use broomie_core::monitor::{AgentNode, AgentState};
+use broomie_core::monitor::{AgentNode, AgentRole, AgentState};
 
 use super::{GuiState, format_agent_role};
 
@@ -9,6 +9,7 @@ pub struct FlatAgentRow {
     pub pid: u32,
     pub name: String,
     pub harness_id: String,
+    pub role: AgentRole,
     pub role_label: String,
     pub state: AgentState,
     pub cpu_percent: f32,
@@ -111,6 +112,7 @@ fn push_agent_rows(node: &AgentNode, depth: usize, out: &mut Vec<FlatAgentRow>) 
         pid: node.pid,
         name: node.name.clone(),
         harness_id: node.harness_id.clone(),
+        role: node.role,
         role_label: format_agent_role(node.role).to_string(),
         state: node.state,
         cpu_percent: node.cpu_percent,

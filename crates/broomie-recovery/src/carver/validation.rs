@@ -9,6 +9,7 @@ use flate2::read::DeflateDecoder;
 use tokio_util::sync::CancellationToken;
 
 use crate::carver::formats::{FormatId, FormatSpec};
+use crate::carver::validators_ext;
 use crate::io_engine::ReadAt;
 use crate::model::{MediaCategory, ValidationLevel};
 
@@ -204,6 +205,136 @@ pub fn validate_candidate_in_window(
             &mut scratch.stream_buf,
             cancel,
         ),
+        FormatId::Rtf => validators_ext::validate_rtf(
+            reader,
+            start_offset,
+            prefix,
+            avail,
+            spec,
+            &mut scratch.stream_buf,
+            cancel,
+        ),
+        FormatId::Chm => validators_ext::validate_chm(prefix, avail, spec),
+        FormatId::Eml => validators_ext::validate_eml(
+            reader,
+            start_offset,
+            prefix,
+            avail,
+            spec,
+            &mut scratch.stream_buf,
+        ),
+        FormatId::Pst => validators_ext::validate_pst(prefix, avail, spec),
+        FormatId::Djvu => validators_ext::validate_djvu(prefix, avail, spec),
+        FormatId::PostScript => validators_ext::validate_postscript(
+            reader,
+            start_offset,
+            prefix,
+            avail,
+            spec,
+            &mut scratch.stream_buf,
+        ),
+        FormatId::Psd => validators_ext::validate_psd(
+            reader,
+            start_offset,
+            prefix,
+            avail,
+            spec,
+            &mut scratch.stream_buf,
+        ),
+        FormatId::Ico => validators_ext::validate_ico(prefix, avail, spec),
+        FormatId::Svg => validators_ext::validate_svg(
+            reader,
+            start_offset,
+            prefix,
+            avail,
+            spec,
+            &mut scratch.stream_buf,
+        ),
+        FormatId::Raf => validators_ext::validate_raf(prefix, avail, spec),
+        FormatId::Exr => validators_ext::validate_exr(
+            reader,
+            start_offset,
+            prefix,
+            avail,
+            spec,
+            &mut scratch.stream_buf,
+        ),
+        FormatId::Jxl => validators_ext::validate_jxl(reader, start_offset, prefix, avail, spec),
+        FormatId::Blend => {
+            validators_ext::validate_blend(reader, start_offset, prefix, avail, spec)
+        }
+        FormatId::Stl => validators_ext::validate_stl(
+            reader,
+            start_offset,
+            prefix,
+            avail,
+            spec,
+            &mut scratch.stream_buf,
+        ),
+        FormatId::Fbx => validators_ext::validate_fbx(reader, start_offset, prefix, avail, spec),
+        FormatId::Flac => {
+            validators_ext::validate_flac(reader, start_offset, prefix, avail, spec, cancel)
+        }
+        FormatId::Mp3 => validators_ext::validate_mp3(reader, start_offset, prefix, avail, spec),
+        FormatId::Aac => validators_ext::validate_aac(reader, start_offset, avail, spec),
+        FormatId::Aiff => validators_ext::validate_aiff(prefix, avail, spec),
+        FormatId::Midi => validators_ext::validate_midi(reader, start_offset, prefix, avail, spec),
+        FormatId::Asf => validators_ext::validate_asf(
+            reader,
+            start_offset,
+            prefix,
+            avail,
+            spec,
+            &mut scratch.stream_buf,
+        ),
+        FormatId::Flv => validators_ext::validate_flv(reader, start_offset, prefix, avail, spec),
+        FormatId::Mts => validators_ext::validate_mts(reader, start_offset, avail, spec),
+        FormatId::Rar => validators_ext::validate_rar4(reader, start_offset, prefix, avail, spec),
+        FormatId::Rar5 => validators_ext::validate_rar5(reader, start_offset, prefix, avail, spec),
+        FormatId::Zstd => validators_ext::validate_zstd(reader, start_offset, prefix, avail, spec),
+        FormatId::Xz => validators_ext::validate_xz(
+            reader,
+            start_offset,
+            prefix,
+            avail,
+            spec,
+            &mut scratch.stream_buf,
+        ),
+        FormatId::Bz2 => validators_ext::validate_bz2(
+            reader,
+            start_offset,
+            prefix,
+            avail,
+            spec,
+            &mut scratch.stream_buf,
+        ),
+        FormatId::Lz4 => validators_ext::validate_lz4(reader, start_offset, prefix, avail, spec),
+        FormatId::Cab => validators_ext::validate_cab(prefix, avail, spec),
+        FormatId::Iso9660 => validators_ext::validate_iso9660(reader, start_offset, avail, spec),
+        FormatId::Dmg => validators_ext::validate_dmg(reader, start_offset, prefix, avail, spec),
+        FormatId::Vhdx => validators_ext::validate_vhdx(reader, start_offset, prefix, avail, spec),
+        FormatId::Qcow2 => {
+            validators_ext::validate_qcow2(reader, start_offset, prefix, avail, spec)
+        }
+        FormatId::Elf => validators_ext::validate_elf(reader, start_offset, prefix, avail, spec),
+        FormatId::Pe => validators_ext::validate_pe(reader, start_offset, prefix, avail, spec),
+        FormatId::MachO => {
+            validators_ext::validate_macho(reader, start_offset, prefix, avail, spec)
+        }
+        FormatId::Wasm => validators_ext::validate_wasm(reader, start_offset, prefix, avail, spec),
+        FormatId::Parquet => validators_ext::validate_parquet(
+            reader,
+            start_offset,
+            prefix,
+            avail,
+            spec,
+            &mut scratch.stream_buf,
+        ),
+        FormatId::Pcap => validators_ext::validate_pcap(reader, start_offset, prefix, avail, spec),
+        FormatId::PcapNg => {
+            validators_ext::validate_pcapng(reader, start_offset, prefix, avail, spec)
+        }
+        FormatId::Kdbx => validators_ext::validate_kdbx(reader, start_offset, prefix, avail, spec),
     }
 }
 
@@ -853,16 +984,18 @@ fn validate_isobmff(
     }
 
     let major_brand = &data[8..12];
+    let is_avif = matches!(major_brand, b"avif" | b"avis");
+    let is_cr3 = major_brand == b"crx ";
     let is_heif = matches!(
         major_brand,
-        b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"avif"
+        b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
     );
     let is_mov = major_brand == b"qt  ";
     let is_mp4 = matches!(
         major_brand,
-        b"isom" | b"iso2" | b"mp41" | b"mp42" | b"avc1" | b"M4V " | b"M4A " | b"dash"
+        b"isom" | b"iso2" | b"mp41" | b"mp42" | b"avc1" | b"M4V " | b"M4A " | b"M4B " | b"dash"
     );
-    if !is_heif && !is_mov && !is_mp4 {
+    if !is_avif && !is_cr3 && !is_heif && !is_mov && !is_mp4 {
         return ValidationOutcome::invalid(spec);
     }
 
@@ -936,11 +1069,15 @@ fn validate_isobmff(
         return ValidationOutcome::invalid(spec);
     }
 
-    let (ext, kind, category) = if is_heif {
+    let (ext, kind, category) = if is_avif {
+        ("avif", "AVIF Image", MediaCategory::Image)
+    } else if is_cr3 {
+        ("cr3", "Canon CR3 RAW Image", MediaCategory::Image)
+    } else if is_heif {
         ("heic", "HEIF / HEIC Image", MediaCategory::Image)
     } else if is_mov {
         ("mov", "QuickTime MOV Video", MediaCategory::Video)
-    } else if major_brand == b"M4A " {
+    } else if matches!(major_brand, b"M4A " | b"M4B ") {
         ("m4a", "MPEG-4 Audio", MediaCategory::Audio)
     } else {
         ("mp4", "MP4 Video", MediaCategory::Video)
@@ -989,7 +1126,11 @@ fn validate_tiff_precheck(
     if prefix.len() < 16 {
         return ValidationOutcome::invalid(spec);
     }
-    let little = if &prefix[0..4] == b"II\x2A\x00" {
+    let little = if &prefix[0..4] == b"II\x2A\x00"
+        || &prefix[0..4] == b"IIRO"
+        || &prefix[0..4] == b"IIRS"
+        || &prefix[0..4] == b"IIU\x00"
+    {
         true
     } else if &prefix[0..4] == b"MM\x00\x2A" {
         false
@@ -1041,7 +1182,9 @@ fn validate_tiff_raw(
     if data.len() < 16 {
         return ValidationOutcome::invalid(spec);
     }
-    let little = if &data[0..4] == b"II\x2A\x00" {
+    let is_orf = &data[0..4] == b"IIRO" || &data[0..4] == b"IIRS";
+    let is_rw2 = &data[0..4] == b"IIU\x00";
+    let little = if &data[0..4] == b"II\x2A\x00" || is_orf || is_rw2 {
         true
     } else if &data[0..4] == b"MM\x00\x2A" {
         false
@@ -1226,7 +1369,11 @@ fn validate_tiff_raw(
         }
     }
 
-    let (ext, kind) = if is_cr2 {
+    let (ext, kind) = if is_orf {
+        ("orf", "Olympus ORF RAW Image")
+    } else if is_rw2 {
+        ("rw2", "Panasonic RW2 RAW Image")
+    } else if is_cr2 {
         ("cr2", "Canon CR2 RAW Image")
     } else if is_dng {
         ("dng", "Adobe DNG RAW Image")
@@ -1471,16 +1618,20 @@ fn validate_zip_stream(
                         cd_off == 0xFFFF_FFFF && has_zip64_loc
                     };
                     if cd_valid {
+                        let (ext, kind, cat) = classify_zip_subtype(
+                            reader,
+                            start_offset,
+                            prefix,
+                            cd_off,
+                            pos,
+                            has_zip64_loc,
+                        );
                         return ValidationOutcome {
                             end: CandidateEnd::Complete(eocd_end),
                             level: ValidationLevel::Validated,
-                            extension: spec.extension,
-                            kind: if has_zip64_loc {
-                                "ZIP64 Archive"
-                            } else {
-                                "ZIP Archive"
-                            },
-                            category: spec.category,
+                            extension: ext,
+                            kind,
+                            category: cat,
                         };
                     }
                 }
@@ -1496,6 +1647,101 @@ fn validate_zip_stream(
     }
 
     ValidationOutcome::invalid(spec)
+}
+
+fn classify_zip_subtype(
+    reader: &dyn ReadAt,
+    start_offset: u64,
+    prefix: &[u8],
+    cd_off: u64,
+    eocd_pos: u64,
+    has_zip64_loc: bool,
+) -> (&'static str, &'static str, MediaCategory) {
+    // Check stored `mimetype` entry at start of archive (standard for EPUB / ODT / ODS).
+    if prefix.len() >= 46
+        && &prefix[0..4] == b"PK\x03\x04"
+        && u16::from_le_bytes([prefix[8], prefix[9]]) == 0
+    {
+        let name_len = u16::from_le_bytes([prefix[26], prefix[27]]) as usize;
+        let extra_len = u16::from_le_bytes([prefix[28], prefix[29]]) as usize;
+        let comp_sz = u32::from_le_bytes([prefix[18], prefix[19], prefix[20], prefix[21]]) as usize;
+        if name_len == 8
+            && prefix.get(30..38) == Some(b"mimetype")
+            && let Some(mime) = prefix.get(38 + extra_len..38 + extra_len + comp_sz)
+        {
+            if mime.starts_with(b"application/epub+zip") {
+                return ("epub", "EPUB eBook", MediaCategory::Document);
+            }
+            if mime.starts_with(b"application/vnd.oasis.opendocument.text") {
+                return ("odt", "OpenDocument Text", MediaCategory::Document);
+            }
+            if mime.starts_with(b"application/vnd.oasis.opendocument.spreadsheet") {
+                return ("ods", "OpenDocument Spreadsheet", MediaCategory::Document);
+            }
+        }
+    }
+
+    if cd_off < eocd_pos && cd_off != 0xFFFF_FFFF {
+        let cd_len = usize::try_from((eocd_pos - cd_off).min(65_536)).unwrap_or(65_536);
+        let mut cd_buf = vec![0u8; cd_len];
+        let got = reader
+            .read_exact_or_eof(start_offset.saturating_add(cd_off), &mut cd_buf)
+            .unwrap_or(0);
+        let cd = &cd_buf[..got];
+        let mut pos = 0usize;
+        let mut entries = 0usize;
+        let mut saw_container_xml = false;
+        let mut saw_epub_pkg = false;
+        while pos + 46 <= cd.len() && entries < 256 {
+            if &cd[pos..pos + 4] != b"PK\x01\x02" {
+                break;
+            }
+            let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+            let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+            let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+            let Some(name_end) = (pos + 46).checked_add(name_len) else {
+                break;
+            };
+            if name_end > cd.len() {
+                break;
+            }
+            let name = &cd[pos + 46..name_end];
+            if name.starts_with(b"word/") {
+                return ("docx", "Word DOCX Document", MediaCategory::Document);
+            }
+            if name.starts_with(b"xl/") {
+                return ("xlsx", "Excel XLSX Spreadsheet", MediaCategory::Document);
+            }
+            if name.starts_with(b"ppt/") {
+                return (
+                    "pptx",
+                    "PowerPoint PPTX Presentation",
+                    MediaCategory::Document,
+                );
+            }
+            if name == b"META-INF/container.xml" {
+                saw_container_xml = true;
+            }
+            if name.ends_with(b".\x6Fpf") {
+                saw_epub_pkg = true;
+            }
+            pos = name_end + extra_len + comment_len;
+            entries += 1;
+        }
+        if saw_container_xml && saw_epub_pkg {
+            return ("epub", "EPUB eBook", MediaCategory::Document);
+        }
+    }
+
+    (
+        "zip",
+        if has_zip64_loc {
+            "ZIP64 Archive"
+        } else {
+            "ZIP Archive"
+        },
+        MediaCategory::Archive,
+    )
 }
 
 fn validate_gzip_stream(

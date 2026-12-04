@@ -7,9 +7,11 @@ pub mod disk_tree;
 pub mod duplicates;
 pub mod error;
 pub mod hygiene_deep;
+pub mod install_trace;
 pub mod media_dedupe;
 pub mod outdated;
 pub mod persistence;
+pub mod pkg_lens;
 pub mod privacy_audit;
 pub mod reflink;
 pub mod secret_hygiene;
@@ -40,6 +42,10 @@ pub use error::AnalyzerError;
 pub use hygiene_deep::{
     BadExtensionEntry, BrokenFileEntry, BrokenFilesReport, find_broken_and_mismatched_files,
 };
+pub use install_trace::{
+    InstallDiffReport, InstallSnapshot, TracedFileMeta, TracedPathEntry, capture_install_snapshot,
+    default_install_trace_roots, diff_install_snapshots,
+};
 pub use media_dedupe::{
     CachedMediaHash, MediaDuplicateGroup, MediaDuplicateReport, MediaHashCache, MediaItem,
     MediaKind, compute_audio_fingerprint, compute_audio_fingerprint_from_bytes,
@@ -58,9 +64,15 @@ pub use outdated::{
 pub use persistence::{
     PersistenceAuditReport, PersistenceCategory, PersistenceEntry, PersistenceScope,
     audit_persistence, build_persistence_report, evaluate_persistence_risk_notes,
-    extract_executable_path, parse_cron_entries, parse_launch_plist_persistence,
-    parse_macos_system_extensions_plist, parse_sfltool_dumpbtm, parse_systemd_unit_persistence,
-    parse_windows_schtasks_csv, parse_windows_services_text, parse_windows_shell_context_menu_text,
+    extract_executable_path, parse_agent_hooks_json, parse_cron_entries,
+    parse_launch_plist_persistence, parse_macos_system_extensions_plist, parse_sfltool_dumpbtm,
+    parse_systemd_unit_persistence, parse_windows_schtasks_csv, parse_windows_services_text,
+    parse_windows_shell_context_menu_text,
+};
+pub use pkg_lens::{
+    PackageDiskBucket, PackageOwnershipReport, UnpackagedPathEntry,
+    classify_tree_package_ownership, inspect_package_disk_ownership, parse_dpkg_s_map,
+    parse_pacman_qql_map, parse_rpm_qal_map,
 };
 pub use privacy_audit::{
     AppPermissionEntry, PermissionCategory, PrivacyPermissionsReport, audit_privacy_permissions,
@@ -73,8 +85,8 @@ pub use reflink::{
 };
 pub use secret_hygiene::{
     SecretFindingKind, SecretHygieneFinding, SecretHygieneReport, SecretSeverity,
-    audit_secret_hygiene, audit_secret_hygiene_with_roots, redact_secret,
-    scan_text_redacted_tokens,
+    audit_agent_config_content, audit_secret_hygiene, audit_secret_hygiene_with_roots,
+    redact_secret, scan_text_redacted_tokens,
 };
 pub use space_lens::{
     ApfsContainerAccounting, ApfsLocalSnapshotEntry, BasketAddOutcome, BasketItem, CollectorBasket,

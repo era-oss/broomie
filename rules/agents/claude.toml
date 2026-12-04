@@ -1,13 +1,48 @@
 id = "agent.claude"
-name = "Claude Code Caches"
-description = "Claude Code debug logs, shell snapshots, and statsig caches (preserves projects, plans, tasks, plugins, and skills)"
+name = "Claude Code & Claude Desktop Caches"
+description = "Claude Code debug logs, telemetry, todos, paste/CLI caches, and Claude Desktop Electron caches (preserves auth, projects, plans, tasks, plugins, skills, commands, agents, hooks)"
 category = "AiAgent"
 risk = "Safe"
 os = ["linux", "macos", "windows"]
-process_names = ["claude", "claude-code"]
+process_names = ["claude", "claude-code", "claude-desktop", "Claude"]
 
 [[targets]]
-label = "Claude Code Debug Logs & Shell Snapshots"
-paths = ["~/.claude/debug", "~/.claude/shell-snapshots", "~/.claude/statsig"]
+label = "Claude Code Debug Logs, Telemetry & Scratch Caches"
+paths = [
+  "~/.claude/debug",
+  "~/.claude/shell-snapshots",
+  "~/.claude/statsig",
+  "~/.claude/telemetry",
+  "~/.claude/todos",
+  "~/.claude/cache",
+  "~/.claude/paste-cache",
+  "$XDG_CACHE_HOME/claude-cli-nodejs",
+  "~/.cache/claude-cli-nodejs",
+  "~/Library/Caches/claude-cli-nodejs",
+  "%LOCALAPPDATA%/claude-cli-nodejs/Cache",
+  "$TMPDIR/claude",
+  "%TEMP%/claude",
+]
 risk = "Safe"
-notes = "Preserves ~/.claude/projects, plans, tasks, plugins, and skills"
+notes = "Preserves ~/.claude.json, ~/.credentials.json, projects, plans, tasks, plugins, skills, commands, agents, and hooks"
+
+[[targets]]
+label = "Claude Desktop Logs & Electron Caches"
+paths = [
+  "~/Library/Logs/Claude",
+  "~/Library/Caches/com.anthropic.claudefordesktop",
+  "~/Library/Caches/com.anthropic.claudefordesktop.ShipIt",
+  "$XDG_CONFIG_HOME/Claude/logs",
+  "~/.config/Claude/logs",
+  "$XDG_CONFIG_HOME/Claude/Cache",
+  "$XDG_CONFIG_HOME/Claude/Code Cache",
+  "$XDG_CONFIG_HOME/Claude/GPUCache",
+  "$XDG_CONFIG_HOME/Claude/DawnGraphiteCache",
+  "$XDG_CONFIG_HOME/Claude/DawnWebGPUCache",
+  "%APPDATA%/Claude/logs",
+  "%APPDATA%/Claude/Cache",
+  "%APPDATA%/Claude/Code Cache",
+  "%APPDATA%/Claude/GPUCache",
+]
+risk = "Safe"
+notes = "Preserves Claude Desktop config and MCP settings"
