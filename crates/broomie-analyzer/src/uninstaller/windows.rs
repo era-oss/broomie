@@ -12,7 +12,14 @@ use super::{
 };
 
 #[cfg(target_os = "windows")]
-pub(super) fn collect_windows_uninstall_apps(out: &mut Vec<InstalledApp>) {
+pub(super) fn collect_windows_uninstall_apps(paths: &StandardPaths, out: &mut Vec<InstalledApp>) {
+    // Only enumerate host Windows Registry hives when scanning the real user profile; isolated
+    // test/sandbox homes (`BROOMIE_HOME` or `StandardPaths::for_home`) must not leak or walk
+    // system-wide `Program Files` install locations.
+    if !is_real_home(&paths.home) {
+        return;
+    }
+
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
     let subkeys = [
@@ -36,7 +43,8 @@ pub(super) fn collect_windows_uninstall_apps(out: &mut Vec<InstalledApp>) {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(super) fn collect_windows_uninstall_apps(_out: &mut Vec<InstalledApp>) {}
+pub(super) fn collect_windows_uninstall_apps(_paths: &StandardPaths, _out: &mut Vec<InstalledApp>) {
+}
 
 pub(super) fn windows_remnant_candidates(
     paths: &StandardPaths,

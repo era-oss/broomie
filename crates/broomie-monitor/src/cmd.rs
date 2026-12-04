@@ -93,12 +93,11 @@ mod tests {
 
     #[test]
     fn run_command_bounded_returns_stdout_within_timeout_and_caps_bytes() {
-        let out = run_command_bounded(
-            "sh",
-            &["-c", "printf 'hello world'"],
-            Duration::from_secs(10),
-            5,
-        );
+        #[cfg(windows)]
+        let (program, args) = ("cmd", ["/C", "echo hello world"]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", ["-c", "printf 'hello world'"]);
+        let out = run_command_bounded(program, &args, Duration::from_secs(10), 5);
         assert_eq!(out.as_deref(), Some("hello"));
     }
 

@@ -15,5 +15,5 @@ status-level = "pass"
 final-status-level = "slow"
 
 [[profile.ci.overrides]]
-filter = "package(broomie-cli) & binary(cli_integration)"
+filter = "package(broomie-cli) & (binary(cli_integration) | binary(challenger_cli_probes))"
 test-group = "cli-e2e"

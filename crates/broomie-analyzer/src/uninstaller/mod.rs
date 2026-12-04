@@ -199,7 +199,7 @@ pub fn list_installed_apps(
     match &profile.os {
         OsKind::Linux(_) => linux::collect_linux_installed_apps(profile, paths, &mut apps),
         OsKind::MacOs { .. } => macos::collect_macos_installed_apps(profile, paths, &mut apps),
-        OsKind::Windows { .. } => windows::collect_windows_uninstall_apps(&mut apps),
+        OsKind::Windows { .. } => windows::collect_windows_uninstall_apps(paths, &mut apps),
     }
 
     let mut seen = HashSet::new();
@@ -223,6 +223,7 @@ pub fn list_installed_apps(
                 app.source,
                 AppSource::MacAppBundle | AppSource::WindowsUninstall
             )
+            && !is_broad_install_root(path)
             && std::fs::symlink_metadata(path)
                 .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
         {
@@ -859,6 +860,31 @@ pub(crate) fn path_install_timestamp(path: &Path) -> Option<DateTime<Utc>> {
     Some(DateTime::<Utc>::from(st))
 }
 
+fn is_broad_install_root(path: &Path) -> bool {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "/applications" | "/system/applications" | "/usr" | "/usr/local" | "/opt" | "/windows"
+    ) {
+        return true;
+    }
+    // Windows drive root (`C:`) or shared top-level Windows directories.
+    let bytes = lower.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    lower.ends_with(":/program files")
+        || lower.ends_with(":/program files (x86)")
+        || lower.ends_with(":/programdata")
+        || lower.ends_with(":/windows")
+        || lower.ends_with(":/users")
+}
+
 fn entry_size_bytes(path: &Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return 0;
@@ -1091,5 +1117,40 @@ mod tests {
         assert!(idx.matches_name_or_token("FooBar"));
         assert!(idx.matches_name_or_token("com.foo.bar.savedState"));
         assert!(!idx.matches_name_or_token("com.unrelated.ghostapp"));
+    }
+
+    #[test]
+    fn broad_install_roots_are_skipped_and_isolated_windows_home_skips_host_registry() {
+        assert!(is_broad_install_root(Path::new("/")));
+        assert!(is_broad_install_root(Path::new(r"C:\")));
+        assert!(is_broad_install_root(Path::new(r"C:\Program Files\")));
+        assert!(is_broad_install_root(Path::new(r"C:\Program Files (x86)")));
+        assert!(is_broad_install_root(Path::new(r"C:\Windows")));
+        assert!(!is_broad_install_root(Path::new(
+            r"C:\Program Files\AcmeWidget"
+        )));
+        assert!(!is_broad_install_root(Path::new("/Applications/Foo.app")));
+
+        let tmp = tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let win_profile = PlatformProfile {
+            os: OsKind::Windows {
+                build: "26100".to_string(),
+            },
+            arch: "x86_64".to_string(),
+            hostname: "win-test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: broomie_platform::PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let apps = list_installed_apps(&win_profile, &paths).unwrap();
+        assert!(
+            apps.is_empty(),
+            "synthetic test home must not scan host Windows Registry apps"
+        );
     }
 }
