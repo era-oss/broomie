@@ -11,13 +11,15 @@ pre-commit:
       glob: "*.{rs,toml,md,yml,yaml,sh,ps1}"
       run: typos {staged_files}
 
-# Pushes verify formatting, clippy/typos lint, and full workspace + headless GUI tests.
+# Pushes verify formatting, clippy/typos lint, dependency audit, and full workspace + headless GUI tests.
 pre-push:
   jobs:
     - name: format
       run: mise run fmt-check
     - name: lint
       run: mise run lint
+    - name: audit
+      run: mise run audit
     - name: test
       run: mise run test
 
