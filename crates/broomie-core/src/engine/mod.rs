@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
@@ -50,15 +51,66 @@ pub struct RealCoreBackend {
     pub(super) guard: SafetyGuard,
 }
 
+pub(super) fn open_storage_rw_graceful(db_path: &Path) -> Result<Option<StorageDb>, BroomieError> {
+    match StorageDb::open(db_path) {
+        Ok(db) => Ok(Some(db)),
+        Err(err) if err.is_newer_schema_version() => {
+            tracing::warn!(
+                %err,
+                path = %db_path.display(),
+                supported_schema = broomie_storage::LATEST_SCHEMA_VERSION,
+                "telemetry database uses a newer schema version than supported by this build; continuing with local telemetry storage disabled"
+            );
+            Ok(None)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(super) fn open_storage_ro_graceful(db_path: &Path) -> Result<Option<StorageDb>, BroomieError> {
+    match StorageDb::open_read_only(db_path) {
+        Ok(db) => Ok(db),
+        Err(err) if err.is_newer_schema_version() => {
+            tracing::warn!(
+                %err,
+                path = %db_path.display(),
+                supported_schema = broomie_storage::LATEST_SCHEMA_VERSION,
+                "telemetry database uses a newer schema version than supported by this build; continuing with read-only telemetry storage disabled"
+            );
+            Ok(None)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(super) fn open_storage_or_read_only(
+    existing: Option<Arc<StorageDb>>,
+    db_path: &Path,
+) -> Result<Option<Arc<StorageDb>>, BroomieError> {
+    if let Some(db) = existing {
+        Ok(Some(db))
+    } else {
+        Ok(open_storage_ro_graceful(db_path)?.map(Arc::new))
+    }
+}
+
 impl RealCoreBackend {
     /// Initializes a live [`RealCoreBackend`] using resolved OS paths, detected platform profile,
     /// persisted `config.toml`, and `telemetry.db`.
     pub fn new() -> Result<Self, BroomieError> {
         let paths = StandardPaths::resolve()?;
+        Self::new_with_paths(paths)
+    }
+
+    /// Initializes a live [`RealCoreBackend`] using explicit [`StandardPaths`].
+    ///
+    /// If `telemetry.db` on disk uses a schema version newer than [`broomie_storage::LATEST_SCHEMA_VERSION`],
+    /// degrades gracefully to `storage = None` instead of failing startup or altering the newer DB.
+    pub fn new_with_paths(paths: StandardPaths) -> Result<Self, BroomieError> {
         let profile = PlatformProfile::detect();
         let config = BroomieConfig::load_or_default(&paths)?;
-        let storage = StorageDb::open(&paths.broomie_telemetry_db())?;
-        Self::with_context(profile, paths, config, Some(storage))
+        let storage = open_storage_rw_graceful(&paths.broomie_telemetry_db())?;
+        Self::with_context(profile, paths, config, storage)
     }
 
     /// Initializes a strict read-only [`RealCoreBackend`] (for `broomie mcp`) that never creates
@@ -73,7 +125,7 @@ impl RealCoreBackend {
     pub fn new_read_only_with_paths(paths: StandardPaths) -> Result<Self, BroomieError> {
         let profile = PlatformProfile::detect();
         let config = BroomieConfig::load_or_default(&paths)?;
-        let storage = StorageDb::open_read_only(&paths.broomie_telemetry_db())?;
+        let storage = open_storage_ro_graceful(&paths.broomie_telemetry_db())?;
         Ok(Self::with_context(profile, paths, config, storage)?.with_read_only(true))
     }
 
@@ -241,6 +293,10 @@ impl CoreBackend for RealCoreBackend {
             }
             CoreCommand::ListHiddenSpaceInsights => {
                 self.cmd_list_hidden_space_insights(events).await
+            }
+            CoreCommand::RunHiddenSpaceInsightCleanup { insight_id, action } => {
+                self.cmd_run_hidden_space_insight_cleanup(insight_id, action, events, cancel)
+                    .await
             }
             CoreCommand::FindLargeOld { root, filter } => {
                 self.cmd_find_large_old(root, filter, events, cancel).await

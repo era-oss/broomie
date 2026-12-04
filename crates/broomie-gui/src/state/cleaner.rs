@@ -10,10 +10,12 @@ use broomie_core::cleaners::{
     agent_storage_to_clean_items, git_worktrees_to_clean_items,
 };
 use broomie_core::platform::ElevationPlan;
-use broomie_core::{CleanSummary, DeletionMode, DiagnosticLevel, ScanProfile, ScanSummary};
+use broomie_core::{
+    CleanSummary, DeletionMode, DiagnosticLevel, Language, ScanProfile, ScanSummary,
+};
 
 use super::modals::{ElevationTarget, GuiCleanAction, GuiElevationPrompt, GuiToastLevel};
-use super::{GuiSection, GuiState, format_deletion_mode};
+use super::{GuiSection, GuiState, format_bytes, format_deletion_mode};
 
 /// Category filter pill in the Cleaner view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -145,6 +147,19 @@ impl DevCachesSubView {
             Self::DevInfra => "dev_infra.mobile_sdk",
         }
     }
+}
+
+/// Aggregated item counts and deduplicated byte totals for a Cleanup / Dev Caches list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CleanSelectionStats {
+    pub visible_count: usize,
+    pub visible_selected_count: usize,
+    pub visible_total_bytes: u64,
+    pub visible_selected_bytes: u64,
+    pub section_count: usize,
+    pub section_selected_count: usize,
+    pub section_total_bytes: u64,
+    pub section_selected_bytes: u64,
 }
 
 impl GuiState {
@@ -281,29 +296,7 @@ impl GuiState {
         }
     }
 
-    /// Selects all safe, non-elevated items currently visible in Cleaner.
-    pub fn select_safe_cleaner_items(&mut self) {
-        let ids: Vec<String> = self
-            .cleaner_items()
-            .into_iter()
-            .filter(|item| item.risk == RiskLevel::Safe && item.requires_elevation.is_none())
-            .map(|item| item.id.clone())
-            .collect();
-        for id in ids {
-            self.selected_clean_ids.insert(id);
-        }
-        if let Some(scan) = &mut self.scan_summary {
-            recompute_scan_bytes(scan, &self.selected_clean_ids);
-        }
-    }
-
-    /// Selects all items in Cleaner (respecting container mutual exclusion).
-    pub fn select_all_cleaner_items(&mut self) {
-        let ids: Vec<String> = self
-            .cleaner_items()
-            .into_iter()
-            .map(|item| item.id.clone())
-            .collect();
+    fn select_ids_respecting_conflicts(&mut self, ids: Vec<String>) {
         for id in ids {
             if !conflicting_prune_item_ids(&id)
                 .iter()
@@ -317,24 +310,108 @@ impl GuiState {
         }
     }
 
-    /// Clears selected items in Cleaner.
+    fn deselect_ids(&mut self, ids: &BTreeSet<String>) {
+        self.selected_clean_ids.retain(|id| !ids.contains(id));
+        if let Some(scan) = &mut self.scan_summary {
+            recompute_scan_bytes(scan, &self.selected_clean_ids);
+        }
+    }
+
+    /// Returns `true` when every selectable item currently visible in Cleaner is selected
+    /// (accounting for container-runtime mutual exclusion). Returns `false` when empty.
+    pub fn are_all_filtered_cleaner_items_selected(&self) -> bool {
+        if self.cleaner_category_filter == CleanerCategoryFilter::ExternalVolume {
+            return self.are_all_external_items_selected();
+        }
+        are_all_selectable_selected(&self.filtered_cleaner_items(), &self.selected_clean_ids)
+    }
+
+    /// Returns item counts and deduplicated byte totals for the Cleaner view.
+    pub fn cleaner_selection_stats(&self) -> CleanSelectionStats {
+        compute_selection_stats(
+            &self.cleaner_items(),
+            &self.filtered_cleaner_items(),
+            &self.selected_clean_ids,
+        )
+    }
+
+    /// Selects all safe, non-elevated items currently visible in Cleaner.
+    pub fn select_safe_cleaner_items(&mut self) {
+        let ids: Vec<String> = self
+            .filtered_cleaner_items()
+            .into_iter()
+            .filter(|item| item.risk == RiskLevel::Safe && item.requires_elevation.is_none())
+            .map(|item| item.id.clone())
+            .collect();
+        self.select_ids_respecting_conflicts(ids);
+    }
+
+    /// Selects all items currently visible in Cleaner (respecting container mutual exclusion).
+    pub fn select_all_cleaner_items(&mut self) {
+        if self.cleaner_category_filter == CleanerCategoryFilter::ExternalVolume {
+            self.select_all_external_items();
+            return;
+        }
+        let ids: Vec<String> = self
+            .filtered_cleaner_items()
+            .into_iter()
+            .map(|item| item.id.clone())
+            .collect();
+        self.select_ids_respecting_conflicts(ids);
+    }
+
+    /// Deselects all items currently visible in Cleaner without disturbing hidden filter selections.
+    pub fn deselect_filtered_cleaner_items(&mut self) {
+        if self.cleaner_category_filter == CleanerCategoryFilter::ExternalVolume {
+            self.clear_external_selection();
+            return;
+        }
+        let visible_ids: BTreeSet<String> = self
+            .filtered_cleaner_items()
+            .into_iter()
+            .map(|item| item.id.clone())
+            .collect();
+        self.deselect_ids(&visible_ids);
+    }
+
+    /// Toggles between selecting all visible Cleaner items and deselecting them.
+    pub fn toggle_select_all_cleaner_items(&mut self) {
+        if self.are_all_filtered_cleaner_items_selected() {
+            self.deselect_filtered_cleaner_items();
+        } else {
+            self.select_all_cleaner_items();
+        }
+    }
+
+    /// Clears all selected items across Cleaner (including items hidden by active filters).
     pub fn clear_cleaner_selection(&mut self) {
         let cleaner_ids: BTreeSet<String> = self
             .cleaner_items()
             .into_iter()
             .map(|item| item.id.clone())
             .collect();
-        self.selected_clean_ids
-            .retain(|id| !cleaner_ids.contains(id));
-        if let Some(scan) = &mut self.scan_summary {
-            recompute_scan_bytes(scan, &self.selected_clean_ids);
-        }
+        self.deselect_ids(&cleaner_ids);
     }
 
-    /// Selects safe and stale non-elevated items in Dev Caches.
+    /// Returns `true` when every selectable item currently visible in Dev Caches is selected
+    /// (accounting for container-runtime mutual exclusion). Returns `false` when empty.
+    pub fn are_all_filtered_dev_cache_items_selected(&self) -> bool {
+        are_all_selectable_selected(&self.filtered_dev_cache_items(), &self.selected_clean_ids)
+    }
+
+    /// Returns item counts and deduplicated byte totals for the Dev Caches tab.
+    pub fn dev_cache_selection_stats(&self) -> CleanSelectionStats {
+        compute_selection_stats(
+            &self.dev_cache_items(),
+            &self.filtered_dev_cache_items(),
+            &self.selected_clean_ids,
+        )
+    }
+
+    /// Selects safe and stale non-elevated items currently visible in Dev Caches.
     pub fn select_safe_stale_dev_items(&mut self) {
         let ids: Vec<String> = self
-            .dev_cache_items()
+            .filtered_dev_cache_items()
             .into_iter()
             .filter(|item| {
                 item.risk == RiskLevel::Safe
@@ -343,17 +420,46 @@ impl GuiState {
             })
             .map(|item| item.id.clone())
             .collect();
-        for id in ids {
-            if !conflicting_prune_item_ids(&id)
-                .iter()
-                .any(|c| self.selected_clean_ids.contains(*c))
-            {
-                self.selected_clean_ids.insert(id);
-            }
+        self.select_ids_respecting_conflicts(ids);
+    }
+
+    /// Selects all items currently visible in Dev Caches (respecting container mutual exclusion).
+    pub fn select_all_dev_cache_items(&mut self) {
+        let ids: Vec<String> = self
+            .filtered_dev_cache_items()
+            .into_iter()
+            .map(|item| item.id.clone())
+            .collect();
+        self.select_ids_respecting_conflicts(ids);
+    }
+
+    /// Deselects all items currently visible in Dev Caches.
+    pub fn deselect_filtered_dev_cache_items(&mut self) {
+        let visible_ids: BTreeSet<String> = self
+            .filtered_dev_cache_items()
+            .into_iter()
+            .map(|item| item.id.clone())
+            .collect();
+        self.deselect_ids(&visible_ids);
+    }
+
+    /// Toggles between selecting all visible Dev Caches items and deselecting them.
+    pub fn toggle_select_all_dev_cache_items(&mut self) {
+        if self.are_all_filtered_dev_cache_items_selected() {
+            self.deselect_filtered_dev_cache_items();
+        } else {
+            self.select_all_dev_cache_items();
         }
-        if let Some(scan) = &mut self.scan_summary {
-            recompute_scan_bytes(scan, &self.selected_clean_ids);
-        }
+    }
+
+    /// Clears all selected items across Dev Caches.
+    pub fn clear_dev_cache_selection(&mut self) {
+        let dev_ids: BTreeSet<String> = self
+            .dev_cache_items()
+            .into_iter()
+            .map(|item| item.id.clone())
+            .collect();
+        self.deselect_ids(&dev_ids);
     }
 
     /// Toggles selection of an external volume clean item ID.
@@ -361,6 +467,52 @@ impl GuiState {
         if !self.selected_external_ids.remove(item_id) {
             self.selected_external_ids.insert(item_id.to_string());
         }
+    }
+
+    /// Returns `true` when all discovered external volume items are selected.
+    pub fn are_all_external_items_selected(&self) -> bool {
+        !self.external_items.is_empty()
+            && self
+                .external_items
+                .iter()
+                .all(|item| self.selected_external_ids.contains(&item.id))
+    }
+
+    /// Selects all discovered external volume items.
+    pub fn select_all_external_items(&mut self) {
+        for item in &self.external_items {
+            self.selected_external_ids.insert(item.id.clone());
+        }
+    }
+
+    /// Clears all selected external volume items.
+    pub fn clear_external_selection(&mut self) {
+        self.selected_external_ids.clear();
+    }
+
+    /// Toggles between selecting all and clearing external volume items.
+    pub fn toggle_select_all_external_items(&mut self) {
+        if self.are_all_external_items_selected() {
+            self.clear_external_selection();
+        } else {
+            self.select_all_external_items();
+        }
+    }
+
+    /// Returns `(selected_count, total_count, selected_bytes, total_bytes)` for External Volume.
+    pub fn external_selection_stats(&self) -> (usize, usize, u64, u64) {
+        let total_count = self.external_items.len();
+        let mut selected_count = 0usize;
+        let mut selected_bytes = 0u64;
+        let mut total_bytes = 0u64;
+        for item in &self.external_items {
+            total_bytes = total_bytes.saturating_add(item.size_bytes);
+            if self.selected_external_ids.contains(&item.id) {
+                selected_count += 1;
+                selected_bytes = selected_bytes.saturating_add(item.size_bytes);
+            }
+        }
+        (selected_count, total_count, selected_bytes, total_bytes)
     }
 
     /// Returns selected external volume [`CleanItem`]s.
@@ -767,6 +919,50 @@ impl GuiState {
         }
     }
 
+    /// Returns `true` when all discovered Agent Storage entries are selected.
+    pub fn are_all_agent_storage_selected(&self) -> bool {
+        self.agent_storage.as_ref().is_some_and(|report| {
+            !report.entries.is_empty()
+                && report
+                    .entries
+                    .iter()
+                    .all(|e| self.selected_agent_storage_ids.contains(&e.id))
+        })
+    }
+
+    /// Toggles between selecting all and clearing Agent Storage entries.
+    pub fn toggle_select_all_agent_storage(&mut self) {
+        if self.are_all_agent_storage_selected() {
+            self.selected_agent_storage_ids.clear();
+        } else if let Some(report) = &self.agent_storage {
+            for entry in &report.entries {
+                self.selected_agent_storage_ids.insert(entry.id.clone());
+            }
+        }
+    }
+
+    /// Returns `(selected_count, total_count, selected_bytes, total_bytes)` for Agent Storage.
+    pub fn agent_storage_selection_stats(&self) -> (usize, usize, u64, u64) {
+        let Some(report) = &self.agent_storage else {
+            return (0, 0, 0, 0);
+        };
+        let total_count = report.entries.len();
+        let mut selected_count = 0usize;
+        let mut selected_bytes = 0u64;
+        for entry in &report.entries {
+            if self.selected_agent_storage_ids.contains(&entry.id) {
+                selected_count += 1;
+                selected_bytes = selected_bytes.saturating_add(entry.size_bytes);
+            }
+        }
+        (
+            selected_count,
+            total_count,
+            selected_bytes,
+            report.total_bytes,
+        )
+    }
+
     /// Converts selected Agent Storage entries into [`CleanItem`]s via `agent_storage_to_clean_items`.
     pub fn selected_agent_storage_clean_items(&self) -> Vec<CleanItem> {
         let Some(report) = &self.agent_storage else {
@@ -791,6 +987,102 @@ impl GuiState {
     /// Converts safe-to-clean OS activity trace entries into [`CleanItem`]s.
     pub fn os_trace_clean_items(&self) -> Vec<CleanItem> {
         os_traces_to_clean_items(&self.os_traces)
+    }
+}
+
+fn are_all_selectable_selected(items: &[&CleanItem], selected_ids: &BTreeSet<String>) -> bool {
+    !items.is_empty()
+        && items.iter().all(|item| {
+            selected_ids.contains(&item.id)
+                || conflicting_prune_item_ids(&item.id)
+                    .iter()
+                    .any(|conflict| selected_ids.contains(*conflict))
+        })
+}
+
+fn deduplicated_bytes(items: &[&CleanItem]) -> u64 {
+    let mut owned: Vec<CleanItem> = items.iter().map(|item| (*item).clone()).collect();
+    deduplicate_overlapping_prune_items(&mut owned);
+    owned
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes))
+}
+
+fn compute_selection_stats(
+    section_items: &[&CleanItem],
+    visible_items: &[&CleanItem],
+    selected_ids: &BTreeSet<String>,
+) -> CleanSelectionStats {
+    let visible_selected: Vec<&CleanItem> = visible_items
+        .iter()
+        .copied()
+        .filter(|item| selected_ids.contains(&item.id))
+        .collect();
+    let section_selected: Vec<&CleanItem> = section_items
+        .iter()
+        .copied()
+        .filter(|item| selected_ids.contains(&item.id))
+        .collect();
+    CleanSelectionStats {
+        visible_count: visible_items.len(),
+        visible_selected_count: visible_selected.len(),
+        visible_total_bytes: deduplicated_bytes(visible_items),
+        visible_selected_bytes: deduplicated_bytes(&visible_selected),
+        section_count: section_items.len(),
+        section_selected_count: section_selected.len(),
+        section_total_bytes: deduplicated_bytes(section_items),
+        section_selected_bytes: deduplicated_bytes(&section_selected),
+    }
+}
+
+/// Formats localized selected count and deduplicated reclaimable byte totals for Cleanup views.
+pub fn format_selection_summary(
+    lang: Language,
+    scanned: bool,
+    stats: CleanSelectionStats,
+) -> String {
+    if !scanned {
+        return match lang {
+            Language::En => "Not scanned yet".to_string(),
+            Language::Vi => "Chưa quét".to_string(),
+        };
+    }
+    if stats.visible_count == stats.section_count {
+        match lang {
+            Language::En => format!(
+                "{} / {} selected · {} / {} reclaimable",
+                stats.visible_selected_count,
+                stats.visible_count,
+                format_bytes(stats.visible_selected_bytes),
+                format_bytes(stats.visible_total_bytes),
+            ),
+            Language::Vi => format!(
+                "Đã chọn {} / {} · {} / {} có thể dọn",
+                stats.visible_selected_count,
+                stats.visible_count,
+                format_bytes(stats.visible_selected_bytes),
+                format_bytes(stats.visible_total_bytes),
+            ),
+        }
+    } else {
+        match lang {
+            Language::En => format!(
+                "Shown: {} / {} selected ({}) · Total selected: {} ({})",
+                stats.visible_selected_count,
+                stats.visible_count,
+                format_bytes(stats.visible_selected_bytes),
+                stats.section_selected_count,
+                format_bytes(stats.section_selected_bytes),
+            ),
+            Language::Vi => format!(
+                "Đang hiện: {} / {} đã chọn ({}) · Tổng đã chọn: {} ({})",
+                stats.visible_selected_count,
+                stats.visible_count,
+                format_bytes(stats.visible_selected_bytes),
+                stats.section_selected_count,
+                format_bytes(stats.section_selected_bytes),
+            ),
+        }
     }
 }
 

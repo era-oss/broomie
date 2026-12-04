@@ -12,7 +12,7 @@ use broomie_analyzer::{
     find_media_duplicates, inspect_volume_space_breakdown, scan_disk_tree,
 };
 use broomie_cleaners::CleanItem;
-use broomie_storage::{AuditRecord, DiskSnapshotRecord, DiskSnapshotSummary, StorageDb};
+use broomie_storage::{AuditRecord, DiskSnapshotRecord, DiskSnapshotSummary};
 use chrono::Utc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::DeletionMode;
 use crate::error::{BroomieError, SafetyError};
 use crate::events::CoreEvent;
+use crate::hidden_insights::{HiddenSpaceInsightAction, execute_hidden_space_insight_action};
 use crate::media_cache::StorageMediaHashCache;
 use crate::safety::{SafetyGuard, clean_item_from_basket_item, clean_item_from_duplicate_path};
 
@@ -53,6 +54,45 @@ impl RealCoreBackend {
             .await
             .map_err(|e| BroomieError::Other(format!("hidden space insights join error: {e}")))?;
         Self::emit(&events, CoreEvent::HiddenSpaceInsightsReady(insights)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_run_hidden_space_insight_cleanup(
+        &self,
+        insight_id: String,
+        action: HiddenSpaceInsightAction,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let paths = self.paths.clone();
+        let guard = self.guard.clone();
+        let inspector = self.inspector.clone();
+        let storage = self.storage.clone();
+        let cancel_bg = cancel.clone();
+
+        let result = tokio::task::spawn_blocking(move || {
+            execute_hidden_space_insight_action(
+                insight_id,
+                action,
+                &paths,
+                &guard,
+                inspector.as_ref(),
+                storage.as_deref(),
+                &cancel_bg,
+            )
+        })
+        .await
+        .map_err(|e| {
+            BroomieError::Other(format!("hidden space insight cleanup join error: {e}"))
+        })??;
+
+        Self::emit(&events, CoreEvent::HiddenSpaceInsightCleaned(result)).await;
         Ok(())
     }
 
@@ -123,9 +163,9 @@ impl RealCoreBackend {
                 let storage = if let Some(db) = existing_storage {
                     Some(db)
                 } else if read_only {
-                    StorageDb::open_read_only(&db_path)?.map(Arc::new)
+                    super::open_storage_ro_graceful(&db_path)?.map(Arc::new)
                 } else {
-                    Some(Arc::new(StorageDb::open(&db_path)?))
+                    super::open_storage_rw_graceful(&db_path)?.map(Arc::new)
                 };
                 let cache = StorageMediaHashCache::new(storage, read_only);
                 Ok(find_media_duplicates(
@@ -390,11 +430,7 @@ impl RealCoreBackend {
         let db_path = self.paths.broomie_telemetry_db();
         let snapshots = tokio::task::spawn_blocking(
             move || -> Result<Vec<DiskSnapshotSummary>, BroomieError> {
-                let storage = if let Some(db) = existing_storage {
-                    Some(db)
-                } else {
-                    StorageDb::open_read_only(&db_path)?.map(Arc::new)
-                };
+                let storage = super::open_storage_or_read_only(existing_storage, &db_path)?;
                 let Some(db) = storage else {
                     return Ok(Vec::new());
                 };
@@ -424,11 +460,7 @@ impl RealCoreBackend {
 
         let diff =
             tokio::task::spawn_blocking(move || -> Result<DiskSnapshotDiff, BroomieError> {
-                let storage = if let Some(db) = existing_storage {
-                    Some(db)
-                } else {
-                    StorageDb::open_read_only(&db_path)?.map(Arc::new)
-                };
+                let storage = super::open_storage_or_read_only(existing_storage, &db_path)?;
                 let db = storage.ok_or_else(|| {
                     BroomieError::NotFound(format!("disk snapshot `{before_id}` not found"))
                 })?;
@@ -516,11 +548,7 @@ impl RealCoreBackend {
             }
 
             let tree = if let Some(sid) = snapshot_id {
-                let storage = if let Some(db) = existing_storage {
-                    Some(db)
-                } else {
-                    StorageDb::open_read_only(&db_path)?.map(Arc::new)
-                };
+                let storage = super::open_storage_or_read_only(existing_storage, &db_path)?;
                 let db = storage.ok_or_else(|| {
                     BroomieError::NotFound(format!("disk snapshot `{sid}` not found"))
                 })?;

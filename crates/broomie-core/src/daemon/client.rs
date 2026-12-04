@@ -96,7 +96,9 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 struct WelcomeSnapshot {
+    binary_version: String,
     build_id: String,
+    storage_schema_version: Option<i64>,
     pid: u32,
     uptime_secs: u64,
     persistent: bool,
@@ -356,23 +358,26 @@ impl DaemonCoreBackend {
             binary_version: env!("CARGO_PKG_VERSION").to_string(),
             build_id: client_build_id.to_string(),
             client_kind,
+            storage_schema_version: Some(broomie_storage::LATEST_SCHEMA_VERSION),
         };
         write_frame(&mut write_half, &hello)
             .await
-            .map_err(ConnectAttemptError::Other)?;
+            .map_err(classify_handshake_error)?;
 
         let welcome_frame = read_frame::<_, ServerFrame>(&mut reader)
             .await
-            .map_err(ConnectAttemptError::Other)?
+            .map_err(classify_handshake_error)?
             .ok_or_else(|| {
-                ConnectAttemptError::Other(BroomieError::Other(
+                ConnectAttemptError::HandshakeClosed(BroomieError::Other(
                     "daemon closed connection before Welcome".to_string(),
                 ))
             })?;
 
         let (
             protocol_version,
+            server_binary_version,
             server_build_id,
+            server_schema_version,
             pid,
             uptime_secs,
             persistent,
@@ -386,8 +391,9 @@ impl DaemonCoreBackend {
         ) = match welcome_frame {
             ServerFrame::Welcome {
                 protocol_version,
-                binary_version: _,
+                binary_version,
                 build_id,
+                storage_schema_version,
                 pid,
                 uptime_secs,
                 persistent,
@@ -401,7 +407,9 @@ impl DaemonCoreBackend {
                 passwordless_elevation,
             } => (
                 protocol_version,
+                binary_version,
                 build_id,
+                storage_schema_version,
                 pid,
                 uptime_secs,
                 persistent,
@@ -424,7 +432,9 @@ impl DaemonCoreBackend {
         };
 
         let snapshot = WelcomeSnapshot {
+            binary_version: server_binary_version,
             build_id: server_build_id,
+            storage_schema_version: server_schema_version,
             pid,
             uptime_secs,
             persistent,
@@ -701,6 +711,112 @@ impl DaemonCoreBackend {
         res
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    async fn execute_with_macos_tcc_fallback(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        let (ipc_tx, mut ipc_rx) = mpsc::channel::<CoreEvent>(64);
+        let drain_ipc = async {
+            let mut buffered = Vec::new();
+            while let Some(ev) = ipc_rx.recv().await {
+                buffered.push(ev);
+            }
+            buffered
+        };
+        let (ipc_res, ipc_events) = tokio::join!(
+            self.send_execute_over_ipc(cmd.clone(), ipc_tx, cancel.clone()),
+            drain_ipc
+        );
+
+        let should_retry_local = match (&cmd, &ipc_res) {
+            (CoreCommand::ScanTrashAndAuditUndo, Ok(())) => ipc_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    CoreEvent::TrashUndoReady {
+                        permission_notices,
+                        ..
+                    } if !permission_notices.is_empty()
+                )
+            }),
+            (CoreCommand::AuditPrivacyPermissions, Ok(())) => ipc_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    CoreEvent::PrivacyPermissionsReady(rep)
+                        if rep.source_notes.iter().any(|n| n.contains("TCC.db unreadable"))
+                )
+            }),
+            (
+                CoreCommand::RestoreTrashItems { .. }
+                | CoreCommand::BrowseSnapshotDir { .. }
+                | CoreCommand::RestoreSnapshotItems { .. },
+                Err(err),
+            ) => is_permission_denied_error(err),
+            _ => false,
+        };
+
+        if !should_retry_local {
+            for ev in ipc_events {
+                if events.send(ev).await.is_err() {
+                    break;
+                }
+            }
+            return ipc_res;
+        }
+
+        let (local_tx, mut local_rx) = mpsc::channel::<CoreEvent>(64);
+        let drain_local = async {
+            let mut buffered = Vec::new();
+            while let Some(ev) = local_rx.recv().await {
+                buffered.push(ev);
+            }
+            buffered
+        };
+        let (local_res, local_events) = tokio::join!(
+            self.execute_local_elevated(cmd.clone(), local_tx, cancel),
+            drain_local
+        );
+
+        let local_improved = match (&cmd, &local_res) {
+            (CoreCommand::ScanTrashAndAuditUndo, Ok(())) => local_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    CoreEvent::TrashUndoReady {
+                        permission_notices,
+                        ..
+                    } if permission_notices.is_empty()
+                )
+            }),
+            (CoreCommand::AuditPrivacyPermissions, Ok(())) => local_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    CoreEvent::PrivacyPermissionsReady(rep)
+                        if !rep.source_notes.iter().any(|n| n.contains("TCC.db unreadable"))
+                )
+            }),
+            (_, Ok(())) => true,
+            _ => false,
+        };
+
+        if local_improved {
+            for ev in merge_tcc_fallback_events(&ipc_events, local_events) {
+                if events.send(ev).await.is_err() {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        for ev in ipc_events {
+            if events.send(ev).await.is_err() {
+                break;
+            }
+        }
+        ipc_res
+    }
+
     /// Queries live runtime status from the connected daemon.
     pub async fn daemon_status(&self) -> Result<DaemonStatusInfo, BroomieError> {
         self.control.daemon_status().await
@@ -816,18 +932,32 @@ impl CoreBackend for DaemonCoreBackend {
             _ => false,
         };
 
-        // On macOS, TCC Full Disk Access (required for `~/.Trash`) is attributed to `Broomie.app`
-        // rather than a detached `setsid()` daemon child process. Run Trash recovery commands
-        // locally inside the GUI process so `Broomie.app`'s TCC grant applies immediately.
-        let needs_local_macos_tcc = cfg!(target_os = "macos")
-            && self.client_kind == ClientKind::Gui
-            && matches!(
-                &cmd,
-                CoreCommand::ScanTrashAndAuditUndo | CoreCommand::RestoreTrashItems { .. }
-            );
+        // On macOS, TCC Full Disk Access (required for `~/.Trash`, `TCC.db`, and Time Machine
+        // local snapshots) is attributed to `Broomie.app` rather than a detached `setsid()`
+        // daemon child process. Run FDA-gated commands locally inside the GUI process so
+        // `Broomie.app`'s TCC grant applies immediately.
+        let is_macos_tcc_cmd = matches!(
+            &cmd,
+            CoreCommand::ScanTrashAndAuditUndo
+                | CoreCommand::RestoreTrashItems { .. }
+                | CoreCommand::BrowseSnapshotDir { .. }
+                | CoreCommand::RestoreSnapshotItems { .. }
+                | CoreCommand::AuditPrivacyPermissions
+        );
+        let needs_local_macos_tcc =
+            cfg!(target_os = "macos") && self.client_kind == ClientKind::Gui && is_macos_tcc_cmd;
 
         if needs_local_elevation || needs_local_macos_tcc {
             return self.execute_local_elevated(cmd, events, cancel).await;
+        }
+
+        // For CLI/TUI clients on macOS, the detached daemon may have been spawned without the
+        // terminal emulator's Full Disk Access grant. Try daemon IPC first, and fall back to
+        // in-process execution if the daemon reports permission denied / FDA notices.
+        if cfg!(target_os = "macos") && is_macos_tcc_cmd {
+            return self
+                .execute_with_macos_tcc_fallback(cmd, events, cancel)
+                .await;
         }
 
         self.send_execute_over_ipc(cmd, events, cancel).await
@@ -1045,7 +1175,25 @@ async fn fail_all_pending(pending: &Mutex<HashMap<u64, PendingRequest>>, message
 
 enum ConnectAttemptError {
     Transport(std::io::Error),
+    HandshakeClosed(BroomieError),
     Other(BroomieError),
+}
+
+fn classify_handshake_error(err: BroomieError) -> ConnectAttemptError {
+    match &err {
+        BroomieError::Io(io_err)
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            ConnectAttemptError::HandshakeClosed(err)
+        }
+        _ => ConnectAttemptError::Other(err),
+    }
 }
 
 fn is_connect_missing_or_refused(err: &std::io::Error) -> bool {
@@ -1068,7 +1216,9 @@ pub async fn connect_existing(
         Ok((backend, _, _, _, _)) => Ok(Some(backend)),
         Err(ConnectAttemptError::Transport(err)) if is_connect_missing_or_refused(&err) => Ok(None),
         Err(ConnectAttemptError::Transport(err)) => Err(BroomieError::Io(err)),
-        Err(ConnectAttemptError::Other(err)) => Err(err),
+        Err(ConnectAttemptError::HandshakeClosed(err)) | Err(ConnectAttemptError::Other(err)) => {
+            Err(err)
+        }
     }
 }
 
@@ -1202,12 +1352,7 @@ where
         // 1. Fast path without acquiring the lock.
         match try_connect_checked(config, expected_build_id).await? {
             ConnectChecked::Ready(backend) => return Ok(*backend),
-            ConnectChecked::ReplacedOldDaemon => {
-                if reload_attempt == 0 {
-                    continue;
-                }
-            }
-            ConnectChecked::NotRunning => {}
+            ConnectChecked::ReplacedOldDaemon | ConnectChecked::NotRunning => {}
         }
 
         if !config.auto_spawn || env_flag_enabled(BROOMIE_DAEMON_CHILD_ENV) {
@@ -1231,13 +1376,7 @@ where
         // 3. Double-check connect while holding the lock (closes TOCTOU window).
         match try_connect_checked(config, expected_build_id).await? {
             ConnectChecked::Ready(backend) => return Ok(*backend),
-            ConnectChecked::ReplacedOldDaemon => {
-                drop(_lock);
-                if reload_attempt == 0 {
-                    continue;
-                }
-            }
-            ConnectChecked::NotRunning => {}
+            ConnectChecked::ReplacedOldDaemon | ConnectChecked::NotRunning => {}
         }
 
         remove_stale_socket_if_dead(&config.endpoint);
@@ -1253,6 +1392,9 @@ where
                     if reload_attempt == 0 {
                         break;
                     }
+                    return Err(BroomieError::Other(
+                        "failed to connect after replacing stale daemon build".to_string(),
+                    ));
                 }
                 ConnectChecked::NotRunning => {}
             }
@@ -1298,6 +1440,17 @@ async fn try_connect_checked(
                 return Ok(ConnectChecked::NotRunning);
             }
             Err(ConnectAttemptError::Transport(err)) => return Err(BroomieError::Io(err)),
+            Err(ConnectAttemptError::HandshakeClosed(err)) => {
+                // If an outdated daemon closed its listener mid-handshake during shutdown,
+                // wait briefly and re-probe so we do not mask a real protocol failure.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                match connect_stream(&config.endpoint).await {
+                    Err(probe_err) if is_connect_missing_or_refused(&probe_err) => {
+                        return Ok(ConnectChecked::NotRunning);
+                    }
+                    _ => return Err(err),
+                }
+            }
             Err(ConnectAttemptError::Other(err)) => return Err(err),
         };
 
@@ -1305,20 +1458,61 @@ async fn try_connect_checked(
         return Ok(ConnectChecked::Ready(Box::new(backend)));
     }
 
+    let daemon_has_newer_schema = welcome
+        .storage_schema_version
+        .is_some_and(|v| v > broomie_storage::LATEST_SCHEMA_VERSION);
+    let daemon_is_newer_version =
+        crate::update::is_newer_version(env!("CARGO_PKG_VERSION"), &welcome.binary_version);
+
+    if daemon_has_newer_schema || daemon_is_newer_version {
+        tracing::warn!(
+            running_build_id = %welcome.build_id,
+            running_version = %welcome.binary_version,
+            running_schema = ?welcome.storage_schema_version,
+            client_build_id = %expected_build_id,
+            client_version = env!("CARGO_PKG_VERSION"),
+            client_schema = broomie_storage::LATEST_SCHEMA_VERSION,
+            active_jobs,
+            active_mutating_tasks,
+            "running daemon is newer than client; falling back locally without shutting down daemon"
+        );
+        return Err(BroomieError::DaemonBuildMismatch {
+            running_build_id: welcome.build_id,
+            client_build_id: expected_build_id.to_string(),
+            active_jobs,
+            active_mutating_tasks,
+        });
+    }
+
     if active_jobs == 0 && active_mutating_tasks == 0 {
         tracing::info!(
             running_build_id = %welcome.build_id,
+            running_version = %welcome.binary_version,
+            running_schema = ?welcome.storage_schema_version,
             client_build_id = %expected_build_id,
+            client_version = env!("CARGO_PKG_VERSION"),
+            client_schema = broomie_storage::LATEST_SCHEMA_VERSION,
             running_protocol = protocol_version,
             "gracefully shutting down idle outdated daemon before respawn"
         );
-        if let Ok((accepted, _)) = backend.request_shutdown(true, false).await
-            && accepted
-        {
-            drop(backend);
-            wait_for_socket_close(&config.endpoint, Duration::from_secs(1)).await;
-            remove_stale_socket_if_dead(&config.endpoint);
-            return Ok(ConnectChecked::ReplacedOldDaemon);
+        let shutdown_wait = config.connect_timeout.max(Duration::from_secs(2));
+        match backend.request_shutdown(true, false).await {
+            Ok((true, _)) => {
+                drop(backend);
+                wait_for_socket_close(&config.endpoint, shutdown_wait).await;
+                remove_stale_socket_if_dead(&config.endpoint);
+                return Ok(ConnectChecked::ReplacedOldDaemon);
+            }
+            Ok((false, _)) => {
+                // Daemon refused graceful shutdown (e.g. a job became active concurrently).
+            }
+            Err(err) => {
+                tracing::debug!(%err, "graceful shutdown RPC interrupted while closing outdated daemon");
+                drop(backend);
+                wait_for_socket_close(&config.endpoint, shutdown_wait).await;
+                remove_stale_socket_if_dead(&config.endpoint);
+                return Ok(ConnectChecked::ReplacedOldDaemon);
+            }
         }
     }
 
@@ -1367,7 +1561,7 @@ pub async fn connect_or_fallback(
         Ok(ep) => ep,
         Err(err) => {
             tracing::warn!(%err, "failed to resolve daemon endpoint; falling back to standalone backend");
-            return Ok(Arc::new(RealCoreBackend::new()?));
+            return Ok(Arc::new(RealCoreBackend::new_with_paths(paths)?));
         }
     };
 
@@ -1390,7 +1584,7 @@ pub async fn connect_or_fallback(
         Ok(backend) => Ok(Arc::new(backend)),
         Err(err) => {
             tracing::warn!(%err, "daemon unavailable; falling back to local standalone backend");
-            Ok(Arc::new(RealCoreBackend::new()?))
+            Ok(Arc::new(RealCoreBackend::new_with_paths(paths)?))
         }
     }
 }
@@ -1445,4 +1639,131 @@ fn env_flag_enabled(name: &str) -> bool {
         let t = v.trim();
         t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
     })
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_permission_denied_error(err: &BroomieError) -> bool {
+    match err {
+        BroomieError::Recovery(broomie_recovery::RecoveryError::PermissionDenied { .. }) => true,
+        BroomieError::Io(io_err) => io_err.kind() == std::io::ErrorKind::PermissionDenied,
+        BroomieError::Other(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("permission denied") || lower.contains("operation not permitted")
+        }
+        _ => false,
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn merge_tcc_fallback_events(
+    ipc_events: &[CoreEvent],
+    local_events: Vec<CoreEvent>,
+) -> Vec<CoreEvent> {
+    let ipc_sessions = ipc_events.iter().find_map(|ev| match ev {
+        CoreEvent::TrashUndoReady { sessions, .. } => Some(sessions),
+        _ => None,
+    });
+
+    local_events
+        .into_iter()
+        .map(|ev| match ev {
+            CoreEvent::TrashUndoReady {
+                mut sessions,
+                items,
+                permission_notices,
+            } => {
+                if sessions.is_empty()
+                    && let Some(daemon_sessions) = ipc_sessions
+                    && !daemon_sessions.is_empty()
+                {
+                    sessions = daemon_sessions.clone();
+                }
+                CoreEvent::TrashUndoReady {
+                    sessions,
+                    items,
+                    permission_notices,
+                }
+            }
+            other => other,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broomie_recovery::{AuditUndoSession, TrashItem, TrashPermissionNotice};
+    use chrono::Utc;
+
+    #[test]
+    fn merge_tcc_fallback_events_preserves_daemon_audit_sessions_when_local_empty() {
+        let now = Utc::now();
+        let ipc_sessions = vec![AuditUndoSession {
+            session_id: "daemon-sess-1".to_string(),
+            cleaner_ids: vec!["system.downloads".to_string()],
+            timestamp: now,
+            matched_items: Vec::new(),
+            unmatched_paths: vec!["/Users/alice/Downloads/old.dmg".to_string()],
+            total_bytes: 0,
+        }];
+        let ipc = vec![CoreEvent::TrashUndoReady {
+            sessions: ipc_sessions,
+            items: Vec::new(),
+            permission_notices: vec![TrashPermissionNotice {
+                path: PathBuf::from("/Users/alice/.Trash"),
+                hint: "Full Disk Access required".to_string(),
+            }],
+        }];
+        let local_item = TrashItem {
+            id: "macos:/Users/alice/.Trash/old.dmg".to_string(),
+            name: "old.dmg".to_string(),
+            trash_path: PathBuf::from("/Users/alice/.Trash/old.dmg"),
+            metadata_path: None,
+            original_path: Some(PathBuf::from("/Users/alice/Downloads/old.dmg")),
+            deleted_at: Some(now),
+            size_bytes: 1024,
+            is_dir: false,
+            source_trash_dir: PathBuf::from("/Users/alice/.Trash"),
+        };
+        let local = vec![CoreEvent::TrashUndoReady {
+            sessions: Vec::new(),
+            items: vec![local_item.clone()],
+            permission_notices: Vec::new(),
+        }];
+
+        let merged = merge_tcc_fallback_events(&ipc, local);
+        match merged.as_slice() {
+            [
+                CoreEvent::TrashUndoReady {
+                    sessions,
+                    items,
+                    permission_notices,
+                },
+            ] => {
+                assert_eq!(sessions.len(), 1);
+                assert_eq!(sessions[0].session_id, "daemon-sess-1");
+                assert_eq!(items, &[local_item]);
+                assert!(permission_notices.is_empty());
+            }
+            other => panic!("unexpected merged events: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn is_permission_denied_error_recognizes_recovery_io_and_ipc_messages() {
+        let rec_err = BroomieError::Recovery(broomie_recovery::RecoveryError::PermissionDenied {
+            path: PathBuf::from("/Users/alice/.Trash"),
+            hint: "FDA".to_string(),
+        });
+        assert!(is_permission_denied_error(&rec_err));
+        assert!(is_permission_denied_error(&BroomieError::Io(
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        )));
+        assert!(is_permission_denied_error(&BroomieError::Other(
+            "recovery error: permission denied opening /Users/alice/.Trash".to_string()
+        )));
+        assert!(!is_permission_denied_error(&BroomieError::NotFound(
+            "missing".to_string()
+        )));
+    }
 }

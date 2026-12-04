@@ -21,7 +21,7 @@ use broomie_recovery::{
     DestinationCheck, DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection, Extent,
     LostPartitionReport, MediaCategory, PreviewPayload, RecoveryCandidate, RecoveryExportSummary,
     RecoveryScanConfig, RecoveryScanProgress, RecoveryScanSummary, ScanMode, SnapshotEntry,
-    SnapshotInfo, TrashItem, VirtualTreeNode,
+    SnapshotInfo, TrashItem, TrashPermissionNotice, VirtualTreeNode,
 };
 use broomie_storage::{AuditRecord, DiskSnapshotSummary, SentinelEventRecord};
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,7 @@ use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 use crate::daemon::protocol::{BackgroundJobInfo, DaemonStatusInfo};
 use crate::diagnostics::DiagnosticEntry;
 use crate::error::BroomieError;
+use crate::hidden_insights::{HiddenSpaceInsightAction, HiddenSpaceInsightCleanResult};
 use crate::optimizer::{OptimizationApplyResult, OptimizationRecommendation, OptimizationReport};
 use crate::plan::CleanupPlan;
 use crate::slim::{SlimCandidate, SlimExecutionOutcome};
@@ -153,6 +154,10 @@ pub enum CoreCommand {
         max_depth: Option<usize>,
     },
     ListHiddenSpaceInsights,
+    RunHiddenSpaceInsightCleanup {
+        insight_id: String,
+        action: HiddenSpaceInsightAction,
+    },
     FindLargeOld {
         root: PathBuf,
         filter: LargeOldFilter,
@@ -559,6 +564,10 @@ impl CoreCommand {
             Self::ListHiddenSpaceInsights => (
                 "broomie_analyzer::disk_tree",
                 "Disk / Space Lens -> ListHiddenSpaceInsights",
+            ),
+            Self::RunHiddenSpaceInsightCleanup { .. } => (
+                "broomie_core::hidden_insights",
+                "Disk / Space Lens -> RunHiddenSpaceInsightCleanup",
             ),
             Self::FindLargeOld { .. } => ("broomie_analyzer::disk_tree", "Disk -> FindLargeOld"),
             Self::FindDuplicates { .. } => {
@@ -992,6 +1001,7 @@ pub enum CoreEvent {
     AgentsReaped(ReapReport),
     DiskTreeReady(DiskTreeNode),
     HiddenSpaceInsightsReady(Vec<HiddenSpaceInsight>),
+    HiddenSpaceInsightCleaned(HiddenSpaceInsightCleanResult),
     LargeOldReady(Vec<LargeFileEntry>),
     DuplicatesReady {
         duplicates: DuplicateReport,
@@ -1061,6 +1071,8 @@ pub enum CoreEvent {
     TrashUndoReady {
         sessions: Vec<AuditUndoSession>,
         items: Vec<TrashItem>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        permission_notices: Vec<TrashPermissionNotice>,
     },
     SnapshotsReady(Vec<SnapshotInfo>),
     SnapshotEntriesReady {

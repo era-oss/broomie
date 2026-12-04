@@ -12,10 +12,10 @@ use broomie_core::monitor::{
     SmartTrendDelta, SystemHealthScore,
 };
 use broomie_i18n::tr;
-use rune::{Align, Cx, El, Tx, col, el, row, spacer, text};
+use rune::{Align, Color, Cx, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Cell, ControlSize, Progress, SegmentedControl, SortDir, Switch, Table,
-    TableColumn, TableStyle,
+    Button, ButtonVariant, Cell, ControlSize, Progress, ProgressMetrics, SegmentedControl, SortDir,
+    Switch, Table, TableColumn, TableStyle,
 };
 
 use crate::components::charts::sparkline_chart;
@@ -307,16 +307,18 @@ fn render_summary_strip(
                 .radius(k.radius.md)
                 .fill(k.c.layer_01)
                 .border(1.0, k.c.border_muted)
-                .child(
-                    Progress::new(Some(mem_frac))
-                        .label(format!(
-                            "RAM {} / {}",
-                            format_bytes(res.mem_used_bytes),
-                            format_bytes(res.mem_total_bytes)
-                        ))
-                        .show_value()
-                        .build(k),
-                )
+                .child(render_status_progress(
+                    theme,
+                    "monitor-ram-bar",
+                    format!(
+                        "RAM {} / {}",
+                        format_bytes(res.mem_used_bytes),
+                        format_bytes(res.mem_total_bytes)
+                    ),
+                    mem_frac,
+                    StatusBarKind::Memory,
+                    8.0,
+                ))
                 .child(
                     text(format!(
                         "{}: {}  •  {factors_summary}",
@@ -480,25 +482,31 @@ fn render_compute_memory_thermals(
     let mem_body = col()
         .w_full()
         .gap(8.0)
-        .child(
-            Progress::new(Some(ram_frac))
-                .label(format!(
-                    "RAM: {} / {}",
-                    format_bytes(res.mem_used_bytes),
-                    format_bytes(res.mem_total_bytes)
-                ))
-                .show_value()
-                .build(k),
-        )
+        .child(render_status_progress(
+            theme,
+            "monitor-memory-ram-bar",
+            format!(
+                "RAM: {} / {}",
+                format_bytes(res.mem_used_bytes),
+                format_bytes(res.mem_total_bytes)
+            ),
+            ram_frac,
+            StatusBarKind::Memory,
+            10.0,
+        ))
         .child(if res.swap_total_bytes > 0 {
-            Progress::new(Some(swap_frac))
-                .label(format!(
+            render_status_progress(
+                theme,
+                "monitor-memory-swap-bar",
+                format!(
                     "Swap: {} / {}",
                     format_bytes(res.swap_used_bytes),
                     format_bytes(res.swap_total_bytes)
-                ))
-                .show_value()
-                .build(k)
+                ),
+                swap_frac,
+                StatusBarKind::Swap,
+                10.0,
+            )
         } else {
             text(tr(lang, "gui.monitor.swap_unconfigured"))
                 .font(k.ty.small)
@@ -630,17 +638,19 @@ fn render_disks_section(theme: &BroomieTheme, lang: Language, disks: &[DiskStats
                             .color(k.c.text_accent),
                         ),
                 )
-                .child(
-                    Progress::new(Some(used_frac))
-                        .label(format!(
-                            "{} {} / {}",
-                            format_bytes(d.available_bytes),
-                            tr(lang, "monitor.free_short"),
-                            format_bytes(d.total_bytes)
-                        ))
-                        .show_value()
-                        .build(k),
-                ),
+                .child(render_status_progress(
+                    theme,
+                    &format!("monitor-disk-bar-{i}"),
+                    format!(
+                        "{} {} / {}",
+                        format_bytes(d.available_bytes),
+                        tr(lang, "monitor.free_short"),
+                        format_bytes(d.total_bytes)
+                    ),
+                    used_frac,
+                    StatusBarKind::DiskSpace,
+                    10.0,
+                )),
         );
     }
 
@@ -1842,5 +1852,424 @@ fn safe_fraction(part: f64, total: f64) -> f32 {
         0.0
     } else {
         (part / total).clamp(0.0, 1.0) as f32
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatusBarKind {
+    Memory,
+    Swap,
+    DiskSpace,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StatusBarStyle {
+    pub fill: Color,
+    pub track: Color,
+    pub track_border: Color,
+    pub value_text: Color,
+    pub height: f32,
+}
+
+fn mix_oklab(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let (a, b) = (a.to_oklab(), b.to_oklab());
+    Color::from_oklab(std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t))
+}
+
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (la, lb) = (a.luminance(), b.luminance());
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn ensure_contrast_toward(
+    base: Color,
+    target: Color,
+    surface_a: Color,
+    surface_b: Color,
+    min_ratio: f32,
+) -> Color {
+    if contrast_ratio(base, surface_a) >= min_ratio && contrast_ratio(base, surface_b) >= min_ratio
+    {
+        return base;
+    }
+    let (mut low, mut high) = (0.0_f32, 1.0_f32);
+    for _ in 0..16 {
+        let mid = (low + high) * 0.5;
+        let cand = mix_oklab(base, target, mid);
+        if contrast_ratio(cand, surface_a) >= min_ratio
+            && contrast_ratio(cand, surface_b) >= min_ratio
+        {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    mix_oklab(base, target, high)
+}
+
+fn rgb_srgb(r: u8, g: u8, b: u8) -> Color {
+    Color {
+        r: rune::theme::srgb_decode(r as f32 / 255.0),
+        g: rune::theme::srgb_decode(g as f32 / 255.0),
+        b: rune::theme::srgb_decode(b as f32 / 255.0),
+        a: 1.0,
+    }
+}
+
+/// Computes vivid, accessible fill/track/border/value colors for Memory, Swap, and Disk Space
+/// status bars across both dark and light themes with semantic warning/critical thresholds.
+pub(crate) fn status_bar_style(
+    theme: &BroomieTheme,
+    kind: StatusBarKind,
+    used_fraction: f32,
+    height: f32,
+) -> StatusBarStyle {
+    let k = &theme.kit;
+    let frac = if used_fraction.is_finite() {
+        used_fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // Deepen light-mode warning/success slightly so non-text fill bars exceed 3:1 contrast on
+    // bright recessed tracks while remaining faithful to the active theme palette.
+    let warn_fill = if theme.dark {
+        k.c.warning.fg
+    } else {
+        mix_oklab(k.c.warning.fg, Color::BLACK, 0.16)
+    };
+    let disk_ok_fill = if theme.dark {
+        k.c.success.fg
+    } else {
+        mix_oklab(k.c.success.fg, Color::BLACK, 0.12)
+    };
+    let swap_ok_fill = if theme.dark {
+        theme.chart_palette[5]
+    } else {
+        rgb_srgb(124, 58, 237)
+    };
+
+    let fill = match kind {
+        StatusBarKind::Memory => {
+            if frac >= 0.90 {
+                k.c.danger.fg
+            } else if frac >= 0.75 {
+                warn_fill
+            } else {
+                k.c.info.fg
+            }
+        }
+        StatusBarKind::Swap => {
+            if frac >= 0.85 {
+                k.c.danger.fg
+            } else if frac >= 0.60 {
+                warn_fill
+            } else {
+                swap_ok_fill
+            }
+        }
+        StatusBarKind::DiskSpace => {
+            if frac >= 0.90 {
+                k.c.danger.fg
+            } else if frac >= 0.75 {
+                warn_fill
+            } else {
+                disk_ok_fill
+            }
+        }
+    };
+
+    // Keep track background clearly distinct from both card surfaces (`layer_01`) and nested
+    // row surfaces (`layer_02`) across dark and light themes.
+    let track = if theme.dark {
+        let sunken = mix_oklab(k.c.bg_base, Color::BLACK, 0.25);
+        mix_oklab(sunken, fill, 0.10)
+    } else {
+        mix_oklab(k.c.bg_base, fill, 0.05)
+    };
+    let track_border = if theme.dark {
+        mix_oklab(k.c.layer_03, fill, 0.34)
+    } else {
+        mix_oklab(k.c.border_strong, fill, 0.32)
+    };
+    let raw_value_text = if theme.dark {
+        mix_oklab(fill, k.c.text_base, 0.35)
+    } else {
+        mix_oklab(fill, k.c.text_base, 0.45)
+    };
+    let value_text = ensure_contrast_toward(
+        raw_value_text,
+        k.c.text_base,
+        k.c.layer_01,
+        k.c.layer_02,
+        4.5,
+    );
+
+    StatusBarStyle {
+        fill,
+        track,
+        track_border,
+        value_text,
+        height,
+    }
+}
+
+fn render_status_progress(
+    theme: &BroomieTheme,
+    key: &str,
+    label: String,
+    used_fraction: f32,
+    kind: StatusBarKind,
+    height: f32,
+) -> El {
+    let frac = if used_fraction.is_finite() {
+        used_fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let style = status_bar_style(theme, kind, frac, height);
+    let mut bar_kit = theme.kit.clone();
+    bar_kit.c.border_active = style.fill;
+    bar_kit.c.surface_base = style.track;
+    bar_kit.c.border_weak = style.track_border;
+    bar_kit.c.text_weak = style.value_text;
+    bar_kit.metrics.progress = Some(ProgressMetrics {
+        height: style.height,
+        border_width: 1.0,
+        fill_radius: 999.0,
+    });
+
+    Progress::new(Some(frac))
+        .label(label)
+        .show_value()
+        .build(&bar_kit)
+        .key(key.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::GuiAdapter;
+    use broomie_core::{CoreBackend, MockCoreBackend, ThemeKind};
+    use rune::{Env, Runtime};
+
+    fn all_theme_variants() -> Vec<(&'static str, BroomieTheme)> {
+        vec![
+            (
+                "Adaptive-Light",
+                BroomieTheme::resolve(ThemeKind::Adaptive, false),
+            ),
+            (
+                "Adaptive-Dark",
+                BroomieTheme::resolve(ThemeKind::Adaptive, true),
+            ),
+            (
+                "Catppuccin",
+                BroomieTheme::resolve(ThemeKind::Catppuccin, true),
+            ),
+            (
+                "TokyoNight",
+                BroomieTheme::resolve(ThemeKind::TokyoNight, true),
+            ),
+            ("Gruvbox", BroomieTheme::resolve(ThemeKind::Gruvbox, true)),
+            ("Dracula", BroomieTheme::resolve(ThemeKind::Dracula, true)),
+            ("Nord", BroomieTheme::resolve(ThemeKind::Nord, true)),
+            (
+                "HighContrast",
+                BroomieTheme::resolve(ThemeKind::HighContrast, true),
+            ),
+        ]
+    }
+
+    #[test]
+    fn status_bar_styles_have_distinct_hues_and_accessible_contrast_across_all_themes() {
+        for (name, theme) in all_theme_variants() {
+            let k = &theme.kit;
+            let mem_ok = status_bar_style(&theme, StatusBarKind::Memory, 0.42, 10.0);
+            let swap_ok = status_bar_style(&theme, StatusBarKind::Swap, 0.15, 10.0);
+            let disk_ok = status_bar_style(&theme, StatusBarKind::DiskSpace, 0.59, 10.0);
+
+            assert_ne!(
+                mem_ok.fill.hex(),
+                swap_ok.fill.hex(),
+                "{name}: memory and swap bars should have distinct normal hues"
+            );
+            assert_ne!(
+                mem_ok.fill.hex(),
+                disk_ok.fill.hex(),
+                "{name}: memory and disk bars should have distinct normal hues"
+            );
+            assert_ne!(
+                swap_ok.fill.hex(),
+                disk_ok.fill.hex(),
+                "{name}: swap and disk bars should have distinct normal hues"
+            );
+
+            for (kind, frac) in [
+                (StatusBarKind::Memory, 0.0),
+                (StatusBarKind::Memory, 0.42),
+                (StatusBarKind::Memory, 0.78),
+                (StatusBarKind::Memory, 0.94),
+                (StatusBarKind::Swap, 0.03),
+                (StatusBarKind::Swap, 0.65),
+                (StatusBarKind::Swap, 0.90),
+                (StatusBarKind::DiskSpace, 0.59),
+                (StatusBarKind::DiskSpace, 0.80),
+                (StatusBarKind::DiskSpace, 0.95),
+            ] {
+                let st = status_bar_style(&theme, kind, frac, 10.0);
+                let fill_vs_track = contrast_ratio(st.fill, st.track);
+                assert!(
+                    fill_vs_track >= 3.0,
+                    "{name} {kind:?}@{frac}: fill {} vs track {} contrast {fill_vs_track:.2} < 3.0",
+                    st.fill.hex(),
+                    st.track.hex(),
+                );
+                assert_ne!(
+                    st.track.hex(),
+                    k.c.layer_01.hex(),
+                    "{name} {kind:?}@{frac}: track should not blend into layer_01"
+                );
+                assert_ne!(
+                    st.track.hex(),
+                    k.c.layer_02.hex(),
+                    "{name} {kind:?}@{frac}: track should not blend into layer_02"
+                );
+                let val_vs_l1 = contrast_ratio(st.value_text, k.c.layer_01);
+                let val_vs_l2 = contrast_ratio(st.value_text, k.c.layer_02);
+                assert!(
+                    val_vs_l1 >= 4.5 && val_vs_l2 >= 4.5,
+                    "{name} {kind:?}@{frac}: value_text {} contrast (l1={val_vs_l1:.2}, l2={val_vs_l2:.2}) < 4.5",
+                    st.value_text.hex(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn status_bar_thresholds_and_edge_inputs() {
+        let dark = BroomieTheme::resolve(ThemeKind::Adaptive, true);
+        let mem_normal = status_bar_style(&dark, StatusBarKind::Memory, 0.74, 10.0);
+        let mem_warn = status_bar_style(&dark, StatusBarKind::Memory, 0.75, 10.0);
+        let mem_crit = status_bar_style(&dark, StatusBarKind::Memory, 0.90, 10.0);
+        assert_eq!(mem_normal.fill, dark.kit.c.info.fg);
+        assert_eq!(mem_warn.fill, dark.kit.c.warning.fg);
+        assert_eq!(mem_crit.fill, dark.kit.c.danger.fg);
+
+        let swap_normal = status_bar_style(&dark, StatusBarKind::Swap, 0.59, 10.0);
+        let swap_warn = status_bar_style(&dark, StatusBarKind::Swap, 0.60, 10.0);
+        let swap_crit = status_bar_style(&dark, StatusBarKind::Swap, 0.85, 10.0);
+        assert_eq!(swap_normal.fill, dark.chart_palette[5]);
+        assert_eq!(swap_warn.fill, dark.kit.c.warning.fg);
+        assert_eq!(swap_crit.fill, dark.kit.c.danger.fg);
+
+        let disk_normal = status_bar_style(&dark, StatusBarKind::DiskSpace, 0.74, 10.0);
+        let disk_warn = status_bar_style(&dark, StatusBarKind::DiskSpace, 0.75, 10.0);
+        let disk_crit = status_bar_style(&dark, StatusBarKind::DiskSpace, 0.90, 10.0);
+        assert_eq!(disk_normal.fill, dark.kit.c.success.fg);
+        assert_eq!(disk_warn.fill, dark.kit.c.warning.fg);
+        assert_eq!(disk_crit.fill, dark.kit.c.danger.fg);
+
+        let nan_style = status_bar_style(&dark, StatusBarKind::Memory, f32::NAN, 10.0);
+        assert_eq!(nan_style.fill, mem_normal.fill);
+        let clamped_high = status_bar_style(&dark, StatusBarKind::DiskSpace, 1.8, 10.0);
+        assert_eq!(clamped_high.fill, disk_crit.fill);
+    }
+
+    #[tokio::test]
+    async fn monitor_overview_renders_vivid_memory_swap_and_disk_progress_bars()
+    -> Result<(), String> {
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend);
+        let mut state = adapter.initial_state();
+        adapter
+            .refresh_section(&mut state, GuiSection::Monitor)
+            .await
+            .map_err(|e| format!("refresh monitor failed: {e}"))?;
+        state.section = GuiSection::Monitor;
+        state.monitor_subview = MonitorSubView::Overview;
+
+        let res = state
+            .resources
+            .as_ref()
+            .ok_or_else(|| "missing mock resources".to_string())?;
+        let ram_frac = safe_fraction(res.mem_used_bytes as f64, res.mem_total_bytes as f64);
+        let swap_frac = safe_fraction(res.swap_used_bytes as f64, res.swap_total_bytes as f64);
+        let disk = res
+            .disks
+            .first()
+            .ok_or_else(|| "missing mock disk".to_string())?;
+        let disk_used = disk.total_bytes.saturating_sub(disk.available_bytes);
+        let disk_frac = safe_fraction(disk_used as f64, disk.total_bytes as f64);
+
+        for dark in [true, false] {
+            let theme = BroomieTheme::resolve(ThemeKind::Adaptive, dark);
+            let mut rt = Runtime::new(
+                state.clone(),
+                crate::view_gui,
+                (1280.0, 1400.0),
+                Env::new(dark, 1.0),
+            );
+            rt.frame(0.0);
+            rt.frame(0.05);
+
+            let elements = rt.elements();
+            for (key, kind, frac, height) in [
+                ("monitor-ram-bar", StatusBarKind::Memory, ram_frac, 8.0),
+                (
+                    "monitor-memory-ram-bar",
+                    StatusBarKind::Memory,
+                    ram_frac,
+                    10.0,
+                ),
+                (
+                    "monitor-memory-swap-bar",
+                    StatusBarKind::Swap,
+                    swap_frac,
+                    10.0,
+                ),
+                (
+                    "monitor-disk-bar-0",
+                    StatusBarKind::DiskSpace,
+                    disk_frac,
+                    10.0,
+                ),
+            ] {
+                let expected = status_bar_style(&theme, kind, frac, height);
+                let bar = elements
+                    .iter()
+                    .find(|el| el.key.as_deref() == Some(key))
+                    .ok_or_else(|| format!("missing `{key}` in dark={dark}"))?;
+                assert_eq!(
+                    bar.role, "progressbar",
+                    "{key} should have progressbar role"
+                );
+
+                let track = elements
+                    .iter()
+                    .find(|el| el.key.as_deref() == Some("track") && el.path.starts_with(&bar.path))
+                    .ok_or_else(|| format!("missing track for `{key}` in dark={dark}"))?;
+                assert_eq!(track.fill.hex(), expected.track.hex(), "{key} track fill");
+                assert!(
+                    (track.rect[3] - expected.height).abs() < 0.1,
+                    "{key} height"
+                );
+
+                let fill = elements
+                    .iter()
+                    .find(|el| el.key.as_deref() == Some("fill") && el.path.starts_with(&bar.path))
+                    .ok_or_else(|| format!("missing fill for `{key}` in dark={dark}"))?;
+                assert_eq!(fill.fill.hex(), expected.fill.hex(), "{key} bar fill");
+                assert_ne!(
+                    fill.fill.hex(),
+                    theme.kit.c.border_active.hex(),
+                    "{key} should not fall back to neutral grey border_active"
+                );
+            }
+        }
+        Ok(())
     }
 }

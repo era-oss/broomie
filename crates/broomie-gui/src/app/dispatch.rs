@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use broomie_core::analyzer::{BasketAddOutcome, DedupeAction, LargeOldFilter, UpgradePlan};
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
-use broomie_core::platform::{ElevationCredential, ElevationPassword, PrivilegeLevel};
+use broomie_core::platform::{ElevationCredential, ElevationPassword, OsKind, PrivilegeLevel};
 use broomie_core::recovery::{
     DdrescueOptions, MediaCategory, RecoveryScanConfig, RecoverySourceKind, ScanCategories,
 };
@@ -23,8 +24,10 @@ use super::tray_poll::{
 use crate::state::{
     ALL_MEDIA_CATEGORIES, CommandPaletteAction, ElevationTarget, GuiAction, GuiCleanAction,
     GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt, GuiListKind, GuiOptimizeAction,
-    GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToastLevel, RecoverySubTab, format_bytes,
-    format_deletion_mode, next_autostart_toggle_target,
+    GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToastLevel, PermissionId, PermissionStatus,
+    RecoverySubTab, SystemPermissionProbe, SystemPermissionsSnapshot, format_bytes,
+    format_deletion_mode, grant_all_missing_permissions_with, grant_single_permission_with,
+    inspect_system_permissions_with, next_autostart_toggle_target,
 };
 use crate::theme::BroomieTheme;
 
@@ -653,6 +656,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
     match action {
         GuiAction::Navigate(section) => {
             gui.section = *section;
+            gui.close_log_detail_modal();
             if *section == GuiSection::Update {
                 gui.settings_tab = crate::state::SettingsTab::UpdatesAbout;
             }
@@ -697,6 +701,18 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         GuiAction::CloseJobsDrawer => {
             gui.jobs_drawer_open = false;
         }
+        GuiAction::CancelRunningTask(slot) => {
+            gui.running_tasks.retain(|t| t.slot != *slot);
+            gui.active_slot_count = gui.running_tasks.len();
+            gui.busy = !gui.running_tasks.is_empty();
+            gui.status_message = format!("Cancelled {}", slot.default_label(gui.active_lang()));
+        }
+        GuiAction::CancelActiveSlot => {
+            gui.running_tasks.clear();
+            gui.active_slot_count = 0;
+            gui.busy = false;
+            gui.status_message = "Cancelled active tasks".to_string();
+        }
         GuiAction::SetListPage { kind, page } => {
             gui.list_pages.insert(*kind, *page);
         }
@@ -730,6 +746,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         GuiAction::OpenLogsFromToast(id) => {
             gui.dismiss_toast(*id);
             gui.section = GuiSection::Logs;
+            gui.close_log_detail_modal();
             gui.mark_logs_read();
         }
         GuiAction::DismissUpdateBanner => {
@@ -756,6 +773,9 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         GuiAction::SelectAllCleanerItems => {
             gui.select_all_cleaner_items();
         }
+        GuiAction::ToggleSelectAllCleanerItems => {
+            gui.toggle_select_all_cleaner_items();
+        }
         GuiAction::ClearCleanerSelection => {
             gui.clear_cleaner_selection();
         }
@@ -765,6 +785,9 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         GuiAction::ToggleExternalItem(id) => {
             gui.toggle_external_item_selection(id);
         }
+        GuiAction::ToggleSelectAllExternalItems => {
+            gui.toggle_select_all_external_items();
+        }
         GuiAction::SetDevIdleDays(days) => {
             gui.dev_idle_days = (*days).max(1);
         }
@@ -773,6 +796,9 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::ToggleAgentStorageEntry(id) => {
             gui.toggle_agent_storage_selection(id);
+        }
+        GuiAction::ToggleSelectAllAgentStorage => {
+            gui.toggle_select_all_agent_storage();
         }
         GuiAction::TogglePersistenceHideVerifiedOs => {
             gui.persistence_hide_verified_os = !gui.persistence_hide_verified_os;
@@ -788,6 +814,12 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::SelectSafeStaleDevItems => {
             gui.select_safe_stale_dev_items();
+        }
+        GuiAction::ToggleSelectAllDevCacheItems => {
+            gui.toggle_select_all_dev_cache_items();
+        }
+        GuiAction::ClearDevCacheSelection => {
+            gui.clear_dev_cache_selection();
         }
         GuiAction::SetDiskSubView(sv) => {
             gui.disk_subview = *sv;
@@ -893,6 +925,9 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         GuiAction::ClearCollectorBasket => {
             gui.collector_basket.clear();
             gui.status_message = "Cleared Collector Basket".to_string();
+        }
+        GuiAction::DismissHiddenSpaceInsightResult => {
+            gui.dismiss_hidden_insight_result();
         }
         GuiAction::ToggleDomainAllowlist(domain) => {
             let trimmed = domain.trim();
@@ -1306,7 +1341,10 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::SelectLog(id) => {
             gui.select_log(*id);
-            gui.widgets.inspector_pane.set_open(true);
+            gui.open_log_detail_modal();
+        }
+        GuiAction::CloseLogDetailModal => {
+            gui.close_log_detail_modal();
         }
         GuiAction::ClearLogs => {
             gui.clear_diagnostics();
@@ -1630,11 +1668,7 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
             gui.status_message = "Running Smart Care safe fixes...".to_string();
         }
         GuiAction::CopyBugReport => {
-            if let Some(entry) = gui
-                .selected_log_id
-                .and_then(|id| gui.diagnostic_logs.iter().find(|e| e.id == id))
-                .or_else(|| gui.diagnostic_logs.first())
-            {
+            if let Some(entry) = gui.selected_diagnostic() {
                 let report = format_bug_report(entry, &gui.profile);
                 tx.copy(report);
                 gui.status_message = tr(gui.config.lang, "gui.logs.copied_toast").to_string();
@@ -1643,6 +1677,102 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
         GuiAction::CheckForUpdates => {
             gui.update_checking = true;
             gui.status_message = tr(gui.config.lang, "update.checking").to_string();
+        }
+        GuiAction::RefreshPermissions => {
+            let mut snap = SystemPermissionsSnapshot::baseline_for_profile(
+                &gui.profile,
+                gui.touchid_status.as_ref(),
+            );
+            snap.folders_probed = gui.permissions_snapshot.folders_probed;
+            snap.last_action_note = Some(match gui.active_lang() {
+                Language::En => "Refreshed permission readiness status.".to_string(),
+                Language::Vi => "Đã làm mới trạng thái quyền truy cập.".to_string(),
+            });
+            gui.permissions_snapshot = snap;
+            gui.status_message = gui
+                .permissions_snapshot
+                .last_action_note
+                .clone()
+                .unwrap_or_default();
+        }
+        GuiAction::GrantPermission(id) => {
+            if id == PermissionId::TouchIdSudo
+                && matches!(gui.profile.os, OsKind::MacOs { .. })
+                && !gui.touchid_status.as_ref().is_some_and(|t| t.enabled)
+            {
+                if gui.profile.privilege == PrivilegeLevel::User {
+                    gui.widgets.clear_password();
+                    gui.elevation_prompt = Some(GuiElevationPrompt {
+                        target: ElevationTarget::TouchId {
+                            enabled: true,
+                            dry_run: false,
+                        },
+                        items: Vec::new(),
+                        elevated_items: Vec::new(),
+                        optimization: None,
+                        mode: None,
+                        password_supported: gui.profile.supports_password_elevation(),
+                        error: None,
+                        attempts: 0,
+                        submitting: false,
+                    });
+                }
+                gui.status_message = "Requesting Touch ID for sudo setup...".to_string();
+                return;
+            }
+            if matches!(
+                id,
+                PermissionId::UserFolders | PermissionId::RemovableVolumes
+            ) {
+                gui.permissions_snapshot.folders_probed = true;
+            }
+            let lang = gui.active_lang();
+            let note = match lang {
+                Language::En => format!("Requested permission: {}", id.title(lang)),
+                Language::Vi => format!("Đã yêu cầu quyền: {}", id.title(lang)),
+            };
+            if let Some(entry) = gui
+                .permissions_snapshot
+                .entries
+                .iter_mut()
+                .find(|e| e.id == id)
+                && matches!(
+                    id,
+                    PermissionId::UserFolders | PermissionId::RemovableVolumes
+                )
+                && entry.status == PermissionStatus::PromptOnRequest
+            {
+                entry.status = PermissionStatus::Granted;
+            }
+            gui.permissions_snapshot.last_action_note = Some(note.clone());
+            gui.status_message = note;
+        }
+        GuiAction::GrantAllPermissions => {
+            gui.permissions_snapshot.folders_probed = true;
+            let lang = gui.active_lang();
+            for entry in &mut gui.permissions_snapshot.entries {
+                if matches!(
+                    entry.id,
+                    PermissionId::UserFolders | PermissionId::RemovableVolumes
+                ) && entry.status == PermissionStatus::PromptOnRequest
+                {
+                    entry.status = PermissionStatus::Granted;
+                }
+            }
+            let note = match lang {
+                Language::En => format!(
+                    "Requested all missing permissions ({}/{} ready).",
+                    gui.permissions_snapshot.granted_count(),
+                    gui.permissions_snapshot.applicable_count()
+                ),
+                Language::Vi => format!(
+                    "Đã yêu cầu tất cả quyền còn thiếu ({}/{} sẵn sàng).",
+                    gui.permissions_snapshot.granted_count(),
+                    gui.permissions_snapshot.applicable_count()
+                ),
+            };
+            gui.permissions_snapshot.last_action_note = Some(note.clone());
+            gui.status_message = note;
         }
         GuiAction::ApplyVerifiedUpdate => {
             if gui.update_packaging == InstallPackaging::PackagedBundle {
@@ -1748,6 +1878,18 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
                             if dry_run { " (dry-run)" } else { "" }
                         );
                     }
+                    GuiConfirmAction::RunHiddenSpaceInsightCleanup {
+                        insight_id, label, ..
+                    } => {
+                        if gui.hidden_insight_running.is_some() {
+                            gui.status_message =
+                                tr(gui.active_lang(), "disk.hidden_insight_busy").to_string();
+                        } else {
+                            gui.hidden_insight_running = Some(insight_id);
+                            gui.last_hidden_insight_result = None;
+                            gui.status_message = format!("Running cleanup for {label}...");
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1774,6 +1916,20 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
                 gui.confirm_modal = Some(modal);
             } else {
                 gui.status_message = tr(gui.active_lang(), "space_lens.basket_empty").to_string();
+            }
+        }
+        GuiAction::RequestCleanHiddenSpaceInsight(idx) => {
+            if let Err(msg) = gui.request_clean_hidden_space_insight(idx) {
+                gui.push_toast(GuiToastLevel::Warn, "Hidden Space Insights", msg, None);
+            }
+        }
+        GuiAction::ReviewHiddenSpaceInsight(idx) => {
+            if let Some(broomie_core::HiddenSpaceInsightGuidance::ReviewInLargeOld {
+                path,
+                min_age_days,
+            }) = gui.hidden_space_insight_guidance(idx)
+            {
+                gui.review_old_downloads_insight(path, min_age_days);
             }
         }
         GuiAction::PlanUniversalUpgrade => {
@@ -2114,7 +2270,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
     match action {
         GuiAction::Navigate(section) => {
             if section == GuiSection::Recovery && s.gui.recovery.loaded_once {
-                s.gui.active_slot_count = s.tasks.active_count();
+                s.sync_task_state();
                 s.sync_tray_menu();
                 schedule_toast_prune(&s.gui, tx);
                 return;
@@ -2127,10 +2283,24 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
             if section == GuiSection::Settings {
                 s.refresh_daemon_jobs_async();
+                spawn_permissions_task(
+                    s,
+                    PermissionsTaskOp::Inspect {
+                        probe_folders: false,
+                    },
+                );
             }
             s.gui.active_slot_count = s.tasks.active_count();
         }
         GuiAction::SetSettingsTab(tab) => {
+            if tab == crate::state::SettingsTab::Permissions {
+                spawn_permissions_task(
+                    s,
+                    PermissionsTaskOp::Inspect {
+                        probe_folders: s.gui.permissions_snapshot.folders_probed,
+                    },
+                );
+            }
             if tab == crate::state::SettingsTab::UpdatesAbout
                 && s.gui.update_check.is_none()
                 && !s.gui.update_checking
@@ -2176,6 +2346,12 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 s.spawn_commands(slot, cmds);
                 if section == GuiSection::Settings {
                     s.refresh_daemon_jobs_async();
+                    spawn_permissions_task(
+                        s,
+                        PermissionsTaskOp::Inspect {
+                            probe_folders: s.gui.permissions_snapshot.folders_probed,
+                        },
+                    );
                 }
                 s.gui.active_slot_count = s.tasks.active_count();
             }
@@ -2193,13 +2369,19 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             ] {
                 on_slot_cancelled(&mut s.gui, slot);
             }
-            s.gui.active_slot_count = 0;
-            s.gui.busy = false;
+            s.sync_task_state();
+            s.gui.busy = !s.gui.running_tasks.is_empty();
             s.gui.status_message = "Cancelled active tasks".to_string();
+        }
+        GuiAction::CancelRunningTask(slot) => {
+            s.cancel_slot(slot);
+            s.gui.status_message = format!("Cancelled {}", slot.default_label(s.gui.active_lang()));
         }
         GuiAction::ToggleJobsDrawer => {
             if s.gui.jobs_drawer_open {
+                s.tasks.last_jobs_poll = Instant::now();
                 s.refresh_daemon_jobs_async();
+                tx.wake_after(Duration::from_secs(1));
             }
         }
         GuiAction::ExecutePaletteAction(act) => {
@@ -2221,7 +2403,9 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 }
                 CommandPaletteAction::OpenJobsDrawer => {
                     s.gui.jobs_drawer_open = true;
+                    s.tasks.last_jobs_poll = Instant::now();
                     s.refresh_daemon_jobs_async();
+                    tx.wake_after(Duration::from_secs(1));
                 }
                 CommandPaletteAction::CheckForUpdates => {
                     dispatch_live(s, tx, GuiAction::CheckForUpdates);
@@ -2318,12 +2502,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 .push_toast(GuiToastLevel::Info, "Clipboard", toast_message, None);
         }
         GuiAction::CopyBugReport => {
-            if let Some(entry) = s
-                .gui
-                .selected_log_id
-                .and_then(|id| s.gui.diagnostic_logs.iter().find(|e| e.id == id))
-                .or_else(|| s.gui.diagnostic_logs.first())
-            {
+            if let Some(entry) = s.gui.selected_diagnostic() {
                 let report = format_bug_report(entry, &s.gui.profile);
                 tx.copy(report);
                 s.gui.push_toast(
@@ -2460,6 +2639,33 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         GuiAction::ScanDiskRoot => {
             let (_, cmds) = build_section_commands(&s.gui, &s.home_dir, GuiSection::Disk);
             s.tasks.spawn_commands(TaskSlot::DiskTree, cmds);
+        }
+        GuiAction::RequestCleanHiddenSpaceInsight(idx) => {
+            if let Err(msg) = s.gui.request_clean_hidden_space_insight(idx) {
+                s.gui
+                    .push_toast(GuiToastLevel::Warn, "Hidden Space Insights", msg, None);
+            }
+        }
+        GuiAction::ReviewHiddenSpaceInsight(idx) => {
+            if let Some(broomie_core::HiddenSpaceInsightGuidance::ReviewInLargeOld {
+                path,
+                min_age_days,
+            }) = s.gui.hidden_space_insight_guidance(idx)
+            {
+                s.gui
+                    .review_old_downloads_insight(path.clone(), min_age_days);
+                s.tasks.spawn_command(
+                    TaskSlot::LargeFiles,
+                    CoreCommand::FindLargeOld {
+                        root: path,
+                        filter: LargeOldFilter {
+                            min_size_bytes: 0,
+                            min_age_days: Some(min_age_days),
+                            top: 100,
+                        },
+                    },
+                );
+            }
         }
         GuiAction::SubmitDiskBackgroundJob => {
             let root = if s.gui.disk_root.as_os_str().is_empty() {
@@ -3391,6 +3597,42 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             s.gui.update_checking = true;
             s.gui.status_message = tr(s.gui.config.lang, "update.checking").to_string();
         }
+        GuiAction::RefreshPermissions => {
+            s.tasks
+                .spawn_command(TaskSlot::Startup, CoreCommand::GetTouchIdStatus);
+            spawn_permissions_task(
+                s,
+                PermissionsTaskOp::Inspect {
+                    probe_folders: true,
+                },
+            );
+            s.gui.status_message = match s.gui.active_lang() {
+                Language::En => "Checking system permissions...".to_string(),
+                Language::Vi => "Đang kiểm tra quyền hệ thống...".to_string(),
+            };
+        }
+        GuiAction::GrantPermission(id) => {
+            if id == PermissionId::TouchIdSudo
+                && matches!(s.gui.profile.os, OsKind::MacOs { .. })
+                && !s.gui.touchid_status.as_ref().is_some_and(|t| t.enabled)
+            {
+                dispatch_live(
+                    s,
+                    tx,
+                    GuiAction::RunTouchId {
+                        enabled: true,
+                        dry_run: false,
+                    },
+                );
+            } else {
+                spawn_permissions_task(s, PermissionsTaskOp::GrantOne(id));
+            }
+        }
+        GuiAction::GrantAllPermissions => {
+            s.tasks
+                .spawn_command(TaskSlot::Startup, CoreCommand::GetTouchIdStatus);
+            spawn_permissions_task(s, PermissionsTaskOp::GrantAll);
+        }
         GuiAction::ApplyVerifiedUpdate => {
             if s.gui.update_packaging == InstallPackaging::PackagedBundle {
                 if let Some(upd) = &s.gui.update_check {
@@ -3504,10 +3746,17 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             let log_path = s.backend.paths().broomie_log_file();
             let handle = s.app_handle.clone();
             s.rt_handle.spawn(async move {
-                let entries =
-                    tokio::task::spawn_blocking(move || read_recent_log_file(&log_path, 200))
-                        .await
-                        .unwrap_or_default();
+                let entries = tokio::task::spawn_blocking(move || {
+                    read_recent_log_file(&log_path, 200)
+                        .into_iter()
+                        .map(|mut e| {
+                            e.id = 0;
+                            e
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
                 handle.update(move |app: &mut RuneAppState, _tx: &mut Tx| {
                     app.gui.merge_diagnostic_logs(entries);
                 });
@@ -4082,7 +4331,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         _ => {}
     }
 
-    s.gui.active_slot_count = s.tasks.active_count();
+    s.sync_task_state();
     s.sync_tray_menu();
     schedule_toast_prune(&s.gui, tx);
 }
@@ -4439,6 +4688,28 @@ fn execute_confirmed_action(s: &mut RuneAppState, action: GuiConfirmAction) {
                 });
             }
         }
+        GuiConfirmAction::RunHiddenSpaceInsightCleanup {
+            insight_id,
+            label,
+            action,
+            ..
+        } => {
+            if s.gui.hidden_insight_running.is_some() {
+                let msg = tr(s.gui.active_lang(), "disk.hidden_insight_busy").to_string();
+                s.gui.status_message = msg.clone();
+                s.gui
+                    .push_toast(GuiToastLevel::Warn, "Hidden Space Insights", msg, None);
+                return;
+            }
+            s.gui.hidden_insight_running = Some(insight_id.clone());
+            s.gui.last_hidden_insight_result = None;
+            s.gui.busy = true;
+            s.gui.status_message = format!("Running cleanup for {label}...");
+            s.tasks.spawn_command(
+                TaskSlot::DiskInsightCleanup,
+                CoreCommand::RunHiddenSpaceInsightCleanup { insight_id, action },
+            );
+        }
     }
 }
 
@@ -4509,4 +4780,85 @@ fn dispatch_elevation_command(s: &mut RuneAppState, credential: ElevationCredent
     if let Some(prompt) = &mut s.gui.elevation_prompt {
         prompt.submitting = true;
     }
+}
+
+enum PermissionsTaskOp {
+    Inspect { probe_folders: bool },
+    GrantOne(PermissionId),
+    GrantAll,
+}
+
+fn spawn_permissions_task(s: &mut RuneAppState, op: PermissionsTaskOp) {
+    if s.gui.permissions_busy {
+        return;
+    }
+    s.gui.permissions_busy = true;
+    let is_grant_action = !matches!(op, PermissionsTaskOp::Inspect { .. });
+    let profile = s.gui.profile.clone();
+    let paths = s.backend.paths();
+    let has_passwordless = s.backend.has_passwordless_elevation();
+    let lang = s.gui.active_lang();
+    let prev_note = s.gui.permissions_snapshot.last_action_note.clone();
+    let prev_probed = s.gui.permissions_snapshot.folders_probed;
+    let handle = s.app_handle.clone();
+
+    s.rt_handle.spawn(async move {
+        let snapshot = tokio::task::spawn_blocking(move || match op {
+            PermissionsTaskOp::Inspect { probe_folders } => inspect_system_permissions_with(
+                &SystemPermissionProbe,
+                &profile,
+                &paths,
+                has_passwordless,
+                probe_folders || prev_probed,
+                prev_note,
+            ),
+            PermissionsTaskOp::GrantOne(id) => grant_single_permission_with(
+                &SystemPermissionProbe,
+                &profile,
+                &paths,
+                has_passwordless,
+                id,
+                lang,
+            ),
+            PermissionsTaskOp::GrantAll => grant_all_missing_permissions_with(
+                &SystemPermissionProbe,
+                &profile,
+                &paths,
+                has_passwordless,
+                lang,
+            ),
+        })
+        .await;
+
+        handle.update(move |app: &mut RuneAppState, tx: &mut Tx| {
+            app.gui.permissions_busy = false;
+            match snapshot {
+                Ok(snap) => {
+                    let note = snap.last_action_note.clone();
+                    let all_ok = snap.all_required_granted();
+                    app.gui.permissions_snapshot = snap;
+                    if is_grant_action && let Some(msg) = note {
+                        app.gui.status_message = msg.clone();
+                        app.gui.push_toast(
+                            if all_ok {
+                                GuiToastLevel::Success
+                            } else {
+                                GuiToastLevel::Info
+                            },
+                            match lang {
+                                Language::En => "Permissions",
+                                Language::Vi => "Quyền truy cập",
+                            },
+                            msg,
+                            None,
+                        );
+                    }
+                }
+                Err(err) => {
+                    app.gui.status_message = format!("Permission probe failed: {err}");
+                }
+            }
+            schedule_toast_prune(&app.gui, tx);
+        });
+    });
 }

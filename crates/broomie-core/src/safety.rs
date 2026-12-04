@@ -270,15 +270,40 @@ impl SafetyGuard {
             });
         }
 
-        let meta = std::fs::symlink_metadata(target).map_err(|source| SafetyError::Io {
-            path: target.to_path_buf(),
-            source,
-        })?;
+        let clean_target = normalize_leaf_target(target);
+        let meta = match std::fs::symlink_metadata(&clean_target) {
+            Ok(meta) => meta,
+            Err(source) => {
+                if is_not_found_io_err(&source)
+                    && let Some(root) = allowed_root
+                {
+                    let norm_root = canonicalize_or_lexical(root);
+                    let resolved = canonicalize_or_lexical(&clean_target);
+                    if self.is_protected_path(&resolved) {
+                        return Err(SafetyError::ProtectedPath {
+                            path: resolved,
+                            reason: "path resolves into a protected path".to_string(),
+                        });
+                    }
+                    if !resolved.starts_with(&norm_root) {
+                        return Err(SafetyError::SymlinkEscape {
+                            path: target.to_path_buf(),
+                            target: resolved,
+                            allowed_root: norm_root,
+                        });
+                    }
+                }
+                return Err(SafetyError::Io {
+                    path: target.to_path_buf(),
+                    source,
+                });
+            }
+        };
 
         let norm_root = allowed_root.map(canonicalize_or_lexical);
 
         if meta.file_type().is_symlink() {
-            let resolved = resolve_symlink_target(target)?;
+            let resolved = resolve_symlink_target(&clean_target)?;
             if self.is_protected_path(&resolved) {
                 return Err(SafetyError::ProtectedPath {
                     path: resolved,
@@ -298,7 +323,7 @@ impl SafetyGuard {
         }
 
         if let Some(ref root) = norm_root {
-            let resolved = canonicalize_or_lexical(target);
+            let resolved = canonicalize_or_lexical(&clean_target);
             if self.is_protected_path(&resolved) {
                 return Err(SafetyError::ProtectedPath {
                     path: resolved,
@@ -718,6 +743,19 @@ impl SafetyGuard {
                 if needs_path_validation
                     && let Err(err) = self.validate_path(&item.path, item.allowed_root.as_deref())
                 {
+                    if is_not_found_safety_error(&err) {
+                        batch.push_audit(
+                            item,
+                            mode,
+                            "Skipped",
+                            Some(VANISHED_SKIP_REASON.to_string()),
+                        );
+                        batch.push_skipped(item, VANISHED_SKIP_REASON.to_string());
+                        if let Some(cb) = progress_cb {
+                            cb(idx + 1, total, batch.freed_bytes);
+                        }
+                        continue;
+                    }
                     let err_msg = err.to_string();
                     batch.push_audit_with_mode_label(
                         item,
@@ -905,6 +943,16 @@ impl SafetyGuard {
         if needs_path_validation
             && let Err(err) = self.validate_path(&item.path, item.allowed_root.as_deref())
         {
+            if is_not_found_safety_error(&err) {
+                batch.push_audit(
+                    item,
+                    mode,
+                    "Skipped",
+                    Some(VANISHED_SKIP_REASON.to_string()),
+                );
+                batch.push_skipped(item, VANISHED_SKIP_REASON.to_string());
+                return Ok(());
+            }
             let err_msg = err.to_string();
             batch.push_audit(item, mode, "Failed", Some(err_msg.clone()));
             if matches!(
@@ -960,21 +1008,34 @@ impl SafetyGuard {
         }
 
         let exec_result: Result<(String, u64), BroomieError> = match &item.method {
-            CleanMethod::FileDelete => match mode {
-                DeletionMode::Trash => self
-                    .safe_trash_target(&item.path, item.allowed_root.as_deref())
-                    .map(|()| ("Trashed".to_string(), item.size_bytes))
-                    .map_err(safety_to_broomie),
-                DeletionMode::Permanent => self
-                    .safe_remove_target(&item.path, item.allowed_root.as_deref(), false)
-                    .map(|()| ("Deleted".to_string(), item.size_bytes))
-                    .map_err(safety_to_broomie),
-                DeletionMode::Shred => self
-                    .safe_remove_target(&item.path, item.allowed_root.as_deref(), true)
-                    .map(|()| ("Deleted".to_string(), item.size_bytes))
-                    .map_err(safety_to_broomie),
-                DeletionMode::DryRun => unreachable!("handled above"),
-            },
+            CleanMethod::FileDelete => {
+                let file_res = match mode {
+                    DeletionMode::Trash => self
+                        .safe_trash_target(&item.path, item.allowed_root.as_deref())
+                        .map(|()| ("Trashed".to_string(), item.size_bytes)),
+                    DeletionMode::Permanent => self
+                        .safe_remove_target(&item.path, item.allowed_root.as_deref(), false)
+                        .map(|()| ("Deleted".to_string(), item.size_bytes)),
+                    DeletionMode::Shred => self
+                        .safe_remove_target(&item.path, item.allowed_root.as_deref(), true)
+                        .map(|()| ("Deleted".to_string(), item.size_bytes)),
+                    DeletionMode::DryRun => unreachable!("handled above"),
+                };
+                match file_res {
+                    Ok(ok) => Ok(ok),
+                    Err(err) if is_not_found_safety_error(&err) => {
+                        batch.push_audit(
+                            item,
+                            mode,
+                            "Skipped",
+                            Some(VANISHED_SKIP_REASON.to_string()),
+                        );
+                        batch.push_skipped(item, VANISHED_SKIP_REASON.to_string());
+                        return Ok(());
+                    }
+                    Err(err) => Err(safety_to_broomie(err)),
+                }
+            }
             CleanMethod::CliCommand { program, args } => {
                 execute_cli_command(program, args, &item.path, cancel)
                     .map(|()| ("Deleted".to_string(), item.size_bytes))
@@ -1095,52 +1156,216 @@ impl SafetyGuard {
         allowed_root: Option<&Path>,
     ) -> Result<(), SafetyError> {
         self.validate_path(target, allowed_root)?;
-        let meta = std::fs::symlink_metadata(target).map_err(|source| SafetyError::Io {
+        let clean_target = normalize_leaf_target(target);
+        let meta = std::fs::symlink_metadata(&clean_target).map_err(|source| SafetyError::Io {
             path: target.to_path_buf(),
             source,
         })?;
         if meta.file_type().is_dir() {
-            let effective_root = allowed_root.unwrap_or(target);
-            self.validate_dir_descendants_safe(target, effective_root)?;
+            self.validate_dir_descendants_safe(&clean_target)?;
         }
-        trash::delete(target).map_err(|e| SafetyError::TrashFailed {
-            path: target.to_path_buf(),
-            reason: e.to_string(),
+        trash::delete(target).map_err(|e| {
+            if let Err(io_err) = std::fs::symlink_metadata(&clean_target)
+                && is_not_found_io_err(&io_err)
+            {
+                return SafetyError::Io {
+                    path: target.to_path_buf(),
+                    source: io_err,
+                };
+            }
+            SafetyError::TrashFailed {
+                path: target.to_path_buf(),
+                reason: e.to_string(),
+            }
         })
     }
 
-    fn validate_dir_descendants_safe(
-        &self,
-        dir: &Path,
-        effective_root: &Path,
-    ) -> Result<(), SafetyError> {
-        let entries = std::fs::read_dir(dir).map_err(|source| SafetyError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        for entry_res in entries {
-            let entry = entry_res.map_err(|source| SafetyError::Io {
+    fn validate_dir_descendants_safe(&self, dir: &Path) -> Result<(), SafetyError> {
+        #[cfg(unix)]
+        {
+            use nix::dir::Dir;
+            use nix::fcntl::OFlag;
+            use nix::sys::stat::Mode;
+
+            let opened = Dir::open(
+                dir,
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| SafetyError::Io {
+                path: dir.to_path_buf(),
+                source: std::io::Error::from(err),
+            })?;
+            let dir_display = canonicalize_with_existing_prefix(dir);
+            self.validate_dir_descendants_safe_unix(opened, &dir_display)
+        }
+        #[cfg(not(unix))]
+        {
+            let dir_meta = std::fs::symlink_metadata(dir).map_err(|source| SafetyError::Io {
                 path: dir.to_path_buf(),
                 source,
             })?;
-            let child = entry.path();
+            if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+                return Err(SafetyError::InvalidPath {
+                    path: dir.to_path_buf(),
+                    reason: "trash target descendant changed to non-directory during validation"
+                        .to_string(),
+                });
+            }
+            let entries = std::fs::read_dir(dir).map_err(|source| SafetyError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+            for entry_res in entries {
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(source) if is_not_found_io_err(&source) => continue,
+                    Err(source) => {
+                        return Err(SafetyError::Io {
+                            path: dir.to_path_buf(),
+                            source,
+                        });
+                    }
+                };
+                let child = entry.path();
+                if self.is_protected_path(&child) {
+                    return Err(SafetyError::ProtectedPath {
+                        path: child,
+                        reason: "protected entry encountered inside trash target".to_string(),
+                    });
+                }
+                let meta = match std::fs::symlink_metadata(&child) {
+                    Ok(m) => m,
+                    Err(source) if is_not_found_io_err(&source) => continue,
+                    Err(source) => {
+                        return Err(SafetyError::Io {
+                            path: child,
+                            source,
+                        });
+                    }
+                };
+                if meta.file_type().is_symlink() {
+                    if let Err(err) = self.validate_nested_symlink(&child)
+                        && !is_not_found_safety_error(&err)
+                    {
+                        return Err(err);
+                    }
+                } else if meta.file_type().is_dir()
+                    && let Err(err) = self.validate_dir_descendants_safe(&child)
+                    && !is_not_found_safety_error(&err)
+                {
+                    return Err(err);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    fn validate_dir_descendants_safe_unix(
+        &self,
+        mut dir: nix::dir::Dir,
+        dir_path: &Path,
+    ) -> Result<(), SafetyError> {
+        use std::ffi::OsStr;
+        use std::os::fd::AsFd;
+        use std::os::unix::ffi::OsStrExt;
+
+        use nix::dir::Dir;
+        use nix::errno::Errno;
+        use nix::fcntl::{AtFlags, OFlag, readlinkat};
+        use nix::sys::stat::{Mode, SFlag, fstatat};
+
+        for name in collect_dir_entry_names(&mut dir, dir_path)? {
+            let child_name = OsStr::from_bytes(name.to_bytes());
+            let child = dir_path.join(child_name);
             if self.is_protected_path(&child) {
                 return Err(SafetyError::ProtectedPath {
                     path: child,
                     reason: "protected entry encountered inside trash target".to_string(),
                 });
             }
-            let meta = std::fs::symlink_metadata(&child).map_err(|source| SafetyError::Io {
-                path: child.clone(),
-                source,
-            })?;
-            if meta.file_type().is_symlink() {
-                self.validate_path(&child, Some(effective_root))?;
-            } else if meta.file_type().is_dir() {
-                self.validate_dir_descendants_safe(&child, effective_root)?;
+
+            let st = match fstatat(dir.as_fd(), name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(Errno::ENOENT) => continue,
+                Err(err) => {
+                    return Err(SafetyError::Io {
+                        path: child,
+                        source: std::io::Error::from(err),
+                    });
+                }
+            };
+            let kind = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+
+            if kind == SFlag::S_IFLNK {
+                let raw_target = match readlinkat(dir.as_fd(), name.as_c_str()) {
+                    Ok(t) => t,
+                    Err(Errno::ENOENT) => continue,
+                    Err(err) => {
+                        return Err(SafetyError::Io {
+                            path: child,
+                            source: std::io::Error::from(err),
+                        });
+                    }
+                };
+                self.validate_nested_symlink_with_raw(&child, Some(PathBuf::from(raw_target)))?;
+            } else if kind == SFlag::S_IFDIR {
+                let sub_dir = match Dir::openat(
+                    dir.as_fd(),
+                    name.as_c_str(),
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(d) => d,
+                    Err(Errno::ENOENT) => continue,
+                    Err(err) => {
+                        return Err(SafetyError::Io {
+                            path: child,
+                            source: std::io::Error::from(err),
+                        });
+                    }
+                };
+                self.validate_dir_descendants_safe_unix(sub_dir, &child)?;
             }
         }
         Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn validate_nested_symlink(&self, symlink_path: &Path) -> Result<(), SafetyError> {
+        self.validate_nested_symlink_with_raw(symlink_path, None)
+    }
+
+    /// Validates a nested symlink encountered inside a directory being cleaned.
+    ///
+    /// Nested symlinks are never followed during Trash or recursive unlink/shred operations, so
+    /// symlinks pointing outside `allowed_root` (such as macOS Sparkle DMG symlinks to
+    /// `/Applications`) are safe to remove as long as neither the link nor its resolved target
+    /// chain touches a protected path.
+    fn validate_nested_symlink_with_raw(
+        &self,
+        symlink_path: &Path,
+        first_raw_target: Option<PathBuf>,
+    ) -> Result<(), SafetyError> {
+        if self.is_protected_path(symlink_path) {
+            return Err(SafetyError::ProtectedPath {
+                path: symlink_path.to_path_buf(),
+                reason: "protected entry encountered during cleanup".to_string(),
+            });
+        }
+        match resolve_symlink_chain(symlink_path, first_raw_target, Some(self))? {
+            SymlinkChainOutcome::Resolved(resolved) => {
+                if self.is_protected_path(&resolved) {
+                    return Err(SafetyError::ProtectedPath {
+                        path: resolved,
+                        reason: "symlink resolves into a protected path".to_string(),
+                    });
+                }
+                Ok(())
+            }
+            SymlinkChainOutcome::Cycle => Ok(()),
+        }
     }
 
     fn safe_remove_target(
@@ -1263,7 +1488,6 @@ impl SafetyGuard {
         }
 
         if kind == SFlag::S_IFDIR {
-            let effective_root = allowed_root.unwrap_or(target);
             let sub_dir = Dir::openat(
                 parent_dir.as_fd(),
                 file_name,
@@ -1274,7 +1498,7 @@ impl SafetyGuard {
                 path: target.to_path_buf(),
                 source: std::io::Error::from(err),
             })?;
-            self.safe_remove_dir_recursive_unix(sub_dir, target, effective_root, shred)?;
+            self.safe_remove_dir_recursive_unix(sub_dir, &resolved_leaf, shred)?;
             return unlinkat(parent_dir.as_fd(), file_name, UnlinkatFlags::RemoveDir).map_err(
                 |err| SafetyError::Io {
                     path: target.to_path_buf(),
@@ -1310,7 +1534,6 @@ impl SafetyGuard {
         &self,
         mut dir: nix::dir::Dir,
         dir_path: &Path,
-        effective_root: &Path,
         shred: bool,
     ) -> Result<(), SafetyError> {
         use std::ffi::OsStr;
@@ -1318,24 +1541,12 @@ impl SafetyGuard {
         use std::os::unix::ffi::OsStrExt;
 
         use nix::dir::Dir;
-        use nix::fcntl::{AtFlags, OFlag, openat};
+        use nix::errno::Errno;
+        use nix::fcntl::{AtFlags, OFlag, openat, readlinkat};
         use nix::sys::stat::{Mode, SFlag, fstatat};
         use nix::unistd::{UnlinkatFlags, unlinkat};
 
-        let mut names = Vec::new();
-        for entry_res in dir.iter() {
-            let entry = entry_res.map_err(|err| SafetyError::Io {
-                path: dir_path.to_path_buf(),
-                source: std::io::Error::from(err),
-            })?;
-            let bytes = entry.file_name().to_bytes();
-            if bytes == b"." || bytes == b".." {
-                continue;
-            }
-            names.push(entry.file_name().to_owned());
-        }
-
-        for name in names {
+        for name in collect_dir_entry_names(&mut dir, dir_path)? {
             let child_name = OsStr::from_bytes(name.to_bytes());
             let child = dir_path.join(child_name);
             if self.is_protected_path(&child) {
@@ -1345,62 +1556,95 @@ impl SafetyGuard {
                 });
             }
 
-            let st = fstatat(dir.as_fd(), name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW).map_err(
-                |err| SafetyError::Io {
-                    path: child.clone(),
-                    source: std::io::Error::from(err),
-                },
-            )?;
+            let st = match fstatat(dir.as_fd(), name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(Errno::ENOENT) => continue,
+                Err(err) => {
+                    return Err(SafetyError::Io {
+                        path: child,
+                        source: std::io::Error::from(err),
+                    });
+                }
+            };
             let kind = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
 
             if kind == SFlag::S_IFLNK {
-                // Verify symlink target does not escape effective_root or touch a protected path,
-                // then unlink the symlink itself without following it.
-                self.validate_path(&child, Some(effective_root))?;
-                unlinkat(dir.as_fd(), name.as_c_str(), UnlinkatFlags::NoRemoveDir).map_err(
-                    |err| SafetyError::Io {
-                        path: child,
-                        source: std::io::Error::from(err),
-                    },
-                )?;
+                // Verify the nested symlink does not resolve into a protected path, then unlink
+                // the symlink itself via the open directory FD without following it.
+                let raw_target = match readlinkat(dir.as_fd(), name.as_c_str()) {
+                    Ok(t) => t,
+                    Err(Errno::ENOENT) => continue,
+                    Err(err) => {
+                        return Err(SafetyError::Io {
+                            path: child,
+                            source: std::io::Error::from(err),
+                        });
+                    }
+                };
+                self.validate_nested_symlink_with_raw(&child, Some(PathBuf::from(raw_target)))?;
+                match unlinkat(dir.as_fd(), name.as_c_str(), UnlinkatFlags::NoRemoveDir) {
+                    Ok(()) | Err(Errno::ENOENT) => {}
+                    Err(err) => {
+                        return Err(SafetyError::Io {
+                            path: child,
+                            source: std::io::Error::from(err),
+                        });
+                    }
+                }
             } else if kind == SFlag::S_IFDIR {
-                let sub_dir = Dir::openat(
+                let sub_dir = match Dir::openat(
                     dir.as_fd(),
                     name.as_c_str(),
                     OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
                     Mode::empty(),
-                )
-                .map_err(|err| SafetyError::Io {
-                    path: child.clone(),
-                    source: std::io::Error::from(err),
-                })?;
-                self.safe_remove_dir_recursive_unix(sub_dir, &child, effective_root, shred)?;
-                unlinkat(dir.as_fd(), name.as_c_str(), UnlinkatFlags::RemoveDir).map_err(
-                    |err| SafetyError::Io {
-                        path: child,
-                        source: std::io::Error::from(err),
-                    },
-                )?;
+                ) {
+                    Ok(d) => d,
+                    Err(Errno::ENOENT) => continue,
+                    Err(err) => {
+                        return Err(SafetyError::Io {
+                            path: child,
+                            source: std::io::Error::from(err),
+                        });
+                    }
+                };
+                self.safe_remove_dir_recursive_unix(sub_dir, &child, shred)?;
+                match unlinkat(dir.as_fd(), name.as_c_str(), UnlinkatFlags::RemoveDir) {
+                    Ok(()) | Err(Errno::ENOENT) => {}
+                    Err(err) => {
+                        return Err(SafetyError::Io {
+                            path: child,
+                            source: std::io::Error::from(err),
+                        });
+                    }
+                }
             } else {
                 if shred && kind == SFlag::S_IFREG {
-                    let fd = openat(
+                    let fd = match openat(
                         dir.as_fd(),
                         name.as_c_str(),
                         OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
                         Mode::empty(),
-                    )
-                    .map_err(|err| SafetyError::Io {
-                        path: child.clone(),
-                        source: std::io::Error::from(err),
-                    })?;
+                    ) {
+                        Ok(fd) => fd,
+                        Err(Errno::ENOENT) => continue,
+                        Err(err) => {
+                            return Err(SafetyError::Io {
+                                path: child,
+                                source: std::io::Error::from(err),
+                            });
+                        }
+                    };
                     shred_open_file(std::fs::File::from(fd), &child)?;
                 }
-                unlinkat(dir.as_fd(), name.as_c_str(), UnlinkatFlags::NoRemoveDir).map_err(
-                    |err| SafetyError::Io {
-                        path: child,
-                        source: std::io::Error::from(err),
-                    },
-                )?;
+                match unlinkat(dir.as_fd(), name.as_c_str(), UnlinkatFlags::NoRemoveDir) {
+                    Ok(()) | Err(Errno::ENOENT) => {}
+                    Err(err) => {
+                        return Err(SafetyError::Io {
+                            path: child,
+                            source: std::io::Error::from(err),
+                        });
+                    }
+                }
             }
         }
 
@@ -1411,31 +1655,31 @@ impl SafetyGuard {
     fn safe_remove_target_fallback(
         &self,
         target: &Path,
-        allowed_root: Option<&Path>,
+        _allowed_root: Option<&Path>,
         shred: bool,
     ) -> Result<(), SafetyError> {
-        let meta = std::fs::symlink_metadata(target).map_err(|source| SafetyError::Io {
+        let clean_target = normalize_leaf_target(target);
+        let meta = std::fs::symlink_metadata(&clean_target).map_err(|source| SafetyError::Io {
             path: target.to_path_buf(),
             source,
         })?;
 
         if meta.file_type().is_symlink() {
-            return remove_symlink(target).map_err(|source| SafetyError::Io {
+            return remove_symlink(&clean_target).map_err(|source| SafetyError::Io {
                 path: target.to_path_buf(),
                 source,
             });
         }
 
         if meta.file_type().is_dir() {
-            let effective_root = allowed_root.unwrap_or(target);
-            self.safe_remove_dir_recursive_fallback(target, effective_root, shred)?;
+            self.safe_remove_dir_recursive_fallback(&clean_target, shred)?;
             return Ok(());
         }
 
         if shred && meta.file_type().is_file() {
-            shred_regular_file(target)?;
+            shred_regular_file(&clean_target)?;
         }
-        std::fs::remove_file(target).map_err(|source| SafetyError::Io {
+        std::fs::remove_file(&clean_target).map_err(|source| SafetyError::Io {
             path: target.to_path_buf(),
             source,
         })
@@ -1445,19 +1689,36 @@ impl SafetyGuard {
     fn safe_remove_dir_recursive_fallback(
         &self,
         dir: &Path,
-        effective_root: &Path,
         shred: bool,
     ) -> Result<(), SafetyError> {
+        let dir_meta = std::fs::symlink_metadata(dir).map_err(|source| SafetyError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            return Err(SafetyError::InvalidPath {
+                path: dir.to_path_buf(),
+                reason: "directory target changed to non-directory during recursive removal"
+                    .to_string(),
+            });
+        }
+
         let entries = std::fs::read_dir(dir).map_err(|source| SafetyError::Io {
             path: dir.to_path_buf(),
             source,
         })?;
 
         for entry_res in entries {
-            let entry = entry_res.map_err(|source| SafetyError::Io {
-                path: dir.to_path_buf(),
-                source,
-            })?;
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(source) if is_not_found_io_err(&source) => continue,
+                Err(source) => {
+                    return Err(SafetyError::Io {
+                        path: dir.to_path_buf(),
+                        source,
+                    });
+                }
+            };
             let child = entry.path();
             if self.is_protected_path(&child) {
                 return Err(SafetyError::ProtectedPath {
@@ -1466,34 +1727,67 @@ impl SafetyGuard {
                 });
             }
 
-            let meta = std::fs::symlink_metadata(&child).map_err(|source| SafetyError::Io {
-                path: child.clone(),
-                source,
-            })?;
+            let meta = match std::fs::symlink_metadata(&child) {
+                Ok(m) => m,
+                Err(source) if is_not_found_io_err(&source) => continue,
+                Err(source) => {
+                    return Err(SafetyError::Io {
+                        path: child,
+                        source,
+                    });
+                }
+            };
 
             if meta.file_type().is_symlink() {
-                self.validate_path(&child, Some(effective_root))?;
-                remove_symlink(&child).map_err(|source| SafetyError::Io {
-                    path: child,
-                    source,
-                })?;
+                if let Err(err) = self.validate_nested_symlink(&child) {
+                    if is_not_found_safety_error(&err) {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if let Err(source) = remove_symlink(&child)
+                    && !is_not_found_io_err(&source)
+                {
+                    return Err(SafetyError::Io {
+                        path: child,
+                        source,
+                    });
+                }
             } else if meta.file_type().is_dir() {
-                self.safe_remove_dir_recursive_fallback(&child, effective_root, shred)?;
+                if let Err(err) = self.safe_remove_dir_recursive_fallback(&child, shred)
+                    && !is_not_found_safety_error(&err)
+                {
+                    return Err(err);
+                }
             } else {
                 if shred && meta.file_type().is_file() {
-                    shred_regular_file(&child)?;
+                    if let Err(err) = shred_regular_file(&child) {
+                        if is_not_found_safety_error(&err) {
+                            continue;
+                        }
+                        return Err(err);
+                    }
                 }
-                std::fs::remove_file(&child).map_err(|source| SafetyError::Io {
-                    path: child,
-                    source,
-                })?;
+                if let Err(source) = std::fs::remove_file(&child)
+                    && !is_not_found_io_err(&source)
+                {
+                    return Err(SafetyError::Io {
+                        path: child,
+                        source,
+                    });
+                }
             }
         }
 
-        std::fs::remove_dir(dir).map_err(|source| SafetyError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })
+        if let Err(source) = std::fs::remove_dir(dir)
+            && !is_not_found_io_err(&source)
+        {
+            return Err(SafetyError::Io {
+                path: dir.to_path_buf(),
+                source,
+            });
+        }
+        Ok(())
     }
 
     fn validate_elevated_plan(
@@ -1795,6 +2089,16 @@ fn remove_symlink(path: &Path) -> std::io::Result<()> {
             Err(err) => Err(err),
         }
     }
+}
+
+const VANISHED_SKIP_REASON: &str = "Target already removed (no longer exists)";
+
+fn is_not_found_io_err(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound
+}
+
+fn is_not_found_safety_error(err: &SafetyError) -> bool {
+    matches!(err, SafetyError::Io { source, .. } if is_not_found_io_err(source))
 }
 
 fn safety_to_broomie(err: SafetyError) -> BroomieError {
@@ -2120,47 +2424,118 @@ fn is_protected_component_name(name: &str, strip_win_trailing: bool) -> bool {
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env.")))
 }
 
+#[cfg(unix)]
+fn collect_dir_entry_names(
+    dir: &mut nix::dir::Dir,
+    dir_path: &Path,
+) -> Result<Vec<std::ffi::CString>, SafetyError> {
+    let mut names = Vec::new();
+    for entry_res in dir.iter() {
+        let entry = entry_res.map_err(|err| SafetyError::Io {
+            path: dir_path.to_path_buf(),
+            source: std::io::Error::from(err),
+        })?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(entry.file_name().to_owned());
+    }
+    Ok(names)
+}
+
+/// Strips redundant trailing path separators and trailing `/.` without collapsing `..` or
+/// stripping trailing whitespace in entry names (e.g. macOS Sparkle DMG `" "` symlinks).
+fn normalize_leaf_target(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+enum SymlinkChainOutcome {
+    Resolved(PathBuf),
+    Cycle,
+}
+
 fn resolve_symlink_target(symlink_path: &Path) -> Result<PathBuf, SafetyError> {
     if let Ok(canon) = std::fs::canonicalize(symlink_path) {
         return Ok(canon);
     }
+    match resolve_symlink_chain(symlink_path, None, None)? {
+        SymlinkChainOutcome::Resolved(path) => Ok(path),
+        SymlinkChainOutcome::Cycle => Err(SafetyError::InvalidPath {
+            path: symlink_path.to_path_buf(),
+            reason: "symlink loop detected while resolving target".to_string(),
+        }),
+    }
+}
+
+fn resolve_symlink_chain(
+    symlink_path: &Path,
+    first_raw_target: Option<PathBuf>,
+    guard: Option<&SafetyGuard>,
+) -> Result<SymlinkChainOutcome, SafetyError> {
     const MAX_SYMLINK_HOPS: usize = 40;
     let mut visited = std::collections::HashSet::new();
     let mut current = symlink_path.to_path_buf();
+    let mut pending_raw_target = first_raw_target;
 
     for _ in 0..MAX_SYMLINK_HOPS {
-        if let Ok(canon) = std::fs::canonicalize(&current) {
-            return Ok(canon);
-        }
-        let visit_key = canonicalize_with_existing_prefix(&current);
-        if !visited.insert(visit_key) {
-            return Err(SafetyError::InvalidPath {
-                path: symlink_path.to_path_buf(),
-                reason: "symlink loop detected while resolving target".to_string(),
+        if let Some(g) = guard
+            && g.is_protected_path(&current)
+        {
+            return Err(SafetyError::ProtectedPath {
+                path: current,
+                reason: "symlink resolves into a protected path".to_string(),
             });
         }
-        match std::fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let raw_target =
+        if pending_raw_target.is_none()
+            && let Ok(canon) = std::fs::canonicalize(&current)
+        {
+            return Ok(SymlinkChainOutcome::Resolved(canon));
+        }
+        let visit_key = canonicalize_with_existing_prefix(&current);
+        if let Some(g) = guard
+            && g.is_protected_path(&visit_key)
+        {
+            return Err(SafetyError::ProtectedPath {
+                path: visit_key,
+                reason: "symlink resolves into a protected path".to_string(),
+            });
+        }
+        if !visited.insert(visit_key) {
+            return Ok(SymlinkChainOutcome::Cycle);
+        }
+
+        let raw_target = if let Some(raw) = pending_raw_target.take() {
+            raw
+        } else {
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) if meta.file_type().is_symlink() => {
                     std::fs::read_link(&current).map_err(|source| SafetyError::Io {
                         path: current.clone(),
                         source,
-                    })?;
-                let combined = if raw_target.is_absolute() {
-                    raw_target
-                } else {
-                    let parent = current
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or_else(|| Path::new("."));
-                    canonicalize_with_existing_prefix(parent).join(raw_target)
-                };
-                current = canonicalize_with_existing_prefix(&combined);
+                    })?
+                }
+                Ok(_) | Err(_) => {
+                    return Ok(SymlinkChainOutcome::Resolved(
+                        canonicalize_with_existing_prefix(&current),
+                    ));
+                }
             }
-            Ok(_) | Err(_) => {
-                return Ok(canonicalize_with_existing_prefix(&current));
-            }
-        }
+        };
+
+        let combined = if raw_target.is_absolute() {
+            raw_target
+        } else {
+            let parent = current
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            canonicalize_with_existing_prefix(parent).join(raw_target)
+        };
+        current = canonicalize_with_existing_prefix(&combined);
     }
 
     Err(SafetyError::InvalidPath {
@@ -2174,30 +2549,79 @@ fn canonicalize_or_lexical(path: &Path) -> PathBuf {
 }
 
 fn canonicalize_with_existing_prefix(path: &Path) -> PathBuf {
-    let lex = lexical_normalize(path);
-    if let Ok(canon) = std::fs::canonicalize(&lex) {
+    if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
 
-    let mut existing = lex.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while let Some(parent) = existing.parent() {
-        if let Some(name) = existing.file_name() {
-            tail.push(name.to_os_string());
+    if !path.components().any(|c| matches!(c, Component::ParentDir)) {
+        let lex = lexical_normalize(path);
+        if let Ok(canon) = std::fs::canonicalize(&lex) {
+            return canon;
         }
-        if parent.as_os_str().is_empty() {
-            break;
-        }
-        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            let mut out = canon_parent;
-            for part in tail.into_iter().rev() {
-                out.push(part);
+        let mut existing = lex.as_path();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while let Some(parent) = existing.parent() {
+            if let Some(name) = existing.file_name() {
+                tail.push(name.to_os_string());
             }
-            return lexical_normalize(&out);
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                let mut out = canon_parent;
+                for part in tail.into_iter().rev() {
+                    out.push(part);
+                }
+                return lexical_normalize(&out);
+            }
+            existing = parent;
         }
-        existing = parent;
+        return lex;
     }
-    lex
+
+    // Resolve existing prefix components left-to-right before collapsing `..` so `symlink/..`
+    // cannot be bypassed via premature lexical normalization.
+    let mut out = PathBuf::new();
+    let mut hit_missing = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !hit_missing {
+                    let parent_candidate = if out.as_os_str().is_empty() {
+                        PathBuf::from("..")
+                    } else {
+                        out.join("..")
+                    };
+                    if let Ok(canon) = std::fs::canonicalize(&parent_candidate) {
+                        out = canon;
+                        continue;
+                    }
+                    hit_missing = true;
+                }
+                if !out.pop() && !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => {
+                out.push(seg);
+                if !hit_missing {
+                    if let Ok(canon) = std::fs::canonicalize(&out) {
+                        out = canon;
+                    } else {
+                        hit_missing = true;
+                    }
+                }
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -2757,6 +3181,47 @@ mod tests {
         assert_eq!(
             out.len(),
             usize::try_from(MAX_CLI_OUTPUT_BYTES).unwrap_or(0)
+        );
+    }
+
+    #[test]
+    fn normalize_leaf_target_preserves_whitespace_names_and_strips_trailing_dot_or_slash() {
+        assert_eq!(
+            normalize_leaf_target(Path::new("/tmp/Brave Browser 200.62/ ")),
+            PathBuf::from("/tmp/Brave Browser 200.62/ ")
+        );
+        assert_eq!(
+            normalize_leaf_target(Path::new("/tmp/gocache/")),
+            PathBuf::from("/tmp/gocache")
+        );
+        assert_eq!(
+            normalize_leaf_target(Path::new("/tmp/symlink_dir/.")),
+            PathBuf::from("/tmp/symlink_dir")
+        );
+        assert_eq!(
+            normalize_leaf_target(Path::new("/tmp/link/../outside")),
+            PathBuf::from("/tmp/link/../outside")
+        );
+        assert_eq!(normalize_leaf_target(Path::new("/")), PathBuf::from("/"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_with_existing_prefix_resolves_symlink_before_parent_traversal() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        let real_parent = root.join("real_parent");
+        let real_sub = real_parent.join("sub");
+        let alias_dir = root.join("alias_dir");
+        std::fs::create_dir_all(&real_sub).expect("mkdir");
+        std::os::unix::fs::symlink(&real_sub, &alias_dir).expect("symlink");
+
+        let resolved = canonicalize_with_existing_prefix(&alias_dir.join("../missing_leaf"));
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&real_parent)
+                .expect("canon")
+                .join("missing_leaf")
         );
     }
 }

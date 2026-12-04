@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use broomie_platform::StandardPaths;
@@ -267,6 +267,203 @@ fn build_vm_disk_label(kind: VmDiskKind, path: &Path) -> String {
     }
 }
 
+/// Discovered Colima profile or Lima VM instance on the host filesystem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmGuestInstance {
+    pub runtime: VmDiskRuntime,
+    pub name: String,
+    pub disk_path: Option<PathBuf>,
+    pub apparent_bytes: Option<u64>,
+    pub physical_bytes: Option<u64>,
+}
+
+/// Returns `true` when `name` is a safe Colima profile or Lima VM instance identifier
+/// (non-empty ASCII alphanumeric / `-` / `_` / `.`, with no leading `-`/`.`/`_`, no `..`,
+/// no path separators, and no shell metacharacters).
+pub fn is_valid_vm_instance_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false;
+    }
+    if name.starts_with('-')
+        || name.starts_with('.')
+        || name.starts_with('_')
+        || name.contains("..")
+    {
+        return false;
+    }
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn colima_profile_name_from_lima_dir(dir_name: &str) -> Option<&str> {
+    if dir_name == "colima" {
+        return Some("default");
+    }
+    let candidate = dir_name.strip_prefix("colima-").unwrap_or(dir_name);
+    if is_valid_vm_instance_name(candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn colima_profile_name_from_disk_path(path: &Path) -> String {
+    let parent = path.parent();
+    let dir_name = parent.and_then(|p| p.file_name()).and_then(|n| n.to_str());
+    let is_under_lima = parent
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        == Some("_lima");
+    match (dir_name, is_under_lima) {
+        (Some(raw), true) => colima_profile_name_from_lima_dir(raw)
+            .unwrap_or("default")
+            .to_string(),
+        (Some(raw), false) if is_valid_vm_instance_name(raw) => raw.to_string(),
+        _ => "default".to_string(),
+    }
+}
+
+fn is_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
+fn find_vm_instance_disk(instance_dir: &Path) -> Option<(PathBuf, u64, u64)> {
+    for rel in ["diffdisk", "disk/disk", "disk"] {
+        let candidate = instance_dir.join(rel);
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let apparent = meta.len();
+        let physical = physical_file_bytes(&candidate, &meta);
+        return Some((candidate, apparent, physical));
+    }
+    None
+}
+
+fn scan_vm_instance_dir(
+    root: &Path,
+    runtime: VmDiskRuntime,
+    config_file: &str,
+) -> BTreeMap<String, VmGuestInstance> {
+    let mut by_name: BTreeMap<String, VmGuestInstance> = BTreeMap::new();
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return by_name;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return by_name;
+    }
+
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return by_name;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !is_valid_vm_instance_name(&name) {
+            continue;
+        }
+        let disk = find_vm_instance_disk(&path);
+        let has_config = is_non_symlink_file(&path.join(config_file));
+        if !has_config && disk.is_none() {
+            continue;
+        }
+        let (disk_path, apparent_bytes, physical_bytes) = match disk {
+            Some((p, a, ph)) => (Some(p), Some(a), Some(ph)),
+            None => (None, None, None),
+        };
+        by_name.insert(
+            name.clone(),
+            VmGuestInstance {
+                runtime,
+                name,
+                disk_path,
+                apparent_bytes,
+                physical_bytes,
+            },
+        );
+    }
+
+    by_name
+}
+
+/// Discovers Colima profiles under `~/.colima/` and `~/.colima/_lima/` without executing
+/// external commands or following symlinks, validating every profile name.
+pub fn discover_colima_instances(paths: &StandardPaths) -> Vec<VmGuestInstance> {
+    let colima_root = paths.home.join(".colima");
+    let mut by_name = scan_vm_instance_dir(&colima_root, VmDiskRuntime::Colima, "colima.yaml");
+
+    let lima_root = colima_root.join("_lima");
+    if let Ok(lima_meta) = std::fs::symlink_metadata(&lima_root)
+        && !lima_meta.file_type().is_symlink()
+        && lima_meta.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&lima_root)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(raw_dir) = file_name.to_str() else {
+                continue;
+            };
+            if raw_dir.starts_with('_') || raw_dir.starts_with('.') {
+                continue;
+            }
+            let Some(profile) = colima_profile_name_from_lima_dir(raw_dir) else {
+                continue;
+            };
+            let disk = find_vm_instance_disk(&path);
+            let has_config = is_non_symlink_file(&path.join("lima.yaml"));
+            if !has_config && disk.is_none() {
+                continue;
+            }
+            let entry_mut = by_name
+                .entry(profile.to_string())
+                .or_insert_with(|| VmGuestInstance {
+                    runtime: VmDiskRuntime::Colima,
+                    name: profile.to_string(),
+                    disk_path: None,
+                    apparent_bytes: None,
+                    physical_bytes: None,
+                });
+            if entry_mut.disk_path.is_none()
+                && let Some((p, a, ph)) = disk
+            {
+                entry_mut.disk_path = Some(p);
+                entry_mut.apparent_bytes = Some(a);
+                entry_mut.physical_bytes = Some(ph);
+            }
+        }
+    }
+
+    by_name.into_values().collect()
+}
+
+/// Discovers standalone Lima VM instances under `~/.lima/` without executing external commands
+/// or following symlinks, validating every instance name.
+pub fn discover_lima_instances(paths: &StandardPaths) -> Vec<VmGuestInstance> {
+    let lima_root = paths.home.join(".lima");
+    scan_vm_instance_dir(&lima_root, VmDiskRuntime::Lima, "lima.yaml")
+        .into_values()
+        .collect()
+}
+
 /// Discovers WSL2, Docker Desktop, OrbStack, Colima, and Lima virtual disk images under `paths`
 /// and produces guided compaction plans (`Optimize-VHD`, `diskpart`, `qemu-img`, `colima`).
 pub fn scan_vm_disk_inventory(paths: &StandardPaths) -> VmDiskInventory {
@@ -327,11 +524,7 @@ pub fn scan_vm_disk_inventory(paths: &StandardPaths) -> VmDiskInventory {
             }
             let apparent_bytes = meta.len();
             let physical_bytes = physical_file_bytes(&path, &meta);
-            let instance = path
-                .parent()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "default".to_string());
+            let instance = colima_profile_name_from_disk_path(&path);
             let compaction_plan = build_compaction_plan(VmDiskRuntime::Colima, None, &path);
             disks.push(VmDiskEntry {
                 id: make_item_id("dev.vm_compact", &path.to_string_lossy()),
@@ -420,11 +613,7 @@ fn build_compaction_plan(
             note: "OrbStack dynamically shrinks its APFS sparse disk; prune unused container layers and stop OrbStack to settle extents.".to_string(),
         },
         (VmDiskRuntime::Colima, _) => {
-            let instance = path
-                .parent()
-                .and_then(|d| d.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "default".to_string());
+            let instance = colima_profile_name_from_disk_path(path);
             VmCompactionPlan {
                 tool: "colima / qemu-img".to_string(),
                 commands: vec![
@@ -440,12 +629,14 @@ fn build_compaction_plan(
             let instance = path
                 .parent()
                 .and_then(|d| d.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "default".to_string());
+                .and_then(|n| n.to_str())
+                .filter(|n| is_valid_vm_instance_name(n))
+                .unwrap_or("default")
+                .to_string();
             VmCompactionPlan {
                 tool: "limactl / qemu-img".to_string(),
                 commands: vec![
-                    format!("limactl shell {instance} sudo fstrim -av"),
+                    format!("limactl shell {instance} -- sudo fstrim -av"),
                     format!("limactl stop {instance}"),
                     format!("qemu-img convert -O qcow2 \"{p}\" \"{p}.compacted\" && mv \"{p}.compacted\" \"{p}\""),
                 ],

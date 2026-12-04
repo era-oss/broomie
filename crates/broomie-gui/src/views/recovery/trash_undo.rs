@@ -2,14 +2,19 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 use broomie_core::Language;
+use broomie_core::platform::OsKind;
 use broomie_i18n::tr;
 use rune::{Align, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Cell, Checkbox, ControlSize, Table, TableColumn, TableStyle, TextInput,
 };
 
-use crate::components::inspector::{bento_card, empty_state, kv_row, neutral_badge, status_pill};
-use crate::state::{FilePickTarget, FolderPickTarget, GuiAction, GuiState, format_bytes};
+use crate::components::inspector::{
+    bento_card, callout_banner, empty_state, kv_row, neutral_badge, status_pill,
+};
+use crate::state::{
+    FilePickTarget, FolderPickTarget, GuiAction, GuiState, PermissionId, format_bytes,
+};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
 
@@ -54,12 +59,26 @@ pub(super) fn render_trash_undo<S: GuiHost>(
                             .min_w(0.0)
                             .gap(2.0)
                             .child(
-                                text(format!(
-                                    "{} · {} matched item(s) ({})",
-                                    sess.session_id,
-                                    sess.matched_items.len(),
-                                    format_bytes(sess.total_bytes)
-                                ))
+                                text(
+                                    if sess.matched_items.is_empty()
+                                        && !sess.unmatched_paths.is_empty()
+                                        && !rec.trash_permission_notices.is_empty()
+                                    {
+                                        format!(
+                                            "{} · {} tracked item(s) ({})",
+                                            sess.session_id,
+                                            sess.unmatched_paths.len(),
+                                            tr(lang, "recovery.undo.fda_needed"),
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} · {} matched item(s) ({})",
+                                            sess.session_id,
+                                            sess.matched_items.len(),
+                                            format_bytes(sess.total_bytes)
+                                        )
+                                    },
+                                )
                                 .font(k.ty.ui_medium)
                                 .color(k.c.text_base)
                                 .truncate(),
@@ -196,11 +215,16 @@ pub(super) fn render_trash_undo<S: GuiHost>(
         );
 
     let trash_table_el = if filtered_count == 0 {
+        let empty_desc = if rec.trash_permission_notices.is_empty() {
+            tr(lang, "recovery.trash.empty")
+        } else {
+            tr(lang, "recovery.trash.empty_permission_denied")
+        };
         empty_state(
             theme,
             "recovery-trash-empty",
             tr(lang, "recovery.trash.title"),
-            tr(lang, "recovery.trash.empty"),
+            empty_desc,
         )
     } else {
         let kit_for_cell = k.clone();
@@ -328,13 +352,59 @@ pub(super) fn render_trash_undo<S: GuiHost>(
             .child(trash_table_el),
     );
 
-    col()
+    let mut root_col = col()
         .key("recovery-tab-trash-undo")
         .w_full()
         .min_w(0.0)
-        .gap(12.0)
-        .child(undo_card)
-        .child(trash_card)
+        .gap(12.0);
+
+    if !rec.trash_permission_notices.is_empty() {
+        let details = rec
+            .trash_permission_notices
+            .iter()
+            .map(|n| format!("{}: {}", n.path.display(), n.hint))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let mut actions = Vec::new();
+        if matches!(state.profile.os, OsKind::MacOs { .. }) {
+            actions.push(
+                Button::new(tr(lang, "recovery.trash.open_fda_settings"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::GrantPermission(PermissionId::FullDiskAccess),
+                        );
+                    })
+                    .build(k)
+                    .key("recovery-trash-grant-fda-btn"),
+            );
+        }
+        actions.push(
+            Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RefreshRecoveryTrash);
+                })
+                .build(k)
+                .key("recovery-trash-permission-refresh-btn"),
+        );
+        root_col = root_col.child(callout_banner(
+            theme,
+            "recovery-trash-permission-banner",
+            tr(lang, "recovery.trash.permission_title"),
+            details,
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+            actions,
+        ));
+    }
+
+    root_col.child(undo_card).child(trash_card)
 }
 
 /// Dedicated Opt-In Zero-Copy CoW Recovery Vault tab (promoted from Trash & Undo).

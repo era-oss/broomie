@@ -139,23 +139,29 @@ pub fn render<S: GuiHost>(
         .unwrap_or(env!("CARGO_PKG_VERSION"));
 
     let hero_body = col()
+        .w_full()
+        .min_w(0.0)
         .gap(12.0)
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .child(status_pill_el.key("update-status-badge"))
                 .child(
                     text(tr(lang, "update.rate_limit_note"))
                         .font(k.ty.small)
-                        .color(k.c.text_muted),
+                        .color(k.c.text_muted)
+                        .wrap(),
                 ),
         )
         .child(
             row()
                 .key("update-version-comparison")
                 .w_full()
+                .min_w(0.0)
                 .gap(12.0)
                 .flex_wrap()
                 .child(metric_tile(
@@ -191,10 +197,17 @@ pub fn render<S: GuiHost>(
         hero_body,
     );
 
-    let mut content = col().key("update-view").w_full().gap(14.0).child(hero_card);
+    let mut content = col()
+        .key("update-view")
+        .w_full()
+        .min_w(0.0)
+        .gap(14.0)
+        .child(hero_card);
 
     if let Some(applied) = &state.last_update_apply {
         let applied_col = col()
+            .w_full()
+            .min_w(0.0)
             .gap(6.0)
             .child(kv_row(
                 theme,
@@ -249,13 +262,23 @@ pub fn render<S: GuiHost>(
         let cooldown_str = format_remaining_cooldown(upd);
 
         let mut rate_col = col()
+            .w_full()
+            .min_w(0.0)
             .gap(8.0)
             .child(
-                row().w_full().gap(8.0).center_y().child(cache_badge).child(
-                    text(tr(lang, "update.rate_limit_note"))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                ),
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(cache_badge)
+                    .child(
+                        text(tr(lang, "update.rate_limit_note"))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap(),
+                    ),
             )
             .child(kv_row(
                 theme,
@@ -275,6 +298,7 @@ pub fn render<S: GuiHost>(
                 row()
                     .key("update-cooldown-notice")
                     .w_full()
+                    .min_w(0.0)
                     .padding(10.0)
                     .gap(8.0)
                     .center_y()
@@ -316,6 +340,8 @@ pub fn render<S: GuiHost>(
         };
 
         let mut pkg_col = col()
+            .w_full()
+            .min_w(0.0)
             .gap(6.0)
             .child(kv_row(theme, "Packaging", packaging_label, false))
             .child(kv_row(
@@ -361,11 +387,17 @@ pub fn render<S: GuiHost>(
         let notes_body = if let Some(notes) = &upd.notes_excerpt
             && !notes.trim().is_empty()
         {
-            text(notes).font(k.ty.body).color(k.c.text_base).wrap()
+            text(notes)
+                .font(k.ty.body)
+                .color(k.c.text_base)
+                .wrap()
+                .w_full()
         } else {
             text("No release notes excerpt attached for this release.")
                 .font(k.ty.small)
                 .color(k.c.text_muted)
+                .wrap()
+                .w_full()
         };
 
         content = content.child(section_card(

@@ -14,6 +14,7 @@ use crate::components::inspector::{
     copyable_command_box, deletion_mode_bar, empty_state, hub_tabs_bar, kv_row, neutral_badge,
     risk_badge, section_card, status_pill,
 };
+use crate::state::cleaner::format_selection_summary;
 use crate::state::{
     CargoSweepOption, DevCachesSubView, GuiAction, GuiListKind, GuiState, format_activity,
     format_bytes, format_cleaner_category,
@@ -96,6 +97,9 @@ fn render_dev_caches_tab<S: GuiHost>(
     let idle_idx = IDLE_DAY_PRESETS
         .iter()
         .position(|&d| d == state.dev_idle_days);
+    let all_dev_selected = state.are_all_filtered_dev_cache_items_selected();
+    let dev_stats = state.dev_cache_selection_stats();
+    let dev_summary_text = format_selection_summary(lang, state.scan_summary.is_some(), dev_stats);
 
     let toolbar = col()
         .key("dev-caches-summary")
@@ -168,14 +172,45 @@ fn render_dev_caches_tab<S: GuiHost>(
                     dispatch,
                 ))
                 .child(
+                    Button::new(tr(
+                        lang,
+                        if all_dev_selected {
+                            "gui.cleaner.deselect_all"
+                        } else {
+                            "gui.cleaner.select_all"
+                        },
+                    ))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(items.is_empty())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleSelectAllDevCacheItems);
+                    })
+                    .build(k)
+                    .key("dev-select-all-btn"),
+                )
+                .child(
                     Button::new(tr(lang, "dev.select_safe_stale"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SelectSafeStaleDevItems);
                         })
-                        .build(k),
+                        .build(k)
+                        .key("dev-select-safe-btn"),
                 )
+                .child(
+                    Button::new(tr(lang, "gui.cleaner.clear_sel"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(dev_stats.section_selected_count == 0)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ClearDevCacheSelection);
+                        })
+                        .build(k)
+                        .key("dev-clear-sel-btn"),
+                )
+                .child(neutral_badge(theme, dev_summary_text).key("dev-selection-summary"))
                 .child(
                     Button::new(tr(lang, "dev.scan"))
                         .variant(ButtonVariant::Outline)
@@ -673,6 +708,9 @@ fn render_agent_storage_tab<S: GuiHost>(
     let k = &theme.kit;
     let lang = state.active_lang();
     let clean_items = state.selected_agent_storage_clean_items();
+    let (ag_sel_count, ag_total_count, ag_sel_bytes, ag_total_bytes) =
+        state.agent_storage_selection_stats();
+    let all_agent_selected = state.are_all_agent_storage_selected();
 
     let mut toolbar = row()
         .key("agent-storage-toolbar")
@@ -686,6 +724,24 @@ fn render_agent_storage_tab<S: GuiHost>(
             state.deletion_mode,
             dispatch,
         ))
+        .child(
+            Button::new(tr(
+                lang,
+                if all_agent_selected {
+                    "gui.cleaner.deselect_all"
+                } else {
+                    "gui.cleaner.select_all"
+                },
+            ))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .disabled(ag_total_count == 0)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleSelectAllAgentStorage);
+            })
+            .build(k)
+            .key("agent-storage-select-all-btn"),
+        )
         .child(
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
@@ -708,15 +764,18 @@ fn render_agent_storage_tab<S: GuiHost>(
                 .key("agent-storage-clean-btn"),
         );
 
-    if let Some(report) = &state.agent_storage {
-        toolbar = toolbar.child(neutral_badge(
-            theme,
-            format!(
-                "{} stores • {}",
-                report.entries.len(),
-                format_bytes(report.total_bytes)
-            ),
-        ));
+    if state.agent_storage.is_some() {
+        toolbar = toolbar.child(
+            neutral_badge(
+                theme,
+                format!(
+                    "{ag_sel_count} / {ag_total_count} selected • {} / {}",
+                    format_bytes(ag_sel_bytes),
+                    format_bytes(ag_total_bytes)
+                ),
+            )
+            .key("agent-storage-selection-summary"),
+        );
     }
 
     let mut out = col()

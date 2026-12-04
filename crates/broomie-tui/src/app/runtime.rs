@@ -515,6 +515,7 @@ pub(super) enum TaskKind {
     Reap,
     DiskTree,
     HiddenSpaceInsights,
+    HiddenSpaceInsightCleanup,
     DiskLargeOld,
     DiskDuplicates,
     MediaDuplicates,
@@ -640,6 +641,7 @@ impl TaskKind {
             CoreCommand::ReapAgents { .. } => Self::Reap,
             CoreCommand::ScanDisk { .. } => Self::DiskTree,
             CoreCommand::ListHiddenSpaceInsights => Self::HiddenSpaceInsights,
+            CoreCommand::RunHiddenSpaceInsightCleanup { .. } => Self::HiddenSpaceInsightCleanup,
             CoreCommand::FindLargeOld { .. } => Self::DiskLargeOld,
             CoreCommand::FindDuplicates { .. } => Self::DiskDuplicates,
             CoreCommand::FindMediaDuplicates { .. } => Self::MediaDuplicates,
@@ -929,6 +931,7 @@ impl TaskKind {
             | Self::SampleDeepSensors
             | Self::ProfileBootTime
             | Self::HiddenSpaceInsights
+            | Self::HiddenSpaceInsightCleanup
             | Self::CloudStorage
             | Self::ListDiskSnapshots
             | Self::BrowserDomainStorage

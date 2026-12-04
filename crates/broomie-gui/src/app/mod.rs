@@ -619,7 +619,8 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
                     },
                 );
                 state.gui.update_checking = true;
-                state.gui.active_slot_count = state.tasks.active_count();
+                state.sync_task_state();
+                state.refresh_daemon_jobs_async();
                 tx.instant();
             });
         });

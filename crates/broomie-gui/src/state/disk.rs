@@ -9,12 +9,13 @@ use broomie_core::analyzer::{
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_core::storage::DiskSnapshotSummary;
 use broomie_core::{
-    DeletionMode, clean_item_from_duplicate_path, clean_item_from_hygiene_path,
-    clean_item_from_large_file,
+    DeletionMode, HiddenSpaceInsightGuidance, classify_hidden_space_insight,
+    clean_item_from_duplicate_path, clean_item_from_hygiene_path, clean_item_from_large_file,
 };
+use broomie_i18n::tr;
 
 use super::GuiState;
-use super::modals::GuiCleanAction;
+use super::modals::{GuiCleanAction, GuiConfirmAction, GuiConfirmModal};
 
 type TreemapCacheKey = (PathBuf, usize, u64, u32, u32, usize);
 
@@ -618,6 +619,100 @@ impl GuiState {
         }
         self.disk_snapshots.first()
     }
+
+    /// Classifies the hidden space insight at `index` into actionable, guided review, or manual-only.
+    pub fn hidden_space_insight_guidance(
+        &self,
+        index: usize,
+    ) -> Option<HiddenSpaceInsightGuidance> {
+        self.hidden_space_insights
+            .get(index)
+            .map(classify_hidden_space_insight)
+    }
+
+    /// Opens the confirmation modal for an actionable hidden space insight at `index`.
+    ///
+    /// Returns `Err` if another hidden space insight cleanup is already running, preventing
+    /// double-execution. Returns `Ok(None)` when `index` is out of bounds or non-actionable.
+    pub fn request_clean_hidden_space_insight(
+        &mut self,
+        index: usize,
+    ) -> Result<Option<GuiConfirmModal>, String> {
+        let lang = self.active_lang();
+        if self.hidden_insight_running.is_some() {
+            let msg = tr(lang, "disk.hidden_insight_busy").to_string();
+            self.status_message = msg.clone();
+            return Err(msg);
+        }
+        let Some(insight) = self.hidden_space_insights.get(index) else {
+            return Ok(None);
+        };
+        let HiddenSpaceInsightGuidance::Actionable(plan) = classify_hidden_space_insight(insight)
+        else {
+            return Ok(None);
+        };
+
+        let impact_summary = plan.impact_summary(lang).to_string();
+        let message = match lang {
+            broomie_core::Language::En => {
+                format!("Run cleanup for \"{}\"?\n{impact_summary}", plan.label)
+            }
+            broomie_core::Language::Vi => {
+                format!(
+                    "Thực hiện dọn dẹp cho \"{}\"?\n{impact_summary}",
+                    plan.label
+                )
+            }
+        };
+        let modal = GuiConfirmModal {
+            title: tr(lang, "gui.modal.confirm_insight_title").to_string(),
+            message,
+            is_danger: false,
+            requires_checkbox: false,
+            danger_acknowledged: false,
+            item_count: 1,
+            total_bytes: plan.size_bytes,
+            mode: plan.uses_trash.then_some(DeletionMode::Trash),
+            action: GuiConfirmAction::RunHiddenSpaceInsightCleanup {
+                insight_id: plan.insight_id.clone(),
+                label: plan.label.clone(),
+                path: plan.path.clone(),
+                size_bytes: plan.size_bytes,
+                action: plan.action,
+                command_display: plan.command_display.clone(),
+                impact_summary,
+            },
+        };
+        self.confirm_modal = Some(modal.clone());
+        self.status_message = format!(
+            "Confirm cleanup for {}: {}",
+            plan.label, plan.command_display
+        );
+        Ok(Some(modal))
+    }
+
+    /// Switches Disk & Space Lens to `Large & Old Files` rooted at `path` with the requested age filter.
+    pub fn review_old_downloads_insight(&mut self, path: PathBuf, min_age_days: u64) {
+        self.disk_root = path;
+        self.disk_breadcrumb.clear();
+        self.disk_subview = DiskSubView::LargeOld;
+        self.large_age_filter = if min_age_days >= 365 {
+            AgeThresholdFilter::Days365
+        } else if min_age_days >= 90 {
+            AgeThresholdFilter::Days90
+        } else if min_age_days >= 30 {
+            AgeThresholdFilter::Days30
+        } else {
+            AgeThresholdFilter::Any
+        };
+        self.status_message =
+            tr(self.active_lang(), "disk.hidden_insight_review_status").to_string();
+    }
+
+    /// Clears the latest hidden space insight execution result banner.
+    pub fn dismiss_hidden_insight_result(&mut self) {
+        self.last_hidden_insight_result = None;
+    }
 }
 
 fn find_node_trail(node: &DiskTreeNode, target: &Path, trail: &mut Vec<String>) -> bool {
@@ -632,4 +727,303 @@ fn find_node_trail(node: &DiskTreeNode, target: &Path, trail: &mut Vec<String>) 
         trail.pop();
     }
     false
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod hidden_insight_tests {
+    use broomie_core::analyzer::HiddenSpaceInsight;
+    use broomie_core::{
+        CoreBackend, CoreEvent, DeletionMode, DiagnosticLevel, HiddenSpaceInsightAction,
+        HiddenSpaceInsightCleanResult, HiddenSpaceInsightGuidance, Language, MockCoreBackend,
+    };
+
+    use super::*;
+    use crate::state::modals::GuiToastLevel;
+    use crate::state::{AgeThresholdFilter, DiskSubView, GuiConfirmAction};
+
+    fn test_state(lang: Language) -> GuiState {
+        let backend = MockCoreBackend::new();
+        let mut cfg = backend.config();
+        cfg.lang = lang;
+        GuiState::new(backend.profile(), cfg)
+    }
+
+    fn mk_insight(id: &str, label: &str, path: &str, size_bytes: u64) -> HiddenSpaceInsight {
+        HiddenSpaceInsight {
+            id: id.to_string(),
+            label: label.to_string(),
+            path: PathBuf::from(path),
+            size_bytes,
+            hint: format!("Hint for {id}"),
+        }
+    }
+
+    #[test]
+    fn guidance_and_confirm_modal_cover_all_insight_kinds_en_and_vi() {
+        let mut state = test_state(Language::En);
+        state.hidden_space_insights = vec![
+            mk_insight("xcode_simulators", "Xcode Simulators", "/tmp/Sim", 4_000),
+            mk_insight("xcode_derived_data", "Xcode DerivedData", "/tmp/DD", 8_000),
+            mk_insight(
+                "xcode_simulator_caches",
+                "CoreSimulator Caches",
+                "/tmp/CC",
+                2_000,
+            ),
+            mk_insight("docker_data", "Docker Desktop", "/tmp/Docker", 10_000),
+            mk_insight("orbstack_data", "OrbStack Data", "/tmp/OrbData", 9_000),
+            mk_insight("mise_installs", "mise Installs", "/tmp/Mise", 3_000),
+            mk_insight(
+                "old_downloads_90d",
+                "Old Downloads",
+                "/tmp/Downloads",
+                6_000,
+            ),
+            mk_insight("ios_backups", "iOS Backups", "/tmp/Backups", 7_000),
+            mk_insight("steam_library", "Steam Library", "/tmp/Steam", 12_000),
+            mk_insight("orbstack_state", "OrbStack State", "/tmp/OrbState", 5_000),
+            mk_insight("future_unknown", "Future Category", "/tmp/Future", 1_000),
+        ];
+
+        let expected_cli = [
+            (
+                0usize,
+                HiddenSpaceInsightAction::PruneUnavailableSimulators,
+                "xcrun simctl delete unavailable",
+                false,
+            ),
+            (
+                1,
+                HiddenSpaceInsightAction::TrashXcodeDerivedData,
+                "Move to Trash: /tmp/DD",
+                true,
+            ),
+            (
+                2,
+                HiddenSpaceInsightAction::TrashXcodeSimulatorCaches,
+                "Move to Trash: /tmp/CC",
+                true,
+            ),
+            (
+                3,
+                HiddenSpaceInsightAction::DockerSystemPrune,
+                "docker system prune -f",
+                false,
+            ),
+            (
+                4,
+                HiddenSpaceInsightAction::OrbStackDockerPrune,
+                "docker system prune -f",
+                false,
+            ),
+            (
+                5,
+                HiddenSpaceInsightAction::MisePrune,
+                "mise prune --yes",
+                false,
+            ),
+        ];
+
+        for lang in [Language::En, Language::Vi] {
+            state.config.lang = lang;
+            for (idx, exp_action, exp_cmd, exp_uses_trash) in expected_cli {
+                let guidance = state
+                    .hidden_space_insight_guidance(idx)
+                    .expect("guidance exists");
+                match guidance {
+                    HiddenSpaceInsightGuidance::Actionable(plan) => {
+                        assert_eq!(plan.action, exp_action);
+                        assert_eq!(plan.command_display, exp_cmd);
+                        assert_eq!(plan.uses_trash, exp_uses_trash);
+                    }
+                    other => panic!("expected Actionable at index {idx}, got {other:?}"),
+                }
+
+                let modal = state
+                    .request_clean_hidden_space_insight(idx)
+                    .expect("not busy")
+                    .expect("actionable opens modal");
+                assert!(!modal.is_danger);
+                assert_eq!(modal.item_count, 1);
+                assert_eq!(
+                    modal.total_bytes,
+                    state.hidden_space_insights[idx].size_bytes
+                );
+                assert_eq!(modal.mode, exp_uses_trash.then_some(DeletionMode::Trash));
+                assert!(!modal.title.is_empty());
+                assert!(!modal.message.is_empty());
+                match modal.action {
+                    GuiConfirmAction::RunHiddenSpaceInsightCleanup {
+                        insight_id,
+                        action,
+                        command_display,
+                        impact_summary,
+                        size_bytes,
+                        ..
+                    } => {
+                        assert_eq!(insight_id, state.hidden_space_insights[idx].id);
+                        assert_eq!(action, exp_action);
+                        assert_eq!(command_display, exp_cmd);
+                        assert_eq!(size_bytes, state.hidden_space_insights[idx].size_bytes);
+                        assert_eq!(impact_summary, exp_action.impact_summary(lang));
+                    }
+                    other => panic!("unexpected confirm action: {other:?}"),
+                }
+            }
+
+            assert!(matches!(
+                state.hidden_space_insight_guidance(6),
+                Some(HiddenSpaceInsightGuidance::ReviewInLargeOld {
+                    min_age_days: 90,
+                    ..
+                })
+            ));
+            for non_exec_idx in [6usize, 7, 8, 9, 10, 99] {
+                if (7..=10).contains(&non_exec_idx) {
+                    assert!(matches!(
+                        state.hidden_space_insight_guidance(non_exec_idx),
+                        Some(HiddenSpaceInsightGuidance::ManualOnly {
+                            note_en,
+                            note_vi,
+                        }) if !note_en.is_empty() && !note_vi.is_empty()
+                    ));
+                }
+                assert!(
+                    state
+                        .request_clean_hidden_space_insight(non_exec_idx)
+                        .expect("non-actionable must not error")
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn request_clean_blocks_double_execution_while_running() {
+        let mut state = test_state(Language::En);
+        state.hidden_space_insights = vec![mk_insight(
+            "docker_data",
+            "Docker Desktop",
+            "/tmp/Docker",
+            5_000,
+        )];
+        state.hidden_insight_running = Some("docker_data".to_string());
+
+        let err_en = state
+            .request_clean_hidden_space_insight(0)
+            .expect_err("running insight must block second execution");
+        assert!(err_en.contains("already running"));
+        assert_eq!(state.status_message, err_en);
+
+        state.config.lang = Language::Vi;
+        let err_vi = state
+            .request_clean_hidden_space_insight(0)
+            .expect_err("running insight must stay localized in VI");
+        assert!(err_vi.contains("Đang"));
+        assert_eq!(state.status_message, err_vi);
+    }
+
+    #[test]
+    fn review_old_downloads_insight_switches_subview_and_age_filter() {
+        let mut state = test_state(Language::En);
+        state.disk_breadcrumb.push("Users".to_string());
+        let downloads = PathBuf::from("/tmp/Downloads");
+
+        state.review_old_downloads_insight(downloads.clone(), 90);
+        assert_eq!(state.disk_root, downloads);
+        assert!(state.disk_breadcrumb.is_empty());
+        assert_eq!(state.disk_subview, DiskSubView::LargeOld);
+        assert_eq!(state.large_age_filter, AgeThresholdFilter::Days90);
+        assert!(!state.status_message.is_empty());
+
+        state.review_old_downloads_insight(PathBuf::from("/tmp/D2"), 365);
+        assert_eq!(state.large_age_filter, AgeThresholdFilter::Days365);
+
+        state.review_old_downloads_insight(PathBuf::from("/tmp/D3"), 30);
+        assert_eq!(state.large_age_filter, AgeThresholdFilter::Days30);
+
+        state.review_old_downloads_insight(PathBuf::from("/tmp/D4"), 7);
+        assert_eq!(state.large_age_filter, AgeThresholdFilter::Any);
+    }
+
+    #[test]
+    fn apply_event_handles_hidden_insight_success_failure_and_dismiss() {
+        let mut state = test_state(Language::En);
+        state.hidden_space_insights = vec![mk_insight(
+            "xcode_derived_data",
+            "Xcode DerivedData",
+            "/tmp/DD",
+            2_048,
+        )];
+        state.hidden_insight_running = Some("xcode_derived_data".to_string());
+        state.busy = true;
+
+        // 1. Success result clears running state, pushes Success toast, and stores result.
+        state.apply_event(CoreEvent::HiddenSpaceInsightCleaned(
+            HiddenSpaceInsightCleanResult {
+                insight_id: "xcode_derived_data".to_string(),
+                action: HiddenSpaceInsightAction::TrashXcodeDerivedData,
+                command_display: "Move to Trash: /tmp/DD".to_string(),
+                succeeded: true,
+                exit_code: None,
+                stdout: "Moved /tmp/DD to Trash (2048 bytes reclaimed).".to_string(),
+                stderr: String::new(),
+                reclaimed_bytes: 2_048,
+                error: None,
+            },
+        ));
+        assert!(state.hidden_insight_running.is_none());
+        assert!(!state.busy);
+        assert!(state.status_message.contains("Xcode DerivedData"));
+        assert!(state.status_message.contains("freed"));
+        assert!(
+            state
+                .toasts
+                .iter()
+                .any(|t| t.level == GuiToastLevel::Success)
+        );
+        assert!(
+            state
+                .last_hidden_insight_result
+                .as_ref()
+                .is_some_and(|r| r.succeeded && r.reclaimed_bytes == 2_048)
+        );
+
+        // 2. Failure result logs diagnostic + Error toast, then dismiss clears banner.
+        state.hidden_insight_running = Some("docker_data".to_string());
+        state.busy = true;
+        state.apply_event(CoreEvent::HiddenSpaceInsightCleaned(
+            HiddenSpaceInsightCleanResult {
+                insight_id: "docker_data".to_string(),
+                action: HiddenSpaceInsightAction::DockerSystemPrune,
+                command_display: "docker system prune -f".to_string(),
+                succeeded: false,
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: "Cannot connect to the Docker daemon".to_string(),
+                reclaimed_bytes: 0,
+                error: Some("Cannot connect to the Docker daemon".to_string()),
+            },
+        ));
+        assert!(state.hidden_insight_running.is_none());
+        assert!(!state.busy);
+        assert!(state.toasts.iter().any(|t| t.level == GuiToastLevel::Error));
+        assert!(state.diagnostic_logs.iter().any(|d| {
+            d.level == DiagnosticLevel::Error
+                && d.source == "broomie_core::hidden_insights"
+                && d.detail
+                    .as_deref()
+                    .is_some_and(|det| det.contains("docker system prune -f"))
+        }));
+        assert!(
+            state
+                .last_hidden_insight_result
+                .as_ref()
+                .is_some_and(|r| !r.succeeded && r.exit_code == Some(1))
+        );
+
+        state.dismiss_hidden_insight_result();
+        assert!(state.last_hidden_insight_result.is_none());
+    }
 }

@@ -22,23 +22,9 @@ impl GuiState {
     /// Records a [`DiagnosticEntry`] into [`Self::diagnostic_logs`], deduplicating by live
     /// `id > 0` or recent `(level, source, message)`, keeping up to 500 newest-first entries,
     /// tracking unread errors when away from [`GuiSection::Logs`], and optionally emitting a
-    /// toast for warnings and errors.
-    pub fn push_diagnostic(&mut self, entry: DiagnosticEntry, emit_toast: bool) {
-        if entry.id > 0 && self.diagnostic_logs.iter().any(|e| e.id == entry.id) {
-            return;
-        }
-        if let Some(existing) = self.diagnostic_logs.iter_mut().take(20).find(|e| {
-            e.level == entry.level
-                && e.source == entry.source
-                && e.message == entry.message
-                && (entry.timestamp - e.timestamp).num_seconds().abs() <= 5
-        }) {
-            if existing.id == 0 && entry.id > 0 {
-                existing.id = entry.id;
-            }
-            if existing.detail.is_none() && entry.detail.is_some() {
-                existing.detail = entry.detail;
-            }
+    /// toast for warnings and errors. Guarantees every retained entry has a unique non-zero `id`.
+    pub fn push_diagnostic(&mut self, mut entry: DiagnosticEntry, emit_toast: bool) {
+        if self.prepare_or_dedup_diagnostic(&mut entry, 20, Some(5)) {
             return;
         }
 
@@ -70,36 +56,89 @@ impl GuiState {
     /// Merges historical [`DiagnosticEntry`] records (e.g. from `CoreEvent::DiagnosticLogsReady`)
     /// without spamming toast notifications or inflating unread counts. Entries timestamped at or
     /// before [`Self::logs_cleared_after`] are filtered out so cleared logs never resurrect.
+    /// Guarantees every retained entry has a unique non-zero `id` so persisted entries (`id == 0`)
+    /// can be individually selected in Error Logs.
     pub fn merge_diagnostic_logs(&mut self, entries: Vec<DiagnosticEntry>) {
-        for entry in entries {
+        for mut entry in entries {
             if let Some(cleared_at) = self.logs_cleared_after
                 && entry.timestamp <= cleared_at
             {
                 continue;
             }
-            if entry.id > 0 && self.diagnostic_logs.iter().any(|e| e.id == entry.id) {
-                continue;
-            }
-            if let Some(existing) = self.diagnostic_logs.iter_mut().find(|e| {
-                e.level == entry.level && e.source == entry.source && e.message == entry.message
-            }) {
-                if (existing.id == 0 || existing.id >= SYNTHETIC_DIAG_ID_BIT)
-                    && entry.id > 0
-                    && entry.id < SYNTHETIC_DIAG_ID_BIT
-                {
-                    if self.selected_log_id == Some(existing.id) {
-                        self.selected_log_id = Some(entry.id);
-                    }
-                    existing.id = entry.id;
-                }
-                if existing.detail.is_none() && entry.detail.is_some() {
-                    existing.detail = entry.detail;
-                }
+            if self.prepare_or_dedup_diagnostic(&mut entry, usize::MAX, None) {
                 continue;
             }
             self.diagnostic_logs.push(entry);
         }
         sort_and_cap_diagnostics(&mut self.diagnostic_logs);
+    }
+
+    fn prepare_or_dedup_diagnostic(
+        &mut self,
+        entry: &mut DiagnosticEntry,
+        max_scan: usize,
+        max_age_secs: Option<i64>,
+    ) -> bool {
+        if entry.id > 0
+            && let Some(existing_idx) = self.diagnostic_logs.iter().position(|e| e.id == entry.id)
+        {
+            let same_event = {
+                let existing = &self.diagnostic_logs[existing_idx];
+                existing.level == entry.level
+                    && existing.source == entry.source
+                    && existing.message == entry.message
+            };
+            if same_event {
+                self.merge_into_existing(existing_idx, entry);
+                return true;
+            }
+            // Cross-process or synthetic ID collision with a distinct log message: clear the
+            // colliding ID so this entry either merges by content below or receives a unique ID.
+            entry.id = 0;
+        }
+
+        if let Some(existing_idx) = self.diagnostic_logs.iter().take(max_scan).position(|e| {
+            e.level == entry.level
+                && e.source == entry.source
+                && e.message == entry.message
+                && max_age_secs.is_none_or(|max_secs| {
+                    (entry.timestamp - e.timestamp).num_seconds().abs() <= max_secs
+                })
+        }) {
+            self.merge_into_existing(existing_idx, entry);
+            return true;
+        }
+
+        if entry.id == 0 || self.diagnostic_logs.iter().any(|e| e.id == entry.id) {
+            entry.id = self.alloc_unique_diag_id();
+        }
+        false
+    }
+
+    fn merge_into_existing(&mut self, existing_idx: usize, entry: &mut DiagnosticEntry) {
+        let existing_id = self.diagnostic_logs[existing_idx].id;
+        let can_upgrade_live_id = entry.id > 0
+            && entry.id < SYNTHETIC_DIAG_ID_BIT
+            && !self
+                .diagnostic_logs
+                .iter()
+                .enumerate()
+                .any(|(idx, other)| idx != existing_idx && other.id == entry.id);
+        if (existing_id == 0 || existing_id >= SYNTHETIC_DIAG_ID_BIT) && can_upgrade_live_id {
+            if self.selected_log_id == Some(existing_id) {
+                self.selected_log_id = Some(entry.id);
+            }
+            self.diagnostic_logs[existing_idx].id = entry.id;
+        } else if existing_id == 0 {
+            let fresh_id = self.alloc_unique_diag_id();
+            if self.selected_log_id == Some(0) {
+                self.selected_log_id = Some(fresh_id);
+            }
+            self.diagnostic_logs[existing_idx].id = fresh_id;
+        }
+        if self.diagnostic_logs[existing_idx].detail.is_none() && entry.detail.is_some() {
+            self.diagnostic_logs[existing_idx].detail = entry.detail.take();
+        }
     }
 
     /// Sets the active severity filter for the Error Logs view.
@@ -112,12 +151,34 @@ impl GuiState {
         self.selected_log_id = Some(id);
     }
 
+    /// Opens the spacious diagnostic detail modal if an entry is available to display.
+    pub fn open_log_detail_modal(&mut self) {
+        if self.selected_diagnostic().is_some() {
+            self.log_detail_modal_open = true;
+        }
+    }
+
+    /// Closes the diagnostic detail modal while preserving [`Self::selected_log_id`].
+    pub fn close_log_detail_modal(&mut self) {
+        self.log_detail_modal_open = false;
+    }
+
+    /// Returns the currently selected diagnostic entry within [`Self::filtered_diagnostics`],
+    /// falling back to the first visible filtered entry if no explicit selection matches.
+    pub fn selected_diagnostic(&self) -> Option<&DiagnosticEntry> {
+        let filtered = self.filtered_diagnostics();
+        self.selected_log_id
+            .and_then(|id| filtered.iter().copied().find(|e| e.id == id))
+            .or_else(|| filtered.into_iter().next())
+    }
+
     /// Clears all retained diagnostic logs, selection, unread count, and the process-wide
     /// [`global_diagnostics`] store, recording [`Self::logs_cleared_after`] so reloaded file logs
     /// older than the clear timestamp never resurrect.
     pub fn clear_diagnostics(&mut self) {
         self.diagnostic_logs.clear();
         self.selected_log_id = None;
+        self.log_detail_modal_open = false;
         self.unread_error_count = 0;
         self.logs_cleared_after = Some(Utc::now());
         global_diagnostics().clear();
@@ -209,6 +270,19 @@ impl GuiState {
         self.busy = false;
     }
 
+    pub(crate) fn alloc_unique_diag_id(&mut self) -> u64 {
+        loop {
+            let seq = self.next_synthetic_diag_id;
+            self.next_synthetic_diag_id = self.next_synthetic_diag_id.saturating_add(1);
+            let candidate = SYNTHETIC_DIAG_ID_BIT | (seq & !SYNTHETIC_DIAG_ID_BIT);
+            if candidate != SYNTHETIC_DIAG_ID_BIT
+                && !self.diagnostic_logs.iter().any(|e| e.id == candidate)
+            {
+                return candidate;
+            }
+        }
+    }
+
     pub(crate) fn make_diagnostic(
         &mut self,
         level: DiagnosticLevel,
@@ -216,10 +290,8 @@ impl GuiState {
         message: impl Into<String>,
         detail: Option<String>,
     ) -> DiagnosticEntry {
-        let seq = self.next_synthetic_diag_id;
-        self.next_synthetic_diag_id = self.next_synthetic_diag_id.saturating_add(1);
         DiagnosticEntry {
-            id: SYNTHETIC_DIAG_ID_BIT | seq,
+            id: self.alloc_unique_diag_id(),
             timestamp: Utc::now(),
             level,
             source: source.into(),
@@ -232,4 +304,240 @@ impl GuiState {
 fn sort_and_cap_diagnostics(entries: &mut Vec<DiagnosticEntry>) {
     entries.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
     entries.truncate(MAX_DIAGNOSTIC_LOGS);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use broomie_core::BroomieConfig;
+    use broomie_core::platform::{LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel};
+    use chrono::Duration as ChronoDuration;
+
+    use super::*;
+
+    fn test_state() -> GuiState {
+        let profile = PlatformProfile {
+            os: OsKind::Linux(LinuxDistro::Arch),
+            arch: "x86_64".to_string(),
+            hostname: "logs-test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        GuiState::new(profile, BroomieConfig::default())
+    }
+
+    #[test]
+    fn merge_diagnostic_logs_assigns_unique_ids_to_persisted_entries_and_preserves_selection() {
+        let mut state = test_state();
+        let ts = Utc::now();
+        let persisted = vec![
+            DiagnosticEntry {
+                id: 0,
+                timestamp: ts,
+                level: DiagnosticLevel::Error,
+                source: "broomie_core::safety".to_string(),
+                message: "first persisted error".to_string(),
+                detail: None,
+            },
+            DiagnosticEntry {
+                id: 0,
+                timestamp: ts,
+                level: DiagnosticLevel::Error,
+                source: "broomie_core::safety".to_string(),
+                message: "second persisted error".to_string(),
+                detail: None,
+            },
+            DiagnosticEntry {
+                id: 0,
+                timestamp: ts - ChronoDuration::seconds(10),
+                level: DiagnosticLevel::Warn,
+                source: "broomie_gui".to_string(),
+                message: "third persisted warn".to_string(),
+                detail: None,
+            },
+        ];
+
+        state.merge_diagnostic_logs(persisted.clone());
+        assert_eq!(state.diagnostic_logs.len(), 3);
+
+        let ids: HashSet<u64> = state.diagnostic_logs.iter().map(|e| e.id).collect();
+        assert_eq!(ids.len(), 3, "every persisted entry must get a unique id");
+        assert!(!ids.contains(&0), "persisted entries must not retain id 0");
+
+        let second = state
+            .diagnostic_logs
+            .iter()
+            .find(|e| e.message == "second persisted error")
+            .expect("second persisted error present");
+        let second_id = second.id;
+        state.select_log(second_id);
+        assert_eq!(
+            state.selected_diagnostic().map(|e| e.message.as_str()),
+            Some("second persisted error")
+        );
+
+        // Reloading the same persisted log batch + one newer entry must keep the exact
+        // selected entry intact instead of colliding or resetting IDs.
+        let mut reloaded = persisted;
+        reloaded.push(DiagnosticEntry {
+            id: 0,
+            timestamp: ts + ChronoDuration::seconds(5),
+            level: DiagnosticLevel::Error,
+            source: "broomie_daemon".to_string(),
+            message: "newest persisted error".to_string(),
+            detail: None,
+        });
+        state.merge_diagnostic_logs(reloaded);
+        assert_eq!(state.diagnostic_logs.len(), 4);
+        let reloaded_ids: HashSet<u64> = state.diagnostic_logs.iter().map(|e| e.id).collect();
+        assert_eq!(reloaded_ids.len(), 4);
+        assert_eq!(state.selected_log_id, Some(second_id));
+        assert_eq!(
+            state.selected_diagnostic().map(|e| e.message.as_str()),
+            Some("second persisted error")
+        );
+    }
+
+    #[test]
+    fn push_diagnostic_handles_identical_messages_beyond_dedup_and_colliding_live_ids() {
+        let mut state = test_state();
+        let ts = Utc::now();
+
+        // Identical (level, source, message) outside the 5s dedup window both keep unique IDs.
+        state.push_diagnostic(
+            DiagnosticEntry {
+                id: 0,
+                timestamp: ts - ChronoDuration::seconds(30),
+                level: DiagnosticLevel::Error,
+                source: "broomie_core::safety".to_string(),
+                message: "repeated failure".to_string(),
+                detail: Some("occurrence=1".to_string()),
+            },
+            false,
+        );
+        state.push_diagnostic(
+            DiagnosticEntry {
+                id: 0,
+                timestamp: ts,
+                level: DiagnosticLevel::Error,
+                source: "broomie_core::safety".to_string(),
+                message: "repeated failure".to_string(),
+                detail: Some("occurrence=2".to_string()),
+            },
+            false,
+        );
+        assert_eq!(state.diagnostic_logs.len(), 2);
+        assert_ne!(state.diagnostic_logs[0].id, state.diagnostic_logs[1].id);
+        assert_ne!(state.diagnostic_logs[0].id, 0);
+        assert_ne!(state.diagnostic_logs[1].id, 0);
+
+        let older_id = state.diagnostic_logs[1].id;
+        state.select_log(older_id);
+        assert_eq!(
+            state
+                .selected_diagnostic()
+                .and_then(|e| e.detail.as_deref()),
+            Some("occurrence=1")
+        );
+
+        // Cross-process live ID collision (e.g., GUI local id=1 vs daemon id=1) keeps both.
+        state.push_diagnostic(
+            DiagnosticEntry {
+                id: 1,
+                timestamp: ts + ChronoDuration::seconds(1),
+                level: DiagnosticLevel::Warn,
+                source: "broomie_gui".to_string(),
+                message: "local gui warning".to_string(),
+                detail: None,
+            },
+            false,
+        );
+        state.merge_diagnostic_logs(vec![DiagnosticEntry {
+            id: 1,
+            timestamp: ts + ChronoDuration::seconds(2),
+            level: DiagnosticLevel::Error,
+            source: "broomie_daemon".to_string(),
+            message: "daemon error with same id".to_string(),
+            detail: None,
+        }]);
+        assert_eq!(state.diagnostic_logs.len(), 4);
+        let ids: HashSet<u64> = state.diagnostic_logs.iter().map(|e| e.id).collect();
+        assert_eq!(ids.len(), 4);
+
+        // Filtering to Errors falls back to visible Error entry without losing selected Warn.
+        let warn_id = state
+            .diagnostic_logs
+            .iter()
+            .find(|e| e.message == "local gui warning")
+            .expect("warn entry")
+            .id;
+        state.select_log(warn_id);
+        state.set_log_filter(GuiLogFilter::Errors);
+        assert_eq!(
+            state.selected_diagnostic().map(|e| e.level),
+            Some(DiagnosticLevel::Error)
+        );
+        state.set_log_filter(GuiLogFilter::All);
+        assert_eq!(state.selected_diagnostic().map(|e| e.id), Some(warn_id));
+    }
+
+    #[test]
+    fn warning_filter_single_selection_isolates_one_persisted_warning_at_a_time() {
+        let mut state = test_state();
+        let ts = Utc::now();
+        state.merge_diagnostic_logs(vec![
+            DiagnosticEntry {
+                id: 0,
+                timestamp: ts,
+                level: DiagnosticLevel::Warn,
+                source: "broomie_gui".to_string(),
+                message: "failed to connect to daemon; falling back".to_string(),
+                detail: Some("warn-detail-1".to_string()),
+            },
+            DiagnosticEntry {
+                id: 0,
+                timestamp: ts - ChronoDuration::seconds(2),
+                level: DiagnosticLevel::Warn,
+                source: "broomie_core::updater".to_string(),
+                message: "github rate limit approaching".to_string(),
+                detail: Some("warn-detail-2".to_string()),
+            },
+            DiagnosticEntry {
+                id: 0,
+                timestamp: ts - ChronoDuration::seconds(20),
+                level: DiagnosticLevel::Warn,
+                source: "broomie_gui".to_string(),
+                message: "stale socket cleanup warning".to_string(),
+                detail: Some("warn-detail-3".to_string()),
+            },
+        ]);
+        state.set_log_filter(GuiLogFilter::Warnings);
+        let visible = state.filtered_diagnostics();
+        assert_eq!(visible.len(), 3);
+        let ids: HashSet<u64> = visible.iter().map(|e| e.id).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(!ids.contains(&0));
+
+        let second_id = visible[1].id;
+        state.select_log(second_id);
+        state.open_log_detail_modal();
+        assert!(state.log_detail_modal_open);
+        assert_eq!(state.selected_diagnostic().map(|e| e.id), Some(second_id));
+        assert_eq!(
+            state
+                .selected_diagnostic()
+                .and_then(|e| e.detail.as_deref()),
+            Some("warn-detail-2")
+        );
+
+        state.close_log_detail_modal();
+        assert!(!state.log_detail_modal_open);
+        assert_eq!(state.selected_log_id, Some(second_id));
+    }
 }

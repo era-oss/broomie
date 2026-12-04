@@ -13,12 +13,13 @@ use broomie_recovery::{
     PreviewPayload, ReadAt, Recoverability, RecoveryCandidate, RecoveryError,
     RecoveryExportSummary, RecoveryScanConfig, RecoveryScanSummary, RecoverySourceKind,
     RecoveryTier, RecoveryTimestamps, ScanCategories, ScanMode, SnapshotEntry, SnapshotInfo,
-    SourceFile, TrashItem, ValidationLevel, VirtualTreeNode, browse_snapshot_dir,
-    check_destination, correlate_audit_undo_sessions, create_ddrescue_image, create_disk_image,
-    enforce_smart_recovery_gate, export_candidates_from_path, inspect_source, list_drives,
-    list_snapshots, list_trash_items, portable_name, preview_candidate_from_path,
-    probe_source_smart_status, restore_snapshot_items, restore_trash_items, scan_partition_slice,
-    scan_source_with_smart_override, search_lost_partitions,
+    SourceFile, TrashItem, TrashPermissionNotice, TrashScanReport, ValidationLevel,
+    VirtualTreeNode, browse_snapshot_dir, check_destination, correlate_audit_undo_sessions,
+    create_ddrescue_image, create_disk_image, enforce_smart_recovery_gate,
+    export_candidates_from_path, inspect_source, list_drives, list_snapshots, portable_name,
+    preview_candidate_from_path, probe_source_smart_status, restore_snapshot_items,
+    restore_trash_items, scan_partition_slice, scan_source_with_smart_override, scan_trash_items,
+    search_lost_partitions,
 };
 #[cfg(any(test, feature = "test-support"))]
 use broomie_recovery::{
@@ -206,38 +207,21 @@ pub(crate) async fn execute_real_recovery_command(
 
     match cmd {
         CoreCommand::ScanTrashAndAuditUndo => {
-            let (sessions, items) = tokio::task::spawn_blocking(
-                move || -> Result<(Vec<AuditUndoSession>, Vec<TrashItem>), BroomieError> {
-                    let audit_refs: Vec<AuditDeletionRef> = if let Some(db) = storage.as_deref() {
-                        db.list_audit_logs(AUDIT_UNDO_QUERY_LIMIT)?
-                            .into_iter()
-                            .filter(|rec| {
-                                rec.deletion_mode.eq_ignore_ascii_case("Trash")
-                                    && rec.outcome.eq_ignore_ascii_case("Trashed")
-                            })
-                            .map(|rec| AuditDeletionRef {
-                                session_id: rec.session_id,
-                                timestamp: rec.timestamp,
-                                cleaner_id: rec.cleaner_id,
-                                path: rec.path,
-                                size_bytes: rec.size_bytes,
-                                deletion_mode: rec.deletion_mode,
-                                outcome: rec.outcome,
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-
-                    let items = list_trash_items()?;
-                    let sessions = correlate_audit_undo_sessions(&audit_refs, &items);
-                    Ok((sessions, items))
-                },
-            )
+            let outcome = tokio::task::spawn_blocking(move || {
+                scan_trash_and_audit_undo_with_scanner(storage.as_deref(), scan_trash_items)
+            })
             .await
             .map_err(|e| BroomieError::Other(format!("trash undo scan join error: {e}")))??;
 
-            emit_event(events, CoreEvent::TrashUndoReady { sessions, items }).await;
+            emit_event(
+                events,
+                CoreEvent::TrashUndoReady {
+                    sessions: outcome.sessions,
+                    items: outcome.items,
+                    permission_notices: outcome.permission_notices,
+                },
+            )
+            .await;
             Ok(())
         }
 
@@ -269,44 +253,15 @@ pub(crate) async fn execute_real_recovery_command(
                         });
                     }
 
-                    let all_items = list_trash_items()?;
-                    let by_id: HashMap<&str, &TrashItem> = all_items
-                        .iter()
-                        .map(|item| (item.id.as_str(), item))
-                        .collect();
-
-                    let mut selected = Vec::with_capacity(item_ids.len());
-                    for id in &item_ids {
-                        let found = by_id.get(id.as_str()).ok_or_else(|| {
-                            BroomieError::NotFound(format!("trash item `{id}` not found"))
-                        })?;
-                        selected.push((*found).clone());
-                    }
-
-                    for item in &selected {
-                        if let Some(ref dir) = dest_dir {
-                            let target = dir.join(portable_name(&item.name));
-                            guard_owned.validate_recovery_target(&target)?;
-                        } else if let Some(ref orig) = item.original_path {
-                            guard_owned.validate_recovery_target(orig)?;
-                            if let Some(parent) = orig.parent() {
-                                let leaf = orig
-                                    .file_name()
-                                    .map(|n| portable_name(&n.to_string_lossy()))
-                                    .unwrap_or_else(|| portable_name(&item.name));
-                                guard_owned.validate_recovery_target(&parent.join(leaf))?;
-                            }
-                        }
-                    }
-
-                    let forbidden = guard_owned.recovery_forbidden_prefixes();
-                    Ok(restore_trash_items(
-                        &selected,
+                    let summary = restore_trash_items_with_scanner(
+                        &item_ids,
                         dest_dir.as_deref(),
                         conflict_policy,
                         dry_run,
-                        &forbidden,
-                    )?)
+                        &guard_owned,
+                        scan_trash_items,
+                    )?;
+                    Ok(summary)
                 },
             )
             .await
@@ -1742,6 +1697,7 @@ pub(crate) async fn execute_mock_recovery_command(
                 CoreEvent::TrashUndoReady {
                     sessions: vec![session],
                     items: vec![item],
+                    permission_notices: Vec::new(),
                 },
             )
             .await;
@@ -2463,8 +2419,191 @@ fn mock_session_summary(session_id: &str) -> RecoverySessionSummary {
     }
 }
 
+struct TrashUndoScanOutcome {
+    sessions: Vec<AuditUndoSession>,
+    items: Vec<TrashItem>,
+    permission_notices: Vec<TrashPermissionNotice>,
+}
+
+fn scan_trash_and_audit_undo_with_scanner<F>(
+    storage: Option<&StorageDb>,
+    scanner: F,
+) -> Result<TrashUndoScanOutcome, BroomieError>
+where
+    F: FnOnce() -> Result<TrashScanReport, RecoveryError>,
+{
+    let audit_refs: Vec<AuditDeletionRef> = if let Some(db) = storage {
+        db.list_audit_logs(AUDIT_UNDO_QUERY_LIMIT)?
+            .into_iter()
+            .filter(|rec| {
+                rec.deletion_mode.eq_ignore_ascii_case("Trash")
+                    && rec.outcome.eq_ignore_ascii_case("Trashed")
+            })
+            .map(|rec| AuditDeletionRef {
+                session_id: rec.session_id,
+                timestamp: rec.timestamp,
+                cleaner_id: rec.cleaner_id,
+                path: rec.path,
+                size_bytes: rec.size_bytes,
+                deletion_mode: rec.deletion_mode,
+                outcome: rec.outcome,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let report = scanner()?;
+    let sessions = correlate_audit_undo_sessions(&audit_refs, &report.items);
+    Ok(TrashUndoScanOutcome {
+        sessions,
+        items: report.items,
+        permission_notices: report.permission_notices,
+    })
+}
+
+fn restore_trash_items_with_scanner<F>(
+    item_ids: &[String],
+    dest_dir: Option<&Path>,
+    conflict_policy: broomie_recovery::ConflictPolicy,
+    dry_run: bool,
+    guard: &SafetyGuard,
+    scanner: F,
+) -> Result<RecoveryExportSummary, BroomieError>
+where
+    F: FnOnce() -> Result<TrashScanReport, RecoveryError>,
+{
+    let report = scanner()?;
+    let by_id: HashMap<&str, &TrashItem> = report
+        .items
+        .iter()
+        .map(|item| (item.id.as_str(), item))
+        .collect();
+
+    let mut selected = Vec::with_capacity(item_ids.len());
+    for id in item_ids {
+        let found = by_id.get(id.as_str()).ok_or_else(|| {
+            if let Some(notice) = report.permission_notices.first() {
+                BroomieError::Recovery(RecoveryError::PermissionDenied {
+                    path: notice.path.clone(),
+                    hint: notice.hint.clone(),
+                })
+            } else {
+                BroomieError::NotFound(format!("trash item `{id}` not found"))
+            }
+        })?;
+        selected.push((*found).clone());
+    }
+
+    for item in &selected {
+        if let Some(dir) = dest_dir {
+            let target = dir.join(portable_name(&item.name));
+            guard.validate_recovery_target(&target)?;
+        } else if let Some(orig) = item.original_path.as_ref() {
+            guard.validate_recovery_target(orig)?;
+            if let Some(parent) = orig.parent() {
+                let leaf = orig
+                    .file_name()
+                    .map(|n| portable_name(&n.to_string_lossy()))
+                    .unwrap_or_else(|| portable_name(&item.name));
+                guard.validate_recovery_target(&parent.join(leaf))?;
+            }
+        }
+    }
+
+    let forbidden = guard.recovery_forbidden_prefixes();
+    Ok(restore_trash_items(
+        &selected,
+        dest_dir,
+        conflict_policy,
+        dry_run,
+        &forbidden,
+    )?)
+}
+
 async fn emit_event(events: &mpsc::Sender<CoreEvent>, event: CoreEvent) {
     if let Err(err) = events.send(event).await {
         tracing::debug!(%err, "core event receiver dropped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broomie_platform::{PrivilegeLevel, StandardPaths};
+    use broomie_recovery::MACOS_TRASH_FDA_HINT;
+    use broomie_storage::AuditRecord;
+    use tempfile::TempDir;
+
+    #[test]
+    fn scan_trash_and_audit_undo_keeps_audit_sessions_when_trash_has_permission_notice()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = StorageDb::open_in_memory()?;
+        db.record_audit(&AuditRecord {
+            id: None,
+            session_id: "undo-sess-1".to_string(),
+            timestamp: Utc::now(),
+            cleaner_id: "system.downloads".to_string(),
+            path: "/Users/alice/Downloads/installer.dmg".to_string(),
+            size_bytes: 2048,
+            deletion_mode: "Trash".to_string(),
+            risk_level: "Safe".to_string(),
+            outcome: "Trashed".to_string(),
+            error_msg: None,
+        })?;
+
+        let notice = TrashPermissionNotice {
+            path: PathBuf::from("/Users/alice/.Trash"),
+            hint: MACOS_TRASH_FDA_HINT.to_string(),
+        };
+        let outcome = scan_trash_and_audit_undo_with_scanner(Some(&db), || {
+            Ok(TrashScanReport {
+                items: Vec::new(),
+                permission_notices: vec![notice.clone()],
+            })
+        })?;
+
+        assert!(outcome.items.is_empty());
+        assert_eq!(outcome.permission_notices, vec![notice]);
+        assert_eq!(outcome.sessions.len(), 1);
+        assert_eq!(outcome.sessions[0].session_id, "undo-sess-1");
+        assert_eq!(
+            outcome.sessions[0].unmatched_paths,
+            vec!["/Users/alice/Downloads/installer.dmg"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_trash_items_surfaces_permission_denied_when_item_missing_under_notice()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+        let err = restore_trash_items_with_scanner(
+            &["macos:/Users/alice/.Trash/foo".to_string()],
+            None,
+            broomie_recovery::ConflictPolicy::Rename,
+            true,
+            &guard,
+            || {
+                Ok(TrashScanReport {
+                    items: Vec::new(),
+                    permission_notices: vec![TrashPermissionNotice {
+                        path: PathBuf::from("/Users/alice/.Trash"),
+                        hint: MACOS_TRASH_FDA_HINT.to_string(),
+                    }],
+                })
+            },
+        )
+        .expect_err("missing item with FDA notice must surface PermissionDenied");
+
+        assert!(matches!(
+            err,
+            BroomieError::Recovery(RecoveryError::PermissionDenied { ref hint, .. })
+                if hint.contains("Full Disk Access")
+        ));
+        Ok(())
     }
 }

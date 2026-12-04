@@ -421,6 +421,19 @@ impl AppState {
             CoreEvent::HiddenSpaceInsightsReady(insights) => {
                 self.hidden_space_insights = insights;
             }
+            CoreEvent::HiddenSpaceInsightCleaned(res) => {
+                if res.succeeded {
+                    self.set_banner_only(
+                        StatusLevel::Success,
+                        format!("Hidden space cleanup succeeded: {}", res.command_display),
+                    );
+                } else {
+                    let err = res
+                        .error
+                        .unwrap_or_else(|| "Hidden space cleanup failed".to_string());
+                    self.set_banner_only(StatusLevel::Error, err);
+                }
+            }
             CoreEvent::LargeOldReady(entries) => {
                 self.finish_busy(BusyOp::DiskLargeOld);
                 let valid_paths: HashSet<&PathBuf> = entries.iter().map(|e| &e.path).collect();
@@ -934,13 +947,18 @@ impl AppState {
             | CoreEvent::TouchIdUpdated { .. }
             | CoreEvent::SlimCandidatesReady(_)
             | CoreEvent::SlimApplied(_) => {}
-            CoreEvent::TrashUndoReady { sessions, items } => {
+            CoreEvent::TrashUndoReady {
+                sessions,
+                items,
+                permission_notices,
+            } => {
                 self.finish_busy(BusyOp::RecoveryTrash);
                 let valid_ids: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
                 self.recovery_selected_trash_ids
                     .retain(|id| valid_ids.contains(id.as_str()));
                 self.recovery_undo_sessions = sessions;
                 self.recovery_trash_items = items;
+                self.recovery_trash_permission_notices = permission_notices;
                 self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::SnapshotsReady(snapshots) => {

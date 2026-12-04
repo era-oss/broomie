@@ -443,6 +443,25 @@ pub struct AuditUndoSession {
     pub total_bytes: u64,
 }
 
+/// Non-fatal permission warning recorded while scanning an OS Trash directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashPermissionNotice {
+    /// Trash directory path that failed to open due to `PermissionDenied`.
+    pub path: PathBuf,
+    /// Actionable user guidance (e.g. enabling Full Disk Access on macOS).
+    pub hint: String,
+}
+
+/// Combined outcome of scanning OS Trash directories, preserving accessible items and
+/// surfacing non-fatal permission notices instead of failing the whole scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashScanReport {
+    /// Trash entries discovered across accessible OS Trash directories.
+    pub items: Vec<TrashItem>,
+    /// Directories that could not be enumerated because access was denied.
+    pub permission_notices: Vec<TrashPermissionNotice>,
+}
+
 /// Snapshot backend provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SnapshotProvider {

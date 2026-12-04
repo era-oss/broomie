@@ -86,7 +86,10 @@ async fn connect_gui_backend(standalone: bool) -> Arc<dyn CoreBackend> {
     match connect_or_fallback(standalone, ClientKind::Gui).await {
         Ok(backend) => backend,
         Err(err) => {
-            tracing::warn!(%err, "failed to connect to daemon; falling back to local backend");
+            tracing::warn!(
+                %err,
+                "backend initialization failed; retrying local standalone backend"
+            );
             match RealCoreBackend::new() {
                 Ok(local) => Arc::new(local),
                 Err(local_err) => {

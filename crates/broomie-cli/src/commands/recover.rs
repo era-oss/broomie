@@ -8,8 +8,8 @@ use broomie_core::recovery::{
     LostPartitionReport, LostPartitionStatus, MediaCategory, Mp4RepairReport, PartitionConfidence,
     PartitionDiscoverySource, PartitionScheme, Recoverability, RecoveryCandidate,
     RecoveryExportSummary, RecoveryScanConfig, RecoveryScanSummary, RecoverySourceKind,
-    ScanCategories, SnapshotEntry, SnapshotInfo, SnapshotProvider, TrashItem, VirtualTreeNode,
-    supported_carving_format_count,
+    ScanCategories, SnapshotEntry, SnapshotInfo, SnapshotProvider, TrashItem,
+    TrashPermissionNotice, VirtualTreeNode, supported_carving_format_count,
 };
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent, RecoverySessionSummary};
 use miette::{IntoDiagnostic, miette};
@@ -28,6 +28,8 @@ use crate::output::{format_bytes, pad_display, write_json};
 pub struct RecoverTrashListOutput {
     pub sessions: Vec<AuditUndoSession>,
     pub items: Vec<TrashItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission_notices: Vec<TrashPermissionNotice>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -375,12 +377,20 @@ pub async fn run_recover(
 
 async fn fetch_trash_and_undo(
     backend: &Arc<dyn CoreBackend>,
-) -> miette::Result<(Vec<AuditUndoSession>, Vec<TrashItem>)> {
+) -> miette::Result<(
+    Vec<AuditUndoSession>,
+    Vec<TrashItem>,
+    Vec<TrashPermissionNotice>,
+)> {
     let events = run_command(backend, CoreCommand::ScanTrashAndAuditUndo).await?;
     events
         .into_iter()
         .find_map(|ev| match ev {
-            CoreEvent::TrashUndoReady { sessions, items } => Some((sessions, items)),
+            CoreEvent::TrashUndoReady {
+                sessions,
+                items,
+                permission_notices,
+            } => Some((sessions, items, permission_notices)),
             _ => None,
         })
         .ok_or_else(|| miette!("backend did not emit TrashUndoReady event"))
@@ -402,7 +412,7 @@ async fn run_undo(
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let (sessions, _items) = fetch_trash_and_undo(backend).await?;
+    let (sessions, _items, permission_notices) = fetch_trash_and_undo(backend).await?;
     let target_session = if let Some(ref sid) = args.session {
         sessions
             .iter()
@@ -422,6 +432,14 @@ async fn run_undo(
         .map(|i| i.id.clone())
         .collect();
     if item_ids.is_empty() {
+        if let Some(notice) = permission_notices.first() {
+            return Err(miette!(
+                "clean session '{}' cannot match items in {}: {}",
+                target_session.session_id,
+                notice.path.display(),
+                notice.hint
+            ));
+        }
         return Err(miette!(
             "clean session '{}' has no matched items remaining in Trash",
             target_session.session_id
@@ -502,7 +520,7 @@ async fn run_trash(
         return write_export_summary_human(out, &summary, "Trash Restore");
     }
 
-    let (sessions, mut items) = fetch_trash_and_undo(backend).await?;
+    let (sessions, mut items, permission_notices) = fetch_trash_and_undo(backend).await?;
     if let Some(ref q) = args.search {
         let needle = q.trim().to_ascii_lowercase();
         if !needle.is_empty() {
@@ -521,7 +539,18 @@ async fn run_trash(
     }
 
     if args.json {
-        return write_json(out, &RecoverTrashListOutput { sessions, items });
+        return write_json(
+            out,
+            &RecoverTrashListOutput {
+                sessions,
+                items,
+                permission_notices,
+            },
+        );
+    }
+
+    for notice in &permission_notices {
+        writeln!(out, "Notice ({}): {}", notice.path.display(), notice.hint).into_diagnostic()?;
     }
 
     writeln!(out, "Reversible Broomie Sessions: {}", sessions.len()).into_diagnostic()?;

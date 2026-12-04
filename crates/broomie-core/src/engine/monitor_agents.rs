@@ -279,11 +279,7 @@ impl RealCoreBackend {
         let db_path = self.paths.broomie_telemetry_db();
         let sentinel_events = tokio::task::spawn_blocking(
             move || -> Result<Vec<SentinelEventRecord>, BroomieError> {
-                let storage = if let Some(existing) = existing_storage {
-                    Some(existing)
-                } else {
-                    StorageDb::open_read_only(&db_path)?.map(Arc::new)
-                };
+                let storage = super::open_storage_or_read_only(existing_storage, &db_path)?;
                 if let Some(db) = storage {
                     Ok(db.list_sentinel_events(limit)?)
                 } else {
@@ -361,10 +357,13 @@ impl RealCoreBackend {
         let existing_storage = self.storage.clone();
         let db_path = self.paths.broomie_telemetry_db();
         let updated = tokio::task::spawn_blocking(move || -> Result<bool, BroomieError> {
-            let db = if let Some(existing) = existing_storage {
-                existing
+            let storage = if let Some(existing) = existing_storage {
+                Some(existing)
             } else {
-                Arc::new(StorageDb::open(&db_path)?)
+                super::open_storage_rw_graceful(&db_path)?.map(Arc::new)
+            };
+            let Some(db) = storage else {
+                return Ok(false);
             };
             Ok(db.acknowledge_sentinel_event(id)?)
         })
@@ -595,7 +594,7 @@ impl RealCoreBackend {
                 let storage = if let Some(existing) = existing_storage {
                     Some(existing)
                 } else if read_only {
-                    StorageDb::open_read_only(&db_path)?.map(Arc::new)
+                    super::open_storage_ro_graceful(&db_path)?.map(Arc::new)
                 } else {
                     None
                 };

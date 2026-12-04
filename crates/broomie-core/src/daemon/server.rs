@@ -532,8 +532,11 @@ impl DaemonServer {
     }
 
     /// Serves incoming clients on an already-bound [`DaemonServer`] until shutdown or idle exit.
-    pub async fn serve(mut self) -> Result<(), BroomieError> {
-        let state = Arc::clone(&self.state);
+    pub async fn serve(self) -> Result<(), BroomieError> {
+        let Self {
+            mut listener,
+            state,
+        } = self;
         let mut clients = tokio::task::JoinSet::new();
         let warm_task = tokio::spawn(run_warm_telemetry_loop(Arc::clone(&state)));
         let maintenance_task =
@@ -581,7 +584,7 @@ impl DaemonServer {
                     idle_deadline = compute_idle_deadline(&state, state.idle_duration);
                 }
 
-                accept_res = self.listener.accept() => {
+                accept_res = listener.accept() => {
                     match accept_res {
                         Ok(stream) => {
                             state.connected_clients.fetch_add(1, Ordering::SeqCst);
@@ -620,6 +623,10 @@ impl DaemonServer {
         }
 
         state.shutdown.cancel();
+        // Close and unlink the listener immediately so upgrading clients do not connect into
+        // the kernel listen backlog or collide with AddrInUse while existing sessions drain.
+        listener.cleanup();
+        drop(listener);
         // Let live sessions finish their final frames (e.g. `ShutdownAck`) instead of
         // tearing the runtime down mid-write, which makes clients observe a dropped IPC link.
         let drain_deadline = Duration::from_secs(5);
@@ -638,7 +645,6 @@ impl DaemonServer {
         if let Some(handle) = sentinel_task {
             drop(handle.await);
         }
-        self.listener.cleanup();
         Ok(())
     }
 }
@@ -847,9 +853,10 @@ async fn handle_client_connection(
     };
     let ClientFrame::Hello {
         protocol_version: _,
-        binary_version: _,
-        build_id: _,
-        client_kind: _,
+        binary_version: client_version,
+        build_id: client_build_id,
+        client_kind,
+        storage_schema_version: client_schema_version,
     } = first_frame
     else {
         drop(
@@ -867,6 +874,15 @@ async fn handle_client_connection(
         ));
     };
 
+    tracing::debug!(
+        ?client_kind,
+        %client_version,
+        %client_build_id,
+        ?client_schema_version,
+        server_schema = broomie_storage::LATEST_SCHEMA_VERSION,
+        "accepted daemon client handshake"
+    );
+
     let backend_for_elev = Arc::clone(&state.backend);
     let passwordless_elevation =
         tokio::task::spawn_blocking(move || backend_for_elev.has_passwordless_elevation())
@@ -877,6 +893,7 @@ async fn handle_client_connection(
         protocol_version: DAEMON_PROTOCOL_VERSION,
         binary_version: env!("CARGO_PKG_VERSION").to_string(),
         build_id: build_id().to_string(),
+        storage_schema_version: Some(broomie_storage::LATEST_SCHEMA_VERSION),
         pid: std::process::id(),
         uptime_secs: state.started_at.elapsed().as_secs(),
         persistent: state.is_persistent(),

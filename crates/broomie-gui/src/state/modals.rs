@@ -5,7 +5,7 @@ use broomie_core::cleaners::CleanItem;
 use broomie_core::monitor::ReapAction;
 use broomie_core::platform::ElevationPlan;
 use broomie_core::recovery::ConflictPolicy;
-use broomie_core::{DeletionMode, OptimizationRecommendation};
+use broomie_core::{DeletionMode, HiddenSpaceInsightAction, OptimizationRecommendation};
 use serde::{Deserialize, Serialize};
 
 use super::GuiSection;
@@ -156,6 +156,15 @@ pub enum GuiConfirmAction {
     },
     ApplyUpdate,
     StopDaemon,
+    RunHiddenSpaceInsightCleanup {
+        insight_id: String,
+        label: String,
+        path: PathBuf,
+        size_bytes: u64,
+        action: HiddenSpaceInsightAction,
+        command_display: String,
+        impact_summary: String,
+    },
 }
 
 /// Unified confirmation dialog state for destructive, elevated, or system-mutating actions.

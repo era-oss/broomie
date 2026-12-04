@@ -1836,8 +1836,21 @@ mod rune_headless_tests {
         assert!(rt.find("log-filter-warnings").is_some());
         assert!(rt.find("log-clear-btn").is_some());
         assert!(rt.find("log-entry-0").is_some());
+        assert!(rt.find("right-inspector-pane").is_none());
+        let (lx, ly) = rt.find("log-entry-0").expect("log-entry-0");
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        rt.frame(0.0);
+        assert!(rt.find("log-detail-dialog").is_some());
         assert!(rt.find("log-detail-panel").is_some());
         assert!(rt.find("log-bug-report-preview").is_some());
+        let (cx, cy) = rt
+            .find("log-detail-close-btn")
+            .expect("log-detail-close-btn");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert!(rt.find("log-detail-dialog").is_none());
     }
 
     #[tokio::test]
@@ -1955,7 +1968,17 @@ mod rune_headless_tests {
         rt.pointer_up(lx, ly);
         rt.frame(0.0);
         assert!(rt.state.selected_log_id.is_some());
+        assert!(rt.state.log_detail_modal_open);
+        assert!(rt.find("log-detail-dialog").is_some());
         assert!(rt.find("log-detail-panel").is_some());
+
+        let (cx, cy) = rt
+            .find("log-detail-close-btn")
+            .expect("log-detail-close-btn");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert!(!rt.state.log_detail_modal_open);
 
         // Navigate to Disk, change threshold preset, and toggle large-file-0.
         let (dx, dy) = rt.find(GuiSection::Disk.nav_key()).expect("nav-disk");
@@ -5908,4 +5931,920 @@ paths = ["~/.cache/demo-pack/*.tmp"]
     assert_eq!(rows[0].role_label, "ACP Adapter");
     assert_eq!(rows[1].role_label, "Sandbox Runtime");
     assert_eq!(rows[2].role_label, "Agent Daemon");
+}
+
+#[test]
+fn cleanup_select_all_deselect_all_respects_filters_mutual_exclusion_and_sizes() {
+    use broomie_core::Language;
+    use broomie_core::cleaners::dev::docker::DOCKER_DANGLING_IMAGE_PRUNE_ID;
+    use broomie_core::cleaners::{AgentStorageEntry, AgentStorageKind, AgentStorageReport};
+    use broomie_gui::state::cleaner::{CleanSelectionStats, format_selection_summary};
+    use broomie_gui::state::{CleanerCategoryFilter, RiskFilter};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::new(backend.profile(), backend.config());
+
+    // Empty state edge case: all-selected checks must return false and toggles must not panic.
+    assert!(!state.are_all_filtered_cleaner_items_selected());
+    assert!(!state.are_all_filtered_dev_cache_items_selected());
+    assert!(!state.are_all_external_items_selected());
+    assert!(!state.are_all_agent_storage_selected());
+    assert_eq!(
+        state.cleaner_selection_stats(),
+        CleanSelectionStats::default()
+    );
+    assert_eq!(
+        format_selection_summary(Language::En, false, state.cleaner_selection_stats()),
+        "Not scanned yet"
+    );
+    assert_eq!(
+        format_selection_summary(Language::Vi, false, state.cleaner_selection_stats()),
+        "Chưa quét"
+    );
+    state.toggle_select_all_cleaner_items();
+    state.toggle_select_all_dev_cache_items();
+    state.toggle_select_all_external_items();
+    state.toggle_select_all_agent_storage();
+    assert!(state.selected_clean_ids.is_empty());
+    assert!(state.selected_external_ids.is_empty());
+    assert!(state.selected_agent_storage_ids.is_empty());
+
+    let elev_plan = Some(ElevationPlan {
+        tool: ElevationTool::Sudo,
+        command: "sudo".to_string(),
+        args: vec!["journalctl".to_string(), "--vacuum-time=7d".to_string()],
+        description: "Requires admin access".to_string(),
+        requires_tty: true,
+        target_program: "journalctl".to_string(),
+        target_args: vec!["--vacuum-time=7d".to_string()],
+        supports_password_stdin: true,
+    });
+    let make_item = |id: &str,
+                     category: CleanerCategory,
+                     risk: RiskLevel,
+                     size_bytes: u64,
+                     selected_by_default: bool,
+                     elev: Option<ElevationPlan>| CleanItem {
+        id: id.to_string(),
+        cleaner_id: "test.cleaner".to_string(),
+        label: id.to_string(),
+        path: PathBuf::from(format!("/tmp/{id}")),
+        allowed_root: Some(PathBuf::from("/tmp")),
+        size_bytes,
+        file_count: 1,
+        category,
+        risk,
+        method: CleanMethod::FileDelete,
+        selected_by_default,
+        requires_elevation: elev,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+
+    // Populate both Cleaner and Dev Caches (including conflicting Docker prune items).
+    state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Deep,
+        items: vec![
+            make_item(
+                "sys:cache",
+                CleanerCategory::System,
+                RiskLevel::Safe,
+                100,
+                true,
+                None,
+            ),
+            make_item(
+                "sys:journal",
+                CleanerCategory::System,
+                RiskLevel::Moderate,
+                400,
+                false,
+                elev_plan,
+            ),
+            make_item(
+                "brw:cache",
+                CleanerCategory::Browser,
+                RiskLevel::Safe,
+                200,
+                true,
+                None,
+            ),
+            make_item(
+                "brw:cookies",
+                CleanerCategory::Browser,
+                RiskLevel::Caution,
+                50,
+                false,
+                None,
+            ),
+            make_item(
+                DOCKER_IMAGE_PRUNE_ID,
+                CleanerCategory::DevGlobal,
+                RiskLevel::Moderate,
+                1_000,
+                true,
+                None,
+            ),
+            make_item(
+                DOCKER_DANGLING_IMAGE_PRUNE_ID,
+                CleanerCategory::DevGlobal,
+                RiskLevel::Safe,
+                300,
+                false,
+                None,
+            ),
+            make_item(
+                DOCKER_CONTAINER_PRUNE_ID,
+                CleanerCategory::DevGlobal,
+                RiskLevel::Moderate,
+                500,
+                true,
+                None,
+            ),
+            make_item(
+                DOCKER_SYSTEM_PRUNE_ID,
+                CleanerCategory::DevGlobal,
+                RiskLevel::Caution,
+                2_000,
+                false,
+                None,
+            ),
+            make_item(
+                "dev:cargo",
+                CleanerCategory::DevGlobal,
+                RiskLevel::Safe,
+                700,
+                true,
+                None,
+            ),
+        ],
+        total_bytes: 0,
+        selected_bytes: 0,
+        duration_ms: 1,
+    }));
+
+    // Cleaner stats must count ONLY cleaner items (750 B total, 300 B default selected) — NOT Dev Caches.
+    let c_stats0 = state.cleaner_selection_stats();
+    assert_eq!(c_stats0.section_count, 4);
+    assert_eq!(c_stats0.section_selected_count, 2);
+    assert_eq!(c_stats0.section_total_bytes, 750);
+    assert_eq!(c_stats0.section_selected_bytes, 300);
+    assert!(!state.are_all_filtered_cleaner_items_selected());
+
+    // Toggle Select All in Cleaner -> selects all 4 cleaner items (750 B), leaving Dev selection intact.
+    state.toggle_select_all_cleaner_items();
+    assert!(state.are_all_filtered_cleaner_items_selected());
+    let c_stats_all = state.cleaner_selection_stats();
+    assert_eq!(c_stats_all.visible_selected_count, 4);
+    assert_eq!(c_stats_all.visible_selected_bytes, 750);
+    assert!(state.is_item_selected("dev:cargo"));
+    assert_eq!(
+        state.scan_summary.as_ref().unwrap().selected_bytes,
+        750 + 1_000 + 500 + 700
+    );
+
+    // Toggle again -> Deselect All clears all 4 cleaner items, keeping Dev items selected.
+    state.toggle_select_all_cleaner_items();
+    assert!(!state.are_all_filtered_cleaner_items_selected());
+    let c_stats_none = state.cleaner_selection_stats();
+    assert_eq!(c_stats_none.visible_selected_count, 0);
+    assert_eq!(c_stats_none.visible_selected_bytes, 0);
+    assert!(state.is_item_selected("dev:cargo"));
+
+    // Filter to Browser only -> Select All selects ONLY Browser items, preserving System selections.
+    state.toggle_item_selection("sys:cache");
+    state.cleaner_category_filter = CleanerCategoryFilter::Browser;
+    assert!(!state.are_all_filtered_cleaner_items_selected());
+    state.toggle_select_all_cleaner_items();
+    assert!(state.are_all_filtered_cleaner_items_selected());
+    assert!(state.is_item_selected("brw:cache"));
+    assert!(state.is_item_selected("brw:cookies"));
+    assert!(state.is_item_selected("sys:cache"));
+    assert!(!state.is_item_selected("sys:journal"));
+    let filtered_stats = state.cleaner_selection_stats();
+    assert_eq!(filtered_stats.visible_count, 2);
+    assert_eq!(filtered_stats.visible_selected_count, 2);
+    assert_eq!(filtered_stats.visible_selected_bytes, 250);
+    assert_eq!(filtered_stats.section_selected_count, 3);
+    assert_eq!(filtered_stats.section_selected_bytes, 350);
+    assert!(
+        format_selection_summary(Language::En, true, filtered_stats)
+            .contains("Shown: 2 / 2 selected")
+    );
+    assert!(
+        format_selection_summary(Language::Vi, true, filtered_stats)
+            .contains("Đang hiện: 2 / 2 đã chọn")
+    );
+
+    // Toggle again while filtered to Browser -> deselects ONLY Browser items; sys:cache stays selected.
+    state.toggle_select_all_cleaner_items();
+    assert!(!state.are_all_filtered_cleaner_items_selected());
+    assert!(!state.is_item_selected("brw:cache"));
+    assert!(!state.is_item_selected("brw:cookies"));
+    assert!(state.is_item_selected("sys:cache"));
+
+    // Select Safe with RiskFilter::All & Category::All selects only safe non-elevated items.
+    state.cleaner_category_filter = CleanerCategoryFilter::All;
+    state.cleaner_risk_filter = RiskFilter::All;
+    state.clear_cleaner_selection();
+    state.select_safe_cleaner_items();
+    assert!(state.is_item_selected("sys:cache"));
+    assert!(state.is_item_selected("brw:cache"));
+    assert!(!state.is_item_selected("sys:journal"));
+    assert!(!state.is_item_selected("brw:cookies"));
+
+    // Dev Caches Select All / Deselect All respects Docker Full vs Granular mutual exclusion.
+    state.clear_dev_cache_selection();
+    assert!(!state.are_all_filtered_dev_cache_items_selected());
+    state.toggle_select_all_dev_cache_items();
+    assert!(
+        state.are_all_filtered_dev_cache_items_selected(),
+        "must treat mutually exclusive prune items as fully selected"
+    );
+    let has_full = state.is_item_selected(DOCKER_SYSTEM_PRUNE_ID);
+    let has_granular = state.is_item_selected(DOCKER_IMAGE_PRUNE_ID)
+        || state.is_item_selected(DOCKER_DANGLING_IMAGE_PRUNE_ID)
+        || state.is_item_selected(DOCKER_CONTAINER_PRUNE_ID);
+    assert!(has_full ^ has_granular);
+    assert!(
+        !(state.is_item_selected(DOCKER_IMAGE_PRUNE_ID)
+            && state.is_item_selected(DOCKER_DANGLING_IMAGE_PRUNE_ID))
+    );
+    assert!(state.is_item_selected("dev:cargo"));
+    let d_stats = state.dev_cache_selection_stats();
+    assert!(d_stats.visible_selected_bytes > 0);
+    assert!(d_stats.visible_selected_bytes <= d_stats.visible_total_bytes);
+
+    // Toggling again deselects all Dev Cache items without disturbing Cleaner selections.
+    state.toggle_select_all_dev_cache_items();
+    assert!(!state.are_all_filtered_dev_cache_items_selected());
+    assert_eq!(state.dev_cache_selection_stats().visible_selected_count, 0);
+    assert_eq!(state.dev_cache_selection_stats().visible_selected_bytes, 0);
+    assert!(state.is_item_selected("sys:cache"));
+
+    // External Volume Select All / Deselect All.
+    state.external_items = vec![
+        make_item(
+            "ext:1",
+            CleanerCategory::Disk,
+            RiskLevel::Safe,
+            128,
+            false,
+            None,
+        ),
+        make_item(
+            "ext:2",
+            CleanerCategory::Disk,
+            RiskLevel::Moderate,
+            256,
+            true,
+            None,
+        ),
+    ];
+    state.selected_external_ids.insert("ext:2".to_string());
+    assert!(!state.are_all_external_items_selected());
+    state.toggle_select_all_external_items();
+    assert!(state.are_all_external_items_selected());
+    assert_eq!(state.external_selection_stats(), (2, 2, 384, 384));
+    state.toggle_select_all_external_items();
+    assert!(!state.are_all_external_items_selected());
+    assert_eq!(state.external_selection_stats(), (0, 2, 0, 384));
+
+    // Agent Storage Select All / Deselect All.
+    state.agent_storage = Some(AgentStorageReport {
+        entries: vec![
+            AgentStorageEntry {
+                id: "ag:1".to_string(),
+                agent_name: "Claude".to_string(),
+                kind: AgentStorageKind::ClaudeTranscripts,
+                path: PathBuf::from("/tmp/ag1"),
+                size_bytes: 512,
+                item_count: 3,
+                age_days: 10,
+                can_vacuum: false,
+                is_selected_by_default: true,
+                safe_action_hint: "Archive".to_string(),
+            },
+            AgentStorageEntry {
+                id: "ag:2".to_string(),
+                agent_name: "Codex".to_string(),
+                kind: AgentStorageKind::CodexLogs,
+                path: PathBuf::from("/tmp/ag2"),
+                size_bytes: 1024,
+                item_count: 5,
+                age_days: 20,
+                can_vacuum: false,
+                is_selected_by_default: false,
+                safe_action_hint: "Trash".to_string(),
+            },
+        ],
+        total_bytes: 1536,
+        advisories: Vec::new(),
+    });
+    state.selected_agent_storage_ids.insert("ag:1".to_string());
+    assert!(!state.are_all_agent_storage_selected());
+    state.toggle_select_all_agent_storage();
+    assert!(state.are_all_agent_storage_selected());
+    assert_eq!(state.agent_storage_selection_stats(), (2, 2, 1536, 1536));
+    state.toggle_select_all_agent_storage();
+    assert!(!state.are_all_agent_storage_selected());
+    assert_eq!(state.agent_storage_selection_stats(), (0, 2, 0, 1536));
+}
+
+#[cfg(feature = "rune-ui")]
+#[tokio::test]
+async fn headless_cleanup_select_all_button_visible_above_table_and_toggles_across_views() {
+    use broomie_gui::state::{CleanerCategoryFilter, DevCachesSubView, GuiAction};
+    use broomie_gui::{GuiHost, new_headless_runtime};
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+    adapter
+        .refresh_section(&mut state, GuiSection::Cleaner)
+        .await
+        .expect("refresh cleaner");
+    adapter
+        .refresh_section(&mut state, GuiSection::DevCaches)
+        .await
+        .expect("refresh dev caches");
+
+    // Add enough Cleaner items to force the table to max height (480px) so Select All MUST live above it.
+    if let Some(scan) = &mut state.scan_summary {
+        for idx in 0..25 {
+            scan.items.push(CleanItem {
+                id: format!("extra:cache:{idx:02}"),
+                cleaner_id: "test.extra".to_string(),
+                label: format!("Extra Cache {idx:02}"),
+                path: PathBuf::from(format!("/tmp/extra_{idx:02}")),
+                allowed_root: Some(PathBuf::from("/tmp")),
+                size_bytes: 1024 * 1024,
+                file_count: 1,
+                category: CleanerCategory::System,
+                risk: if idx % 2 == 0 {
+                    RiskLevel::Safe
+                } else {
+                    RiskLevel::Moderate
+                },
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            });
+        }
+    }
+    state.section = GuiSection::Cleaner;
+
+    let mut rt = new_headless_runtime(state, (1280.0, 820.0));
+    rt.frame(0.0);
+    rt.frame(0.05);
+
+    let sel_btn_y = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("cleaner-select-all-btn"))
+        .expect("cleaner-select-all-btn rendered")
+        .rect[1];
+    let first_row_y = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("cleaner-item-0"))
+        .expect("cleaner-item-0 rendered")
+        .rect[1];
+    assert!(
+        sel_btn_y < first_row_y && sel_btn_y < 320.0,
+        "Select All button (y={sel_btn_y}) must appear visibly above the table (first row y={first_row_y})"
+    );
+
+    let btn_text_before = rt
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.label().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert!(btn_text_before.iter().any(|l| l == "Select All"));
+
+    // Click Select All -> selects all Cleaner items and flips label to Deselect All.
+    let (sx, sy) = rt
+        .find("cleaner-select-all-btn")
+        .expect("cleaner-select-all-btn");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.0);
+    assert!(rt.state.are_all_filtered_cleaner_items_selected());
+    let stats_all = rt.state.cleaner_selection_stats();
+    assert_eq!(stats_all.visible_selected_count, stats_all.visible_count);
+    let labels_after_select = rt
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.label().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert!(labels_after_select.iter().any(|l| l == "Deselect All"));
+
+    // Click Deselect All -> clears visible Cleaner selections and flips back to Select All.
+    let (dx, dy) = rt
+        .find("cleaner-select-all-btn")
+        .expect("cleaner-select-all-btn");
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(0.0);
+    assert!(!rt.state.are_all_filtered_cleaner_items_selected());
+    assert_eq!(rt.state.cleaner_selection_stats().visible_selected_count, 0);
+
+    // Vietnamese locale switches Select All <-> Deselect All labels properly and renders cleanly at narrow 960x620.
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::SetLanguagePreview(broomie_core::Language::Vi),
+        );
+    });
+    rt.frame(0.0);
+    let vi_before = rt
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.label().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert!(vi_before.iter().any(|l| l == "Chọn tất cả"));
+    let (vx, vy) = rt
+        .find("cleaner-select-all-btn")
+        .expect("cleaner-select-all-btn");
+    rt.pointer_down(vx, vy);
+    rt.pointer_up(vx, vy);
+    rt.frame(0.0);
+    let vi_after = rt
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.label().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert!(vi_after.iter().any(|l| l == "Bỏ chọn tất cả"));
+    rt.set_viewport((960.0, 620.0), 1.0);
+    rt.frame(0.0);
+    let narrow_audit = broomie_gui::preview::audit_runtime_layout(&rt, (960.0, 620.0));
+    assert!(
+        narrow_audit.overflow_elements.is_empty(),
+        "narrow cleaner overflow: {:?}",
+        narrow_audit.overflow_elements
+    );
+    rt.set_viewport((1280.0, 820.0), 1.0);
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::SetLanguagePreview(broomie_core::Language::En),
+        );
+    });
+    rt.frame(0.0);
+
+    // Switch to External Volume tab -> verify Select All / Deselect All button works with zero overflows.
+    rt.update(|s, tx| {
+        s.external_items = vec![CleanItem {
+            id: "ext:test:1".to_string(),
+            cleaner_id: "external".to_string(),
+            label: "Ext Junk".to_string(),
+            path: PathBuf::from("/mnt/usb/.Trashes"),
+            allowed_root: Some(PathBuf::from("/mnt/usb")),
+            size_bytes: 4096,
+            file_count: 2,
+            category: CleanerCategory::Disk,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        }];
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::SetCleanerCategoryFilter(CleanerCategoryFilter::ExternalVolume),
+        );
+    });
+    rt.frame(0.0);
+    let ext_audit = broomie_gui::preview::audit_runtime_layout(&rt, (1280.0, 820.0));
+    assert!(
+        ext_audit.overflow_elements.is_empty(),
+        "external volume overflow: {:?}",
+        ext_audit.overflow_elements
+    );
+    let (ex, ey) = rt
+        .find("external-select-all-btn")
+        .expect("external-select-all-btn");
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    rt.frame(0.0);
+    assert!(rt.state.are_all_external_items_selected());
+    let (ex2, ey2) = rt
+        .find("external-select-all-btn")
+        .expect("external-select-all-btn");
+    rt.pointer_down(ex2, ey2);
+    rt.pointer_up(ex2, ey2);
+    rt.frame(0.0);
+    assert!(!rt.state.are_all_external_items_selected());
+
+    // Switch to Dev & AI Caches -> verify Select All / Deselect All button works with zero overflows.
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::DevCaches));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("dev-selection-summary").is_some());
+    let dev_audit = broomie_gui::preview::audit_runtime_layout(&rt, (1280.0, 820.0));
+    assert!(
+        dev_audit.overflow_elements.is_empty(),
+        "dev caches overflow: {:?}",
+        dev_audit.overflow_elements
+    );
+    let (dvx, dvy) = rt.find("dev-select-all-btn").expect("dev-select-all-btn");
+    rt.pointer_down(dvx, dvy);
+    rt.pointer_up(dvx, dvy);
+    rt.frame(0.0);
+    assert!(rt.state.are_all_filtered_dev_cache_items_selected());
+    let (dvx2, dvy2) = rt.find("dev-select-all-btn").expect("dev-select-all-btn");
+    rt.pointer_down(dvx2, dvy2);
+    rt.pointer_up(dvx2, dvy2);
+    rt.frame(0.0);
+    assert!(!rt.state.are_all_filtered_dev_cache_items_selected());
+
+    // Switch to Agent Storage subview -> verify Select All / Deselect All button works with zero overflows.
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::SetDevCachesSubView(DevCachesSubView::AgentStorage),
+        );
+    });
+    rt.frame(0.0);
+    let ag_audit = broomie_gui::preview::audit_runtime_layout(&rt, (1280.0, 820.0));
+    assert!(
+        ag_audit.overflow_elements.is_empty(),
+        "agent storage overflow: {:?}",
+        ag_audit.overflow_elements
+    );
+    let (ax, ay) = rt
+        .find("agent-storage-select-all-btn")
+        .expect("agent-storage-select-all-btn");
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(0.0);
+    assert!(rt.state.are_all_agent_storage_selected());
+    let (ax2, ay2) = rt
+        .find("agent-storage-select-all-btn")
+        .expect("agent-storage-select-all-btn");
+    rt.pointer_down(ax2, ay2);
+    rt.pointer_up(ax2, ay2);
+    rt.frame(0.0);
+    assert!(!rt.state.are_all_agent_storage_selected());
+}
+
+#[test]
+fn trash_undo_ready_with_permission_notice_preserves_audit_sessions_without_error_logs() {
+    use broomie_core::recovery::{
+        AuditUndoSession, MACOS_TRASH_FDA_HINT, TrashItem, TrashPermissionNotice,
+    };
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::new(backend.profile(), backend.config());
+    state.section = GuiSection::Recovery;
+    state.busy = true;
+
+    let now = chrono::Utc::now();
+    let notice = TrashPermissionNotice {
+        path: PathBuf::from("/Users/alice/.Trash"),
+        hint: MACOS_TRASH_FDA_HINT.to_string(),
+    };
+    let session = AuditUndoSession {
+        session_id: "sess-audit-1".to_string(),
+        cleaner_ids: vec!["system.downloads".to_string()],
+        timestamp: now,
+        matched_items: Vec::new(),
+        unmatched_paths: vec!["/Users/alice/Downloads/old.dmg".to_string()],
+        total_bytes: 0,
+    };
+
+    state.apply_event(CoreEvent::TrashUndoReady {
+        sessions: vec![session],
+        items: Vec::new(),
+        permission_notices: vec![notice.clone()],
+    });
+
+    assert!(state.recovery.loaded_once);
+    assert!(!state.busy);
+    assert!(state.diagnostic_logs.is_empty());
+    assert_eq!(state.unread_error_count, 0);
+    assert!(state.toasts.is_empty());
+    assert_eq!(state.recovery.audit_undo_sessions.len(), 1);
+    assert_eq!(state.recovery.trash_permission_notices, vec![notice]);
+    assert!(state.status_message.contains("Full Disk Access"));
+
+    // Subsequent scan after FDA is granted clears permission notices and populates Trash items.
+    let item = TrashItem {
+        id: "macos:/Users/alice/.Trash/old.dmg".to_string(),
+        name: "old.dmg".to_string(),
+        trash_path: PathBuf::from("/Users/alice/.Trash/old.dmg"),
+        metadata_path: None,
+        original_path: Some(PathBuf::from("/Users/alice/Downloads/old.dmg")),
+        deleted_at: Some(now),
+        size_bytes: 1024,
+        is_dir: false,
+        source_trash_dir: PathBuf::from("/Users/alice/.Trash"),
+    };
+    state.apply_event(CoreEvent::TrashUndoReady {
+        sessions: vec![AuditUndoSession {
+            session_id: "sess-audit-1".to_string(),
+            cleaner_ids: vec!["system.downloads".to_string()],
+            timestamp: now,
+            matched_items: vec![item.clone()],
+            unmatched_paths: Vec::new(),
+            total_bytes: 1024,
+        }],
+        items: vec![item],
+        permission_notices: Vec::new(),
+    });
+    assert!(state.recovery.trash_permission_notices.is_empty());
+    assert_eq!(state.recovery.trash_items.len(), 1);
+    assert!(!state.status_message.contains("Full Disk Access"));
+}
+
+#[cfg(feature = "rune-ui")]
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn headless_hidden_space_insights_confirm_execute_and_result_flow() {
+    use broomie_core::analyzer::HiddenSpaceInsight;
+    use broomie_core::{HiddenSpaceInsightAction, HiddenSpaceInsightCleanResult, Language};
+    use broomie_gui::new_headless_runtime;
+    use broomie_gui::state::{AgeThresholdFilter, DiskSubView, GuiConfirmAction, GuiToastLevel};
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+    state.section = GuiSection::Disk;
+    state.disk_subview = DiskSubView::SpaceLens;
+    state.hidden_space_insights = vec![
+        HiddenSpaceInsight {
+            id: "xcode_simulators".to_string(),
+            label: "Xcode Simulators".to_string(),
+            path: PathBuf::from("/Users/test/Library/Developer/CoreSimulator/Devices"),
+            size_bytes: 12 * 1024 * 1024 * 1024,
+            hint: "Run: xcrun simctl delete unavailable".to_string(),
+        },
+        HiddenSpaceInsight {
+            id: "xcode_derived_data".to_string(),
+            label: "Xcode DerivedData".to_string(),
+            path: PathBuf::from("/Users/test/Library/Developer/Xcode/DerivedData"),
+            size_bytes: 4 * 1024 * 1024 * 1024,
+            hint: "Safe to delete stale build intermediates.".to_string(),
+        },
+        HiddenSpaceInsight {
+            id: "old_downloads_90d".to_string(),
+            label: "Downloads (90d+ old)".to_string(),
+            path: PathBuf::from("/Users/test/Downloads"),
+            size_bytes: 2 * 1024 * 1024 * 1024,
+            hint: "Review old installers and archives.".to_string(),
+        },
+        HiddenSpaceInsight {
+            id: "ios_backups".to_string(),
+            label: "iOS Device Backups".to_string(),
+            path: PathBuf::from("/Users/test/Library/Application Support/MobileSync/Backup"),
+            size_bytes: 8 * 1024 * 1024 * 1024,
+            hint: "Manage encrypted device backups in Finder.".to_string(),
+        },
+    ];
+
+    let mut rt = new_headless_runtime(state, (1280.0, 2800.0));
+    rt.frame(0.0);
+    rt.frame(0.05);
+
+    // 1. Insight card, Run buttons, command previews, Review button, and Manual badge render.
+    let elems = rt.elements();
+    for key in [
+        "disk-insights-card",
+        "disk-hidden-insight-0",
+        "disk-hidden-insight-run-0",
+        "disk-hidden-insight-cmd-0",
+        "disk-hidden-insight-1",
+        "disk-hidden-insight-run-1",
+        "disk-hidden-insight-cmd-1",
+        "disk-hidden-insight-2",
+        "disk-hidden-insight-review-2",
+        "disk-hidden-insight-3",
+        "disk-hidden-insight-manual-3",
+    ] {
+        assert!(
+            elems.iter().any(|e| e.key.as_deref() == Some(key)),
+            "expected key `{key}` in Disk insights card"
+        );
+    }
+    let labels_en: Vec<String> = rt
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.label().map(str::to_owned))
+        .collect();
+    assert!(labels_en.iter().any(|l| l == "Run Command"));
+    assert!(labels_en.iter().any(|l| l == "Review 90d+ Files"));
+
+    // 2. Clicking Run on Xcode DerivedData opens confirmation modal without executing immediately.
+    let (rx1, ry1) = rt
+        .find("disk-hidden-insight-run-1")
+        .expect("disk-hidden-insight-run-1");
+    rt.pointer_down(rx1, ry1);
+    rt.pointer_up(rx1, ry1);
+    rt.frame(0.0);
+
+    assert!(rt.state.hidden_insight_running.is_none());
+    match rt.state.confirm_modal.as_ref().map(|m| &m.action) {
+        Some(GuiConfirmAction::RunHiddenSpaceInsightCleanup {
+            insight_id,
+            action,
+            command_display,
+            ..
+        }) => {
+            assert_eq!(insight_id, "xcode_derived_data");
+            assert_eq!(*action, HiddenSpaceInsightAction::TrashXcodeDerivedData);
+            assert!(command_display.contains("Move to Trash:"));
+        }
+        other => panic!("expected insight confirm modal, got {other:?}"),
+    }
+    let modal_elems = rt.elements();
+    assert!(
+        modal_elems
+            .iter()
+            .any(|e| e.key.as_deref() == Some("confirm-modal"))
+    );
+    assert!(
+        modal_elems
+            .iter()
+            .any(|e| e.key.as_deref() == Some("confirm-insight-details"))
+    );
+    assert!(
+        modal_elems
+            .iter()
+            .any(|e| e.key.as_deref() == Some("confirm-insight-command-box"))
+    );
+
+    // 3. Clicking Cancel closes the modal and never marks cleanup as running.
+    let (cx, cy) = rt.find("confirm-cancel-btn").expect("confirm-cancel-btn");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.0);
+    assert!(rt.state.confirm_modal.is_none());
+    assert!(rt.state.hidden_insight_running.is_none());
+
+    // 4. Clicking Run on Xcode Simulators -> Confirm executes cleanup and activates running guard.
+    let (rx0, ry0) = rt
+        .find("disk-hidden-insight-run-0")
+        .expect("disk-hidden-insight-run-0");
+    rt.pointer_down(rx0, ry0);
+    rt.pointer_up(rx0, ry0);
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(GuiConfirmAction::RunHiddenSpaceInsightCleanup {
+            insight_id,
+            command_display,
+            ..
+        }) if insight_id == "xcode_simulators" && command_display == "xcrun simctl delete unavailable"
+    ));
+
+    let (ex, ey) = rt.find("confirm-execute-btn").expect("confirm-execute-btn");
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    rt.frame(0.0);
+
+    assert!(rt.state.confirm_modal.is_none());
+    assert_eq!(
+        rt.state.hidden_insight_running.as_deref(),
+        Some("xcode_simulators")
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("disk-hidden-insight-running-pill"))
+    );
+
+    // Clicking another insight's Run button while busy is disabled at the UI layer,
+    // and direct action dispatch must reject double-execution without opening a modal.
+    let (rx1b, ry1b) = rt
+        .find("disk-hidden-insight-run-1")
+        .expect("disk-hidden-insight-run-1 while busy");
+    rt.pointer_down(rx1b, ry1b);
+    rt.pointer_up(rx1b, ry1b);
+    rt.frame(0.0);
+    assert!(rt.state.confirm_modal.is_none());
+    assert_eq!(
+        rt.state.hidden_insight_running.as_deref(),
+        Some("xcode_simulators")
+    );
+    rt.update(|s, tx| {
+        use broomie_gui::GuiHost;
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            broomie_gui::state::GuiAction::RequestCleanHiddenSpaceInsight(1),
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.state.confirm_modal.is_none());
+    assert!(rt.state.status_message.contains("already running"));
+
+    // 5. Failure event shows result banner with dismiss button; dismissing clears banner.
+    rt.update(|s, _tx| {
+        s.apply_event(CoreEvent::HiddenSpaceInsightCleaned(
+            HiddenSpaceInsightCleanResult {
+                insight_id: "xcode_simulators".to_string(),
+                action: HiddenSpaceInsightAction::PruneUnavailableSimulators,
+                command_display: "xcrun simctl delete unavailable".to_string(),
+                succeeded: false,
+                exit_code: Some(72),
+                stdout: String::new(),
+                stderr: "xcrun: error: unable to find utility simctl".to_string(),
+                reclaimed_bytes: 0,
+                error: Some("Command failed with exit code 72".to_string()),
+            },
+        ));
+    });
+    rt.frame(0.0);
+    rt.frame(0.35);
+    assert!(rt.state.hidden_insight_running.is_none());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("disk-hidden-insight-result"))
+    );
+    let (dx, dy) = rt
+        .find("disk-hidden-insight-result-dismiss")
+        .expect("disk-hidden-insight-result-dismiss");
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(0.0);
+    rt.frame(0.35);
+    assert!(rt.state.last_hidden_insight_result.is_none());
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("disk-hidden-insight-result"))
+    );
+
+    // 6. Success event emits Success toast and result banner.
+    rt.update(|s, _tx| {
+        s.hidden_insight_running = Some("xcode_simulators".to_string());
+        s.apply_event(CoreEvent::HiddenSpaceInsightCleaned(
+            HiddenSpaceInsightCleanResult {
+                insight_id: "xcode_simulators".to_string(),
+                action: HiddenSpaceInsightAction::PruneUnavailableSimulators,
+                command_display: "xcrun simctl delete unavailable".to_string(),
+                succeeded: true,
+                exit_code: Some(0),
+                stdout: "Removed 3 unavailable simulators.".to_string(),
+                stderr: String::new(),
+                reclaimed_bytes: 0,
+                error: None,
+            },
+        ));
+    });
+    rt.frame(0.0);
+    rt.frame(0.35);
+    assert!(
+        rt.state
+            .toasts
+            .iter()
+            .any(|t| t.level == GuiToastLevel::Success)
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("disk-hidden-insight-result"))
+    );
+
+    // 7. Vietnamese localization renders insight action labels cleanly.
+    rt.update(|s, _tx| {
+        s.config.lang = Language::Vi;
+    });
+    rt.frame(0.0);
+    let labels_vi: Vec<String> = rt
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.label().map(str::to_owned))
+        .collect();
+    assert!(labels_vi.iter().any(|l| l == "Chạy lệnh"));
+    assert!(labels_vi.iter().any(|l| l == "Xem tệp cũ 90+ ngày"));
+
+    // 8. Clicking Review 90d+ Files navigates to LargeOld subview with Days90 filter.
+    let (rev_x, rev_y) = rt
+        .find("disk-hidden-insight-review-2")
+        .expect("disk-hidden-insight-review-2");
+    rt.pointer_down(rev_x, rev_y);
+    rt.pointer_up(rev_x, rev_y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.disk_subview, DiskSubView::LargeOld);
+    assert_eq!(rt.state.large_age_filter, AgeThresholdFilter::Days90);
+    assert_eq!(rt.state.disk_root, PathBuf::from("/Users/test/Downloads"));
 }

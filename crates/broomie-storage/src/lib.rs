@@ -1059,13 +1059,17 @@ fn read_schema_version_if_present(conn: &Connection) -> Result<Option<i64>, Stor
     }
 }
 
+fn newer_schema_version_error(found_version: i64) -> StorageError {
+    StorageError::DataCorruption(format!(
+        "database schema version {found_version} is newer than supported version {LATEST_SCHEMA_VERSION}"
+    ))
+}
+
 fn check_not_newer_schema(conn: &Connection) -> Result<(), StorageError> {
     if let Some(ver) = read_schema_version_if_present(conn)?
         && ver > LATEST_SCHEMA_VERSION
     {
-        return Err(StorageError::DataCorruption(format!(
-            "database schema version {ver} is newer than supported version {LATEST_SCHEMA_VERSION}"
-        )));
+        return Err(newer_schema_version_error(ver));
     }
     Ok(())
 }
@@ -1112,9 +1116,7 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
             return Ok(());
         }
         if current_version > LATEST_SCHEMA_VERSION {
-            return Err(StorageError::DataCorruption(format!(
-                "database schema version {current_version} is newer than supported version {LATEST_SCHEMA_VERSION}"
-            )));
+            return Err(newer_schema_version_error(current_version));
         }
     }
 
@@ -1126,9 +1128,7 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         |row| row.get(0),
     )?;
     if current_version > LATEST_SCHEMA_VERSION {
-        return Err(StorageError::DataCorruption(format!(
-            "database schema version {current_version} is newer than supported version {LATEST_SCHEMA_VERSION}"
-        )));
+        return Err(newer_schema_version_error(current_version));
     }
     if current_version < 1 {
         tx.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])?;
@@ -2428,9 +2428,16 @@ mod tests {
         drop(db);
         let err = StorageDb::open(&v3_path).expect_err("must reject newer schema v99");
         assert!(matches!(err, StorageError::DataCorruption(_)));
+        assert!(err.is_newer_schema_version());
         let ro_err = StorageDb::open_read_only(&v3_path)
             .expect_err("read-only must reject newer schema v99");
         assert!(matches!(ro_err, StorageError::DataCorruption(_)));
+        assert!(ro_err.is_newer_schema_version());
+        assert!(
+            !StorageError::DataCorruption("corrupt timestamp".to_string())
+                .is_newer_schema_version()
+        );
+        assert!(!StorageError::Lock("poisoned".to_string()).is_newer_schema_version());
     }
 
     #[test]

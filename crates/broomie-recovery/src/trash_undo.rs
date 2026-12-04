@@ -11,12 +11,22 @@ use tempfile::Builder;
 
 use crate::model::{
     AuditDeletionRef, AuditUndoSession, ConflictPolicy, RecoveryError, RecoveryExportItemResult,
-    RecoveryExportSummary, TrashItem,
+    RecoveryExportSummary, TrashItem, TrashPermissionNotice, TrashScanReport,
 };
 use crate::safety::{
     available_space_bytes, numbered_filename, portable_name, validate_safe_restore_target,
     write_atomic_noclobber,
 };
+
+/// Actionable macOS guidance surfaced when `~/.Trash` rejects enumeration with `PermissionDenied`.
+pub const MACOS_TRASH_FDA_HINT: &str = "macOS requires Full Disk Access to read ~/.Trash (clicking 'Allow' on standard folder prompts only grants Documents/Downloads/Desktop). Enable Broomie in System Settings -> Privacy & Security -> Full Disk Access, then quit and reopen Broomie.";
+
+fn linux_trash_permission_hint(trash_dir: &Path) -> String {
+    format!(
+        "Insufficient permissions to read Trash directory {}. Check directory ownership and permissions.",
+        trash_dir.display()
+    )
+}
 
 /// Parsed Finder Put-Back attributes (`ptbL` / `ptbN`) from a macOS `.DS_Store` file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -27,31 +37,75 @@ pub struct DsStorePutBack {
     pub ptb_n: Option<String>,
 }
 
-/// Lists trash items discovered across the current OS's standard user and mountpoint trash
-/// directories.
-pub fn list_trash_items() -> Result<Vec<TrashItem>, RecoveryError> {
+/// Scans the current OS's standard user and mountpoint trash directories, returning all
+/// accessible items alongside any non-fatal permission notices (such as missing macOS FDA).
+pub fn scan_trash_items() -> Result<TrashScanReport, RecoveryError> {
     #[cfg(target_os = "linux")]
     {
-        list_linux_trash()
+        list_linux_trash_report()
     }
     #[cfg(target_os = "macos")]
     {
-        list_macos_trash()
+        list_macos_trash_report()
     }
     #[cfg(target_os = "windows")]
     {
-        list_windows_trash()
+        Ok(TrashScanReport {
+            items: list_windows_trash()?,
+            permission_notices: Vec::new(),
+        })
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        Ok(Vec::new())
+        Ok(TrashScanReport::default())
     }
+}
+
+/// Lists trash items discovered across the current OS's standard user and mountpoint trash
+/// directories.
+pub fn list_trash_items() -> Result<Vec<TrashItem>, RecoveryError> {
+    Ok(scan_trash_items()?.items)
+}
+
+/// Scans explicit FreeDesktop Trash directories (`dirs`), skipping unreadable directories with
+/// non-fatal [`TrashPermissionNotice`] entries rather than aborting the scan.
+pub fn scan_linux_trash_roots(dirs: &[PathBuf]) -> Result<TrashScanReport, RecoveryError> {
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    let mut permission_notices = Vec::new();
+    for dir in dirs {
+        let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        match list_linux_trash_in_dir(dir) {
+            Ok(sub) => items.extend(sub),
+            Err(RecoveryError::PermissionDenied { path, hint }) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    "skipping Linux trash directory without permission"
+                );
+                permission_notices.push(TrashPermissionNotice { path, hint });
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    items.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then(a.name.cmp(&b.name)));
+    Ok(TrashScanReport {
+        items,
+        permission_notices,
+    })
 }
 
 /// Discovers Linux FreeDesktop Trash directories (`$XDG_DATA_HOME/Trash`, `~/.local/share/Trash`,
 /// and mountpoint `.Trash-$UID` / `.Trash/$UID`).
 #[cfg(target_os = "linux")]
 pub fn list_linux_trash() -> Result<Vec<TrashItem>, RecoveryError> {
+    Ok(list_linux_trash_report()?.items)
+}
+
+#[cfg(target_os = "linux")]
+fn list_linux_trash_report() -> Result<TrashScanReport, RecoveryError> {
     let mut dirs = Vec::new();
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
         && !xdg.is_empty()
@@ -79,17 +133,7 @@ pub fn list_linux_trash() -> Result<Vec<TrashItem>, RecoveryError> {
         }
     }
 
-    let mut seen = HashSet::new();
-    let mut items = Vec::new();
-    for dir in dirs {
-        let key = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-        if !seen.insert(key) || !dir.is_dir() {
-            continue;
-        }
-        items.extend(list_linux_trash_in_dir(&dir)?);
-    }
-    items.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then(a.name.cmp(&b.name)));
-    Ok(items)
+    scan_linux_trash_roots(&dirs)
 }
 
 #[cfg(target_os = "linux")]
@@ -105,12 +149,32 @@ fn unescape_mountinfo_path(raw: &str) -> PathBuf {
 /// Lists FreeDesktop Trash entries inside a specific `trash_dir` (containing `info/` and `files/`).
 pub fn list_linux_trash_in_dir(trash_dir: &Path) -> Result<Vec<TrashItem>, RecoveryError> {
     let info_dir = trash_dir.join("info");
-    if !info_dir.is_dir() {
-        return Ok(Vec::new());
+    match fs::metadata(&info_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(Vec::new()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            return Err(RecoveryError::PermissionDenied {
+                path: trash_dir.to_path_buf(),
+                hint: linux_trash_permission_hint(trash_dir),
+            });
+        }
+        Err(err) => return Err(RecoveryError::Io(err)),
     }
 
+    let dir_entries = fs::read_dir(&info_dir).map_err(|err| {
+        if err.kind() == ErrorKind::PermissionDenied {
+            RecoveryError::PermissionDenied {
+                path: trash_dir.to_path_buf(),
+                hint: linux_trash_permission_hint(trash_dir),
+            }
+        } else {
+            RecoveryError::Io(err)
+        }
+    })?;
+
     let mut items = Vec::new();
-    for entry in fs::read_dir(&info_dir)? {
+    for entry in dir_entries {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue,
@@ -701,8 +765,17 @@ fn decode_utf16be(bytes: &[u8]) -> Option<String> {
 /// Lists macOS Trash entries in `trash_dir`, enriching original paths using `.DS_Store`
 /// `ptbL`/`ptbN` Finder Put-Back records when available.
 pub fn list_macos_trash_in_dir(trash_dir: &Path) -> Result<Vec<TrashItem>, RecoveryError> {
-    if !trash_dir.is_dir() {
-        return Ok(Vec::new());
+    match fs::metadata(trash_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(Vec::new()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            return Err(RecoveryError::PermissionDenied {
+                path: trash_dir.to_path_buf(),
+                hint: MACOS_TRASH_FDA_HINT.to_string(),
+            });
+        }
+        Err(err) => return Err(RecoveryError::Io(err)),
     }
     let ds_store_path = trash_dir.join(".DS_Store");
     let put_backs = if ds_store_path.is_file() {
@@ -719,7 +792,7 @@ pub fn list_macos_trash_in_dir(trash_dir: &Path) -> Result<Vec<TrashItem>, Recov
         if err.kind() == ErrorKind::PermissionDenied {
             RecoveryError::PermissionDenied {
                 path: trash_dir.to_path_buf(),
-                hint: "macOS requires Full Disk Access to read ~/.Trash (clicking 'Allow' on standard folder prompts only grants Documents/Downloads/Desktop). Enable Broomie in System Settings -> Privacy & Security -> Full Disk Access, then quit and reopen Broomie.".to_string(),
+                hint: MACOS_TRASH_FDA_HINT.to_string(),
             }
         } else {
             RecoveryError::Io(err)
@@ -781,35 +854,64 @@ pub fn list_macos_trash_in_dir(trash_dir: &Path) -> Result<Vec<TrashItem>, Recov
     Ok(items)
 }
 
-#[cfg(target_os = "macos")]
-fn list_macos_trash() -> Result<Vec<TrashItem>, RecoveryError> {
+/// Scans explicit macOS Trash roots (`home_trash` such as `~/.Trash` plus `/Volumes/*/.Trashes/<uid>`),
+/// returning any readable items and surfacing `PermissionDenied` on `home_trash` as a non-fatal
+/// [`TrashPermissionNotice`] rather than failing the scan.
+pub fn scan_macos_trash_roots(
+    home_trash: Option<&Path>,
+    volume_trashes: &[PathBuf],
+) -> Result<TrashScanReport, RecoveryError> {
     let mut items = Vec::new();
-    if let Some(base) = directories::BaseDirs::new() {
-        let home_trash = base.home_dir().join(".Trash");
-        if home_trash.is_dir() {
-            items.extend(list_macos_trash_in_dir(&home_trash)?);
+    let mut permission_notices = Vec::new();
+
+    if let Some(home_dir_trash) = home_trash {
+        match list_macos_trash_in_dir(home_dir_trash) {
+            Ok(home_items) => items.extend(home_items),
+            Err(RecoveryError::PermissionDenied { path, hint }) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    "skipping macOS user Trash directory without Full Disk Access"
+                );
+                permission_notices.push(TrashPermissionNotice { path, hint });
+            }
+            Err(err) => return Err(err),
         }
     }
+
+    for vol_trash in volume_trashes {
+        match list_macos_trash_in_dir(vol_trash) {
+            Ok(mut vol_items) => items.append(&mut vol_items),
+            Err(RecoveryError::PermissionDenied { path, .. }) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    "skipping macOS volume trash directory without permission"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    items.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then(a.name.cmp(&b.name)));
+    Ok(TrashScanReport {
+        items,
+        permission_notices,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn list_macos_trash_report() -> Result<TrashScanReport, RecoveryError> {
+    let home_trash = directories::BaseDirs::new().map(|base| base.home_dir().join(".Trash"));
     let uid = nix::unistd::Uid::current().as_raw();
+    let mut volume_trashes = Vec::new();
     if let Ok(vols) = fs::read_dir("/Volumes") {
         for v in vols.flatten() {
             let t = v.path().join(".Trashes").join(uid.to_string());
             if t.is_dir() {
-                match list_macos_trash_in_dir(&t) {
-                    Ok(mut vol_items) => items.append(&mut vol_items),
-                    Err(RecoveryError::PermissionDenied { path, .. }) => {
-                        tracing::debug!(
-                            path = %path.display(),
-                            "skipping macOS volume trash directory without permission"
-                        );
-                    }
-                    Err(err) => return Err(err),
-                }
+                volume_trashes.push(t);
             }
         }
     }
-    items.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then(a.name.cmp(&b.name)));
-    Ok(items)
+    scan_macos_trash_roots(home_trash.as_deref(), &volume_trashes)
 }
 
 /// Groups Broomie `"Trash"` / `"Trashed"` audit records by `session_id` and correlates them with

@@ -8,7 +8,7 @@ use broomie_core::recovery::{
     PartitionScheme, PreviewKind, PreviewPayload, Recoverability, RecoveryCandidate, RecoveryError,
     RecoveryExportItemResult, RecoveryExportSummary, RecoveryScanProgress, RecoveryScanSummary,
     RecoverySourceKind, RecoveryTier, RecoveryTimestamps, ScanMode, SnapshotEntry, SnapshotInfo,
-    SnapshotProvider, TrashItem, ValidationLevel, VirtualTreeNode,
+    SnapshotProvider, TrashItem, TrashPermissionNotice, ValidationLevel, VirtualTreeNode,
 };
 use broomie_core::storage::StorageDb;
 use broomie_core::{
@@ -351,6 +351,10 @@ fn recovery_core_commands_and_events_serde_roundtrip() -> TestResult {
                 size_bytes: 10,
                 is_dir: false,
                 source_trash_dir: PathBuf::from("/tmp/Trash"),
+            }],
+            permission_notices: vec![TrashPermissionNotice {
+                path: PathBuf::from("/Users/alice/.Trash"),
+                hint: "Enable Full Disk Access".to_string(),
             }],
         },
         CoreEvent::SnapshotsReady(vec![SnapshotInfo {
@@ -951,7 +955,11 @@ async fn mock_core_backend_handles_all_recovery_commands() -> TestResult {
         dispatch(&mock, CoreCommand::ScanTrashAndAuditUndo)
             .await?
             .as_slice(),
-        [CoreEvent::TrashUndoReady { sessions, items }] if !sessions.is_empty() && !items.is_empty()
+        [
+            CoreEvent::TrashUndoReady {
+                sessions, items, ..
+            },
+        ] if !sessions.is_empty() && !items.is_empty()
     ));
     assert!(matches!(
         dispatch(

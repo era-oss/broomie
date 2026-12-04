@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use broomie_core::analyzer::LargeOldFilter;
 use broomie_core::recovery::RecoveryCandidate;
@@ -15,47 +15,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::tray_poll::{RuneAppState, is_daemon_ipc_disconnect_error, schedule_toast_prune};
-use crate::state::{GuiSection, GuiState, GuiToastLevel};
+use crate::state::{GuiSection, GuiState, GuiToastLevel, format_bytes, now_epoch_ms};
+pub use crate::state::{RunningTaskInfo, TaskSlot};
 
 const PROGRESS_BATCH_INTERVAL: Duration = Duration::from_millis(60);
-
-/// Independent concurrent execution slots managed by [`GuiTaskManager`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TaskSlot {
-    DashboardInit,
-    MonitorInit,
-    MonitorTick,
-    CleanerScan,
-    DevScan,
-    DevAiModels,
-    DevAgentStorage,
-    DevGitHygiene,
-    DevInfra,
-    DiskTree,
-    LargeFiles,
-    Dupes,
-    MediaDupes,
-    BrokenFiles,
-    ExternalScan,
-    RecoveryMeta,
-    RecoveryScan,
-    RecoveryImage,
-    RecoveryPreview,
-    RecoveryExport,
-    Agents,
-    Radar,
-    Apps,
-    Startup,
-    Persistence,
-    VirusTotal,
-    Optimize,
-    Hygiene,
-    Privacy,
-    Plan,
-    Update,
-    DaemonJobs,
-    Mutation,
-}
 
 #[derive(Debug)]
 pub(super) struct ActiveSlot {
@@ -73,8 +36,10 @@ pub struct GuiTaskManager {
     pub(super) backend: Arc<dyn CoreBackend>,
     handle: AppHandle<RuneAppState>,
     pub(super) slots: HashMap<TaskSlot, ActiveSlot>,
+    meta: HashMap<TaskSlot, RunningTaskInfo>,
     next_gen: u64,
     last_diag_id: Arc<AtomicU64>,
+    pub(super) last_jobs_poll: Instant,
 }
 
 impl GuiTaskManager {
@@ -89,8 +54,10 @@ impl GuiTaskManager {
             backend,
             handle,
             slots: HashMap::new(),
+            meta: HashMap::new(),
             next_gen: 1,
             last_diag_id,
+            last_jobs_poll: Instant::now(),
         }
     }
 
@@ -98,7 +65,40 @@ impl GuiTaskManager {
         self.slots.len()
     }
 
+    /// Snapshots active user-visible tasks (excluding silent periodic `MonitorTick` polls).
+    pub(super) fn running_tasks_snapshot(&self) -> Vec<RunningTaskInfo> {
+        let mut out: Vec<RunningTaskInfo> = self
+            .slots
+            .keys()
+            .filter(|&&slot| slot != TaskSlot::MonitorTick)
+            .map(|&slot| {
+                if let Some(info) = self.meta.get(&slot) {
+                    let mut info = info.clone();
+                    if info.progress_fraction.is_none() && info.total_steps > 1 {
+                        info.progress_fraction = Some(
+                            (info.completed_steps as f32 / info.total_steps as f32).clamp(0.0, 1.0),
+                        );
+                    }
+                    info
+                } else {
+                    RunningTaskInfo {
+                        slot,
+                        label: slot.default_label(broomie_core::Language::En).to_string(),
+                        detail: String::new(),
+                        total_steps: 1,
+                        completed_steps: 0,
+                        started_at_ms: now_epoch_ms(),
+                        progress_fraction: None,
+                    }
+                }
+            })
+            .collect();
+        out.sort_by_key(|t| (t.started_at_ms, t.slot));
+        out
+    }
+
     pub(super) fn cancel_slot(&mut self, slot: TaskSlot) -> bool {
+        self.meta.remove(&slot);
         if let Some(prev) = self.slots.remove(&slot) {
             prev.cancel.cancel();
             true
@@ -108,6 +108,7 @@ impl GuiTaskManager {
     }
 
     pub(super) fn cancel_all(&mut self) -> Vec<TaskSlot> {
+        self.meta.clear();
         let mut cancelled = Vec::with_capacity(self.slots.len());
         for (slot, active) in self.slots.drain() {
             active.cancel.cancel();
@@ -125,11 +126,33 @@ impl GuiTaskManager {
         let gen_id = self.next_gen;
         self.next_gen = self.next_gen.saturating_add(1);
         let cancel = CancellationToken::new();
+        let total_steps = cmds.len().max(1);
+        let first_feature = cmds
+            .first()
+            .map(|c| c.feature_context().1.to_string())
+            .unwrap_or_else(|| slot.default_label(broomie_core::Language::En).to_string());
+        let label = if total_steps == 1 {
+            first_feature.clone()
+        } else {
+            slot.default_label(broomie_core::Language::En).to_string()
+        };
         self.slots.insert(
             slot,
             ActiveSlot {
                 gen_id,
                 cancel: cancel.clone(),
+            },
+        );
+        self.meta.insert(
+            slot,
+            RunningTaskInfo {
+                slot,
+                label,
+                detail: first_feature,
+                total_steps,
+                completed_steps: 0,
+                started_at_ms: now_epoch_ms(),
+                progress_fraction: None,
             },
         );
 
@@ -139,11 +162,19 @@ impl GuiTaskManager {
 
         self.rt.spawn(async move {
             let mut failed_disconnect = false;
-            for cmd in cmds {
+            for (step_idx, cmd) in cmds.into_iter().enumerate() {
                 if cancel.is_cancelled() {
                     break;
                 }
                 let (cmd_module, cmd_feature) = cmd.feature_context();
+                if step_idx > 0 {
+                    let step_handle = handle.clone();
+                    let detail = cmd_feature.to_string();
+                    step_handle.update(move |s: &mut RuneAppState, _tx: &mut Tx| {
+                        s.tasks.update_slot_step(slot, gen_id, step_idx, detail);
+                        sync_task_state(&mut s.gui, &s.tasks);
+                    });
+                }
                 let (ev_tx, ev_rx) = mpsc::channel::<CoreEvent>(128);
                 let backend_exec = Arc::clone(&backend);
                 let cancel_exec = cancel.clone();
@@ -154,8 +185,13 @@ impl GuiTaskManager {
                 let handle_ref = handle.clone();
                 drain_batched_events(ev_rx, move |prog, candidates, ev| {
                     let has_ev = ev.is_some();
+                    let prog_meta = prog.as_ref().and_then(progress_update_from_event);
                     handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
                         if s.tasks.is_current(slot, gen_id) {
+                            if let Some((frac, detail)) = prog_meta {
+                                s.tasks.update_slot_progress(slot, gen_id, frac, detail);
+                                sync_task_state(&mut s.gui, &s.tasks);
+                            }
                             if let Some(p) = prog {
                                 s.gui.apply_event(p);
                             }
@@ -246,8 +282,8 @@ impl GuiTaskManager {
             let was_cancelled = cancel.is_cancelled();
             handle.update(move |s: &mut RuneAppState, tx: &mut Tx| {
                 s.tasks.finish_slot(slot, gen_id);
-                s.gui.active_slot_count = s.tasks.active_count();
-                s.gui.busy = s.gui.active_slot_count > 0;
+                sync_task_state(&mut s.gui, &s.tasks);
+                s.gui.busy = !s.gui.running_tasks.is_empty();
                 s.gui.runtime_info = s.tasks.backend.runtime_info();
                 for entry in diags {
                     s.gui.push_diagnostic(entry, true);
@@ -255,10 +291,53 @@ impl GuiTaskManager {
                 if slot == TaskSlot::RecoveryMeta && !was_cancelled && !failed_disconnect {
                     s.maybe_auto_fetch_recovery_details();
                 }
+                if slot == TaskSlot::DiskInsightCleanup
+                    && !was_cancelled
+                    && !failed_disconnect
+                    && s.gui
+                        .last_hidden_insight_result
+                        .as_ref()
+                        .is_some_and(|res| res.succeeded)
+                {
+                    s.refresh_disk_insights_and_usage();
+                }
                 s.sync_tray_menu();
                 schedule_toast_prune(&s.gui, tx);
             });
         });
+    }
+
+    fn update_slot_step(
+        &mut self,
+        slot: TaskSlot,
+        gen_id: u64,
+        completed_steps: usize,
+        detail: String,
+    ) {
+        if self.is_current(slot, gen_id)
+            && let Some(info) = self.meta.get_mut(&slot)
+        {
+            info.completed_steps = completed_steps;
+            info.detail = detail;
+            info.progress_fraction = None;
+        }
+    }
+
+    fn update_slot_progress(
+        &mut self,
+        slot: TaskSlot,
+        gen_id: u64,
+        progress_fraction: Option<f32>,
+        detail: String,
+    ) {
+        if self.is_current(slot, gen_id)
+            && let Some(info) = self.meta.get_mut(&slot)
+        {
+            if let Some(frac) = progress_fraction {
+                info.progress_fraction = Some(frac.clamp(0.0, 1.0));
+            }
+            info.detail = detail;
+        }
     }
 
     fn is_current(&self, slot: TaskSlot, gen_id: u64) -> bool {
@@ -276,7 +355,82 @@ impl GuiTaskManager {
     fn finish_slot(&mut self, slot: TaskSlot, gen_id: u64) {
         if self.slots.get(&slot).is_some_and(|a| a.gen_id == gen_id) {
             self.slots.remove(&slot);
+            self.meta.remove(&slot);
         }
+    }
+}
+
+pub(super) fn sync_task_state(gui: &mut GuiState, tasks: &GuiTaskManager) {
+    gui.active_slot_count = tasks.active_count();
+    gui.running_tasks = tasks.running_tasks_snapshot();
+}
+
+fn progress_update_from_event(ev: &CoreEvent) -> Option<(Option<f32>, String)> {
+    match ev {
+        CoreEvent::ScanProgress {
+            module_id,
+            scanned_files,
+            found_bytes,
+        } => Some((
+            None,
+            format!(
+                "{module_id}: {scanned_files} files ({})",
+                format_bytes(*found_bytes)
+            ),
+        )),
+        CoreEvent::CleanProgress {
+            completed,
+            total,
+            freed_bytes,
+        } => Some((
+            Some((*completed as f32 / (*total).max(1) as f32).clamp(0.0, 1.0)),
+            format!(
+                "Cleaning {completed}/{total} ({})",
+                format_bytes(*freed_bytes)
+            ),
+        )),
+        CoreEvent::RecoveryScanProgress { progress, .. } => {
+            let frac = (progress.total_bytes > 0).then(|| {
+                (progress.bytes_scanned as f32 / progress.total_bytes as f32).clamp(0.0, 1.0)
+            });
+            Some((
+                frac,
+                format!(
+                    "{}: {} / {} ({} found)",
+                    progress.phase,
+                    format_bytes(progress.bytes_scanned),
+                    format_bytes(progress.total_bytes),
+                    progress.candidates_found
+                ),
+            ))
+        }
+        CoreEvent::DiskImageProgress(p) => {
+            let frac = (p.total_bytes > 0)
+                .then(|| (p.bytes_done as f32 / p.total_bytes as f32).clamp(0.0, 1.0));
+            Some((
+                frac,
+                format!(
+                    "{} / {}",
+                    format_bytes(p.bytes_done),
+                    format_bytes(p.total_bytes)
+                ),
+            ))
+        }
+        CoreEvent::DdrescueProgress(p) => {
+            let frac = (p.total_bytes > 0)
+                .then(|| (p.bytes_rescued as f32 / p.total_bytes as f32).clamp(0.0, 1.0));
+            Some((
+                frac,
+                format!(
+                    "{:?} pass {}: {} / {}",
+                    p.phase,
+                    p.pass,
+                    format_bytes(p.bytes_rescued),
+                    format_bytes(p.total_bytes)
+                ),
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -352,6 +506,9 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
             if let Some(prompt) = &mut gui.elevation_prompt {
                 prompt.submitting = false;
             }
+        }
+        TaskSlot::DiskInsightCleanup => {
+            gui.hidden_insight_running = None;
         }
         _ => {}
     }
@@ -539,7 +696,13 @@ pub(super) fn build_section_commands(
             }
             (TaskSlot::Optimize, cmds)
         }
-        GuiSection::Settings => (TaskSlot::Startup, vec![CoreCommand::GetAutoStartStatus]),
+        GuiSection::Settings => (
+            TaskSlot::Startup,
+            vec![
+                CoreCommand::GetAutoStartStatus,
+                CoreCommand::GetTouchIdStatus,
+            ],
+        ),
         GuiSection::Update => (
             TaskSlot::Update,
             vec![CoreCommand::CheckUpdate {
@@ -571,5 +734,116 @@ pub(super) fn reconcile_live_update_event(ev: CoreEvent, local_version: &str) ->
             CoreEvent::UpdateCheckReady(res)
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::app::view_app_state;
+    use broomie_core::MockCoreBackend;
+    use rune::{App, AppSpec};
+
+    #[tokio::test]
+    async fn running_tasks_snapshot_excludes_monitor_tick_and_tracks_progress_and_cancel()
+    -> Result<(), String> {
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let mut gui = GuiState::new(backend.profile(), backend.config());
+        let spec = AppSpec::new(
+            "test-tasks",
+            (800.0, 600.0),
+            || unreachable!(),
+            view_app_state,
+        );
+        let app = App::new(spec);
+        let mut mgr = GuiTaskManager::new(
+            tokio::runtime::Handle::current(),
+            Arc::clone(&backend),
+            app.handle(),
+            Arc::new(AtomicU64::new(0)),
+        );
+
+        // Silent MonitorTick must never populate visible running tasks.
+        mgr.spawn_command(TaskSlot::MonitorTick, CoreCommand::SampleResources);
+        sync_task_state(&mut gui, &mgr);
+        assert!(gui.running_tasks.is_empty());
+        assert_eq!(gui.active_jobs_and_tasks_count(), 0);
+
+        // Real multi-step and single-step user operations are tracked.
+        mgr.spawn_commands(
+            TaskSlot::DiskTree,
+            vec![
+                CoreCommand::ScanDisk {
+                    root: PathBuf::from("/tmp"),
+                    max_depth: Some(2),
+                },
+                CoreCommand::ListHiddenSpaceInsights,
+            ],
+        );
+        mgr.spawn_command(
+            TaskSlot::Mutation,
+            CoreCommand::CleanItems {
+                items: Vec::new(),
+                mode: broomie_core::DeletionMode::DryRun,
+                allow_active: false,
+            },
+        );
+        sync_task_state(&mut gui, &mgr);
+        assert_eq!(gui.running_tasks.len(), 2);
+        assert_eq!(gui.active_jobs_and_tasks_count(), 2);
+
+        let disk_gen = mgr
+            .slots
+            .get(&TaskSlot::DiskTree)
+            .ok_or_else(|| "missing DiskTree slot".to_string())?
+            .gen_id;
+        mgr.update_slot_step(
+            TaskSlot::DiskTree,
+            disk_gen,
+            1,
+            "Disk / Space Lens -> ListHiddenSpaceInsights".to_string(),
+        );
+        let mut_gen = mgr
+            .slots
+            .get(&TaskSlot::Mutation)
+            .ok_or_else(|| "missing Mutation slot".to_string())?
+            .gen_id;
+        mgr.update_slot_progress(
+            TaskSlot::Mutation,
+            mut_gen,
+            Some(0.5),
+            "Cleaning 1/2 (512 B)".to_string(),
+        );
+        sync_task_state(&mut gui, &mgr);
+
+        let disk_info = gui
+            .running_tasks
+            .iter()
+            .find(|t| t.slot == TaskSlot::DiskTree)
+            .ok_or_else(|| "missing DiskTree RunningTaskInfo".to_string())?;
+        assert_eq!(disk_info.completed_steps, 1);
+        assert_eq!(disk_info.total_steps, 2);
+        assert_eq!(disk_info.progress_fraction, Some(0.5));
+
+        let mut_info = gui
+            .running_tasks
+            .iter()
+            .find(|t| t.slot == TaskSlot::Mutation)
+            .ok_or_else(|| "missing Mutation RunningTaskInfo".to_string())?;
+        assert_eq!(mut_info.progress_fraction, Some(0.5));
+        assert_eq!(mut_info.detail, "Cleaning 1/2 (512 B)");
+
+        assert!(mgr.cancel_slot(TaskSlot::Mutation));
+        sync_task_state(&mut gui, &mgr);
+        assert_eq!(gui.running_tasks.len(), 1);
+        assert_eq!(gui.running_tasks[0].slot, TaskSlot::DiskTree);
+
+        mgr.finish_slot(TaskSlot::DiskTree, disk_gen);
+        sync_task_state(&mut gui, &mgr);
+        assert!(gui.running_tasks.is_empty());
+        assert_eq!(gui.active_jobs_and_tasks_count(), 0);
+        Ok(())
     }
 }

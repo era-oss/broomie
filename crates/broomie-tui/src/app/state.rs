@@ -38,7 +38,8 @@ use broomie_core::recovery::{
     DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection, LostPartitionCandidate,
     LostPartitionReport, Mp4RepairReport, PreviewPayload, RecoveryCandidate, RecoveryExportSummary,
     RecoveryScanProgress, RecoveryScanSummary, ScanMode, SnapshotEntry, SnapshotInfo, TrashItem,
-    VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome, VirtualTreeNode,
+    TrashPermissionNotice, VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome,
+    VirtualTreeNode,
 };
 use broomie_core::storage::{
     AuditRecord, DirGrowthRecord, DiskSnapshotSummary, InstallTraceRecord, ProcessWriteSummary,
@@ -1626,6 +1627,7 @@ pub struct AppState {
     pub recovery_subview: RecoverySubView,
     pub recovery_undo_sessions: Vec<AuditUndoSession>,
     pub recovery_trash_items: Vec<TrashItem>,
+    pub recovery_trash_permission_notices: Vec<TrashPermissionNotice>,
     pub recovery_trash_selected: usize,
     pub recovery_selected_trash_ids: HashSet<String>,
     pub recovery_snapshots: Vec<SnapshotInfo>,
@@ -1906,6 +1908,7 @@ impl AppState {
             recovery_subview: RecoverySubView::TrashUndo,
             recovery_undo_sessions: Vec::new(),
             recovery_trash_items: Vec::new(),
+            recovery_trash_permission_notices: Vec::new(),
             recovery_trash_selected: 0,
             recovery_selected_trash_ids: HashSet::new(),
             recovery_snapshots: Vec::new(),

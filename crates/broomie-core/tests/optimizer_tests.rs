@@ -3,16 +3,20 @@ use std::sync::Arc;
 
 use broomie_core::cleaners::WinSxSComponentStoreInfo;
 use broomie_core::optimizer::{
-    OptimizationAction, OptimizationCategory, OptimizationOutcome, OptimizationRecommendation,
-    OptimizationRegistry, OptimizationRisk, OptimizationRule, OptimizationSeverity,
-    OptimizationSummary, OptimizeContext, build_hibernation_disable_recommendation,
+    BlockDiscardInfo, DiscardableMountInfo, MacosVmFstrimTarget, OptimizationAction,
+    OptimizationCategory, OptimizationOutcome, OptimizationRecommendation, OptimizationRegistry,
+    OptimizationRisk, OptimizationRule, OptimizationSeverity, OptimizationSummary, OptimizeContext,
+    build_colima_fstrim_recommendations, build_fstrim_now_recommendation,
+    build_hibernation_disable_recommendation, build_lima_fstrim_recommendations,
     build_macos_font_cache_reset_recommendation, build_macos_launchservices_rebuild_recommendation,
     build_macos_quicklook_reset_recommendation, build_macos_spotlight_reindex_advisory,
     build_vss_shadowstorage_recommendation, build_winsxs_cleanup_recommendation,
-    detect_vm_hypervisor_from_strings, find_oversized_macos_system_dbs, has_journald_size_cap,
+    detect_vm_hypervisor_from_strings, discover_colima_instances, discover_lima_instances,
+    find_oversized_macos_system_dbs, has_journald_size_cap, is_valid_vm_instance_name,
     is_vpn_active_from_routes, measure_windows_explorer_caches, parse_btrfs_mounts_missing_discard,
-    parse_btrfs_usage_bytes, parse_defaults_bool, parse_desktop_exec_binary,
-    parse_failed_systemd_units, parse_fstrim_timer_needs_enable, parse_luks_missing_discard,
+    parse_btrfs_usage_bytes, parse_colima_list_json, parse_defaults_bool,
+    parse_desktop_exec_binary, parse_discardable_mounts, parse_failed_systemd_units,
+    parse_fstrim_timer_needs_enable, parse_lima_list_json, parse_luks_missing_discard,
     parse_plist_launch_program, parse_plutil_lint_failures, parse_spotlight_orphan_bundle_ids,
     parse_systemd_resolved_active, parse_vss_shadowstorage_output, parse_windows_trim_disabled,
     should_recommend_btrfs_balance, should_vacuum_sqlite,
@@ -386,7 +390,7 @@ fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
             .iter()
             .filter(|r| r.is_supported(&mac_prof))
             .count(),
-        14
+        16
     );
     assert_eq!(
         builtins
@@ -396,7 +400,19 @@ fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
             .count(),
         8
     );
-    assert_eq!(builtins.rules().len(), 31);
+    assert_eq!(builtins.rules().len(), 33);
+    assert!(
+        builtins
+            .rules()
+            .iter()
+            .any(|r| r.id() == "opt.storage.colima_fstrim")
+    );
+    assert!(
+        builtins
+            .rules()
+            .iter()
+            .any(|r| r.id() == "opt.storage.lima_fstrim")
+    );
     assert!(
         builtins
             .rules()
@@ -1201,13 +1217,27 @@ fn f10_macos_onyx_maintenance_rules_emit_safe_commands_and_advisory() {
     ));
     assert_eq!(ls.id, "macos.launchservices_rebuild");
     assert_eq!(ls.risk, OptimizationRisk::Safe);
-    assert!(matches!(
-        ls.action,
+    assert!(!ls.summary.expected_outcome.contains("-kill"));
+    match ls.action {
         OptimizationAction::Command {
-            requires_elevation: None,
-            ..
+            program,
+            args,
+            requires_elevation,
+        } => {
+            assert!(program.ends_with("/lsregister"));
+            assert!(
+                !args.iter().any(|a| a == "-kill"),
+                "lsregister must never include removed -kill flag: {args:?}"
+            );
+            assert!(
+                !args.iter().any(|a| a == "-domain"),
+                "lsregister should use modern -all/-apps domain syntax instead of legacy -domain: {args:?}"
+            );
+            assert_eq!(args, vec!["-gc", "-r", "-all", "local,system,user"]);
+            assert!(requires_elevation.is_none());
         }
-    ));
+        other => panic!("expected Command action, got {other:?}"),
+    }
 
     let ql = build_macos_quicklook_reset_recommendation();
     assert_eq!(ql.id, "macos.quicklook_reset");
@@ -1266,5 +1296,422 @@ fn f10_macos_onyx_maintenance_rules_emit_safe_commands_and_advisory() {
             ids.contains(&expected),
             "missing F10 rule {expected} in OptimizationRegistry::with_builtins()"
         );
+    }
+}
+
+#[test]
+fn linux_fstrim_now_emitted_both_when_timer_inactive_and_active() {
+    let proc_mounts = "\
+/dev/nvme0n1p2 / btrfs rw,noatime,ssd 0 0
+/dev/sda1 /home ext4 rw,relatime 0 0
+/dev/sdb1 /mnt/ro xfs ro,relatime 0 0
+/dev/loop0 /snap/core/123 ext4 ro,nodev 0 0
+";
+    let mounts = parse_discardable_mounts(proc_mounts);
+    assert_eq!(
+        mounts,
+        vec![
+            DiscardableMountInfo {
+                device: "/dev/nvme0n1p2".to_string(),
+                mount_point: "/".to_string(),
+                fstype: "btrfs".to_string(),
+            },
+            DiscardableMountInfo {
+                device: "/dev/sda1".to_string(),
+                mount_point: "/home".to_string(),
+                fstype: "ext4".to_string(),
+            },
+        ]
+    );
+
+    let discard_devs = vec![BlockDiscardInfo {
+        name: "nvme0n1".to_string(),
+        discard_max_bytes: 2_199_023_255_040,
+    }];
+    let zero_devs = vec![BlockDiscardInfo {
+        name: "sda".to_string(),
+        discard_max_bytes: 0,
+    }];
+    let user_prof = linux_profile(PrivilegeLevel::User);
+    let root_prof = linux_profile(PrivilegeLevel::Root);
+
+    // Gate checks: non-Linux, empty mounts, or non-discard devices return None.
+    assert!(
+        build_fstrim_now_recommendation(&macos_profile(), &mounts, &discard_devs, false, None)
+            .is_none()
+    );
+    assert!(build_fstrim_now_recommendation(&user_prof, &[], &discard_devs, false, None).is_none());
+    assert!(
+        build_fstrim_now_recommendation(&user_prof, &mounts, &zero_devs, false, None).is_none()
+    );
+
+    // 1. Inactive fstrim.timer -> Warning + elevation plan intact.
+    let rec_inactive =
+        build_fstrim_now_recommendation(&user_prof, &mounts, &discard_devs, false, None)
+            .expect("should emit opt.storage.fstrim_now when timer is inactive");
+    assert_eq!(rec_inactive.id, "opt.storage.fstrim_now");
+    assert_eq!(
+        rec_inactive.title,
+        "Reclaim Unused Storage Blocks Now (fstrim -av)"
+    );
+    assert_eq!(rec_inactive.category, OptimizationCategory::Storage);
+    assert_eq!(rec_inactive.severity, OptimizationSeverity::Warning);
+    assert_eq!(rec_inactive.risk, OptimizationRisk::Safe);
+    assert!(
+        rec_inactive
+            .summary
+            .evidence
+            .iter()
+            .any(|e| e.contains("fstrim.timer is currently inactive"))
+    );
+    match &rec_inactive.action {
+        OptimizationAction::Command {
+            program,
+            args,
+            requires_elevation,
+        } => {
+            assert_eq!(program, "fstrim");
+            assert_eq!(args, &vec!["-av".to_string()]);
+            let plan = requires_elevation
+                .as_ref()
+                .expect("User profile must require ElevationPlan for fstrim -av");
+            assert_eq!(plan.target_program, "fstrim");
+            assert_eq!(plan.target_args, vec!["-av".to_string()]);
+            assert!(plan.display_command().contains("fstrim -av"));
+        }
+        other => panic!("expected Command action, got {other:?}"),
+    }
+
+    // 2. Active fstrim.timer on bare-metal (hypervisor=None) -> STILL emitted as Info!
+    let rec_active =
+        build_fstrim_now_recommendation(&user_prof, &mounts, &discard_devs, true, None)
+            .expect("must still emit opt.storage.fstrim_now when fstrim.timer is active");
+    assert_eq!(rec_active.id, "opt.storage.fstrim_now");
+    assert_eq!(rec_active.title, rec_inactive.title);
+    assert_eq!(rec_active.severity, OptimizationSeverity::Info);
+    assert!(rec_active.severity < rec_inactive.severity);
+    assert!(rec_active.summary.root_cause.contains("fstrim.timer"));
+    assert!(rec_active.summary.root_cause.contains("active"));
+    assert!(
+        rec_active
+            .summary
+            .why_it_matters
+            .contains("recent cache, container, or large-file cleanups")
+    );
+    assert!(
+        rec_active
+            .summary
+            .evidence
+            .iter()
+            .any(|e| e.contains("fstrim.timer is active"))
+    );
+    assert!(
+        !rec_active
+            .summary
+            .evidence
+            .iter()
+            .any(|e| e.contains("inactive"))
+    );
+    match &rec_active.action {
+        OptimizationAction::Command {
+            program,
+            args,
+            requires_elevation,
+        } => {
+            assert_eq!(program, "fstrim");
+            assert_eq!(args, &vec!["-av".to_string()]);
+            assert!(requires_elevation.is_some());
+        }
+        other => panic!("expected Command action, got {other:?}"),
+    }
+
+    // 3. Active timer inside VM guest includes hypervisor evidence + Info severity; Root omits elevation.
+    let rec_vm_root =
+        build_fstrim_now_recommendation(&root_prof, &mounts, &discard_devs, true, Some("QEMU/KVM"))
+            .expect("VM guest with active timer should emit");
+    assert_eq!(rec_vm_root.severity, OptimizationSeverity::Info);
+    assert!(
+        rec_vm_root
+            .summary
+            .evidence
+            .iter()
+            .any(|e| e.contains("VM guest environment detected: QEMU/KVM"))
+    );
+    assert!(matches!(
+        rec_vm_root.action,
+        OptimizationAction::Command {
+            requires_elevation: None,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn macos_colima_and_lima_fstrim_discovery_validation_parsing_and_commands() {
+    // 1. Strict VM name validation
+    for valid in ["default", "alpine", "k8s-dev_01.local", "my_vm", "vm1"] {
+        assert!(
+            is_valid_vm_instance_name(valid),
+            "expected valid VM name: {valid}"
+        );
+    }
+    for invalid in [
+        "",
+        "-evil",
+        "--profile",
+        "-h",
+        ".",
+        "..",
+        ".hidden",
+        "foo..bar",
+        "_lima",
+        "_config",
+        "_store",
+        "a/b",
+        r"a\b",
+        "foo bar",
+        "foo\tbar",
+        "foo\nbar",
+        "foo;rm -rf /",
+        "$(whoami)",
+        "`id`",
+        "a&b",
+        "a|b",
+        "a>b",
+        "a<b",
+        "a'b",
+        "a\"b",
+        "foo\0bar",
+    ] {
+        assert!(
+            !is_valid_vm_instance_name(invalid),
+            "must reject unsafe/invalid VM name: {invalid:?}"
+        );
+    }
+
+    // 2. Filesystem discovery for Colima & Lima (with internal dirs, symlinks & bad names skipped)
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let paths = StandardPaths::for_home(home.clone());
+
+    // Colima: default profile with ~/.colima/default/colima.yaml + ~/.colima/_lima/colima/diffdisk
+    std::fs::create_dir_all(home.join(".colima/default")).expect("mkdir colima default");
+    std::fs::write(home.join(".colima/default/colima.yaml"), b"cpu: 4\n").expect("write yaml");
+    std::fs::create_dir_all(home.join(".colima/_lima/colima")).expect("mkdir _lima/colima");
+    std::fs::write(home.join(".colima/_lima/colima/diffdisk"), vec![0u8; 4096])
+        .expect("write colima diffdisk");
+
+    // Colima: named profile k8s stored under ~/.colima/_lima/colima-k8s/disk/disk
+    std::fs::create_dir_all(home.join(".colima/_lima/colima-k8s/disk"))
+        .expect("mkdir _lima/colima-k8s");
+    std::fs::write(
+        home.join(".colima/_lima/colima-k8s/disk/disk"),
+        vec![0u8; 8192],
+    )
+    .expect("write k8s disk");
+
+    // Colima: internal/invalid directories that must be ignored
+    std::fs::create_dir_all(home.join(".colima/_templates")).expect("mkdir _templates");
+    std::fs::write(home.join(".colima/_templates/colima.yaml"), b"x: 1\n").expect("write tmpl");
+    std::fs::create_dir_all(home.join(".colima/-injected")).expect("mkdir -injected");
+    std::fs::write(home.join(".colima/-injected/colima.yaml"), b"x: 1\n").expect("write bad");
+    std::fs::create_dir_all(home.join(".colima/bad;name")).expect("mkdir bad;name");
+    std::fs::write(home.join(".colima/bad;name/colima.yaml"), b"x: 1\n").expect("write bad2");
+
+    // Lima: alpine (diffdisk), fedora (lima.yaml), ubuntu (disk/disk), plus ignored dirs
+    std::fs::create_dir_all(home.join(".lima/alpine")).expect("mkdir lima alpine");
+    std::fs::write(home.join(".lima/alpine/diffdisk"), vec![0u8; 2048]).expect("write alpine");
+    std::fs::create_dir_all(home.join(".lima/fedora")).expect("mkdir lima fedora");
+    std::fs::write(home.join(".lima/fedora/lima.yaml"), b"arch: aarch64\n").expect("write fedora");
+    std::fs::create_dir_all(home.join(".lima/ubuntu/disk")).expect("mkdir lima ubuntu");
+    std::fs::write(home.join(".lima/ubuntu/disk/disk"), vec![0u8; 4096]).expect("write ubuntu");
+    std::fs::create_dir_all(home.join(".lima/_config")).expect("mkdir _config");
+    std::fs::write(home.join(".lima/_config/lima.yaml"), b"x: 1\n").expect("write _config");
+    std::fs::create_dir_all(home.join(".lima/--help")).expect("mkdir --help");
+    std::fs::write(home.join(".lima/--help/lima.yaml"), b"x: 1\n").expect("write --help");
+
+    #[cfg(unix)]
+    {
+        let outside = tmp.path().join("outside-vm");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        std::fs::write(outside.join("lima.yaml"), b"arch: aarch64\n").expect("write outside");
+        std::os::unix::fs::symlink(&outside, home.join(".lima/symlinked"))
+            .expect("symlink lima dir");
+    }
+
+    let colima_found = discover_colima_instances(&paths);
+    let colima_names: Vec<&str> = colima_found.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(colima_names, vec!["default", "k8s"]);
+    assert_eq!(
+        colima_found[0].disk_path.as_deref(),
+        Some(home.join(".colima/_lima/colima/diffdisk").as_path())
+    );
+    assert_eq!(
+        colima_found[1].disk_path.as_deref(),
+        Some(home.join(".colima/_lima/colima-k8s/disk/disk").as_path())
+    );
+
+    let lima_found = discover_lima_instances(&paths);
+    let lima_names: Vec<&str> = lima_found.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(lima_names, vec!["alpine", "fedora", "ubuntu"]);
+
+    // 3. CLI JSON parsing (JSON array + NDJSON + rejecting malicious names)
+    let colima_json_arr = r#"[
+        {"profile":"default","status":"Running"},
+        {"profile":"work","status":"Stopped"},
+        {"profile":"-evil","status":"Running"},
+        {"profile":"bad;cmd","status":"Running"}
+    ]"#;
+    let parsed_colima_arr = parse_colima_list_json(colima_json_arr);
+    assert_eq!(parsed_colima_arr.len(), 2);
+    assert_eq!(parsed_colima_arr[0].name, "default");
+    assert_eq!(parsed_colima_arr[0].status.as_deref(), Some("Running"));
+    assert_eq!(parsed_colima_arr[1].name, "work");
+    assert_eq!(parsed_colima_arr[1].status.as_deref(), Some("Stopped"));
+
+    let colima_ndjson = "{\"name\":\"dev\",\"status\":\"Running\"}\n{\"name\":\"foo/bar\",\"status\":\"Running\"}\n";
+    let parsed_colima_ndjson = parse_colima_list_json(colima_ndjson);
+    assert_eq!(parsed_colima_ndjson.len(), 1);
+    assert_eq!(parsed_colima_ndjson[0].name, "dev");
+
+    let lima_ndjson = concat!(
+        "{\"name\":\"default\",\"status\":\"Running\",\"dir\":\"/Users/alice/.lima/default\"}\n",
+        "{\"name\":\"alpine\",\"status\":\"Stopped\",\"dir\":\"/Users/alice/.lima/alpine\"}\n",
+        "{\"name\":\"$(id)\",\"status\":\"Running\"}\n",
+        "{\"name\":\"--tty=false\",\"status\":\"Running\"}\n",
+    );
+    let parsed_lima = parse_lima_list_json(lima_ndjson);
+    assert_eq!(parsed_lima.len(), 2);
+    assert_eq!(parsed_lima[0].name, "alpine");
+    assert_eq!(parsed_lima[1].name, "default");
+
+    // 4. Recommendation builders: deduplication, malicious rejection, and exact argv (never sh -c)
+    let mut colima_targets: Vec<MacosVmFstrimTarget> = colima_found
+        .into_iter()
+        .map(MacosVmFstrimTarget::from)
+        .collect();
+    colima_targets.push(MacosVmFstrimTarget {
+        name: "-rf".to_string(),
+        status: Some("Running".to_string()),
+        disk_path: None,
+        apparent_bytes: None,
+        physical_bytes: None,
+    });
+    colima_targets.push(MacosVmFstrimTarget {
+        name: "a;touch /tmp/pwn".to_string(),
+        status: None,
+        disk_path: None,
+        apparent_bytes: None,
+        physical_bytes: None,
+    });
+    let colima_recs = build_colima_fstrim_recommendations(&colima_targets);
+    assert_eq!(colima_recs.len(), 2);
+    assert_eq!(colima_recs[0].id, "opt.storage.colima_fstrim.default");
+    assert_eq!(colima_recs[1].id, "opt.storage.colima_fstrim.k8s");
+    for (rec, expected_profile) in colima_recs.iter().zip(["default", "k8s"]) {
+        assert_eq!(rec.category, OptimizationCategory::Storage);
+        assert_eq!(rec.risk, OptimizationRisk::Safe);
+        assert!(!rec.summary.root_cause.is_empty());
+        assert!(!rec.summary.why_it_matters.is_empty());
+        assert!(!rec.summary.expected_outcome.is_empty());
+        assert!(rec.summary.rollback_note.is_some());
+        match &rec.action {
+            OptimizationAction::Command {
+                program,
+                args,
+                requires_elevation,
+            } => {
+                assert_eq!(program, "colima");
+                assert_ne!(program, "sh");
+                assert_eq!(
+                    args,
+                    &vec![
+                        "ssh".to_string(),
+                        "--profile".to_string(),
+                        expected_profile.to_string(),
+                        "--".to_string(),
+                        "sudo".to_string(),
+                        "fstrim".to_string(),
+                        "-av".to_string(),
+                    ]
+                );
+                assert!(
+                    requires_elevation.is_none(),
+                    "colima ssh runs as macOS user with sudo inside the guest VM"
+                );
+            }
+            other => panic!("expected Command action, got {other:?}"),
+        }
+    }
+
+    let mut lima_targets = parsed_lima;
+    lima_targets.push(MacosVmFstrimTarget {
+        name: "../etc".to_string(),
+        status: None,
+        disk_path: None,
+        apparent_bytes: None,
+        physical_bytes: None,
+    });
+    let lima_recs = build_lima_fstrim_recommendations(&lima_targets);
+    assert_eq!(lima_recs.len(), 2);
+    assert_eq!(lima_recs[0].id, "opt.storage.lima_fstrim.alpine");
+    assert_eq!(lima_recs[1].id, "opt.storage.lima_fstrim.default");
+    assert!(
+        lima_recs[0]
+            .summary
+            .evidence
+            .iter()
+            .any(|e| e.contains("limactl start alpine"))
+    );
+    match &lima_recs[0].action {
+        OptimizationAction::Command {
+            program,
+            args,
+            requires_elevation,
+        } => {
+            assert_eq!(program, "limactl");
+            assert_eq!(
+                args,
+                &vec![
+                    "shell".to_string(),
+                    "alpine".to_string(),
+                    "--".to_string(),
+                    "sudo".to_string(),
+                    "fstrim".to_string(),
+                    "-av".to_string(),
+                ]
+            );
+            assert!(requires_elevation.is_none());
+        }
+        other => panic!("expected Command action, got {other:?}"),
+    }
+
+    // 5. Dry-run execution via RealCoreBackend confirms exact command preview and audit flow.
+    let db = StorageDb::open_in_memory().expect("in-memory db");
+    let backend =
+        RealCoreBackend::with_context(macos_profile(), paths, BroomieConfig::default(), Some(db))
+            .expect("macos backend");
+    let dry_evs = dispatch(
+        &backend,
+        CoreCommand::ApplyOptimization {
+            recommendation: Box::new(colima_recs[0].clone()),
+            dry_run: true,
+            credential: ElevationCredential::NativePrompt,
+        },
+    )
+    .await;
+    match dry_evs.as_slice() {
+        [CoreEvent::OptimizationApplied(res)] => {
+            assert_eq!(res.id, "opt.storage.colima_fstrim.default");
+            assert_eq!(res.outcome, OptimizationOutcome::DryRun);
+            assert!(res.dry_run);
+            assert!(
+                res.detail
+                    .contains("colima ssh --profile default -- sudo fstrim -av"),
+                "unexpected dry-run detail: {}",
+                res.detail
+            );
+        }
+        other => panic!("unexpected dry-run events: {other:?}"),
     }
 }

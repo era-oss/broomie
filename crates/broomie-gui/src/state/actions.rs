@@ -14,10 +14,11 @@ use super::disk::{AgeThresholdFilter, DiskSubView, DupesMode};
 use super::logs::GuiLogFilter;
 use super::modals::CommandPaletteAction;
 use super::monitor::ProcessSort;
+use super::permissions::PermissionId;
 use super::radar::{RadarSubView, RadarWindow};
 use super::recovery::{RecoverySubTab, RecoveryViewMode};
 use super::tools::{AppSortBy, AppsSubView, OptimizeSubView, RemnantConfidenceFilter};
-use super::{GuiListKind, GuiNavGroup, GuiSection, MonitorSubView, SettingsTab};
+use super::{GuiListKind, GuiNavGroup, GuiSection, MonitorSubView, SettingsTab, TaskSlot};
 
 /// Unified action enum dispatched by all 13 views, global overlays, keyboard shortcuts, and tray.
 #[derive(Debug, Clone)]
@@ -79,11 +80,13 @@ pub enum GuiAction {
     ToggleCleanItem(String),
     SelectSafeCleanerItems,
     SelectAllCleanerItems,
+    ToggleSelectAllCleanerItems,
     ClearCleanerSelection,
     RequestCleanCleaner,
     SetExternalVolumeRoot(PathBuf),
     ScanExternalVolume,
     ToggleExternalItem(String),
+    ToggleSelectAllExternalItems,
     RequestCleanExternalVolume,
 
     // Dev Caches
@@ -93,6 +96,8 @@ pub enum GuiAction {
     SetDevSweepOption(CargoSweepOption),
     ScanDevCaches,
     SelectSafeStaleDevItems,
+    ToggleSelectAllDevCacheItems,
+    ClearDevCacheSelection,
     RequestCleanDevCaches,
     ScanAiModels,
     DedupeAiClusterReflink {
@@ -102,6 +107,7 @@ pub enum GuiAction {
     RequestCleanAiOrphans,
     ScanAgentStorage,
     ToggleAgentStorageEntry(String),
+    ToggleSelectAllAgentStorage,
     RequestCleanAgentStorage,
     ScanGitHygiene,
     RequestCleanOrphanedWorktrees,
@@ -159,6 +165,9 @@ pub enum GuiAction {
     RemoveFromCollectorBasket(PathBuf),
     ClearCollectorBasket,
     RequestCleanCollectorBasket,
+    RequestCleanHiddenSpaceInsight(usize),
+    ReviewHiddenSpaceInsight(usize),
+    DismissHiddenSpaceInsightResult,
 
     // Cloud Storage, Browser Privacy & v0.4.0 Privacy/Plan (F02 / F14 / F15 / F22a)
     ScanCloudStorage,
@@ -310,6 +319,9 @@ pub enum GuiAction {
     TogglePacketBandwidthProbe,
     SaveSettings,
     ResetSettingsDraft,
+    RefreshPermissions,
+    GrantPermission(PermissionId),
+    GrantAllPermissions,
     CheckForUpdates,
     ApplyVerifiedUpdate,
     DismissUpdateBanner,
@@ -318,11 +330,13 @@ pub enum GuiAction {
     RefreshDaemonJobs,
     AttachBackgroundJob(String),
     CancelBackgroundJob(String),
+    CancelRunningTask(TaskSlot),
     RequestStopDaemon,
 
     // Error Logs
     SetLogFilter(GuiLogFilter),
     SelectLog(u64),
+    CloseLogDetailModal,
     ClearLogs,
     ReloadFileLogs,
     CopyBugReport,

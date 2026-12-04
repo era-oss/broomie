@@ -1,6 +1,5 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use broomie_analyzer::{
     InstallDiffReport, InstallSnapshot, PackageOwnershipReport, capture_install_snapshot,
@@ -15,7 +14,7 @@ use broomie_recovery::{
     VaultRestoreOutcome, VaultSnapshotItem, repair_mp4_file, vault_protect_file,
     vault_prune_entries, vault_restore_entry,
 };
-use broomie_storage::{InstallTraceRecord, SpaceReclaimedAnalytics, StorageDb, VaultEntryRecord};
+use broomie_storage::{InstallTraceRecord, SpaceReclaimedAnalytics, VaultEntryRecord};
 use chrono::Utc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -23,20 +22,9 @@ use tokio_util::sync::CancellationToken;
 use crate::error::BroomieError;
 use crate::events::CoreEvent;
 
-use super::RealCoreBackend;
+use super::{RealCoreBackend, open_storage_or_read_only};
 
 const DEFAULT_INSTALL_TRACE_MAX_ENTRIES: usize = 250_000;
-
-fn open_storage_or_read_only(
-    existing: Option<Arc<StorageDb>>,
-    db_path: &Path,
-) -> Result<Option<Arc<StorageDb>>, BroomieError> {
-    if let Some(db) = existing {
-        Ok(Some(db))
-    } else {
-        Ok(StorageDb::open_read_only(db_path)?.map(Arc::new))
-    }
-}
 
 fn install_diff_to_record(report: &InstallDiffReport) -> InstallTraceRecord {
     InstallTraceRecord {

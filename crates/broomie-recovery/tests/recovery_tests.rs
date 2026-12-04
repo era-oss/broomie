@@ -24,7 +24,8 @@ use broomie_recovery::{
     list_linux_trash_in_dir, list_macos_trash_in_dir, list_windows_trash_in_dir, parse_ds_store,
     parse_tmutil_output, parse_trashinfo, parse_vssadmin_output, parse_windows_recycle_i,
     portable_name, preview_candidate, read_sector_hex, restore_snapshot_items, restore_trash_items,
-    scan_source_reader, validate_safe_restore_target, write_atomic_noclobber,
+    scan_linux_trash_roots, scan_macos_trash_roots, scan_source_reader,
+    validate_safe_restore_target, write_atomic_noclobber,
 };
 use chrono::Utc;
 use flate2::Compression;
@@ -386,6 +387,139 @@ fn tier1_audit_undo_correlation_dry_run_and_live_restore() -> TestResult {
             .join("cache_a.bin.trashinfo")
             .exists()
     );
+
+    Ok(())
+}
+
+#[cfg(unix)]
+struct UnixModeRestore(PathBuf);
+
+#[cfg(unix)]
+impl Drop for UnixModeRestore {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        drop(fs::set_permissions(
+            &self.0,
+            fs::Permissions::from_mode(0o755),
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_macos_trash_roots_preserves_volume_items_and_audit_undo_when_home_trash_denied()
+-> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    if nix::unistd::Uid::effective().is_root() {
+        return Ok(());
+    }
+
+    let tmp = TempDir::new()?;
+    let home_trash = tmp.path().join(".Trash");
+    fs::create_dir_all(&home_trash)?;
+    fs::write(home_trash.join("secret.txt"), b"locked")?;
+
+    let vol_trash = tmp.path().join("Volumes/USB/.Trashes/501");
+    fs::create_dir_all(&vol_trash)?;
+    let ds_bytes = build_synthetic_ds_store("usb_note.txt", "Volumes/USB/Docs/", "usb_note.txt");
+    fs::write(vol_trash.join(".DS_Store"), &ds_bytes)?;
+    fs::write(vol_trash.join("usb_note.txt"), b"hello-usb")?;
+
+    let denied_vol_trash = tmp.path().join("Volumes/Locked/.Trashes/501");
+    fs::create_dir_all(&denied_vol_trash)?;
+
+    let _guard_home = UnixModeRestore(home_trash.clone());
+    let _guard_vol = UnixModeRestore(denied_vol_trash.clone());
+    fs::set_permissions(&home_trash, fs::Permissions::from_mode(0o000))?;
+    fs::set_permissions(&denied_vol_trash, fs::Permissions::from_mode(0o000))?;
+
+    // Direct per-directory probe still returns PermissionDenied with actionable FDA hint.
+    let direct_err = list_macos_trash_in_dir(&home_trash)
+        .expect_err("expected PermissionDenied on 0o000 ~/.Trash");
+    assert!(matches!(
+        direct_err,
+        RecoveryError::PermissionDenied { ref path, ref hint }
+            if path == &home_trash && hint.contains("Full Disk Access")
+    ));
+
+    // Resilient scan succeeds, surfaces FDA notice for ~/.Trash, skips unreadable volume trashes,
+    // and keeps items from readable volume trashes.
+    let report = scan_macos_trash_roots(Some(&home_trash), &[vol_trash, denied_vol_trash])?;
+    assert_eq!(report.permission_notices.len(), 1);
+    assert_eq!(report.permission_notices[0].path, home_trash);
+    assert!(
+        report.permission_notices[0]
+            .hint
+            .contains("Full Disk Access")
+    );
+    assert_eq!(report.items.len(), 1);
+    assert_eq!(report.items[0].name, "usb_note.txt");
+
+    // Audit-log Undo correlation still succeeds with both matched volume items and unmatched home items.
+    let now = Utc::now();
+    let audit_refs = vec![
+        AuditDeletionRef {
+            session_id: "sess-mixed".to_string(),
+            timestamp: now,
+            cleaner_id: "external".to_string(),
+            path: "/Volumes/USB/Docs/usb_note.txt".to_string(),
+            size_bytes: 9,
+            deletion_mode: "Trash".to_string(),
+            outcome: "Trashed".to_string(),
+        },
+        AuditDeletionRef {
+            session_id: "sess-mixed".to_string(),
+            timestamp: now,
+            cleaner_id: "system.downloads".to_string(),
+            path: "/Users/alice/Downloads/secret.txt".to_string(),
+            size_bytes: 6,
+            deletion_mode: "Trash".to_string(),
+            outcome: "Trashed".to_string(),
+        },
+    ];
+    let sessions = correlate_audit_undo_sessions(&audit_refs, &report.items);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].matched_items.len(), 1);
+    assert_eq!(
+        sessions[0].unmatched_paths,
+        vec!["/Users/alice/Downloads/secret.txt"]
+    );
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_linux_trash_roots_records_permission_notice_without_failing() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    if nix::unistd::Uid::effective().is_root() {
+        return Ok(());
+    }
+
+    let tmp = TempDir::new()?;
+    let denied_trash = tmp.path().join("denied_trash");
+    fs::create_dir_all(denied_trash.join("info"))?;
+    fs::create_dir_all(denied_trash.join("files"))?;
+
+    let ok_trash = tmp.path().join("ok_trash");
+    fs::create_dir_all(ok_trash.join("info"))?;
+    fs::create_dir_all(ok_trash.join("files"))?;
+    fs::write(ok_trash.join("files/a.txt"), b"ok")?;
+    fs::write(
+        ok_trash.join("info/a.txt.trashinfo"),
+        "[Trash Info]\nPath=/tmp/a.txt\nDeletionDate=2026-12-04T12:00:00\n",
+    )?;
+
+    let _guard = UnixModeRestore(denied_trash.clone());
+    fs::set_permissions(&denied_trash, fs::Permissions::from_mode(0o000))?;
+
+    let report = scan_linux_trash_roots(&[denied_trash.clone(), ok_trash])?;
+    assert_eq!(report.permission_notices.len(), 1);
+    assert_eq!(report.permission_notices[0].path, denied_trash);
+    assert_eq!(report.items.len(), 1);
+    assert_eq!(report.items[0].name, "a.txt");
 
     Ok(())
 }

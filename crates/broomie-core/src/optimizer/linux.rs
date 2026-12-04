@@ -37,6 +37,14 @@ pub struct BtrfsUsageMetrics {
     pub used_bytes: u64,
 }
 
+/// Writable filesystem mount entry eligible for `fstrim`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscardableMountInfo {
+    pub device: String,
+    pub mount_point: String,
+    pub fstype: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MountEntry {
     device: String,
@@ -45,10 +53,11 @@ struct MountEntry {
     options: String,
 }
 
+/// Block device discard capability read from `/sys/block/<dev>/queue/discard_max_bytes`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct BlockDiscardInfo {
-    pub(super) name: String,
-    pub(super) discard_max_bytes: u64,
+pub struct BlockDiscardInfo {
+    pub name: String,
+    pub discard_max_bytes: u64,
 }
 
 fn unescape_proc_mounts(raw: &str) -> String {
@@ -114,12 +123,17 @@ pub fn parse_btrfs_mounts_missing_discard(proc_mounts: &str) -> Vec<BtrfsMountIn
 }
 
 /// Parses `/proc/mounts` and returns writable `btrfs`/`ext4`/`xfs` mounts eligible for `fstrim`.
-fn parse_discardable_mounts(proc_mounts: &str) -> Vec<MountEntry> {
+pub fn parse_discardable_mounts(proc_mounts: &str) -> Vec<DiscardableMountInfo> {
     parse_proc_mounts(proc_mounts)
         .into_iter()
         .filter(|m| matches!(m.fstype.as_str(), "btrfs" | "ext4" | "xfs"))
         .filter(|m| !m.options.split(',').any(|o| o == "ro"))
         .filter(|m| !m.mount_point.starts_with("/snap/"))
+        .map(|m| DiscardableMountInfo {
+            device: m.device,
+            mount_point: m.mount_point,
+            fstype: m.fstype,
+        })
         .collect()
 }
 
@@ -674,6 +688,108 @@ impl OptimizationRule for FstrimTimerRule {
     }
 }
 
+/// Builds the `opt.storage.fstrim_now` recommendation for Linux hosts with discard-capable
+/// block devices and eligible mounted filesystems (`btrfs`/`ext4`/`xfs`).
+///
+/// Always surfaces an on-demand `fstrim -av` action even when `fstrim.timer` is already active,
+/// using `Info` severity when the weekly timer is active and `Warning` when it is inactive.
+pub fn build_fstrim_now_recommendation(
+    profile: &PlatformProfile,
+    mounts: &[DiscardableMountInfo],
+    discard_devs: &[BlockDiscardInfo],
+    timer_active: bool,
+    hypervisor: Option<&str>,
+) -> Option<OptimizationRecommendation> {
+    if !matches!(profile.os, OsKind::Linux(_)) || mounts.is_empty() {
+        return None;
+    }
+    let active_discard_devs: Vec<&BlockDiscardInfo> = discard_devs
+        .iter()
+        .filter(|d| d.discard_max_bytes > 0)
+        .collect();
+    if active_discard_devs.is_empty() {
+        return None;
+    }
+
+    let mut evidence: Vec<String> = mounts
+        .iter()
+        .take(5)
+        .map(|m| format!("Mounted {}: {} ({})", m.fstype, m.mount_point, m.device))
+        .collect();
+    evidence.extend(active_discard_devs.iter().take(4).map(|d| {
+        format!(
+            "Discard-capable device /dev/{} ({} B)",
+            d.name, d.discard_max_bytes
+        )
+    }));
+    if let Some(hv) = hypervisor {
+        evidence.push(format!("VM guest environment detected: {hv}"));
+    }
+    if timer_active {
+        evidence.push("fstrim.timer is active (weekly periodic TRIM enabled)".to_string());
+    } else {
+        evidence.push("fstrim.timer is currently inactive".to_string());
+    }
+
+    let (severity, root_cause, why_it_matters) = if timer_active {
+        let root_cause = if let Some(hv) = hypervisor {
+            format!(
+                "Weekly periodic TRIM (fstrim.timer) is active inside {hv} VM guest; on-demand TRIM is available to immediately reclaim blocks freed by recent cleanups."
+            )
+        } else {
+            "Weekly periodic TRIM (fstrim.timer) is active; on-demand TRIM is available to immediately reclaim storage blocks freed by recent cleanups."
+                .to_string()
+        };
+        (
+            OptimizationSeverity::Info,
+            root_cause,
+            "Even when weekly fstrim.timer is active, running fstrim -av now immediately reclaims blocks freed by recent cache, container, or large-file cleanups without waiting for the next weekly timer."
+                .to_string(),
+        )
+    } else {
+        let root_cause = if let Some(hv) = hypervisor {
+            format!(
+                "Discard-capable mounted filesystems (btrfs/ext4/xfs) inside {hv} VM guest do not have an active periodic TRIM schedule."
+            )
+        } else {
+            "Discard-capable mounted filesystems (btrfs/ext4/xfs) do not have an active periodic TRIM schedule."
+                .to_string()
+        };
+        (
+            OptimizationSeverity::Warning,
+            root_cause,
+            "Deleted files leave stale blocks allocated on SSD flash translation layers and hypervisor thin pools until TRIM/UNMAP notifies the underlying storage."
+                .to_string(),
+        )
+    };
+
+    Some(OptimizationRecommendation {
+        id: "opt.storage.fstrim_now".to_string(),
+        title: "Reclaim Unused Storage Blocks Now (fstrim -av)".to_string(),
+        category: OptimizationCategory::Storage,
+        severity,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause,
+            evidence,
+            why_it_matters,
+            expected_outcome: "Runs fstrim -av across all supported filesystems to immediately free unused blocks back to the SSD or hypervisor thin pool.".to_string(),
+            rollback_note: Some("Safe and non-destructive to live files; only informs storage controllers which free blocks are no longer in use.".to_string()),
+        },
+        action: OptimizationAction::Command {
+            program: "fstrim".to_string(),
+            args: vec!["-av".to_string()],
+            requires_elevation: elevation_if_user(
+                profile,
+                "fstrim",
+                &["-av"],
+                "Run fstrim -av to reclaim unused blocks",
+            ),
+        },
+        reversible: false,
+    })
+}
+
 pub(super) struct FstrimNowRule;
 
 impl OptimizationRule for FstrimNowRule {
@@ -709,53 +825,15 @@ impl OptimizationRule for FstrimNowRule {
                 .is_some_and(|(ok, out, _)| ok && out.trim() == "active");
         let hypervisor = detect_vm_hypervisor();
 
-        if timer_active && hypervisor.is_none() {
-            return Vec::new();
-        }
-
-        let mut evidence: Vec<String> = mounts
-            .iter()
-            .take(5)
-            .map(|m| format!("Mounted {}: {} ({})", m.fstype, m.mount_point, m.device))
-            .collect();
-        evidence.extend(discard_devs.iter().take(4).map(|d| {
-            format!(
-                "Discard-capable device /dev/{} ({} B)",
-                d.name, d.discard_max_bytes
-            )
-        }));
-        if let Some(hv) = &hypervisor {
-            evidence.push(format!("VM guest environment detected: {hv}"));
-        }
-        if !timer_active {
-            evidence.push("fstrim.timer is currently inactive".to_string());
-        }
-
-        vec![OptimizationRecommendation {
-            id: self.id().to_string(),
-            title: "Reclaim Unused Storage Blocks Now (fstrim -av)".to_string(),
-            category: OptimizationCategory::Storage,
-            severity: OptimizationSeverity::Warning,
-            risk: OptimizationRisk::Safe,
-            summary: OptimizationSummary {
-                root_cause: "Discard-capable mounted filesystems (btrfs/ext4/xfs) have not had an active periodic TRIM schedule or are running inside a VM guest.".to_string(),
-                evidence,
-                why_it_matters: "Deleted files leave stale blocks allocated on SSD flash translation layers and hypervisor thin pools until TRIM/UNMAP notifies the underlying storage.".to_string(),
-                expected_outcome: "Runs fstrim -av across all supported filesystems to immediately free unused blocks back to the SSD or hypervisor thin pool.".to_string(),
-                rollback_note: Some("Safe and non-destructive to live files; only informs storage controllers which free blocks are no longer in use.".to_string()),
-            },
-            action: OptimizationAction::Command {
-                program: "fstrim".to_string(),
-                args: vec!["-av".to_string()],
-                requires_elevation: elevation_if_user(
-                    ctx.profile,
-                    "fstrim",
-                    &["-av"],
-                    "Run fstrim -av to reclaim unused blocks",
-                ),
-            },
-            reversible: false,
-        }]
+        build_fstrim_now_recommendation(
+            ctx.profile,
+            &mounts,
+            &discard_devs,
+            timer_active,
+            hypervisor.as_deref(),
+        )
+        .into_iter()
+        .collect()
     }
 }
 

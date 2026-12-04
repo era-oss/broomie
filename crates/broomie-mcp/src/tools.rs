@@ -17,7 +17,9 @@ use broomie_core::monitor::{
     SmartPredictiveReport, SmartTrendDelta, SystemHealthScore, compute_health_score_with_hardware,
 };
 use broomie_core::platform::PlatformProfile;
-use broomie_core::recovery::{AuditUndoSession, LostPartitionReport, SnapshotInfo, TrashItem};
+use broomie_core::recovery::{
+    AuditUndoSession, LostPartitionReport, SnapshotInfo, TrashItem, TrashPermissionNotice,
+};
 use broomie_core::storage::{
     DiskSnapshotSummary, InstallTraceRecord, SentinelEventRecord, SpaceReclaimedAnalytics,
     VaultEntryRecord,
@@ -1572,6 +1574,8 @@ struct EmptyArgs {}
 struct ListTrashOutput {
     sessions: Vec<AuditUndoSession>,
     items: Vec<TrashItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    permission_notices: Vec<TrashPermissionNotice>,
 }
 
 async fn handle_list_trash(
@@ -1584,10 +1588,14 @@ async fn handle_list_trash(
     })?;
 
     let events = run_command(backend, CoreCommand::ScanTrashAndAuditUndo, cancel).await?;
-    let (sessions, items) = events
+    let (sessions, items, permission_notices) = events
         .into_iter()
         .find_map(|ev| match ev {
-            CoreEvent::TrashUndoReady { sessions, items } => Some((sessions, items)),
+            CoreEvent::TrashUndoReady {
+                sessions,
+                items,
+                permission_notices,
+            } => Some((sessions, items, permission_notices)),
             _ => None,
         })
         .ok_or(McpError::MissingEvent("TrashUndoReady"))?;
@@ -1595,6 +1603,7 @@ async fn handle_list_trash(
     Ok(CallToolResult::ok_json(&ListTrashOutput {
         sessions,
         items,
+        permission_notices,
     })?)
 }
 

@@ -295,9 +295,19 @@ fn render_trash_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
     if items.is_empty() {
         state.list_body_area = Rect::default();
         state.recovery_list_state.select(None);
+        let empty_msg = if let Some(notice) = state.recovery_trash_permission_notices.first() {
+            format!("{}: {}", notice.path.display(), notice.hint)
+        } else {
+            tr(state.language, "recovery.trash.empty").to_string()
+        };
+        let empty_style = if state.recovery_trash_permission_notices.is_empty() {
+            palette.muted_style()
+        } else {
+            Style::default().fg(palette.warning)
+        };
         frame.render_widget(
-            Paragraph::new(tr(state.language, "recovery.trash.empty"))
-                .style(palette.muted_style())
+            Paragraph::new(empty_msg)
+                .style(empty_style)
                 .wrap(Wrap { trim: false }),
             chunks[2],
         );

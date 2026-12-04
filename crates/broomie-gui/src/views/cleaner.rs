@@ -17,6 +17,7 @@ use crate::components::inspector::{
     copyable_command_box, deletion_mode_bar, empty_state, hub_tabs_bar, kv_row, neutral_badge,
     risk_badge, section_card, status_pill,
 };
+use crate::state::cleaner::format_selection_summary;
 use crate::state::{
     CleanerCategoryFilter, FilePickTarget, FolderPickTarget, GuiAction, GuiState, RiskFilter,
     format_bytes, format_cleaner_category, format_deletion_mode, format_scan_profile,
@@ -33,7 +34,7 @@ pub fn render<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let lang = state.config.lang;
+    let lang = state.active_lang();
     let (_win_w, win_h) = cx.window_size();
 
     let cat_tabs: Vec<(&str, bool, GuiAction)> = CleanerCategoryFilter::ALL
@@ -286,65 +287,80 @@ pub fn render<S: GuiHost>(
             .child(table.h_full())
     };
 
-    // Clean Sticky Bottom Action Bar
-    let summary_text = state
-        .scan_summary
-        .as_ref()
-        .map(|s| {
-            format!(
-                "{} item(s) · {} total · {} selected",
-                state.cleaner_items().len(),
-                format_bytes(s.total_bytes),
-                format_bytes(s.selected_bytes)
-            )
-        })
-        .unwrap_or_else(|| "Not scanned yet".to_string());
+    let all_visible_selected = state.are_all_filtered_cleaner_items_selected();
+    let stats = state.cleaner_selection_stats();
+    let summary_text = format_selection_summary(lang, state.scan_summary.is_some(), stats);
 
-    let action_bar = row()
+    let selection_bar = row()
+        .key("cleaner-selection-bar")
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .child(
+            Button::new(tr(
+                lang,
+                if all_visible_selected {
+                    "gui.cleaner.deselect_all"
+                } else {
+                    "gui.cleaner.select_all"
+                },
+            ))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .disabled(items.is_empty())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleSelectAllCleanerItems);
+            })
+            .build(k)
+            .key("cleaner-select-all-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "gui.cleaner.select_safe"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(items.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SelectSafeCleanerItems);
+                })
+                .build(k)
+                .key("cleaner-select-safe-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "gui.cleaner.clear_sel"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(stats.section_selected_count == 0)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ClearCleanerSelection);
+                })
+                .build(k)
+                .key("cleaner-clear-sel-btn"),
+        )
+        .child(spacer())
+        .child(
+            text(summary_text.clone())
+                .key("cleaner-selection-summary")
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
+        );
+
+    let action_bar = col()
         .key("cleaner-action-bar")
         .w_full()
         .min_w(0.0)
         .px(14.0)
         .py(10.0)
-        .gap(10.0)
-        .center_y()
-        .flex_wrap()
+        .gap(8.0)
         .radius(k.radius.lg)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_weak)
-        .child(
-            text(summary_text)
-                .font(k.ty.small_medium)
-                .color(k.c.text_base),
-        )
-        .child(
-            Button::new(tr(lang, "gui.cleaner.select_safe"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SelectSafeCleanerItems);
-                })
-                .build(k),
-        )
-        .child(
-            Button::new(tr(lang, "gui.cleaner.select_all"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SelectAllCleanerItems);
-                })
-                .build(k),
-        )
-        .child(
-            Button::new(tr(lang, "gui.cleaner.clear_sel"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ClearCleanerSelection);
-                })
-                .build(k),
-        )
-        .child(spacer())
         .child(deletion_mode_bar(
             theme,
             lang,
@@ -352,14 +368,28 @@ pub fn render<S: GuiHost>(
             dispatch,
         ))
         .child(
-            Button::new(tr(lang, "gui.cleaner.run_clean"))
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RequestCleanCleaner);
-                })
-                .build(k)
-                .key("cleaner-clean-btn"),
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(10.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text(summary_text)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                )
+                .child(spacer())
+                .child(
+                    Button::new(tr(lang, "gui.cleaner.run_clean"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RequestCleanCleaner);
+                        })
+                        .build(k)
+                        .key("cleaner-clean-btn"),
+                ),
         );
 
     let mut root_col = col()
@@ -375,6 +405,7 @@ pub fn render<S: GuiHost>(
     }
 
     root_col = root_col
+        .child(selection_bar)
         .child(table_section)
         .child(action_bar)
         .child(render_cloud_storage_card(state, theme, dispatch))
@@ -1307,7 +1338,10 @@ fn render_external_volume<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let lang = state.config.lang;
+    let lang = state.active_lang();
+    let (ext_sel_count, ext_total_count, ext_sel_bytes, ext_total_bytes) =
+        state.external_selection_stats();
+    let all_ext_selected = state.are_all_external_items_selected();
 
     let pick_btn = Button::new(tr(lang, "external.pick_volume"))
         .variant(ButtonVariant::Outline)
@@ -1328,6 +1362,22 @@ fn render_external_volume<S: GuiHost>(
             dispatch(s, tx, GuiAction::ScanExternalVolume);
         })
         .build(k);
+    let select_all_ext_btn = Button::new(tr(
+        lang,
+        if all_ext_selected {
+            "gui.cleaner.deselect_all"
+        } else {
+            "gui.cleaner.select_all"
+        },
+    ))
+    .variant(ButtonVariant::Outline)
+    .control_size(ControlSize::Small)
+    .disabled(state.external_items.is_empty())
+    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        dispatch(s, tx, GuiAction::ToggleSelectAllExternalItems);
+    })
+    .build(k)
+    .key("external-select-all-btn");
     let clean_ext_btn = Button::new(tr(lang, "gui.cleaner.run_clean"))
         .variant(ButtonVariant::Danger)
         .control_size(ControlSize::Small)
@@ -1338,7 +1388,32 @@ fn render_external_volume<S: GuiHost>(
         .build(k)
         .key("external-clean-btn");
 
-    let mut ext_list = col().w_full().min_h(0.0).gap(6.0);
+    let mut ext_list = col().w_full().min_h(0.0).gap(8.0).child(
+        row()
+            .key("external-selection-bar")
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .radius(k.radius.md)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_weak)
+            .child(select_all_ext_btn)
+            .child(spacer())
+            .child(
+                text(format!(
+                    "{ext_sel_count} / {ext_total_count} selected · {} / {} reclaimable",
+                    format_bytes(ext_sel_bytes),
+                    format_bytes(ext_total_bytes)
+                ))
+                .key("external-selection-summary")
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
+            ),
+    );
     if state.external_items.is_empty() {
         ext_list = ext_list.child(empty_state(
             theme,
@@ -1347,20 +1422,6 @@ fn render_external_volume<S: GuiHost>(
             tr(lang, "external.empty"),
         ));
     } else {
-        let total_ext: u64 = state
-            .external_items
-            .iter()
-            .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-        ext_list = ext_list.child(kv_row(
-            theme,
-            "External Volume Total",
-            format!(
-                "{} item(s) • {}",
-                state.external_items.len(),
-                format_bytes(total_ext)
-            ),
-            true,
-        ));
         for item in &state.external_items {
             let id = item.id.clone();
             let selected = state.selected_external_ids.contains(&id);

@@ -19,3 +19,16 @@ pub enum StorageError {
     #[error("invalid stored data: {0}")]
     DataCorruption(String),
 }
+
+impl StorageError {
+    /// Returns `true` when this error indicates the database on disk uses a
+    /// schema version newer than [`crate::LATEST_SCHEMA_VERSION`].
+    pub fn is_newer_schema_version(&self) -> bool {
+        matches!(
+            self,
+            Self::DataCorruption(msg)
+                if msg.starts_with("database schema version ")
+                    && msg.contains(" is newer than supported version ")
+        )
+    }
+}

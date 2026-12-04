@@ -1184,12 +1184,7 @@ fn render_log_inspector<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let entry = state
-        .selected_log_id
-        .and_then(|id| state.diagnostic_logs.iter().find(|e| e.id == id))
-        .or_else(|| state.filtered_diagnostics().into_iter().next());
-
-    let Some(entry) = entry else {
+    let Some(entry) = state.selected_diagnostic() else {
         return empty_state(
             theme,
             "inspector-log-empty",

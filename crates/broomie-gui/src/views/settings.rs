@@ -1,12 +1,15 @@
-//! Settings view: Apple System Settings-style 5-tab layout (`max_w(780.0)`).
+//! Settings view: 6-tab full-width layout (`Appearance`, `Cleaning & Vault`, `Smart Care & Rules`,
+//! `Daemon & Startup`, `Permissions`, `Updates & About`).
 //!
 //! Tabs:
 //! 1. Appearance (7 Themes, EN/VI, Native Sidebar Vibrancy)
 //! 2. Cleaning & Vault (Scan Profile, Stale Dev Idle Days, Excludes, Whitelist, Opt-In CoW Vault)
 //! 3. Smart Care & Rules (Schedule Policy, Runaway/Radar/Upgrades, VirusTotal, CleanerML Linter)
 //! 4. Daemon & Startup (Start with System, Daemon Auto-Start, Idle Timeout, Tray, Live Daemon Control)
-//! 5. Updates & About (Self-Updater, Environment & Safety Summary, About/License)
+//! 5. Permissions (macOS TCC / Full Disk Access, Personal Folders, App Management, Volumes, Touch ID)
+//! 6. Updates & About (Self-Updater, Environment & Safety Summary, About/License)
 
+use broomie_core::platform::OsKind;
 use broomie_core::{
     AutoStartMode, BackendMode, InstallPackaging, Language, ScanProfile, ThemeKind,
 };
@@ -18,9 +21,10 @@ use crate::components::inspector::{
     bento_card, grouped_section, hub_tabs_bar, kv_row, neutral_badge, setting_row, status_pill,
 };
 use crate::state::{
-    FilePickTarget, FolderPickTarget, GuiAction, GuiState, SettingsTab, format_autostart_backend,
-    format_autostart_mode, format_deletion_mode, format_os, format_privilege_level,
-    format_runtime_mode_badge, format_scan_profile, theme_i18n_key,
+    FilePickTarget, FolderPickTarget, GuiAction, GuiState, PermissionEntry, PermissionRequirement,
+    PermissionStatus, SettingsTab, format_autostart_backend, format_autostart_mode,
+    format_deletion_mode, format_os, format_privilege_level, format_runtime_mode_badge,
+    format_scan_profile, theme_i18n_key,
 };
 use crate::theme::BroomieTheme;
 use crate::views::update;
@@ -182,6 +186,7 @@ pub fn render<S: GuiHost>(
         SettingsTab::CleaningVault => render_cleaning_vault_tab(state, theme, dispatch),
         SettingsTab::SmartCareRules => render_smart_care_rules_tab(state, theme, dispatch),
         SettingsTab::DaemonStartup => render_daemon_startup_tab(state, theme, dispatch),
+        SettingsTab::Permissions => render_permissions_tab(state, theme, dispatch),
         SettingsTab::UpdatesAbout => {
             render_updates_about_tab(host, state, theme, cx, layer, dispatch)
         }
@@ -190,7 +195,6 @@ pub fn render<S: GuiHost>(
     col()
         .key("view-settings")
         .w_full()
-        .max_w(820.0)
         .min_w(0.0)
         .min_h(0.0)
         .gap(16.0)
@@ -1619,6 +1623,340 @@ fn render_daemon_startup_tab<S: GuiHost>(
         .child(autostart_group)
         .child(daemon_tray_group)
         .child(daemon_control_card)
+}
+
+fn render_permissions_tab<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let snap = &state.permissions_snapshot;
+    let granted = snap.granted_count();
+    let applicable = snap.applicable_count();
+    let missing_req = snap.missing_required_count();
+    let missing_any = snap.missing_actionable_count();
+    let all_req_ok = snap.all_required_granted();
+    let is_macos = matches!(state.profile.os, OsKind::MacOs { .. });
+
+    let grant_all_label = if missing_any == 0 {
+        match lang {
+            Language::En => "Re-verify All".to_string(),
+            Language::Vi => "Kiểm tra lại tất cả".to_string(),
+        }
+    } else {
+        match lang {
+            Language::En => format!("Grant All Missing ({missing_any})"),
+            Language::Vi => format!("Xin tất cả ({missing_any})"),
+        }
+    };
+
+    let readiness_pill = if all_req_ok {
+        status_pill(
+            theme,
+            match lang {
+                Language::En => format!("Ready ({granted}/{applicable} granted)"),
+                Language::Vi => format!("Sẵn sàng ({granted}/{applicable} đã cấp)"),
+            },
+            k.c.success.fg,
+            k.c.success.bg,
+            k.c.success.border,
+        )
+    } else {
+        status_pill(
+            theme,
+            match lang {
+                Language::En => {
+                    format!("{missing_req} required missing ({granted}/{applicable} granted)")
+                }
+                Language::Vi => {
+                    format!("Thiếu {missing_req} quyền bắt buộc ({granted}/{applicable} đã cấp)")
+                }
+            },
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+        )
+    }
+    .key("settings-permissions-readiness-pill");
+
+    let mut summary_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(readiness_pill)
+        .child(neutral_badge(theme, format_os(&state.profile.os)));
+    if let Some(checked) = &snap.checked_at_label {
+        summary_row = summary_row.child(
+            text(match lang {
+                Language::En => format!("Checked {checked}"),
+                Language::Vi => format!("Kiểm tra lúc {checked}"),
+            })
+            .font(k.ty.small)
+            .color(k.c.text_faint),
+        );
+    }
+
+    let progress_fill = if all_req_ok {
+        k.c.success.fg
+    } else {
+        k.c.warning.fg
+    };
+    let progress_bar = el().w_full().h(6.0).radius(3.0).fill(k.c.layer_02).child(
+        el().w_frac(snap.readiness_fraction())
+            .h(6.0)
+            .radius(3.0)
+            .fill(progress_fill),
+    );
+
+    let mut overview_body = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(summary_row)
+        .child(progress_bar);
+
+    if let Some(note) = &snap.last_action_note {
+        overview_body = overview_body.child(
+            row()
+                .key("settings-permissions-action-note")
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(k.c.info.bg)
+                .border(1.0, k.c.info.border)
+                .child(
+                    text(note)
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full(),
+                ),
+        );
+    }
+
+    if is_macos && !all_req_ok {
+        overview_body = overview_body.child(
+            text(match lang {
+                Language::En => "Tip: Clicking Grant All prompts Desktop/Documents/Downloads dialogs natively and opens System Settings for Full Disk Access & App Management.",
+                Language::Vi => "Mẹo: Nhấn Xin tất cả sẽ bật hộp thoại cấp quyền thư mục trực tiếp và mở Cài đặt hệ thống cho Truy cập toàn bộ ổ đĩa & Quản lý ứng dụng.",
+            })
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+        );
+    }
+
+    let overview_card = bento_card(
+        theme,
+        "settings-permissions-overview",
+        match lang {
+            Language::En => "System & macOS Permissions",
+            Language::Vi => "Quyền truy cập Hệ thống & macOS",
+        },
+        Some(
+            match lang {
+                Language::En => {
+                    "See every permission Broomie needs, request all missing permissions at once, or grant each item individually."
+                }
+                Language::Vi => {
+                    "Xem toàn bộ quyền Broomie cần dùng, xin tất cả quyền còn thiếu trong một lần hoặc cấp riêng từng mục."
+                }
+            }
+            .to_string(),
+        ),
+        Some(if all_req_ok {
+            k.c.success.fg
+        } else {
+            k.c.warning.fg
+        }),
+        Some(&glyphs::LOCK),
+        vec![
+            Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(state.permissions_busy)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RefreshPermissions);
+                })
+                .build(k)
+                .key("settings-permissions-refresh-btn"),
+            Button::new(grant_all_label)
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(state.permissions_busy)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::GrantAllPermissions);
+                })
+                .build(k)
+                .key("settings-permissions-grant-all-btn"),
+        ],
+        overview_body,
+    );
+
+    let required_rows: Vec<El> = snap
+        .entries
+        .iter()
+        .filter(|e| e.requirement == PermissionRequirement::Required)
+        .map(|entry| render_permission_row(state, theme, entry, dispatch))
+        .collect();
+
+    let optional_rows: Vec<El> = snap
+        .entries
+        .iter()
+        .filter(|e| e.requirement != PermissionRequirement::Required)
+        .map(|entry| render_permission_row(state, theme, entry, dispatch))
+        .collect();
+
+    let required_group = grouped_section(
+        theme,
+        "settings-permissions-required",
+        match lang {
+            Language::En => "Required Permissions",
+            Language::Vi => "Quyền bắt buộc",
+        },
+        required_rows,
+    );
+
+    let optional_group = grouped_section(
+        theme,
+        "settings-permissions-optional",
+        match lang {
+            Language::En => "Recommended & Optional Capabilities",
+            Language::Vi => "Quyền khuyến nghị & Tùy chọn",
+        },
+        optional_rows,
+    );
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(16.0)
+        .child(overview_card)
+        .child(required_group)
+        .child(optional_group)
+}
+
+fn render_permission_row<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    entry: &PermissionEntry,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let slug = entry.id.key_slug();
+    let perm_id = entry.id;
+
+    let status_badge = match entry.status {
+        PermissionStatus::Granted => status_pill(
+            theme,
+            entry.status.label(lang),
+            k.c.success.fg,
+            k.c.success.bg,
+            k.c.success.border,
+        ),
+        PermissionStatus::ActionRequired => {
+            let role = if entry.requirement == PermissionRequirement::Required {
+                k.c.danger
+            } else {
+                k.c.warning
+            };
+            status_pill(
+                theme,
+                entry.status.label(lang),
+                role.fg,
+                role.bg,
+                role.border,
+            )
+        }
+        PermissionStatus::PromptOnRequest => status_pill(
+            theme,
+            entry.status.label(lang),
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+        ),
+        PermissionStatus::NotRequired => neutral_badge(theme, entry.status.label(lang)),
+    }
+    .key(format!("settings-perm-status-{slug}"));
+
+    let left = col()
+        .gap(4.0)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text(entry.id.title(lang))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .wrap(),
+                )
+                .child(neutral_badge(theme, entry.requirement.label(lang)))
+                .child(status_badge),
+        )
+        .child(
+            text(entry.id.description(lang))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        )
+        .child(
+            text(&entry.detail)
+                .font(k.ty.mono)
+                .color(k.c.text_faint)
+                .wrap()
+                .w_full(),
+        );
+
+    let btn_variant = if entry.status.is_actionable() {
+        if entry.requirement == PermissionRequirement::Required {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Outline
+        }
+    } else if entry.can_grant {
+        ButtonVariant::Outline
+    } else {
+        ButtonVariant::Ghost
+    };
+
+    let grant_btn = Button::new(entry.id.action_label(entry.status, lang))
+        .variant(btn_variant)
+        .control_size(ControlSize::Small)
+        .disabled(state.permissions_busy || !entry.can_grant)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::GrantPermission(perm_id));
+        })
+        .build(k)
+        .key(format!("settings-perm-grant-{slug}"));
+
+    row()
+        .key(format!("settings-perm-row-{slug}"))
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(12.0)
+        .gap(12.0)
+        .center_y()
+        .flex_wrap()
+        .child(left)
+        .child(el().shrink().min_w(0.0).child(grant_btn))
 }
 
 fn render_updates_about_tab<S: GuiHost>(

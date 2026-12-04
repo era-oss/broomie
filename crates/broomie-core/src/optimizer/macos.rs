@@ -1,12 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use broomie_cleaners::dev::vm_compact::{
+    VmGuestInstance, discover_colima_instances, discover_lima_instances, is_valid_vm_instance_name,
+};
 use broomie_platform::{OsKind, PlatformProfile};
 
 use super::{
     OptimizationAction, OptimizationCategory, OptimizationRecommendation, OptimizationRisk,
     OptimizationRule, OptimizationSeverity, OptimizationSummary, OptimizeContext, PROBE_TIMEOUT,
-    dir_size_bounded, format_mib, has_in_path, probe_command_output,
+    dir_size_bounded, format_gib, format_mib, has_in_path, probe_command_output,
 };
 
 const QUICKLOOK_THRESHOLD_BYTES: u64 = 200 * 1024 * 1024;
@@ -657,20 +660,16 @@ pub fn build_macos_launchservices_rebuild_recommendation(
             root_cause: "Over time macOS LaunchServices accumulates duplicate 'Open With' entries and stale app handler associations from removed or updated apps.".to_string(),
             evidence: vec![format!("lsregister binary available at {}", lsregister_path.display())],
             why_it_matters: "Rebuilding the LaunchServices registry eliminates duplicate Finder 'Open With' menu items and fixes broken default app associations.".to_string(),
-            expected_outcome: "Runs `lsregister -kill -r -domain local -domain system -domain user` to rebuild a clean LaunchServices database.".to_string(),
+            expected_outcome: "Runs `lsregister -gc -r -all local,system,user` to garbage-collect stale handlers and refresh LaunchServices registrations.".to_string(),
             rollback_note: Some("Safe non-destructive maintenance; macOS automatically re-indexes installed applications.".to_string()),
         },
         action: OptimizationAction::Command {
             program: lsregister_path.to_string_lossy().into_owned(),
             args: vec![
-                "-kill".to_string(),
+                "-gc".to_string(),
                 "-r".to_string(),
-                "-domain".to_string(),
-                "local".to_string(),
-                "-domain".to_string(),
-                "system".to_string(),
-                "-domain".to_string(),
-                "user".to_string(),
+                "-all".to_string(),
+                "local,system,user".to_string(),
             ],
             requires_elevation: None,
         },
@@ -833,5 +832,358 @@ impl OptimizationRule for MacosSpotlightReindexAdvisoryRule {
         } else {
             Vec::new()
         }
+    }
+}
+
+/// Discovered Colima profile or Lima VM instance eligible for guest `fstrim -av`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacosVmFstrimTarget {
+    pub name: String,
+    pub status: Option<String>,
+    pub disk_path: Option<PathBuf>,
+    pub apparent_bytes: Option<u64>,
+    pub physical_bytes: Option<u64>,
+}
+
+impl From<VmGuestInstance> for MacosVmFstrimTarget {
+    fn from(inst: VmGuestInstance) -> Self {
+        Self {
+            name: inst.name,
+            status: None,
+            disk_path: inst.disk_path,
+            apparent_bytes: inst.apparent_bytes,
+            physical_bytes: inst.physical_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VmFstrimKind {
+    Colima,
+    Lima,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedVmListEntry {
+    target: MacosVmFstrimTarget,
+    dir: Option<PathBuf>,
+}
+
+fn parse_json_objects(output: &str) -> Vec<serde_json::Map<String, serde_json::Value>> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[')
+        && let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(trimmed)
+    {
+        return arr
+            .into_iter()
+            .filter_map(|v| match v {
+                serde_json::Value::Object(map) => Some(map),
+                _ => None,
+            })
+            .collect();
+    }
+
+    let mut out = Vec::new();
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(l) {
+            out.push(map);
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    serde_json::Deserializer::from_str(trimmed)
+        .into_iter::<serde_json::Value>()
+        .filter_map(Result::ok)
+        .filter_map(|v| match v {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .collect()
+}
+
+fn parse_vm_list_entries(output: &str, name_keys: &[&str]) -> Vec<ParsedVmListEntry> {
+    let mut by_name: BTreeMap<String, ParsedVmListEntry> = BTreeMap::new();
+    for obj in parse_json_objects(output) {
+        let Some(name) = name_keys
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| is_valid_vm_instance_name(s))
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let status = obj
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let dir = obj
+            .get("dir")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        by_name.entry(name.clone()).or_insert(ParsedVmListEntry {
+            target: MacosVmFstrimTarget {
+                name,
+                status,
+                disk_path: None,
+                apparent_bytes: None,
+                physical_bytes: None,
+            },
+            dir,
+        });
+    }
+    by_name.into_values().collect()
+}
+
+/// Parses `colima list --json` output (JSON array or NDJSON) into validated [`MacosVmFstrimTarget`]s.
+pub fn parse_colima_list_json(output: &str) -> Vec<MacosVmFstrimTarget> {
+    parse_vm_list_entries(output, &["name", "profile"])
+        .into_iter()
+        .map(|e| e.target)
+        .collect()
+}
+
+/// Parses `limactl list --json` output (NDJSON or JSON array) into validated [`MacosVmFstrimTarget`]s.
+pub fn parse_lima_list_json(output: &str) -> Vec<MacosVmFstrimTarget> {
+    parse_vm_list_entries(output, &["name"])
+        .into_iter()
+        .map(|e| e.target)
+        .collect()
+}
+
+fn format_vm_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format_gib(bytes)
+    } else {
+        format_mib(bytes)
+    }
+}
+
+fn build_single_vm_fstrim_recommendation(
+    kind: VmFstrimKind,
+    target: &MacosVmFstrimTarget,
+) -> OptimizationRecommendation {
+    let (id, title, runtime_label, noun, program, args, start_cmd, default_note) = match kind {
+        VmFstrimKind::Colima => (
+            format!("opt.storage.colima_fstrim.{}", target.name),
+            format!(
+                "Reclaim Unused Storage Blocks in Colima VM ({})",
+                target.name
+            ),
+            "Colima",
+            "Colima profile",
+            "colima".to_string(),
+            vec![
+                "ssh".to_string(),
+                "--profile".to_string(),
+                target.name.clone(),
+                "--".to_string(),
+                "sudo".to_string(),
+                "fstrim".to_string(),
+                "-av".to_string(),
+            ],
+            format!("colima start --profile {}", target.name),
+            "Colima configures passwordless sudo inside the guest by default",
+        ),
+        VmFstrimKind::Lima => (
+            format!("opt.storage.lima_fstrim.{}", target.name),
+            format!("Reclaim Unused Storage Blocks in Lima VM ({})", target.name),
+            "Lima",
+            "Lima instance",
+            "limactl".to_string(),
+            vec![
+                "shell".to_string(),
+                target.name.clone(),
+                "--".to_string(),
+                "sudo".to_string(),
+                "fstrim".to_string(),
+                "-av".to_string(),
+            ],
+            format!("limactl start {}", target.name),
+            "Lima configures passwordless sudo inside the guest by default",
+        ),
+    };
+
+    let cmd_preview = format!("{program} {}", args.join(" "));
+    let mut evidence = vec![format!("{noun}: {}", target.name)];
+    if let Some(status) = target.status.as_deref().filter(|s| !s.is_empty()) {
+        evidence.push(format!("VM status: {status}"));
+        if !status.eq_ignore_ascii_case("running") {
+            evidence.push(format!(
+                "VM is not running; start with `{start_cmd}` before applying"
+            ));
+        }
+    }
+    if let Some(path) = &target.disk_path {
+        let size_note = match (target.physical_bytes, target.apparent_bytes) {
+            (Some(phys), Some(app)) => format!(
+                " (physical: {}, apparent: {})",
+                format_vm_bytes(phys),
+                format_vm_bytes(app)
+            ),
+            _ => String::new(),
+        };
+        evidence.push(format!("Virtual disk: {}{size_note}", path.display()));
+    }
+    evidence.push(format!("Guest command: {cmd_preview}"));
+
+    OptimizationRecommendation {
+        id,
+        title,
+        category: OptimizationCategory::Storage,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: format!(
+                "{runtime_label} Linux VM `{}` uses a sparse virtual disk that retains freed guest blocks on macOS until fstrim runs inside the guest.",
+                target.name
+            ),
+            evidence,
+            why_it_matters: format!(
+                "After deleting container images, build caches, or files inside the {runtime_label} VM, guest free space stays allocated on the host disk image until TRIM/discard notifies the hypervisor."
+            ),
+            expected_outcome: format!(
+                "Runs `{cmd_preview}` to execute `sudo fstrim -av` inside the Linux guest and immediately discard unused storage blocks back to macOS APFS."
+            ),
+            rollback_note: Some(format!(
+                "Safe and non-destructive to live VM files; requires the VM to be running ({default_note})."
+            )),
+        },
+        action: OptimizationAction::Command {
+            program,
+            args,
+            requires_elevation: None,
+        },
+        reversible: false,
+    }
+}
+
+fn build_vm_fstrim_recommendations(
+    kind: VmFstrimKind,
+    targets: &[MacosVmFstrimTarget],
+) -> Vec<OptimizationRecommendation> {
+    let mut by_name: BTreeMap<String, &MacosVmFstrimTarget> = BTreeMap::new();
+    for target in targets {
+        if !is_valid_vm_instance_name(&target.name) {
+            continue;
+        }
+        by_name.entry(target.name.clone()).or_insert(target);
+    }
+    by_name
+        .into_values()
+        .map(|target| build_single_vm_fstrim_recommendation(kind, target))
+        .collect()
+}
+
+/// Builds actionable `opt.storage.colima_fstrim.<profile>` recommendations for validated Colima
+/// profiles, rejecting any profile name with shell metacharacters, path separators, or leading `-`.
+pub fn build_colima_fstrim_recommendations(
+    targets: &[MacosVmFstrimTarget],
+) -> Vec<OptimizationRecommendation> {
+    build_vm_fstrim_recommendations(VmFstrimKind::Colima, targets)
+}
+
+/// Builds actionable `opt.storage.lima_fstrim.<instance>` recommendations for validated Lima VM
+/// instances, rejecting any instance name with shell metacharacters, path separators, or leading `-`.
+pub fn build_lima_fstrim_recommendations(
+    targets: &[MacosVmFstrimTarget],
+) -> Vec<OptimizationRecommendation> {
+    build_vm_fstrim_recommendations(VmFstrimKind::Lima, targets)
+}
+
+fn inspect_vm_fstrim_targets(
+    kind: VmFstrimKind,
+    ctx: &OptimizeContext<'_>,
+) -> Vec<MacosVmFstrimTarget> {
+    let (cli_bin, discovered, name_keys) = match kind {
+        VmFstrimKind::Colima => (
+            "colima",
+            discover_colima_instances(ctx.paths),
+            ["name", "profile"].as_slice(),
+        ),
+        VmFstrimKind::Lima => (
+            "limactl",
+            discover_lima_instances(ctx.paths),
+            ["name"].as_slice(),
+        ),
+    };
+    if !has_in_path(cli_bin) {
+        return Vec::new();
+    }
+
+    let mut by_name: BTreeMap<String, MacosVmFstrimTarget> = discovered
+        .into_iter()
+        .filter(|inst| is_valid_vm_instance_name(&inst.name))
+        .map(|inst| (inst.name.clone(), MacosVmFstrimTarget::from(inst)))
+        .collect();
+
+    let is_real_home = std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == ctx.paths.home);
+
+    if let Some((true, stdout, _)) =
+        probe_command_output(cli_bin, &["list", "--json"], PROBE_TIMEOUT)
+    {
+        for entry in parse_vm_list_entries(&stdout, name_keys) {
+            if let Some(existing) = by_name.get_mut(&entry.target.name) {
+                if existing.status.is_none() {
+                    existing.status = entry.target.status;
+                }
+            } else if is_real_home
+                || entry
+                    .dir
+                    .as_ref()
+                    .is_some_and(|d| d.starts_with(&ctx.paths.home))
+            {
+                by_name.insert(entry.target.name.clone(), entry.target);
+            }
+        }
+    }
+
+    by_name.into_values().collect()
+}
+
+pub(super) struct MacosColimaFstrimRule;
+
+impl OptimizationRule for MacosColimaFstrimRule {
+    fn id(&self) -> &'static str {
+        "opt.storage.colima_fstrim"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::MacOs { .. })
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let targets = inspect_vm_fstrim_targets(VmFstrimKind::Colima, ctx);
+        build_colima_fstrim_recommendations(&targets)
+    }
+}
+
+pub(super) struct MacosLimaFstrimRule;
+
+impl OptimizationRule for MacosLimaFstrimRule {
+    fn id(&self) -> &'static str {
+        "opt.storage.lima_fstrim"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::MacOs { .. })
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        let targets = inspect_vm_fstrim_targets(VmFstrimKind::Lima, ctx);
+        build_lima_fstrim_recommendations(&targets)
     }
 }

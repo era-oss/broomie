@@ -10,8 +10,8 @@ use broomie_core::recovery::{
     DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection, EncryptionStatus,
     LostPartitionReport, MediaCategory, Mp4RepairReport, PreviewPayload, Recoverability,
     RecoveryCandidate, RecoveryExportSummary, RecoveryScanProgress, RecoveryScanSummary, ScanMode,
-    SnapshotEntry, SnapshotInfo, TrashItem, VaultProtectOutcome, VaultPruneSummary,
-    VaultRestoreOutcome, VirtualTreeNode,
+    SnapshotEntry, SnapshotInfo, TrashItem, TrashPermissionNotice, VaultProtectOutcome,
+    VaultPruneSummary, VaultRestoreOutcome, VirtualTreeNode,
 };
 use broomie_core::storage::VaultEntryRecord;
 
@@ -77,6 +77,7 @@ pub struct RecoveryState {
     // Tier 1: Trash & Broomie Audit 1-Click Undo
     pub audit_undo_sessions: Vec<AuditUndoSession>,
     pub trash_items: Vec<TrashItem>,
+    pub trash_permission_notices: Vec<TrashPermissionNotice>,
     pub selected_trash_ids: BTreeSet<String>,
     pub trash_search: String,
     pub trash_restore_dest: Option<PathBuf>,
@@ -155,6 +156,7 @@ impl Default for RecoveryState {
             loaded_once: false,
             audit_undo_sessions: Vec::new(),
             trash_items: Vec::new(),
+            trash_permission_notices: Vec::new(),
             selected_trash_ids: BTreeSet::new(),
             trash_search: String::new(),
             trash_restore_dest: None,

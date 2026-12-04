@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use broomie_analyzer::{AppRemnant, LargeFileEntry, RemnantKind};
+use broomie_core::cleaners::system::MacosSystemCleaner;
 use broomie_core::cleaners::{
-    CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
+    CleanItem, CleanMethod, CleanerCategory, CleanerModule, ProjectActivityStatus, RiskLevel,
+    ScanContext,
 };
 use broomie_core::platform::{
     ElevationPlan, ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PlatformProfile,
@@ -10,7 +12,8 @@ use broomie_core::platform::{
 };
 use broomie_core::storage::StorageDb;
 use broomie_core::{
-    BroomieError, DeletionMode, SafetyError, SafetyGuard, clean_item_from_duplicate_path,
+    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
+    RealCoreBackend, SafetyError, SafetyGuard, clean_item_from_duplicate_path,
     clean_item_from_hygiene_path, clean_item_from_large_file, clean_item_from_remnant,
 };
 use chrono::Utc;
@@ -149,27 +152,57 @@ fn symlink_escape_rejected_on_direct_and_nested_targets() {
     assert!(matches!(res, Err(BroomieError::SafetyViolation(_))));
     assert!(secret_file.exists());
 
-    // 2. Nested symlink inside a directory during Permanent / Shred cleanup
-    let bad_dir = cache_root.join("nested-bad");
-    std::fs::create_dir_all(bad_dir.join("sub")).expect("mkdir sub");
-    std::fs::write(bad_dir.join("ok.txt"), b"ok").expect("write ok");
-    symlink(&secret_file, bad_dir.join("sub/escape")).expect("nested symlink");
-
-    let bad_dir_item = make_file_item("nested", bad_dir.clone(), Some(cache_root.clone()), 20);
-    let nested_res = guard.execute_clean(
-        &[bad_dir_item],
+    // 2. Traversing through a symlinked parent directory inside allowed_root to target outside
+    //    must still be rejected across all modes (DryRun, Trash, Permanent, Shred).
+    let parent_link = cache_root.join("parent-escape-link");
+    symlink(&outside_dir, &parent_link).expect("create symlinked parent");
+    let traversed_target = parent_link.join("secret.txt");
+    for mode in [
+        DeletionMode::DryRun,
+        DeletionMode::Trash,
+        DeletionMode::Permanent,
         DeletionMode::Shred,
-        false,
-        &inspector,
-        Some(&db),
-        &CancellationToken::new(),
-    );
-    assert!(matches!(nested_res, Err(BroomieError::SafetyViolation(_))));
-    assert!(secret_file.exists());
-    assert_eq!(
-        std::fs::read(&secret_file).expect("read secret"),
-        b"keep-me"
-    );
+    ] {
+        let traversed_item = make_file_item(
+            &format!("traversed-{mode:?}"),
+            traversed_target.clone(),
+            Some(cache_root.clone()),
+            20,
+        );
+        let nested_res = guard.execute_clean(
+            &[traversed_item],
+            mode,
+            false,
+            &inspector,
+            Some(&db),
+            &CancellationToken::new(),
+        );
+        assert!(
+            matches!(
+                nested_res,
+                Err(BroomieError::SafetyViolation(
+                    SafetyError::SymlinkEscape { .. }
+                ))
+            ),
+            "traversal through symlink parent must trigger SymlinkEscape in {mode:?}, got {nested_res:?}"
+        );
+        assert!(secret_file.exists());
+        assert_eq!(
+            std::fs::read(&secret_file).expect("read secret"),
+            b"keep-me"
+        );
+    }
+
+    // Trailing-slash or trailing-dot directory symlink targeting outside must also be rejected.
+    let dir_link = cache_root.join("dir-escape-link");
+    symlink(&outside_dir, &dir_link).expect("create dir symlink");
+    for suffix in ["", "/", "/."] {
+        let probe = PathBuf::from(format!("{}{}", dir_link.display(), suffix));
+        let err = guard
+            .validate_path(&probe, Some(&cache_root))
+            .expect_err("directory symlink escape must fail regardless of trailing slash/dot");
+        assert!(matches!(err, SafetyError::SymlinkEscape { .. }));
+    }
 
     // 3. Symlink pointing into protected path (e.g. ~/.ssh)
     std::fs::create_dir_all(paths.home.join(".ssh")).expect("mkdir ssh");
@@ -1030,4 +1063,778 @@ fn execute_clean_snapshots_light_processes_once_and_batches_audits() {
         .count();
     assert_eq!(session1_count, 5);
     assert_eq!(session2_count, 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_cleanup_allows_sparkle_style_nested_symlinks_without_touching_targets() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let caches_root = home.join("Library/Caches");
+    let applications_dir = tmp.path().join("Applications");
+    let app_plist = applications_dir.join("Brave Browser.app/Contents/Info.plist");
+    std::fs::create_dir_all(app_plist.parent().expect("plist parent")).expect("mkdir app");
+    std::fs::write(&app_plist, b"<plist>keep-applications-intact</plist>").expect("write plist");
+
+    let outside_dir = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+    let outside_file = outside_dir.join("keep.dat");
+    std::fs::write(&outside_file, b"OUTSIDE-DATA-MUST-SURVIVE").expect("write outside");
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+    let db = StorageDb::open_in_memory().expect("db");
+
+    let seed_sparkle_cache_dir = |dir_name: &str| -> PathBuf {
+        let cache_dir = caches_root.join(dir_name);
+        let dmg_dir = cache_dir
+            .join("org.sparkle-project.Sparkle/PersistentDownloads/BJfVLdLVK/Brave Browser 200.62");
+        std::fs::create_dir_all(&dmg_dir).expect("mkdir dmg_dir");
+        std::fs::write(dmg_dir.join("payload.bin"), b"sparkle-payload").expect("write payload");
+
+        // Sparkle DMGs commonly contain a symlink named `" "` (trailing space in path) or
+        // `"Applications "` pointing to `/Applications`.
+        symlink(&applications_dir, dmg_dir.join(" ")).expect("symlink space -> /Applications");
+        symlink(&applications_dir, dmg_dir.join("Applications "))
+            .expect("symlink trailing-space -> /Applications");
+        symlink(&outside_file, dmg_dir.join("outside-file-link")).expect("symlink -> outside_file");
+        symlink(
+            tmp.path().join("nonexistent/outside/missing_abs"),
+            dmg_dir.join("broken-abs "),
+        )
+        .expect("broken abs symlink");
+        symlink(
+            "../../../../../../../outside/missing_rel",
+            dmg_dir.join("broken-rel"),
+        )
+        .expect("broken rel symlink");
+
+        // Self-contained symlink cycle inside cache directory should also be unlinked cleanly.
+        let cyc_a = dmg_dir.join("cyc_a");
+        let cyc_b = dmg_dir.join("cyc_b");
+        symlink(&cyc_b, &cyc_a).expect("cyc_a");
+        symlink(&cyc_a, &cyc_b).expect("cyc_b");
+
+        cache_dir
+    };
+
+    // 1. DryRun, Permanent, and Shred must all succeed and leave external targets untouched.
+    for (idx, mode) in [
+        DeletionMode::DryRun,
+        DeletionMode::Permanent,
+        DeletionMode::Shred,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir_name = format!("com.brave.Browser-{idx}");
+        let target_dir = seed_sparkle_cache_dir(&dir_name);
+        let item = make_file_item(
+            &format!("sparkle-{mode:?}"),
+            target_dir.clone(),
+            Some(caches_root.clone()),
+            4096,
+        );
+        let summary = guard
+            .execute_clean(
+                &[item],
+                mode,
+                false,
+                &inspector,
+                Some(&db),
+                &CancellationToken::new(),
+            )
+            .unwrap_or_else(|e| panic!("Sparkle cache clean failed in {mode:?}: {e}"));
+        assert_eq!(summary.succeeded_count, 1);
+
+        if mode == DeletionMode::DryRun {
+            assert!(target_dir.exists(), "DryRun must preserve cache dir");
+        } else {
+            assert!(
+                !target_dir.exists(),
+                "cache dir must be removed in {mode:?}"
+            );
+        }
+        assert!(
+            applications_dir.is_dir(),
+            "external /Applications dir must survive {mode:?}"
+        );
+        assert_eq!(
+            std::fs::read(&app_plist).expect("read plist"),
+            b"<plist>keep-applications-intact</plist>",
+            "files inside symlinked external dir must remain untouched in {mode:?}"
+        );
+        assert_eq!(
+            std::fs::read(&outside_file).expect("read outside"),
+            b"OUTSIDE-DATA-MUST-SURVIVE",
+            "outside file must remain untouched and unshredded in {mode:?}"
+        );
+    }
+
+    // 2. Trash mode must not reject with SafetyViolation; when Trash succeeds it moves the cache
+    //    dir safely while leaving external symlink targets completely untouched.
+    let trash_dir_name = format!("com.brave.Browser-trash-{}", std::process::id());
+    let trash_target_dir = seed_sparkle_cache_dir(&trash_dir_name);
+    let trash_item = make_file_item(
+        "sparkle-Trash",
+        trash_target_dir.clone(),
+        Some(caches_root.clone()),
+        4096,
+    );
+    let trash_sum = guard
+        .execute_clean(
+            &[trash_item],
+            DeletionMode::Trash,
+            false,
+            &inspector,
+            Some(&db),
+            &CancellationToken::new(),
+        )
+        .expect("Trash clean on Sparkle cache dir must not fail with SafetyViolation");
+    if trash_sum.succeeded_count == 1 {
+        assert!(!trash_target_dir.exists());
+        assert_eq!(trash_sum.outcomes[0].outcome, "Trashed");
+        #[cfg(target_os = "linux")]
+        if let Ok(items) = trash::os_limited::list() {
+            let matching: Vec<_> = items
+                .into_iter()
+                .filter(|t| t.name.to_string_lossy() == trash_dir_name)
+                .collect();
+            if !matching.is_empty()
+                && let Err(err) = trash::os_limited::purge_all(matching)
+            {
+                eprintln!("cleanup trash warning: {err}");
+            }
+        }
+    } else {
+        assert_eq!(trash_sum.outcomes[0].outcome, "Failed");
+    }
+    assert!(applications_dir.is_dir());
+    assert_eq!(
+        std::fs::read(&app_plist).expect("read plist"),
+        b"<plist>keep-applications-intact</plist>"
+    );
+    assert_eq!(
+        std::fs::read(&outside_file).expect("read outside"),
+        b"OUTSIDE-DATA-MUST-SURVIVE"
+    );
+
+    // 3. Real symlink escapes (direct symlink or traversing through a symlink parent) are still
+    //    strictly rejected with SafetyViolation(SymlinkEscape).
+    let escape_parent = caches_root.join("escape-parent");
+    symlink(&applications_dir, &escape_parent).expect("symlink parent");
+    let escaped_child = escape_parent.join("Brave Browser.app/Contents/Info.plist");
+    let escape_item = make_file_item("real-escape", escaped_child, Some(caches_root), 64);
+    for mode in [
+        DeletionMode::DryRun,
+        DeletionMode::Trash,
+        DeletionMode::Permanent,
+        DeletionMode::Shred,
+    ] {
+        let err = guard
+            .execute_clean(
+                std::slice::from_ref(&escape_item),
+                mode,
+                false,
+                &inspector,
+                Some(&db),
+                &CancellationToken::new(),
+            )
+            .expect_err(
+                "traversing symlink parent to delete outside allowed_root must be rejected",
+            );
+        assert!(
+            matches!(
+                err,
+                BroomieError::SafetyViolation(SafetyError::SymlinkEscape { .. })
+            ),
+            "expected SymlinkEscape in {mode:?}, got {err:?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&app_plist).expect("read plist"),
+        b"<plist>keep-applications-intact</plist>"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn macos_cleaner_scan_and_clean_items_handles_brave_sparkle_symlink_end_to_end() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let caches_root = home.join("Library/Caches");
+    let dmg_dir = caches_root.join(
+        "com.brave.Browser/org.sparkle-project.Sparkle/PersistentDownloads/BJfVLdLVK/Brave Browser 200.62",
+    );
+    std::fs::create_dir_all(&dmg_dir).expect("mkdir dmg_dir");
+    std::fs::write(dmg_dir.join("Brave Browser.app.tmp"), b"sparkle-dmg-bytes").expect("write");
+    // Exact Sparkle DMG symlink pattern from Bug #1: trailing space `" "` -> `/Applications`
+    symlink(Path::new("/Applications"), dmg_dir.join(" ")).expect("symlink /Applications");
+
+    let mac_profile = PlatformProfile {
+        os: OsKind::MacOs {
+            version: "27.2".to_string(),
+        },
+        arch: "arm64".to_string(),
+        hostname: "mac-arm64".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: vec![ElevationTool::Sudo],
+    };
+    let paths = StandardPaths::for_home(home);
+    let inspector = MockProcessBackend::default();
+    let scan_ctx = ScanContext {
+        profile: &mac_profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: false,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+
+    // 1. Scan via MacosSystemCleaner directly (works cross-platform on Linux CI too) and verify
+    //    it emits ~/Library/Caches/com.brave.Browser with allowed_root = ~/Library/Caches.
+    let scanned_items = MacosSystemCleaner
+        .scan(&scan_ctx, &CancellationToken::new())
+        .await
+        .expect("MacosSystemCleaner::scan");
+    let brave_item = scanned_items
+        .into_iter()
+        .find(|i| i.path == caches_root.join("com.brave.Browser"))
+        .expect("system.macos must find com.brave.Browser");
+    assert_eq!(
+        brave_item.allowed_root.as_deref(),
+        Some(caches_root.as_path())
+    );
+
+    let db = StorageDb::open_in_memory().expect("db");
+    let backend =
+        RealCoreBackend::with_context(mac_profile, paths, BroomieConfig::default(), Some(db))
+            .expect("backend");
+
+    // 2. CleanItems in Permanent mode must succeed and remove com.brave.Browser cleanly.
+    let (clean_tx, mut clean_rx) = tokio::sync::mpsc::channel(32);
+    backend
+        .execute(
+            CoreCommand::CleanItems {
+                items: vec![brave_item],
+                mode: DeletionMode::Permanent,
+                allow_active: false,
+            },
+            clean_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("CleanItems must succeed on Sparkle symlink directory");
+    let mut clean_summary = None;
+    while let Ok(ev) = clean_rx.try_recv() {
+        if let CoreEvent::CleanCompleted(s) = ev {
+            clean_summary = Some(s);
+        }
+    }
+    let clean_summary = clean_summary.expect("CleanCompleted");
+    assert_eq!(clean_summary.succeeded_count, 1);
+    assert!(!caches_root.join("com.brave.Browser").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn apply_smart_care_safe_cleans_sparkle_symlink_cache_dir_and_rejects_real_escape() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let caches_root = home.join("Library/Caches");
+    let applications_dir = tmp.path().join("Applications");
+    let app_plist = applications_dir.join("Brave Browser.app/Contents/Info.plist");
+    std::fs::create_dir_all(app_plist.parent().expect("plist parent")).expect("mkdir app");
+    std::fs::write(&app_plist, b"<plist>smart-care-keep-apps</plist>").expect("write plist");
+
+    let dir_name = format!("com.brave.Browser-smartcare-{}", std::process::id());
+    let brave_cache = caches_root.join(&dir_name);
+    let dmg_dir = brave_cache
+        .join("org.sparkle-project.Sparkle/PersistentDownloads/BJfVLdLVK/Brave Browser 200.62");
+    std::fs::create_dir_all(&dmg_dir).expect("mkdir dmg_dir");
+    std::fs::write(dmg_dir.join("Brave Browser.app.tmp"), b"sparkle-dmg-bytes").expect("write");
+    symlink(&applications_dir, dmg_dir.join(" ")).expect("symlink space -> /Applications");
+
+    let mac_profile = PlatformProfile {
+        os: OsKind::MacOs {
+            version: "27.2".to_string(),
+        },
+        arch: "arm64".to_string(),
+        hostname: "mac-arm64".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: vec![ElevationTool::Sudo],
+    };
+    let paths = StandardPaths::for_home(home);
+    let inspector = MockProcessBackend::default();
+    let scan_ctx = ScanContext {
+        profile: &mac_profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: false,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+    let brave_item = MacosSystemCleaner
+        .scan(&scan_ctx, &CancellationToken::new())
+        .await
+        .expect("MacosSystemCleaner::scan")
+        .into_iter()
+        .find(|i| i.path == brave_cache)
+        .expect("system.macos must discover Sparkle cache directory");
+    assert_eq!(brave_item.risk, RiskLevel::Safe);
+    assert_eq!(
+        brave_item.allowed_root.as_deref(),
+        Some(caches_root.as_path())
+    );
+
+    let db = StorageDb::open_in_memory().expect("db");
+    let backend =
+        RealCoreBackend::with_context(mac_profile, paths, BroomieConfig::default(), Some(db))
+            .expect("backend");
+
+    // 1. ApplySmartCareSafe dry-run succeeds cleanly without mutating.
+    let (dry_tx, mut dry_rx) = tokio::sync::mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::ApplySmartCareSafe {
+                items: vec![brave_item.clone()],
+                dry_run: true,
+            },
+            dry_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("ApplySmartCareSafe dry-run must succeed");
+    let mut dry_res = None;
+    while let Ok(ev) = dry_rx.try_recv() {
+        if let CoreEvent::SmartCareApplied(res) = ev {
+            dry_res = Some(res);
+        }
+    }
+    let dry_res = dry_res.expect("SmartCareApplied dry-run");
+    assert_eq!(dry_res.clean_summary.succeeded_count, 1);
+    assert!(brave_cache.exists());
+
+    // 2. ApplySmartCareSafe live (Trash mode) must NOT fail with SafetyViolation(SymlinkEscape).
+    let (live_tx, mut live_rx) = tokio::sync::mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::ApplySmartCareSafe {
+                items: vec![brave_item],
+                dry_run: false,
+            },
+            live_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("ApplySmartCareSafe must not fail with SymlinkEscape on Sparkle cache dir");
+    let mut live_res = None;
+    while let Ok(ev) = live_rx.try_recv() {
+        if let CoreEvent::SmartCareApplied(res) = ev {
+            live_res = Some(res);
+        }
+    }
+    let live_res = live_res.expect("SmartCareApplied live");
+    assert_eq!(live_res.clean_summary.mode, DeletionMode::Trash);
+    if live_res.clean_summary.succeeded_count == 1 {
+        assert!(!brave_cache.exists());
+        assert_eq!(live_res.clean_summary.outcomes[0].outcome, "Trashed");
+        #[cfg(target_os = "linux")]
+        if let Ok(items) = trash::os_limited::list() {
+            let matching: Vec<_> = items
+                .into_iter()
+                .filter(|t| t.name.to_string_lossy() == dir_name)
+                .collect();
+            if !matching.is_empty()
+                && let Err(err) = trash::os_limited::purge_all(matching)
+            {
+                eprintln!("cleanup trash warning: {err}");
+            }
+        }
+    } else {
+        assert_eq!(live_res.clean_summary.outcomes[0].outcome, "Failed");
+    }
+    assert!(applications_dir.is_dir());
+    assert_eq!(
+        std::fs::read(&app_plist).expect("read plist"),
+        b"<plist>smart-care-keep-apps</plist>"
+    );
+
+    // 3. Real symlink escape fed into ApplySmartCareSafe (traversing a symlinked parent or
+    //    targeting a direct escaping symlink) must STILL be rejected with SymlinkEscape.
+    let escape_parent = caches_root.join("smartcare-escape-parent");
+    symlink(&applications_dir, &escape_parent).expect("symlink parent");
+    let direct_escape = caches_root.join("smartcare-direct-escape");
+    symlink(&applications_dir, &direct_escape).expect("direct symlink");
+
+    for probe in [
+        escape_parent.join("Brave Browser.app/Contents/Info.plist"),
+        direct_escape,
+    ] {
+        let escape_item = make_file_item("smartcare-escape", probe, Some(caches_root.clone()), 32);
+        let (esc_tx, _esc_rx) = tokio::sync::mpsc::channel(16);
+        let err = backend
+            .execute(
+                CoreCommand::ApplySmartCareSafe {
+                    items: vec![escape_item],
+                    dry_run: false,
+                },
+                esc_tx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("real symlink escape via ApplySmartCareSafe must fail with SymlinkEscape");
+        assert!(
+            matches!(
+                err,
+                BroomieError::SafetyViolation(SafetyError::SymlinkEscape { .. })
+            ),
+            "expected SymlinkEscape, got {err:?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&app_plist).expect("read plist"),
+        b"<plist>smart-care-keep-apps</plist>"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn vanished_targets_skip_cleanly_without_failing_while_rejecting_missing_escapes() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home-user");
+    let caches_root = home.join("Library/Caches");
+    let zed_cache = caches_root.join("Zed");
+    let outside_dir = tmp.path().join("outside-sensitive");
+    std::fs::create_dir_all(&zed_cache).expect("mkdir zed_cache");
+    std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+    std::fs::create_dir_all(home.join(".ssh")).expect("mkdir .ssh");
+    std::fs::write(zed_cache.join("index.db"), b"zed-cache-bytes").expect("write zed");
+
+    let mac_profile = PlatformProfile {
+        os: OsKind::MacOs {
+            version: "27.2".to_string(),
+        },
+        arch: "arm64".to_string(),
+        hostname: "mac-arm64".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: vec![ElevationTool::Sudo],
+    };
+    let paths = StandardPaths::for_home(home.clone());
+    let inspector = MockProcessBackend::default();
+    let scan_ctx = ScanContext {
+        profile: &mac_profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: false,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+
+    // Scan while Zed cache exists (matches MacosSystemCleaner -> Smart Care -> ApplySmartCareSafe flow).
+    let zed_item = MacosSystemCleaner
+        .scan(&scan_ctx, &CancellationToken::new())
+        .await
+        .expect("MacosSystemCleaner::scan")
+        .into_iter()
+        .find(|i| i.path == zed_cache)
+        .expect("system.macos must discover Library/Caches/Zed");
+
+    // Target vanishes between scan and clean (e.g. background app cleanup / concurrent session).
+    std::fs::remove_dir_all(&zed_cache).expect("remove zed_cache before clean");
+    assert!(!zed_cache.exists());
+
+    let db = StorageDb::open_in_memory().expect("db");
+    let backend = RealCoreBackend::with_context(
+        mac_profile.clone(),
+        paths.clone(),
+        BroomieConfig::default(),
+        Some(db),
+    )
+    .expect("backend");
+
+    // 1. ApplySmartCareSafe (dry_run: true and dry_run: false) skips vanished targets instead of failing.
+    for dry_run in [true, false] {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        backend
+            .execute(
+                CoreCommand::ApplySmartCareSafe {
+                    items: vec![zed_item.clone()],
+                    dry_run,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("ApplySmartCareSafe must skip vanished target cleanly");
+        let mut applied = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreEvent::SmartCareApplied(res) = ev {
+                applied = Some(res);
+            }
+        }
+        let applied = applied.expect("SmartCareApplied");
+        assert_eq!(applied.clean_summary.failed_count, 0, "dry_run={dry_run}");
+        assert_eq!(
+            applied.clean_summary.succeeded_count, 0,
+            "dry_run={dry_run}"
+        );
+        assert_eq!(applied.clean_summary.skipped_count, 1, "dry_run={dry_run}");
+        assert_eq!(applied.clean_summary.freed_bytes, 0, "dry_run={dry_run}");
+        assert_eq!(applied.clean_summary.outcomes.len(), 1);
+        assert_eq!(applied.clean_summary.outcomes[0].outcome, "Skipped");
+        assert!(
+            applied.clean_summary.outcomes[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("no longer exists")),
+            "unexpected skip reason: {:?}",
+            applied.clean_summary.outcomes[0].error
+        );
+    }
+
+    // 2. CoreCommand::CleanItems across Trash, Permanent, Shred, and DryRun skips vanished targets.
+    let audit_db = StorageDb::open_in_memory().expect("audit db");
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let vanished_file = caches_root.join("vanished-item.bin");
+    let vanished_file_item = make_file_item(
+        "vanished-file",
+        vanished_file,
+        Some(caches_root.clone()),
+        4096,
+    );
+
+    for mode in [
+        DeletionMode::DryRun,
+        DeletionMode::Trash,
+        DeletionMode::Permanent,
+        DeletionMode::Shred,
+    ] {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        backend
+            .execute(
+                CoreCommand::CleanItems {
+                    items: vec![vanished_file_item.clone()],
+                    mode,
+                    allow_active: false,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("CleanItems must not fail on vanished target");
+        let mut summary = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreEvent::CleanCompleted(s) = ev {
+                summary = Some(s);
+            }
+        }
+        let summary = summary.expect("CleanCompleted");
+        assert_eq!(summary.failed_count, 0, "mode={mode:?}");
+        assert_eq!(summary.succeeded_count, 0, "mode={mode:?}");
+        assert_eq!(summary.skipped_count, 1, "mode={mode:?}");
+        assert_eq!(summary.freed_bytes, 0, "mode={mode:?}");
+        assert_eq!(summary.outcomes[0].outcome, "Skipped", "mode={mode:?}");
+
+        // Direct SafetyGuard execution with StorageDb records "Skipped" in SQLite audit_logs.
+        let direct = guard
+            .execute_clean(
+                std::slice::from_ref(&vanished_file_item),
+                mode,
+                false,
+                &inspector,
+                Some(&audit_db),
+                &CancellationToken::new(),
+            )
+            .expect("direct execute_clean");
+        assert_eq!(direct.skipped_count, 1);
+        assert_eq!(direct.failed_count, 0);
+        assert_eq!(direct.outcomes[0].outcome, "Skipped");
+    }
+
+    let logs = audit_db.list_audit_logs(10).expect("audit logs");
+    assert_eq!(logs.len(), 4);
+    for log in &logs {
+        assert_eq!(log.outcome, "Skipped");
+        assert!(
+            log.error_msg
+                .as_deref()
+                .is_some_and(|m| m.contains("no longer exists")),
+            "unexpected audit error_msg: {:?}",
+            log.error_msg
+        );
+    }
+
+    // 3. Elevated vanished FileDelete target is skipped cleanly without invoking ElevationRunner.
+    let mut elev_vanished = vanished_file_item.clone();
+    elev_vanished.requires_elevation = Some(
+        ElevationPlan::for_command(&mac_profile, "rm", &["-rf"], "Clean missing").expect("plan"),
+    );
+    let runner = broomie_core::platform::MockElevationRunner::new().with_passwordless(true);
+    let elev_summary = guard
+        .execute_clean_elevated_with_progress(
+            &[elev_vanished],
+            DeletionMode::Permanent,
+            false,
+            &broomie_core::platform::ElevationCredential::NativePrompt,
+            &runner,
+            &inspector,
+            Some(&audit_db),
+            &CancellationToken::new(),
+            None,
+        )
+        .expect("elevated clean must skip vanished target cleanly");
+    assert_eq!(elev_summary.failed_count, 0);
+    assert_eq!(elev_summary.skipped_count, 1);
+    assert_eq!(elev_summary.freed_bytes, 0);
+    assert_eq!(elev_summary.outcomes[0].outcome, "Skipped");
+    assert!(
+        runner.executed_commands().is_empty(),
+        "must not spawn elevated helper for already-vanished target"
+    );
+
+    // 4. Child files disappearing mid-directory-cleanup never abort directory deletion.
+    let race_dir = caches_root.join("vanishing-children");
+    std::fs::create_dir_all(&race_dir).expect("mkdir race_dir");
+    let mut child_paths = Vec::new();
+    for i in 0..80 {
+        let p = race_dir.join(format!("chunk-{i:03}.tmp"));
+        std::fs::write(&p, b"transient").expect("write child");
+        child_paths.push(p);
+    }
+    let remover = std::thread::spawn(move || {
+        for p in child_paths {
+            if let Err(err) = std::fs::remove_file(p) {
+                assert_eq!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound,
+                    "unexpected concurrent remove_file error: {err}"
+                );
+            }
+        }
+    });
+    let race_item = make_file_item("race-dir", race_dir.clone(), Some(caches_root.clone()), 800);
+    let race_summary = guard
+        .execute_clean(
+            &[race_item],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            Some(&audit_db),
+            &CancellationToken::new(),
+        )
+        .expect("concurrently shrinking directory must clean without failing");
+    remover.join().expect("remover thread");
+    assert_eq!(race_summary.failed_count, 0);
+    assert_eq!(race_summary.succeeded_count, 1);
+    assert!(!race_dir.exists());
+
+    // 5. Real SymlinkEscape and ProtectedPath violations on nonexistent targets are STILL rejected.
+    let escape_parent = caches_root.join("escape-parent-missing");
+    symlink(&outside_dir, &escape_parent).expect("symlink escape_parent");
+    let broken_escape = caches_root.join("broken-escape-link");
+    symlink(outside_dir.join("never-created"), &broken_escape).expect("broken escape symlink");
+
+    for escape_probe in [escape_parent.join("missing.dat"), broken_escape] {
+        let escape_item = make_file_item(
+            "missing-escape",
+            escape_probe,
+            Some(caches_root.clone()),
+            64,
+        );
+        let err = guard
+            .execute_clean(
+                std::slice::from_ref(&escape_item),
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect_err("nonexistent target via symlink escape must still fail with SymlinkEscape");
+        assert!(
+            matches!(
+                err,
+                BroomieError::SafetyViolation(SafetyError::SymlinkEscape { .. })
+            ),
+            "expected SymlinkEscape, got {err:?}"
+        );
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let smartcare_err = backend
+            .execute(
+                CoreCommand::ApplySmartCareSafe {
+                    items: vec![escape_item],
+                    dry_run: false,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("ApplySmartCareSafe must still reject missing symlink escape");
+        assert!(
+            matches!(
+                smartcare_err,
+                BroomieError::SafetyViolation(SafetyError::SymlinkEscape { .. })
+            ),
+            "expected SymlinkEscape from ApplySmartCareSafe, got {smartcare_err:?}"
+        );
+    }
+
+    for protected_probe in [
+        home.join(".ssh/id_missing"),
+        caches_root.join("missing-repo/.git"),
+    ] {
+        let protected_item = make_file_item("missing-protected", protected_probe, None, 64);
+        let err = guard
+            .execute_clean(
+                &[protected_item],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect_err("nonexistent protected path must still fail with ProtectedPath");
+        assert!(
+            matches!(
+                err,
+                BroomieError::SafetyViolation(SafetyError::ProtectedPath { .. })
+            ),
+            "expected ProtectedPath, got {err:?}"
+        );
+    }
 }

@@ -20,7 +20,7 @@ use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, LinuxDistro,
     MockElevationRunner, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
 };
-use broomie_core::storage::StorageDb;
+use broomie_core::storage::{LATEST_SCHEMA_VERSION, StorageDb};
 use broomie_core::{
     BackendMode, BackgroundJobInfo, BackgroundJobState, BroomieConfig, BroomieError,
     CORE_BUILD_FINGERPRINT, ClientFrame, ClientKind, CoreBackend, CoreCommand, CoreEvent,
@@ -162,6 +162,7 @@ fn protocol_roundtrip_and_schema_validation() {
             binary_version: "0.1.0".to_string(),
             build_id: "elf:deadbeef".to_string(),
             client_kind: ClientKind::Cli,
+            storage_schema_version: Some(LATEST_SCHEMA_VERSION),
         },
         ClientFrame::Execute {
             req_id: 1,
@@ -205,6 +206,7 @@ fn protocol_roundtrip_and_schema_validation() {
             protocol_version: DAEMON_PROTOCOL_VERSION,
             binary_version: "0.1.0".to_string(),
             build_id: "elf:deadbeef".to_string(),
+            storage_schema_version: Some(LATEST_SCHEMA_VERSION),
             pid: 4242,
             uptime_secs: 0,
             persistent: false,
@@ -963,6 +965,7 @@ async fn security_isolation_elevated_ipc_rejected_and_local_routing_plus_standal
             binary_version: env!("CARGO_PKG_VERSION").to_string(),
             build_id: build_id().to_string(),
             client_kind: ClientKind::Cli,
+            storage_schema_version: Some(LATEST_SCHEMA_VERSION),
         },
     )
     .await
@@ -1321,6 +1324,7 @@ async fn gui_client_shares_daemon_control_and_falls_back_cleanly() {
             binary_version: env!("CARGO_PKG_VERSION").to_string(),
             build_id: build_id().to_string(),
             client_kind: ClientKind::Gui,
+            storage_schema_version: Some(LATEST_SCHEMA_VERSION),
         },
     )
     .await
@@ -1658,6 +1662,7 @@ async fn daemon_mid_rpc_socket_close_fails_all_pending_rpcs_promptly() {
             protocol_version: DAEMON_PROTOCOL_VERSION,
             binary_version: env!("CARGO_PKG_VERSION").to_string(),
             build_id: build_id().to_string(),
+            storage_schema_version: Some(LATEST_SCHEMA_VERSION),
             pid: std::process::id(),
             uptime_secs: 0,
             persistent: false,
@@ -1750,4 +1755,351 @@ async fn daemon_periodic_db_maintenance_prunes_old_samples_and_checkpoints_wal()
         .expect("query remaining");
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].process_name, "recent-writer");
+}
+
+#[test]
+fn protocol_backward_compatible_without_storage_schema_version() {
+    let legacy_hello = serde_json::json!({
+        "type": "hello",
+        "protocol_version": DAEMON_PROTOCOL_VERSION,
+        "binary_version": "0.3.2",
+        "build_id": "core:0.3.2-p1-legacy",
+        "client_kind": "gui"
+    });
+    let parsed_hello: ClientFrame =
+        serde_json::from_value(legacy_hello).expect("deserialize legacy Hello");
+    assert!(matches!(
+        parsed_hello,
+        ClientFrame::Hello {
+            storage_schema_version: None,
+            ..
+        }
+    ));
+
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let legacy_welcome = serde_json::json!({
+        "type": "welcome",
+        "protocol_version": DAEMON_PROTOCOL_VERSION,
+        "binary_version": "0.3.2",
+        "build_id": "core:0.3.2-p1-legacy",
+        "pid": 1234,
+        "uptime_secs": 5,
+        "persistent": false,
+        "idle_timeout_secs": 300,
+        "active_jobs": 0,
+        "active_mutating_tasks": 0,
+        "socket_path": "/tmp/legacy.sock",
+        "profile": test_profile(),
+        "config": BroomieConfig::default(),
+        "paths": paths,
+        "passwordless_elevation": false
+    });
+    let parsed_welcome: ServerFrame =
+        serde_json::from_value(legacy_welcome).expect("deserialize legacy Welcome");
+    assert!(matches!(
+        parsed_welcome,
+        ServerFrame::Welcome {
+            storage_schema_version: None,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn newer_schema_db_degrades_gracefully_without_crashing_or_corrupting() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    let paths = StandardPaths::for_home(home);
+    let db_path = paths.broomie_telemetry_db();
+
+    // Seed a valid DB and simulate a newer binary having migrated it to LATEST_SCHEMA_VERSION + 1.
+    let db = StorageDb::open(&db_path).expect("seed telemetry db");
+    drop(db);
+    let future_version = LATEST_SCHEMA_VERSION + 1;
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute(
+            "INSERT INTO schema_migrations (version) VALUES (?1)",
+            [future_version],
+        )
+        .expect("insert future schema version");
+    }
+
+    let open_err = StorageDb::open(&db_path).expect_err("StorageDb::open must still fail closed");
+    assert!(open_err.is_newer_schema_version());
+
+    // Live and read-only RealCoreBackend both degrade cleanly instead of crashing startup.
+    let rw_backend =
+        RealCoreBackend::new_with_paths(paths.clone()).expect("rw backend degrades gracefully");
+    assert!(rw_backend.storage().is_none());
+
+    let ro_backend = RealCoreBackend::new_read_only_with_paths(paths.clone())
+        .expect("ro backend degrades gracefully");
+    assert!(ro_backend.storage().is_none());
+
+    for cmd in [
+        CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
+        CoreCommand::ListInstallTraces { limit: 10 },
+        CoreCommand::ListVaultEntries { limit: 10 },
+        CoreCommand::ListDiskSnapshots {
+            root: None,
+            limit: 10,
+        },
+        CoreCommand::ListSentinelEvents { limit: 10 },
+    ] {
+        let (tx, mut rx) = mpsc::channel(8);
+        rw_backend
+            .execute(cmd, tx, CancellationToken::new())
+            .await
+            .expect("degraded query succeeds");
+        assert!(rx.recv().await.is_some());
+    }
+
+    // Newer schema version on disk must remain untouched.
+    let conn = rusqlite::Connection::open(&db_path).expect("reopen raw sqlite");
+    let max_ver: i64 = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+            r.get(0)
+        })
+        .expect("query max version");
+    assert_eq!(max_ver, future_version);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn newer_daemon_version_or_schema_is_never_killed_by_older_client() {
+    for (case_name, remote_version, remote_schema) in [
+        (
+            "newer_schema",
+            env!("CARGO_PKG_VERSION"),
+            Some(LATEST_SCHEMA_VERSION + 1),
+        ),
+        ("newer_semver", "99.0.0", Some(LATEST_SCHEMA_VERSION)),
+    ] {
+        let tmp = TempDir::new().expect("tempdir");
+        let ep = isolated_endpoint(&tmp, case_name);
+        let srv_home = tmp.path().to_path_buf();
+        let srv_socket_path = ep.socket_path.display().to_string();
+        let mut listener = DaemonListener::bind(&ep).await.expect("bind");
+
+        let remote_version = remote_version.to_string();
+        let shutdown_received = Arc::new(AtomicUsize::new(0));
+        let shutdown_flag = Arc::clone(&shutdown_received);
+
+        let srv_handle = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let (read_half, mut write_half) = tokio::io::split(stream);
+            let mut reader = BufReader::new(read_half);
+            let hello = read_frame::<_, ClientFrame>(&mut reader)
+                .await
+                .expect("read hello")
+                .expect("hello");
+            assert!(matches!(hello, ClientFrame::Hello { .. }));
+
+            let welcome = ServerFrame::Welcome {
+                protocol_version: DAEMON_PROTOCOL_VERSION,
+                binary_version: remote_version,
+                build_id: "core:newer-daemon-build".to_string(),
+                storage_schema_version: remote_schema,
+                pid: std::process::id(),
+                uptime_secs: 1,
+                persistent: false,
+                idle_timeout_secs: None,
+                active_jobs: 0,
+                active_mutating_tasks: 0,
+                socket_path: srv_socket_path,
+                profile: Box::new(test_profile()),
+                config: Box::new(BroomieConfig::default()),
+                paths: Box::new(StandardPaths::for_home(srv_home)),
+                passwordless_elevation: false,
+            };
+            write_frame(&mut write_half, &welcome)
+                .await
+                .expect("write welcome");
+
+            if let Ok(Some(ClientFrame::DaemonShutdown { .. })) =
+                read_frame::<_, ClientFrame>(&mut reader).await
+            {
+                shutdown_flag.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let cfg = DaemonClientConfig {
+            endpoint: isolated_endpoint(&tmp, case_name),
+            client_kind: ClientKind::Gui,
+            auto_spawn: true,
+            idle_timeout_secs: None,
+            spawn_exe: None,
+            connect_timeout: Duration::from_secs(2),
+        };
+        let spawner_calls = Arc::new(AtomicUsize::new(0));
+        let spawner_calls_c = Arc::clone(&spawner_calls);
+        let err = connect_or_spawn_with_spawner(cfg, build_id(), move |_| {
+            spawner_calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .err()
+        .expect("newer daemon must yield DaemonBuildMismatch");
+
+        assert!(
+            matches!(err, BroomieError::DaemonBuildMismatch { .. }),
+            "{case_name}: expected DaemonBuildMismatch, got {err}"
+        );
+        assert_eq!(
+            shutdown_received.load(Ordering::SeqCst),
+            0,
+            "{case_name}: older client must NOT send DaemonShutdown to newer daemon"
+        );
+        assert_eq!(
+            spawner_calls.load(Ordering::SeqCst),
+            0,
+            "{case_name}: spawner must NOT run when newer daemon is preserved"
+        );
+        srv_handle.await.expect("server task");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stale_idle_daemon_with_live_client_releases_listener_and_replaces_cleanly() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (_paths, backend) = isolated_backend(&tmp);
+    let ep = isolated_endpoint(&tmp, "stale_replace_live");
+
+    // 1. Verify a real DaemonServer releases its listener path immediately on shutdown
+    //    even while another client stream has not finished closing yet.
+    let ep_release = isolated_endpoint(&tmp, "listener_release");
+    let srv_sd = CancellationToken::new();
+    let srv_handle =
+        start_bound_server(ep_release.clone(), Arc::clone(&backend), None, srv_sd).await;
+    let observer = connect_existing(&ep_release, ClientKind::Cli)
+        .await
+        .expect("connect observer")
+        .expect("running");
+    let (accepted, _) = observer
+        .request_shutdown(true, false)
+        .await
+        .expect("shutdown ack");
+    assert!(accepted);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while ep_release.socket_path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("socket path must be unlinked promptly on shutdown");
+    drop(observer);
+    srv_handle.await.expect("join").expect("clean exit");
+
+    // 2. Simulate an idle legacy v0.3.2 daemon (without storage_schema_version) being replaced
+    //    end-to-end by a current DaemonServer when a client connects via connect_or_spawn.
+    let mut old_listener = DaemonListener::bind(&ep).await.expect("bind legacy");
+    let old_ep = ep.clone();
+    let old_paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let old_srv_handle = tokio::spawn(async move {
+        let stream = old_listener.accept().await.expect("accept legacy");
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half);
+        let hello = read_frame::<_, ClientFrame>(&mut reader)
+            .await
+            .expect("read hello")
+            .expect("hello");
+        assert!(matches!(hello, ClientFrame::Hello { .. }));
+
+        let welcome = ServerFrame::Welcome {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            binary_version: "0.3.2".to_string(),
+            build_id: "core:0.3.2-p1-legacy".to_string(),
+            storage_schema_version: None,
+            pid: 99_999,
+            uptime_secs: 42,
+            persistent: false,
+            idle_timeout_secs: Some(300),
+            active_jobs: 0,
+            active_mutating_tasks: 0,
+            socket_path: old_ep.socket_path.display().to_string(),
+            profile: Box::new(test_profile()),
+            config: Box::new(BroomieConfig::default()),
+            paths: Box::new(old_paths),
+            passwordless_elevation: false,
+        };
+        write_frame(&mut write_half, &welcome)
+            .await
+            .expect("write legacy welcome");
+
+        let shutdown_req = read_frame::<_, ClientFrame>(&mut reader)
+            .await
+            .expect("read shutdown")
+            .expect("shutdown frame");
+        let req_id = match shutdown_req {
+            ClientFrame::DaemonShutdown { req_id, .. } => req_id,
+            other => panic!("expected DaemonShutdown, got {other:?}"),
+        };
+        write_frame(
+            &mut write_half,
+            &ServerFrame::ShutdownAck {
+                req_id,
+                accepted: true,
+                reason: "legacy shutting down".to_string(),
+            },
+        )
+        .await
+        .expect("write shutdown ack");
+        old_listener.cleanup();
+        drop(old_listener);
+    });
+
+    let new_sd = CancellationToken::new();
+    let new_handle = Arc::new(tokio::sync::Mutex::new(None));
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let rt = tokio::runtime::Handle::current();
+
+    let cfg = DaemonClientConfig {
+        endpoint: ep.clone(),
+        client_kind: ClientKind::Gui,
+        auto_spawn: true,
+        idle_timeout_secs: None,
+        spawn_exe: None,
+        connect_timeout: Duration::from_secs(3),
+    };
+    let spawns_c = Arc::clone(&spawn_count);
+    let new_sd_c = new_sd.clone();
+    let new_handle_c = Arc::clone(&new_handle);
+    let backend_c = Arc::clone(&backend);
+
+    let client = connect_or_spawn_with_spawner(cfg, build_id(), move |spawn_ep| {
+        spawns_c.fetch_add(1, Ordering::SeqCst);
+        let srv_cfg = DaemonServerConfig {
+            endpoint: spawn_ep.clone(),
+            idle_timeout_secs: None,
+            embed_sentinel: false,
+        };
+        let b = Arc::clone(&backend_c);
+        let s = new_sd_c.clone();
+        let nh = Arc::clone(&new_handle_c);
+        rt.spawn(async move {
+            let srv = DaemonServer::bind_with_options(srv_cfg, b, None, s)
+                .await
+                .expect("replacement bind must not hit AddrInUse");
+            *nh.lock().await = Some(tokio::spawn(async move { srv.serve().await }));
+        });
+        Ok(())
+    })
+    .await
+    .expect("client upgrades legacy daemon and connects to replacement");
+
+    old_srv_handle.await.expect("legacy server exited");
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+    let status = client.daemon_status().await.expect("new daemon status");
+    assert_eq!(status.build_id, build_id());
+    assert_eq!(status.pid, std::process::id());
+
+    drop(client);
+    new_sd.cancel();
+    if let Some(j) = new_handle.lock().await.take() {
+        j.await.expect("join new").expect("clean new exit");
+    }
 }

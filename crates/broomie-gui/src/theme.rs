@@ -153,6 +153,9 @@ impl BroomieTheme {
         };
 
         let mut kit = Kit::from_palette_focus(seed, focus);
+        // `Kit::from_palette_focus` maps both `layer_01` and `bg_button_neutral` to `l1`;
+        // lift neutral buttons onto `layer_02` so they stay distinct inside `layer_01` bars/cards.
+        kit.c.bg_button_neutral = kit.c.layer_02;
         kit.c.success = state_role(seed.bg, success_fg);
         kit.c.warning = state_role(seed.bg, warn_fg);
         kit.c.danger = state_role(seed.bg, danger_fg);

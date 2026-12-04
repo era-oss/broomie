@@ -70,6 +70,7 @@ use crate::events::{
     CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent, DevInfraInventory,
     ScanSummary, VirusTotalHashVerdict,
 };
+use crate::hidden_insights::HiddenSpaceInsightCleanResult;
 use crate::hygiene::{select_hygiene_items, validate_hygiene_profile_name};
 use crate::optimizer::{
     OptimizationAction, OptimizationApplyResult, OptimizationCategory, OptimizationOutcome,
@@ -1364,6 +1365,30 @@ impl CoreBackend for MockCoreBackend {
                     },
                 ];
                 RealCoreBackend::emit(&events, CoreEvent::HiddenSpaceInsightsReady(insights)).await;
+                Ok(())
+            }
+            CoreCommand::RunHiddenSpaceInsightCleanup { insight_id, action } => {
+                let target_path = action
+                    .trash_relative_subpath()
+                    .map(|(rel, _)| self.paths.home.join(rel))
+                    .unwrap_or_else(|| self.paths.home.clone());
+                let command_display = action.command_display(&target_path);
+                let res = HiddenSpaceInsightCleanResult {
+                    insight_id: insight_id.clone(),
+                    action,
+                    command_display,
+                    succeeded: true,
+                    exit_code: action.is_cli_command().then_some(0),
+                    stdout: format!("Mock hidden space cleanup succeeded for {insight_id}."),
+                    stderr: String::new(),
+                    reclaimed_bytes: if action.uses_trash() {
+                        512 * 1024 * 1024
+                    } else {
+                        0
+                    },
+                    error: None,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::HiddenSpaceInsightCleaned(res)).await;
                 Ok(())
             }
             CoreCommand::FindLargeOld { root, filter } => {

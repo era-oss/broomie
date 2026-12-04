@@ -14,7 +14,7 @@ use rune::{
 use tokio::sync::mpsc;
 
 use super::dispatch::dispatch_live;
-use super::tasks::{GuiTaskManager, TaskSlot, on_slot_cancelled};
+use super::tasks::{GuiTaskManager, TaskSlot, on_slot_cancelled, sync_task_state};
 use crate::components::modals::filtered_palette_entries;
 use crate::state::{
     FilePickTarget, FolderPickTarget, GuiAction, GuiSection, GuiState, GuiToastLevel,
@@ -25,6 +25,8 @@ use crate::widgets::GuiHost;
 const EMBEDDED_TRAY_PNG: &[u8] = include_bytes!("../../../../assets/icons/broomie-128.png");
 pub(super) const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub(super) const TRAY_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const JOBS_DRAWER_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const JOBS_DRAWER_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Returns `true` when `err` indicates the shared daemon IPC connection closed or broke.
 pub(crate) fn is_daemon_ipc_disconnect_error(err: &BroomieError) -> bool {
@@ -76,8 +78,8 @@ pub(crate) fn fallback_to_standalone_with(
     for slot in tasks.cancel_all() {
         on_slot_cancelled(gui, slot);
     }
-    gui.active_slot_count = tasks.active_count();
-    gui.busy = gui.active_slot_count > 0;
+    sync_task_state(gui, tasks);
+    gui.busy = !gui.running_tasks.is_empty();
     if let Some(msg) = toast_msg {
         gui.push_toast(toast_level, "Daemon", msg, None);
     }
@@ -181,9 +183,15 @@ impl GuiHost for RuneAppState {
 }
 
 impl RuneAppState {
+    pub(super) fn sync_task_state(&mut self) {
+        sync_task_state(&mut self.gui, &self.tasks);
+    }
+
     pub(super) fn cancel_slot(&mut self, slot: TaskSlot) {
         self.tasks.cancel_slot(slot);
         on_slot_cancelled(&mut self.gui, slot);
+        self.sync_task_state();
+        self.gui.busy = !self.gui.running_tasks.is_empty();
     }
 
     pub(super) fn spawn_command(&mut self, slot: TaskSlot, cmd: CoreCommand) {
@@ -195,6 +203,7 @@ impl RuneAppState {
             on_slot_cancelled(&mut self.gui, slot);
         }
         self.tasks.spawn_commands(slot, cmds);
+        self.sync_task_state();
     }
 
     pub(super) fn fallback_to_standalone(
@@ -273,8 +282,33 @@ impl RuneAppState {
         }
         if !cmds.is_empty() {
             self.spawn_commands(TaskSlot::RecoveryMeta, cmds);
-            self.gui.active_slot_count = self.tasks.active_count();
+            self.sync_task_state();
         }
+    }
+
+    pub(super) fn refresh_disk_insights_and_usage(&mut self) {
+        let root = if self.gui.disk_root.as_os_str().is_empty() {
+            self.home_dir.clone()
+        } else {
+            self.gui.disk_root.clone()
+        };
+        self.spawn_commands(
+            TaskSlot::DiskTree,
+            vec![
+                CoreCommand::ListHiddenSpaceInsights,
+                CoreCommand::ScanDisk {
+                    root: root.clone(),
+                    max_depth: Some(3),
+                },
+                CoreCommand::InspectVolumeSpaceBreakdown {
+                    root,
+                    scanned_bytes: 0,
+                    cloud_apparent_bytes: 0,
+                },
+            ],
+        );
+        self.sync_task_state();
+        self.gui.busy = !self.gui.running_tasks.is_empty();
     }
 
     pub(super) fn ensure_tray(&mut self) {
@@ -395,6 +429,8 @@ impl RuneAppState {
             handle.update(move |s: &mut RuneAppState, _tx: &mut Tx| {
                 s.gui.daemon_status = status;
                 s.gui.background_jobs = jobs;
+                s.gui.runtime_info = s.tasks.backend.runtime_info();
+                s.sync_tray_menu();
             });
         });
     }
@@ -522,6 +558,10 @@ pub(super) fn handle_global_key_capture(s: &mut RuneAppState, ev: &KeyEvent, tx:
             dispatch_live(s, tx, GuiAction::CloseJobsDrawer);
             return true;
         }
+        if s.gui.log_detail_modal_open {
+            dispatch_live(s, tx, GuiAction::CloseLogDetailModal);
+            return true;
+        }
     }
     false
 }
@@ -553,7 +593,7 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                 _ => vec![CoreCommand::SampleResources],
             };
             s.tasks.spawn_commands(TaskSlot::MonitorTick, cmds);
-            s.gui.active_slot_count = s.tasks.active_count();
+            s.sync_task_state();
         }
         tx.wake_after(LIVE_POLL_INTERVAL);
     } else if !s.window_visible && s.tray.is_some() {
@@ -569,8 +609,18 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                     },
                 ],
             );
+            s.sync_task_state();
         }
         tx.wake_after(TRAY_POLL_INTERVAL);
+    }
+
+    if s.window_visible && s.gui.jobs_drawer_open {
+        if now.duration_since(s.tasks.last_jobs_poll) >= JOBS_DRAWER_POLL_INTERVAL {
+            s.tasks.last_jobs_poll = now;
+            s.refresh_daemon_jobs_async();
+        }
+        changed = true;
+        tx.wake_after(JOBS_DRAWER_TICK_INTERVAL);
     }
 
     changed

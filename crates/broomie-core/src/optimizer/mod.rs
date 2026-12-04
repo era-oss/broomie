@@ -11,22 +11,29 @@ mod linux;
 mod macos;
 mod windows;
 
+pub use broomie_cleaners::dev::vm_compact::{
+    VmGuestInstance, discover_colima_instances, discover_lima_instances, is_valid_vm_instance_name,
+};
 pub(crate) use dns_network::verify_sqlite_vacuum_safe_at_apply;
 pub use dns_network::{
     evaluate_hardware_health_recommendation, is_vpn_active_from_routes,
     parse_systemd_resolved_active, should_vacuum_sqlite,
 };
 pub use linux::{
-    BtrfsMountInfo, BtrfsUsageMetrics, LuksDiscardFinding, detect_vm_hypervisor_from_strings,
+    BlockDiscardInfo, BtrfsMountInfo, BtrfsUsageMetrics, DiscardableMountInfo, LuksDiscardFinding,
+    build_fstrim_now_recommendation, detect_vm_hypervisor_from_strings,
     evaluate_btrfs_snapshot_advisory, has_journald_size_cap, parse_btrfs_mounts_missing_discard,
-    parse_btrfs_usage_bytes, parse_desktop_exec_binary, parse_failed_systemd_units,
-    parse_fstrim_timer_needs_enable, parse_luks_missing_discard, should_recommend_btrfs_balance,
+    parse_btrfs_usage_bytes, parse_desktop_exec_binary, parse_discardable_mounts,
+    parse_failed_systemd_units, parse_fstrim_timer_needs_enable, parse_luks_missing_discard,
+    should_recommend_btrfs_balance,
 };
 pub use macos::{
-    OversizedMacosDb, build_macos_font_cache_reset_recommendation,
+    MacosVmFstrimTarget, OversizedMacosDb, build_colima_fstrim_recommendations,
+    build_lima_fstrim_recommendations, build_macos_font_cache_reset_recommendation,
     build_macos_launchservices_rebuild_recommendation, build_macos_quicklook_reset_recommendation,
-    build_macos_spotlight_reindex_advisory, find_oversized_macos_system_dbs, parse_defaults_bool,
-    parse_plist_launch_program, parse_plutil_lint_failures, parse_spotlight_orphan_bundle_ids,
+    build_macos_spotlight_reindex_advisory, find_oversized_macos_system_dbs,
+    parse_colima_list_json, parse_defaults_bool, parse_lima_list_json, parse_plist_launch_program,
+    parse_plutil_lint_failures, parse_spotlight_orphan_bundle_ids,
 };
 pub use windows::{
     VssShadowStorageInfo, build_hibernation_disable_recommendation,
@@ -46,10 +53,10 @@ use linux::{
     VmDiscardAdvisoryRule,
 };
 use macos::{
-    MacosCorruptPlistsRule, MacosDsStoreNetworkRule, MacosFontCacheResetRule,
-    MacosLaunchAgentsAuditRule, MacosLaunchServicesRebuildRule, MacosQuickLookCacheRule,
-    MacosQuickLookResetRule, MacosSpotlightOrphanRulesRule, MacosSpotlightReindexAdvisoryRule,
-    MacosSystemDbsPruneRule,
+    MacosColimaFstrimRule, MacosCorruptPlistsRule, MacosDsStoreNetworkRule,
+    MacosFontCacheResetRule, MacosLaunchAgentsAuditRule, MacosLaunchServicesRebuildRule,
+    MacosLimaFstrimRule, MacosQuickLookCacheRule, MacosQuickLookResetRule,
+    MacosSpotlightOrphanRulesRule, MacosSpotlightReindexAdvisoryRule, MacosSystemDbsPruneRule,
 };
 use windows::{
     WindowsExplorerIconCacheRule, WindowsHibernationDisableRule, WindowsTrimDisabledRule,
@@ -224,6 +231,8 @@ impl OptimizationRegistry {
         reg.register(Box::new(MacosQuickLookResetRule));
         reg.register(Box::new(MacosFontCacheResetRule));
         reg.register(Box::new(MacosSpotlightReindexAdvisoryRule));
+        reg.register(Box::new(MacosColimaFstrimRule));
+        reg.register(Box::new(MacosLimaFstrimRule));
         // Windows / macOS VM disk compaction & Windows safe rules
         reg.register(Box::new(WindowsTrimDisabledRule));
         reg.register(Box::new(WindowsDnsFlushRule));

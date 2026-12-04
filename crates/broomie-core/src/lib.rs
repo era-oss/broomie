@@ -7,6 +7,7 @@ pub mod diagnostics;
 pub mod engine;
 pub mod error;
 pub mod events;
+pub mod hidden_insights;
 pub mod hygiene;
 pub mod media_cache;
 pub mod optimizer;
@@ -61,6 +62,10 @@ pub use events::{
     BackendMode, BackendRuntimeInfo, CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand,
     CoreEvent, DaemonControl, DevInfraInventory, RecoverySessionSummary, ScanSummary,
     VirusTotalHashVerdict,
+};
+pub use hidden_insights::{
+    HiddenSpaceInsightAction, HiddenSpaceInsightCleanResult, HiddenSpaceInsightGuidance,
+    HiddenSpaceInsightPlan, classify_hidden_space_insight,
 };
 pub use hygiene::{
     hygiene_timer_status, hygiene_timer_status_with_runner, install_hygiene_timer,

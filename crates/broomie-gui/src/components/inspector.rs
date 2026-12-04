@@ -5,8 +5,11 @@
 use broomie_core::cleaners::RiskLevel;
 use broomie_core::{DeletionMode, Language};
 use broomie_i18n::tr;
-use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, glyphs};
+use rune::{Color, El, Icon, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonMetrics, ButtonSkin, ButtonVariant, ControlSize, Divider,
+    State, glyphs,
+};
 
 use crate::state::{GuiAction, format_risk_level};
 use crate::theme::BroomieTheme;
@@ -230,8 +233,22 @@ pub fn callout_banner(
     inner
 }
 
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (la, lb) = (a.luminance(), b.luminance());
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn best_contrast_ink(bg: Color, preferred: Color, fallback: Color) -> Color {
+    if contrast_ratio(bg, preferred) >= contrast_ratio(bg, fallback) {
+        preferred
+    } else {
+        fallback
+    }
+}
+
 /// Renders a sleek, wrap-safe hub navigation tab strip at the top of multi-domain workspaces.
-/// Uses compact pill buttons inside a recessed bar so tabs NEVER clip past narrow viewports.
+/// Uses compact pill tabs inside a recessed bar so tabs NEVER clip past narrow viewports, with
+/// high-contrast accent fill, border ring, indicator dot, and bold ink on the active tab.
 pub fn hub_tabs_bar<S: 'static>(
     theme: &BroomieTheme,
     key: &str,
@@ -240,7 +257,14 @@ pub fn hub_tabs_bar<S: 'static>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
+    let m = k
+        .metrics
+        .button
+        .unwrap_or_else(|| ButtonMetrics::kit(k))
+        .small;
     let mut tab_strip = row()
+        .key(format!("{key}-strip"))
+        .role("tablist")
         .shrink()
         .min_w(0.0)
         .gap(4.0)
@@ -250,21 +274,77 @@ pub fn hub_tabs_bar<S: 'static>(
         .border(1.0, k.c.border_weak)
         .flex_wrap();
 
+    let active_fill = if theme.dark {
+        k.c.bg_base.mix(k.c.bg_accent, 0.17)
+    } else {
+        k.c.layer_01.mix(k.c.bg_accent, 0.18)
+    };
+    let active_ring =
+        k.c.layer_01
+            .mix(k.c.bg_accent, if theme.dark { 0.80 } else { 0.74 });
+    let active_ink = best_contrast_ink(active_fill, k.c.text_base, k.c.text_inverse);
+    let active_font = TextStyle {
+        weight: 600.0,
+        ..k.ty.small_medium
+    };
+
     for (idx, (label, active, action)) in tabs.iter().enumerate() {
         let act = action.clone();
-        let btn = Button::new(*label)
-            .variant(if *active {
-                ButtonVariant::Neutral
-            } else {
-                ButtonVariant::Ghost
-            })
-            .control_size(ControlSize::Small)
+        let skin = if *active {
+            ButtonSkin {
+                fill: active_fill,
+                sheen: None,
+                shadows: Vec::new(),
+                ring: Some((1.0, active_ring)),
+                hover: k.on(k.c.hover, active_fill),
+                pressed: k.on(k.c.pressed, active_fill),
+                ink: active_ink,
+                icon: k.c.bg_accent,
+                disabled_opacity: 0.5,
+            }
+        } else {
+            let mut ghost = ButtonSkin::for_variant(k, ButtonVariant::Ghost);
+            ghost.fill = active_fill.alpha(0.0);
+            ButtonSkin {
+                ink: k.c.text_muted,
+                icon: k.c.icon_muted,
+                ..ghost
+            }
+        };
+
+        let mut tab_el = row()
+            .key(format!("{key}-tab-{idx}"))
+            .role("tab")
+            .label(*label)
+            .checked(*active)
+            .focus_selected(*active)
+            .h(m.height)
+            .px(m.padding_x)
+            .gap(6.0)
+            .center()
+            .radius(m.radius);
+        tab_el = skin.paint(k, tab_el, State::Rest, true);
+        if *active {
+            tab_el = tab_el.child(
+                el().key(format!("{key}-tab-{idx}-dot"))
+                    .size(5.0, 5.0)
+                    .radius(2.5)
+                    .fill(k.c.bg_accent)
+                    .a11y_hidden(),
+            );
+        }
+        tab_el = tab_el
+            .child(
+                text(*label)
+                    .key(format!("{key}-tab-{idx}-label"))
+                    .font(if *active { active_font } else { k.ty.small })
+                    .color(skin.ink)
+                    .a11y_hidden(),
+            )
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, act.clone());
-            })
-            .build(k)
-            .key(format!("{key}-tab-{idx}"));
-        tab_strip = tab_strip.child(btn);
+            });
+        tab_strip = tab_strip.child(tab_el);
     }
 
     let mut bar = row()
@@ -526,4 +606,429 @@ pub fn deletion_mode_bar<S: 'static>(
 /// Renders a horizontal divider using the kit's tokens.
 pub fn h_divider(theme: &BroomieTheme) -> El {
     Divider::horizontal().build(&theme.kit)
+}
+
+#[cfg(test)]
+mod tests {
+    use broomie_core::ThemeKind;
+    use rune::{Env, Runtime};
+
+    use super::{contrast_ratio, hub_tabs_bar};
+    use crate::app::view_gui;
+    use crate::preview::build_standalone_preview_state;
+    use crate::state::{
+        AppsSubView, CleanerCategoryFilter, DevCachesSubView, DiskSubView, GuiAction, GuiSection,
+        MonitorSubView, OptimizeSubView, RadarSubView, RecoverySubTab, RiskFilter, SettingsTab,
+    };
+    use crate::theme::BroomieTheme;
+
+    fn find_element<'a>(els: &'a [rune::ElementInfo], key: &str) -> &'a rune::ElementInfo {
+        let Some(found) = els
+            .iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+        else {
+            panic!("expected rendered element with key '{key}'");
+        };
+        found
+    }
+
+    fn assert_tab_bar_highlight(
+        els: &[rune::ElementInfo],
+        bar_key: &str,
+        tab_count: usize,
+        expected_active_idx: usize,
+        theme: &BroomieTheme,
+    ) {
+        let strip = find_element(els, &format!("{bar_key}-strip"));
+        let active_key = format!("{bar_key}-tab-{expected_active_idx}");
+        let active = find_element(els, &active_key);
+        let active_label = find_element(els, &format!("{active_key}-label"));
+        let active_dot = find_element(els, &format!("{active_key}-dot"));
+
+        assert_eq!(active.role, "tab");
+        assert!(
+            active.fill.a >= 0.99,
+            "[{bar_key}] active tab should have opaque highlight fill, got {:?}",
+            active.fill
+        );
+        assert_ne!(
+            active.fill, strip.fill,
+            "[{bar_key}] active tab fill must differ from strip background ({:?})",
+            strip.fill
+        );
+        assert_eq!(
+            active_dot.fill, theme.kit.c.bg_accent,
+            "[{bar_key}] active indicator dot should use theme accent color"
+        );
+
+        let Some(active_ink) = active_label.text_color else {
+            panic!("[{bar_key}] active tab label missing text_color");
+        };
+        let active_contrast = contrast_ratio(active.fill, active_ink);
+        assert!(
+            active_contrast >= 4.5,
+            "[{bar_key}] active tab text contrast must be >= 4.5:1, got {active_contrast:.2}"
+        );
+        let Some(ref active_style) = active_label.text_style else {
+            panic!("[{bar_key}] active tab label missing text_style");
+        };
+        assert!(
+            active_style.weight >= 550.0,
+            "[{bar_key}] active tab label should be semibold, got {}",
+            active_style.weight
+        );
+
+        for idx in 0..tab_count {
+            if idx == expected_active_idx {
+                continue;
+            }
+            let inact_key = format!("{bar_key}-tab-{idx}");
+            let inactive = find_element(els, &inact_key);
+            let inact_label = find_element(els, &format!("{inact_key}-label"));
+            assert_eq!(inactive.role, "tab");
+            assert_ne!(
+                inactive.fill, active.fill,
+                "[{bar_key}] inactive tab {idx} fill must differ from active tab fill"
+            );
+            assert!(
+                els.iter()
+                    .all(|el| el.exiting || el.key.as_deref() != Some(&format!("{inact_key}-dot"))),
+                "[{bar_key}] inactive tab {idx} must not render active dot"
+            );
+            assert!(
+                inactive.fill.a <= 0.001,
+                "[{bar_key}] inactive tab {idx} should keep transparent resting fill, got {:?}",
+                inactive.fill
+            );
+            assert_eq!(
+                inact_label.text_color,
+                Some(theme.kit.c.text_muted),
+                "[{bar_key}] inactive tab {idx} should use muted text ink"
+            );
+        }
+    }
+
+    fn click_key<S: 'static>(rt: &mut Runtime<S>, key: &str) {
+        let Some((x, y)) = rt.find(key) else {
+            panic!("expected clickable element with key '{key}'");
+        };
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.pointer_move(0.0, 0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn hub_tabs_bar_highlights_active_tab_across_all_themes() {
+        let themes = [
+            (ThemeKind::Adaptive, false),
+            (ThemeKind::Adaptive, true),
+            (ThemeKind::Catppuccin, true),
+            (ThemeKind::TokyoNight, true),
+            (ThemeKind::Gruvbox, true),
+            (ThemeKind::Dracula, true),
+            (ThemeKind::Nord, true),
+            (ThemeKind::HighContrast, true),
+        ];
+
+        for (kind, system_dark) in themes {
+            let theme = BroomieTheme::resolve(kind, system_dark);
+            assert_ne!(
+                theme.kit.c.bg_button_neutral, theme.kit.c.layer_01,
+                "{kind:?} (dark={system_dark}) neutral button fill must not equal layer_01"
+            );
+
+            fn render_theme_tab_bar(
+                state: &(usize, BroomieTheme),
+                _: &mut rune::Cx<(usize, BroomieTheme)>,
+            ) -> rune::El {
+                let (active_idx, theme_render) = state;
+                let tabs = [
+                    (
+                        "First",
+                        *active_idx == 0,
+                        GuiAction::Navigate(GuiSection::Dashboard),
+                    ),
+                    (
+                        "Second",
+                        *active_idx == 1,
+                        GuiAction::Navigate(GuiSection::Cleaner),
+                    ),
+                    (
+                        "Third",
+                        *active_idx == 2,
+                        GuiAction::Navigate(GuiSection::Settings),
+                    ),
+                ];
+                hub_tabs_bar(
+                    theme_render,
+                    "test-tabs",
+                    &tabs,
+                    None,
+                    |s: &mut (usize, BroomieTheme), _tx, act| {
+                        if let GuiAction::Navigate(sec) = act {
+                            s.0 = match sec {
+                                GuiSection::Dashboard => 0,
+                                GuiSection::Cleaner => 1,
+                                _ => 2,
+                            };
+                        }
+                    },
+                )
+            }
+
+            let mut rt = Runtime::new(
+                (1usize, theme.clone()),
+                render_theme_tab_bar,
+                (640.0, 120.0),
+                Env::new(system_dark, 1.0),
+            );
+            rt.frame(0.0);
+            rt.frame(0.05);
+
+            assert_tab_bar_highlight(&rt.elements(), "test-tabs", 3, 1, &theme);
+
+            click_key(&mut rt, "test-tabs-tab-2");
+            assert_eq!(rt.state.0, 2);
+            assert_tab_bar_highlight(&rt.elements(), "test-tabs", 3, 2, &theme);
+
+            // Hovering an inactive tab must not mask the active tab highlight.
+            if let Some((hx, hy)) = rt.find("test-tabs-tab-0") {
+                rt.pointer_move(hx, hy);
+                rt.settle_all();
+                rt.frame(0.0);
+                let els = rt.elements();
+                let hovered_inactive = find_element(&els, "test-tabs-tab-0");
+                let active = find_element(&els, "test-tabs-tab-2");
+                assert_ne!(
+                    hovered_inactive.fill, active.fill,
+                    "{kind:?} hovered inactive tab must stay distinct from active tab"
+                );
+                assert!(
+                    els.iter()
+                        .any(|el| !el.exiting && el.key.as_deref() == Some("test-tabs-tab-2-dot")),
+                    "{kind:?} active dot must remain on active tab while another tab is hovered"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_tabs_updates_active_highlight_across_sections() {
+        // 1. Settings tabs in both Dark and Light modes
+        for system_dark in [true, false] {
+            let state = build_standalone_preview_state("settings");
+            let theme = BroomieTheme::resolve(state.config.theme, system_dark);
+            let mut rt = Runtime::new(state, view_gui, (1280.0, 820.0), Env::new(system_dark, 1.0));
+            rt.frame(0.0);
+            rt.frame(0.05);
+
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "settings-tabs",
+                SettingsTab::ALL.len(),
+                0,
+                &theme,
+            );
+            click_key(&mut rt, "settings-tabs-tab-1");
+            assert_eq!(rt.state.settings_tab, SettingsTab::CleaningVault);
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "settings-tabs",
+                SettingsTab::ALL.len(),
+                1,
+                &theme,
+            );
+            click_key(&mut rt, "settings-tabs-tab-3");
+            assert_eq!(rt.state.settings_tab, SettingsTab::DaemonStartup);
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "settings-tabs",
+                SettingsTab::ALL.len(),
+                3,
+                &theme,
+            );
+        }
+
+        // 2. Cleaner hub + category + risk tabs
+        {
+            let state = build_standalone_preview_state("cleaner");
+            let theme = BroomieTheme::resolve(state.config.theme, true);
+            let mut rt = Runtime::new(state, view_gui, (1280.0, 820.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.frame(0.05);
+
+            assert_tab_bar_highlight(&rt.elements(), "hub-section-tabs", 2, 0, &theme);
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "cleaner-cat-tabs",
+                CleanerCategoryFilter::ALL.len(),
+                0,
+                &theme,
+            );
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "cleaner-risk-tabs",
+                RiskFilter::ALL.len(),
+                0,
+                &theme,
+            );
+
+            click_key(&mut rt, "cleaner-cat-tabs-tab-2");
+            assert_eq!(
+                rt.state.cleaner_category_filter,
+                CleanerCategoryFilter::ALL[2]
+            );
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "cleaner-cat-tabs",
+                CleanerCategoryFilter::ALL.len(),
+                2,
+                &theme,
+            );
+
+            click_key(&mut rt, "cleaner-risk-tabs-tab-1");
+            assert_eq!(rt.state.cleaner_risk_filter, RiskFilter::ALL[1]);
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "cleaner-risk-tabs",
+                RiskFilter::ALL.len(),
+                1,
+                &theme,
+            );
+
+            click_key(&mut rt, "hub-section-tabs-tab-1");
+            assert_eq!(rt.state.section, GuiSection::DevCaches);
+            assert_tab_bar_highlight(&rt.elements(), "hub-section-tabs", 2, 1, &theme);
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "dev-caches-subview-tabs",
+                DevCachesSubView::ALL.len(),
+                0,
+                &theme,
+            );
+            click_key(&mut rt, "dev-caches-subview-tabs-tab-1");
+            assert_eq!(rt.state.dev_caches_subview, DevCachesSubView::ALL[1]);
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "dev-caches-subview-tabs",
+                DevCachesSubView::ALL.len(),
+                1,
+                &theme,
+            );
+        }
+
+        // 3. Monitor & Agents + Junk Radar tabs
+        {
+            let state = build_standalone_preview_state("monitor");
+            let theme = BroomieTheme::resolve(state.config.theme, true);
+            let mut rt = Runtime::new(state, view_gui, (1280.0, 820.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.frame(0.05);
+
+            assert_tab_bar_highlight(&rt.elements(), "hub-section-tabs", 3, 0, &theme);
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "monitor-subview-tabs",
+                MonitorSubView::ALL.len(),
+                0,
+                &theme,
+            );
+            click_key(&mut rt, "monitor-subview-tabs-tab-2");
+            assert_eq!(rt.state.monitor_subview, MonitorSubView::ALL[2]);
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "monitor-subview-tabs",
+                MonitorSubView::ALL.len(),
+                2,
+                &theme,
+            );
+
+            click_key(&mut rt, "hub-section-tabs-tab-2");
+            assert_eq!(rt.state.section, GuiSection::JunkRadar);
+            assert_tab_bar_highlight(&rt.elements(), "hub-section-tabs", 3, 2, &theme);
+            click_key(&mut rt, "radar-subview-tabs-tab-1");
+            assert_eq!(rt.state.radar_subview, RadarSubView::ALL[1]);
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "radar-subview-tabs",
+                RadarSubView::ALL.len(),
+                1,
+                &theme,
+            );
+        }
+
+        // 4. Apps & Security + Optimize tabs
+        {
+            let state = build_standalone_preview_state("apps");
+            let theme = BroomieTheme::resolve(state.config.theme, true);
+            let mut rt = Runtime::new(state, view_gui, (1280.0, 820.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.frame(0.05);
+
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "apps-subview-tabs",
+                AppsSubView::ALL.len(),
+                0,
+                &theme,
+            );
+            click_key(&mut rt, "apps-subview-tabs-tab-3");
+            assert_eq!(rt.state.apps_subview, AppsSubView::ALL[3]);
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "apps-subview-tabs",
+                AppsSubView::ALL.len(),
+                3,
+                &theme,
+            );
+
+            click_key(&mut rt, "hub-section-tabs-tab-1");
+            assert_eq!(rt.state.section, GuiSection::Optimize);
+            assert_tab_bar_highlight(&rt.elements(), "hub-section-tabs", 2, 1, &theme);
+            click_key(&mut rt, "opt-subview-tabs-tab-1");
+            assert_eq!(rt.state.optimize_subview, OptimizeSubView::ALL[1]);
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "opt-subview-tabs",
+                OptimizeSubView::ALL.len(),
+                1,
+                &theme,
+            );
+        }
+
+        // 5. Storage & Recovery tabs
+        {
+            let state = build_standalone_preview_state("disk");
+            let theme = BroomieTheme::resolve(state.config.theme, true);
+            let mut rt = Runtime::new(state, view_gui, (1280.0, 820.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.frame(0.05);
+
+            click_key(&mut rt, "disk-subview-tabs-tab-1");
+            assert_eq!(rt.state.disk_subview, DiskSubView::ALL[1]);
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "disk-subview-tabs",
+                DiskSubView::ALL.len(),
+                1,
+                &theme,
+            );
+
+            click_key(&mut rt, "hub-section-tabs-tab-1");
+            assert_eq!(rt.state.section, GuiSection::Recovery);
+            assert_tab_bar_highlight(&rt.elements(), "hub-section-tabs", 2, 1, &theme);
+            click_key(&mut rt, "recovery-subtab-tabs-tab-1");
+            assert_eq!(rt.state.recovery.sub_tab, RecoverySubTab::ALL[1]);
+            assert_tab_bar_highlight(
+                &rt.elements(),
+                "recovery-subtab-tabs",
+                RecoverySubTab::ALL.len(),
+                1,
+                &theme,
+            );
+        }
+    }
 }

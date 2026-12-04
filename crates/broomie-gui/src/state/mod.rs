@@ -5,6 +5,7 @@ pub mod disk;
 pub mod logs;
 pub mod modals;
 pub mod monitor;
+pub mod permissions;
 pub mod radar;
 pub mod recovery;
 pub mod tools;
@@ -40,13 +41,14 @@ use broomie_core::storage::{
 };
 use broomie_core::{
     AutoStartBackend, AutoStartMode, AutoStartStatus, BackendMode, BackendRuntimeInfo,
-    BackgroundJobInfo, BroomieConfig, CleanSummary, CleanupPlan, CoreBackend, CoreEvent,
-    DaemonStatusInfo, DeletionMode, DevInfraInventory, DiagnosticEntry, DiagnosticLevel,
-    InstallPackaging, Language, OptimizationApplyResult, OptimizationCategory, OptimizationOutcome,
-    OptimizationRecommendation, OptimizationReport, OptimizationRisk, OptimizationSeverity,
-    ScanProfile, ScanSummary, SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult,
-    SmartCareReport, ThemeKind, TouchIdStatus, UniversalUpgradeApplyResult, UpdateApplyResult,
-    UpdateCheckResult, VirusTotalHashVerdict, detect_install_packaging,
+    BackgroundJobInfo, BackgroundJobState, BroomieConfig, CleanSummary, CleanupPlan, CoreBackend,
+    CoreEvent, DaemonStatusInfo, DeletionMode, DevInfraInventory, DiagnosticEntry, DiagnosticLevel,
+    HiddenSpaceInsightCleanResult, InstallPackaging, Language, OptimizationApplyResult,
+    OptimizationCategory, OptimizationOutcome, OptimizationRecommendation, OptimizationReport,
+    OptimizationRisk, OptimizationSeverity, ScanProfile, ScanSummary, SlimCandidate,
+    SlimExecutionOutcome, SmartCareApplyResult, SmartCareReport, ThemeKind, TouchIdStatus,
+    UniversalUpgradeApplyResult, UpdateApplyResult, UpdateCheckResult, VirusTotalHashVerdict,
+    detect_install_packaging,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -62,6 +64,11 @@ pub use modals::{
     GuiOptimizeConfirmOutcome, GuiToast, GuiToastLevel,
 };
 pub use monitor::{MONITOR_HISTORY_CAP, ProcessSort};
+pub use permissions::{
+    PermissionEntry, PermissionHostProbe, PermissionId, PermissionRequirement, PermissionStatus,
+    SystemPermissionProbe, SystemPermissionsSnapshot, grant_all_missing_permissions_with,
+    grant_single_permission_with, inspect_system_permissions_with,
+};
 pub use radar::{RadarSubView, RadarWindow};
 pub use recovery::{
     ALL_MEDIA_CATEGORIES, RecoveryState, RecoverySubTab, RecoveryViewMode, format_sector_hex_dump,
@@ -233,15 +240,17 @@ pub enum SettingsTab {
     CleaningVault,
     SmartCareRules,
     DaemonStartup,
+    Permissions,
     UpdatesAbout,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Appearance,
         Self::CleaningVault,
         Self::SmartCareRules,
         Self::DaemonStartup,
+        Self::Permissions,
         Self::UpdatesAbout,
     ];
 
@@ -255,6 +264,8 @@ impl SettingsTab {
             (Self::SmartCareRules, Language::Vi) => "Smart Care & Quy tắc",
             (Self::DaemonStartup, Language::En) => "Daemon & Startup",
             (Self::DaemonStartup, Language::Vi) => "Daemon & Khởi động",
+            (Self::Permissions, Language::En) => "Permissions",
+            (Self::Permissions, Language::Vi) => "Quyền truy cập",
             (Self::UpdatesAbout, Language::En) => "Updates & About",
             (Self::UpdatesAbout, Language::Vi) => "Cập nhật & Thông tin",
         }
@@ -396,7 +407,6 @@ impl GuiSection {
                 | Self::Agents
                 | Self::AppsStartup
                 | Self::Optimize
-                | Self::Logs
         )
     }
 
@@ -522,6 +532,8 @@ pub struct GuiState {
     pub treemap_cache: disk::TreemapCache,
     pub large_files: Vec<LargeFileEntry>,
     pub hidden_space_insights: Vec<HiddenSpaceInsight>,
+    pub hidden_insight_running: Option<String>,
+    pub last_hidden_insight_result: Option<HiddenSpaceInsightCleanResult>,
     pub large_min_size_mb: u64,
     pub large_age_filter: AgeThresholdFilter,
     pub selected_large_paths: BTreeSet<PathBuf>,
@@ -597,6 +609,8 @@ pub struct GuiState {
     pub hygiene_timers: BTreeMap<String, TimerStatus>,
     pub touchid_status: Option<TouchIdStatus>,
     pub last_touchid_detail: Option<String>,
+    pub permissions_snapshot: SystemPermissionsSnapshot,
+    pub permissions_busy: bool,
     pub slim_root: Option<PathBuf>,
     pub slim_candidates: Vec<SlimCandidate>,
     pub selected_slim_paths: BTreeSet<PathBuf>,
@@ -631,6 +645,7 @@ pub struct GuiState {
     pub diagnostic_logs: Vec<DiagnosticEntry>,
     pub log_filter: GuiLogFilter,
     pub selected_log_id: Option<u64>,
+    pub log_detail_modal_open: bool,
     pub unread_error_count: usize,
     pub logs_cleared_after: Option<DateTime<Utc>>,
     pub toasts: Vec<GuiToast>,
@@ -641,6 +656,7 @@ pub struct GuiState {
     pub status_message: String,
     pub busy: bool,
     pub active_slot_count: usize,
+    pub running_tasks: Vec<RunningTaskInfo>,
     pub list_pages: BTreeMap<GuiListKind, usize>,
 
     // Stateful rune-kit widget models (only compiled when `rune-ui` feature is enabled)
@@ -655,6 +671,7 @@ impl GuiState {
         let update_packaging = detect_install_packaging(&exe_path, &profile);
         let dev_idle_days = config.idle_days;
         let settings_draft = config.clone();
+        let permissions_snapshot = SystemPermissionsSnapshot::baseline_for_profile(&profile, None);
         Self {
             section: GuiSection::Dashboard,
             collapsed_nav_groups: BTreeSet::new(),
@@ -741,6 +758,8 @@ impl GuiState {
             treemap_cache: disk::TreemapCache::default(),
             large_files: Vec::new(),
             hidden_space_insights: Vec::new(),
+            hidden_insight_running: None,
+            last_hidden_insight_result: None,
             large_min_size_mb: 50,
             large_age_filter: AgeThresholdFilter::Any,
             selected_large_paths: BTreeSet::new(),
@@ -810,6 +829,8 @@ impl GuiState {
             hygiene_timers: BTreeMap::new(),
             touchid_status: None,
             last_touchid_detail: None,
+            permissions_snapshot,
+            permissions_busy: false,
             slim_root: None,
             slim_candidates: Vec::new(),
             selected_slim_paths: BTreeSet::new(),
@@ -836,6 +857,7 @@ impl GuiState {
             diagnostic_logs: Vec::new(),
             log_filter: GuiLogFilter::default(),
             selected_log_id: None,
+            log_detail_modal_open: false,
             unread_error_count: 0,
             logs_cleared_after: None,
             toasts: Vec::new(),
@@ -844,6 +866,7 @@ impl GuiState {
             status_message: "Ready".to_string(),
             busy: false,
             active_slot_count: 0,
+            running_tasks: Vec::new(),
             list_pages: BTreeMap::new(),
             #[cfg(feature = "rune-ui")]
             widgets: crate::widgets::GuiWidgets::default(),
@@ -891,6 +914,7 @@ impl GuiState {
             CoreEvent::PlatformDetected(profile) => {
                 self.status_message = format!("Platform detected: {}", format_os(&profile.os));
                 self.profile = *profile;
+                self.sync_permissions_baseline();
             }
             CoreEvent::ScanProgress {
                 module_id,
@@ -1084,6 +1108,74 @@ impl GuiState {
                 self.status_message = format!("Found {} hidden space insight(s)", insights.len());
                 self.hidden_space_insights = insights;
                 self.busy = false;
+            }
+            CoreEvent::HiddenSpaceInsightCleaned(result) => {
+                self.hidden_insight_running = None;
+                self.busy = false;
+                let insight_label = self
+                    .hidden_space_insights
+                    .iter()
+                    .find(|ins| ins.id == result.insight_id)
+                    .map(|ins| ins.label.clone())
+                    .unwrap_or_else(|| result.insight_id.clone());
+                let lang = self.active_lang();
+                if result.succeeded {
+                    let msg = if result.reclaimed_bytes > 0 {
+                        format!(
+                            "{} ({insight_label} • {} freed)",
+                            broomie_i18n::tr(lang, "disk.hidden_insight_result_ok"),
+                            format_bytes(result.reclaimed_bytes)
+                        )
+                    } else {
+                        format!(
+                            "{} ({insight_label})",
+                            broomie_i18n::tr(lang, "disk.hidden_insight_result_ok")
+                        )
+                    };
+                    let detail = if !result.stdout.is_empty() {
+                        Some(result.stdout.clone())
+                    } else if !result.stderr.is_empty() {
+                        Some(result.stderr.clone())
+                    } else {
+                        Some(result.command_display.clone())
+                    };
+                    self.status_message = msg.clone();
+                    self.push_toast(GuiToastLevel::Success, "Hidden Space Insights", msg, detail);
+                } else {
+                    let err_reason = result
+                        .error
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| (!result.stderr.is_empty()).then(|| result.stderr.clone()))
+                        .unwrap_or_else(|| "Cleanup command failed".to_string());
+                    let msg = format!(
+                        "{} ({insight_label}): {err_reason}",
+                        broomie_i18n::tr(lang, "disk.hidden_insight_result_fail")
+                    );
+                    let diag_detail = format!(
+                        "insight_id={}\ncommand={}\nexit_code={:?}\nstdout={}\nstderr={}",
+                        result.insight_id,
+                        result.command_display,
+                        result.exit_code,
+                        result.stdout,
+                        result.stderr
+                    );
+                    let entry = self.make_diagnostic(
+                        DiagnosticLevel::Error,
+                        "broomie_core::hidden_insights",
+                        msg.clone(),
+                        Some(diag_detail),
+                    );
+                    self.push_diagnostic(entry, true);
+                    self.status_message = msg.clone();
+                    self.push_toast(
+                        GuiToastLevel::Error,
+                        "Hidden Space Insights",
+                        msg,
+                        Some(result.command_display.clone()),
+                    );
+                }
+                self.last_hidden_insight_result = Some(result);
             }
             CoreEvent::LargeOldReady(entries) => {
                 self.status_message = format!("Found {} large/old files", entries.len());
@@ -1599,6 +1691,7 @@ impl GuiState {
                     }
                 );
                 self.touchid_status = Some(status);
+                self.sync_touchid_permission();
                 self.busy = false;
             }
             CoreEvent::TouchIdUpdated {
@@ -1617,6 +1710,7 @@ impl GuiState {
                 );
                 self.touchid_status = Some(status);
                 self.last_touchid_detail = Some(detail);
+                self.sync_touchid_permission();
                 self.busy = false;
             }
             CoreEvent::SlimCandidatesReady(candidates) => {
@@ -1649,18 +1743,31 @@ impl GuiState {
                 self.last_slim_outcomes = outcomes;
                 self.busy = false;
             }
-            CoreEvent::TrashUndoReady { sessions, items } => {
-                self.status_message = format!(
-                    "Recovery: {} audit session(s), {} trash item(s)",
-                    sessions.len(),
-                    items.len()
-                );
+            CoreEvent::TrashUndoReady {
+                sessions,
+                items,
+                permission_notices,
+            } => {
+                self.status_message = if permission_notices.is_empty() {
+                    format!(
+                        "Recovery: {} audit session(s), {} trash item(s)",
+                        sessions.len(),
+                        items.len()
+                    )
+                } else {
+                    format!(
+                        "Recovery: {} audit session(s), {} trash item(s) (Full Disk Access required for ~/.Trash)",
+                        sessions.len(),
+                        items.len()
+                    )
+                };
                 let live_ids: BTreeSet<String> = items.iter().map(|i| i.id.clone()).collect();
                 self.recovery
                     .selected_trash_ids
                     .retain(|id| live_ids.contains(id));
                 self.recovery.audit_undo_sessions = sessions;
                 self.recovery.trash_items = items;
+                self.recovery.trash_permission_notices = permission_notices;
                 self.recovery.loaded_once = true;
                 self.busy = false;
             }
@@ -2770,6 +2877,53 @@ impl GuiState {
         self.elevation_prompt = None;
     }
 
+    /// Rebuilds the zero-I/O permissions baseline when platform profile changes before live probe.
+    pub fn sync_permissions_baseline(&mut self) {
+        let prev_note = self.permissions_snapshot.last_action_note.take();
+        let prev_probed = self.permissions_snapshot.folders_probed;
+        let prev_checked = self.permissions_snapshot.checked_at_label.take();
+        if prev_checked.is_none() {
+            let mut next = SystemPermissionsSnapshot::baseline_for_profile(
+                &self.profile,
+                self.touchid_status.as_ref(),
+            );
+            next.last_action_note = prev_note;
+            next.folders_probed = prev_probed;
+            self.permissions_snapshot = next;
+        } else {
+            self.permissions_snapshot.last_action_note = prev_note;
+            self.permissions_snapshot.checked_at_label = prev_checked;
+            self.sync_touchid_permission();
+        }
+    }
+
+    /// Synchronizes the `TouchIdSudo` entry in [`Self::permissions_snapshot`] with [`Self::touchid_status`].
+    pub fn sync_touchid_permission(&mut self) {
+        let is_macos = matches!(self.profile.os, OsKind::MacOs { .. });
+        let Some(tid) = &self.touchid_status else {
+            return;
+        };
+        if let Some(entry) = self
+            .permissions_snapshot
+            .entries
+            .iter_mut()
+            .find(|e| e.id == PermissionId::TouchIdSudo)
+        {
+            if !is_macos {
+                entry.status = PermissionStatus::NotRequired;
+                entry.can_grant = false;
+            } else if tid.enabled {
+                entry.status = PermissionStatus::Granted;
+                entry.detail = format!("Active via {}", tid.sudo_local_path.display());
+                entry.can_grant = false;
+            } else {
+                entry.status = PermissionStatus::ActionRequired;
+                entry.detail = "Disabled — enable Touch ID for quick sudo confirmation".to_string();
+                entry.can_grant = true;
+            }
+        }
+    }
+
     /// Pushes a floating toast notification, deduplicating active toasts with the same
     /// `(level, message)` by bumping `repeat_count` and refreshing `created_at_ms`.
     pub fn push_toast(
@@ -3260,6 +3414,204 @@ pub fn format_runtime_mode_badge(mode: &BackendMode) -> String {
                 format!("Daemon • PID {pid} • {active_jobs} {job_word}")
             }
         }
+    }
+}
+
+/// Independent concurrent execution slots managed by `GuiTaskManager`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TaskSlot {
+    DashboardInit,
+    MonitorInit,
+    MonitorTick,
+    CleanerScan,
+    DevScan,
+    DevAiModels,
+    DevAgentStorage,
+    DevGitHygiene,
+    DevInfra,
+    DiskTree,
+    DiskInsightCleanup,
+    LargeFiles,
+    Dupes,
+    MediaDupes,
+    BrokenFiles,
+    ExternalScan,
+    RecoveryMeta,
+    RecoveryScan,
+    RecoveryImage,
+    RecoveryPreview,
+    RecoveryExport,
+    Agents,
+    Radar,
+    Apps,
+    Startup,
+    Persistence,
+    VirusTotal,
+    Optimize,
+    Hygiene,
+    Privacy,
+    Plan,
+    Update,
+    DaemonJobs,
+    Mutation,
+}
+
+impl TaskSlot {
+    /// Stable kebab-case key slug used by UI elements and tests.
+    pub const fn key_slug(self) -> &'static str {
+        match self {
+            Self::DashboardInit => "dashboard-init",
+            Self::MonitorInit => "monitor-init",
+            Self::MonitorTick => "monitor-tick",
+            Self::CleanerScan => "cleaner-scan",
+            Self::DevScan => "dev-scan",
+            Self::DevAiModels => "dev-ai-models",
+            Self::DevAgentStorage => "dev-agent-storage",
+            Self::DevGitHygiene => "dev-git-hygiene",
+            Self::DevInfra => "dev-infra",
+            Self::DiskTree => "disk-tree",
+            Self::DiskInsightCleanup => "disk-insight-cleanup",
+            Self::LargeFiles => "large-files",
+            Self::Dupes => "dupes",
+            Self::MediaDupes => "media-dupes",
+            Self::BrokenFiles => "broken-files",
+            Self::ExternalScan => "external-scan",
+            Self::RecoveryMeta => "recovery-meta",
+            Self::RecoveryScan => "recovery-scan",
+            Self::RecoveryImage => "recovery-image",
+            Self::RecoveryPreview => "recovery-preview",
+            Self::RecoveryExport => "recovery-export",
+            Self::Agents => "agents",
+            Self::Radar => "radar",
+            Self::Apps => "apps",
+            Self::Startup => "startup",
+            Self::Persistence => "persistence",
+            Self::VirusTotal => "virustotal",
+            Self::Optimize => "optimize",
+            Self::Hygiene => "hygiene",
+            Self::Privacy => "privacy",
+            Self::Plan => "plan",
+            Self::Update => "update",
+            Self::DaemonJobs => "daemon-jobs",
+            Self::Mutation => "mutation",
+        }
+    }
+
+    /// Concise human-readable label for this slot (EN/VI).
+    pub const fn default_label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::DashboardInit, Language::En) => "Dashboard Refresh",
+            (Self::DashboardInit, Language::Vi) => "Làm mới Trang chủ",
+            (Self::MonitorInit, Language::En) => "Monitor Telemetry Refresh",
+            (Self::MonitorInit, Language::Vi) => "Làm mới Giám sát",
+            (Self::MonitorTick, Language::En) => "Live Telemetry Poll",
+            (Self::MonitorTick, Language::Vi) => "Cập nhật Giám sát",
+            (Self::CleanerScan, Language::En) => "Cleaner & Privacy Scan",
+            (Self::CleanerScan, Language::Vi) => "Quét dọn dẹp & Quyền riêng tư",
+            (Self::DevScan, Language::En) => "Dev & AI Caches Scan",
+            (Self::DevScan, Language::Vi) => "Quét bộ nhớ Dev & AI",
+            (Self::DevAiModels, Language::En) => "AI Model Inventory Scan",
+            (Self::DevAiModels, Language::Vi) => "Quét kho mô hình AI",
+            (Self::DevAgentStorage, Language::En) => "Agent Storage Scan",
+            (Self::DevAgentStorage, Language::Vi) => "Quét dữ liệu Coding Agent",
+            (Self::DevGitHygiene, Language::En) => "Git Hygiene Scan",
+            (Self::DevGitHygiene, Language::Vi) => "Quét rác Git",
+            (Self::DevInfra, Language::En) => "Dev Infrastructure Scan",
+            (Self::DevInfra, Language::Vi) => "Quét hạ tầng Dev",
+            (Self::DiskTree, Language::En) => "Disk & Space Lens Scan",
+            (Self::DiskTree, Language::Vi) => "Quét ổ đĩa & Không gian",
+            (Self::DiskInsightCleanup, Language::En) => "Hidden Space Insight Cleanup",
+            (Self::DiskInsightCleanup, Language::Vi) => "Dọn dẹp mục dung lượng ẩn",
+            (Self::LargeFiles, Language::En) => "Large & Old Files Scan",
+            (Self::LargeFiles, Language::Vi) => "Quét tệp lớn & cũ",
+            (Self::Dupes, Language::En) => "Duplicate Files Scan",
+            (Self::Dupes, Language::Vi) => "Quét tệp trùng lặp",
+            (Self::MediaDupes, Language::En) => "Media Duplicates Scan",
+            (Self::MediaDupes, Language::Vi) => "Quét ảnh/video trùng lặp",
+            (Self::BrokenFiles, Language::En) => "Broken Files & Hygiene Scan",
+            (Self::BrokenFiles, Language::Vi) => "Quét tệp hỏng & rác",
+            (Self::ExternalScan, Language::En) => "External Volume Scan",
+            (Self::ExternalScan, Language::Vi) => "Quét ổ đĩa ngoài",
+            (Self::RecoveryMeta, Language::En) => "Recovery & Trash Audit",
+            (Self::RecoveryMeta, Language::Vi) => "Kiểm tra Khôi phục & Thùng rác",
+            (Self::RecoveryScan, Language::En) => "Deep Recovery Scan",
+            (Self::RecoveryScan, Language::Vi) => "Quét khôi phục chuyên sâu",
+            (Self::RecoveryImage, Language::En) => "Disk Imaging / Rescue",
+            (Self::RecoveryImage, Language::Vi) => "Sao lưu ảnh đĩa",
+            (Self::RecoveryPreview, Language::En) => "Recovery File Preview",
+            (Self::RecoveryPreview, Language::Vi) => "Xem trước tệp khôi phục",
+            (Self::RecoveryExport, Language::En) => "Recovery Export / Restore",
+            (Self::RecoveryExport, Language::Vi) => "Xuất / Khôi phục tệp",
+            (Self::Agents, Language::En) => "Coding Agents Scan",
+            (Self::Agents, Language::Vi) => "Quét Coding Agents",
+            (Self::Radar, Language::En) => "Junk Radar & Audit",
+            (Self::Radar, Language::Vi) => "Radar rác & Nhật ký",
+            (Self::Apps, Language::En) => "Apps & Remnants Scan",
+            (Self::Apps, Language::Vi) => "Quét ứng dụng & tàn dư",
+            (Self::Startup, Language::En) => "Startup & Permissions Check",
+            (Self::Startup, Language::Vi) => "Kiểm tra Khởi động & Quyền",
+            (Self::Persistence, Language::En) => "Persistence Audit",
+            (Self::Persistence, Language::Vi) => "Kiểm tra tiến trình nền",
+            (Self::VirusTotal, Language::En) => "VirusTotal Hash Lookup",
+            (Self::VirusTotal, Language::Vi) => "Tra cứu VirusTotal",
+            (Self::Optimize, Language::En) => "System Optimization Scan",
+            (Self::Optimize, Language::Vi) => "Quét tối ưu hệ thống",
+            (Self::Hygiene, Language::En) => "Auto-Hygiene Operation",
+            (Self::Hygiene, Language::Vi) => "Tác vụ tự động dọn dẹp",
+            (Self::Privacy, Language::En) => "Privacy & Trace Scan",
+            (Self::Privacy, Language::Vi) => "Quét dấu vết & Quyền riêng tư",
+            (Self::Plan, Language::En) => "Cleanup Plan Evaluation",
+            (Self::Plan, Language::Vi) => "Lập kế hoạch dọn dẹp",
+            (Self::Update, Language::En) => "Update Check / Apply",
+            (Self::Update, Language::Vi) => "Kiểm tra / Cập nhật",
+            (Self::DaemonJobs, Language::En) => "Logs & Daemon Query",
+            (Self::DaemonJobs, Language::Vi) => "Truy vấn Nhật ký & Daemon",
+            (Self::Mutation, Language::En) => "Cleanup / System Action",
+            (Self::Mutation, Language::Vi) => "Dọn dẹp / Thao tác hệ thống",
+        }
+    }
+}
+
+/// Snapshot of an active user-visible task running inside `GuiTaskManager`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunningTaskInfo {
+    pub slot: TaskSlot,
+    pub label: String,
+    pub detail: String,
+    pub total_steps: usize,
+    pub completed_steps: usize,
+    pub started_at_ms: u64,
+    pub progress_fraction: Option<f32>,
+}
+
+/// Formats an elapsed duration in seconds into a compact human-readable string.
+pub fn format_elapsed_secs(elapsed_secs: u64) -> String {
+    if elapsed_secs < 60 {
+        format!("{elapsed_secs}s")
+    } else if elapsed_secs < 3600 {
+        format!("{}m {}s", elapsed_secs / 60, elapsed_secs % 60)
+    } else {
+        format!("{}h {}m", elapsed_secs / 3600, (elapsed_secs % 3600) / 60)
+    }
+}
+
+impl GuiState {
+    /// Returns active user/section tasks currently running (excluding silent `MonitorTick` polls).
+    pub fn visible_running_tasks(&self) -> Vec<&RunningTaskInfo> {
+        self.running_tasks
+            .iter()
+            .filter(|t| t.slot != TaskSlot::MonitorTick)
+            .collect()
+    }
+
+    /// Total number of running operations surfaced in the Jobs drawer, header button, and sidebar pill.
+    pub fn active_jobs_and_tasks_count(&self) -> usize {
+        let running_daemon_jobs = self
+            .background_jobs
+            .iter()
+            .filter(|j| j.state == BackgroundJobState::Running)
+            .count();
+        running_daemon_jobs + self.visible_running_tasks().len()
     }
 }
 

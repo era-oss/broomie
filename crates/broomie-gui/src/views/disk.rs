@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 
 use broomie_core::analyzer::{DedupeAction, DiskColorMode};
+use broomie_core::{HiddenSpaceInsightGuidance, Language, classify_hidden_space_insight};
 use broomie_i18n::tr;
 use rune::{Align, Cx, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
@@ -16,8 +17,8 @@ use rune_kit::{
 
 use crate::components::charts::interactive_treemap;
 use crate::components::inspector::{
-    deletion_mode_bar, empty_state, hub_tabs_bar, kv_row, neutral_badge, risk_badge, section_card,
-    status_pill,
+    copyable_command_box, deletion_mode_bar, empty_state, hub_tabs_bar, kv_row, neutral_badge,
+    risk_badge, section_card, status_pill,
 };
 use crate::state::{
     AgeThresholdFilter, DiskSubView, DupesMode, FolderPickTarget, GUI_LARGE_FILE_THRESHOLDS_MB,
@@ -421,56 +422,8 @@ fn render_space_lens<S: GuiHost>(
         ));
     }
 
-    if !state.hidden_space_insights.is_empty() {
-        let mut insights_col = col().key("disk-hidden-insights").w_full().gap(6.0);
-        for (idx, ins) in state.hidden_space_insights.iter().enumerate() {
-            let p_str = ins.path.display().to_string();
-            insights_col = insights_col.child(
-                row()
-                    .key(format!("disk-hidden-insight-{idx}"))
-                    .role("group")
-                    .label(format!(
-                        "{} — {} — {} — {}",
-                        ins.label,
-                        format_bytes(ins.size_bytes),
-                        p_str,
-                        ins.hint
-                    ))
-                    .w_full()
-                    .padding(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(k.radius.sm)
-                    .fill(k.c.layer_02)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .gap(2.0)
-                            .child(text(&ins.label).font(k.ty.ui_medium).color(k.c.text_base))
-                            .child(
-                                text(format!("{p_str} • {}", ins.hint))
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted)
-                                    .wrap(),
-                            ),
-                    )
-                    .child(
-                        text(format_bytes(ins.size_bytes))
-                            .font(k.ty.mono)
-                            .color(k.c.text_accent),
-                    ),
-            );
-        }
-        out = out.child(section_card(
-            theme,
-            "disk-insights-card",
-            "Hidden Space Insights",
-            None,
-            Some(k.c.info.fg),
-            None,
-            vec![],
-            insights_col,
-        ));
+    if !state.hidden_space_insights.is_empty() || state.last_hidden_insight_result.is_some() {
+        out = out.child(render_hidden_space_insights_card(state, theme, dispatch));
     }
 
     out = out
@@ -481,6 +434,287 @@ fn render_space_lens<S: GuiHost>(
         .child(render_cloud_storage_card(state, theme, dispatch));
 
     out
+}
+
+fn truncate_insight_output(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    format!("{prefix}...")
+}
+
+fn render_hidden_space_insights_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let any_running = state.hidden_insight_running.is_some();
+
+    let mut header_actions = Vec::new();
+    if any_running {
+        header_actions.push(
+            status_pill(
+                theme,
+                tr(lang, "disk.hidden_insight_running_pill"),
+                k.c.info.fg,
+                k.c.info.bg,
+                k.c.info.border,
+            )
+            .key("disk-hidden-insight-running-pill"),
+        );
+    }
+
+    let mut insights_col = col()
+        .key("disk-hidden-insights")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0);
+
+    if let Some(res) = &state.last_hidden_insight_result {
+        let role = if res.succeeded {
+            k.c.success
+        } else {
+            k.c.danger
+        };
+        let status_label = if res.succeeded {
+            tr(lang, "disk.hidden_insight_result_ok")
+        } else {
+            tr(lang, "disk.hidden_insight_result_fail")
+        };
+        let mut status_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(status_pill(
+                theme,
+                status_label,
+                role.fg,
+                role.bg,
+                role.border,
+            ));
+        if let Some(code) = res.exit_code {
+            status_row = status_row.child(neutral_badge(theme, format!("Exit {code}")));
+        }
+        if res.reclaimed_bytes > 0 {
+            status_row = status_row.child(neutral_badge(
+                theme,
+                format!("{} freed", format_bytes(res.reclaimed_bytes)),
+            ));
+        }
+        status_row = status_row.child(spacer()).child(
+            Button::new(tr(lang, "gui.modal.btn_close"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::DismissHiddenSpaceInsightResult);
+                })
+                .build(k)
+                .key("disk-hidden-insight-result-dismiss"),
+        );
+
+        let mut res_box = col()
+            .key("disk-hidden-insight-result")
+            .role("status")
+            .label(format!(
+                "{status_label}: {}",
+                res.error.as_deref().unwrap_or(&res.command_display)
+            ))
+            .w_full()
+            .min_w(0.0)
+            .padding(10.0)
+            .gap(6.0)
+            .radius(k.radius.sm)
+            .fill(role.bg)
+            .border(1.0, role.border)
+            .child(status_row)
+            .child(
+                text(&res.command_display)
+                    .font(k.ty.mono)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full(),
+            );
+        if let Some(err) = &res.error
+            && !err.is_empty()
+        {
+            res_box = res_box.child(
+                text(truncate_insight_output(err, 450))
+                    .font(k.ty.small_medium)
+                    .color(role.fg)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        if !res.stdout.is_empty() {
+            res_box = res_box.child(
+                text(format!(
+                    "stdout: {}",
+                    truncate_insight_output(&res.stdout, 450)
+                ))
+                .font(k.ty.mono)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+            );
+        }
+        if !res.stderr.is_empty() && res.error.as_deref() != Some(res.stderr.as_str()) {
+            res_box = res_box.child(
+                text(format!(
+                    "stderr: {}",
+                    truncate_insight_output(&res.stderr, 450)
+                ))
+                .font(k.ty.mono)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+            );
+        }
+        insights_col = insights_col.child(res_box);
+    }
+
+    for (idx, ins) in state.hidden_space_insights.iter().enumerate() {
+        let p_str = ins.path.display().to_string();
+        let guidance = classify_hidden_space_insight(ins);
+        let is_this_running = state.hidden_insight_running.as_deref() == Some(ins.id.as_str());
+
+        let action_el = match &guidance {
+            HiddenSpaceInsightGuidance::Actionable(plan) => {
+                let btn_label = if is_this_running {
+                    tr(lang, "disk.hidden_insight_running_btn")
+                } else if plan.uses_trash {
+                    tr(lang, "disk.hidden_insight_trash_btn")
+                } else {
+                    tr(lang, "disk.hidden_insight_run_btn")
+                };
+                Button::new(btn_label)
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(any_running)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RequestCleanHiddenSpaceInsight(idx));
+                    })
+                    .build(k)
+                    .key(format!("disk-hidden-insight-run-{idx}"))
+            }
+            HiddenSpaceInsightGuidance::ReviewInLargeOld { .. } => {
+                Button::new(tr(lang, "disk.hidden_insight_review_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ReviewHiddenSpaceInsight(idx));
+                    })
+                    .build(k)
+                    .key(format!("disk-hidden-insight-review-{idx}"))
+            }
+            HiddenSpaceInsightGuidance::ManualOnly { .. } => {
+                neutral_badge(theme, tr(lang, "disk.hidden_insight_manual_badge"))
+                    .key(format!("disk-hidden-insight-manual-{idx}"))
+            }
+        };
+
+        let top_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(10.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text(&ins.label)
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .wrap(),
+                    )
+                    .child(
+                        text(format!("{p_str} • {}", ins.hint))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full(),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        text(format_bytes(ins.size_bytes))
+                            .font(k.ty.mono)
+                            .color(k.c.text_accent),
+                    )
+                    .child(action_el),
+            );
+
+        let mut item_col = col()
+            .key(format!("disk-hidden-insight-{idx}"))
+            .role("group")
+            .label(format!(
+                "{} — {} — {} — {}",
+                ins.label,
+                format_bytes(ins.size_bytes),
+                p_str,
+                ins.hint
+            ))
+            .w_full()
+            .min_w(0.0)
+            .padding(10.0)
+            .gap(8.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_muted)
+            .child(top_row);
+
+        match &guidance {
+            HiddenSpaceInsightGuidance::Actionable(plan) => {
+                item_col = item_col.child(copyable_command_box(
+                    theme,
+                    &format!("disk-hidden-insight-cmd-{idx}"),
+                    &plan.command_display,
+                    tr(lang, "disk.hidden_insight_cmd_copied"),
+                    dispatch,
+                ));
+            }
+            HiddenSpaceInsightGuidance::ManualOnly { note_en, note_vi } => {
+                let note = match lang {
+                    Language::En => *note_en,
+                    Language::Vi => *note_vi,
+                };
+                item_col = item_col.child(
+                    text(note)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                );
+            }
+            HiddenSpaceInsightGuidance::ReviewInLargeOld { .. } => {}
+        }
+
+        insights_col = insights_col.child(item_col);
+    }
+
+    section_card(
+        theme,
+        "disk-insights-card",
+        tr(lang, "disk.hidden_insights_title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        header_actions,
+        insights_col,
+    )
 }
 
 fn render_package_lens_card<S: GuiHost>(

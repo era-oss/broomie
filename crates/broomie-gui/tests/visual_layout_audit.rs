@@ -122,3 +122,512 @@ async fn settings_all_5_tabs_and_key_subtabs_have_zero_overflows() {
         assert_clean_layout("disk-large-old", st, (1280.0, 820.0), true);
     }
 }
+
+fn element_width(rt: &Runtime<broomie_gui::GuiState>, key: &str) -> f32 {
+    rt.elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("expected element with key '{key}'"))
+        .rect[2]
+}
+
+#[tokio::test]
+async fn settings_fills_available_width_across_viewports_and_hidpi_scale() {
+    let base = build_rich_mock_state().await;
+
+    let cases = [
+        ("narrow-960", (960.0_f32, 620.0_f32), 1.0_f32),
+        ("desktop-1280", (1280.0, 820.0), 1.0),
+        ("macos-mbp16-2x", (1728.0, 1117.0), 2.0),
+        ("wide-1920-2x", (1920.0, 1080.0), 2.0),
+    ];
+
+    for (case_name, viewport, scale) in cases {
+        for tab in SettingsTab::ALL {
+            let mut st = base.clone();
+            apply_scene_preset(&mut st, "settings");
+            st.settings_tab = tab;
+
+            let mut rt = Runtime::new(
+                st,
+                view_gui,
+                viewport,
+                Env {
+                    system_dark: true,
+                    scale,
+                },
+            );
+            rt.frame(0.0);
+            rt.frame(0.05);
+
+            let report = audit_runtime_layout(&rt, viewport);
+            assert!(
+                report.overflow_elements.is_empty(),
+                "[{case_name}-{tab:?}] horizontal overflow detected: {:#?}",
+                report.overflow_elements
+            );
+
+            let scroll_w = element_width(&rt, "main-scroll");
+            let settings_w = element_width(&rt, "view-settings");
+            let tabs_w = element_width(&rt, "settings-tabs");
+            // `main-scroll` applies `.px(20.0)` (40pt total horizontal padding).
+            let expected_w = (scroll_w - 40.0).max(0.0);
+
+            assert!(
+                (settings_w - expected_w).abs() <= 2.0,
+                "[{case_name}-{tab:?}] view-settings should fill available content width ({expected_w:.1}pt), got {settings_w:.1}pt (main-scroll={scroll_w:.1}pt)"
+            );
+            assert!(
+                (tabs_w - expected_w).abs() <= 2.0,
+                "[{case_name}-{tab:?}] settings-tabs should fill available content width ({expected_w:.1}pt), got {tabs_w:.1}pt"
+            );
+
+            let section_keys: &[&str] = match tab {
+                SettingsTab::Appearance => &["settings-appearance", "settings-appearance-prefs"],
+                SettingsTab::CleaningVault => &[
+                    "settings-scanning",
+                    "settings-protection-card",
+                    "settings-vault-config",
+                ],
+                SettingsTab::SmartCareRules => &[
+                    "settings-smart-care-policy",
+                    "settings-agents-radar",
+                    "settings-virustotal",
+                    "settings-rules-linter-card",
+                ],
+                SettingsTab::DaemonStartup => &[
+                    "settings-autostart-box",
+                    "settings-daemon-tray",
+                    "settings-daemon-control",
+                ],
+                SettingsTab::Permissions => &[
+                    "settings-permissions-overview",
+                    "settings-permissions-required",
+                    "settings-permissions-optional",
+                ],
+                SettingsTab::UpdatesAbout => {
+                    &["update-hero-card", "settings-env-card", "settings-about"]
+                }
+            };
+            for key in section_keys {
+                let card_w = element_width(&rt, key);
+                assert!(
+                    (card_w - expected_w).abs() <= 2.0,
+                    "[{case_name}-{tab:?}] {key} should fill available content width ({expected_w:.1}pt), got {card_w:.1}pt"
+                );
+            }
+        }
+    }
+
+    // Verify Settings matches full-width sections like Cleaner on a wide macOS display.
+    let wide_viewport = (1728.0_f32, 1117.0_f32);
+    let mut cleaner_st = base.clone();
+    apply_scene_preset(&mut cleaner_st, "cleaner");
+    let mut cleaner_rt = Runtime::new(
+        cleaner_st,
+        view_gui,
+        wide_viewport,
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    cleaner_rt.frame(0.0);
+    cleaner_rt.frame(0.05);
+    let cleaner_w = element_width(&cleaner_rt, "view-cleaner");
+
+    let mut settings_st = base.clone();
+    apply_scene_preset(&mut settings_st, "settings");
+    let mut settings_rt = Runtime::new(
+        settings_st,
+        view_gui,
+        wide_viewport,
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    settings_rt.frame(0.0);
+    settings_rt.frame(0.05);
+    let settings_w = element_width(&settings_rt, "view-settings");
+    assert!(
+        settings_w > 1200.0 && (settings_w - cleaner_w).abs() <= 2.0,
+        "wide macOS view-settings ({settings_w:.1}pt) should match view-cleaner ({cleaner_w:.1}pt) instead of capping at half-width"
+    );
+
+    // Verify dirty/Vietnamese state and collapsed sidebar expand cleanly with zero overflow.
+    for (name, viewport) in [
+        ("narrow-vi-dirty", (960.0_f32, 620.0_f32)),
+        ("wide-vi-collapsed", (1728.0_f32, 1117.0_f32)),
+    ] {
+        let mut st = base.clone();
+        apply_scene_preset(&mut st, "settings");
+        st.settings_dirty = true;
+        st.settings_draft.lang = broomie_core::Language::Vi;
+        st.widgets.sidebar_pane.set_open(false);
+        let mut rt = Runtime::new(
+            st,
+            view_gui,
+            viewport,
+            Env {
+                system_dark: false,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.frame(0.05);
+        rt.settle_all();
+        rt.frame(0.0);
+        let report = audit_runtime_layout(&rt, viewport);
+        assert!(
+            report.overflow_elements.is_empty(),
+            "[{name}] horizontal overflow detected: {:#?}",
+            report.overflow_elements
+        );
+        let scroll_w = element_width(&rt, "main-scroll");
+        let settings_w = element_width(&rt, "view-settings");
+        let expected_w = (scroll_w - 40.0).max(0.0);
+        assert!(
+            (settings_w - expected_w).abs() <= 2.0,
+            "[{name}] expected {expected_w:.1}pt, got {settings_w:.1}pt"
+        );
+    }
+
+    // Verify Settings -> Permissions tab renders cleanly in EN & VI on macOS profile across narrow and wide viewports.
+    for (name, viewport, lang, dark) in [
+        (
+            "perm-narrow-en",
+            (960.0_f32, 620.0_f32),
+            broomie_core::Language::En,
+            true,
+        ),
+        (
+            "perm-narrow-vi",
+            (960.0_f32, 620.0_f32),
+            broomie_core::Language::Vi,
+            false,
+        ),
+        (
+            "perm-wide-vi",
+            (1728.0_f32, 1117.0_f32),
+            broomie_core::Language::Vi,
+            true,
+        ),
+    ] {
+        let mut st = base.clone();
+        apply_scene_preset(&mut st, "settings");
+        st.profile.os = broomie_core::platform::OsKind::MacOs {
+            version: "27.2".to_string(),
+        };
+        st.sync_permissions_baseline();
+        st.settings_tab = SettingsTab::Permissions;
+        st.config.lang = lang;
+        st.settings_draft.lang = lang;
+        st.permissions_snapshot.last_action_note = Some(
+            "Prompted folder access and opened System Settings -> Full Disk Access.".to_string(),
+        );
+        let mut rt = Runtime::new(
+            st,
+            view_gui,
+            viewport,
+            Env {
+                system_dark: dark,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.frame(0.05);
+        let report = audit_runtime_layout(&rt, viewport);
+        assert!(
+            report.overflow_elements.is_empty(),
+            "[{name}] horizontal overflow detected: {:#?}",
+            report.overflow_elements
+        );
+        assert!(
+            rt.find("settings-permissions-grant-all-btn").is_some(),
+            "[{name}] missing Grant All button"
+        );
+        for id in broomie_gui::PermissionId::ALL {
+            let key = format!("settings-perm-grant-{}", id.key_slug());
+            assert!(rt.find(&key).is_some(), "[{name}] missing {key}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn error_logs_full_width_and_detail_modal_have_zero_overflows() {
+    let base = build_rich_mock_state().await;
+
+    for (case_name, viewport, dark, scale) in [
+        ("logs-narrow-960", (960.0_f32, 620.0_f32), true, 1.0_f32),
+        ("logs-desktop-1280", (1280.0, 820.0), true, 1.0),
+        ("logs-wide-1728-light", (1728.0, 1117.0), false, 2.0),
+    ] {
+        // 1. Full-width list without right-hand inspector pane
+        let mut st = base.clone();
+        apply_scene_preset(&mut st, "logs");
+        st.log_detail_modal_open = false;
+        let mut rt = Runtime::new(
+            st,
+            view_gui,
+            viewport,
+            Env {
+                system_dark: dark,
+                scale,
+            },
+        );
+        rt.frame(0.0);
+        rt.frame(0.05);
+
+        let report = audit_runtime_layout(&rt, viewport);
+        assert!(
+            report.overflow_elements.is_empty(),
+            "[{case_name}-list] horizontal overflow detected: {:#?}",
+            report.overflow_elements
+        );
+        assert!(
+            rt.find("right-inspector-pane").is_none(),
+            "[{case_name}-list] logs should not open cramped side inspector"
+        );
+        let scroll_w = element_width(&rt, "main-scroll");
+        let logs_w = element_width(&rt, "view-logs");
+        let expected_w = (scroll_w - 40.0).max(0.0);
+        assert!(
+            (logs_w - expected_w).abs() <= 2.0,
+            "[{case_name}-list] view-logs ({logs_w:.1}pt) should fill main-scroll ({expected_w:.1}pt)"
+        );
+
+        // 2. Open spacious Detail Modal with long detail payload
+        let mut modal_st = base.clone();
+        apply_scene_preset(&mut modal_st, "logs");
+        if let Some(first) = modal_st.diagnostic_logs.first_mut() {
+            first.detail = Some(
+                "module=broomie_core::safety\nfeature=Cleaner -> CleanItems\npath=/Users/oo00spy00oo/Library/Caches/com.brave.Browser/org.sparkle-project.Sparkle/PersistentDownloads/BJfVLdLVK/Brave Browser 200.62/\nbackend=Daemon".to_string(),
+            );
+        }
+        modal_st.open_log_detail_modal();
+        let mut modal_rt = Runtime::new(
+            modal_st,
+            view_gui,
+            viewport,
+            Env {
+                system_dark: dark,
+                scale,
+            },
+        );
+        modal_rt.frame(0.0);
+        modal_rt.frame(0.05);
+        modal_rt.settle_all();
+        modal_rt.frame(0.0);
+
+        let modal_report = audit_runtime_layout(&modal_rt, viewport);
+        assert!(
+            modal_report.overflow_elements.is_empty(),
+            "[{case_name}-modal] horizontal overflow detected: {:#?}",
+            modal_report.overflow_elements
+        );
+        let modal_w = element_width(&modal_rt, "log-detail-dialog");
+        assert!(
+            modal_w >= 700.0,
+            "[{case_name}-modal] expected spacious modal width >= 700pt, got {modal_w:.1}pt"
+        );
+        assert!(modal_rt.find("log-detail-panel").is_some());
+        assert!(modal_rt.find("log-bug-report-preview").is_some());
+        assert!(modal_rt.find("log-copy-bug-report-btn").is_some());
+        assert!(modal_rt.find("log-detail-close-btn").is_some());
+    }
+}
+
+#[tokio::test]
+async fn settings_permissions_tab_grant_all_individual_grant_and_refresh() {
+    let mut state = build_rich_mock_state().await;
+    apply_scene_preset(&mut state, "settings");
+    state.profile.os = broomie_core::platform::OsKind::MacOs {
+        version: "27.2".to_string(),
+    };
+    state.profile.privilege = broomie_core::platform::PrivilegeLevel::User;
+    state.profile.elevation_tools = vec![
+        broomie_core::platform::ElevationTool::Osascript,
+        broomie_core::platform::ElevationTool::Sudo,
+    ];
+    state.sync_permissions_baseline();
+
+    let mut rt = Runtime::new(
+        state,
+        view_gui,
+        (1280.0, 820.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    rt.frame(0.05);
+
+    // Switch to Settings -> Permissions tab (`settings-tabs-tab-4`).
+    let (tx, ty) = rt
+        .find("settings-tabs-tab-4")
+        .expect("Permissions tab button");
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(rt.state.settings_tab, SettingsTab::Permissions);
+    assert!(!rt.state.permissions_snapshot.folders_probed);
+
+    // Individual Grant on User Folders updates status & folders_probed.
+    let (fx, fy) = rt
+        .find("settings-perm-grant-user-folders")
+        .expect("User Folders Grant button");
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.0);
+    assert!(rt.state.permissions_snapshot.folders_probed);
+    assert_eq!(
+        rt.state
+            .permissions_snapshot
+            .entry(broomie_gui::PermissionId::UserFolders)
+            .map(|e| e.status),
+        Some(broomie_gui::PermissionStatus::Granted)
+    );
+
+    // Grant All updates status note cleanly.
+    let (gx, gy) = rt
+        .find("settings-permissions-grant-all-btn")
+        .expect("Grant All button");
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .permissions_snapshot
+            .last_action_note
+            .as_deref()
+            .is_some_and(|n| !n.is_empty())
+    );
+    assert!(rt.find("settings-permissions-action-note").is_some());
+
+    // Individual Grant on Touch ID opens Broomie's Touch ID elevation prompt.
+    let (tidx, tidy) = rt
+        .find("settings-perm-grant-touchid-sudo")
+        .expect("Touch ID Grant button");
+    rt.pointer_down(tidx, tidy);
+    rt.pointer_up(tidx, tidy);
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.elevation_prompt.as_ref().map(|p| &p.target),
+        Some(broomie_gui::state::ElevationTarget::TouchId {
+            enabled: true,
+            dry_run: false
+        })
+    ));
+    let (ecx, ecy) = rt.find("elevation-cancel").expect("elevation-cancel");
+    rt.pointer_down(ecx, ecy);
+    rt.pointer_up(ecx, ecy);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.state.elevation_prompt.is_none());
+
+    // Refresh updates readiness note cleanly.
+    let (rx, ry) = rt
+        .find("settings-permissions-refresh-btn")
+        .expect("Refresh Permissions button");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .permissions_snapshot
+            .last_action_note
+            .as_deref()
+            .is_some_and(|n| n.contains("Refreshed"))
+    );
+}
+
+#[tokio::test]
+async fn recovery_trash_permission_notice_renders_actionable_banner_without_overflow() {
+    use std::path::PathBuf;
+
+    use broomie_core::recovery::{AuditUndoSession, MACOS_TRASH_FDA_HINT, TrashPermissionNotice};
+
+    let base = build_rich_mock_state().await;
+
+    for (name, viewport, lang, dark) in [
+        (
+            "trash-fda-narrow-en",
+            (960.0_f32, 620.0_f32),
+            broomie_core::Language::En,
+            true,
+        ),
+        (
+            "trash-fda-desktop-vi",
+            (1280.0_f32, 820.0_f32),
+            broomie_core::Language::Vi,
+            false,
+        ),
+    ] {
+        let mut st = base.clone();
+        apply_scene_preset(&mut st, "recovery");
+        st.recovery.sub_tab = RecoverySubTab::TrashUndo;
+        st.profile.os = broomie_core::platform::OsKind::MacOs {
+            version: "27.2".to_string(),
+        };
+        st.config.lang = lang;
+        st.recovery.trash_items.clear();
+        st.recovery.audit_undo_sessions = vec![AuditUndoSession {
+            session_id: "sess-1".to_string(),
+            cleaner_ids: vec!["system.downloads".to_string()],
+            timestamp: chrono::Utc::now(),
+            matched_items: Vec::new(),
+            unmatched_paths: vec!["/Users/alice/Downloads/pkg.dmg".to_string()],
+            total_bytes: 0,
+        }];
+        st.recovery.trash_permission_notices = vec![TrashPermissionNotice {
+            path: PathBuf::from("/Users/alice/.Trash"),
+            hint: MACOS_TRASH_FDA_HINT.to_string(),
+        }];
+
+        let mut rt = Runtime::new(
+            st,
+            view_gui,
+            viewport,
+            Env {
+                system_dark: dark,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.frame(0.05);
+
+        let report = audit_runtime_layout(&rt, viewport);
+        assert!(
+            report.overflow_elements.is_empty(),
+            "[{name}] horizontal overflow detected: {:#?}",
+            report.overflow_elements
+        );
+        assert!(
+            rt.find("recovery-trash-permission-banner").is_some(),
+            "[{name}] missing permission banner"
+        );
+        assert!(
+            rt.find("recovery-trash-grant-fda-btn").is_some(),
+            "[{name}] missing Open Full Disk Access Settings button"
+        );
+        assert!(
+            rt.find("recovery-trash-permission-refresh-btn").is_some(),
+            "[{name}] missing Refresh button in permission banner"
+        );
+        assert!(
+            rt.find("recovery-undo-session-0").is_some(),
+            "[{name}] audit undo session should still render"
+        );
+        assert!(
+            rt.find("recovery-trash-empty").is_some(),
+            "[{name}] missing empty state"
+        );
+    }
+}

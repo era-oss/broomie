@@ -170,11 +170,7 @@ pub fn render_sidebar<S: GuiHost>(
         logs_row = logs_row.badge(state.unread_error_count.to_string());
     }
 
-    let active_jobs = state
-        .background_jobs
-        .iter()
-        .filter(|j| j.state == broomie_core::BackgroundJobState::Running)
-        .count();
+    let active_jobs = state.active_jobs_and_tasks_count();
     let mode_base = format_runtime_mode_badge(&state.runtime_info.mode);
     let mode_label = if active_jobs > 0 {
         format!("{mode_base} · {active_jobs} running")

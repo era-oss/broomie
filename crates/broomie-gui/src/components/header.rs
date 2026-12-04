@@ -38,11 +38,7 @@ pub fn build_toolbar<S: GuiHost>(
             .truncate(),
     );
 
-    let active_jobs = state
-        .background_jobs
-        .iter()
-        .filter(|j| j.state == broomie_core::BackgroundJobState::Running)
-        .count();
+    let active_jobs = state.active_jobs_and_tasks_count();
     let jobs_label = if active_jobs > 0 {
         format!("{} ({active_jobs})", tr(lang, "nav.open_jobs_drawer"))
     } else {

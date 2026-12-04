@@ -4,16 +4,18 @@
 use broomie_core::{BackgroundJobState, DeletionMode, Language};
 use broomie_i18n::tr;
 use rune::{
-    El, FieldMenuRequest, PopupEntry, PopupMenuRequest, ScrollSpec, Tx, col, row, spacer, text,
+    El, FieldMenuRequest, PopupEntry, PopupMenuRequest, ScrollSpec, Tx, col, el, row, spacer, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Menu, MenuItem, TextInput, glyphs,
+    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Menu, MenuItem, Progress, TextInput,
+    glyphs,
 };
 
 use crate::components::inspector::{copyable_command_box, kv_row, neutral_badge, status_pill};
 use crate::state::{
-    CommandPaletteAction, CommandPaletteEntry, GuiAction, GuiSection, GuiState, format_bytes,
-    format_deletion_mode, format_runtime_mode_badge,
+    CommandPaletteAction, CommandPaletteEntry, GuiAction, GuiConfirmAction, GuiSection, GuiState,
+    format_bytes, format_deletion_mode, format_elapsed_secs, format_runtime_mode_badge,
+    now_epoch_ms,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -136,6 +138,89 @@ fn mount_confirm_modal<S: GuiHost>(
             .wrap()
             .w_full(),
     );
+
+    if let GuiConfirmAction::RunHiddenSpaceInsightCleanup {
+        label,
+        path,
+        action,
+        command_display,
+        impact_summary,
+        ..
+    } = &modal.action
+    {
+        let note_bg = if action.uses_trash() {
+            k.c.info.bg
+        } else {
+            k.c.warning.bg
+        };
+        let note_border = if action.uses_trash() {
+            k.c.info.border
+        } else {
+            k.c.warning.border
+        };
+        let note_fg = if action.uses_trash() {
+            k.c.info.fg
+        } else {
+            k.c.warning.fg
+        };
+        let note_text = if action.uses_trash() {
+            tr(lang, "disk.trash_safety_note")
+        } else {
+            tr(lang, "disk.hidden_insight_cli_note")
+        };
+        body = body.child(
+            col()
+                .key("confirm-insight-details")
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(8.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .child(kv_row(
+                    theme,
+                    tr(lang, "disk.hidden_insight_label"),
+                    label,
+                    false,
+                ))
+                .child(kv_row(
+                    theme,
+                    tr(lang, "radar.col_path"),
+                    path.display().to_string(),
+                    true,
+                ))
+                .child(kv_row(
+                    theme,
+                    tr(lang, "disk.hidden_insight_scope"),
+                    impact_summary,
+                    false,
+                ))
+                .child(copyable_command_box(
+                    theme,
+                    "confirm-insight-command-box",
+                    command_display,
+                    tr(lang, "disk.hidden_insight_cmd_copied"),
+                    dispatch,
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .padding(8.0)
+                        .radius(k.radius.xs)
+                        .fill(note_bg)
+                        .border(1.0, note_border)
+                        .child(
+                            text(note_text)
+                                .font(k.ty.small_medium)
+                                .color(note_fg)
+                                .wrap()
+                                .w_full(),
+                        ),
+                ),
+        );
+    }
 
     if modal.item_count > 0 || modal.total_bytes > 0 || modal.mode.is_some() {
         let mut summary_box = col()
@@ -769,7 +854,13 @@ fn mount_jobs_drawer<S: GuiHost>(
                 .child(kv_row(
                     theme,
                     tr(lang, "jobs.uptime"),
-                    format!("{}s", ds.uptime_secs),
+                    format_elapsed_secs(ds.uptime_secs),
+                    true,
+                ))
+                .child(kv_row(
+                    theme,
+                    tr(lang, "jobs.active_commands"),
+                    ds.active_commands.to_string(),
                     true,
                 ))
                 .child(kv_row(
@@ -789,71 +880,218 @@ fn mount_jobs_drawer<S: GuiHost>(
         );
     }
 
-    if state.background_jobs.is_empty() {
-        body = body.child(
+    let visible_tasks = state.visible_running_tasks();
+    let now_ms = now_epoch_ms();
+    let mut jobs_list = col().w_full().min_w(0.0).gap(8.0);
+
+    if visible_tasks.is_empty() && state.background_jobs.is_empty() {
+        jobs_list = jobs_list.child(
             text(tr(lang, "jobs.empty"))
+                .key("jobs-drawer-empty")
                 .font(k.ty.body)
                 .color(k.c.text_muted),
         );
     } else {
-        for job in &state.background_jobs {
-            let jid_attach = job.job_id.clone();
-            let jid_cancel = job.job_id.clone();
-            let state_key = match job.state {
-                BackgroundJobState::Running => "jobs.status_running",
-                BackgroundJobState::Completed => "jobs.status_completed",
-                BackgroundJobState::Failed => "jobs.status_failed",
-                BackgroundJobState::Cancelled => "jobs.status_cancelled",
-            };
-            let mut job_row = row()
-                .key(format!("job-row-{}", job.job_id))
-                .w_full()
-                .padding(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .fill(k.c.layer_02)
-                .border(1.0, k.c.border_muted)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(2.0)
-                        .child(text(&job.label).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(
-                            text(format!(
-                                "{} • {} {}",
-                                tr(lang, state_key),
-                                job.event_count,
-                                tr(lang, "jobs.events_suffix")
-                            ))
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
-                        ),
-                );
-            if job.state == BackgroundJobState::Running {
-                job_row = job_row
+        if !visible_tasks.is_empty() {
+            jobs_list = jobs_list.child(
+                row()
+                    .key("jobs-active-tasks-header")
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
                     .child(
-                        Button::new(tr(lang, "jobs.attach"))
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::AttachBackgroundJob(jid_attach.clone()));
-                            })
-                            .build(k),
+                        text(tr(lang, "jobs.active_tasks_title"))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_muted),
+                    )
+                    .child(neutral_badge(theme, visible_tasks.len().to_string())),
+            );
+            for task in visible_tasks {
+                let slot = task.slot;
+                let slug = slot.key_slug();
+                let title = if task.total_steps > 1 {
+                    slot.default_label(lang)
+                } else {
+                    task.label.as_str()
+                };
+                let elapsed = format_elapsed_secs(now_ms.saturating_sub(task.started_at_ms) / 1000);
+                let step_part = if task.total_steps > 1 {
+                    format!(
+                        "{} {}/{} • ",
+                        tr(lang, "jobs.step_fmt"),
+                        (task.completed_steps + 1).min(task.total_steps),
+                        task.total_steps
+                    )
+                } else {
+                    String::new()
+                };
+                let meta = format!(
+                    "{} • {elapsed} • {step_part}{}",
+                    tr(lang, "jobs.status_running"),
+                    task.detail
+                );
+                let mut left = col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .center_y()
+                            .flex_wrap()
+                            .child(
+                                text(title)
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base)
+                                    .truncate(),
+                            )
+                            .child(status_pill(
+                                theme,
+                                tr(lang, "jobs.status_running"),
+                                k.c.success.fg,
+                                k.c.success.bg,
+                                k.c.success.border,
+                            )),
                     )
                     .child(
-                        Button::new(tr(lang, "jobs.cancel"))
+                        text(meta)
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full(),
+                    );
+                if let Some(frac) = task.progress_fraction {
+                    left = left.child(
+                        Progress::new(Some(frac.clamp(0.0, 1.0)))
+                            .show_value()
+                            .build(k),
+                    );
+                }
+                let task_row = row()
+                    .key(format!("running-task-{slug}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_muted)
+                    .child(left)
+                    .child(
+                        Button::new(tr(lang, "jobs.cancel_task"))
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Mini)
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::CancelBackgroundJob(jid_cancel.clone()));
+                                dispatch(s, tx, GuiAction::CancelRunningTask(slot));
                             })
-                            .build(k),
+                            .build(k)
+                            .key(format!("running-task-cancel-{slug}")),
                     );
+                jobs_list = jobs_list.child(task_row);
             }
-            body = body.child(job_row);
+        }
+
+        if !state.background_jobs.is_empty() {
+            jobs_list = jobs_list.child(
+                row()
+                    .key("jobs-daemon-jobs-header")
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text(tr(lang, "jobs.daemon_jobs_title"))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_muted),
+                    )
+                    .child(neutral_badge(
+                        theme,
+                        state.background_jobs.len().to_string(),
+                    )),
+            );
+            for job in &state.background_jobs {
+                let jid_attach = job.job_id.clone();
+                let jid_cancel = job.job_id.clone();
+                let state_key = match job.state {
+                    BackgroundJobState::Running => "jobs.status_running",
+                    BackgroundJobState::Completed => "jobs.status_completed",
+                    BackgroundJobState::Failed => "jobs.status_failed",
+                    BackgroundJobState::Cancelled => "jobs.status_cancelled",
+                };
+                let mut job_row = row()
+                    .key(format!("job-row-{}", job.job_id))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_muted)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(text(&job.label).font(k.ty.ui_medium).color(k.c.text_base))
+                            .child(
+                                text(format!(
+                                    "{} • {} {}",
+                                    tr(lang, state_key),
+                                    job.event_count,
+                                    tr(lang, "jobs.events_suffix")
+                                ))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                            ),
+                    );
+                if job.state == BackgroundJobState::Running {
+                    job_row = job_row
+                        .child(
+                            Button::new(tr(lang, "jobs.attach"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Mini)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::AttachBackgroundJob(jid_attach.clone()),
+                                    );
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new(tr(lang, "jobs.cancel"))
+                                .variant(ButtonVariant::Danger)
+                                .control_size(ControlSize::Mini)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::CancelBackgroundJob(jid_cancel.clone()),
+                                    );
+                                })
+                                .build(k),
+                        );
+                }
+                jobs_list = jobs_list.child(job_row);
+            }
         }
     }
+
+    body = body.child(
+        el().w_full()
+            .min_w(0.0)
+            .max_h(360.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(jobs_list),
+    );
 
     body = body.child(
         row().w_full().justify_end().child(
@@ -876,4 +1114,148 @@ fn mount_jobs_drawer<S: GuiHost>(
         })
         .child(body)
         .build(k, layer);
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use rune::{Env, Runtime};
+
+    use crate::state::{RunningTaskInfo, TaskSlot, now_epoch_ms};
+    use broomie_core::{
+        BackendMode, BackgroundJobInfo, BackgroundJobState, CoreBackend, DaemonStatusInfo,
+        Language, MockCoreBackend,
+    };
+
+    #[test]
+    fn jobs_drawer_displays_running_tasks_updates_pills_and_cancels_task() -> Result<(), String> {
+        let backend = MockCoreBackend::new();
+        let mut state = crate::GuiState::new(backend.profile(), backend.config());
+        state.runtime_info.mode = BackendMode::Daemon {
+            pid: 4321,
+            uptime_secs: 90,
+            active_jobs: 0,
+            persistent: false,
+            socket_path: "/tmp/broomie-test.sock".to_string(),
+        };
+        state.daemon_status = Some(DaemonStatusInfo {
+            pid: 4321,
+            binary_version: "0.5.0".to_string(),
+            build_id: "test-build".to_string(),
+            protocol_version: 2,
+            uptime_secs: 90,
+            persistent: false,
+            idle_timeout_secs: Some(300),
+            connected_clients: 1,
+            active_commands: 1,
+            active_jobs: 0,
+            total_jobs: 0,
+            sentinel_embedded: false,
+            socket_path: "/tmp/broomie-test.sock".to_string(),
+            warm_telemetry_ready: true,
+        });
+        state.running_tasks = vec![
+            RunningTaskInfo {
+                slot: TaskSlot::MonitorTick,
+                label: "Live Telemetry Poll".to_string(),
+                detail: "Monitor -> SampleResources".to_string(),
+                total_steps: 1,
+                completed_steps: 0,
+                started_at_ms: now_epoch_ms(),
+                progress_fraction: None,
+            },
+            RunningTaskInfo {
+                slot: TaskSlot::CleanerScan,
+                label: "Cleaner & Privacy Scan".to_string(),
+                detail: "Cleaner / Dev Caches -> ScanCleaners".to_string(),
+                total_steps: 7,
+                completed_steps: 1,
+                started_at_ms: now_epoch_ms().saturating_sub(4_000),
+                progress_fraction: Some(0.25),
+            },
+        ];
+        state.active_slot_count = 1;
+        state.busy = true;
+        state.jobs_drawer_open = true;
+
+        let mut rt = Runtime::new(state, crate::view_gui, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.05);
+
+        assert_eq!(rt.state.active_jobs_and_tasks_count(), 1);
+        assert!(rt.find("jobs-drawer-modal").is_some());
+        assert!(rt.find("jobs-drawer-empty").is_none());
+        assert!(rt.find("running-task-cleaner-scan").is_some());
+        assert!(rt.find("running-task-monitor-tick").is_none());
+
+        let elements = rt.elements();
+        let pill = elements
+            .iter()
+            .find(|el| el.key.as_deref() == Some("runtime-mode-pill"))
+            .ok_or_else(|| "missing runtime-mode-pill".to_string())?;
+        assert_eq!(
+            pill.label.as_deref(),
+            Some("Daemon • PID 4321 · 1 running"),
+            "sidebar daemon pill must show 1 running task (excluding MonitorTick)"
+        );
+
+        let jobs_btn = elements
+            .iter()
+            .find(|el| el.key.as_deref() == Some("action-jobs-drawer"))
+            .ok_or_else(|| "missing action-jobs-drawer".to_string())?;
+        let jobs_btn_texts: Vec<&str> = elements
+            .iter()
+            .filter(|el| el.path.starts_with(&jobs_btn.path))
+            .filter_map(|el| el.text.as_deref())
+            .collect();
+        assert!(
+            jobs_btn_texts.iter().any(|t| t.contains("(1)")),
+            "header Jobs button should show (1), got {jobs_btn_texts:?}"
+        );
+
+        // Adding a running daemon background job combines both counts accurately.
+        rt.update(|s, _tx| {
+            s.background_jobs.push(BackgroundJobInfo {
+                job_id: "job-disk-42".to_string(),
+                label: "ScanDisk /home".to_string(),
+                state: BackgroundJobState::Running,
+                started_at: Utc::now(),
+                finished_at: None,
+                event_count: 12,
+                error: None,
+            });
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_jobs_and_tasks_count(), 2);
+        assert!(rt.find("running-task-cleaner-scan").is_some());
+        assert!(rt.find("job-row-job-disk-42").is_some());
+
+        // Clicking Cancel on the running task cancels/removes it cleanly.
+        let (cx, cy) = rt
+            .find("running-task-cancel-cleaner-scan")
+            .ok_or_else(|| "missing running-task-cancel-cleaner-scan".to_string())?;
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .running_tasks
+                .iter()
+                .all(|t| t.slot != TaskSlot::CleanerScan),
+            "CleanerScan task should be removed after clicking Cancel"
+        );
+        assert!(rt.find("running-task-cleaner-scan").is_none());
+        assert_eq!(rt.state.active_jobs_and_tasks_count(), 1);
+        assert!(rt.find("job-row-job-disk-42").is_some());
+
+        // Clearing daemon job too brings back empty placeholder, even if MonitorTick remains.
+        rt.update(|s, _tx| {
+            s.background_jobs.clear();
+            s.config.lang = Language::Vi;
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_jobs_and_tasks_count(), 0);
+        assert!(rt.find("jobs-drawer-empty").is_some());
+        Ok(())
+    }
 }

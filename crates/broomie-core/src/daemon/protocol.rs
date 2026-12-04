@@ -72,6 +72,8 @@ pub enum ClientFrame {
         binary_version: String,
         build_id: String,
         client_kind: ClientKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        storage_schema_version: Option<i64>,
     },
     Execute {
         req_id: u64,
@@ -114,6 +116,8 @@ pub enum ServerFrame {
         protocol_version: u32,
         binary_version: String,
         build_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        storage_schema_version: Option<i64>,
         pid: u32,
         uptime_secs: u64,
         persistent: bool,
@@ -361,7 +365,8 @@ fn client_frame_schema() -> serde_json::Value {
                     "protocol_version": { "type": "integer" },
                     "binary_version": { "type": "string" },
                     "build_id": { "type": "string" },
-                    "client_kind": { "$ref": "#/$defs/ClientKind" }
+                    "client_kind": { "$ref": "#/$defs/ClientKind" },
+                    "storage_schema_version": { "type": ["integer", "null"] }
                 }
             },
             {
@@ -457,6 +462,7 @@ fn server_frame_schema() -> serde_json::Value {
                     "protocol_version": { "type": "integer" },
                     "binary_version": { "type": "string" },
                     "build_id": { "type": "string" },
+                    "storage_schema_version": { "type": ["integer", "null"] },
                     "pid": { "type": "integer" },
                     "uptime_secs": { "type": "integer" },
                     "persistent": { "type": "boolean" },
