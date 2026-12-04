@@ -168,6 +168,39 @@ Download native desktop packages directly from [GitHub Releases](https://github.
 | **Linux** | `x86_64`, `aarch64` | `broomie-gui-<tag>-<target>.AppImage` | Includes `broomie.desktop`, icon, and sibling `broomie` CLI (`chmod +x` and run) |
 | **Windows** | `x86_64` | `broomie-gui-x86_64-pc-windows-msvc.msi` | Standard Windows Installer package (`broomie-gui.exe`) |
 
+### Desktop GUI Installation & Verification Notes
+
+Each GitHub Release provides separate packages for the **CLI/TUI (`broomie-cli`)** and the **Desktop GUI (`broomie-gui`)**:
+
+- **CLI/TUI (`broomie-cli`)**: Lightweight terminal & daemon binary (`broomie`). Install via `scripts/install.sh`, `scripts/install.ps1`, `broomie-cli-installer.sh`, `broomie-cli-installer.ps1`, or the platform archive (`broomie-cli-<target>.*`).
+- **Desktop GUI (`broomie-gui`)**: Native GPU desktop application (`broomie-gui`) with bundled sibling `broomie` daemon/CLI in desktop bundles:
+  - **macOS (`.dmg`)**: Open `broomie-gui-<tag>-<target>.dmg` and drag `Broomie.app` into `Applications`.
+    - Unsigned / ad-hoc builds trigger Gatekeeper on first launch; clear the quarantine attribute after copying to `/Applications`:
+      ```sh
+      xattr -dr com.apple.quarantine /Applications/Broomie.app
+      ```
+  - **Linux (`.AppImage`)**: Download `broomie-gui-<tag>-<target>.AppImage`, mark it executable, and run:
+    ```sh
+    chmod +x broomie-gui-*.AppImage
+    ./broomie-gui-*.AppImage
+    ```
+    - Standalone archive users can also install `assets/linux/broomie.desktop` and `assets/icons/broomie.svg`.
+  - **Windows (`.msi` / `.zip`)**: Run the `broomie-gui-*.msi` installer (or `broomie-gui-installer.ps1`).
+    - Unsigned builds may display a Windows SmartScreen prompt (**More info** → **Run anyway**).
+- **Checksum Verification**: Every archive, installer, `.dmg`, `.AppImage`, and `.msi` ships with a matching `.sha256` file (and `sha256.sum` for `cargo-dist` artifacts). Verify before running:
+  ```sh
+  # Linux
+  sha256sum -c broomie-gui-*.AppImage.sha256
+
+  # macOS
+  shasum -a 256 -c broomie-gui-*.dmg.sha256
+  ```
+  ```powershell
+  # Windows (PowerShell)
+  Get-FileHash .\broomie-gui-x86_64-pc-windows-msvc.msi -Algorithm SHA256
+  Get-Content .\broomie-gui-x86_64-pc-windows-msvc.msi.sha256
+  ```
+
 ### Build from Source
 
 <details>
