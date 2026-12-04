@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0](https://github.com/era-oss/broomie/releases/tag/v0.5.0) - 2026-12-04
+
+### Added
+
+- **gui:** Redesign desktop UI with 6-hub shell, virtualized tables, Rune CPU preview & fix update cache ([3ede6fe](https://github.com/era-oss/broomie/commit/3ede6fe5c63e7500bdc3d0e4af30a116d83a443f))
 ## [0.4.0](https://github.com/era-oss/broomie/releases/tag/v0.4.0) - 2026-12-04
 
 ### Added
