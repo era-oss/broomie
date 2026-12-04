@@ -343,6 +343,21 @@ fn coding_agent_auth_memory_config_targets_are_unconditionally_protected() {
     )));
 }
 
+fn path_to_file_uri(path: &Path) -> String {
+    let slash = path.to_string_lossy().replace('\\', "/");
+    if slash.starts_with('/') {
+        format!("file://{slash}")
+    } else {
+        format!("file:///{slash}")
+    }
+}
+
+fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    let ca = fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ca == cb
+}
+
 #[tokio::test]
 async fn agent_storage_sqlite_magic_lmdb_gc_checkpoints_playwright_and_registry() {
     let tmp = TempDir::new().expect("tempdir");
@@ -376,7 +391,9 @@ async fn agent_storage_sqlite_magic_lmdb_gc_checkpoints_playwright_and_registry(
     let live_ws_storage = root.join(".config/Cursor/User/workspaceStorage/hash-live");
     write_bytes(
         &live_ws_storage.join("workspace.json"),
-        format!(r#"{{"folder": "file://{}"}}"#, live_ws_dir.display()).as_bytes(),
+        serde_json::json!({ "folder": path_to_file_uri(&live_ws_dir) })
+            .to_string()
+            .as_bytes(),
     );
     write_bytes(
         &live_ws_storage.join("state.vscdb"),
@@ -387,7 +404,9 @@ async fn agent_storage_sqlite_magic_lmdb_gc_checkpoints_playwright_and_registry(
     let deleted_proj = root.join("deleted-project");
     write_bytes(
         &orphan_ws_storage.join("workspace.json"),
-        format!(r#"{{"folder": "file://{}"}}"#, deleted_proj.display()).as_bytes(),
+        serde_json::json!({ "folder": path_to_file_uri(&deleted_proj) })
+            .to_string()
+            .as_bytes(),
     );
     write_bytes(
         &orphan_ws_storage.join("state.vscdb"),
@@ -778,21 +797,21 @@ async fn dev_cleaners_uv_prune_worktree_roots_git_stale_models_and_docker_sandbo
     let merged_info = git_report
         .worktrees
         .iter()
-        .find(|w| w.worktree_path == wt_clean_merged)
+        .find(|w| same_canonical_path(&w.worktree_path, &wt_clean_merged))
         .expect("merged wt");
     assert!(merged_info.is_stale_agent_worktree);
 
     let dirty_info = git_report
         .worktrees
         .iter()
-        .find(|w| w.worktree_path == wt_dirty)
+        .find(|w| same_canonical_path(&w.worktree_path, &wt_dirty))
         .expect("dirty wt");
     assert!(!dirty_info.is_stale_agent_worktree);
 
     let unmerged_info = git_report
         .worktrees
         .iter()
-        .find(|w| w.worktree_path == wt_unmerged)
+        .find(|w| same_canonical_path(&w.worktree_path, &wt_unmerged))
         .expect("unmerged wt");
     assert!(!unmerged_info.is_stale_agent_worktree);
 
@@ -800,10 +819,18 @@ async fn dev_cleaners_uv_prune_worktree_roots_git_stale_models_and_docker_sandbo
     assert!(
         wt_items
             .iter()
-            .any(|i| i.path == wt_clean_merged && !i.selected_by_default)
+            .any(|i| same_canonical_path(&i.path, &wt_clean_merged) && !i.selected_by_default)
     );
-    assert!(!wt_items.iter().any(|i| i.path == wt_dirty));
-    assert!(!wt_items.iter().any(|i| i.path == wt_unmerged));
+    assert!(
+        !wt_items
+            .iter()
+            .any(|i| same_canonical_path(&i.path, &wt_dirty))
+    );
+    assert!(
+        !wt_items
+            .iter()
+            .any(|i| same_canonical_path(&i.path, &wt_unmerged))
+    );
 
     // 4. AiModelRuntime::{FastEmbed, Chroma, Tabnine, Gpt4All} cross-harness dedup
     let shared_onnx = b"ONNX-SHARED-EMBEDDING-WEIGHTS-0123456789ABCDEF";
