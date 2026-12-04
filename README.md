@@ -109,7 +109,32 @@ Broomie pairs a single UI-agnostic Rust core (`broomie-core`) with four speciali
 
 ## Installation
 
-### CLI & TUI (`broomie`)
+### CLI & TUI (`broomie`) — Quick Install Script
+
+Installs the **latest GitHub Release** by default with automatic OS/architecture detection and mandatory SHA-256 verification. Pass `--version` (or `BROOMIE_VERSION`) to pin any specific release:
+
+```bash
+# Linux & macOS — latest GitHub release
+curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh
+
+# Linux & macOS — custom version (with or without leading "v")
+curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --version v0.3.2
+BROOMIE_VERSION=0.3.2 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh
+
+# Custom install directory (default: ~/.local/bin)
+curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --dir /usr/local/bin
+```
+
+```powershell
+# Windows (PowerShell) — latest GitHub release
+irm https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.ps1 | iex
+
+# Windows (PowerShell) — custom version
+$env:BROOMIE_VERSION = "v0.3.2"; irm https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.ps1 | iex
+```
+
+<details>
+<summary><strong>Alternative: Release-hosted <code>cargo-dist</code> installers</strong></summary>
 
 ```bash
 # Linux & macOS
@@ -121,10 +146,15 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/era-oss/broomie/release
 powershell -ExecutionPolicy ByPass -c "irm https://github.com/era-oss/broomie/releases/latest/download/broomie-cli-installer.ps1 | iex"
 ```
 
+</details>
+
 ### Desktop GUI (`broomie-gui`)
 
 ```bash
-# Linux & macOS
+# Linux & macOS (latest or add --version v0.3.2)
+curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --gui
+
+# Or via cargo-dist installer
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/era-oss/broomie/releases/latest/download/broomie-gui-installer.sh | sh
 ```
 
