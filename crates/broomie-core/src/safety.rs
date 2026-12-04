@@ -1760,13 +1760,14 @@ impl SafetyGuard {
                     return Err(err);
                 }
             } else {
-                if shred && meta.file_type().is_file() {
-                    if let Err(err) = shred_regular_file(&child) {
-                        if is_not_found_safety_error(&err) {
-                            continue;
-                        }
-                        return Err(err);
+                if shred
+                    && meta.file_type().is_file()
+                    && let Err(err) = shred_regular_file(&child)
+                {
+                    if is_not_found_safety_error(&err) {
+                        continue;
                     }
+                    return Err(err);
                 }
                 if let Err(source) = std::fs::remove_file(&child)
                     && !is_not_found_io_err(&source)
