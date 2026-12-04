@@ -1,19 +1,22 @@
 use std::path::{Path, PathBuf};
 
 use broomie_analyzer::{AppRemnant, LargeFileEntry, RemnantKind};
+#[cfg(unix)]
 use broomie_core::cleaners::system::MacosSystemCleaner;
 use broomie_core::cleaners::{
-    CleanItem, CleanMethod, CleanerCategory, CleanerModule, ProjectActivityStatus, RiskLevel,
-    ScanContext,
+    CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
 };
+#[cfg(unix)]
+use broomie_core::cleaners::{CleanerModule, ScanContext};
 use broomie_core::platform::{
     ElevationPlan, ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PlatformProfile,
     PrivilegeLevel, ProcessInfo, ProcessStatus, StandardPaths,
 };
 use broomie_core::storage::StorageDb;
+#[cfg(unix)]
+use broomie_core::{BroomieConfig, CoreBackend, CoreCommand, CoreEvent, RealCoreBackend};
 use broomie_core::{
-    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
-    RealCoreBackend, SafetyError, SafetyGuard, clean_item_from_duplicate_path,
+    BroomieError, DeletionMode, SafetyError, SafetyGuard, clean_item_from_duplicate_path,
     clean_item_from_hygiene_path, clean_item_from_large_file, clean_item_from_remnant,
 };
 use chrono::Utc;
