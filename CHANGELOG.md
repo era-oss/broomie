@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0](https://github.com/era-oss/broomie/releases/tag/v0.7.0) - 2026-12-04
+
+### Added
+
+- **workspace:** Deliver batch 2 self-update, package upgrades, coding agents catalog, and cleaner/recovery UX fixes ([985ff0c](https://github.com/era-oss/broomie/commit/985ff0c4724c5117985e193eea24dd6964f9b106))
+
+### Fixed
+
+- **windows,ci:** Handle cross-platform paths in AppImage target detection and raw block device classifier ([7362f8c](https://github.com/era-oss/broomie/commit/7362f8c1b8a3a832fc3334b99103d8c0642cc155))
 ## [0.6.0](https://github.com/era-oss/broomie/releases/tag/v0.6.0) - 2026-12-04
 
 ### Added
