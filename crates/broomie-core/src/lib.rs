@@ -1,5 +1,6 @@
 //! UI-agnostic async engine, [`SafetyGuard`], configuration, and `CoreCommand`/`CoreEvent` bus.
 
+pub mod agents_catalog;
 pub mod autostart;
 pub mod config;
 pub mod daemon;
@@ -19,8 +20,14 @@ pub mod slim;
 pub mod smart_care;
 pub mod touchid;
 pub mod update;
+pub mod update_install;
 pub mod upgrade;
 
+pub use agents_catalog::{
+    ResolvedSupportedAgent, SupportedAgentCapability, SupportedAgentCategory,
+    SupportedAgentLiveStatus, SupportedAgentsDirectory, SupportedCodingAgent,
+    resolve_supported_coding_agents, supported_coding_agents_catalog,
+};
 #[cfg(target_os = "windows")]
 pub use autostart::NativeWindowsRunKeyStore;
 pub use autostart::{
@@ -104,15 +111,21 @@ pub use touchid::{
     parse_pam_tid_enabled, render_sudo_local_with_tid,
 };
 pub use update::{
-    BROOMIE_NO_UPDATE_CHECK_ENV, DEFAULT_UPDATE_REPO, InstallPackaging, UPDATE_CHECK_INTERVAL_SECS,
-    UpdateApplyResult, UpdateCheckInfo, UpdateCheckResult, UpdatePackage,
-    apply_github_release_update, apply_github_release_update_for_package,
-    atomic_swap_binary_with_rollback, check_github_release, check_github_release_cached,
-    check_github_release_for_package, detect_install_packaging, detect_install_packaging_with,
-    extract_binary_from_archive_bytes, host_dist_target_triple, is_newer_version,
-    load_cached_update_check, parse_github_release_json, parse_github_release_json_for_package,
-    parse_semver_triple, parse_sha256_checksum, save_cached_update_check, sha256_hex,
-    update_check_cache_path, verify_sha256_bytes,
+    BROOMIE_NO_UPDATE_CHECK_ENV, DEFAULT_UPDATE_REPO, InstallPackaging, ReleaseAsset, Sha256Hasher,
+    UPDATE_CHECK_INTERVAL_SECS, UpdateApplyResult, UpdateCheckInfo, UpdateCheckResult,
+    UpdatePackage, apply_github_release_update, apply_github_release_update_for_package,
+    atomic_swap_binary_with_rollback, atomic_swap_file_from_path, check_github_release,
+    check_github_release_cached, check_github_release_for_package, detect_install_packaging,
+    detect_install_packaging_with, extract_binary_from_archive_bytes, host_dist_target_triple,
+    is_newer_version, load_cached_update_check, parse_github_release_json,
+    parse_github_release_json_for_package, parse_semver_triple, parse_sha256_checksum,
+    save_cached_update_check, sha256_hex, sha256_hex_matches, update_check_cache_path,
+    verify_sha256_bytes,
+};
+pub use update_install::{
+    SelfUpdateRequest, UpdateInstallPlan, UpdateInstallTarget, UpdateMethod, UpdateProgress,
+    UpdateStage, detect_update_install_target, detect_update_install_target_with,
+    plan_update_install, run_self_update, spawn_relaunch_after_exit,
 };
 pub use upgrade::{
     PreUpgradeSnapshotOutcome, UniversalUpgradeApplyResult, UpgradeItemExecOutcome,

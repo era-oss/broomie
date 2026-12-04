@@ -4,6 +4,7 @@ pub mod charts;
 pub mod detail_inspector;
 pub mod header;
 pub mod inspector;
+pub mod markdown;
 pub mod modals;
 pub mod sidebar;
 pub mod toasts;

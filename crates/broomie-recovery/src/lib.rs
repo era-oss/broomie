@@ -37,7 +37,8 @@ pub use carver::{
 };
 pub use drives::{
     check_destination, enforce_smart_recovery_gate, evaluate_smartctl_json_status, inspect_source,
-    list_drives, open_source_readonly, probe_source_smart_status, read_sector_hex,
+    is_raw_block_device_path, list_drives, open_source_readonly, probe_source_smart_status,
+    read_sector_hex,
 };
 pub use io_engine::{
     MemorySource, ReadAt, ResilientReader, SliceReadAt, SourceFile, SourceReader,

@@ -221,6 +221,29 @@ impl ElevationPlan {
         Some(("sudo".to_string(), full_args))
     }
 
+    /// Builds a `sudo -S -k -p "" -- <target_program> <target_args...>` command so
+    /// password-stdin execution ignores any missing/stale TTY timestamp ticket and reads the
+    /// password directly in a single `sudo` invocation (essential for GUI apps with no TTY).
+    pub fn sudo_stdin_forced_command(&self) -> Option<(String, Vec<String>)> {
+        if !self.supports_password_stdin && self.tool != ElevationTool::Sudo {
+            return None;
+        }
+        let (program, args) = self.target_command()?;
+        if program.is_empty() || program.contains('\0') || args.iter().any(|arg| arg.contains('\0'))
+        {
+            return None;
+        }
+        let mut full_args = Vec::with_capacity(6 + args.len());
+        full_args.push("-S".to_string());
+        full_args.push("-k".to_string());
+        full_args.push("-p".to_string());
+        full_args.push(String::new());
+        full_args.push("--".to_string());
+        full_args.push(program.to_string());
+        full_args.extend(args.iter().cloned());
+        Some(("sudo".to_string(), full_args))
+    }
+
     /// Builds a non-interactive `sudo -n -- <target_program> <target_args...>` command so
     /// passwords are never piped to the elevated target process's stdin.
     pub fn sudo_noninteractive_command(&self) -> Option<(String, Vec<String>)> {
@@ -387,13 +410,26 @@ impl ElevationRunner for SystemElevationRunner {
                             if password.is_empty() {
                                 return ElevationExecOutcome::AuthFailed(auth_msg);
                             }
-                            let val_args = ["-S", "-k", "-p", "", "-v"];
-                            match run_sudo_stdin(&val_args, password, timeout, is_cancelled) {
-                                ElevationExecOutcome::Succeeded => {
-                                    run_sudo_noninteractive(&arg_refs, timeout, is_cancelled)
-                                }
-                                other => other,
+                            // Execute directly via `sudo -S -k` in a single process instead of
+                            // `sudo -v` followed by `sudo -n`: GUI bundles (e.g. macOS `.app`)
+                            // have no controlling TTY, so macOS `timestamp_type=tty` never shares
+                            // a ticket across two separate `sudo` invocations.
+                            let Some((stdin_program, stdin_args)) =
+                                plan.sudo_stdin_forced_command()
+                            else {
+                                return ElevationExecOutcome::Failed(
+                                    "elevation plan does not support password-stdin execution"
+                                        .to_string(),
+                                );
+                            };
+                            if stdin_program != "sudo" {
+                                return ElevationExecOutcome::Failed(format!(
+                                    "unexpected password-stdin program `{stdin_program}`"
+                                ));
                             }
+                            let stdin_refs: Vec<&str> =
+                                stdin_args.iter().map(String::as_str).collect();
+                            run_sudo_stdin(&stdin_refs, password, timeout, is_cancelled)
                         }
                         other => other,
                     }
@@ -1337,6 +1373,21 @@ mod tests {
         assert_eq!(mac_plan.target_args, vec!["listbackups"]);
         assert!(mac_plan.supports_password_stdin);
         assert!(mac_plan.sudo_stdin_command().is_some());
+        assert_eq!(
+            mac_plan.sudo_stdin_forced_command(),
+            Some((
+                "sudo".to_string(),
+                vec![
+                    "-S".to_string(),
+                    "-k".to_string(),
+                    "-p".to_string(),
+                    String::new(),
+                    "--".to_string(),
+                    "tmutil".to_string(),
+                    "listbackups".to_string(),
+                ]
+            ))
+        );
 
         let win_profile = fake_profile(
             OsKind::Windows {

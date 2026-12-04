@@ -3,15 +3,20 @@ use std::path::Path;
 
 use broomie_core::analyzer::{
     AppRemnant, BrowserExtensionInfo, InstalledApp, OrphanedAppEntry, OutdatedPackage,
-    PersistenceEntry, RemnantConfidence,
+    PersistenceEntry, RemnantConfidence, UpgradeDecision, UpgradePlan, UpgradePlanItem,
+    is_personal_user_data_remnant,
 };
 use broomie_core::cleaners::CleanItem;
 use broomie_core::platform::{PrivilegeLevel, TrustStatus};
-use broomie_core::{OptimizationAction, OptimizationRecommendation, clean_item_from_remnant};
+use broomie_core::{
+    DeletionMode, OptimizationAction, OptimizationRecommendation, clean_item_from_remnant,
+};
+use broomie_i18n::tr;
 
 use super::GuiState;
 use super::modals::{
-    ElevationTarget, GuiElevationPrompt, GuiOptimizeAction, GuiOptimizeConfirmOutcome,
+    ElevationTarget, GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt, GuiOptimizeAction,
+    GuiOptimizeConfirmOutcome, UninstallLeftoverChoice, UninstallReviewState,
 };
 
 /// Sub-tabs within the Apps & Startup view.
@@ -344,19 +349,150 @@ impl GuiState {
         self.installed_apps.first()
     }
 
-    /// Returns remnants associated with `app_name` / `identifier` (or all remnants if unmatched).
+    /// Returns remnants associated with `app_name` / `identifier` (excluding the app's install path).
     pub fn remnants_for_app(&self, app: &InstalledApp) -> Vec<&AppRemnant> {
-        let name_lower = app.name.to_ascii_lowercase();
-        let id_lower = app.identifier.to_ascii_lowercase();
+        let name_lower = app.name.trim().to_ascii_lowercase();
+        let id_lower = app.identifier.trim().to_ascii_lowercase();
         self.app_remnants
             .iter()
             .filter(|r| {
-                let r_lower = r.app_name.to_ascii_lowercase();
+                if app
+                    .install_path
+                    .as_deref()
+                    .is_some_and(|inst| r.path == inst)
+                {
+                    return false;
+                }
+                let r_lower = r.app_name.trim().to_ascii_lowercase();
+                if r_lower.is_empty() {
+                    return false;
+                }
                 r_lower == name_lower
-                    || r_lower.contains(&name_lower)
-                    || id_lower.contains(&r_lower)
+                    || r_lower == id_lower
+                    || (name_lower.len() >= 3 && r_lower.contains(&name_lower))
+                    || (r_lower.len() >= 3 && id_lower.contains(&r_lower))
             })
             .collect()
+    }
+
+    /// Opens the Uninstall Review & Confirm modal for the currently selected installed app.
+    pub fn open_uninstall_review_modal(&mut self, scanning: bool) -> Option<String> {
+        let app = self.selected_installed_app().cloned()?;
+        let app_id = app.identifier.clone();
+        let app_name = app.name.clone();
+        let remnants_only = self.uninstall_remnants_only;
+        let keep_data = self.uninstall_keep_data;
+        let mode = self.deletion_mode;
+        let is_system_app = app.is_system_app();
+        let system_app_reason = app.system_app_reason().map(str::to_string);
+        let official_warning = app.official_uninstaller_warning().map(str::to_string);
+        let is_danger =
+            is_system_app || matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
+        let requires_checkbox = matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
+
+        let leftovers: Vec<UninstallLeftoverChoice> = self
+            .remnants_for_app(&app)
+            .into_iter()
+            .cloned()
+            .map(|remnant| {
+                let is_personal_data = is_personal_user_data_remnant(&remnant.path, remnant.kind);
+                let selected = !keep_data || !is_personal_data;
+                UninstallLeftoverChoice {
+                    remnant,
+                    selected,
+                    is_personal_data,
+                }
+            })
+            .collect();
+
+        let lang = self.active_lang();
+        let title = if is_system_app {
+            format!(
+                "{} — {}",
+                tr(lang, "gui.modal.confirm_uninstall_title"),
+                tr(lang, "gui.apps.system_app_badge")
+            )
+        } else {
+            tr(lang, "gui.modal.confirm_uninstall_title").to_string()
+        };
+
+        self.uninstall_review = Some(UninstallReviewState {
+            app,
+            is_system_app,
+            system_app_reason,
+            official_warning,
+            scanning,
+            scan_error: None,
+            leftovers,
+        });
+
+        self.confirm_modal = Some(GuiConfirmModal {
+            title,
+            message: format!(
+                "{} '{app_name}' ({app_id})?",
+                if remnants_only {
+                    "Remove remnants for"
+                } else {
+                    "Uninstall and remove remnants for"
+                }
+            ),
+            is_danger,
+            requires_checkbox,
+            danger_acknowledged: false,
+            item_count: 1,
+            total_bytes: 0,
+            mode: Some(mode),
+            action: GuiConfirmAction::UninstallApp {
+                app_identifier: app_id.clone(),
+                remnants_only,
+                mode,
+                keep_data,
+            },
+        });
+        self.sync_uninstall_modal_totals();
+        Some(app_id)
+    }
+
+    /// Recomputes `item_count` and `total_bytes` on the active Uninstall modal from checked items.
+    pub fn sync_uninstall_modal_totals(&mut self) {
+        let Some(review) = &self.uninstall_review else {
+            return;
+        };
+        let Some(modal) = &mut self.confirm_modal else {
+            return;
+        };
+        let GuiConfirmAction::UninstallApp { remnants_only, .. } = modal.action else {
+            return;
+        };
+        let (leftover_count, leftover_bytes) = review.selected_leftover_totals();
+        let app_count = usize::from(!remnants_only);
+        let app_bytes = if remnants_only {
+            0
+        } else {
+            review.app.estimated_size_bytes.unwrap_or(0)
+        };
+        modal.item_count = app_count.saturating_add(leftover_count);
+        modal.total_bytes = app_bytes.saturating_add(leftover_bytes);
+    }
+
+    /// Toggles a single leftover item checkbox in the active Uninstall Review modal.
+    pub fn toggle_uninstall_leftover(&mut self, index: usize) {
+        if let Some(review) = &mut self.uninstall_review
+            && let Some(item) = review.leftovers.get_mut(index)
+        {
+            item.selected = !item.selected;
+        }
+        self.sync_uninstall_modal_totals();
+    }
+
+    /// Selects or deselects all leftover items in the active Uninstall Review modal.
+    pub fn set_all_uninstall_leftovers(&mut self, selected: bool) {
+        if let Some(review) = &mut self.uninstall_review {
+            for item in &mut review.leftovers {
+                item.selected = selected;
+            }
+        }
+        self.sync_uninstall_modal_totals();
     }
 
     /// Returns filtered orphaned app data entries.
@@ -399,9 +535,10 @@ impl GuiState {
             .packages
             .iter()
             .filter(|pkg| {
-                if let Some(mgr) = &self.outdated_manager_filter
-                    && !pkg.manager.eq_ignore_ascii_case(mgr)
-                {
+                if !outdated_manager_matches_filter(
+                    &pkg.manager,
+                    self.outdated_manager_filter.as_deref(),
+                ) {
                     return false;
                 }
                 if !query.is_empty() {
@@ -413,6 +550,70 @@ impl GuiState {
                 true
             })
             .collect()
+    }
+
+    /// Returns universal upgrade plan items matching [`Self::outdated_manager_filter`] and [`Self::search_query`].
+    pub fn filtered_universal_upgrade_items(&self) -> Vec<&UpgradePlanItem> {
+        let Some(plan) = &self.universal_upgrade_plan else {
+            return Vec::new();
+        };
+        let query = self.search_query.trim().to_ascii_lowercase();
+        plan.items
+            .iter()
+            .filter(|item| {
+                if !outdated_manager_matches_filter(
+                    &item.candidate.manager,
+                    self.outdated_manager_filter.as_deref(),
+                ) {
+                    return false;
+                }
+                if !query.is_empty() {
+                    let hay = format!("{} {}", item.candidate.name, item.candidate.manager)
+                        .to_ascii_lowercase();
+                    if !hay.contains(&query) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect()
+    }
+
+    /// Returns a view of [`Self::universal_upgrade_plan`] scoped to the active manager filter and
+    /// search query, with summary counts recomputed.
+    pub fn filtered_universal_upgrade_plan(&self) -> Option<UpgradePlan> {
+        let plan = self.universal_upgrade_plan.as_ref()?;
+        if self.outdated_manager_filter.is_none() && self.search_query.trim().is_empty() {
+            return Some(plan.clone());
+        }
+        let items: Vec<UpgradePlanItem> = self
+            .filtered_universal_upgrade_items()
+            .into_iter()
+            .cloned()
+            .collect();
+        let mut ready_count = 0usize;
+        let mut skipped_pinned_count = 0usize;
+        let mut skipped_cooldown_count = 0usize;
+        let mut manual_only_count = 0usize;
+        for item in &items {
+            match item.decision {
+                UpgradeDecision::Ready => ready_count += 1,
+                UpgradeDecision::SkippedPinned => skipped_pinned_count += 1,
+                UpgradeDecision::SkippedCooldown { .. } => skipped_cooldown_count += 1,
+                UpgradeDecision::ManualOnly { .. } => manual_only_count += 1,
+                UpgradeDecision::SkippedFiltered => {}
+            }
+        }
+        Some(UpgradePlan {
+            generated_at: plan.generated_at,
+            policy: plan.policy.clone(),
+            checked_managers: plan.checked_managers.clone(),
+            items,
+            ready_count,
+            skipped_pinned_count,
+            skipped_cooldown_count,
+            manual_only_count,
+        })
     }
 
     /// Toggles selection of a Universal App bundle path for slimming.
@@ -492,5 +693,36 @@ impl GuiState {
                 true
             })
             .collect()
+    }
+}
+
+/// Returns `true` when `manager` belongs to a developer / language toolchain ecosystem.
+pub fn is_dev_package_manager(manager: &str) -> bool {
+    matches!(
+        manager.to_ascii_lowercase().as_str(),
+        "cargo"
+            | "rustup"
+            | "uv"
+            | "pip"
+            | "pipx"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "bun"
+            | "go"
+            | "deno"
+            | "mise"
+            | "gem"
+            | "composer"
+    )
+}
+
+/// Checks whether a package manager ID satisfies `outdated_manager_filter`.
+pub fn outdated_manager_matches_filter(manager: &str, filter: Option<&str>) -> bool {
+    match filter {
+        None => true,
+        Some("cat:os") => !is_dev_package_manager(manager),
+        Some("cat:dev") => is_dev_package_manager(manager),
+        Some(mgr) => manager.eq_ignore_ascii_case(mgr),
     }
 }

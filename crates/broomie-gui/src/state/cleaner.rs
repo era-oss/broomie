@@ -11,7 +11,8 @@ use broomie_core::cleaners::{
 };
 use broomie_core::platform::ElevationPlan;
 use broomie_core::{
-    CleanSummary, DeletionMode, DiagnosticLevel, Language, ScanProfile, ScanSummary,
+    CleanItemOutcome, CleanSummary, DeletionMode, DiagnosticLevel, Language, ScanProfile,
+    ScanSummary,
 };
 
 use super::modals::{ElevationTarget, GuiCleanAction, GuiElevationPrompt, GuiToastLevel};
@@ -646,11 +647,24 @@ impl GuiState {
         true
     }
 
+    /// Returns the last [`CleanItemOutcome`] recorded for `item_id` (for remaining/dry-run items).
+    pub fn cleaner_item_outcome(&self, item_id: &str) -> Option<&CleanItemOutcome> {
+        self.cleaner_item_outcomes.get(item_id)
+    }
+
     pub(crate) fn apply_clean_completed_event(&mut self, summary: CleanSummary) {
         self.elevation_prompt = None;
+        self.cleaner_item_outcomes.clear();
         if summary.mode != DeletionMode::DryRun {
             self.prune_cleaned_outcomes(&summary);
         }
+        for outcome in &summary.outcomes {
+            if summary.mode == DeletionMode::DryRun || !is_cleaned_item_outcome(outcome) {
+                self.cleaner_item_outcomes
+                    .insert(outcome.item_id.clone(), outcome.clone());
+            }
+        }
+        self.clean_banner_visible = true;
         if matches!(summary.mode, DeletionMode::Permanent | DeletionMode::Shred) {
             self.deletion_mode = DeletionMode::Trash;
         }
@@ -1162,9 +1176,165 @@ pub(crate) fn merge_scan_summary(
     }
 }
 
+pub(crate) fn is_cleaned_item_outcome(outcome: &CleanItemOutcome) -> bool {
+    outcome.error.is_none()
+        && matches!(
+            outcome.outcome.as_str(),
+            "Deleted" | "Trashed" | "Dehydrated"
+        )
+}
+
 pub(crate) fn is_dev_category(category: CleanerCategory) -> bool {
     matches!(
         category,
         CleanerCategory::DevGlobal | CleanerCategory::DevProject | CleanerCategory::AiAgent
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use broomie_core::cleaners::{CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::platform::PlatformProfile;
+    use broomie_core::{BroomieConfig, CoreEvent};
+
+    use super::*;
+
+    fn test_item(id: &str, label: &str) -> CleanItem {
+        CleanItem {
+            id: id.to_string(),
+            cleaner_id: "system.cache".to_string(),
+            label: label.to_string(),
+            path: PathBuf::from(format!("/tmp/{id}")),
+            allowed_root: Some(PathBuf::from("/tmp")),
+            size_bytes: 2048,
+            file_count: 3,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: true,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        }
+    }
+
+    #[test]
+    fn live_clean_prunes_cleaned_items_and_preserves_skipped_failed_outcomes() {
+        let mut state = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Quick,
+            items: vec![
+                test_item("ok-1", "Cleaned Cache"),
+                test_item("skip-1", "Locked Cache"),
+                test_item("fail-1", "Permission Cache"),
+            ],
+            total_bytes: 6144,
+            selected_bytes: 6144,
+            duration_ms: 5,
+        }));
+        assert_eq!(state.cleaner_items().len(), 3);
+
+        state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "s-1".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 2048,
+            succeeded_count: 1,
+            failed_count: 1,
+            skipped_count: 1,
+            outcomes: vec![
+                CleanItemOutcome {
+                    item_id: "ok-1".to_string(),
+                    path: PathBuf::from("/tmp/ok-1"),
+                    size_bytes: 2048,
+                    outcome: "Trashed".to_string(),
+                    error: None,
+                },
+                CleanItemOutcome {
+                    item_id: "skip-1".to_string(),
+                    path: PathBuf::from("/tmp/skip-1"),
+                    size_bytes: 2048,
+                    outcome: "Skipped".to_string(),
+                    error: Some("Locked by running process".to_string()),
+                },
+                CleanItemOutcome {
+                    item_id: "fail-1".to_string(),
+                    path: PathBuf::from("/tmp/fail-1"),
+                    size_bytes: 2048,
+                    outcome: "Failed".to_string(),
+                    error: Some("Permission denied".to_string()),
+                },
+            ],
+        }));
+
+        assert!(state.clean_banner_visible);
+        assert!(!state.is_item_selected("ok-1"));
+        let remaining_ids: Vec<&str> = state
+            .cleaner_items()
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(remaining_ids, vec!["skip-1", "fail-1"]);
+        assert!(state.cleaner_item_outcome("ok-1").is_none());
+        assert_eq!(
+            state
+                .cleaner_item_outcome("skip-1")
+                .map(|o| o.outcome.as_str()),
+            Some("Skipped")
+        );
+        assert_eq!(
+            state
+                .cleaner_item_outcome("fail-1")
+                .and_then(|o| o.error.as_deref()),
+            Some("Permission denied")
+        );
+
+        // Fresh scan clears stale post-clean outcomes and banner.
+        state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Quick,
+            items: vec![test_item("skip-1", "Locked Cache")],
+            total_bytes: 2048,
+            selected_bytes: 2048,
+            duration_ms: 4,
+        }));
+        assert!(!state.clean_banner_visible);
+        assert!(state.cleaner_item_outcome("skip-1").is_none());
+        assert!(state.cleaner_item_outcome("fail-1").is_none());
+    }
+
+    #[test]
+    fn dry_run_clean_preserves_all_items_and_records_preview_outcomes() {
+        let mut state = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Quick,
+            items: vec![test_item("dry-1", "Preview Cache")],
+            total_bytes: 2048,
+            selected_bytes: 2048,
+            duration_ms: 2,
+        }));
+        state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "dry-s".to_string(),
+            mode: DeletionMode::DryRun,
+            freed_bytes: 2048,
+            succeeded_count: 1,
+            failed_count: 0,
+            skipped_count: 0,
+            outcomes: vec![CleanItemOutcome {
+                item_id: "dry-1".to_string(),
+                path: PathBuf::from("/tmp/dry-1"),
+                size_bytes: 2048,
+                outcome: "DryRun".to_string(),
+                error: None,
+            }],
+        }));
+
+        assert!(state.clean_banner_visible);
+        assert_eq!(state.cleaner_items().len(), 1);
+        assert_eq!(
+            state
+                .cleaner_item_outcome("dry-1")
+                .map(|o| o.outcome.as_str()),
+            Some("DryRun")
+        );
+    }
 }

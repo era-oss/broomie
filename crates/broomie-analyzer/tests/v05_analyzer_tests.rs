@@ -6,20 +6,22 @@ use std::path::{Path, PathBuf};
 
 use broomie_analyzer::{
     BasketAddOutcome, BundlePackageChange, BundlePackageEntry, CollectorBasket, DiskColorMode,
-    FileAgeBucket, FileVisualCategory, MachineBundle, SUPPORTED_UPGRADE_MANAGERS, SparkleAppInfo,
-    UniversalUpgradeCandidate, UpgradeDecision, UpgradePolicy, build_disk_tree_from_mft_records,
-    build_upgrade_command_argv, build_upgrade_plan, classify_file_age_bucket,
-    classify_file_visual_category, collect_outdated_packages, diff_machine_bundles,
+    FileAgeBucket, FileVisualCategory, GoBinaryModule, MachineBundle, SUPPORTED_UPGRADE_MANAGERS,
+    SparkleAppInfo, UniversalUpgradeCandidate, UpgradeDecision, UpgradePolicy,
+    build_disk_tree_from_mft_records, build_go_outdated_package, build_upgrade_command_argv,
+    build_upgrade_plan, classify_file_age_bucket, classify_file_visual_category,
+    collect_outdated_packages, collect_outdated_packages_filtered, diff_machine_bundles,
     discover_sparkle_apps_in_dirs, export_machine_bundle, inspect_volume_space_breakdown,
     parse_apt_upgradable, parse_brew_outdated_json, parse_bun_outdated, parse_cargo_install_update,
-    parse_choco_outdated, parse_composer_outdated_json, parse_df_pk_line, parse_diskutil_apfs_list,
-    parse_dnf_check_update, parse_flatpak_updates, parse_gem_outdated, parse_mas_outdated,
-    parse_mft_data_runs, parse_mft_records_from_slice, parse_mise_outdated_json,
-    parse_nix_env_dry_run, parse_npm_outdated_json, parse_ntfs_boot_sector, parse_pacman_qu,
-    parse_pip_outdated_json, parse_pipx_list_json, parse_pnpm_outdated_json, parse_rustup_check,
-    parse_scoop_status, parse_snap_refresh_list, parse_sparkle_appcast_xml,
-    parse_sparkle_info_plist, parse_tmutil_local_snapshots, parse_uv_outdated_json,
-    parse_winget_upgrade, plan_universal_upgrades, validate_safe_package_name,
+    parse_choco_outdated, parse_composer_outdated_json, parse_deno_upgrade_dry_run,
+    parse_df_pk_line, parse_diskutil_apfs_list, parse_dnf_check_update, parse_flatpak_updates,
+    parse_gem_outdated, parse_go_version_m, parse_mas_outdated, parse_mft_data_runs,
+    parse_mft_records_from_slice, parse_mise_outdated_json, parse_nix_env_dry_run,
+    parse_npm_outdated_json, parse_ntfs_boot_sector, parse_pacman_qu, parse_pip_outdated_json,
+    parse_pipx_list_json, parse_pnpm_outdated_json, parse_rustup_check, parse_scoop_status,
+    parse_snap_refresh_list, parse_sparkle_appcast_xml, parse_sparkle_info_plist,
+    parse_tmutil_local_snapshots, parse_uv_outdated_json, parse_uv_tool_outdated,
+    parse_winget_upgrade, parse_yarn_outdated, plan_universal_upgrades, validate_safe_package_name,
 };
 use broomie_platform::{LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -798,4 +800,167 @@ fn f11_machine_bundle_export_and_diff() {
             after_version: "10.1.0".into(),
         }]
     );
+}
+
+#[test]
+fn universal_dev_managers_parsers_argv_and_policy_filtering() {
+    for required in [
+        "bun", "npm", "pnpm", "yarn", "go", "rustup", "cargo", "uv", "deno",
+    ] {
+        assert!(
+            SUPPORTED_UPGRADE_MANAGERS.contains(&required),
+            "missing supported upgrade manager `{required}`"
+        );
+    }
+
+    // 1. Bun global outdated (Unicode box-drawing table + spinner prefix)
+    let bun_unicode = "bun outdated v1.4.4 (38afee6c8)\n  🔍 Resolving...   ┌────────────┬─────────┬────────┬────────┐\n│ Package    │ Current │ Update │ Latest │\n├────────────┼─────────┼────────┼────────┤\n│ @j178/prek │ 0.5.9   │ 0.5.9  │ 0.6.0  │\n└────────────┴─────────┴────────┴────────┘\n";
+    let bun_parsed = parse_bun_outdated(bun_unicode);
+    assert_eq!(bun_parsed.len(), 1);
+    assert_eq!(bun_parsed[0].manager, "bun");
+    assert_eq!(bun_parsed[0].name, "@j178/prek");
+    assert_eq!(bun_parsed[0].current_version, "0.5.9");
+    assert_eq!(bun_parsed[0].latest_version, "0.6.0");
+    assert_eq!(
+        bun_parsed[0].update_command,
+        "bun update -g --latest @j178/prek"
+    );
+    assert_eq!(
+        build_upgrade_command_argv("bun", "@j178/prek", &bun_parsed[0].update_command).unwrap(),
+        vec!["bun", "update", "-g", "--latest", "@j178/prek"]
+    );
+    assert_eq!(
+        build_upgrade_command_argv("bun", "bun", "bun upgrade").unwrap(),
+        vec!["bun", "upgrade"]
+    );
+
+    // 2. Rustup check (carriage-return spinner + self update vs toolchain update)
+    let rustup_raw = "\rstable-aarch64-apple-darwin - Checking...\rstable-aarch64-apple-darwin - Update available : 1.82.0 (f6e511eec) -> 1.83.0 (90b35a623)\nnightly-aarch64-apple-darwin - up to date: 1.85.0\nrustup - Update available: 1.27.0 -> 1.29.3\n";
+    let rustup_parsed = parse_rustup_check(rustup_raw);
+    assert_eq!(rustup_parsed.len(), 2);
+    assert_eq!(rustup_parsed[0].name, "stable-aarch64-apple-darwin");
+    assert_eq!(
+        rustup_parsed[0].update_command,
+        "rustup update stable-aarch64-apple-darwin"
+    );
+    assert_eq!(
+        build_upgrade_command_argv(
+            "rustup",
+            "stable-aarch64-apple-darwin",
+            &rustup_parsed[0].update_command
+        )
+        .unwrap(),
+        vec!["rustup", "update", "stable-aarch64-apple-darwin"]
+    );
+    assert_eq!(rustup_parsed[1].name, "rustup");
+    assert_eq!(rustup_parsed[1].update_command, "rustup self update");
+    assert_eq!(
+        build_upgrade_command_argv("rustup", "rustup", &rustup_parsed[1].update_command).unwrap(),
+        vec!["rustup", "self", "update"]
+    );
+
+    // 3. uv tool list --outdated vs uv pip
+    let uv_raw = "ruff v0.14.1 [latest: 0.17.6]\n- ruff\ntrafilatura v2.3.1 [latest: 2.4.0]\n- trafilatura\nblack 24.8.0\n- black\n";
+    let uv_parsed = parse_uv_tool_outdated(uv_raw);
+    assert_eq!(uv_parsed.len(), 2);
+    assert_eq!(uv_parsed[0].name, "ruff");
+    assert_eq!(uv_parsed[0].current_version, "0.14.1");
+    assert_eq!(uv_parsed[0].latest_version, "0.17.6");
+    assert_eq!(uv_parsed[0].update_command, "uv tool upgrade ruff");
+    assert_eq!(
+        build_upgrade_command_argv("uv", "ruff", &uv_parsed[0].update_command).unwrap(),
+        vec!["uv", "tool", "upgrade", "ruff"]
+    );
+    assert_eq!(
+        build_upgrade_command_argv("uv", "requests", "uv pip install --upgrade requests").unwrap(),
+        vec!["uv", "pip", "install", "--upgrade", "requests"]
+    );
+
+    // 4. Yarn Classic NDJSON, text table, and Yarn Berry error resilience
+    let yarn_ndjson = "{\"type\":\"info\",\"data\":\"Checking\"}\n{\"type\":\"table\",\"data\":{\"head\":[\"Package\",\"Current\",\"Wanted\",\"Latest\",\"Package Type\",\"URL\"],\"body\":[[\"@angular/cli\",\"18.0.0\",\"18.2.0\",\"19.0.1\",\"dependencies\",\"https://angular.dev\"]]}}\n";
+    let yarn_parsed = parse_yarn_outdated(yarn_ndjson);
+    assert_eq!(yarn_parsed.len(), 1);
+    assert_eq!(yarn_parsed[0].manager, "yarn");
+    assert_eq!(yarn_parsed[0].name, "@angular/cli");
+    assert_eq!(yarn_parsed[0].latest_version, "19.0.1");
+    assert_eq!(
+        yarn_parsed[0].update_command,
+        "yarn global upgrade @angular/cli"
+    );
+    assert_eq!(
+        build_upgrade_command_argv("yarn", "@angular/cli", &yarn_parsed[0].update_command).unwrap(),
+        vec!["yarn", "global", "upgrade", "@angular/cli"]
+    );
+    let yarn_berry_err =
+        "Usage Error: The 'yarn global' commands have been removed in 2.x - consider using dlx\n";
+    assert!(parse_yarn_outdated(yarn_berry_err).is_empty());
+
+    // 5. Go binaries (`go version -m`) and `go install <pkg>@latest`
+    let go_m = "/home/user/go/bin/go-licenses: go1.27.4\n\tpath\tgithub.com/google/go-licenses\n\tmod\tgithub.com/google/go-licenses\tv1.6.0\th1:abc=\n/home/user/go/bin/gopls: go1.27.4\n\tpath\tgolang.org/x/tools/gopls\n\tmod\tgolang.org/x/tools/gopls\tv0.16.1\th1:xyz=\n/home/user/go/bin/localtool: go1.27.4\n\tpath\texample.com/localtool\n\tmod\texample.com/localtool\t(devel)\n";
+    let go_mods = parse_go_version_m(go_m);
+    assert_eq!(
+        go_mods,
+        vec![
+            GoBinaryModule {
+                pkg_path: "github.com/google/go-licenses".into(),
+                mod_path: "github.com/google/go-licenses".into(),
+                current_version: "v1.6.0".into(),
+            },
+            GoBinaryModule {
+                pkg_path: "golang.org/x/tools/gopls".into(),
+                mod_path: "golang.org/x/tools/gopls".into(),
+                current_version: "v0.16.1".into(),
+            },
+        ]
+    );
+    assert!(build_go_outdated_package(&go_mods[0], "v1.6.0").is_none());
+    let go_out = build_go_outdated_package(&go_mods[1], "v0.17.0").unwrap();
+    assert_eq!(go_out.manager, "go");
+    assert_eq!(go_out.name, "golang.org/x/tools/gopls");
+    assert_eq!(
+        go_out.update_command,
+        "go install golang.org/x/tools/gopls@latest"
+    );
+    assert_eq!(
+        build_upgrade_command_argv("go", &go_out.name, &go_out.update_command).unwrap(),
+        vec!["go", "install", "golang.org/x/tools/gopls@latest"]
+    );
+
+    // 6. Deno dry-run + npm + pnpm + safety checks
+    let deno_out = parse_deno_upgrade_dry_run("Newer version available: 2.1.4 -> 2.2.0\n");
+    assert_eq!(deno_out.len(), 1);
+    assert_eq!(deno_out[0].manager, "deno");
+    assert_eq!(
+        build_upgrade_command_argv("deno", "deno", "deno upgrade").unwrap(),
+        vec!["deno", "upgrade"]
+    );
+    assert!(build_upgrade_command_argv("deno", "other", "deno upgrade").is_none());
+
+    assert_eq!(
+        build_upgrade_command_argv("npm", "@scope/pkg", "npm install -g @scope/pkg@latest")
+            .unwrap(),
+        vec!["npm", "install", "-g", "@scope/pkg@latest"]
+    );
+    assert_eq!(
+        build_upgrade_command_argv("pnpm", "turbo", "pnpm update -g turbo").unwrap(),
+        vec!["pnpm", "update", "-g", "--latest", "turbo"]
+    );
+
+    // Path/flag injection rejection
+    assert!(!validate_safe_package_name("/tmp/local-evil"));
+    assert!(!validate_safe_package_name("-rf"));
+    assert!(!validate_safe_package_name("foo;sh"));
+    assert!(build_upgrade_command_argv("go", "/tmp/local-evil", "").is_none());
+
+    // Policy pre-filter check: non-matching managers are excluded
+    let cancel = CancellationToken::new();
+    let profile = synthetic_profile(OsKind::Linux(LinuxDistro::Ubuntu));
+    let filtered = collect_outdated_packages_filtered(
+        &profile,
+        &["nonexistent_mgr".to_string()],
+        &[],
+        &cancel,
+    );
+    assert!(filtered.checked_managers.is_empty());
+    assert!(filtered.packages.is_empty());
 }

@@ -25,6 +25,7 @@ pub(super) fn collect_macos_installed_apps(
 ) {
     collect_macos_app_bundles(Path::new("/Applications"), apps);
     collect_macos_app_bundles(Path::new("/System/Applications"), apps);
+    collect_macos_app_bundles(Path::new("/System/Cryptexes/App/System/Applications"), apps);
     collect_macos_app_bundles(&paths.home.join("Applications"), apps);
     if profile.has_pkg_manager(PackageManager::Brew) {
         if let Some(out) = run_command_optional("brew", &["list", "--versions"]) {
@@ -36,8 +37,9 @@ pub(super) fn collect_macos_installed_apps(
     }
 }
 
-pub(super) fn macos_remnant_candidates(
+pub(super) fn macos_remnant_candidates_for(
     paths: &StandardPaths,
+    app_filtered: bool,
 ) -> Vec<(PathBuf, RemnantKind, bool, bool)> {
     let library = paths.home.join("Library");
     let mut candidates = vec![
@@ -108,6 +110,38 @@ pub(super) fn macos_remnant_candidates(
             true,
             false,
         ));
+        if app_filtered {
+            candidates.push((
+                PathBuf::from("/Library/LaunchAgents"),
+                RemnantKind::LaunchAgent,
+                true,
+                false,
+            ));
+            candidates.push((
+                PathBuf::from("/Library/Application Support"),
+                RemnantKind::Data,
+                true,
+                false,
+            ));
+            candidates.push((
+                PathBuf::from("/Library/Caches"),
+                RemnantKind::Cache,
+                true,
+                false,
+            ));
+            candidates.push((
+                PathBuf::from("/Library/Logs"),
+                RemnantKind::Log,
+                true,
+                false,
+            ));
+            candidates.push((
+                PathBuf::from("/Library/Preferences"),
+                RemnantKind::Config,
+                true,
+                false,
+            ));
+        }
     }
 
     candidates

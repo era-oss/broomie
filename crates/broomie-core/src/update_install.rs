@@ -1,0 +1,2181 @@
+//! Self-update installer: install-target detection, release asset planning, streaming HTTPS
+//! download with fail-closed SHA-256 verification, per-platform atomic installation, and a
+//! relaunch helper.
+//!
+//! Supported install targets:
+//! - **Standalone binary** (`cargo-dist` `.tar.xz` / `.zip`): verified archive extraction and
+//!   atomic `<exe>.old` swap with rollback (rename-while-running on Windows).
+//! - **macOS `.app` bundle** (`broomie-gui-<tag>-<triple>.dmg`): read-only `hdiutil attach`,
+//!   bundle identity validation, sibling staging via `ditto`, atomic bundle swap with rollback,
+//!   optional native administrator prompt when the install folder is not user-writable, and
+//!   `hdiutil detach`.
+//! - **Linux AppImage** (`broomie-gui-<tag>-<triple>.AppImage`): verified ELF payload swapped
+//!   atomically over `$APPIMAGE` with rollback.
+//! - **Windows MSI** (`broomie-<pkg>-<triple>.msi`): verified installer staged and executed by
+//!   a relaunch helper (`msiexec /passive`) after Broomie exits.
+//! - **Homebrew** (`.../Cellar/<formula>/...`): `brew upgrade <formula>` without a shell.
+//!
+//! No step ever interpolates untrusted data into a shell command line: every external program
+//! is invoked with an explicit argv, and the POSIX relaunch helper runs a constant script that
+//! receives its data as positional parameters.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use broomie_platform::{OsKind, PlatformProfile};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::BroomieError;
+use crate::update::{
+    InstallPackaging, ReleaseAsset, Sha256Hasher, UpdateApplyResult, UpdateCheckResult,
+    UpdatePackage, atomic_swap_binary_with_rollback, atomic_swap_file_from_path,
+    detect_install_packaging_with, extract_binary_from_archive_bytes, parse_sha256_checksum,
+    read_bounded_bytes, run_bounded_binary_command, sha256_hex_matches, validate_https_url,
+};
+
+/// Default `CFBundleIdentifier` of `Broomie.app` (see `scripts/release/package-macos-dmg.sh`).
+pub const BROOMIE_BUNDLE_ID: &str = "dev.broomie.app";
+
+/// Hard upper bound for any downloaded self-update payload (DMG / AppImage / MSI / archive).
+pub const MAX_SELF_UPDATE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+const MAX_ARCHIVE_IN_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+const CHECKSUM_DOC_MAX_BYTES: usize = 1024 * 1024;
+const DOWNLOAD_MAX_TIME_SECS: u64 = 1800;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
+const HOMEBREW_UPGRADE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Installation strategy used to self-update the running Broomie installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UpdateMethod {
+    /// Verified archive extraction + atomic in-place binary swap (`<exe>.old` backup).
+    #[default]
+    BinarySwap,
+    /// macOS: mount verified `.dmg` read-only and atomically replace the `.app` bundle.
+    MacAppBundle,
+    /// Linux: atomically replace the running `.AppImage` with the verified new one.
+    LinuxAppImage,
+    /// Windows: run the verified `.msi` installer after Broomie exits.
+    WindowsInstaller,
+    /// Homebrew-managed install: `brew upgrade <formula>`.
+    Homebrew,
+}
+
+impl UpdateMethod {
+    /// Stable i18n key suffix (`update.method.<key>`).
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::BinarySwap => "update.method.binary_swap",
+            Self::MacAppBundle => "update.method.mac_app_bundle",
+            Self::LinuxAppImage => "update.method.linux_appimage",
+            Self::WindowsInstaller => "update.method.windows_installer",
+            Self::Homebrew => "update.method.homebrew",
+        }
+    }
+
+    /// Short English label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BinarySwap => "Standalone binary (atomic in-place swap)",
+            Self::MacAppBundle => "macOS app bundle (verified DMG -> atomic .app swap)",
+            Self::LinuxAppImage => "Linux AppImage (atomic in-place swap)",
+            Self::WindowsInstaller => "Windows installer (verified MSI)",
+            Self::Homebrew => "Homebrew (brew upgrade)",
+        }
+    }
+}
+
+/// Concrete install location of the running Broomie executable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateInstallTarget {
+    StandaloneBinary {
+        exe: PathBuf,
+    },
+    MacAppBundle {
+        bundle: PathBuf,
+        exe_name: String,
+    },
+    LinuxAppImage {
+        appimage: PathBuf,
+    },
+    WindowsInstaller {
+        exe: PathBuf,
+    },
+    Homebrew {
+        formula: String,
+        relaunch_exe: PathBuf,
+    },
+}
+
+impl UpdateInstallTarget {
+    /// Returns the [`UpdateMethod`] used for this target.
+    pub fn method(&self) -> UpdateMethod {
+        match self {
+            Self::StandaloneBinary { .. } => UpdateMethod::BinarySwap,
+            Self::MacAppBundle { .. } => UpdateMethod::MacAppBundle,
+            Self::LinuxAppImage { .. } => UpdateMethod::LinuxAppImage,
+            Self::WindowsInstaller { .. } => UpdateMethod::WindowsInstaller,
+            Self::Homebrew { .. } => UpdateMethod::Homebrew,
+        }
+    }
+}
+
+/// Detects how the executable at `exe` was installed (reads `$APPIMAGE` and canonicalizes
+/// `exe` to see through Homebrew `bin/` symlinks).
+pub fn detect_update_install_target(exe: &Path, profile: &PlatformProfile) -> UpdateInstallTarget {
+    let appimage_env = std::env::var_os("APPIMAGE").map(|v| v.to_string_lossy().into_owned());
+    let canonical = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    detect_update_install_target_with(&canonical, profile, appimage_env.as_deref())
+}
+
+/// Pure, testable variant of [`detect_update_install_target`].
+pub fn detect_update_install_target_with(
+    exe: &Path,
+    profile: &PlatformProfile,
+    appimage_env: Option<&str>,
+) -> UpdateInstallTarget {
+    if !matches!(profile.os, OsKind::Windows { .. })
+        && let Some((formula, relaunch_exe)) = homebrew_formula_for_exe(exe)
+    {
+        return UpdateInstallTarget::Homebrew {
+            formula,
+            relaunch_exe,
+        };
+    }
+
+    match &profile.os {
+        OsKind::MacOs { .. } => {
+            if let Some(bundle) = enclosing_app_bundle(exe) {
+                let exe_name = exe
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "broomie-gui".to_string());
+                return UpdateInstallTarget::MacAppBundle { bundle, exe_name };
+            }
+        }
+        OsKind::Linux(_) => {
+            if let Some(raw) = appimage_env.map(str::trim).filter(|v| !v.is_empty()) {
+                let appimage = PathBuf::from(raw);
+                if appimage.is_absolute() {
+                    return UpdateInstallTarget::LinuxAppImage { appimage };
+                }
+            }
+        }
+        OsKind::Windows { .. } => {
+            if detect_install_packaging_with(exe, profile, None) == InstallPackaging::PackagedBundle
+            {
+                return UpdateInstallTarget::WindowsInstaller {
+                    exe: exe.to_path_buf(),
+                };
+            }
+        }
+    }
+
+    UpdateInstallTarget::StandaloneBinary {
+        exe: exe.to_path_buf(),
+    }
+}
+
+/// Returns the outermost `*.app` ancestor directory of `exe`, if any.
+pub fn enclosing_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let mut acc = PathBuf::new();
+    for comp in exe.components() {
+        acc.push(comp.as_os_str());
+        if comp
+            .as_os_str()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".app")
+            && acc != exe
+        {
+            return Some(acc);
+        }
+    }
+    None
+}
+
+fn is_valid_formula_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'+'))
+}
+
+/// Parses `<prefix>/Cellar/<formula>/<version>/bin/<exe>` into `(formula, <prefix>/opt/<formula>/bin/<exe>)`.
+pub fn homebrew_formula_for_exe(exe: &Path) -> Option<(String, PathBuf)> {
+    let norm = exe.to_string_lossy().replace('\\', "/");
+    let idx = norm.find("/Cellar/")?;
+    let prefix = &norm[..idx];
+    let rest = &norm[idx + "/Cellar/".len()..];
+    let formula = rest.split('/').next()?;
+    if !is_valid_formula_name(formula) || prefix.is_empty() {
+        return None;
+    }
+    let exe_name = exe.file_name()?.to_string_lossy().into_owned();
+    let relaunch = PathBuf::from(prefix)
+        .join("opt")
+        .join(formula)
+        .join("bin")
+        .join(exe_name);
+    Some((formula.to_string(), relaunch))
+}
+
+/// Resolved download plan for a self-update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateInstallPlan {
+    pub method: UpdateMethod,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub sha256_url: String,
+    pub asset_size: Option<u64>,
+}
+
+fn is_checksum_name(lower: &str) -> bool {
+    lower.ends_with(".sha256")
+        || lower.ends_with(".sha256sum")
+        || lower.ends_with(".sig")
+        || lower.ends_with(".asc")
+        || lower.ends_with(".minisig")
+}
+
+fn is_manifest_name(lower: &str) -> bool {
+    matches!(
+        lower,
+        "sha256sum.txt"
+            | "sha256sums.txt"
+            | "sha256sums"
+            | "checksums.txt"
+            | "sha256.txt"
+            | "sha256.sum"
+    )
+}
+
+/// Selects a desktop bundle asset (`.dmg`, `.appimage`, `.msi`) for `target_triple` with the
+/// given `prefix` (e.g. `broomie-gui-`).
+pub fn select_bundle_asset<'a>(
+    assets: &'a [ReleaseAsset],
+    prefix: &str,
+    target_triple: &str,
+    extension: &str,
+) -> Option<&'a ReleaseAsset> {
+    let ext = extension.to_ascii_lowercase();
+    assets.iter().find(|a| {
+        let lower = a.name.to_ascii_lowercase();
+        lower.starts_with(prefix)
+            && a.name.contains(target_triple)
+            && lower.ends_with(&ext)
+            && !is_checksum_name(&lower)
+    })
+}
+
+/// Finds the checksum document URL for `asset_name`: exact `<asset>.sha256` / `.sha256sum`
+/// sibling first, then a release-wide manifest (`sha256.sum`, `SHA256SUMS`, ...).
+pub fn select_checksum_url(assets: &[ReleaseAsset], asset_name: &str) -> Option<String> {
+    let exact_sha = format!("{asset_name}.sha256");
+    let exact_sum = format!("{asset_name}.sha256sum");
+    assets
+        .iter()
+        .find(|a| a.name == exact_sha || a.name == exact_sum)
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|a| is_manifest_name(&a.name.to_ascii_lowercase()))
+        })
+        .map(|a| a.url.clone())
+}
+
+/// Builds the [`UpdateInstallPlan`] for `target`, picking the matching platform/arch asset and
+/// its SHA-256 checksum document. Fails closed when no asset or checksum is published, or when
+/// any URL is not HTTPS on the GitHub allowlist.
+pub fn plan_update_install(
+    info: &UpdateCheckResult,
+    target: &UpdateInstallTarget,
+    target_triple: &str,
+    package: UpdatePackage,
+) -> Result<UpdateInstallPlan, BroomieError> {
+    if !info.update_available {
+        return Err(BroomieError::Other(format!(
+            "no update available (current={}, latest={})",
+            info.current_version, info.latest_version
+        )));
+    }
+
+    let method = target.method();
+    if method == UpdateMethod::Homebrew {
+        return Ok(UpdateInstallPlan {
+            method,
+            asset_name: String::new(),
+            asset_url: String::new(),
+            sha256_url: String::new(),
+            asset_size: None,
+        });
+    }
+
+    let (asset_name, asset_url, sha256_url, asset_size) = match method {
+        UpdateMethod::BinarySwap => {
+            let name = info
+                .asset_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    BroomieError::Other(format!(
+                        "release v{} publishes no `{}` archive for `{target_triple}`",
+                        info.latest_version,
+                        package.archive_prefix()
+                    ))
+                })?;
+            let url = info
+                .asset_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    BroomieError::Other(
+                        "update check result missing `asset_url`; refusing unverified update"
+                            .to_string(),
+                    )
+                })?;
+            let sha = info
+                .sha256_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    BroomieError::Other(
+                        "update check result missing `sha256_url`; refusing unverified update"
+                            .to_string(),
+                    )
+                })?;
+            let size = info
+                .assets
+                .iter()
+                .find(|a| a.name == name)
+                .and_then(|a| a.size);
+            (name.to_string(), url.to_string(), sha.to_string(), size)
+        }
+        UpdateMethod::MacAppBundle
+        | UpdateMethod::LinuxAppImage
+        | UpdateMethod::WindowsInstaller => {
+            let (prefix, ext) = match method {
+                // Desktop bundles (.app / AppImage) ship both `broomie-gui` and the `broomie`
+                // CLI/daemon, so they always come from the GUI bundle asset.
+                UpdateMethod::MacAppBundle => ("broomie-gui-", ".dmg"),
+                UpdateMethod::LinuxAppImage => ("broomie-gui-", ".appimage"),
+                _ => (package.archive_prefix(), ".msi"),
+            };
+            if info.assets.is_empty() {
+                return Err(BroomieError::Other(
+                    "release asset list unavailable; run a fresh update check".to_string(),
+                ));
+            }
+            let asset =
+                select_bundle_asset(&info.assets, prefix, target_triple, ext).ok_or_else(|| {
+                    BroomieError::Other(format!(
+                        "release v{} publishes no `{prefix}*{target_triple}*{ext}` asset",
+                        info.latest_version
+                    ))
+                })?;
+            let sha = select_checksum_url(&info.assets, &asset.name).ok_or_else(|| {
+                BroomieError::Other(format!(
+                    "release v{} publishes no SHA-256 checksum for `{}`; refusing unverified update",
+                    info.latest_version, asset.name
+                ))
+            })?;
+            (asset.name.clone(), asset.url.clone(), sha, asset.size)
+        }
+        UpdateMethod::Homebrew => unreachable_homebrew()?,
+    };
+
+    validate_https_url(&asset_url, "asset")?;
+    validate_https_url(&sha256_url, "sha256")?;
+    if !is_safe_asset_file_name(&asset_name) {
+        return Err(BroomieError::Other(format!(
+            "refusing release asset with unsafe file name `{asset_name}`"
+        )));
+    }
+
+    Ok(UpdateInstallPlan {
+        method,
+        asset_name,
+        asset_url,
+        sha256_url,
+        asset_size,
+    })
+}
+
+fn unreachable_homebrew() -> Result<(String, String, String, Option<u64>), BroomieError> {
+    Err(BroomieError::Other(
+        "homebrew installs do not download release assets".to_string(),
+    ))
+}
+
+/// Returns `true` if `name` is a plain file name (no separators, traversal, or control chars).
+pub fn is_safe_asset_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.starts_with('-')
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+}
+
+/// Stage of a running self-update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateStage {
+    Checking,
+    Downloading,
+    Verifying,
+    Installing,
+    Finalizing,
+    Completed,
+}
+
+impl UpdateStage {
+    /// i18n key for this stage (`update.stage.<name>`).
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Checking => "update.stage.checking",
+            Self::Downloading => "update.stage.downloading",
+            Self::Verifying => "update.stage.verifying",
+            Self::Installing => "update.stage.installing",
+            Self::Finalizing => "update.stage.finalizing",
+            Self::Completed => "update.stage.completed",
+        }
+    }
+}
+
+/// Live self-update progress streamed as [`crate::CoreEvent::UpdateProgress`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateProgress {
+    pub stage: UpdateStage,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub detail: String,
+}
+
+impl UpdateProgress {
+    /// Creates a progress snapshot for `stage` with a human-readable `detail`.
+    pub fn stage(stage: UpdateStage, detail: impl Into<String>) -> Self {
+        Self {
+            stage,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            detail: detail.into(),
+        }
+    }
+
+    /// Download completion in `0.0..=1.0` when the total size is known.
+    pub fn download_fraction(&self) -> Option<f32> {
+        let total = self.total_bytes.filter(|t| *t > 0)?;
+        Some((self.downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0) as f32)
+    }
+
+    /// Overall self-update completion in `0.0..=1.0` (download dominates the bar).
+    pub fn overall_fraction(&self) -> f32 {
+        match self.stage {
+            UpdateStage::Checking => 0.02,
+            UpdateStage::Downloading => 0.05 + 0.80 * self.download_fraction().unwrap_or(0.0),
+            UpdateStage::Verifying => 0.87,
+            UpdateStage::Installing => 0.92,
+            UpdateStage::Finalizing => 0.97,
+            UpdateStage::Completed => 1.0,
+        }
+    }
+}
+
+/// Inputs for [`run_self_update`].
+#[derive(Debug, Clone, Copy)]
+pub struct SelfUpdateRequest<'a> {
+    pub info: &'a UpdateCheckResult,
+    pub target: &'a UpdateInstallTarget,
+    pub package: UpdatePackage,
+    pub target_triple: &'a str,
+    /// Private directory for staging downloads (e.g. `<cache_dir>/updates`).
+    pub staging_root: &'a Path,
+}
+
+/// Copies `reader` into `writer` while hashing with SHA-256, enforcing `max_bytes`, honoring
+/// `cancel`, and reporting cumulative bytes through `on_bytes`. Returns `(bytes, sha256_hex)`.
+pub fn copy_hashing<R: Read, W: Write>(
+    mut reader: R,
+    writer: &mut W,
+    max_bytes: u64,
+    cancel: &CancellationToken,
+    on_bytes: &mut dyn FnMut(u64),
+) -> Result<(u64, String), BroomieError> {
+    let mut hasher = Sha256Hasher::new();
+    let mut total: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(BroomieError::Io(err)),
+        };
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(BroomieError::Other(format!(
+                "update download exceeds {max_bytes} byte limit"
+            )));
+        }
+        hasher.update(&buf[..n]);
+        writer.write_all(&buf[..n])?;
+        on_bytes(total);
+    }
+    writer.flush()?;
+    Ok((total, hasher.finalize_hex()))
+}
+
+/// Verifies a streamed download: size must match `expected_size` (when published) and the
+/// digest must equal `expected_sha256`. Fail-closed on any mismatch.
+pub fn verify_download(
+    asset_name: &str,
+    actual_bytes: u64,
+    actual_sha256: &str,
+    expected_size: Option<u64>,
+    expected_sha256: &str,
+) -> Result<(), BroomieError> {
+    if actual_bytes == 0 {
+        return Err(BroomieError::Other(format!(
+            "downloaded update `{asset_name}` is empty"
+        )));
+    }
+    if let Some(size) = expected_size
+        && size != actual_bytes
+    {
+        return Err(BroomieError::Other(format!(
+            "size mismatch for `{asset_name}`: expected {size} bytes, got {actual_bytes}"
+        )));
+    }
+    if !sha256_hex_matches(actual_sha256, expected_sha256) {
+        return Err(BroomieError::Other(format!(
+            "SHA-256 verification failed for `{asset_name}`: expected {}, got {actual_sha256}",
+            expected_sha256.trim().to_ascii_lowercase()
+        )));
+    }
+    Ok(())
+}
+
+fn curl_args(url: &str, max_time_secs: u64, max_bytes: u64) -> Vec<String> {
+    vec![
+        "-fsSL".to_string(),
+        "--proto".to_string(),
+        "=https".to_string(),
+        "--proto-redir".to_string(),
+        "=https".to_string(),
+        "--tlsv1.2".to_string(),
+        "--globoff".to_string(),
+        "--max-time".to_string(),
+        max_time_secs.to_string(),
+        "--speed-limit".to_string(),
+        "1024".to_string(),
+        "--speed-time".to_string(),
+        "60".to_string(),
+        "--max-filesize".to_string(),
+        max_bytes.to_string(),
+        "-H".to_string(),
+        "User-Agent: broomie-self-update".to_string(),
+        "--".to_string(),
+        url.to_string(),
+    ]
+}
+
+fn fetch_expected_sha256(sha256_url: &str, asset_name: &str) -> Result<String, BroomieError> {
+    validate_https_url(sha256_url, "sha256")?;
+    let args = curl_args(sha256_url, 30, CHECKSUM_DOC_MAX_BYTES as u64);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let bytes = run_bounded_binary_command(
+        "curl",
+        &arg_refs,
+        Duration::from_secs(35),
+        CHECKSUM_DOC_MAX_BYTES,
+    )?;
+    let text = String::from_utf8_lossy(&bytes);
+    parse_sha256_checksum(&text, asset_name).ok_or_else(|| {
+        BroomieError::Other(format!(
+            "checksum document at `{sha256_url}` has no valid SHA-256 digest for `{asset_name}`; refusing unverified update"
+        ))
+    })
+}
+
+/// Streams `url` into `dest` via `curl` (HTTPS-only, allowlisted host), reporting progress and
+/// honoring `cancel`. Returns `(bytes, sha256_hex)` of what was written.
+fn stream_download(
+    url: &str,
+    dest: &Path,
+    expected_size: Option<u64>,
+    cancel: &CancellationToken,
+    on_progress: &mut dyn FnMut(UpdateProgress),
+) -> Result<(u64, String), BroomieError> {
+    validate_https_url(url, "asset")?;
+    let args = curl_args(url, DOWNLOAD_MAX_TIME_SECS, MAX_SELF_UPDATE_DOWNLOAD_BYTES);
+    let mut child = Command::new("curl")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| BroomieError::CommandFailed {
+            program: "curl".to_string(),
+            reason: e.to_string(),
+        })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| BroomieError::CommandFailed {
+            program: "curl".to_string(),
+            reason: "missing stdout pipe".to_string(),
+        })?;
+    let stderr = child.stderr.take();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)?;
+
+    let done = AtomicBool::new(false);
+    let abort = AtomicBool::new(false);
+    let started = Instant::now();
+    let hard_timeout = Duration::from_secs(DOWNLOAD_MAX_TIME_SECS + 30);
+
+    let (copy_res, wait_res, stderr_bytes) = std::thread::scope(|scope| {
+        let err_handle = scope.spawn(move || read_bounded_bytes(stderr, 64 * 1024));
+        let done_ref = &done;
+        let abort_ref = &abort;
+        let child_ref = &mut child;
+        let watch_handle = scope.spawn(move || {
+            loop {
+                if cancel.is_cancelled()
+                    || abort_ref.load(Ordering::Acquire)
+                    || started.elapsed() >= hard_timeout
+                {
+                    if let Err(err) = child_ref.kill() {
+                        tracing::debug!(%err, "failed killing cancelled update download");
+                    }
+                    return child_ref.wait();
+                }
+                match child_ref.try_wait() {
+                    Ok(Some(status)) => return Ok(status),
+                    Ok(None) => {}
+                    Err(err) => return Err(err),
+                }
+                if done_ref.load(Ordering::Acquire) {
+                    if abort_ref.load(Ordering::Acquire)
+                        && let Err(err) = child_ref.kill()
+                    {
+                        tracing::debug!(%err, "failed killing aborted update download");
+                    }
+                    return child_ref.wait();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+
+        let mut last_emit: Option<Instant> = None;
+        let mut on_bytes = |bytes: u64| {
+            let due = last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_EMIT_INTERVAL);
+            if due {
+                last_emit = Some(Instant::now());
+                on_progress(UpdateProgress {
+                    stage: UpdateStage::Downloading,
+                    downloaded_bytes: bytes,
+                    total_bytes: expected_size,
+                    detail: String::new(),
+                });
+            }
+        };
+        let copy_res = copy_hashing(
+            stdout,
+            &mut file,
+            MAX_SELF_UPDATE_DOWNLOAD_BYTES,
+            cancel,
+            &mut on_bytes,
+        );
+        if copy_res.is_err() {
+            // Abort reading (limit exceeded / cancelled / I/O error): have the watcher kill curl.
+            abort.store(true, Ordering::Release);
+        }
+        done.store(true, Ordering::Release);
+        let wait_res = watch_handle.join();
+        let (err_bytes, _) = err_handle.join().unwrap_or_default();
+        (copy_res, wait_res, err_bytes)
+    });
+
+    if cancel.is_cancelled() {
+        return Err(BroomieError::Cancelled);
+    }
+    let (bytes, digest) = copy_res?;
+    let status = match wait_res {
+        Ok(Ok(status)) => status,
+        Ok(Err(err)) => return Err(BroomieError::Io(err)),
+        Err(_) => {
+            return Err(BroomieError::Other(
+                "update download watcher thread panicked".to_string(),
+            ));
+        }
+    };
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        return Err(BroomieError::CommandFailed {
+            program: "curl".to_string(),
+            reason: if stderr.is_empty() {
+                format!("download failed with status {status}")
+            } else {
+                stderr
+            },
+        });
+    }
+    file.sync_all()?;
+    on_progress(UpdateProgress {
+        stage: UpdateStage::Downloading,
+        downloaded_bytes: bytes,
+        total_bytes: expected_size.or(Some(bytes)),
+        detail: String::new(),
+    });
+    Ok((bytes, digest))
+}
+
+/// Returns `true` if `bytes` start with the ELF magic (`\x7FELF`), as AppImages do.
+pub fn is_elf_payload(head: &[u8]) -> bool {
+    head.starts_with(b"\x7FELF")
+}
+
+/// Returns `true` if `bytes` start with the OLE compound-document magic used by `.msi` files.
+pub fn is_msi_payload(head: &[u8]) -> bool {
+    head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+}
+
+fn read_file_head(path: &Path, n: usize) -> Result<Vec<u8>, BroomieError> {
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; n];
+    let mut filled = 0;
+    while filled < n {
+        match f.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(k) => filled += k,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(BroomieError::Io(err)),
+        }
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
+fn unique_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    format!("{}-{nanos:x}", std::process::id())
+}
+
+/// Downloads, verifies (fail-closed SHA-256 + size), and installs the update described by
+/// `req.info` onto `req.target`, streaming [`UpdateProgress`] to `on_progress`.
+///
+/// Nothing outside `req.staging_root` is modified until the payload has been verified.
+pub fn run_self_update(
+    req: &SelfUpdateRequest<'_>,
+    on_progress: &mut dyn FnMut(UpdateProgress),
+    cancel: &CancellationToken,
+) -> Result<UpdateApplyResult, BroomieError> {
+    let plan = plan_update_install(req.info, req.target, req.target_triple, req.package)?;
+    let mut result = UpdateApplyResult {
+        previous_version: req.info.current_version.clone(),
+        new_version: req.info.latest_version.clone(),
+        binary_path: PathBuf::new(),
+        sha256_verified: String::new(),
+        backup_path: None,
+        method: plan.method,
+        restart_required: true,
+        relaunch_path: None,
+        pending_installer: None,
+    };
+
+    if let UpdateInstallTarget::Homebrew {
+        formula,
+        relaunch_exe,
+    } = req.target
+    {
+        on_progress(UpdateProgress::stage(
+            UpdateStage::Installing,
+            format!("brew upgrade {formula}"),
+        ));
+        run_homebrew_upgrade(formula, cancel)?;
+        result.binary_path = relaunch_exe.clone();
+        result.relaunch_path = Some(relaunch_exe.clone());
+        on_progress(UpdateProgress::stage(
+            UpdateStage::Completed,
+            "Homebrew upgrade finished",
+        ));
+        return Ok(result);
+    }
+
+    on_progress(UpdateProgress::stage(
+        UpdateStage::Verifying,
+        format!("Fetching SHA-256 checksum for {}", plan.asset_name),
+    ));
+    let expected_sha = fetch_expected_sha256(&plan.sha256_url, &plan.asset_name)?;
+    if cancel.is_cancelled() {
+        return Err(BroomieError::Cancelled);
+    }
+
+    std::fs::create_dir_all(req.staging_root)?;
+    let staging = tempfile::Builder::new()
+        .prefix("broomie-update-")
+        .tempdir_in(req.staging_root)?;
+    let download_path = staging.path().join(&plan.asset_name);
+
+    on_progress(UpdateProgress {
+        stage: UpdateStage::Downloading,
+        downloaded_bytes: 0,
+        total_bytes: plan.asset_size,
+        detail: plan.asset_name.clone(),
+    });
+    let (bytes, digest) = stream_download(
+        &plan.asset_url,
+        &download_path,
+        plan.asset_size,
+        cancel,
+        on_progress,
+    )?;
+
+    on_progress(UpdateProgress {
+        stage: UpdateStage::Verifying,
+        downloaded_bytes: bytes,
+        total_bytes: Some(bytes),
+        detail: format!("SHA-256 {expected_sha}"),
+    });
+    if let Err(err) = verify_download(
+        &plan.asset_name,
+        bytes,
+        &digest,
+        plan.asset_size,
+        &expected_sha,
+    ) {
+        if let Err(rm_err) = std::fs::remove_file(&download_path) {
+            tracing::debug!(%rm_err, "failed removing rejected update payload");
+        }
+        return Err(err);
+    }
+    result.sha256_verified = expected_sha;
+    if cancel.is_cancelled() {
+        return Err(BroomieError::Cancelled);
+    }
+
+    on_progress(UpdateProgress::stage(
+        UpdateStage::Installing,
+        plan.method.label().to_string(),
+    ));
+    match req.target {
+        UpdateInstallTarget::StandaloneBinary { exe } => {
+            if bytes > MAX_ARCHIVE_IN_MEMORY_BYTES {
+                return Err(BroomieError::Other(format!(
+                    "update archive `{}` exceeds {MAX_ARCHIVE_IN_MEMORY_BYTES} byte limit",
+                    plan.asset_name
+                )));
+            }
+            let archive = std::fs::read(&download_path)?;
+            let binary = extract_binary_from_archive_bytes(
+                &archive,
+                &plan.asset_name,
+                req.package.binary_name(),
+            )?;
+            result.backup_path = atomic_swap_binary_with_rollback(&binary, exe)?;
+            result.binary_path = exe.clone();
+            result.relaunch_path = Some(exe.clone());
+        }
+        UpdateInstallTarget::LinuxAppImage { appimage } => {
+            let head = read_file_head(&download_path, 4)?;
+            if !is_elf_payload(&head) {
+                return Err(BroomieError::Other(format!(
+                    "verified asset `{}` is not an ELF AppImage",
+                    plan.asset_name
+                )));
+            }
+            result.backup_path = atomic_swap_file_from_path(&download_path, appimage)?;
+            result.binary_path = appimage.clone();
+            result.relaunch_path = Some(appimage.clone());
+        }
+        UpdateInstallTarget::MacAppBundle { bundle, exe_name } => {
+            result.backup_path = install_macos_dmg(&download_path, bundle, exe_name, cancel)?;
+            result.binary_path = bundle.join("Contents").join("MacOS").join(exe_name);
+            result.relaunch_path = Some(bundle.clone());
+        }
+        UpdateInstallTarget::WindowsInstaller { exe } => {
+            let head = read_file_head(&download_path, 8)?;
+            if !is_msi_payload(&head) {
+                return Err(BroomieError::Other(format!(
+                    "verified asset `{}` is not a Windows Installer package",
+                    plan.asset_name
+                )));
+            }
+            let persisted = req.staging_root.join(&plan.asset_name);
+            if std::fs::symlink_metadata(&persisted).is_ok() {
+                std::fs::remove_file(&persisted)?;
+            }
+            std::fs::rename(&download_path, &persisted)
+                .or_else(|_| std::fs::copy(&download_path, &persisted).map(|_| ()))?;
+            result.binary_path = exe.clone();
+            result.relaunch_path = Some(exe.clone());
+            result.pending_installer = Some(persisted);
+        }
+        UpdateInstallTarget::Homebrew { .. } => {}
+    }
+
+    on_progress(UpdateProgress::stage(
+        UpdateStage::Finalizing,
+        "Cleaning up staged files",
+    ));
+    drop(staging);
+    on_progress(UpdateProgress {
+        stage: UpdateStage::Completed,
+        downloaded_bytes: bytes,
+        total_bytes: Some(bytes),
+        detail: format!("v{} -> v{}", result.previous_version, result.new_version),
+    });
+    Ok(result)
+}
+
+fn run_homebrew_upgrade(formula: &str, cancel: &CancellationToken) -> Result<(), BroomieError> {
+    if !is_valid_formula_name(formula) {
+        return Err(BroomieError::Other(format!(
+            "refusing invalid Homebrew formula name `{formula}`"
+        )));
+    }
+    let brew = [
+        "/opt/homebrew/bin/brew",
+        "/usr/local/bin/brew",
+        "/home/linuxbrew/.linuxbrew/bin/brew",
+    ]
+    .into_iter()
+    .find(|p| Path::new(p).is_file())
+    .unwrap_or("brew");
+    let args = vec![
+        "upgrade".to_string(),
+        "--formula".to_string(),
+        formula.to_string(),
+    ];
+    crate::safety::run_bounded_cli_command(brew, &args, HOMEBREW_UPGRADE_TIMEOUT, None, cancel)
+        .map(|_| ())
+}
+
+// ---------------------------------------------------------------------------------------------
+// macOS `.app` bundle helpers (pure helpers are cross-platform so they stay unit-testable).
+// ---------------------------------------------------------------------------------------------
+
+fn xml_unescape(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Returns every `<string>` value that directly follows `<key>{key}</key>` in an XML plist.
+pub fn plist_string_values(plist_xml: &str, key: &str) -> Vec<String> {
+    let needle = format!("<key>{key}</key>");
+    let mut out = Vec::new();
+    let mut rest = plist_xml;
+    while let Some(idx) = rest.find(&needle) {
+        rest = &rest[idx + needle.len()..];
+        let trimmed = rest.trim_start();
+        if let Some(after_open) = trimmed.strip_prefix("<string>")
+            && let Some(end) = after_open.find("</string>")
+        {
+            out.push(xml_unescape(&after_open[..end]));
+        }
+    }
+    out
+}
+
+/// Parses the mount point from `hdiutil attach -plist` output (first `mount-point` entry).
+pub fn parse_hdiutil_mount_point(plist_xml: &str) -> Option<PathBuf> {
+    plist_string_values(plist_xml, "mount-point")
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .find(|s| s.starts_with('/'))
+        .map(PathBuf::from)
+}
+
+/// Extracts `CFBundleIdentifier` from an XML `Info.plist`.
+pub fn parse_bundle_identifier(info_plist_xml: &str) -> Option<String> {
+    plist_string_values(info_plist_xml, "CFBundleIdentifier")
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .find(|s| !s.is_empty())
+}
+
+/// Reads `CFBundleIdentifier` from `<bundle>/Contents/Info.plist` (XML plists only).
+pub fn read_bundle_identifier(bundle: &Path) -> Option<String> {
+    let plist = bundle.join("Contents").join("Info.plist");
+    let meta = std::fs::symlink_metadata(&plist).ok()?;
+    if !meta.file_type().is_file() || meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(plist).ok()?;
+    parse_bundle_identifier(&raw)
+}
+
+/// Locates the `*.app` bundle at the top level of `dir` (a mounted DMG), preferring
+/// `preferred_name` and refusing symlinked bundles.
+pub fn find_app_bundle_in_dir(
+    dir: &Path,
+    preferred_name: Option<&str>,
+) -> Result<PathBuf, BroomieError> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.to_ascii_lowercase().ends_with(".app") {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(entry.path())?;
+        if meta.file_type().is_dir() {
+            candidates.push(entry.path());
+        }
+    }
+    if let Some(pref) = preferred_name
+        && let Some(hit) = candidates
+            .iter()
+            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy() == pref))
+    {
+        return Ok(hit.clone());
+    }
+    match candidates.len() {
+        1 => Ok(candidates.remove(0)),
+        0 => Err(BroomieError::NotFound(format!(
+            "no .app bundle found in `{}`",
+            dir.display()
+        ))),
+        _ => Err(BroomieError::Other(format!(
+            "ambiguous update image: multiple .app bundles in `{}`",
+            dir.display()
+        ))),
+    }
+}
+
+/// Validates bundle structure: real directory (not symlink), `Contents/Info.plist`, regular
+/// non-empty `Contents/MacOS/<exe_name>`, and `CFBundleIdentifier == expected_id`.
+pub fn validate_app_bundle(
+    bundle: &Path,
+    exe_name: &str,
+    expected_id: &str,
+) -> Result<(), BroomieError> {
+    let meta = std::fs::symlink_metadata(bundle)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(BroomieError::Other(format!(
+            "`{}` is not a real .app bundle directory",
+            bundle.display()
+        )));
+    }
+    let exe = bundle.join("Contents").join("MacOS").join(exe_name);
+    let exe_meta = std::fs::symlink_metadata(&exe).map_err(|_| {
+        BroomieError::Other(format!(
+            "bundle `{}` is missing Contents/MacOS/{exe_name}",
+            bundle.display()
+        ))
+    })?;
+    if !exe_meta.file_type().is_file() || exe_meta.len() == 0 {
+        return Err(BroomieError::Other(format!(
+            "bundle executable `{}` is not a non-empty regular file",
+            exe.display()
+        )));
+    }
+    let id = read_bundle_identifier(bundle).ok_or_else(|| {
+        BroomieError::Other(format!(
+            "bundle `{}` has no readable CFBundleIdentifier",
+            bundle.display()
+        ))
+    })?;
+    if id != expected_id {
+        return Err(BroomieError::Other(format!(
+            "bundle identifier mismatch: expected `{expected_id}`, found `{id}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Recursively copies the *contents* of `src` into existing directory `dst`, refusing
+/// symlinks that point outside `src` (portable stand-in for `ditto` in tests).
+pub fn copy_dir_contents(src: &Path, dst: &Path) -> Result<(), BroomieError> {
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let meta = std::fs::symlink_metadata(&from)?;
+        if meta.file_type().is_dir() {
+            std::fs::create_dir(&to)?;
+            copy_dir_contents(&from, &to)?;
+        } else if meta.file_type().is_file() {
+            std::fs::copy(&from, &to)?;
+        } else {
+            return Err(BroomieError::Other(format!(
+                "refusing to copy non-regular bundle entry `{}`",
+                from.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Atomically replaces `current_bundle` with a copy of `new_bundle_src`:
+/// stage sibling `.<Name>.app.update-*` via `copy_fn`, validate it, rename current to
+/// `.<Name>.app.old-*`, rename staged into place, and roll back on any failure.
+/// Returns the backup path if it could not be removed after success.
+pub fn swap_app_bundle_with<C, R>(
+    new_bundle_src: &Path,
+    current_bundle: &Path,
+    exe_name: &str,
+    expected_id: &str,
+    mut copy_fn: C,
+    mut rename_fn: R,
+) -> Result<Option<PathBuf>, BroomieError>
+where
+    C: FnMut(&Path, &Path) -> Result<(), BroomieError>,
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    validate_app_bundle(new_bundle_src, exe_name, expected_id)?;
+    let cur_meta = std::fs::symlink_metadata(current_bundle)?;
+    if cur_meta.file_type().is_symlink() || !cur_meta.file_type().is_dir() {
+        return Err(BroomieError::Other(format!(
+            "refusing to replace non-directory or symlinked bundle `{}`",
+            current_bundle.display()
+        )));
+    }
+    let parent = current_bundle
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| BroomieError::Other("current bundle has no parent directory".into()))?;
+    let name = current_bundle
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| BroomieError::Other("current bundle has no file name".into()))?;
+    let suffix = unique_suffix();
+    let staged = parent.join(format!(".{name}.update-{suffix}"));
+    let backup = parent.join(format!(".{name}.old-{suffix}"));
+
+    let cleanup_staged = |path: &Path| {
+        if std::fs::symlink_metadata(path).is_ok()
+            && let Err(err) = std::fs::remove_dir_all(path)
+        {
+            tracing::warn!(%err, path = %path.display(), "failed removing staged update bundle");
+        }
+    };
+
+    std::fs::create_dir(&staged)?;
+    if let Err(err) = copy_fn(new_bundle_src, &staged) {
+        cleanup_staged(&staged);
+        return Err(err);
+    }
+    if let Err(err) = validate_app_bundle(&staged, exe_name, expected_id) {
+        cleanup_staged(&staged);
+        return Err(err);
+    }
+
+    if let Err(err) = rename_fn(current_bundle, &backup) {
+        cleanup_staged(&staged);
+        return Err(BroomieError::Other(format!(
+            "failed to move current bundle aside: {err}"
+        )));
+    }
+    if let Err(err) = rename_fn(&staged, current_bundle) {
+        if let Err(rb_err) = std::fs::rename(&backup, current_bundle) {
+            tracing::error!(%rb_err, path = %current_bundle.display(), "bundle rollback failed");
+        }
+        cleanup_staged(&staged);
+        return Err(BroomieError::Other(format!(
+            "failed to install new bundle into {} (rolled back): {err}",
+            current_bundle.display()
+        )));
+    }
+
+    match std::fs::remove_dir_all(&backup) {
+        Ok(()) => Ok(None),
+        Err(err) => {
+            tracing::warn!(%err, path = %backup.display(), "failed removing old bundle backup");
+            Ok(Some(backup))
+        }
+    }
+}
+
+/// Returns `true` if a file can be created in `dir` by the current user.
+pub fn is_dir_writable(dir: &Path) -> bool {
+    tempfile::Builder::new()
+        .prefix(".broomie-write-probe-")
+        .tempfile_in(dir)
+        .is_ok()
+}
+
+#[cfg(target_os = "macos")]
+struct DmgMount {
+    mount_point: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for DmgMount {
+    fn drop(&mut self) {
+        let mp = self.mount_point.to_string_lossy().into_owned();
+        for extra in [None, Some("-force")] {
+            let mut args: Vec<&str> = vec!["detach", mp.as_str(), "-quiet"];
+            if let Some(flag) = extra {
+                args.push(flag);
+            }
+            match run_bounded_binary_command("hdiutil", &args, Duration::from_secs(60), 64 * 1024) {
+                Ok(_) => return,
+                Err(err) => tracing::warn!(%err, mount = %mp, "hdiutil detach failed"),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_dmg(
+    dmg: &Path,
+    bundle: &Path,
+    exe_name: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<PathBuf>, BroomieError> {
+    let mount_root = tempfile::Builder::new().prefix("broomie-dmg-").tempdir()?;
+    let dmg_str = dmg.to_string_lossy().into_owned();
+    let root_str = mount_root.path().to_string_lossy().into_owned();
+    let plist = run_bounded_binary_command(
+        "hdiutil",
+        &[
+            "attach",
+            "-nobrowse",
+            "-readonly",
+            "-noautoopen",
+            "-mountrandom",
+            root_str.as_str(),
+            "-plist",
+            dmg_str.as_str(),
+        ],
+        Duration::from_secs(180),
+        4 * 1024 * 1024,
+    )?;
+    let mount_point = parse_hdiutil_mount_point(&String::from_utf8_lossy(&plist))
+        .ok_or_else(|| BroomieError::Other("hdiutil attach returned no mount point".into()))?;
+    let mount = DmgMount { mount_point };
+    if cancel.is_cancelled() {
+        return Err(BroomieError::Cancelled);
+    }
+
+    let preferred = bundle.file_name().map(|n| n.to_string_lossy().into_owned());
+    let new_app = find_app_bundle_in_dir(&mount.mount_point, preferred.as_deref())
+        .or_else(|_| find_app_bundle_in_dir(&mount.mount_point, Some("Broomie.app")))?;
+    let expected_id =
+        read_bundle_identifier(bundle).unwrap_or_else(|| BROOMIE_BUNDLE_ID.to_string());
+    validate_app_bundle(&new_app, exe_name, &expected_id)?;
+
+    let parent = bundle
+        .parent()
+        .ok_or_else(|| BroomieError::Other("app bundle has no parent directory".into()))?;
+    let backup = if is_dir_writable(parent) {
+        swap_app_bundle_with(
+            &new_app,
+            bundle,
+            exe_name,
+            &expected_id,
+            ditto_copy,
+            |a, b| std::fs::rename(a, b),
+        )?
+    } else {
+        swap_app_bundle_privileged(&new_app, bundle)?;
+        validate_app_bundle(bundle, exe_name, &expected_id)?;
+        None
+    };
+    drop(mount);
+    Ok(backup)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_macos_dmg(
+    _dmg: &Path,
+    _bundle: &Path,
+    _exe_name: &str,
+    _cancel: &CancellationToken,
+) -> Result<Option<PathBuf>, BroomieError> {
+    Err(BroomieError::Other(
+        "macOS .app bundle self-update requires macOS".to_string(),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn ditto_copy(src: &Path, dst: &Path) -> Result<(), BroomieError> {
+    let src_s = src.to_string_lossy().into_owned();
+    let dst_s = dst.to_string_lossy().into_owned();
+    run_bounded_binary_command(
+        "/usr/bin/ditto",
+        &["--", src_s.as_str(), dst_s.as_str()],
+        Duration::from_secs(300),
+        64 * 1024,
+    )
+    .map(|_| ())
+}
+
+/// Swaps the bundle with a native macOS administrator prompt. All paths are passed through
+/// `osascript` argv and shell-quoted with AppleScript `quoted form of` (no interpolation).
+#[cfg(target_os = "macos")]
+fn swap_app_bundle_privileged(new_app: &Path, bundle: &Path) -> Result<(), BroomieError> {
+    let parent = bundle
+        .parent()
+        .ok_or_else(|| BroomieError::Other("app bundle has no parent directory".into()))?;
+    let name = bundle
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| BroomieError::Other("app bundle has no file name".into()))?;
+    let suffix = unique_suffix();
+    let staged = parent.join(format!(".{name}.update-{suffix}"));
+    let backup = parent.join(format!(".{name}.old-{suffix}"));
+    let script = [
+        "on run argv",
+        "set srcApp to quoted form of (item 1 of argv)",
+        "set dstApp to quoted form of (item 2 of argv)",
+        "set stageApp to quoted form of (item 3 of argv)",
+        "set backupApp to quoted form of (item 4 of argv)",
+        "do shell script \"/usr/bin/ditto \" & srcApp & \" \" & stageApp & \" || { /bin/rm -rf \" & stageApp & \"; exit 1; }; /bin/mv \" & dstApp & \" \" & backupApp & \" || { /bin/rm -rf \" & stageApp & \"; exit 1; }; if /bin/mv \" & stageApp & \" \" & dstApp & \"; then /bin/rm -rf \" & backupApp & \"; else /bin/mv \" & backupApp & \" \" & dstApp & \"; /bin/rm -rf \" & stageApp & \"; exit 1; fi\" with prompt \"Broomie needs administrator access to install the update.\" with administrator privileges",
+        "end run",
+    ];
+    let mut args: Vec<String> = Vec::new();
+    for line in script {
+        args.push("-e".to_string());
+        args.push(line.to_string());
+    }
+    args.push("--".to_string());
+    for p in [new_app, bundle, staged.as_path(), backup.as_path()] {
+        args.push(p.to_string_lossy().into_owned());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_bounded_binary_command(
+        "/usr/bin/osascript",
+        &arg_refs,
+        Duration::from_secs(600),
+        64 * 1024,
+    )
+    .map(|_| ())
+    .map_err(|err| {
+        BroomieError::ElevationAuthFailed(format!(
+            "administrator authorization for updating {} failed: {err}",
+            bundle.display()
+        ))
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Relaunch helper
+// ---------------------------------------------------------------------------------------------
+
+/// Constant POSIX script: waits (max ~60s) for PID `$1` to exit, then `exec`s the remaining argv.
+pub const POSIX_RELAUNCH_SCRIPT: &str = "pid=\"$1\"; shift; n=0; while kill -0 \"$pid\" 2>/dev/null; do n=$((n+1)); [ \"$n\" -gt 600 ] && break; sleep 0.1; done; exec \"$@\"";
+
+/// Builds the program + argv that relaunches Broomie after `result` (pure, testable).
+/// Returns `None` when there is nothing to relaunch.
+pub fn relaunch_command_argv(result: &UpdateApplyResult, is_macos: bool) -> Option<Vec<String>> {
+    let target = result.relaunch_path.as_ref()?;
+    let target_s = target.to_string_lossy().into_owned();
+    if is_macos
+        && target_s
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+            .ends_with(".app")
+    {
+        Some(vec![
+            "/usr/bin/open".to_string(),
+            "-n".to_string(),
+            target_s,
+        ])
+    } else {
+        Some(vec![target_s])
+    }
+}
+
+/// Spawns a detached helper that waits for the current process to exit, then (Windows) runs
+/// any pending verified installer and relaunches the updated Broomie. The caller should quit
+/// right after this returns `Ok`.
+pub fn spawn_relaunch_after_exit(result: &UpdateApplyResult) -> Result<(), BroomieError> {
+    let pid = std::process::id();
+    spawn_relaunch_impl(result, pid)
+}
+
+#[cfg(unix)]
+fn spawn_relaunch_impl(result: &UpdateApplyResult, pid: u32) -> Result<(), BroomieError> {
+    use std::os::unix::process::CommandExt;
+
+    let argv = relaunch_command_argv(result, cfg!(target_os = "macos"))
+        .ok_or_else(|| BroomieError::Other("no relaunch target recorded for update".into()))?;
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(POSIX_RELAUNCH_SCRIPT)
+        .arg("broomie-relaunch")
+        .arg(pid.to_string())
+        .args(&argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| BroomieError::CommandFailed {
+            program: "/bin/sh".to_string(),
+            reason: e.to_string(),
+        })
+}
+
+/// PowerShell relaunch helper (parameters are bound by `-File`, never evaluated as code).
+#[cfg(windows)]
+const WINDOWS_RELAUNCH_PS1: &str = r#"param([int]$WaitPid, [string]$Exe, [string]$Msi = '')
+try { Wait-Process -Id $WaitPid -Timeout 60 -ErrorAction SilentlyContinue } catch {}
+if ($Msi -ne '') {
+  $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', ('"' + $Msi + '"'), '/passive', '/norestart') -Wait -PassThru
+  if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { exit $p.ExitCode }
+}
+if ($Exe -ne '' -and (Test-Path -LiteralPath $Exe)) { Start-Process -FilePath $Exe }
+"#;
+
+#[cfg(windows)]
+fn spawn_relaunch_impl(result: &UpdateApplyResult, pid: u32) -> Result<(), BroomieError> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let exe = result
+        .relaunch_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let msi = result
+        .pending_installer
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if exe.is_empty() && msi.is_empty() {
+        return Err(BroomieError::Other(
+            "no relaunch target recorded for update".into(),
+        ));
+    }
+    let mut script = tempfile::Builder::new()
+        .prefix("broomie-relaunch-")
+        .suffix(".ps1")
+        .tempfile()?;
+    script.write_all(WINDOWS_RELAUNCH_PS1.as_bytes())?;
+    script.as_file().sync_all()?;
+    let (_file, script_path) = script.keep().map_err(|e| BroomieError::Io(e.error))?;
+
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+    ])
+    .arg(&script_path)
+    .arg("-WaitPid")
+    .arg(pid.to_string())
+    .arg("-Exe")
+    .arg(&exe)
+    .arg("-Msi")
+    .arg(&msi)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| BroomieError::CommandFailed {
+            program: "powershell.exe".to_string(),
+            reason: e.to_string(),
+        })
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use broomie_platform::{LinuxDistro, PrivilegeLevel};
+
+    use super::*;
+    use crate::update::sha256_hex;
+
+    fn profile_for(os: OsKind, arch: &str) -> PlatformProfile {
+        PlatformProfile {
+            os,
+            arch: arch.to_string(),
+            hostname: "test-host".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        }
+    }
+
+    fn mac() -> PlatformProfile {
+        profile_for(
+            OsKind::MacOs {
+                version: "15.2".to_string(),
+            },
+            "aarch64",
+        )
+    }
+
+    fn linux() -> PlatformProfile {
+        profile_for(OsKind::Linux(LinuxDistro::Arch), "x86_64")
+    }
+
+    fn windows() -> PlatformProfile {
+        profile_for(
+            OsKind::Windows {
+                build: "26100".to_string(),
+            },
+            "x86_64",
+        )
+    }
+
+    fn asset(name: &str) -> ReleaseAsset {
+        ReleaseAsset {
+            name: name.to_string(),
+            url: format!("https://github.com/era-oss/broomie/releases/download/v0.7.0/{name}"),
+            size: Some(1234),
+        }
+    }
+
+    fn v070_release() -> UpdateCheckResult {
+        let names = [
+            "broomie-cli-installer.sh",
+            "broomie-gui-installer.sh",
+            "broomie-cli-x86_64-unknown-linux-gnu.tar.xz",
+            "broomie-cli-x86_64-unknown-linux-gnu.tar.xz.sha256",
+            "broomie-gui-x86_64-unknown-linux-gnu.tar.xz",
+            "broomie-gui-x86_64-unknown-linux-gnu.tar.xz.sha256",
+            "broomie-gui-v0.7.0-x86_64-unknown-linux-gnu.AppImage",
+            "broomie-gui-v0.7.0-x86_64-unknown-linux-gnu.AppImage.sha256",
+            "broomie-gui-v0.7.0-aarch64-unknown-linux-gnu.AppImage",
+            "broomie-gui-v0.7.0-aarch64-unknown-linux-gnu.AppImage.sha256",
+            "broomie-gui-aarch64-apple-darwin.tar.xz",
+            "broomie-gui-aarch64-apple-darwin.tar.xz.sha256",
+            "broomie-gui-v0.7.0-aarch64-apple-darwin.dmg",
+            "broomie-gui-v0.7.0-aarch64-apple-darwin.dmg.sha256",
+            "broomie-gui-v0.7.0-x86_64-apple-darwin.dmg",
+            "broomie-gui-v0.7.0-x86_64-apple-darwin.dmg.sha256",
+            "broomie-gui-x86_64-pc-windows-msvc.msi",
+            "broomie-gui-x86_64-pc-windows-msvc.msi.sha256",
+            "broomie-cli-x86_64-pc-windows-msvc.msi",
+            "broomie-cli-x86_64-pc-windows-msvc.msi.sha256",
+            "broomie-gui-x86_64-pc-windows-msvc.zip",
+            "broomie-gui-x86_64-pc-windows-msvc.zip.sha256",
+            "sha256.sum",
+        ];
+        let assets: Vec<ReleaseAsset> = names.iter().map(|n| asset(n)).collect();
+        let gui_linux = asset("broomie-gui-x86_64-unknown-linux-gnu.tar.xz");
+        UpdateCheckResult {
+            current_version: "0.6.0".to_string(),
+            latest_version: "0.7.0".to_string(),
+            update_available: true,
+            release_url: "https://github.com/era-oss/broomie/releases/tag/v0.7.0".to_string(),
+            asset_name: Some(gui_linux.name.clone()),
+            asset_url: Some(gui_linux.url.clone()),
+            sha256_url: Some(format!("{}.sha256", gui_linux.url)),
+            assets,
+            ..UpdateCheckResult::default()
+        }
+    }
+
+    #[test]
+    fn detect_install_target_covers_every_platform_and_homebrew() {
+        assert_eq!(
+            detect_update_install_target_with(
+                Path::new("/Applications/Broomie.app/Contents/MacOS/broomie-gui"),
+                &mac(),
+                None
+            ),
+            UpdateInstallTarget::MacAppBundle {
+                bundle: PathBuf::from("/Applications/Broomie.app"),
+                exe_name: "broomie-gui".to_string(),
+            }
+        );
+        assert_eq!(
+            detect_update_install_target_with(Path::new("/usr/local/bin/broomie"), &mac(), None),
+            UpdateInstallTarget::StandaloneBinary {
+                exe: PathBuf::from("/usr/local/bin/broomie")
+            }
+        );
+        assert_eq!(
+            detect_update_install_target_with(
+                Path::new("/opt/homebrew/Cellar/broomie/0.6.0/bin/broomie"),
+                &mac(),
+                None
+            ),
+            UpdateInstallTarget::Homebrew {
+                formula: "broomie".to_string(),
+                relaunch_exe: PathBuf::from("/opt/homebrew/opt/broomie/bin/broomie"),
+            }
+        );
+        assert_eq!(
+            detect_update_install_target_with(
+                Path::new("/tmp/.mount_BroomiXYZ/usr/bin/broomie-gui"),
+                &linux(),
+                Some("/home/u/Apps/broomie-gui.AppImage")
+            ),
+            UpdateInstallTarget::LinuxAppImage {
+                appimage: PathBuf::from("/home/u/Apps/broomie-gui.AppImage")
+            }
+        );
+        // Relative APPIMAGE values are ignored (fail-safe to standalone).
+        assert!(matches!(
+            detect_update_install_target_with(
+                Path::new("/home/u/.cargo/bin/broomie-gui"),
+                &linux(),
+                Some("relative.AppImage")
+            ),
+            UpdateInstallTarget::StandaloneBinary { .. }
+        ));
+        assert_eq!(
+            detect_update_install_target_with(
+                Path::new(r"C:\Program Files\broomie-gui\bin\broomie-gui.exe"),
+                &windows(),
+                None
+            )
+            .method(),
+            UpdateMethod::WindowsInstaller
+        );
+        assert_eq!(
+            detect_update_install_target_with(
+                Path::new(r"C:\Users\alice\.cargo\bin\broomie-gui.exe"),
+                &windows(),
+                None
+            )
+            .method(),
+            UpdateMethod::BinarySwap
+        );
+        assert_eq!(
+            homebrew_formula_for_exe(Path::new("/home/linuxbrew/.linuxbrew/Cellar/-evil/1/bin/x")),
+            None
+        );
+    }
+
+    #[test]
+    fn plan_selects_matching_asset_for_every_platform_arch_and_install_kind() {
+        let info = v070_release();
+        let bundle = |p: &str| UpdateInstallTarget::MacAppBundle {
+            bundle: PathBuf::from(p),
+            exe_name: "broomie-gui".to_string(),
+        };
+
+        let mac_arm = plan_update_install(
+            &info,
+            &bundle("/Applications/Broomie.app"),
+            "aarch64-apple-darwin",
+            UpdatePackage::Gui,
+        )
+        .expect("mac arm64 plan");
+        assert_eq!(mac_arm.method, UpdateMethod::MacAppBundle);
+        assert_eq!(
+            mac_arm.asset_name,
+            "broomie-gui-v0.7.0-aarch64-apple-darwin.dmg"
+        );
+        assert!(
+            mac_arm
+                .sha256_url
+                .ends_with("aarch64-apple-darwin.dmg.sha256")
+        );
+        assert_eq!(mac_arm.asset_size, Some(1234));
+
+        let mac_x64 = plan_update_install(
+            &info,
+            &bundle("/Applications/Broomie.app"),
+            "x86_64-apple-darwin",
+            UpdatePackage::Gui,
+        )
+        .expect("mac x86_64 plan");
+        assert_eq!(
+            mac_x64.asset_name,
+            "broomie-gui-v0.7.0-x86_64-apple-darwin.dmg"
+        );
+
+        // Bundled CLI inside Broomie.app updates the whole bundle from the GUI DMG.
+        let mac_cli = plan_update_install(
+            &info,
+            &bundle("/Applications/Broomie.app"),
+            "aarch64-apple-darwin",
+            UpdatePackage::Cli,
+        )
+        .expect("bundled cli plan");
+        assert_eq!(mac_cli.asset_name, mac_arm.asset_name);
+
+        let appimage = plan_update_install(
+            &info,
+            &UpdateInstallTarget::LinuxAppImage {
+                appimage: PathBuf::from("/home/u/broomie.AppImage"),
+            },
+            "aarch64-unknown-linux-gnu",
+            UpdatePackage::Gui,
+        )
+        .expect("appimage plan");
+        assert_eq!(
+            appimage.asset_name,
+            "broomie-gui-v0.7.0-aarch64-unknown-linux-gnu.AppImage"
+        );
+        assert!(appimage.sha256_url.ends_with(".AppImage.sha256"));
+
+        let standalone = plan_update_install(
+            &info,
+            &UpdateInstallTarget::StandaloneBinary {
+                exe: PathBuf::from("/home/u/.cargo/bin/broomie-gui"),
+            },
+            "x86_64-unknown-linux-gnu",
+            UpdatePackage::Gui,
+        )
+        .expect("tar.xz plan");
+        assert_eq!(standalone.method, UpdateMethod::BinarySwap);
+        assert_eq!(
+            standalone.asset_name,
+            "broomie-gui-x86_64-unknown-linux-gnu.tar.xz"
+        );
+
+        let win_gui = plan_update_install(
+            &info,
+            &UpdateInstallTarget::WindowsInstaller {
+                exe: PathBuf::from(r"C:\Program Files\broomie-gui\bin\broomie-gui.exe"),
+            },
+            "x86_64-pc-windows-msvc",
+            UpdatePackage::Gui,
+        )
+        .expect("msi plan");
+        assert_eq!(win_gui.asset_name, "broomie-gui-x86_64-pc-windows-msvc.msi");
+        let win_cli = plan_update_install(
+            &info,
+            &UpdateInstallTarget::WindowsInstaller {
+                exe: PathBuf::from(r"C:\Program Files\broomie-cli\bin\broomie.exe"),
+            },
+            "x86_64-pc-windows-msvc",
+            UpdatePackage::Cli,
+        )
+        .expect("cli msi plan");
+        assert_eq!(win_cli.asset_name, "broomie-cli-x86_64-pc-windows-msvc.msi");
+
+        let brew = plan_update_install(
+            &info,
+            &UpdateInstallTarget::Homebrew {
+                formula: "broomie".to_string(),
+                relaunch_exe: PathBuf::from("/opt/homebrew/opt/broomie/bin/broomie"),
+            },
+            "aarch64-apple-darwin",
+            UpdatePackage::Cli,
+        )
+        .expect("brew plan");
+        assert_eq!(brew.method, UpdateMethod::Homebrew);
+        assert!(brew.asset_url.is_empty());
+    }
+
+    #[test]
+    fn plan_fails_closed_without_checksum_https_or_update() {
+        let mut info = v070_release();
+        // Missing .dmg.sha256 and no manifest -> refuse.
+        info.assets.retain(|a| {
+            !a.name.ends_with("aarch64-apple-darwin.dmg.sha256") && a.name != "sha256.sum"
+        });
+        let target = UpdateInstallTarget::MacAppBundle {
+            bundle: PathBuf::from("/Applications/Broomie.app"),
+            exe_name: "broomie-gui".to_string(),
+        };
+        let err = plan_update_install(&info, &target, "aarch64-apple-darwin", UpdatePackage::Gui)
+            .expect_err("missing checksum must fail closed");
+        assert!(err.to_string().contains("SHA-256"));
+
+        // Non-HTTPS / non-GitHub asset URL -> refuse.
+        let mut http = v070_release();
+        for a in &mut http.assets {
+            if a.name.ends_with("aarch64-apple-darwin.dmg") {
+                a.url = "http://github.com/era-oss/broomie/x.dmg".to_string();
+            }
+        }
+        assert!(
+            plan_update_install(&http, &target, "aarch64-apple-darwin", UpdatePackage::Gui)
+                .is_err()
+        );
+        let mut evil = v070_release();
+        for a in &mut evil.assets {
+            if a.name.ends_with("aarch64-apple-darwin.dmg") {
+                a.url = "https://evil.example/x.dmg".to_string();
+            }
+        }
+        assert!(
+            plan_update_install(&evil, &target, "aarch64-apple-darwin", UpdatePackage::Gui)
+                .is_err()
+        );
+
+        let mut none = v070_release();
+        none.update_available = false;
+        assert!(
+            plan_update_install(&none, &target, "aarch64-apple-darwin", UpdatePackage::Gui)
+                .is_err()
+        );
+
+        // Standalone without sha256_url -> refuse.
+        let mut no_sha = v070_release();
+        no_sha.sha256_url = None;
+        assert!(
+            plan_update_install(
+                &no_sha,
+                &UpdateInstallTarget::StandaloneBinary {
+                    exe: PathBuf::from("/usr/bin/broomie-gui")
+                },
+                "x86_64-unknown-linux-gnu",
+                UpdatePackage::Gui
+            )
+            .is_err()
+        );
+
+        // Legacy cached result without asset list cannot plan a bundle install.
+        let mut legacy = v070_release();
+        legacy.assets.clear();
+        assert!(
+            plan_update_install(&legacy, &target, "aarch64-apple-darwin", UpdatePackage::Gui)
+                .is_err()
+        );
+
+        assert!(!is_safe_asset_file_name("../evil.dmg"));
+        assert!(!is_safe_asset_file_name("a/b.dmg"));
+        assert!(is_safe_asset_file_name(
+            "broomie-gui-v0.7.0-aarch64-apple-darwin.dmg"
+        ));
+    }
+
+    #[test]
+    fn streaming_sha256_verification_accepts_valid_and_rejects_tampered_payloads() {
+        let payload: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let expected = sha256_hex(&payload);
+        let cancel = CancellationToken::new();
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        let (n, digest) = copy_hashing(
+            std::io::Cursor::new(payload.clone()),
+            &mut out,
+            u64::MAX,
+            &cancel,
+            &mut |b| seen.push(b),
+        )
+        .expect("copy");
+        assert_eq!(n, payload.len() as u64);
+        assert_eq!(digest, expected);
+        assert_eq!(out, payload);
+        assert_eq!(seen.last().copied(), Some(n));
+        verify_download("a.dmg", n, &digest, Some(n), &expected).expect("valid passes");
+        verify_download("a.dmg", n, &digest, None, &expected.to_ascii_uppercase())
+            .expect("case-insensitive digest passes");
+
+        let mut tampered = payload.clone();
+        tampered[1000] ^= 0xFF;
+        let mut sink = Vec::new();
+        let (tn, tdigest) = copy_hashing(
+            std::io::Cursor::new(tampered),
+            &mut sink,
+            u64::MAX,
+            &cancel,
+            &mut |_| {},
+        )
+        .expect("copy tampered");
+        assert!(verify_download("a.dmg", tn, &tdigest, Some(tn), &expected).is_err());
+        assert!(verify_download("a.dmg", n, &digest, Some(n + 1), &expected).is_err());
+        assert!(verify_download("a.dmg", n, &digest, None, "").is_err());
+        assert!(verify_download("a.dmg", n, &digest, None, "zz").is_err());
+        assert!(verify_download("a.dmg", 0, &digest, None, &expected).is_err());
+
+        // Size limit and cancellation are enforced while streaming.
+        assert!(
+            copy_hashing(
+                std::io::Cursor::new(payload.clone()),
+                &mut Vec::new(),
+                1000,
+                &cancel,
+                &mut |_| {}
+            )
+            .is_err()
+        );
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            copy_hashing(
+                std::io::Cursor::new(payload),
+                &mut Vec::new(),
+                u64::MAX,
+                &cancelled,
+                &mut |_| {}
+            ),
+            Err(BroomieError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn incremental_hasher_matches_one_shot_for_split_boundaries() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 256) as u8).collect();
+        let expected = sha256_hex(&data);
+        for split in [0usize, 1, 55, 56, 63, 64, 65, 127, 128, 999, 1000] {
+            let mut h = Sha256Hasher::new();
+            h.update(&data[..split]);
+            h.update(&data[split..]);
+            assert_eq!(h.finalize_hex(), expected, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn hdiutil_plist_parser_extracts_mount_point_and_bundle_id() {
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>system-entities</key><array>
+<dict><key>content-hint</key><string>GUID_partition_scheme</string><key>dev-entry</key><string>/dev/disk4</string></dict>
+<dict><key>content-hint</key><string>Apple_HFS</string><key>dev-entry</key><string>/dev/disk4s1</string>
+<key>mount-point</key>
+    <string>/private/tmp/broomie-dmg-1/dmg.AbC &amp; Co</string>
+<key>volume-kind</key><string>hfs</string></dict>
+</array></dict></plist>"#;
+        assert_eq!(
+            parse_hdiutil_mount_point(plist),
+            Some(PathBuf::from("/private/tmp/broomie-dmg-1/dmg.AbC & Co"))
+        );
+        assert_eq!(parse_hdiutil_mount_point("<plist></plist>"), None);
+        assert_eq!(
+            parse_hdiutil_mount_point("<key>mount-point</key><string>relative</string>"),
+            None
+        );
+
+        let info = "<dict><key>CFBundleExecutable</key><string>broomie-gui</string>\n<key>CFBundleIdentifier</key>\n  <string>dev.broomie.app</string></dict>";
+        assert_eq!(
+            parse_bundle_identifier(info).as_deref(),
+            Some(BROOMIE_BUNDLE_ID)
+        );
+        assert_eq!(parse_bundle_identifier("<dict></dict>"), None);
+    }
+
+    fn make_bundle(root: &Path, name: &str, id: &str, payload: &[u8]) -> PathBuf {
+        let bundle = root.join(name);
+        std::fs::create_dir_all(bundle.join("Contents/MacOS")).expect("mkdir bundle");
+        std::fs::write(
+            bundle.join("Contents/Info.plist"),
+            format!(
+                "<plist><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>"
+            ),
+        )
+        .expect("plist");
+        std::fs::write(bundle.join("Contents/MacOS/broomie-gui"), payload).expect("exe");
+        std::fs::write(bundle.join("Contents/MacOS/broomie"), payload).expect("cli");
+        bundle
+    }
+
+    #[test]
+    fn app_bundle_swap_replaces_atomically_and_rolls_back_on_failure() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let apps = tmp.path().join("Applications");
+        let dmg = tmp.path().join("dmg");
+        std::fs::create_dir_all(&apps).expect("apps");
+        std::fs::create_dir_all(&dmg).expect("dmg");
+        let current = make_bundle(&apps, "Broomie.app", BROOMIE_BUNDLE_ID, b"OLD_V060");
+        let new_app = make_bundle(&dmg, "Broomie.app", BROOMIE_BUNDLE_ID, b"NEW_V070");
+
+        assert_eq!(
+            find_app_bundle_in_dir(&dmg, Some("Broomie.app")).expect("find"),
+            new_app
+        );
+
+        // Rollback: second rename (staged -> current) fails -> old bundle intact, no leftovers.
+        let mut calls = 0;
+        let err = swap_app_bundle_with(
+            &new_app,
+            &current,
+            "broomie-gui",
+            BROOMIE_BUNDLE_ID,
+            copy_dir_contents,
+            |a, b| {
+                calls += 1;
+                if calls == 2 {
+                    Err(std::io::Error::other("simulated rename failure"))
+                } else {
+                    std::fs::rename(a, b)
+                }
+            },
+        )
+        .expect_err("simulated failure");
+        assert!(err.to_string().contains("rolled back"));
+        assert_eq!(
+            std::fs::read(current.join("Contents/MacOS/broomie-gui")).expect("read"),
+            b"OLD_V060"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&apps)
+            .expect("ls")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec!["Broomie.app".to_string()]);
+
+        // Wrong bundle identifier in the image -> refused before touching current bundle.
+        let evil_dir = tmp.path().join("evil");
+        std::fs::create_dir_all(&evil_dir).expect("evil");
+        let evil = make_bundle(&evil_dir, "Broomie.app", "com.evil.app", b"EVIL");
+        assert!(
+            swap_app_bundle_with(
+                &evil,
+                &current,
+                "broomie-gui",
+                BROOMIE_BUNDLE_ID,
+                copy_dir_contents,
+                |a, b| std::fs::rename(a, b),
+            )
+            .is_err()
+        );
+
+        // Success: bundle replaced (GUI + bundled CLI), backup removed.
+        let backup = swap_app_bundle_with(
+            &new_app,
+            &current,
+            "broomie-gui",
+            BROOMIE_BUNDLE_ID,
+            copy_dir_contents,
+            |a, b| std::fs::rename(a, b),
+        )
+        .expect("swap ok");
+        assert!(backup.is_none());
+        assert_eq!(
+            std::fs::read(current.join("Contents/MacOS/broomie-gui")).expect("read"),
+            b"NEW_V070"
+        );
+        assert_eq!(
+            std::fs::read(current.join("Contents/MacOS/broomie")).expect("read cli"),
+            b"NEW_V070"
+        );
+        assert_eq!(std::fs::read_dir(&apps).expect("ls").count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn app_bundle_validation_rejects_symlinks_and_missing_executable() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let real = make_bundle(tmp.path(), "Real.app", BROOMIE_BUNDLE_ID, b"X");
+        let link = tmp.path().join("Link.app");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert!(validate_app_bundle(&link, "broomie-gui", BROOMIE_BUNDLE_ID).is_err());
+        assert!(validate_app_bundle(&real, "missing-exe", BROOMIE_BUNDLE_ID).is_err());
+        assert!(validate_app_bundle(&real, "broomie-gui", BROOMIE_BUNDLE_ID).is_ok());
+
+        // Symlinked .app entries in a mounted image are never selected.
+        let img = tmp.path().join("img");
+        std::fs::create_dir_all(&img).expect("img");
+        std::os::unix::fs::symlink(&real, img.join("Broomie.app")).expect("symlink app");
+        assert!(find_app_bundle_in_dir(&img, Some("Broomie.app")).is_err());
+
+        // Symlinks inside a bundle are refused by the portable copier.
+        let src = make_bundle(tmp.path(), "Src.app", BROOMIE_BUNDLE_ID, b"Y");
+        std::os::unix::fs::symlink("/etc/passwd", src.join("Contents/evil")).expect("evil link");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst).expect("dst");
+        assert!(copy_dir_contents(&src, &dst).is_err());
+    }
+
+    #[test]
+    fn payload_magic_checks_and_relaunch_argv() {
+        assert!(is_elf_payload(b"\x7FELF\x02\x01"));
+        assert!(!is_elf_payload(b"MZ\x90\x00"));
+        assert!(is_msi_payload(&[
+            0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0
+        ]));
+        assert!(!is_msi_payload(b"PK\x03\x04"));
+
+        let mut res = UpdateApplyResult {
+            previous_version: "0.6.0".into(),
+            new_version: "0.7.0".into(),
+            binary_path: PathBuf::from("/Applications/Broomie.app/Contents/MacOS/broomie-gui"),
+            sha256_verified: "0".repeat(64),
+            backup_path: None,
+            method: UpdateMethod::MacAppBundle,
+            restart_required: true,
+            relaunch_path: Some(PathBuf::from("/Applications/Broomie.app")),
+            pending_installer: None,
+        };
+        assert_eq!(
+            relaunch_command_argv(&res, true),
+            Some(vec![
+                "/usr/bin/open".to_string(),
+                "-n".to_string(),
+                "/Applications/Broomie.app".to_string()
+            ])
+        );
+        res.relaunch_path = Some(PathBuf::from("/home/u/broomie.AppImage"));
+        assert_eq!(
+            relaunch_command_argv(&res, false),
+            Some(vec!["/home/u/broomie.AppImage".to_string()])
+        );
+        res.relaunch_path = None;
+        assert_eq!(relaunch_command_argv(&res, true), None);
+        // The POSIX helper script is constant: data only ever arrives as positional params.
+        assert!(!POSIX_RELAUNCH_SCRIPT.contains("eval"));
+        assert!(POSIX_RELAUNCH_SCRIPT.contains("exec \"$@\""));
+    }
+
+    #[test]
+    fn progress_fraction_is_monotonic_across_stages() {
+        let mut p = UpdateProgress::stage(UpdateStage::Checking, "");
+        let mut last = p.overall_fraction();
+        p.stage = UpdateStage::Downloading;
+        p.total_bytes = Some(100);
+        for dl in [0u64, 10, 50, 100] {
+            p.downloaded_bytes = dl;
+            let f = p.overall_fraction();
+            assert!(f >= last);
+            last = f;
+        }
+        for stage in [
+            UpdateStage::Verifying,
+            UpdateStage::Installing,
+            UpdateStage::Finalizing,
+            UpdateStage::Completed,
+        ] {
+            let f = UpdateProgress::stage(stage, "").overall_fraction();
+            assert!(f >= last, "{stage:?}");
+            last = f;
+        }
+        assert!((last - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn linux_appimage_swap_from_verified_file_rolls_forward() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let target = tmp.path().join("broomie.AppImage");
+        std::fs::write(&target, b"\x7FELF-OLD").expect("old");
+        let staged = tmp.path().join("new.AppImage");
+        std::fs::write(&staged, b"\x7FELF-NEW-0.7.0").expect("new");
+        let backup = atomic_swap_file_from_path(&staged, &target)
+            .expect("swap")
+            .expect("backup");
+        assert_eq!(std::fs::read(&target).expect("read"), b"\x7FELF-NEW-0.7.0");
+        assert_eq!(std::fs::read(&backup).expect("read bak"), b"\x7FELF-OLD");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+        let empty = tmp.path().join("empty");
+        std::fs::write(&empty, b"").expect("empty");
+        assert!(atomic_swap_file_from_path(&empty, &target).is_err());
+    }
+}

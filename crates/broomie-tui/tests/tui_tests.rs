@@ -4678,6 +4678,7 @@ async fn update_tab_navigation_cache_toast_minihud_badge_and_apply_confirm() {
         checked_at: Some(now),
         from_cache: false,
         next_check_at: Some(now + ChronoDuration::hours(12)),
+        assets: Vec::new(),
     };
     state.dismiss_toasts();
     assert!(!state.update_notified);
@@ -4778,6 +4779,10 @@ async fn update_tab_navigation_cache_toast_minihud_badge_and_apply_confirm() {
         binary_path: backend.paths().home.join(".local/bin/broomie"),
         sha256_verified: "ab".repeat(32),
         backup_path: None,
+        method: broomie_core::UpdateMethod::BinarySwap,
+        restart_required: true,
+        relaunch_path: None,
+        pending_installer: None,
     }));
     assert!(state.last_update_apply.is_some());
     assert!(

@@ -1,11 +1,15 @@
 use std::path::PathBuf;
 
-use broomie_core::analyzer::{BasketItem, DedupeAction, UpgradePlan};
+use broomie_core::analyzer::{AppRemnant, BasketItem, DedupeAction, InstalledApp, UpgradePlan};
 use broomie_core::cleaners::CleanItem;
 use broomie_core::monitor::ReapAction;
 use broomie_core::platform::ElevationPlan;
 use broomie_core::recovery::ConflictPolicy;
-use broomie_core::{DeletionMode, HiddenSpaceInsightAction, OptimizationRecommendation};
+use broomie_core::{
+    DeletionMode, HiddenSpaceInsightAction, Language, OptimizationRecommendation,
+    UpdateCheckResult, UpdateMethod,
+};
+use broomie_i18n::tr;
 use serde::{Deserialize, Serialize};
 
 use super::GuiSection;
@@ -179,6 +183,84 @@ pub struct GuiConfirmModal {
     pub total_bytes: u64,
     pub mode: Option<DeletionMode>,
     pub action: GuiConfirmAction,
+}
+
+/// A single discovered leftover/remnant item inside the Uninstall Review modal.
+#[derive(Debug, Clone)]
+pub struct UninstallLeftoverChoice {
+    pub remnant: AppRemnant,
+    pub selected: bool,
+    pub is_personal_data: bool,
+}
+
+/// Interactive review state for the Uninstall Confirmation modal (system-app warning + leftover review).
+#[derive(Debug, Clone)]
+pub struct UninstallReviewState {
+    pub app: InstalledApp,
+    pub is_system_app: bool,
+    pub system_app_reason: Option<String>,
+    pub official_warning: Option<String>,
+    pub scanning: bool,
+    pub scan_error: Option<String>,
+    pub leftovers: Vec<UninstallLeftoverChoice>,
+}
+
+impl UninstallReviewState {
+    /// Returns the paths of all leftover items currently checked by the user.
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        self.leftovers
+            .iter()
+            .filter(|item| item.selected)
+            .map(|item| item.remnant.path.clone())
+            .collect()
+    }
+
+    /// Returns `(selected_count, selected_bytes)` across all checked leftover items.
+    pub fn selected_leftover_totals(&self) -> (usize, u64) {
+        self.leftovers
+            .iter()
+            .filter(|item| item.selected)
+            .fold((0usize, 0u64), |(cnt, bytes), item| {
+                (cnt + 1, bytes.saturating_add(item.remnant.size_bytes))
+            })
+    }
+}
+
+/// Builds the self-update confirmation dialog showing the `current -> latest` version
+/// transition, install method, and release asset. Any release changelog in `upd.notes_excerpt`
+/// is rendered separately as formatted Markdown inside `mount_confirm_modal`.
+pub fn build_apply_update_confirm_modal(
+    lang: Language,
+    upd: &UpdateCheckResult,
+    method: UpdateMethod,
+) -> GuiConfirmModal {
+    let mut message = format!(
+        "{} v{} -> v{}\n{}: {}",
+        tr(lang, "update.confirm_transition"),
+        upd.current_version,
+        upd.latest_version,
+        tr(lang, "update.method_label"),
+        tr(lang, method.i18n_key()),
+    );
+    if method != UpdateMethod::Homebrew
+        && let Some(asset) = upd.asset_name.as_deref().filter(|a| !a.is_empty())
+        && method == UpdateMethod::BinarySwap
+    {
+        message.push_str(&format!("\n{}: {asset}", tr(lang, "update.asset_label")));
+    }
+    message.push_str("\n\n");
+    message.push_str(tr(lang, "update.confirm_steps"));
+    GuiConfirmModal {
+        title: tr(lang, "update.apply_confirm_title").to_string(),
+        message,
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::ApplyUpdate,
+    }
 }
 
 /// Target operation awaiting administrator elevation.

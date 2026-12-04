@@ -5,11 +5,13 @@
 use std::path::Path;
 
 use crate::drives::{
-    detect_encryption_from_header, detect_partition_scheme, list_drives, open_source_readonly,
+    detect_encryption_from_header, detect_partition_scheme, is_raw_block_device_path, list_drives,
+    map_open_error, open_source_readonly,
 };
 use crate::io_engine::{ReadAt, SourceFile};
 use crate::model::{
-    DriveEntry, DriveInspection, EncryptionStatus, PartitionEntry, PartitionScheme, RecoveryError,
+    DriveEntry, DriveInspection, DrivePermissionNotice, EncryptionStatus, PartitionEntry,
+    PartitionScheme, RecoveryError,
 };
 
 /// Maximum bytes returned by [`read_sector_hex`] per call (64 KiB).
@@ -153,15 +155,81 @@ pub fn parse_gpt(data: &[u8], sector_size: u32) -> Result<Vec<PartitionEntry>, R
 
 /// Inspects a device node or `.img` file: detects partition table, encryption, SSD/TRIM hints,
 /// and reads a sector-0 hex preview.
+///
+/// When opening a raw block device fails with `PermissionDenied` under an unprivileged session,
+/// returns a graceful [`DriveInspection`] preserving non-privileged drive metadata and populating
+/// `permission_notice` instead of aborting with a hard error.
 pub fn inspect_source(path: &Path) -> Result<DriveInspection, RecoveryError> {
-    let source = SourceFile::open(path)?;
-    let total_bytes = source.len()?;
-    let sector_size = source.sector_size();
+    inspect_source_with(
+        path,
+        |p| {
+            let source = SourceFile::open(p)?;
+            let total_bytes = source.len().map_err(|e| map_open_error(p, e))?;
+            let sector_size = source.sector_size();
+            let probe_len = usize::try_from(total_bytes.min(256 * 1024)).unwrap_or(256 * 1024);
+            let mut buf = vec![0u8; probe_len];
+            let n = source
+                .read_at(0, &mut buf)
+                .map_err(|e| map_open_error(p, e))?;
+            buf.truncate(n);
+            Ok((total_bytes, sector_size, buf))
+        },
+        list_drives,
+    )
+}
 
-    let probe_len = usize::try_from(total_bytes.min(256 * 1024)).unwrap_or(256 * 1024);
-    let mut buf = vec![0u8; probe_len];
-    let n = source.read_at(0, &mut buf)?;
-    let header = &buf[..n];
+/// Testable implementation of [`inspect_source`] accepting custom header-probe and drive-listing
+/// closures.
+pub fn inspect_source_with<P, L>(
+    path: &Path,
+    probe_header: P,
+    list_available_drives: L,
+) -> Result<DriveInspection, RecoveryError>
+where
+    P: FnOnce(&Path) -> Result<(u64, u32, Vec<u8>), RecoveryError>,
+    L: FnOnce() -> Result<Vec<DriveEntry>, RecoveryError>,
+{
+    let (total_bytes, sector_size, buf) = match probe_header(path) {
+        Ok(ok) => ok,
+        Err(RecoveryError::PermissionDenied {
+            path: denied_path,
+            hint,
+        }) if is_raw_block_device_path(path) => {
+            let matched_drive = list_available_drives()
+                .ok()
+                .and_then(|list| list.into_iter().find(|d| d.device_path == path));
+            let drive = matched_drive.unwrap_or_else(|| {
+                fallback_drive_entry(
+                    path,
+                    0,
+                    512,
+                    EncryptionStatus::Unknown,
+                    PartitionScheme::Unknown,
+                )
+            });
+            let warnings = build_drive_safety_warnings(&drive);
+            let reason = format!(
+                "permission denied opening raw block device {}",
+                denied_path.display()
+            );
+            return Ok(DriveInspection {
+                drive,
+                partitions: Vec::new(),
+                header_hex: None,
+                warnings,
+                free_bytes_estimate: None,
+                permission_notice: Some(DrivePermissionNotice {
+                    path: denied_path,
+                    hint,
+                    requires_elevation: true,
+                    access_denied_reason: Some(reason),
+                }),
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    let header = buf.as_slice();
+    let n = header.len();
 
     let encryption = detect_encryption_from_header(header);
     let scheme = detect_partition_scheme(header, sector_size);
@@ -171,11 +239,41 @@ pub fn inspect_source(path: &Path) -> Result<DriveInspection, RecoveryError> {
         PartitionScheme::Superfloppy | PartitionScheme::Unknown => Vec::new(),
     };
 
-    let matched_drive = list_drives()
+    let matched_drive = list_available_drives()
         .ok()
         .and_then(|list| list.into_iter().find(|d| d.device_path == path));
 
-    let drive = matched_drive.unwrap_or_else(|| DriveEntry {
+    let drive = matched_drive.unwrap_or_else(|| {
+        fallback_drive_entry(path, total_bytes, sector_size, encryption, scheme)
+    });
+
+    let warnings = build_drive_safety_warnings(&drive);
+
+    let hex_len = n.min(512);
+    let header_hex = if hex_len > 0 {
+        Some(format_hex_dump(&header[..hex_len], 0))
+    } else {
+        None
+    };
+
+    Ok(DriveInspection {
+        drive,
+        partitions,
+        header_hex,
+        warnings,
+        free_bytes_estimate: None,
+        permission_notice: None,
+    })
+}
+
+fn fallback_drive_entry(
+    path: &Path,
+    total_bytes: u64,
+    sector_size: u32,
+    encryption: EncryptionStatus,
+    scheme: PartitionScheme,
+) -> DriveEntry {
+    DriveEntry {
         id: path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -191,8 +289,10 @@ pub fn inspect_source(path: &Path) -> Result<DriveInspection, RecoveryError> {
         is_system_volume: false,
         encryption,
         scheme,
-    });
+    }
+}
 
+fn build_drive_safety_warnings(drive: &DriveEntry) -> Vec<String> {
     let mut warnings = Vec::new();
     if drive.is_ssd == Some(true) {
         warnings.push(
@@ -213,21 +313,7 @@ pub fn inspect_source(path: &Path) -> Result<DriveInspection, RecoveryError> {
             "Encrypted volume detected: unlock the volume first and scan the unlocked mapper device.".to_string(),
         );
     }
-
-    let hex_len = n.min(512);
-    let header_hex = if hex_len > 0 {
-        Some(format_hex_dump(&header[..hex_len], 0))
-    } else {
-        None
-    };
-
-    Ok(DriveInspection {
-        drive,
-        partitions,
-        header_hex,
-        warnings,
-        free_bytes_estimate: None,
-    })
+    warnings
 }
 
 /// Reads `length` bytes (capped at 64 KiB) from `source` at `offset` and formats a hex+ASCII dump.

@@ -474,6 +474,7 @@ fn tray_fingerprint_skips_unchanged_and_syncs_on_change() {
             from_cache: false,
             checked_at: Some(chrono::Utc::now()),
             next_check_at: Some(chrono::Utc::now()),
+            assets: Vec::new(),
         },
     )));
     assert!(should_sync_tray(
@@ -2884,6 +2885,7 @@ fn reconcile_live_update_event_catches_daemon_client_version_skew() {
         checked_at: Some(chrono::Utc::now()),
         from_cache: false,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
+        assets: Vec::new(),
     }));
 
     let reconciled = super::tasks::reconcile_live_update_event(daemon_event, "0.3.2");
@@ -3436,5 +3438,138 @@ async fn hidden_space_insight_live_dispatch_guards_busy_slot_and_refreshes_on_su
                 },
             }] if root == &PathBuf::from("/tmp/Downloads")
         ));
+    }
+}
+
+#[test]
+fn universal_upgrade_gui_filters_dev_and_os_managers_cleanly() {
+    use broomie_core::analyzer::{
+        UniversalUpgradeCandidate, UpgradeDecision, UpgradePlan, UpgradePlanItem, UpgradePolicy,
+    };
+    use chrono::Utc;
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::new(backend.profile(), backend.config());
+    state.section = GuiSection::AppsStartup;
+    state.apps_subview = crate::state::AppsSubView::Outdated;
+    state.config.lang = broomie_i18n::Language::Vi;
+    state.apply_event(CoreEvent::UniversalUpgradePlanReady(Box::new(
+        UpgradePlan {
+            generated_at: Utc::now(),
+            policy: UpgradePolicy::default(),
+            checked_managers: vec![
+                "brew".into(),
+                "bun".into(),
+                "npm".into(),
+                "yarn".into(),
+                "go".into(),
+                "rustup".into(),
+            ],
+            items: vec![
+                UpgradePlanItem {
+                    candidate: UniversalUpgradeCandidate {
+                        manager: "brew".into(),
+                        name: "ripgrep".into(),
+                        current_version: "14.1.0".into(),
+                        latest_version: "14.1.1".into(),
+                        update_command: "brew upgrade ripgrep".into(),
+                        argv: vec!["brew".into(), "upgrade".into(), "ripgrep".into()],
+                        released_at: None,
+                        release_notes_url: None,
+                        requires_elevation: false,
+                    },
+                    decision: UpgradeDecision::Ready,
+                },
+                UpgradePlanItem {
+                    candidate: UniversalUpgradeCandidate {
+                        manager: "bun".into(),
+                        name: "@j178/prek".into(),
+                        current_version: "0.5.9".into(),
+                        latest_version: "0.6.0".into(),
+                        update_command: "bun update -g --latest @j178/prek".into(),
+                        argv: vec![
+                            "bun".into(),
+                            "update".into(),
+                            "-g".into(),
+                            "--latest".into(),
+                            "@j178/prek".into(),
+                        ],
+                        released_at: None,
+                        release_notes_url: None,
+                        requires_elevation: false,
+                    },
+                    decision: UpgradeDecision::Ready,
+                },
+                UpgradePlanItem {
+                    candidate: UniversalUpgradeCandidate {
+                        manager: "go".into(),
+                        name: "golang.org/x/tools/gopls".into(),
+                        current_version: "v0.16.1".into(),
+                        latest_version: "v0.17.0".into(),
+                        update_command: "go install golang.org/x/tools/gopls@latest".into(),
+                        argv: vec![
+                            "go".into(),
+                            "install".into(),
+                            "golang.org/x/tools/gopls@latest".into(),
+                        ],
+                        released_at: None,
+                        release_notes_url: None,
+                        requires_elevation: false,
+                    },
+                    decision: UpgradeDecision::Ready,
+                },
+            ],
+            ready_count: 3,
+            skipped_pinned_count: 0,
+            skipped_cooldown_count: 0,
+            manual_only_count: 0,
+        },
+    )));
+    let mut rt = new_headless_runtime(state, (1280.0, 1600.0));
+    rt.frame(0.0);
+
+    assert!(rt.find("outdated-manager-filters").is_some());
+    assert!(rt.find("outdated-filter-all").is_some());
+    assert!(rt.find("outdated-filter-cat-os").is_some());
+    assert!(rt.find("outdated-filter-cat-dev").is_some());
+    assert!(rt.find("outdated-filter-bun").is_some());
+    assert!(rt.find("outdated-filter-go").is_some());
+    assert!(rt.find("upgrade-checked-managers-row").is_some());
+    assert!(rt.find("upgrade-plan-item-2").is_some());
+
+    // Filter to Dev & Languages: only bun + go items remain (2 items), ready_count == 2
+    let (dx, dy) = rt.find("outdated-filter-cat-dev").expect("dev filter chip");
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.outdated_manager_filter.as_deref(), Some("cat:dev"));
+    let dev_scoped = rt
+        .state
+        .filtered_universal_upgrade_plan()
+        .expect("scoped plan");
+    assert_eq!(dev_scoped.items.len(), 2);
+    assert_eq!(dev_scoped.ready_count, 2);
+    assert!(rt.find("upgrade-plan-item-1").is_some());
+    assert!(rt.find("upgrade-plan-item-2").is_none());
+
+    // Filter to Bun specifically -> Apply Ready modal only includes 1 bun item
+    let (bx, by) = rt.find("outdated-filter-bun").expect("bun filter chip");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.0);
+    let (ax, ay) = rt.find("upgrade-apply-ready-btn").expect("apply btn");
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(0.0);
+    match rt.state.confirm_modal.as_ref().map(|m| &m.action) {
+        Some(GuiConfirmAction::ApplyUniversalUpgrade {
+            plan,
+            dry_run: false,
+        }) => {
+            assert_eq!(plan.items.len(), 1);
+            assert_eq!(plan.items[0].candidate.manager, "bun");
+            assert_eq!(plan.ready_count, 1);
+        }
+        other => panic!("unexpected confirm modal action: {other:?}"),
     }
 }

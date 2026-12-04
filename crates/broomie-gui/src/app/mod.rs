@@ -241,6 +241,17 @@ fn render_shell<S: GuiHost>(
                     .a11y_hidden(),
             )
             .child(
+                Button::new(tr(active_lang, "update.apply_btn"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(gui.update_applying)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ApplyVerifiedUpdate);
+                    })
+                    .build(k)
+                    .key("update-banner-update-btn"),
+            )
+            .child(
                 Button::new(tr(active_lang, "update.banner_action"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)

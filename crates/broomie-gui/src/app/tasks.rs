@@ -8,7 +8,7 @@ use broomie_core::analyzer::LargeOldFilter;
 use broomie_core::recovery::RecoveryCandidate;
 use broomie_core::{
     BroomieError, CoreBackend, CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, DiagnosticEntry,
-    ScanProfile, UpdatePackage, global_diagnostics,
+    RealCoreBackend, ScanProfile, UpdatePackage, global_diagnostics,
 };
 use rune::{AppHandle, Tx};
 use tokio::sync::mpsc;
@@ -122,6 +122,33 @@ impl GuiTaskManager {
     }
 
     pub(super) fn spawn_commands(&mut self, slot: TaskSlot, cmds: Vec<CoreCommand>) {
+        let backend = Arc::clone(&self.backend);
+        self.spawn_commands_with_backend(slot, cmds, backend);
+    }
+
+    /// Runs `cmd` on an in-process [`RealCoreBackend`] even when the GUI is attached to a
+    /// daemon. Used for self-update so the install target / relaunch PID is this GUI process.
+    pub(super) fn spawn_local_command(&mut self, slot: TaskSlot, cmd: CoreCommand) {
+        let backend: Arc<dyn CoreBackend> = if self.backend.daemon_control().is_some() {
+            match RealCoreBackend::new() {
+                Ok(local) => Arc::new(local),
+                Err(err) => {
+                    tracing::warn!(%err, "local backend unavailable; routing command via daemon");
+                    Arc::clone(&self.backend)
+                }
+            }
+        } else {
+            Arc::clone(&self.backend)
+        };
+        self.spawn_commands_with_backend(slot, vec![cmd], backend);
+    }
+
+    fn spawn_commands_with_backend(
+        &mut self,
+        slot: TaskSlot,
+        cmds: Vec<CoreCommand>,
+        backend: Arc<dyn CoreBackend>,
+    ) {
         self.cancel_slot(slot);
         let gen_id = self.next_gen;
         self.next_gen = self.next_gen.saturating_add(1);
@@ -156,7 +183,6 @@ impl GuiTaskManager {
             },
         );
 
-        let backend = Arc::clone(&self.backend);
         let handle = self.handle.clone();
         let last_diag_id = Arc::clone(&self.last_diag_id);
 
@@ -367,6 +393,17 @@ pub(super) fn sync_task_state(gui: &mut GuiState, tasks: &GuiTaskManager) {
 
 fn progress_update_from_event(ev: &CoreEvent) -> Option<(Option<f32>, String)> {
     match ev {
+        CoreEvent::UpdateProgress(p) => Some((
+            Some(p.overall_fraction()),
+            match p.total_bytes {
+                Some(total) if p.stage == broomie_core::UpdateStage::Downloading => format!(
+                    "Self-update: {} / {}",
+                    format_bytes(p.downloaded_bytes),
+                    format_bytes(total)
+                ),
+                _ => format!("Self-update: {:?}", p.stage),
+            },
+        )),
         CoreEvent::ScanProgress {
             module_id,
             scanned_files,
@@ -452,7 +489,8 @@ where
                         | CoreEvent::CleanProgress { .. }
                         | CoreEvent::RecoveryScanProgress { .. }
                         | CoreEvent::DiskImageProgress(_)
-                        | CoreEvent::DdrescueProgress(_)),
+                        | CoreEvent::DdrescueProgress(_)
+                        | CoreEvent::UpdateProgress(_)),
                     ) => {
                         pending_progress = Some(ev);
                     }
@@ -492,6 +530,14 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
         TaskSlot::Update => {
             gui.update_checking = false;
             gui.update_applying = false;
+            gui.update_prompt_after_check = false;
+            if gui
+                .update_progress
+                .as_ref()
+                .is_some_and(|p| p.stage != broomie_core::UpdateStage::Completed)
+            {
+                gui.update_progress = None;
+            }
         }
         TaskSlot::RecoveryScan => {
             gui.recovery.scanning = false;
@@ -650,7 +696,13 @@ pub(super) fn build_section_commands(
                 CoreCommand::ProfileBootTime,
             ],
         ),
-        GuiSection::Agents => (TaskSlot::Agents, vec![CoreCommand::ScanAgents]),
+        GuiSection::Agents => {
+            let mut cmds = vec![CoreCommand::ScanAgents];
+            if gui.agent_storage.is_none() {
+                cmds.push(CoreCommand::ScanAgentStorage);
+            }
+            (TaskSlot::Agents, cmds)
+        }
         GuiSection::JunkRadar => (
             TaskSlot::Radar,
             vec![

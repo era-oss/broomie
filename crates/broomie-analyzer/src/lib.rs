@@ -52,14 +52,15 @@ pub use media_dedupe::{
     compute_image_dhash, find_media_duplicates, hamming_distance,
 };
 pub use outdated::{
-    OutdatedPackage, OutdatedReport, SUPPORTED_UPGRADE_MANAGERS, collect_outdated_packages,
-    collect_outdated_packages_filtered, parse_apt_upgradable, parse_brew_outdated_json,
-    parse_bun_outdated, parse_cargo_install_update, parse_choco_outdated,
-    parse_composer_outdated_json, parse_dnf_check_update, parse_flatpak_updates,
-    parse_gem_outdated, parse_mas_outdated, parse_mise_outdated_json, parse_nix_env_dry_run,
-    parse_npm_outdated_json, parse_pacman_qu, parse_pip_outdated_json, parse_pipx_list_json,
-    parse_pnpm_outdated_json, parse_rustup_check, parse_scoop_status, parse_snap_refresh_list,
-    parse_sparkle_info_plist, parse_uv_outdated_json, parse_winget_upgrade,
+    GoBinaryModule, OutdatedPackage, OutdatedReport, SUPPORTED_UPGRADE_MANAGERS,
+    build_go_outdated_package, collect_outdated_packages, collect_outdated_packages_filtered,
+    parse_apt_upgradable, parse_brew_outdated_json, parse_bun_outdated, parse_cargo_install_update,
+    parse_choco_outdated, parse_composer_outdated_json, parse_deno_upgrade_dry_run,
+    parse_dnf_check_update, parse_flatpak_updates, parse_gem_outdated, parse_go_version_m,
+    parse_mas_outdated, parse_mise_outdated_json, parse_nix_env_dry_run, parse_npm_outdated_json,
+    parse_pacman_qu, parse_pip_outdated_json, parse_pipx_list_json, parse_pnpm_outdated_json,
+    parse_rustup_check, parse_scoop_status, parse_snap_refresh_list, parse_sparkle_info_plist,
+    parse_uv_outdated_json, parse_uv_tool_outdated, parse_winget_upgrade, parse_yarn_outdated,
 };
 pub use persistence::{
     PersistenceAuditReport, PersistenceCategory, PersistenceEntry, PersistenceScope,
@@ -99,12 +100,13 @@ pub use treemap::{NestedBarRow, TreemapRect, build_nested_bar_rows, compute_squa
 pub use uninstaller::{
     AppRemnant, AppSource, ConfigReference, InstalledApp, OrphanedAppEntry, RemnantConfidence,
     RemnantKind, SilentUninstallPlan, WindowsEntryKind, WindowsUninstallEntry,
-    build_windows_reg_backup_command, find_app_factory_reset_remnants, find_app_remnants,
-    find_forced_uninstall_remnants, find_orphaned_app_data, find_orphaned_windows_entries,
-    infer_windows_silent_uninstall_plan, is_personal_user_data_remnant, is_system_scoped_path,
-    list_installed_apps, matches_bundle_id_dot_boundary, official_uninstaller_warning,
-    parse_info_plist_strings_name, parse_lsbom_paths, parse_windows_silent_uninstall_plan,
-    parse_windows_uninstall_entries, scan_config_references,
+    build_windows_reg_backup_command, find_app_factory_reset_remnants, find_app_leftovers,
+    find_app_remnants, find_forced_uninstall_remnants, find_orphaned_app_data,
+    find_orphaned_windows_entries, infer_windows_silent_uninstall_plan,
+    is_personal_user_data_remnant, is_system_app, is_system_scoped_path, list_installed_apps,
+    matches_bundle_id_dot_boundary, official_uninstaller_warning, parse_info_plist_strings_name,
+    parse_lsbom_paths, parse_windows_silent_uninstall_plan, parse_windows_uninstall_entries,
+    scan_config_references, system_app_reason,
 };
 pub use upgrade::{
     BundlePackageChange, BundlePackageEntry, MachineBundle, MachineBundleDiff, SparkleAppInfo,

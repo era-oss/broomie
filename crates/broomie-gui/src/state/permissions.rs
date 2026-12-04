@@ -21,6 +21,8 @@ pub const MACOS_SETTINGS_APP_MANAGEMENT: &str =
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const PROBE_MAX_BYTES: usize = 512 * 1024;
+const MACOS_BUNDLE_ID: &str = "dev.broomie.app";
+const MACOS_SYSTEM_TCC_DB: &str = "/Library/Application Support/com.apple.TCC/TCC.db";
 
 /// Stable identifier for every system/OS permission surfaced in Settings -> Permissions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -459,6 +461,11 @@ pub trait PermissionHostProbe {
     fn probe_file_read(&self, path: &Path) -> PathProbeOutcome;
     fn path_exists(&self, path: &Path) -> bool;
     fn touchid_status(&self, profile: &PlatformProfile) -> TouchIdStatus;
+    /// Queries macOS TCC preflight status for the running process without prompting or needing FDA.
+    fn macos_tcc_preflight(&self, service: &str) -> Option<bool> {
+        let _ = service;
+        None
+    }
     fn query_macos_tcc_client_allowed(&self, tcc_db: &Path, service: &str) -> Option<bool>;
     fn open_macos_settings_url(&self, url: &str) -> Result<(), String>;
 }
@@ -497,24 +504,23 @@ impl PermissionHostProbe for SystemPermissionProbe {
         inspect_touchid_status(profile)
     }
 
+    fn macos_tcc_preflight(&self, service: &str) -> Option<bool> {
+        query_macos_tcc_preflight_native(service)
+    }
+
     fn query_macos_tcc_client_allowed(&self, tcc_db: &Path, service: &str) -> Option<bool> {
-        let query = format!(
-            "SELECT client, auth_value FROM access WHERE service = '{service}' AND (client LIKE '%broomie%' OR client = 'dev.broomie.app');"
-        );
-        let args = [
-            OsStr::new("-readonly"),
-            OsStr::new("-separator"),
-            OsStr::new("|"),
-            tcc_db.as_os_str(),
-            OsStr::new(&query),
-        ];
-        let out =
-            run_command_bounded_os("sqlite3", &args, &[], PROBE_TIMEOUT, PROBE_MAX_BYTES).ok()?;
-        if !out.status.success() {
+        if service.is_empty()
+            || !service
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
             return None;
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        parse_tcc_allowed_rows(&text)
+        let query = format!("SELECT client, auth_value FROM access WHERE service = '{service}';");
+        let text = run_sqlite_readonly_query(tcc_db, &query)?;
+        let exact_clients = current_macos_client_identifiers();
+        let exact_refs: Vec<&str> = exact_clients.iter().map(String::as_str).collect();
+        parse_tcc_allowed_rows_for_clients(&text, &exact_refs)
     }
 
     fn open_macos_settings_url(&self, url: &str) -> Result<(), String> {
@@ -559,12 +565,244 @@ pub fn parse_tcc_allowed_rows(output: &str) -> Option<bool> {
             continue;
         };
         saw_row = true;
-        let norm = auth.trim().to_ascii_lowercase();
-        if matches!(norm.as_str(), "2" | "3" | "allowed" | "true") {
+        if is_tcc_auth_allowed(auth) {
             return Some(true);
         }
     }
     saw_row.then_some(false)
+}
+
+/// Parses `client|auth_value` rows from `TCC.db`, matching `exact_clients` first and falling
+/// back to case-insensitive `"broomie"` substring matches so unrelated apps never pollute status.
+#[must_use]
+pub fn parse_tcc_allowed_rows_for_clients(output: &str, exact_clients: &[&str]) -> Option<bool> {
+    let mut saw_exact = false;
+    let mut saw_fallback = false;
+    let mut fallback_allowed = false;
+
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((client_raw, auth)) = line.split_once('|') else {
+            continue;
+        };
+        let client = client_raw.trim();
+        if client.is_empty() {
+            continue;
+        }
+        let allowed = is_tcc_auth_allowed(auth);
+        if exact_clients.contains(&client) {
+            saw_exact = true;
+            if allowed {
+                return Some(true);
+            }
+        } else if client.to_ascii_lowercase().contains("broomie") {
+            saw_fallback = true;
+            if allowed {
+                fallback_allowed = true;
+            }
+        }
+    }
+
+    if saw_exact {
+        Some(false)
+    } else if saw_fallback {
+        Some(fallback_allowed)
+    } else {
+        None
+    }
+}
+
+fn is_tcc_auth_allowed(auth: &str) -> bool {
+    let norm = auth.trim().to_ascii_lowercase();
+    matches!(norm.as_str(), "2" | "3" | "allowed" | "true")
+}
+
+fn current_macos_client_identifiers() -> Vec<String> {
+    let mut ids = vec![MACOS_BUNDLE_ID.to_string()];
+    if let Ok(exe) = std::env::current_exe() {
+        let exe_str = exe.to_string_lossy().into_owned();
+        if !ids.contains(&exe_str) {
+            ids.push(exe_str);
+        }
+        for ancestor in exe.ancestors() {
+            if ancestor.extension().and_then(OsStr::to_str) == Some("app") {
+                let app_str = ancestor.to_string_lossy().into_owned();
+                if !ids.contains(&app_str) {
+                    ids.push(app_str);
+                }
+                break;
+            }
+        }
+    }
+    ids
+}
+
+fn sqlite_immutable_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut encoded = String::with_capacity(raw.len() + 24);
+    if raw.starts_with('/') {
+        encoded.push_str("file://");
+    } else {
+        encoded.push_str("file:");
+    }
+    for byte in raw.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                encoded.push(*byte as char);
+            }
+            b => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                encoded.push('%');
+                encoded.push(HEX[(b >> 4) as usize] as char);
+                encoded.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
+    encoded.push_str("?immutable=1");
+    encoded
+}
+
+fn run_sqlite_readonly_query(tcc_db: &Path, query: &str) -> Option<String> {
+    let args = [
+        OsStr::new("-readonly"),
+        OsStr::new("-separator"),
+        OsStr::new("|"),
+        tcc_db.as_os_str(),
+        OsStr::new(query),
+    ];
+    if let Ok(out) = run_command_bounded_os("sqlite3", &args, &[], PROBE_TIMEOUT, PROBE_MAX_BYTES)
+        && out.status.success()
+    {
+        return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+
+    // `TCC.db` uses WAL mode inside a TCC/SIP-protected folder where `-shm` creation can fail
+    // even with `-readonly`; retry with `?immutable=1` so SQLite skips WAL/shm lock files.
+    let uri = sqlite_immutable_uri(tcc_db);
+    let uri_args = [
+        OsStr::new("-readonly"),
+        OsStr::new("-separator"),
+        OsStr::new("|"),
+        OsStr::new(&uri),
+        OsStr::new(query),
+    ];
+    let out =
+        run_command_bounded_os("sqlite3", &uri_args, &[], PROBE_TIMEOUT, PROBE_MAX_BYTES).ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_tcc_preflight_native(service: &str) -> Option<bool> {
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::ptr;
+
+    const RTLD_LAZY: c_int = 0x1;
+    const RTLD_LOCAL: c_int = 0x4;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_TCC_ACCESS_PREFLIGHT_GRANTED: c_int = 0;
+    const K_TCC_ACCESS_PREFLIGHT_DENIED: c_int = 1;
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    type CfStringCreateWithCStringFn =
+        unsafe extern "C" fn(*const c_void, *const c_char, u32) -> *const c_void;
+    type CfReleaseFn = unsafe extern "C" fn(*const c_void);
+    type TccAccessPreflightFn = unsafe extern "C" fn(*const c_void, *const c_void) -> c_int;
+
+    let service_c = CString::new(service).ok()?;
+
+    let cf_handle = [
+        c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+        c"/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+    ]
+    .into_iter()
+    .find_map(|path: &CStr| {
+        // SAFETY: `path` is a static NUL-terminated framework path; `dlopen` returns null on failure.
+        let h = unsafe { dlopen(path.as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
+        (!h.is_null()).then_some(h)
+    })?;
+
+    let tcc_handle = [
+        c"/System/Library/PrivateFrameworks/TCC.framework/TCC",
+        c"/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC",
+    ]
+    .into_iter()
+    .find_map(|path: &CStr| {
+        // SAFETY: `path` is a static NUL-terminated framework path; `dlopen` returns null on failure.
+        let h = unsafe { dlopen(path.as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
+        (!h.is_null()).then_some(h)
+    });
+    let Some(tcc_handle) = tcc_handle else {
+        // SAFETY: `cf_handle` was opened by `dlopen` above and is non-null.
+        unsafe {
+            dlclose(cf_handle);
+        }
+        return None;
+    };
+
+    let result = (|| {
+        // SAFETY: `cf_handle` is a valid `dlopen` handle and symbol name is static NUL-terminated.
+        let cf_create_ptr = unsafe { dlsym(cf_handle, c"CFStringCreateWithCString".as_ptr()) };
+        // SAFETY: `cf_handle` is a valid `dlopen` handle and symbol name is static NUL-terminated.
+        let cf_release_ptr = unsafe { dlsym(cf_handle, c"CFRelease".as_ptr()) };
+        // SAFETY: `tcc_handle` is a valid `dlopen` handle and symbol name is static NUL-terminated.
+        let preflight_ptr = unsafe { dlsym(tcc_handle, c"TCCAccessPreflight".as_ptr()) };
+
+        if cf_create_ptr.is_null() || cf_release_ptr.is_null() || preflight_ptr.is_null() {
+            return None;
+        }
+
+        // SAFETY: Symbol matches CoreFoundation's `CFStringCreateWithCString` C ABI signature.
+        let cf_create = unsafe {
+            std::mem::transmute::<*mut c_void, CfStringCreateWithCStringFn>(cf_create_ptr)
+        };
+        // SAFETY: Symbol matches CoreFoundation's `CFRelease` C ABI signature.
+        let cf_release = unsafe { std::mem::transmute::<*mut c_void, CfReleaseFn>(cf_release_ptr) };
+        // SAFETY: Symbol matches TCC.framework's `TCCAccessPreflight` C ABI signature.
+        let preflight =
+            unsafe { std::mem::transmute::<*mut c_void, TccAccessPreflightFn>(preflight_ptr) };
+
+        // SAFETY: `service_c` is a valid NUL-terminated UTF-8 string; `cf_create` returns an owned `CFStringRef` or null.
+        let cf_service =
+            unsafe { cf_create(ptr::null(), service_c.as_ptr(), K_CF_STRING_ENCODING_UTF8) };
+        if cf_service.is_null() {
+            return None;
+        }
+
+        // SAFETY: `cf_service` is a valid `CFStringRef`; `options` is NULL for a non-prompting preflight check.
+        let status = unsafe { preflight(cf_service, ptr::null()) };
+        // SAFETY: `cf_service` was created via `CFStringCreateWithCString` and must be released once.
+        unsafe {
+            cf_release(cf_service);
+        }
+
+        match status {
+            K_TCC_ACCESS_PREFLIGHT_GRANTED => Some(true),
+            K_TCC_ACCESS_PREFLIGHT_DENIED => Some(false),
+            _ => None,
+        }
+    })();
+
+    // SAFETY: Both `tcc_handle` and `cf_handle` were opened via `dlopen` in this function.
+    unsafe {
+        dlclose(tcc_handle);
+        dlclose(cf_handle);
+    }
+    result
+}
+
+#[cfg(not(target_os = "macos"))]
+fn query_macos_tcc_preflight_native(_service: &str) -> Option<bool> {
+    None
 }
 
 fn elevation_detail(profile: &PlatformProfile, has_passwordless: bool) -> String {
@@ -637,11 +875,24 @@ pub fn inspect_system_permissions_with<P: PermissionHostProbe>(
                 format!("Readable: {}", accessible_targets.join(", ")),
             )
         } else {
-            (
-                PermissionStatus::PromptOnRequest,
-                "No protected macOS targets found to verify; open System Settings to confirm"
-                    .to_string(),
-            )
+            match probe.macos_tcc_preflight("kTCCServiceSystemPolicyAllFiles") {
+                Some(true) => {
+                    fda_granted = true;
+                    (
+                        PermissionStatus::Granted,
+                        "Allowed in macOS Full Disk Access TCC".to_string(),
+                    )
+                }
+                Some(false) => (
+                    PermissionStatus::ActionRequired,
+                    "Denied in Full Disk Access — enable in System Settings".to_string(),
+                ),
+                None => (
+                    PermissionStatus::PromptOnRequest,
+                    "No protected macOS targets found to verify; open System Settings to confirm"
+                        .to_string(),
+                ),
+            }
         };
 
         PermissionEntry {
@@ -710,35 +961,85 @@ pub fn inspect_system_permissions_with<P: PermissionHostProbe>(
             }
         }
     } else {
-        let present: Vec<&str> = ["Desktop", "Documents", "Downloads"]
-            .into_iter()
-            .filter(|name| probe.path_exists(&paths.home.join(name)))
-            .collect();
-        let detail = if present.is_empty() {
-            "Click Grant Folders to verify personal folder access".to_string()
+        let mut present = Vec::new();
+        let mut preflight_granted = Vec::new();
+        let mut preflight_denied = Vec::new();
+        for (name, service) in [
+            ("Desktop", "kTCCServiceSystemPolicyDesktopFolder"),
+            ("Documents", "kTCCServiceSystemPolicyDocumentsFolder"),
+            ("Downloads", "kTCCServiceSystemPolicyDownloadsFolder"),
+        ] {
+            if probe.path_exists(&paths.home.join(name)) {
+                present.push(name);
+                match probe.macos_tcc_preflight(service) {
+                    Some(true) => preflight_granted.push(name),
+                    Some(false) => preflight_denied.push(name),
+                    None => {}
+                }
+            }
+        }
+        let (status, detail) = if !preflight_denied.is_empty() {
+            (
+                PermissionStatus::ActionRequired,
+                format!(
+                    "Denied: {} (allow in System Settings -> Files & Folders)",
+                    preflight_denied.join(", ")
+                ),
+            )
+        } else if !present.is_empty() && preflight_granted.len() == present.len() {
+            (
+                PermissionStatus::Granted,
+                format!("Allowed in macOS TCC: {}", preflight_granted.join(", ")),
+            )
+        } else if present.is_empty() {
+            (
+                PermissionStatus::PromptOnRequest,
+                "Click Grant Folders to verify personal folder access".to_string(),
+            )
         } else {
-            format!(
-                "Click Grant Folders or Grant All to prompt: {}",
-                present.join(", ")
+            (
+                PermissionStatus::PromptOnRequest,
+                format!(
+                    "Click Grant Folders or Grant All to prompt: {}",
+                    present.join(", ")
+                ),
             )
         };
         PermissionEntry {
             id: PermissionId::UserFolders,
             requirement: PermissionId::UserFolders.requirement(),
-            status: PermissionStatus::PromptOnRequest,
+            status,
             detail,
             settings_url: Some(MACOS_SETTINGS_FILES_AND_FOLDERS),
             can_grant: true,
         }
     };
 
+    let system_tcc_db = Path::new(MACOS_SYSTEM_TCC_DB);
+    let user_tcc_readable =
+        fda_granted || probe.probe_file_read(&tcc_db) == PathProbeOutcome::Accessible;
+    let system_tcc_readable = probe.probe_file_read(system_tcc_db) == PathProbeOutcome::Accessible;
+
+    let query_macos_service = |service: &str| -> Option<bool> {
+        if let Some(preflight) = probe.macos_tcc_preflight(service) {
+            return Some(preflight);
+        }
+        if user_tcc_readable
+            && let Some(allowed) = probe.query_macos_tcc_client_allowed(&tcc_db, service)
+        {
+            return Some(allowed);
+        }
+        if system_tcc_readable
+            && let Some(allowed) = probe.query_macos_tcc_client_allowed(system_tcc_db, service)
+        {
+            return Some(allowed);
+        }
+        None
+    };
+
     // App Management (macOS 13+ TCC `kTCCServiceSystemPolicyAppBundles`)
     let app_mgmt_entry = if is_macos {
-        let tcc_allowed = if fda_granted {
-            probe.query_macos_tcc_client_allowed(&tcc_db, "kTCCServiceSystemPolicyAppBundles")
-        } else {
-            None
-        };
+        let tcc_allowed = query_macos_service("kTCCServiceSystemPolicyAppBundles");
         let (status, detail) = if profile.privilege == PrivilegeLevel::Root {
             (
                 PermissionStatus::Granted,
@@ -757,7 +1058,7 @@ pub fn inspect_system_permissions_with<P: PermissionHostProbe>(
         } else {
             (
                 PermissionStatus::PromptOnRequest,
-                "Grant in System Settings -> App Management (needed to uninstall/slim /Applications)"
+                "Grant in System Settings -> App Management (if already enabled, grant Full Disk Access or click Refresh)"
                     .to_string(),
             )
         };
@@ -782,11 +1083,7 @@ pub fn inspect_system_permissions_with<P: PermissionHostProbe>(
 
     // Removable & External Volumes
     let volumes_entry = if is_macos {
-        let tcc_allowed = if fda_granted {
-            probe.query_macos_tcc_client_allowed(&tcc_db, "kTCCServiceSystemPolicyRemovableVolumes")
-        } else {
-            None
-        };
+        let tcc_allowed = query_macos_service("kTCCServiceSystemPolicyRemovableVolumes");
         let (status, detail) = if tcc_allowed == Some(true) || fda_granted {
             (
                 PermissionStatus::Granted,
@@ -1167,7 +1464,8 @@ mod tests {
         files: BTreeMap<PathBuf, PathProbeOutcome>,
         existing: BTreeSet<PathBuf>,
         touchid_enabled: bool,
-        tcc_allowed: BTreeMap<String, bool>,
+        tcc_preflight: BTreeMap<String, bool>,
+        tcc_allowed: BTreeMap<(PathBuf, String), bool>,
         opened_urls: RefCell<Vec<String>>,
         probed_dirs: RefCell<Vec<PathBuf>>,
     }
@@ -1179,6 +1477,7 @@ mod tests {
                 files: BTreeMap::new(),
                 existing: BTreeSet::new(),
                 touchid_enabled: false,
+                tcc_preflight: BTreeMap::new(),
                 tcc_allowed: BTreeMap::new(),
                 opened_urls: RefCell::new(Vec::new()),
                 probed_dirs: RefCell::new(Vec::new()),
@@ -1215,8 +1514,14 @@ mod tests {
             }
         }
 
-        fn query_macos_tcc_client_allowed(&self, _tcc_db: &Path, service: &str) -> Option<bool> {
-            self.tcc_allowed.get(service).copied()
+        fn macos_tcc_preflight(&self, service: &str) -> Option<bool> {
+            self.tcc_preflight.get(service).copied()
+        }
+
+        fn query_macos_tcc_client_allowed(&self, tcc_db: &Path, service: &str) -> Option<bool> {
+            self.tcc_allowed
+                .get(&(tcc_db.to_path_buf(), service.to_string()))
+                .copied()
         }
 
         fn open_macos_settings_url(&self, url: &str) -> Result<(), String> {
@@ -1349,10 +1654,10 @@ mod tests {
         probe
             .dirs
             .insert(home.join(".Trash"), PathProbeOutcome::Accessible);
-        probe.files.insert(
-            home.join("Library/Application Support/com.apple.TCC/TCC.db"),
-            PathProbeOutcome::Accessible,
-        );
+        let user_tcc_db = home.join("Library/Application Support/com.apple.TCC/TCC.db");
+        probe
+            .files
+            .insert(user_tcc_db.clone(), PathProbeOutcome::Accessible);
         probe
             .dirs
             .insert(home.join("Desktop"), PathProbeOutcome::Accessible);
@@ -1362,12 +1667,20 @@ mod tests {
         probe
             .dirs
             .insert(home.join("Downloads"), PathProbeOutcome::Accessible);
-        probe
-            .tcc_allowed
-            .insert("kTCCServiceSystemPolicyAppBundles".to_string(), true);
-        probe
-            .tcc_allowed
-            .insert("kTCCServiceSystemPolicyRemovableVolumes".to_string(), true);
+        probe.tcc_allowed.insert(
+            (
+                user_tcc_db.clone(),
+                "kTCCServiceSystemPolicyAppBundles".to_string(),
+            ),
+            true,
+        );
+        probe.tcc_allowed.insert(
+            (
+                user_tcc_db,
+                "kTCCServiceSystemPolicyRemovableVolumes".to_string(),
+            ),
+            true,
+        );
         probe.touchid_enabled = true;
 
         let snap = grant_all_missing_permissions_with(&probe, &profile, &paths, true, Language::Vi);
@@ -1461,5 +1774,175 @@ mod tests {
         assert_eq!(parse_tcc_allowed_rows("dev.broomie.app|2\n"), Some(true));
         assert_eq!(parse_tcc_allowed_rows("dev.broomie.app|0\n"), Some(false));
         assert_eq!(parse_tcc_allowed_rows(""), None);
+    }
+
+    #[test]
+    fn macos_app_management_granted_via_preflight_without_full_disk_access() {
+        let home = PathBuf::from("/Users/alice");
+        let paths = StandardPaths::for_home(home.clone());
+        let profile = macos_profile();
+
+        let mut probe = MockProbe::new();
+        probe
+            .dirs
+            .insert(home.join(".Trash"), PathProbeOutcome::PermissionDenied);
+        probe.files.insert(
+            home.join("Library/Application Support/com.apple.TCC/TCC.db"),
+            PathProbeOutcome::PermissionDenied,
+        );
+        probe
+            .tcc_preflight
+            .insert("kTCCServiceSystemPolicyAppBundles".to_string(), true);
+
+        let snap = inspect_system_permissions_with(&probe, &profile, &paths, false, false, None);
+        assert_eq!(
+            snap.entry(PermissionId::FullDiskAccess).map(|e| e.status),
+            Some(PermissionStatus::ActionRequired)
+        );
+        assert_eq!(
+            snap.entry(PermissionId::AppManagement).map(|e| e.status),
+            Some(PermissionStatus::Granted)
+        );
+    }
+
+    #[test]
+    fn macos_app_management_denied_via_preflight_without_full_disk_access() {
+        let home = PathBuf::from("/Users/alice");
+        let paths = StandardPaths::for_home(home.clone());
+        let profile = macos_profile();
+
+        let mut probe = MockProbe::new();
+        probe
+            .dirs
+            .insert(home.join(".Trash"), PathProbeOutcome::PermissionDenied);
+        probe
+            .tcc_preflight
+            .insert("kTCCServiceSystemPolicyAppBundles".to_string(), false);
+
+        let snap = inspect_system_permissions_with(&probe, &profile, &paths, false, false, None);
+        assert_eq!(
+            snap.entry(PermissionId::AppManagement).map(|e| e.status),
+            Some(PermissionStatus::ActionRequired)
+        );
+    }
+
+    #[test]
+    fn macos_app_management_falls_back_to_system_tcc_db() {
+        let home = PathBuf::from("/Users/alice");
+        let paths = StandardPaths::for_home(home.clone());
+        let profile = macos_profile();
+
+        let mut probe = MockProbe::new();
+        probe
+            .dirs
+            .insert(home.join(".Trash"), PathProbeOutcome::Accessible);
+        let sys_tcc = PathBuf::from(MACOS_SYSTEM_TCC_DB);
+        probe
+            .files
+            .insert(sys_tcc.clone(), PathProbeOutcome::Accessible);
+        probe.tcc_allowed.insert(
+            (sys_tcc, "kTCCServiceSystemPolicyAppBundles".to_string()),
+            true,
+        );
+
+        let snap = inspect_system_permissions_with(&probe, &profile, &paths, false, false, None);
+        assert_eq!(
+            snap.entry(PermissionId::AppManagement).map(|e| e.status),
+            Some(PermissionStatus::Granted)
+        );
+    }
+
+    #[test]
+    fn macos_fda_uses_preflight_when_targets_not_present() {
+        let home = PathBuf::from("/Users/alice");
+        let paths = StandardPaths::for_home(home);
+        let profile = macos_profile();
+
+        let mut probe = MockProbe::new();
+        probe
+            .tcc_preflight
+            .insert("kTCCServiceSystemPolicyAllFiles".to_string(), true);
+
+        let snap = inspect_system_permissions_with(&probe, &profile, &paths, false, false, None);
+        assert_eq!(
+            snap.entry(PermissionId::FullDiskAccess).map(|e| e.status),
+            Some(PermissionStatus::Granted)
+        );
+    }
+
+    #[test]
+    fn macos_passive_folders_use_preflight_without_triggering_dir_probes() {
+        let home = PathBuf::from("/Users/alice");
+        let paths = StandardPaths::for_home(home.clone());
+        let profile = macos_profile();
+
+        let mut probe = MockProbe::new();
+        probe
+            .dirs
+            .insert(home.join(".Trash"), PathProbeOutcome::PermissionDenied);
+        probe.existing.insert(home.join("Desktop"));
+        probe.existing.insert(home.join("Downloads"));
+        probe
+            .tcc_preflight
+            .insert("kTCCServiceSystemPolicyDesktopFolder".to_string(), true);
+        probe
+            .tcc_preflight
+            .insert("kTCCServiceSystemPolicyDownloadsFolder".to_string(), true);
+
+        let snap = inspect_system_permissions_with(&probe, &profile, &paths, false, false, None);
+        assert_eq!(
+            snap.entry(PermissionId::FullDiskAccess).map(|e| e.status),
+            Some(PermissionStatus::ActionRequired)
+        );
+        assert_eq!(
+            snap.entry(PermissionId::UserFolders).map(|e| e.status),
+            Some(PermissionStatus::Granted)
+        );
+        assert!(
+            !probe
+                .probed_dirs
+                .borrow()
+                .iter()
+                .any(|p| p == &home.join("Desktop")),
+            "preflight-confirmed UserFolders must not call read_dir on passive inspect"
+        );
+    }
+
+    #[test]
+    fn parse_tcc_allowed_rows_for_clients_prioritizes_exact_and_filters_unrelated() {
+        let rows = "\
+com.example.other|2
+/tmp/old-broomie-cli|0
+dev.broomie.app|2
+";
+        assert_eq!(
+            parse_tcc_allowed_rows_for_clients(rows, &["dev.broomie.app"]),
+            Some(true)
+        );
+
+        let denied_exact = "dev.broomie.app|0\ncom.example.broomie.helper|2\n";
+        assert_eq!(
+            parse_tcc_allowed_rows_for_clients(denied_exact, &["dev.broomie.app"]),
+            Some(false)
+        );
+
+        let fallback_allowed = "/Applications/Broomie.app/Contents/MacOS/broomie-gui|2\n";
+        assert_eq!(
+            parse_tcc_allowed_rows_for_clients(fallback_allowed, &["dev.broomie.app"]),
+            Some(true)
+        );
+
+        let unrelated_only = "com.apple.Terminal|2\n";
+        assert_eq!(
+            parse_tcc_allowed_rows_for_clients(unrelated_only, &["dev.broomie.app"]),
+            None
+        );
+
+        assert_eq!(
+            sqlite_immutable_uri(Path::new(
+                "/Users/alice/Library/Application Support/com.apple.TCC/TCC.db"
+            )),
+            "file:///Users/alice/Library/Application%20Support/com.apple.TCC/TCC.db?immutable=1"
+        );
     }
 }

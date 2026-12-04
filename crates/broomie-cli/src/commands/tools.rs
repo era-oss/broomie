@@ -312,6 +312,7 @@ pub async fn run_uninstall(
             remnants_only: args.remnants_only,
             mode,
             keep_data: args.keep_data,
+            selected_remnant_paths: None,
         },
     )
     .await?;

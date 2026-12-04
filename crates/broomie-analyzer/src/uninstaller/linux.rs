@@ -49,6 +49,17 @@ pub(super) fn collect_linux_installed_apps(
     }
 }
 
+pub(super) fn linux_remnant_candidates(
+    paths: &StandardPaths,
+) -> Vec<(PathBuf, RemnantKind, bool, bool)> {
+    vec![(
+        paths.home.join(".var").join("app"),
+        RemnantKind::Data,
+        false,
+        true,
+    )]
+}
+
 pub(super) fn linux_orphan_candidates(paths: &StandardPaths) -> Vec<(PathBuf, RemnantKind, bool)> {
     vec![
         (

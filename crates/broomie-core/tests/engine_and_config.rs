@@ -296,6 +296,7 @@ async fn mock_core_backend_executes_all_commands() {
             remnants_only: true,
             mode: DeletionMode::DryRun,
             keep_data: false,
+            selected_remnant_paths: None,
         },
     )
     .await;
@@ -607,6 +608,7 @@ async fn real_core_backend_isolated_end_to_end_flows() {
             remnants_only: true,
             mode: DeletionMode::DryRun,
             keep_data: false,
+            selected_remnant_paths: None,
         },
     )
     .await;
@@ -627,6 +629,7 @@ async fn real_core_backend_isolated_end_to_end_flows() {
             remnants_only: true,
             mode: DeletionMode::Permanent,
             keep_data: false,
+            selected_remnant_paths: None,
         },
     )
     .await;
@@ -872,6 +875,7 @@ async fn read_only_backend_fails_closed_for_all_mutating_commands_with_zero_side
                 remnants_only: true,
                 mode: DeletionMode::Permanent,
                 keep_data: false,
+                selected_remnant_paths: None,
             },
         ),
         (
@@ -1414,6 +1418,7 @@ async fn hidden_space_insights_and_uninstaller_edr_guard_and_config_refs() {
             remnants_only: false,
             mode: DeletionMode::Permanent,
             keep_data: false,
+            selected_remnant_paths: None,
         },
     )
     .await;
@@ -1463,6 +1468,7 @@ async fn hidden_space_insights_and_uninstaller_edr_guard_and_config_refs() {
             remnants_only: true,
             mode: DeletionMode::Permanent,
             keep_data: false,
+            selected_remnant_paths: None,
         },
     )
     .await;
@@ -1489,6 +1495,7 @@ async fn hidden_space_insights_and_uninstaller_edr_guard_and_config_refs() {
             remnants_only: false,
             mode: DeletionMode::Trash,
             keep_data: false,
+            selected_remnant_paths: None,
         },
     )
     .await;
@@ -1910,17 +1917,23 @@ async fn phase0_new_core_commands_and_cargo_sweep_parity() {
         .as_slice(),
         [CoreEvent::UpdateCheckReady(_)]
     ));
+    let apply_events = dispatch(
+        &mock,
+        CoreCommand::ApplyUpdate {
+            repo: "era-oss/broomie".to_string(),
+            target_package: UpdatePackage::Gui,
+        },
+    )
+    .await;
+    assert!(
+        apply_events
+            .iter()
+            .any(|ev| matches!(ev, CoreEvent::UpdateProgress(_))),
+        "ApplyUpdate must emit UpdateProgress events: {apply_events:?}"
+    );
     assert!(matches!(
-        dispatch(
-            &mock,
-            CoreCommand::ApplyUpdate {
-                repo: "era-oss/broomie".to_string(),
-                target_package: UpdatePackage::Gui,
-            }
-        )
-        .await
-        .as_slice(),
-        [CoreEvent::UpdateApplied(res)] if res.binary_path.ends_with("broomie-gui")
+        apply_events.last(),
+        Some(CoreEvent::UpdateApplied(res)) if res.binary_path.ends_with("broomie-gui")
     ));
     assert!(matches!(
         dispatch(&mock, CoreCommand::GetTouchIdStatus)

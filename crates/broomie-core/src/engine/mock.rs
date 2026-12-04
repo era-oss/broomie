@@ -1722,11 +1722,45 @@ impl CoreBackend for MockCoreBackend {
                 .await;
                 Ok(())
             }
+            CoreCommand::ScanAppLeftovers { app_identifier } => {
+                let matched_app = self.apps.iter().find(|a| {
+                    a.identifier.eq_ignore_ascii_case(&app_identifier)
+                        || a.name.eq_ignore_ascii_case(&app_identifier)
+                });
+                let id_lower = app_identifier.to_ascii_lowercase();
+                let name_lower = matched_app.map(|a| a.name.to_ascii_lowercase());
+                let remnants = self
+                    .remnants
+                    .iter()
+                    .filter(|r| {
+                        let r_lower = r.app_name.to_ascii_lowercase();
+                        let matches_id = r_lower.contains(&id_lower) || id_lower.contains(&r_lower);
+                        let matches_name = name_lower
+                            .as_deref()
+                            .is_some_and(|n| r_lower.contains(n) || n.contains(&r_lower));
+                        let overlaps_install = matched_app
+                            .and_then(|a| a.install_path.as_deref())
+                            .is_some_and(|inst| r.path == inst);
+                        (matches_id || matches_name) && !overlaps_install
+                    })
+                    .cloned()
+                    .collect();
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::AppLeftoversReady {
+                        app_identifier,
+                        remnants,
+                    },
+                )
+                .await;
+                Ok(())
+            }
             CoreCommand::UninstallApp {
                 app_identifier,
                 remnants_only,
                 mode,
                 keep_data,
+                selected_remnant_paths,
             } => {
                 let matched_app = self.apps.iter().find(|a| {
                     a.identifier.eq_ignore_ascii_case(&app_identifier)
@@ -1761,11 +1795,25 @@ impl CoreBackend for MockCoreBackend {
                     (summary, Vec::new())
                 } else {
                     let needle = app_identifier.to_ascii_lowercase();
+                    let name_needle = matched_app.map(|a| a.name.to_ascii_lowercase());
                     let matching: Vec<&AppRemnant> = self
                         .remnants
                         .iter()
-                        .filter(|r| r.app_name.to_ascii_lowercase().contains(&needle))
-                        .filter(|r| !keep_data || !is_personal_user_data_remnant(&r.path, r.kind))
+                        .filter(|r| {
+                            let r_lower = r.app_name.to_ascii_lowercase();
+                            r_lower.contains(&needle)
+                                || needle.contains(&r_lower)
+                                || name_needle
+                                    .as_deref()
+                                    .is_some_and(|n| r_lower.contains(n) || n.contains(&r_lower))
+                        })
+                        .filter(|r| {
+                            if let Some(ref selected) = selected_remnant_paths {
+                                selected.iter().any(|p| p == &r.path)
+                            } else {
+                                !keep_data || !is_personal_user_data_remnant(&r.path, r.kind)
+                            }
+                        })
                         .collect();
                     let mut freed_bytes = 0u64;
                     let mut outcomes = Vec::new();
@@ -2296,6 +2344,7 @@ impl CoreBackend for MockCoreBackend {
                     checked_at: Some(now),
                     from_cache: false,
                     next_check_at: Some(next),
+                    assets: Vec::new(),
                 };
                 RealCoreBackend::emit(&events, CoreEvent::UpdateCheckReady(Box::new(result))).await;
                 Ok(())
@@ -2314,7 +2363,34 @@ impl CoreBackend for MockCoreBackend {
                         .join(target_package.binary_name()),
                     sha256_verified: "0".repeat(64),
                     backup_path: None,
+                    method: crate::update_install::UpdateMethod::BinarySwap,
+                    restart_required: true,
+                    relaunch_path: Some(
+                        self.paths
+                            .home
+                            .join(".local/bin")
+                            .join(target_package.binary_name()),
+                    ),
+                    pending_installer: None,
                 };
+                for (stage, downloaded) in [
+                    (crate::update_install::UpdateStage::Downloading, 512u64),
+                    (crate::update_install::UpdateStage::Downloading, 1024),
+                    (crate::update_install::UpdateStage::Verifying, 1024),
+                    (crate::update_install::UpdateStage::Installing, 1024),
+                    (crate::update_install::UpdateStage::Completed, 1024),
+                ] {
+                    RealCoreBackend::emit(
+                        &events,
+                        CoreEvent::UpdateProgress(crate::update_install::UpdateProgress {
+                            stage,
+                            downloaded_bytes: downloaded,
+                            total_bytes: Some(1024),
+                            detail: "mock self-update".to_string(),
+                        }),
+                    )
+                    .await;
+                }
                 RealCoreBackend::emit(&events, CoreEvent::UpdateApplied(result)).await;
                 Ok(())
             }

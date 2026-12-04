@@ -40,6 +40,7 @@ use crate::slim::{SlimCandidate, SlimExecutionOutcome};
 use crate::smart_care::{SmartCareApplyResult, SmartCareReport};
 use crate::touchid::TouchIdStatus;
 use crate::update::{UpdateApplyResult, UpdateCheckResult, UpdatePackage};
+use crate::update_install::UpdateProgress;
 use crate::upgrade::UniversalUpgradeApplyResult;
 
 /// Summary emitted after a cleaner scan completes.
@@ -210,12 +211,17 @@ pub enum CoreCommand {
     FindAppRemnants {
         app_filter: Option<String>,
     },
+    ScanAppLeftovers {
+        app_identifier: String,
+    },
     UninstallApp {
         app_identifier: String,
         remnants_only: bool,
         mode: DeletionMode,
         #[serde(default)]
         keep_data: bool,
+        #[serde(default)]
+        selected_remnant_paths: Option<Vec<PathBuf>>,
     },
     ScanOrphanedAppData,
     ScanOutdatedPackages,
@@ -631,6 +637,10 @@ impl CoreCommand {
                 "broomie_analyzer::uninstaller",
                 "Apps & Startup / Uninstaller -> FindAppRemnants",
             ),
+            Self::ScanAppLeftovers { .. } => (
+                "broomie_analyzer::uninstaller",
+                "Apps & Startup / Uninstaller -> ScanAppLeftovers",
+            ),
             Self::UninstallApp { .. } => (
                 "broomie_analyzer::uninstaller",
                 "Apps & Startup / Uninstaller -> UninstallApp",
@@ -1028,6 +1038,10 @@ pub enum CoreEvent {
         apps: Vec<InstalledApp>,
         remnants: Vec<AppRemnant>,
     },
+    AppLeftoversReady {
+        app_identifier: String,
+        remnants: Vec<AppRemnant>,
+    },
     UninstallConfigRefsReady {
         app_identifier: String,
         refs: Vec<ConfigReference>,
@@ -1060,6 +1074,8 @@ pub enum CoreEvent {
     },
     UpdateCheckReady(Box<UpdateCheckResult>),
     UpdateApplied(UpdateApplyResult),
+    /// Live self-update progress (download bytes, verification, installation stage).
+    UpdateProgress(UpdateProgress),
     TouchIdStatusReady(TouchIdStatus),
     TouchIdUpdated {
         status: TouchIdStatus,

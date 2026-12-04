@@ -7,11 +7,11 @@ use broomie_core::RecoverySessionSummary;
 use broomie_core::monitor::{SmartPredictiveReport, SmartTrendDelta};
 use broomie_core::recovery::{
     AuditUndoSession, ConflictPolicy, DdrescueProgress, DdrescueSummary, DestinationCheck,
-    DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection, EncryptionStatus,
-    LostPartitionReport, MediaCategory, Mp4RepairReport, PreviewPayload, Recoverability,
-    RecoveryCandidate, RecoveryExportSummary, RecoveryScanProgress, RecoveryScanSummary, ScanMode,
-    SnapshotEntry, SnapshotInfo, TrashItem, TrashPermissionNotice, VaultProtectOutcome,
-    VaultPruneSummary, VaultRestoreOutcome, VirtualTreeNode,
+    DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection, DrivePermissionNotice,
+    EncryptionStatus, LostPartitionReport, MediaCategory, Mp4RepairReport, PreviewPayload,
+    Recoverability, RecoveryCandidate, RecoveryExportSummary, RecoveryScanProgress,
+    RecoveryScanSummary, ScanMode, SnapshotEntry, SnapshotInfo, TrashItem, TrashPermissionNotice,
+    VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome, VirtualTreeNode,
 };
 use broomie_core::storage::VaultEntryRecord;
 
@@ -287,6 +287,15 @@ impl RecoveryState {
             return Some(&insp.drive);
         }
         self.drives.iter().find(|d| &d.device_path == path)
+    }
+
+    /// Returns the non-fatal raw-device permission notice for the active source, if any.
+    pub fn active_permission_notice(&self) -> Option<&DrivePermissionNotice> {
+        let path = self.selected_source_path.as_ref()?;
+        self.inspection
+            .as_ref()
+            .filter(|insp| &insp.drive.device_path == path)
+            .and_then(|insp| insp.permission_notice.as_ref())
     }
 
     /// `true` if the active source reports a locked full-disk encryption container.

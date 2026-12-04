@@ -10,13 +10,16 @@ mod snapshots;
 mod trash_undo;
 
 use broomie_core::Language;
-use broomie_core::recovery::{ConflictPolicy, Recoverability, supported_carving_format_count};
+use broomie_core::platform::OsKind;
+use broomie_core::recovery::{
+    ConflictPolicy, DrivePermissionNotice, Recoverability, supported_carving_format_count,
+};
 use broomie_i18n::tr;
 use rune::{Cx, El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize};
 
-use crate::components::inspector::{hub_tabs_bar, neutral_badge, status_pill};
-use crate::state::{GuiAction, GuiState, RecoverySubTab};
+use crate::components::inspector::{callout_banner, hub_tabs_bar, neutral_badge, status_pill};
+use crate::state::{FilePickTarget, GuiAction, GuiState, RecoverySubTab};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
 
@@ -153,6 +156,60 @@ pub fn render<S: GuiHost>(
         )
         .child(top_bar)
         .child(body)
+}
+
+pub(super) fn drive_permission_banner<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    key: &str,
+    notice: &DrivePermissionNotice,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let guidance = if matches!(state.profile.os, OsKind::MacOs { .. }) {
+        tr(lang, "recovery.drive.permission_macos_detail")
+    } else {
+        tr(lang, "recovery.drive.permission_generic_detail")
+    };
+    let detail = format!(
+        "{} ({}): {}",
+        tr(lang, "recovery.drive.permission_reason_prefix"),
+        notice.path.display(),
+        guidance
+    );
+    let actions = vec![
+        Button::new(tr(lang, "recovery.scan.choose_image"))
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::PickFile(FilePickTarget::RecoveryDiskImageSource),
+                );
+            })
+            .build(k)
+            .key(format!("{key}-choose-image-btn")),
+        Button::new(tr(lang, "jobs.refresh"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RefreshRecoveryDrives);
+            })
+            .build(k)
+            .key(format!("{key}-refresh-btn")),
+    ];
+    callout_banner(
+        theme,
+        key,
+        tr(lang, "recovery.drive.permission_title"),
+        detail,
+        k.c.warning.fg,
+        k.c.warning.bg,
+        k.c.warning.border,
+        actions,
+    )
 }
 
 pub(super) fn safety_banner(

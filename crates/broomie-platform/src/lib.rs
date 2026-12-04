@@ -18,7 +18,8 @@ pub use cloud::{
     detect_cloud_provider_for_path, is_cloud_placeholder, is_cloud_placeholder_metadata,
 };
 pub use cmd::{
-    BoundedCommandError, BoundedCommandOutput, run_command_bounded, run_command_bounded_os,
+    BoundedCommandError, BoundedCommandOutput, run_command_bounded, run_command_bounded_in_dir,
+    run_command_bounded_os, run_command_bounded_os_in_dir,
 };
 pub use detect::{
     DevToolchain, ElevationTool, LinuxDistro, OsKind, PackageManager, PlatformProfile,

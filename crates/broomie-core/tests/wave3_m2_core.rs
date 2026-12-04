@@ -277,6 +277,7 @@ async fn mock_core_backend_emits_m2_events_and_respects_keep_data() {
             remnants_only: true,
             mode: DeletionMode::DryRun,
             keep_data: true,
+            selected_remnant_paths: None,
         },
     )
     .await;
@@ -390,6 +391,7 @@ async fn real_core_backend_handles_m2_commands_read_only_and_keep_data() {
             remnants_only: true,
             mode: DeletionMode::Permanent,
             keep_data: true,
+            selected_remnant_paths: None,
         },
     )
     .await;
@@ -408,13 +410,96 @@ async fn real_core_backend_handles_m2_commands_read_only_and_keep_data() {
         "personal user data should be preserved under keep_data=true"
     );
 
-    // Verify serde default for keep_data when omitted in JSON.
+    // Verify serde default for keep_data and selected_remnant_paths when omitted in JSON.
     let parsed: CoreCommand = serde_json::from_str(
         r#"{"UninstallApp":{"app_identifier":"Foo","remnants_only":true,"mode":"DryRun"}}"#,
     )
     .expect("deserialize UninstallApp without keep_data");
     match parsed {
-        CoreCommand::UninstallApp { keep_data, .. } => assert!(!keep_data),
+        CoreCommand::UninstallApp {
+            keep_data,
+            selected_remnant_paths,
+            ..
+        } => {
+            assert!(!keep_data);
+            assert!(selected_remnant_paths.is_none());
+        }
         other => panic!("unexpected parsed command: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn scan_app_leftovers_and_selective_uninstall_deletes_only_checked_paths() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let desktop_dir = home.join(".local/share/applications");
+    std::fs::create_dir_all(&desktop_dir).expect("mkdir desktop");
+    let desktop_file = desktop_dir.join("GhostNote.desktop");
+    std::fs::write(
+        &desktop_file,
+        "[Desktop Entry]\nType=Application\nName=GhostNote\nExec=ghostnote\n",
+    )
+    .expect("write desktop");
+
+    let cfg_dir = home.join(".config/GhostNote");
+    let cache_dir = home.join(".cache/GhostNote");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir cache");
+    std::fs::write(cfg_dir.join("settings.json"), b"{}").expect("write cfg");
+    std::fs::write(cache_dir.join("cache.bin"), b"abc").expect("write cache");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let profile = linux_x86_64_profile();
+    let backend = RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), None)
+        .expect("backend");
+
+    let scan_evs = dispatch(
+        &backend,
+        CoreCommand::ScanAppLeftovers {
+            app_identifier: "GhostNote".to_string(),
+        },
+    )
+    .await;
+    let remnants = match scan_evs.as_slice() {
+        [
+            CoreEvent::AppLeftoversReady {
+                app_identifier,
+                remnants,
+            },
+        ] => {
+            assert_eq!(app_identifier, "GhostNote");
+            remnants.clone()
+        }
+        other => panic!("unexpected ScanAppLeftovers events: {other:?}"),
+    };
+    assert!(remnants.iter().any(|r| r.path == cfg_dir));
+    assert!(remnants.iter().any(|r| r.path == cache_dir));
+    assert!(
+        !remnants.iter().any(|r| r.path == desktop_file),
+        "install_path must be excluded from leftovers"
+    );
+
+    // Confirm uninstall with ONLY cache_dir checked; cfg_dir must remain untouched.
+    let uninst_evs = dispatch(
+        &backend,
+        CoreCommand::UninstallApp {
+            app_identifier: "GhostNote".to_string(),
+            remnants_only: false,
+            mode: DeletionMode::Permanent,
+            keep_data: false,
+            selected_remnant_paths: Some(vec![cache_dir.clone()]),
+        },
+    )
+    .await;
+    let clean = uninst_evs
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::CleanCompleted(s) => Some(s),
+            _ => None,
+        })
+        .expect("CleanCompleted emitted");
+    assert_eq!(clean.succeeded_count, 2);
+    assert!(!cache_dir.exists(), "checked leftover must be removed");
+    assert!(!desktop_file.exists(), "app entry must be removed");
+    assert!(cfg_dir.exists(), "unchecked leftover must remain untouched");
 }

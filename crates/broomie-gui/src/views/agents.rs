@@ -3,6 +3,10 @@
 
 use broomie_core::Language;
 use broomie_core::monitor::{AgentRole, AgentState, ReapAction, ReapReport};
+use broomie_core::{
+    ResolvedSupportedAgent, SupportedAgentCapability, SupportedAgentLiveStatus,
+    resolve_supported_coding_agents,
+};
 use broomie_i18n::tr;
 use rune::{Cx, El, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize};
@@ -152,6 +156,8 @@ pub fn render<S: GuiHost>(
     if let Some(report) = &state.last_reap {
         out = out.child(render_last_reap_card(theme, lang, report));
     }
+
+    out = out.child(render_supported_agents_section(state, theme, lang));
 
     out
 }
@@ -486,4 +492,272 @@ fn format_pid_list(pids: &[u32]) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     }
+}
+
+fn render_supported_agents_section(state: &GuiState, theme: &BroomieTheme, lang: Language) -> El {
+    let k = &theme.kit;
+    let clean_items = state
+        .scan_summary
+        .as_ref()
+        .map(|s| s.items.as_slice())
+        .unwrap_or(&[]);
+    let dir = resolve_supported_coding_agents(
+        state.agents.as_ref(),
+        state.agent_storage.as_ref(),
+        clean_items,
+        state.secret_hygiene.as_ref(),
+    );
+
+    let mut header_actions = vec![
+        status_pill(
+            theme,
+            format!(
+                "{} {} · {} {}",
+                dir.total_supported,
+                tr(lang, "agents.supported.summary_supported"),
+                dir.active_count,
+                tr(lang, "agents.supported.summary_active"),
+            ),
+            k.c.text_base,
+            k.c.layer_02,
+            k.c.border_muted,
+        )
+        .key("agents-supported-summary-pill"),
+    ];
+
+    if dir.running_count > 0 {
+        header_actions.push(
+            status_pill(
+                theme,
+                format!(
+                    "{} {}",
+                    dir.running_count,
+                    tr(lang, "agents.supported.summary_running")
+                ),
+                k.c.success.fg,
+                k.c.success.bg,
+                k.c.success.border,
+            )
+            .key("agents-supported-running-pill"),
+        );
+    }
+
+    if dir.detected_count > 0 {
+        header_actions.push(
+            status_pill(
+                theme,
+                format!(
+                    "{} {}",
+                    dir.detected_count,
+                    tr(lang, "agents.supported.summary_detected")
+                ),
+                k.c.info.fg,
+                k.c.info.bg,
+                k.c.info.border,
+            )
+            .key("agents-supported-detected-pill"),
+        );
+    }
+
+    let query = state.search_query.trim().to_ascii_lowercase();
+    let visible_agents: Vec<&ResolvedSupportedAgent> = dir
+        .agents
+        .iter()
+        .filter(|entry| matches_supported_agent_query(entry, lang, &query))
+        .collect();
+
+    let body = if visible_agents.is_empty() {
+        empty_state(
+            theme,
+            "agents-supported-empty",
+            tr(lang, "agents.supported.title"),
+            tr(lang, "agents.supported.no_match"),
+        )
+    } else {
+        let mut grid = row()
+            .key("agents-supported-grid")
+            .w_full()
+            .min_w(0.0)
+            .gap(10.0)
+            .flex_wrap();
+        for entry in visible_agents {
+            grid = grid.child(render_supported_agent_card(theme, lang, entry));
+        }
+        grid
+    };
+
+    bento_card(
+        theme,
+        "agents-supported-catalog-card",
+        tr(lang, "agents.supported.title"),
+        Some(tr(lang, "agents.supported.subtitle").to_string()),
+        None,
+        None,
+        header_actions,
+        body,
+    )
+}
+
+fn matches_supported_agent_query(
+    entry: &ResolvedSupportedAgent,
+    lang: Language,
+    query: &str,
+) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let hint = match lang {
+        Language::En => entry.agent.hint_en.as_str(),
+        Language::Vi => entry.agent.hint_vi.as_str(),
+    };
+    let category = tr(lang, entry.agent.category.i18n_key());
+    let status = tr(lang, entry.status.i18n_key());
+    let caps: String = entry
+        .agent
+        .capabilities
+        .iter()
+        .map(|c| tr(lang, c.i18n_key()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let haystack = format!(
+        "{} {} {} {} {} {}",
+        entry.agent.display_name, entry.agent.id, category, status, caps, hint
+    )
+    .to_ascii_lowercase();
+    haystack.contains(query)
+}
+
+fn render_supported_agent_card(
+    theme: &BroomieTheme,
+    lang: Language,
+    entry: &ResolvedSupportedAgent,
+) -> El {
+    let k = &theme.kit;
+    let agent = &entry.agent;
+    let (status_label, status_fg, status_bg, status_border, card_border) = match entry.status {
+        SupportedAgentLiveStatus::Running => {
+            let lbl = if entry.running_process_count > 1 {
+                format!(
+                    "{} ({})",
+                    tr(lang, entry.status.i18n_key()),
+                    entry.running_process_count
+                )
+            } else {
+                tr(lang, entry.status.i18n_key()).to_string()
+            };
+            (
+                lbl,
+                k.c.success.fg,
+                k.c.success.bg,
+                k.c.success.border,
+                k.c.success.border,
+            )
+        }
+        SupportedAgentLiveStatus::Detected => {
+            let lbl = if entry.detected_storage_bytes > 0 {
+                format!(
+                    "{} · {}",
+                    tr(lang, entry.status.i18n_key()),
+                    format_bytes(entry.detected_storage_bytes)
+                )
+            } else {
+                tr(lang, entry.status.i18n_key()).to_string()
+            };
+            (
+                lbl,
+                k.c.info.fg,
+                k.c.info.bg,
+                k.c.info.border,
+                k.c.info.border,
+            )
+        }
+        SupportedAgentLiveStatus::Supported => (
+            tr(lang, entry.status.i18n_key()).to_string(),
+            k.c.text_muted,
+            k.c.layer_01,
+            k.c.border_muted,
+            k.c.border_weak,
+        ),
+    };
+
+    let hint = match lang {
+        Language::En => agent.hint_en.as_str(),
+        Language::Vi => agent.hint_vi.as_str(),
+    };
+
+    let header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text(&agent.display_name)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .wrap()
+                .shrink(),
+        )
+        .child(spacer())
+        .child(
+            status_pill(
+                theme,
+                status_label.clone(),
+                status_fg,
+                status_bg,
+                status_border,
+            )
+            .key(format!("supported-agent-status-{}", agent.id)),
+        );
+
+    let mut chips = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .center_y()
+        .flex_wrap()
+        .child(neutral_badge(theme, tr(lang, agent.category.i18n_key())));
+
+    for cap in &agent.capabilities {
+        let (cap_fg, cap_bg, cap_border) = match cap {
+            SupportedAgentCapability::ProcessMonitor => {
+                (k.c.text_accent, k.c.layer_01, k.c.border_muted)
+            }
+            SupportedAgentCapability::StorageCleanup => {
+                (k.c.text_base, k.c.layer_01, k.c.border_muted)
+            }
+            SupportedAgentCapability::ConfigMcpInspection => {
+                (k.c.warning.fg, k.c.layer_01, k.c.border_muted)
+            }
+        };
+        chips = chips.child(status_pill(
+            theme,
+            tr(lang, cap.i18n_key()),
+            cap_fg,
+            cap_bg,
+            cap_border,
+        ));
+    }
+
+    col()
+        .key(format!("supported-agent-card-{}", agent.id))
+        .role("group")
+        .label(format!("{} — {}", agent.display_name, status_label))
+        .grow(1.0)
+        .shrink()
+        .min_w(220.0)
+        .padding(12.0)
+        .gap(8.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_02)
+        .border(1.0, card_border)
+        .child(header)
+        .child(chips)
+        .child(
+            text(hint)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        )
 }

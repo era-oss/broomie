@@ -106,7 +106,7 @@ pub fn render<S: GuiHost>(
     let (win_w, _) = cx.window_size();
     let sidebar_w = state.widgets.sidebar_pane.shown_width();
     let inspector_w = state.widgets.inspector_pane.shown_width();
-    let treemap_w = (win_w - sidebar_w - inspector_w - 92.0).clamp(320.0, 960.0);
+    let treemap_w = (win_w - sidebar_w - inspector_w - 92.0).clamp(220.0, 960.0);
 
     let body = match state.disk_subview {
         DiskSubView::SpaceLens => render_space_lens(host, state, theme, treemap_w, dispatch),
@@ -117,6 +117,7 @@ pub fn render<S: GuiHost>(
     col()
         .key("view-disk")
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
         .child(header_bar)
@@ -132,12 +133,13 @@ fn render_space_lens<S: GuiHost>(
 ) -> El {
     let k = &theme.kit;
     let lang = state.config.lang;
-    let mut out = col().w_full().min_h(0.0).gap(12.0);
+    let mut out = col().w_full().min_w(0.0).min_h(0.0).gap(12.0);
 
     // Breadcrumbs + `..` parent shortcut
     let mut crumbs = row()
         .key("disk-breadcrumbs")
         .w_full()
+        .min_w(0.0)
         .gap(6.0)
         .flex_wrap()
         .center_y()
@@ -234,30 +236,112 @@ fn render_space_lens<S: GuiHost>(
 
     let active_node = state.active_disk_node();
     let rects = state.disk_treemap_rects(treemap_w, 220.0, 14);
-    if !rects.is_empty() {
-        let mut treemap_body =
-            col()
-                .key("disk-treemap-viewport")
-                .w_full()
-                .gap(6.0)
-                .child(interactive_treemap(
-                    theme,
-                    &rects,
-                    treemap_w,
-                    220.0,
-                    state.treemap_hovered_path.as_ref(),
-                    state.disk_color_mode,
-                    active_node,
-                    dispatch,
-                ));
-        if let Some(hovered) = &state.treemap_hovered_path {
+    if let Some(active) = active_node {
+        let is_scanning_active =
+            state.disk_drill_scanning_path.as_deref() == Some(active.path.as_path());
+        let mut treemap_body = col()
+            .key("disk-treemap-viewport")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0);
+        if !rects.is_empty() {
+            treemap_body = treemap_body.child(interactive_treemap(
+                theme,
+                &rects,
+                treemap_w,
+                220.0,
+                state.treemap_hovered_path.as_ref(),
+                state.disk_color_mode,
+                active_node,
+                dispatch,
+            ));
+            if let Some(hovered) = &state.treemap_hovered_path {
+                treemap_body = treemap_body.child(
+                    text(format!("Hover: {}", hovered.display()))
+                        .font(k.ty.mono)
+                        .color(k.c.text_muted)
+                        .truncate(),
+                );
+            }
+        } else {
+            let msg = if is_scanning_active {
+                match lang {
+                    Language::En => "Scanning subdirectory contents...",
+                    Language::Vi => "Đang quét nội dung thư mục con...",
+                }
+            } else if active.children.is_empty()
+                && (active.file_count > 0 || active.dir_count > 0 || active.size_bytes > 0)
+            {
+                match lang {
+                    Language::En => "Subdirectory details not loaded yet.",
+                    Language::Vi => "Chưa tải chi tiết thư mục con.",
+                }
+            } else if active.children.is_empty() {
+                match lang {
+                    Language::En => "This directory is empty (0 bytes).",
+                    Language::Vi => "Thư mục này trống (0 byte).",
+                }
+            } else {
+                match lang {
+                    Language::En => "All items in this directory are 0 bytes.",
+                    Language::Vi => "Tất cả mục trong thư mục này đều có dung lượng 0 byte.",
+                }
+            };
+            let mut placeholder_actions = row().gap(8.0).center_y().flex_wrap();
+            if !is_scanning_active
+                && active.is_dir
+                && active.children.is_empty()
+                && (active.file_count > 0 || active.dir_count > 0 || active.size_bytes > 0)
+            {
+                let scan_p = active.path.clone();
+                placeholder_actions = placeholder_actions.child(
+                    Button::new(match lang {
+                        Language::En => "Scan Subfolder",
+                        Language::Vi => "Quét thư mục con",
+                    })
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::DrillIntoDiskPath(scan_p.clone()));
+                    })
+                    .build(k)
+                    .key("disk-treemap-rescan-btn"),
+                );
+            }
+            if !state.disk_breadcrumb.is_empty() {
+                let parent_depth = state.disk_breadcrumb.len().saturating_sub(1);
+                placeholder_actions = placeholder_actions.child(
+                    Button::new(".. Up")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::NavigateDiskBreadcrumb(parent_depth));
+                        })
+                        .build(k)
+                        .key("disk-treemap-up-btn"),
+                );
+            }
             treemap_body = treemap_body.child(
-                text(format!("Hover: {}", hovered.display()))
-                    .font(k.ty.mono)
-                    .color(k.c.text_muted)
-                    .truncate(),
+                col()
+                    .key("disk-treemap-empty-placeholder")
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(16.0)
+                    .gap(8.0)
+                    .radius(k.radius.md)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_muted)
+                    .child(
+                        text(msg)
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full(),
+                    )
+                    .child(placeholder_actions),
             );
         }
+
         let mut treemap_actions = vec![color_mode_bar];
         if let Some(stage_target) = state
             .treemap_hovered_path
@@ -268,7 +352,7 @@ fn render_space_lens<S: GuiHost>(
                     .find(|r| &r.path == hp)
                     .map(|r| (r.path.clone(), r.size_bytes, r.is_dir))
             })
-            .or_else(|| active_node.map(|n| (n.path.clone(), n.size_bytes, n.is_dir)))
+            .or_else(|| Some((active.path.clone(), active.size_bytes, active.is_dir)))
         {
             treemap_actions.push(
                 Button::new(tr(lang, "space_lens.basket_add"))
@@ -299,51 +383,60 @@ fn render_space_lens<S: GuiHost>(
             treemap_actions,
             treemap_body,
         ));
-    }
 
-    if let Some(active) = active_node {
         let parent_bytes = active.size_bytes.max(1);
-        let mut dirs = col().key("disk-tree-dirs").w_full().gap(6.0);
+        let mut dirs = col().key("disk-tree-dirs").w_full().min_w(0.0).gap(6.0);
         for (idx, child) in active.children.iter().take(24).enumerate() {
             let p = child.path.clone();
             let p_basket = child.path.clone();
             let child_bytes = child.size_bytes;
             let child_is_dir = child.is_dir;
             let pct = (child.size_bytes as f32 / parent_bytes as f32).clamp(0.0, 1.0);
-            dirs = dirs.child(
-                row()
-                    .key(format!("disk-tree-dir-{idx}"))
+            let mut item_row = row()
+                .key(format!("disk-tree-dir-{idx}"))
+                .label(format!(
+                    "{} ({}, {:.0}%)",
+                    child.name,
+                    format_bytes(child.size_bytes),
+                    pct * 100.0
+                ))
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(10.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_muted);
+            if child_is_dir {
+                item_row = item_row
                     .role("button")
-                    .label(format!(
-                        "{} ({}, {:.0}%)",
-                        child.name,
-                        format_bytes(child.size_bytes),
-                        pct * 100.0
-                    ))
-                    .w_full()
-                    .padding(8.0)
-                    .gap(10.0)
-                    .center_y()
-                    .radius(k.radius.sm)
-                    .fill(k.c.layer_01)
-                    .border(1.0, k.c.border_muted)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::DrillIntoDiskPath(p.clone()));
-                    })
+                    });
+            }
+            dirs = dirs.child(
+                item_row
                     .child(
                         col()
                             .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
                             .gap(3.0)
                             .child(
                                 row()
                                     .w_full()
+                                    .min_w(0.0)
                                     .gap(8.0)
                                     .center_y()
                                     .child(
                                         text(&child.name)
                                             .font(k.ty.ui_medium)
                                             .color(k.c.text_base)
-                                            .truncate(),
+                                            .truncate()
+                                            .grow(1.0)
+                                            .shrink()
+                                            .min_w(0.0),
                                     )
                                     .child(
                                         text(format!(
@@ -378,7 +471,36 @@ fn render_space_lens<S: GuiHost>(
             );
         }
 
-        if !state.widgets.disk_tree_model.is_empty() {
+        if active.children.is_empty() {
+            let empty_msg = if is_scanning_active {
+                match lang {
+                    Language::En => "Scanning subdirectory contents...",
+                    Language::Vi => "Đang quét nội dung thư mục con...",
+                }
+            } else {
+                match lang {
+                    Language::En => "No items in this directory.",
+                    Language::Vi => "Không có mục nào trong thư mục này.",
+                }
+            };
+            dirs = dirs.child(
+                row()
+                    .key("disk-tree-empty-card")
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(10.0)
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_muted)
+                    .child(
+                        text(empty_msg)
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full(),
+                    ),
+            );
+        } else if !state.widgets.disk_tree_model.is_empty() {
             let tree_el = Tree::new(
                 |s: &S| &s.gui().widgets.disk_tree_model,
                 |s: &mut S| &mut s.gui_mut().widgets.disk_tree_model,
@@ -390,6 +512,7 @@ fn render_space_lens<S: GuiHost>(
             dirs = dirs.child(
                 col()
                     .w_full()
+                    .min_w(0.0)
                     .h(220.0)
                     .min_h(0.0)
                     .padding(6.0)

@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use broomie_core::analyzer::{SecretFindingKind, SecretSeverity};
 use broomie_core::cleaners::CleanMethod;
 use broomie_core::platform::CloudProvider;
-use broomie_core::{DeletionMode, verify_cleanup_plan};
+use broomie_core::{CleanItemOutcome, DeletionMode, Language, verify_cleanup_plan};
 use broomie_i18n::tr;
 use rune::{Align, Cx, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
@@ -132,13 +132,48 @@ pub fn render<S: GuiHost>(
     }
 
     let items = state.filtered_cleaner_items();
+    let all_cleaned_empty = state.clean_banner_visible
+        && state.cleaner_items().is_empty()
+        && state.clean_summary.as_ref().is_some_and(|s| {
+            s.mode != DeletionMode::DryRun
+                && s.succeeded_count > 0
+                && s.failed_count == 0
+                && s.skipped_count == 0
+        });
     let table_section = if items.is_empty() {
-        empty_state(
-            theme,
-            "cleaner-empty",
-            tr(lang, "nav.section.cleaner"),
-            "Run Refresh to scan system, browser, and application caches.",
-        )
+        if all_cleaned_empty && let Some(summary) = &state.clean_summary {
+            let (title, body) = match lang {
+                Language::En => (
+                    "All cleaned!",
+                    format!(
+                        "Cleaned {} item(s) ({} freed). Run Refresh to scan again.",
+                        summary.succeeded_count,
+                        format_bytes(summary.freed_bytes),
+                    ),
+                ),
+                Language::Vi => (
+                    "Đã dọn sạch!",
+                    format!(
+                        "Đã dọn {} mục (giải phóng {}). Nhấn Làm mới để quét lại.",
+                        summary.succeeded_count,
+                        format_bytes(summary.freed_bytes),
+                    ),
+                ),
+            };
+            empty_state(theme, "cleaner-all-cleaned", title, &body)
+        } else {
+            empty_state(
+                theme,
+                "cleaner-empty",
+                tr(lang, "nav.section.cleaner"),
+                match lang {
+                    Language::En => "Run Refresh to scan system, browser, and application caches.",
+                    Language::Vi => {
+                        "Nhấn Làm mới để quét bộ nhớ đệm hệ thống, trình duyệt và ứng dụng."
+                    }
+                },
+            )
+        }
     } else {
         let theme_cell = theme.clone();
         let accent = k.c.text_accent;
@@ -201,6 +236,7 @@ pub fn render<S: GuiHost>(
                     )
                 }
                 "item" => {
+                    let item_outcome = s.gui().cleaner_item_outcome(&item.id);
                     let mut title_row = row().w_full().min_w(0.0).gap(6.0).center_y().child(
                         text(&item.label)
                             .font(kc.ty.ui_medium)
@@ -219,6 +255,29 @@ pub fn render<S: GuiHost>(
                             .key(format!("cleaner-dehydrate-badge-{i}")),
                         );
                     }
+                    if let Some(outcome) = item_outcome
+                        && let Some(badge) = render_clean_outcome_badge(
+                            &theme_cell,
+                            lang,
+                            outcome,
+                            format!("cleaner-item-outcome-{i}"),
+                        )
+                    {
+                        title_row = title_row.child(badge);
+                    }
+                    let (subtitle, subtitle_color) = if let Some(outcome) = item_outcome
+                        && let Some(reason) = outcome.error.as_deref()
+                    {
+                        (
+                            format!("{reason} · {}", item.path.display()),
+                            outcome_subtitle_color(&theme_cell, outcome),
+                        )
+                    } else {
+                        (
+                            format!("{} file(s) · {}", item.file_count, item.path.display()),
+                            kc.c.text_faint,
+                        )
+                    };
                     Cell::el(
                         col()
                             .key(format!("cleaner-item-{i}"))
@@ -227,14 +286,10 @@ pub fn render<S: GuiHost>(
                             .gap(1.0)
                             .child(title_row)
                             .child(
-                                text(format!(
-                                    "{} file(s) · {}",
-                                    item.file_count,
-                                    item.path.display()
-                                ))
-                                .font(kc.ty.small)
-                                .color(kc.c.text_faint)
-                                .truncate(),
+                                text(subtitle)
+                                    .font(kc.ty.small)
+                                    .color(subtitle_color)
+                                    .truncate(),
                             ),
                     )
                 }
@@ -404,6 +459,10 @@ pub fn render<S: GuiHost>(
         root_col = root_col.child(render_nist_guidance_banner(state, theme, dispatch));
     }
 
+    if let Some(banner) = render_post_clean_banner(state, theme, dispatch) {
+        root_col = root_col.child(banner);
+    }
+
     root_col = root_col
         .child(selection_bar)
         .child(table_section)
@@ -420,6 +479,176 @@ pub fn render<S: GuiHost>(
     }
 
     root_col
+}
+
+fn is_failed_outcome(outcome: &CleanItemOutcome) -> bool {
+    let is_skipped = outcome.outcome.eq_ignore_ascii_case("skipped")
+        || outcome.outcome.eq_ignore_ascii_case("alreadydataless")
+        || outcome.outcome.eq_ignore_ascii_case("dryrun");
+    outcome.outcome.eq_ignore_ascii_case("failed") || (outcome.error.is_some() && !is_skipped)
+}
+
+pub(crate) fn outcome_subtitle_color(
+    theme: &BroomieTheme,
+    outcome: &CleanItemOutcome,
+) -> rune::Color {
+    if is_failed_outcome(outcome) {
+        theme.kit.c.danger.fg
+    } else if outcome.outcome.eq_ignore_ascii_case("dryrun") {
+        theme.kit.c.info.fg
+    } else {
+        theme.kit.c.warning.fg
+    }
+}
+
+pub(crate) fn render_clean_outcome_badge(
+    theme: &BroomieTheme,
+    lang: Language,
+    outcome: &CleanItemOutcome,
+    key: String,
+) -> Option<El> {
+    let k = &theme.kit;
+    if is_failed_outcome(outcome) {
+        let label = match lang {
+            Language::En => "Failed",
+            Language::Vi => "Thất bại",
+        };
+        Some(
+            status_pill(
+                theme,
+                label,
+                k.c.danger.fg,
+                k.c.danger.bg,
+                k.c.danger.border,
+            )
+            .key(key),
+        )
+    } else if outcome.outcome.eq_ignore_ascii_case("skipped")
+        || outcome.outcome.eq_ignore_ascii_case("alreadydataless")
+    {
+        let label = match lang {
+            Language::En => "Skipped",
+            Language::Vi => "Đã bỏ qua",
+        };
+        Some(
+            status_pill(
+                theme,
+                label,
+                k.c.warning.fg,
+                k.c.warning.bg,
+                k.c.warning.border,
+            )
+            .key(key),
+        )
+    } else if outcome.outcome.eq_ignore_ascii_case("dryrun") {
+        let label = match lang {
+            Language::En => "Dry-Run",
+            Language::Vi => "Chạy thử",
+        };
+        Some(status_pill(theme, label, k.c.info.fg, k.c.info.bg, k.c.info.border).key(key))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn render_post_clean_banner<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> Option<El> {
+    if !state.clean_banner_visible {
+        return None;
+    }
+    let summary = state.clean_summary.as_ref()?;
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let freed = format_bytes(summary.freed_bytes);
+
+    let (role, msg) = if summary.mode == DeletionMode::DryRun {
+        let text_msg = match lang {
+            Language::En => format!(
+                "Dry-run preview: {} item(s) ({freed} would be freed), {} skipped, {} failed — no files were deleted.",
+                summary.succeeded_count, summary.skipped_count, summary.failed_count
+            ),
+            Language::Vi => format!(
+                "Xem trước chạy thử (Dry-run): {} mục (sẽ giải phóng {freed}), {} đã bỏ qua, {} thất bại — chưa có tệp nào bị xóa.",
+                summary.succeeded_count, summary.skipped_count, summary.failed_count
+            ),
+        };
+        (k.c.info, text_msg)
+    } else if summary.failed_count > 0 {
+        let text_msg = match lang {
+            Language::En => format!(
+                "Cleaned {} item(s) ({freed} freed), {} skipped, {} failed. Remaining flagged items below were NOT deleted.",
+                summary.succeeded_count, summary.skipped_count, summary.failed_count
+            ),
+            Language::Vi => format!(
+                "Đã dọn {} mục (giải phóng {freed}), {} đã bỏ qua, {} thất bại. Các mục còn lại có nhãn bên dưới CHƯA được xóa.",
+                summary.succeeded_count, summary.skipped_count, summary.failed_count
+            ),
+        };
+        (k.c.danger, text_msg)
+    } else if summary.skipped_count > 0 {
+        let text_msg = match lang {
+            Language::En => format!(
+                "Cleaned {} item(s) ({freed} freed), {} skipped. Remaining items marked Skipped were NOT deleted.",
+                summary.succeeded_count, summary.skipped_count
+            ),
+            Language::Vi => format!(
+                "Đã dọn {} mục (giải phóng {freed}), {} đã bỏ qua. Các mục gắn nhãn Đã bỏ qua CHƯA được xóa.",
+                summary.succeeded_count, summary.skipped_count
+            ),
+        };
+        (k.c.warning, text_msg)
+    } else {
+        let text_msg = match lang {
+            Language::En => format!(
+                "Cleaned {} item(s) ({freed} freed). Deleted items were removed from the list.",
+                summary.succeeded_count
+            ),
+            Language::Vi => format!(
+                "Đã dọn {} mục (giải phóng {freed}). Các mục đã xóa đã được gỡ khỏi danh sách.",
+                summary.succeeded_count
+            ),
+        };
+        (k.c.success, text_msg)
+    };
+
+    let dismiss_label = match lang {
+        Language::En => "Dismiss",
+        Language::Vi => "Ẩn",
+    };
+
+    Some(
+        row()
+            .key("cleaner-post-clean-banner")
+            .w_full()
+            .min_w(0.0)
+            .padding(10.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .radius(k.radius.sm)
+            .fill(role.bg)
+            .border(1.0, role.border)
+            .child(
+                text(msg)
+                    .font(k.ty.small_medium)
+                    .color(role.fg)
+                    .wrap()
+                    .grow(1.0),
+            )
+            .child(
+                Button::new(dismiss_label)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::DismissCleanBanner);
+                    })
+                    .build(k)
+                    .key("cleaner-dismiss-clean-banner-btn"),
+            ),
+    )
 }
 
 fn render_nist_guidance_banner<S: GuiHost>(
@@ -1388,7 +1617,11 @@ fn render_external_volume<S: GuiHost>(
         .build(k)
         .key("external-clean-btn");
 
-    let mut ext_list = col().w_full().min_h(0.0).gap(8.0).child(
+    let mut ext_list = col().w_full().min_h(0.0).gap(8.0);
+    if let Some(banner) = render_post_clean_banner(state, theme, dispatch) {
+        ext_list = ext_list.child(banner);
+    }
+    ext_list = ext_list.child(
         row()
             .key("external-selection-bar")
             .w_full()
@@ -1422,32 +1655,50 @@ fn render_external_volume<S: GuiHost>(
             tr(lang, "external.empty"),
         ));
     } else {
-        for item in &state.external_items {
+        for (idx, item) in state.external_items.iter().enumerate() {
             let id = item.id.clone();
             let selected = state.selected_external_ids.contains(&id);
-            ext_list = ext_list.child(
-                row()
-                    .w_full()
-                    .padding(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(k.radius.sm)
-                    .fill(k.c.layer_01)
-                    .border(1.0, k.c.border_muted)
-                    .child(
-                        Checkbox::new(selected)
-                            .label(format!(
-                                "{} ({}) — {}",
-                                item.label,
-                                format_bytes(item.size_bytes),
-                                item.path.display()
-                            ))
-                            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::ToggleExternalItem(id.clone()));
-                            })
-                            .build(k),
-                    ),
-            );
+            let mut r = row()
+                .w_full()
+                .padding(8.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .radius(k.radius.sm)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_muted)
+                .child(
+                    Checkbox::new(selected)
+                        .label(format!(
+                            "{} ({}) — {}",
+                            item.label,
+                            format_bytes(item.size_bytes),
+                            item.path.display()
+                        ))
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleExternalItem(id.clone()));
+                        })
+                        .build(k),
+                );
+            if let Some(outcome) = state.cleaner_item_outcome(&item.id) {
+                if let Some(badge) = render_clean_outcome_badge(
+                    theme,
+                    lang,
+                    outcome,
+                    format!("external-item-outcome-{idx}"),
+                ) {
+                    r = r.child(badge);
+                }
+                if let Some(reason) = outcome.error.as_deref() {
+                    r = r.child(
+                        text(reason)
+                            .font(k.ty.small)
+                            .color(outcome_subtitle_color(theme, outcome))
+                            .wrap(),
+                    );
+                }
+            }
+            ext_list = ext_list.child(r);
         }
     }
 

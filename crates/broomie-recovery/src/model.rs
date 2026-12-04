@@ -452,6 +452,22 @@ pub struct TrashPermissionNotice {
     pub hint: String,
 }
 
+/// Non-fatal permission notice recorded when inspecting a raw block device fails
+/// with `PermissionDenied` under an unprivileged user session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrivePermissionNotice {
+    /// Raw block device or source path that could not be opened directly.
+    pub path: PathBuf,
+    /// Actionable guidance (e.g. root elevation / `sudo`, or scanning a `.img` disk image).
+    pub hint: String,
+    /// Whether opening this raw block device requires root / Administrator elevation.
+    #[serde(default)]
+    pub requires_elevation: bool,
+    /// Concise underlying access-denied reason for diagnostics and UI details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_denied_reason: Option<String>,
+}
+
 /// Combined outcome of scanning OS Trash directories, preserving accessible items and
 /// surfacing non-fatal permission notices instead of failing the whole scan.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -609,6 +625,28 @@ pub struct DriveInspection {
     pub warnings: Vec<String>,
     /// Estimated unallocated bytes if filesystem bitmap could be probed.
     pub free_bytes_estimate: Option<u64>,
+    /// Non-fatal permission notice when raw block device inspection was denied under an
+    /// unprivileged user session (`None` when the source opened normally).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_notice: Option<DrivePermissionNotice>,
+}
+
+impl DriveInspection {
+    /// Returns `true` if inspecting this source hit a privilege boundary that requires elevation.
+    #[must_use]
+    pub fn requires_elevation(&self) -> bool {
+        self.permission_notice
+            .as_ref()
+            .is_some_and(|notice| notice.requires_elevation)
+    }
+
+    /// Returns the concise access-denied reason when raw inspection was blocked, if any.
+    #[must_use]
+    pub fn access_denied_reason(&self) -> Option<&str> {
+        self.permission_notice
+            .as_ref()
+            .and_then(|notice| notice.access_denied_reason.as_deref())
+    }
 }
 
 /// Contiguous byte extent on the source device/image.

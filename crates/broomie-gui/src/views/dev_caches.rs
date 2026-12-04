@@ -20,6 +20,9 @@ use crate::state::{
     format_bytes, format_cleaner_category,
 };
 use crate::theme::BroomieTheme;
+use crate::views::cleaner::{
+    outcome_subtitle_color, render_clean_outcome_badge, render_post_clean_banner,
+};
 use crate::views::pagination_bar;
 use crate::widgets::GuiHost;
 
@@ -244,6 +247,9 @@ fn render_dev_caches_tab<S: GuiHost>(
         );
 
     let mut list_col = col().w_full().min_h(0.0).gap(10.0);
+    if let Some(banner) = render_post_clean_banner(state, theme, dispatch) {
+        list_col = list_col.child(banner);
+    }
     if items.is_empty() {
         list_col = list_col.child(empty_state(
             theme,
@@ -1415,6 +1421,50 @@ fn render_dev_group<S: GuiHost>(
         let ratio = (item.size_bytes as f32 / max_bytes as f32).clamp(0.0, 1.0);
         let activity_str = format_activity(item.activity.as_ref());
 
+        let item_outcome = state.cleaner_item_outcome(&item.id);
+        let mut title_row = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(&item.label)
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .truncate(),
+            )
+            .child(
+                text(format_bytes(item.size_bytes))
+                    .font(k.ty.mono)
+                    .color(k.c.text_accent),
+            );
+        if let Some(outcome) = item_outcome
+            && let Some(badge) = render_clean_outcome_badge(
+                theme,
+                state.active_lang(),
+                outcome,
+                format!("dev-item-outcome-{idx}"),
+            )
+        {
+            title_row = title_row.child(badge);
+        }
+        let (subtitle, subtitle_color) = if let Some(outcome) = item_outcome
+            && let Some(reason) = outcome.error.as_deref()
+        {
+            (
+                format!("{reason} • {}", item.path.display()),
+                outcome_subtitle_color(theme, outcome),
+            )
+        } else {
+            (
+                format!(
+                    "{} • {}",
+                    format_cleaner_category(item.category),
+                    item.path.display()
+                ),
+                k.c.text_muted,
+            )
+        };
+
         let clickable_body = row()
             .key(format!("dev-item-{idx}"))
             .role("checkbox")
@@ -1433,32 +1483,12 @@ fn render_dev_group<S: GuiHost>(
                 col()
                     .grow(1.0)
                     .gap(3.0)
+                    .child(title_row)
                     .child(
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text(&item.label)
-                                    .font(k.ty.ui_medium)
-                                    .color(k.c.text_base)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(format_bytes(item.size_bytes))
-                                    .font(k.ty.mono)
-                                    .color(k.c.text_accent),
-                            ),
-                    )
-                    .child(
-                        text(format!(
-                            "{} • {}",
-                            format_cleaner_category(item.category),
-                            item.path.display()
-                        ))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .truncate(),
+                        text(subtitle)
+                            .font(k.ty.small)
+                            .color(subtitle_color)
+                            .truncate(),
                     )
                     .child(Progress::new(Some(ratio)).build(k)),
             )

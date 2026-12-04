@@ -936,6 +936,15 @@ impl AppState {
                 }
                 self.last_update_apply = Some(res);
             }
+            CoreEvent::UpdateProgress(progress) => {
+                let msg = format!(
+                    "{} ({:.0}%)",
+                    tr(self.language, progress.stage.i18n_key()),
+                    progress.overall_fraction() * 100.0
+                );
+                self.set_banner_only(StatusLevel::Info, msg);
+            }
+            CoreEvent::AppLeftoversReady { .. } => {}
             CoreEvent::SentinelEventAcknowledged { id } => {
                 if let Some(ev) = self.sentinel_events.iter_mut().find(|e| e.id == Some(id)) {
                     ev.acknowledged = true;

@@ -16,10 +16,10 @@ use broomie_recovery::{
     SourceFile, TrashItem, TrashPermissionNotice, TrashScanReport, ValidationLevel,
     VirtualTreeNode, browse_snapshot_dir, check_destination, correlate_audit_undo_sessions,
     create_ddrescue_image, create_disk_image, enforce_smart_recovery_gate,
-    export_candidates_from_path, inspect_source, list_drives, list_snapshots, portable_name,
-    preview_candidate_from_path, probe_source_smart_status, restore_snapshot_items,
-    restore_trash_items, scan_partition_slice, scan_source_with_smart_override, scan_trash_items,
-    search_lost_partitions,
+    export_candidates_from_path, inspect_source, is_raw_block_device_path, list_drives,
+    list_snapshots, portable_name, preview_candidate_from_path, probe_source_smart_status,
+    restore_snapshot_items, restore_trash_items, scan_partition_slice,
+    scan_source_with_smart_override, scan_trash_items, search_lost_partitions,
 };
 #[cfg(any(test, feature = "test-support"))]
 use broomie_recovery::{
@@ -119,8 +119,28 @@ fn store_cached_inspection(
 fn inspect_source_and_cache(path: &Path) -> Result<DriveInspection, BroomieError> {
     let fp = file_fingerprint(path).map(|(_, fp)| fp);
     let inspection = inspect_source(path)?;
-    store_cached_inspection(path, fp, &inspection);
+    if inspection.permission_notice.is_none() {
+        store_cached_inspection(path, fp, &inspection);
+    }
     Ok(inspection)
+}
+
+fn read_recovery_source_hex_with<F>(
+    source_path: &Path,
+    offset: u64,
+    length: usize,
+    read_fn: F,
+) -> Result<Vec<u8>, BroomieError>
+where
+    F: FnOnce(&Path, u64, usize) -> Result<Vec<u8>, RecoveryError>,
+{
+    match read_fn(source_path, offset, length) {
+        Ok(bytes) => Ok(bytes),
+        Err(RecoveryError::PermissionDenied { .. }) if is_raw_block_device_path(source_path) => {
+            Ok(Vec::new())
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn inspect_for_recovery_scan(path: &Path) -> Result<DriveInspection, BroomieError> {
@@ -174,6 +194,7 @@ fn inspect_for_recovery_scan(path: &Path) -> Result<DriveInspection, BroomieErro
             header_hex: None,
             warnings: Vec::new(),
             free_bytes_estimate: None,
+            permission_notice: None,
         };
         store_cached_inspection(path, current_fp, &inspection);
         return Ok(inspection);
@@ -376,15 +397,17 @@ pub(crate) async fn execute_real_recovery_command(
         } => {
             let src_bg = source_path.clone();
             let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, BroomieError> {
-                let source = SourceFile::open(&src_bg)?;
-                let clamped = length.min(MAX_SOURCE_HEX_BYTES);
-                if clamped == 0 {
-                    return Ok(Vec::new());
-                }
-                let mut buf = vec![0u8; clamped];
-                let n = source.read_exact_or_eof(offset, &mut buf)?;
-                buf.truncate(n);
-                Ok(buf)
+                read_recovery_source_hex_with(&src_bg, offset, length, |path, off, len| {
+                    let source = SourceFile::open(path)?;
+                    let clamped = len.min(MAX_SOURCE_HEX_BYTES);
+                    if clamped == 0 {
+                        return Ok(Vec::new());
+                    }
+                    let mut buf = vec![0u8; clamped];
+                    let n = source.read_exact_or_eof(off, &mut buf)?;
+                    buf.truncate(n);
+                    Ok(buf)
+                })
             })
             .await
             .map_err(|e| BroomieError::Other(format!("read source hex join error: {e}")))??;
@@ -445,6 +468,12 @@ pub(crate) async fn execute_real_recovery_command(
             let outcome = tokio::task::spawn_blocking(
                 move || -> Result<(RecoveryScanSummary, Vec<VirtualTreeNode>), BroomieError> {
                     let inspection = inspect_for_recovery_scan(&source_path)?;
+                    if let Some(notice) = inspection.permission_notice {
+                        return Err(BroomieError::Recovery(RecoveryError::PermissionDenied {
+                            path: notice.path,
+                            hint: notice.hint,
+                        }));
+                    }
                     if let Some((provider, hint)) =
                         locked_encryption_details(inspection.drive.encryption)
                     {
@@ -1879,6 +1908,7 @@ pub(crate) async fn execute_mock_recovery_command(
                 ),
                 warnings: Vec::new(),
                 free_bytes_estimate: Some(32 * 1024 * 1024),
+                permission_notice: None,
             };
             emit_event(
                 events,
@@ -2603,6 +2633,36 @@ mod tests {
             err,
             BroomieError::Recovery(RecoveryError::PermissionDenied { ref hint, .. })
                 if hint.contains("Full Disk Access")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn read_recovery_source_hex_gracefully_handles_raw_block_device_permission_denied()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let raw_bytes =
+            read_recovery_source_hex_with(Path::new("/dev/disk0"), 0, 512, |p, _, _| {
+                Err(RecoveryError::PermissionDenied {
+                    path: p.to_path_buf(),
+                    hint: "requires root elevation (sudo)".to_string(),
+                })
+            })?;
+        assert!(
+            raw_bytes.is_empty(),
+            "raw block device PermissionDenied must return empty bytes instead of error"
+        );
+
+        let img_err =
+            read_recovery_source_hex_with(Path::new("/tmp/locked.img"), 0, 512, |p, _, _| {
+                Err(RecoveryError::PermissionDenied {
+                    path: p.to_path_buf(),
+                    hint: "check file permissions".to_string(),
+                })
+            })
+            .expect_err("regular image file PermissionDenied must still fail");
+        assert!(matches!(
+            img_err,
+            BroomieError::Recovery(RecoveryError::PermissionDenied { .. })
         ));
         Ok(())
     }

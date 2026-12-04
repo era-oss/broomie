@@ -12,7 +12,7 @@ use rune_kit::{
     Tree, TreeItem,
 };
 
-use super::{recoverability_badge, safety_banner};
+use super::{drive_permission_banner, recoverability_badge, safety_banner};
 use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
 use crate::state::{
     ALL_MEDIA_CATEGORIES, FilePickTarget, FolderPickTarget, GuiAction, GuiState, RecoverySubTab,
@@ -250,6 +250,16 @@ pub(super) fn render_deep_scan<S: GuiHost>(
         }
     }
     if let Some(insp) = &rec.inspection {
+        if let Some(notice) = &insp.permission_notice {
+            source_col = source_col.child(drive_permission_banner(
+                state,
+                theme,
+                lang,
+                "recovery-drive-permission-banner",
+                notice,
+                dispatch,
+            ));
+        }
         for (idx, warn) in insp.warnings.iter().enumerate() {
             source_col = source_col.child(safety_banner(
                 theme,
@@ -794,6 +804,7 @@ fn render_candidate_inspector<S: GuiHost>(
         row()
             .w_full()
             .gap(8.0)
+            .flex_wrap()
             .center_y()
             .child(
                 TextInput::new(&state.widgets.recovery_export_dest_edit)
@@ -925,6 +936,7 @@ fn render_mp4_repair_card<S: GuiHost>(
             row()
                 .w_full()
                 .gap(8.0)
+                .flex_wrap()
                 .center_y()
                 .child(
                     TextInput::new(&state.widgets.mp4_broken_path_edit)
@@ -953,6 +965,7 @@ fn render_mp4_repair_card<S: GuiHost>(
             row()
                 .w_full()
                 .gap(8.0)
+                .flex_wrap()
                 .center_y()
                 .child(
                     TextInput::new(&state.widgets.mp4_reference_path_edit)

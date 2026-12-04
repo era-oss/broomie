@@ -8,8 +8,9 @@ use broomie_core::recovery::{
     DdrescueOptions, MediaCategory, RecoveryScanConfig, RecoverySourceKind, ScanCategories,
 };
 use broomie_core::{
-    CoreCommand, DEFAULT_UPDATE_REPO, DeletionMode, InstallPackaging, Language, ScanProfile,
-    ThemeKind, UpdatePackage, format_bug_report, read_recent_log_file, verify_cleanup_plan,
+    CoreCommand, DEFAULT_UPDATE_REPO, DeletionMode, Language, ScanProfile, ThemeKind,
+    UpdatePackage, UpdateProgress, UpdateStage, format_bug_report, read_recent_log_file,
+    verify_cleanup_plan,
 };
 use broomie_i18n::{next_language, tr};
 use rune::{FileDialogOptions, Tx};
@@ -25,8 +26,9 @@ use crate::state::{
     ALL_MEDIA_CATEGORIES, CommandPaletteAction, ElevationTarget, GuiAction, GuiCleanAction,
     GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt, GuiListKind, GuiOptimizeAction,
     GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToastLevel, PermissionId, PermissionStatus,
-    RecoverySubTab, SystemPermissionProbe, SystemPermissionsSnapshot, format_bytes,
-    format_deletion_mode, grant_all_missing_permissions_with, grant_single_permission_with,
+    RecoverySubTab, SystemPermissionProbe, SystemPermissionsSnapshot,
+    build_apply_update_confirm_modal, format_bytes, format_deletion_mode,
+    grant_all_missing_permissions_with, grant_single_permission_with,
     inspect_system_permissions_with, next_autostart_toggle_target,
 };
 use crate::theme::BroomieTheme;
@@ -57,28 +59,6 @@ fn confirm_modal_for_clean(
         total_bytes,
         mode: Some(mode),
         action,
-    }
-}
-
-fn build_apply_update_confirm_modal(
-    lang: broomie_core::Language,
-    upd: &broomie_core::UpdateCheckResult,
-) -> GuiConfirmModal {
-    GuiConfirmModal {
-        title: tr(lang, "update.apply_confirm_title").to_string(),
-        message: format!(
-            "Download and apply verified update v{} -> v{}?\n{}",
-            upd.current_version,
-            upd.latest_version,
-            tr(lang, "update.sha256_verified_note")
-        ),
-        is_danger: false,
-        requires_checkbox: false,
-        danger_acknowledged: false,
-        item_count: 1,
-        total_bytes: 0,
-        mode: None,
-        action: GuiConfirmAction::ApplyUpdate,
     }
 }
 
@@ -702,12 +682,16 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.jobs_drawer_open = false;
         }
         GuiAction::CancelRunningTask(slot) => {
+            if *slot == TaskSlot::DiskTree {
+                gui.disk_drill_scanning_path = None;
+            }
             gui.running_tasks.retain(|t| t.slot != *slot);
             gui.active_slot_count = gui.running_tasks.len();
             gui.busy = !gui.running_tasks.is_empty();
             gui.status_message = format!("Cancelled {}", slot.default_label(gui.active_lang()));
         }
         GuiAction::CancelActiveSlot => {
+            gui.disk_drill_scanning_path = None;
             gui.running_tasks.clear();
             gui.active_slot_count = 0;
             gui.busy = false;
@@ -726,7 +710,19 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::ConfirmModalCancel => {
             gui.confirm_modal = None;
+            gui.uninstall_review = None;
             gui.status_message = "Action cancelled".to_string();
+        }
+        GuiAction::RequestUninstallApp => {
+            if let Some(app_id) = gui.open_uninstall_review_modal(false) {
+                gui.status_message = format!("Reviewing uninstall for {app_id}...");
+            }
+        }
+        GuiAction::ToggleUninstallLeftover(idx) => {
+            gui.toggle_uninstall_leftover(*idx);
+        }
+        GuiAction::SetAllUninstallLeftovers(selected) => {
+            gui.set_all_uninstall_leftovers(*selected);
         }
         GuiAction::RequestElevateItem(item_id) => {
             let mode = gui.deletion_mode;
@@ -779,6 +775,9 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         GuiAction::ClearCleanerSelection => {
             gui.clear_cleaner_selection();
         }
+        GuiAction::DismissCleanBanner => {
+            gui.clean_banner_visible = false;
+        }
         GuiAction::SetExternalVolumeRoot(root) => {
             gui.external_volume_root = Some(root.clone());
         }
@@ -827,6 +826,10 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         GuiAction::SetDiskRoot(root) => {
             gui.disk_root = root.clone();
             gui.disk_breadcrumb.clear();
+            gui.disk_drill_scanning_path = None;
+            gui.disk_drill_scanned_paths.clear();
+            gui.treemap_hovered_path = None;
+            gui.treemap_cache.invalidate();
         }
         GuiAction::DrillIntoDiskPath(path) => {
             gui.drill_into_disk_path(path);
@@ -1775,28 +1778,35 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
             gui.status_message = note;
         }
         GuiAction::ApplyVerifiedUpdate => {
-            if gui.update_packaging == InstallPackaging::PackagedBundle {
-                if let Some(upd) = &gui.update_check {
-                    tx.copy(upd.release_url.clone());
-                    gui.push_toast(
-                        GuiToastLevel::Info,
-                        "Update",
-                        format!("Copied release URL: {}", upd.release_url),
-                        None,
-                    );
-                }
-            } else if let Some(upd) = &gui.update_check
-                && upd.update_available
-            {
-                gui.confirm_modal = Some(build_apply_update_confirm_modal(gui.config.lang, upd));
+            open_update_confirm_if_available(gui);
+        }
+        GuiAction::CheckAndUpdate => {
+            if !open_update_confirm_if_available(gui) && !gui.update_applying {
+                gui.update_prompt_after_check = true;
+                gui.update_checking = true;
+                gui.status_message = tr(gui.config.lang, "update.checking").to_string();
             }
+        }
+        GuiAction::RestartAfterUpdate => {
+            gui.status_message = tr(gui.config.lang, "update.restarting").to_string();
         }
         GuiAction::ConfirmModalExecute => {
             if let Some(modal) = gui.confirm_modal.take() {
+                let selected_leftovers = gui.uninstall_review.take().map(|r| r.selected_paths());
                 match modal.action {
+                    GuiConfirmAction::UninstallApp { app_identifier, .. } => {
+                        let count = selected_leftovers.as_ref().map_or(0, Vec::len);
+                        gui.status_message = format!(
+                            "Confirmed uninstall for {app_identifier} ({count} leftover item(s))..."
+                        );
+                    }
                     GuiConfirmAction::ApplyUpdate => {
                         gui.update_applying = true;
-                        gui.status_message = "Applying verified update...".to_string();
+                        gui.update_progress = Some(UpdateProgress::stage(
+                            UpdateStage::Checking,
+                            tr(gui.config.lang, "update.stage.checking"),
+                        ));
+                        gui.status_message = tr(gui.config.lang, "update.applying").to_string();
                     }
                     GuiConfirmAction::RestoreTrashItems { .. }
                     | GuiConfirmAction::RestoreSnapshotItems { .. } => {
@@ -1936,14 +1946,14 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
             gui.status_message = tr(gui.active_lang(), "upgrade.preview_plan").to_string();
         }
         GuiAction::RequestApplyUniversalUpgrade { dry_run } => {
-            if let Some(plan) = &gui.universal_upgrade_plan {
+            if let Some(plan) = gui.filtered_universal_upgrade_plan() {
                 if dry_run {
                     gui.status_message = format!(
                         "Dry-run universal upgrade ({} ready item(s))...",
                         plan.ready_count
                     );
                 } else if let Some(modal) =
-                    build_apply_universal_upgrade_modal(gui.active_lang(), plan)
+                    build_apply_universal_upgrade_modal(gui.active_lang(), &plan)
                 {
                     gui.confirm_modal = Some(modal);
                 } else {
@@ -2275,6 +2285,10 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 schedule_toast_prune(&s.gui, tx);
                 return;
             }
+            if section == GuiSection::Disk {
+                s.gui.disk_drill_scanning_path = None;
+                s.gui.disk_drill_scanned_paths.clear();
+            }
             let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, section);
             s.gui.busy = true;
             s.spawn_commands(slot, cmds);
@@ -2340,6 +2354,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 }
                 s.gui.active_slot_count = s.tasks.active_count();
             } else {
+                if section == GuiSection::Disk {
+                    s.gui.disk_drill_scanning_path = None;
+                    s.gui.disk_drill_scanned_paths.clear();
+                }
+                if matches!(section, GuiSection::Cleaner | GuiSection::DevCaches) {
+                    s.gui.clean_banner_visible = false;
+                    s.gui.cleaner_item_outcomes.clear();
+                }
                 let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, section);
                 s.gui.busy = true;
                 s.gui.status_message = format!("Refreshing {}...", section.label());
@@ -2370,10 +2392,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 on_slot_cancelled(&mut s.gui, slot);
             }
             s.sync_task_state();
+            s.gui.disk_drill_scanning_path = None;
             s.gui.busy = !s.gui.running_tasks.is_empty();
             s.gui.status_message = "Cancelled active tasks".to_string();
         }
         GuiAction::CancelRunningTask(slot) => {
+            if slot == TaskSlot::DiskTree {
+                s.gui.disk_drill_scanning_path = None;
+            }
             s.cancel_slot(slot);
             s.gui.status_message = format!("Cancelled {}", slot.default_label(s.gui.active_lang()));
         }
@@ -2589,6 +2615,8 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::ScanExternalVolume => {
             if let Some(root) = s.gui.external_volume_root.clone() {
+                s.gui.clean_banner_visible = false;
+                s.gui.cleaner_item_outcomes.clear();
                 s.tasks.spawn_command(
                     TaskSlot::ExternalScan,
                     CoreCommand::ScanExternalVolume { root },
@@ -2608,6 +2636,8 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::ScanDevCaches => {
+            s.gui.clean_banner_visible = false;
+            s.gui.cleaner_item_outcomes.clear();
             s.tasks.spawn_command(
                 TaskSlot::DevScan,
                 CoreCommand::ScanCleaners {
@@ -2637,8 +2667,25 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::ScanDiskRoot => {
+            s.gui.disk_drill_scanning_path = None;
+            s.gui.disk_drill_scanned_paths.clear();
             let (_, cmds) = build_section_commands(&s.gui, &s.home_dir, GuiSection::Disk);
             s.tasks.spawn_commands(TaskSlot::DiskTree, cmds);
+        }
+        GuiAction::DrillIntoDiskPath(_) | GuiAction::NavigateDiskBreadcrumb(_) => {
+            if let Some(scan_path) = s.gui.active_disk_node_needs_drill_scan() {
+                s.gui.disk_drill_scanning_path = Some(scan_path.clone());
+                s.gui.busy = true;
+                s.gui.status_message = format!("Scanning {}...", scan_path.display());
+                s.spawn_command(
+                    TaskSlot::DiskTree,
+                    CoreCommand::ScanDisk {
+                        root: scan_path,
+                        max_depth: Some(3),
+                    },
+                );
+                s.gui.active_slot_count = s.tasks.active_count();
+            }
         }
         GuiAction::RequestCleanHiddenSpaceInsight(idx) => {
             if let Err(msg) = s.gui.request_clean_hidden_space_insight(idx) {
@@ -3078,36 +3125,14 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 .spawn_command(TaskSlot::Radar, CoreCommand::ListAuditLogs { limit: 100 });
         }
         GuiAction::RequestUninstallApp => {
-            if let Some(app) = s.gui.selected_installed_app() {
-                let app_id = app.identifier.clone();
-                let app_name = app.name.clone();
-                let remnants_only = s.gui.uninstall_remnants_only;
-                let keep_data = s.gui.uninstall_keep_data;
-                let mode = s.gui.deletion_mode;
-                let is_danger = matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
-                s.gui.confirm_modal = Some(GuiConfirmModal {
-                    title: tr(s.gui.config.lang, "gui.modal.confirm_uninstall_title").to_string(),
-                    message: format!(
-                        "{} '{app_name}' ({app_id})?",
-                        if remnants_only {
-                            "Remove remnants for"
-                        } else {
-                            "Uninstall and remove remnants for"
-                        }
-                    ),
-                    is_danger,
-                    requires_checkbox: is_danger,
-                    danger_acknowledged: false,
-                    item_count: 1,
-                    total_bytes: 0,
-                    mode: Some(mode),
-                    action: GuiConfirmAction::UninstallApp {
-                        app_identifier: app_id,
-                        remnants_only,
-                        mode,
-                        keep_data,
-                    },
-                });
+            if let Some(review) = &mut s.gui.uninstall_review {
+                review.scanning = true;
+                review.scan_error = None;
+                let app_identifier = review.app.identifier.clone();
+                s.tasks.spawn_command(
+                    TaskSlot::Apps,
+                    CoreCommand::ScanAppLeftovers { app_identifier },
+                );
             }
         }
         GuiAction::RequestCleanOrphans => {
@@ -3144,7 +3169,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             );
         }
         GuiAction::RequestApplyUniversalUpgrade { dry_run } => {
-            if let Some(plan) = s.gui.universal_upgrade_plan.clone() {
+            if let Some(plan) = s.gui.filtered_universal_upgrade_plan() {
                 if dry_run {
                     s.tasks.spawn_command(
                         TaskSlot::Mutation,
@@ -3634,22 +3659,26 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             spawn_permissions_task(s, PermissionsTaskOp::GrantAll);
         }
         GuiAction::ApplyVerifiedUpdate => {
-            if s.gui.update_packaging == InstallPackaging::PackagedBundle {
-                if let Some(upd) = &s.gui.update_check {
-                    tx.copy(upd.release_url.clone());
-                    s.gui.push_toast(
-                        GuiToastLevel::Info,
-                        "Update",
-                        format!("Copied release URL: {}", upd.release_url),
-                        None,
-                    );
-                }
-            } else if let Some(upd) = &s.gui.update_check
-                && upd.update_available
-            {
-                s.gui.confirm_modal =
-                    Some(build_apply_update_confirm_modal(s.gui.config.lang, upd));
+            open_update_confirm_if_available(&mut s.gui);
+        }
+        GuiAction::CheckAndUpdate => {
+            if !open_update_confirm_if_available(&mut s.gui) && !s.gui.update_applying {
+                s.spawn_command(
+                    TaskSlot::Update,
+                    CoreCommand::CheckUpdate {
+                        repo: DEFAULT_UPDATE_REPO.to_string(),
+                        target_package: UpdatePackage::Gui,
+                        force: true,
+                        current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                    },
+                );
+                s.gui.update_prompt_after_check = true;
+                s.gui.update_checking = true;
+                s.gui.status_message = tr(s.gui.config.lang, "update.checking").to_string();
             }
+        }
+        GuiAction::RestartAfterUpdate => {
+            restart_after_update(s, tx);
         }
         GuiAction::RefreshDaemonJobs => {
             s.refresh_daemon_jobs_async();
@@ -3776,7 +3805,9 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 s.gui.confirm_modal = Some(modal);
             }
         }
-        GuiAction::SetRecoverySubTab(RecoverySubTab::Snapshots | RecoverySubTab::Imaging) => {
+        GuiAction::SetRecoverySubTab(
+            RecoverySubTab::Snapshots | RecoverySubTab::DeepScan | RecoverySubTab::Imaging,
+        ) => {
             s.maybe_auto_fetch_recovery_details();
         }
         GuiAction::RefreshRecoverySnapshots => {
@@ -4427,6 +4458,7 @@ fn execute_confirmed_action(s: &mut RuneAppState, action: GuiConfirmAction) {
             mode,
             keep_data,
         } => {
+            let selected_remnant_paths = s.gui.uninstall_review.take().map(|r| r.selected_paths());
             let reset_mode = matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
             s.tasks.spawn_command(
                 TaskSlot::Mutation,
@@ -4435,6 +4467,7 @@ fn execute_confirmed_action(s: &mut RuneAppState, action: GuiConfirmAction) {
                     remnants_only,
                     mode,
                     keep_data,
+                    selected_remnant_paths,
                 },
             );
             if reset_mode {
@@ -4643,7 +4676,10 @@ fn execute_confirmed_action(s: &mut RuneAppState, action: GuiConfirmAction) {
         }
         GuiConfirmAction::ApplyUpdate => {
             s.gui.busy = true;
-            s.spawn_command(
+            // Self-update always runs in this GUI process (never a detached daemon) so the
+            // install target is the running Broomie executable / `.app` bundle and the
+            // relaunch helper can wait on this PID.
+            s.spawn_local_command(
                 TaskSlot::Update,
                 CoreCommand::ApplyUpdate {
                     repo: DEFAULT_UPDATE_REPO.to_string(),
@@ -4651,6 +4687,10 @@ fn execute_confirmed_action(s: &mut RuneAppState, action: GuiConfirmAction) {
                 },
             );
             s.gui.update_applying = true;
+            s.gui.update_progress = Some(UpdateProgress::stage(
+                UpdateStage::Checking,
+                tr(s.gui.config.lang, "update.stage.checking"),
+            ));
         }
         GuiConfirmAction::StopDaemon => {
             if let Some(ctrl) = s.backend.daemon_control() {
@@ -4786,6 +4826,68 @@ enum PermissionsTaskOp {
     Inspect { probe_folders: bool },
     GrantOne(PermissionId),
     GrantAll,
+}
+
+/// Opens the self-update confirmation dialog when a newer release is already known and no
+/// self-update is running. Returns `true` if the dialog was opened.
+pub(crate) fn open_update_confirm_if_available(gui: &mut GuiState) -> bool {
+    if gui.update_applying {
+        return false;
+    }
+    let Some(upd) = gui.update_check.as_ref().filter(|u| u.update_available) else {
+        return false;
+    };
+    gui.confirm_modal = Some(build_apply_update_confirm_modal(
+        gui.config.lang,
+        upd,
+        gui.update_method,
+    ));
+    true
+}
+
+/// Spawns the detached relaunch helper (waits for this PID, runs any pending verified
+/// installer, relaunches the upgraded Broomie), asks a stale daemon to shut down so the new
+/// build spawns a fresh one, then quits the GUI.
+fn restart_after_update(s: &mut RuneAppState, tx: &mut Tx) {
+    let lang = s.gui.config.lang;
+    let Some(applied) = s.gui.last_update_apply.clone() else {
+        s.gui.push_toast(
+            GuiToastLevel::Warn,
+            "Update",
+            tr(lang, "update.restart_unavailable"),
+            None,
+        );
+        schedule_toast_prune(&s.gui, tx);
+        return;
+    };
+    if let Err(err) = broomie_core::spawn_relaunch_after_exit(&applied) {
+        s.gui.push_toast(
+            GuiToastLevel::Error,
+            "Update",
+            format!("{}: {err}", tr(lang, "update.restart_failed")),
+            None,
+        );
+        schedule_toast_prune(&s.gui, tx);
+        return;
+    }
+    s.gui.status_message = tr(lang, "update.restarting").to_string();
+    if let Some(ctrl) = s.backend.daemon_control() {
+        let handle = s.app_handle.clone();
+        s.rt_handle.spawn(async move {
+            match tokio::time::timeout(Duration::from_secs(3), ctrl.request_shutdown(true, false))
+                .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::debug!(%err, "stale daemon shutdown before relaunch failed")
+                }
+                Err(_) => tracing::debug!("stale daemon shutdown before relaunch timed out"),
+            }
+            handle.update(|_app: &mut RuneAppState, tx: &mut Tx| tx.quit());
+        });
+    } else {
+        tx.quit();
+    }
 }
 
 fn spawn_permissions_task(s: &mut RuneAppState, op: PermissionsTaskOp) {

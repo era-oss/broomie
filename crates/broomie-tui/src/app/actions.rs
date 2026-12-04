@@ -410,6 +410,7 @@ impl AppState {
                                 remnants_only,
                                 mode: DeletionMode::Trash,
                                 keep_data: false,
+                                selected_remnant_paths: None,
                             }));
                         }
                         ConfirmAction::ApplyOptimization(rec) => {

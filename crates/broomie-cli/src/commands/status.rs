@@ -13,8 +13,9 @@ use broomie_core::monitor::{
 use broomie_core::platform::{PlatformProfile, StandardPaths};
 use broomie_core::{
     BROOMIE_NO_UPDATE_CHECK_ENV, BroomieError, CoreBackend, CoreCommand, CoreEvent,
-    DEFAULT_UPDATE_REPO, UpdateApplyResult, UpdateCheckInfo, UpdateCheckResult, UpdatePackage,
-    apply_github_release_update, check_github_release_cached,
+    DEFAULT_UPDATE_REPO, SelfUpdateRequest, UpdateApplyResult, UpdateCheckInfo, UpdateCheckResult,
+    UpdatePackage, UpdateProgress, UpdateStage, check_github_release_cached,
+    detect_update_install_target, host_dist_target_triple, run_self_update,
 };
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
@@ -642,6 +643,8 @@ pub async fn run_update(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     let paths = backend.paths();
+    let staging_root = paths.cache_dir.join("updates");
+    let apply_profile = backend.profile();
     // Explicit `--apply` must never be blocked by a stale 12h "up to date" cache.
     let force = args.force || args.apply;
     run_update_with_handlers(
@@ -659,10 +662,47 @@ pub async fn run_update(
                 force,
             )
         },
-        apply_github_release_update,
+        move |info, exe| cli_self_update(info, exe, &apply_profile, &staging_root),
         out,
     )
     .await
+}
+
+/// Self-updates the running CLI (standalone binary, Homebrew, or the enclosing `Broomie.app` /
+/// AppImage when the CLI ships inside a desktop bundle), printing coarse progress to stderr.
+fn cli_self_update(
+    info: &UpdateCheckInfo,
+    exe: &Path,
+    profile: &PlatformProfile,
+    staging_root: &Path,
+) -> Result<UpdateApplyResult, BroomieError> {
+    let target = detect_update_install_target(exe, profile);
+    let triple = host_dist_target_triple(profile).ok_or_else(|| {
+        BroomieError::Other(format!(
+            "unsupported CPU architecture `{}` for self-update",
+            profile.arch
+        ))
+    })?;
+    let mut last: Option<(UpdateStage, u32)> = None;
+    let mut on_progress = |p: UpdateProgress| {
+        let pct = (p.overall_fraction() * 100.0) as u32;
+        let bucket = pct / 10;
+        if last != Some((p.stage, bucket)) {
+            last = Some((p.stage, bucket));
+            eprintln!("[self-update] {:?} {pct:>3}% {}", p.stage, p.detail);
+        }
+    };
+    run_self_update(
+        &SelfUpdateRequest {
+            info,
+            target: &target,
+            package: UpdatePackage::Cli,
+            target_triple: triple,
+            staging_root,
+        },
+        &mut on_progress,
+        &CancellationToken::new(),
+    )
 }
 
 pub(crate) async fn run_update_with_handlers<C, A>(

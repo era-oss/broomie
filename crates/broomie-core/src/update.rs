@@ -27,7 +27,7 @@ pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 12 * 60 * 60;
 pub const BROOMIE_NO_UPDATE_CHECK_ENV: &str = "BROOMIE_NO_UPDATE_CHECK";
 
 const UPDATE_CHECK_CACHE_FILENAME: &str = "update_check_cache.json";
-const MAX_NOTES_EXCERPT_CHARS: usize = 512;
+const MAX_NOTES_EXCERPT_CHARS: usize = 4096;
 const GITHUB_API_TIMEOUT: Duration = Duration::from_secs(12);
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_UPDATE_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
@@ -141,6 +141,15 @@ pub fn detect_install_packaging_with(
     }
 }
 
+/// A single downloadable asset attached to a GitHub release.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+}
+
 /// Result of checking a GitHub repository's latest release against the running version.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct UpdateCheckResult {
@@ -158,6 +167,10 @@ pub struct UpdateCheckResult {
     pub from_cache: bool,
     #[serde(default)]
     pub next_check_at: Option<DateTime<Utc>>,
+    /// Every asset published on the release (used to pick desktop bundles such as `.dmg`,
+    /// `.AppImage`, or `.msi` for packaged auto-updates).
+    #[serde(default)]
+    pub assets: Vec<ReleaseAsset>,
 }
 
 /// Alias for [`UpdateCheckResult`].
@@ -171,9 +184,21 @@ pub struct UpdateApplyResult {
     pub binary_path: PathBuf,
     pub sha256_verified: String,
     pub backup_path: Option<PathBuf>,
+    /// Install strategy used for this update (binary swap, `.app` bundle swap, AppImage, MSI, ...).
+    #[serde(default)]
+    pub method: crate::update_install::UpdateMethod,
+    /// `true` when Broomie must be restarted to run the new version.
+    #[serde(default)]
+    pub restart_required: bool,
+    /// Executable or `.app` bundle to relaunch once the current process exits.
+    #[serde(default)]
+    pub relaunch_path: Option<PathBuf>,
+    /// Verified installer (e.g. Windows `.msi`) that must run after the current process exits.
+    #[serde(default)]
+    pub pending_installer: Option<PathBuf>,
 }
 
-fn strip_v_prefix(raw: &str) -> &str {
+pub(crate) fn strip_v_prefix(raw: &str) -> &str {
     let trimmed = raw.trim();
     trimmed
         .strip_prefix('v')
@@ -409,9 +434,15 @@ fn excerpt_release_notes(body: Option<&str>) -> Option<String> {
     if char_count <= MAX_NOTES_EXCERPT_CHARS {
         return Some(trimmed.to_string());
     }
-    let mut out: String = trimmed.chars().take(MAX_NOTES_EXCERPT_CHARS).collect();
-    out.push_str("...");
-    Some(out)
+    let mut prefix: String = trimmed.chars().take(MAX_NOTES_EXCERPT_CHARS).collect();
+    // Prefer truncating at a line boundary so Markdown formatting (links, bold, fences) isn't split mid-token.
+    if let Some(last_nl) = prefix.rfind('\n')
+        && last_nl >= prefix.len() / 2
+    {
+        prefix.truncate(last_nl);
+    }
+    let trimmed_end = prefix.trim_end();
+    Some(format!("{trimmed_end}\n\n..."))
 }
 
 /// Parses a GitHub Releases API JSON payload (`/repos/{owner}/{repo}/releases/latest`)
@@ -458,6 +489,7 @@ pub fn parse_github_release_json_for_package(
     let notes_excerpt = excerpt_release_notes(val.get("body").and_then(|v| v.as_str()));
 
     let mut assets: Vec<(&str, &str)> = Vec::new();
+    let mut all_assets: Vec<ReleaseAsset> = Vec::new();
     if let Some(arr) = val.get("assets").and_then(|v| v.as_array()) {
         for item in arr {
             let Some(name) = item
@@ -477,6 +509,11 @@ pub fn parse_github_release_json_for_package(
                 continue;
             };
             assets.push((name, url));
+            all_assets.push(ReleaseAsset {
+                name: name.to_string(),
+                url: url.to_string(),
+                size: item.get("size").and_then(serde_json::Value::as_u64),
+            });
         }
     }
 
@@ -553,6 +590,7 @@ pub fn parse_github_release_json_for_package(
         checked_at: None,
         from_cache: false,
         next_check_at: None,
+        assets: all_assets,
     })
 }
 
@@ -699,53 +737,114 @@ fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(h);
 }
 
-/// Computes the lowercase hex-encoded FIPS 180-4 SHA-256 digest of `data` in pure Rust.
-pub fn sha256_hex(data: &[u8]) -> String {
-    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+/// Incremental (streaming) FIPS 180-4 SHA-256 hasher used to verify large downloads
+/// without buffering the whole payload in memory.
+#[derive(Clone)]
+pub struct Sha256Hasher {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
 
-    let mut state = SHA256_INIT;
-
-    let (chunks, rem) = data.as_chunks::<64>();
-    for block in chunks {
-        compress_block(&mut state, block);
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
     }
+}
 
-    let mut final_block = [0u8; 64];
-    final_block[..rem.len()].copy_from_slice(rem);
-    final_block[rem.len()] = 0x80;
-
-    if rem.len() >= 56 {
-        compress_block(&mut state, &final_block);
-        final_block = [0u8; 64];
-    }
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    final_block[56..64].copy_from_slice(&bit_len.to_be_bytes());
-    compress_block(&mut state, &final_block);
-
-    let mut out = String::with_capacity(64);
-    for word in state {
-        for byte in word.to_be_bytes() {
-            out.push(HEX_LOWER[usize::from(byte >> 4)] as char);
-            out.push(HEX_LOWER[usize::from(byte & 0x0f)] as char);
+impl Sha256Hasher {
+    /// Creates a new hasher in the SHA-256 initial state.
+    pub fn new() -> Self {
+        Self {
+            state: SHA256_INIT,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
         }
     }
-    out
+
+    /// Feeds `data` into the running digest.
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                compress_block(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        let (chunks, rem) = data.as_chunks::<64>();
+        for block in chunks {
+            compress_block(&mut self.state, block);
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
+    }
+
+    /// Finalizes the digest and returns it as lowercase hex.
+    pub fn finalize_hex(self) -> String {
+        const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+        let mut state = self.state;
+        let mut final_block = [0u8; 64];
+        final_block[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        final_block[self.buf_len] = 0x80;
+
+        if self.buf_len >= 56 {
+            compress_block(&mut state, &final_block);
+            final_block = [0u8; 64];
+        }
+
+        let bit_len = self.total_len.wrapping_mul(8);
+        final_block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        compress_block(&mut state, &final_block);
+
+        let mut out = String::with_capacity(64);
+        for word in state {
+            for byte in word.to_be_bytes() {
+                out.push(HEX_LOWER[usize::from(byte >> 4)] as char);
+                out.push(HEX_LOWER[usize::from(byte & 0x0f)] as char);
+            }
+        }
+        out
+    }
+}
+
+/// Computes the lowercase hex-encoded FIPS 180-4 SHA-256 digest of `data` in pure Rust.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize_hex()
+}
+
+/// Constant-time-style, case-insensitive comparison of a computed hex digest against an
+/// expected 64-char SHA-256 hex digest. Returns `false` for malformed `expected_hex`.
+pub fn sha256_hex_matches(actual_hex: &str, expected_hex: &str) -> bool {
+    let expected = expected_hex.trim().as_bytes();
+    let actual = actual_hex.trim().as_bytes();
+    if expected.len() != 64
+        || actual.len() != 64
+        || !expected.iter().all(u8::is_ascii_hexdigit)
+        || !actual.iter().all(u8::is_ascii_hexdigit)
+    {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in actual.iter().zip(expected.iter()) {
+        diff |= a.to_ascii_lowercase() ^ b.to_ascii_lowercase();
+    }
+    diff == 0
 }
 
 /// Verifies `data` against `expected_hex` using constant-time-style case-insensitive hex equality.
 pub fn verify_sha256_bytes(data: &[u8], expected_hex: &str) -> bool {
-    let expected = expected_hex.trim().as_bytes();
-    if expected.len() != 64 || !expected.iter().all(u8::is_ascii_hexdigit) {
-        return false;
-    }
-
-    let actual = sha256_hex(data);
-    let mut diff = 0u8;
-    for (&a, &b) in actual.as_bytes().iter().zip(expected.iter()) {
-        diff |= a ^ b.to_ascii_lowercase();
-    }
-    diff == 0
+    sha256_hex_matches(&sha256_hex(data), expected_hex)
 }
 
 fn validate_github_repo_slug(repo: &str) -> Result<&str, BroomieError> {
@@ -966,6 +1065,7 @@ where
                 checked_at: None,
                 from_cache: false,
                 next_check_at: None,
+                assets: Vec::new(),
             });
         }
     }
@@ -983,7 +1083,7 @@ where
     Ok(result)
 }
 
-fn validate_https_url(url: &str, label: &str) -> Result<(), BroomieError> {
+pub(crate) fn validate_https_url(url: &str, label: &str) -> Result<(), BroomieError> {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(BroomieError::Other(format!(
@@ -1010,7 +1110,7 @@ fn validate_https_url(url: &str, label: &str) -> Result<(), BroomieError> {
     Ok(())
 }
 
-fn run_bounded_binary_command(
+pub(crate) fn run_bounded_binary_command(
     program: &str,
     args: &[&str],
     timeout: Duration,
@@ -1086,7 +1186,7 @@ fn run_bounded_binary_command(
     Ok(stdout_bytes)
 }
 
-fn read_bounded_bytes(pipe: Option<impl Read>, max_bytes: usize) -> (Vec<u8>, bool) {
+pub(crate) fn read_bounded_bytes(pipe: Option<impl Read>, max_bytes: usize) -> (Vec<u8>, bool) {
     let Some(mut reader) = pipe else {
         return (Vec::new(), false);
     };
@@ -1347,7 +1447,7 @@ fn extract_zip_binary(
     Ok(buf)
 }
 
-fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os: OsString = path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
@@ -1364,10 +1464,36 @@ pub fn atomic_swap_binary_with_rollback(
     })
 }
 
+/// Atomically replaces `current_exe` with the contents of the already-verified file at
+/// `new_file` (e.g. a SHA-256-verified AppImage), using the same `<exe>.old` backup,
+/// randomized sibling staging, `0o755` permission clamping, and rollback as
+/// [`atomic_swap_binary_with_rollback`].
+pub fn atomic_swap_file_from_path(
+    new_file: &Path,
+    current_exe: &Path,
+) -> Result<Option<PathBuf>, BroomieError> {
+    let meta = std::fs::symlink_metadata(new_file)?;
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return Err(BroomieError::Other(format!(
+            "staged update payload `{}` is not a non-empty regular file",
+            new_file.display()
+        )));
+    }
+    atomic_swap_with_writer(
+        current_exe,
+        |out| {
+            let mut src = std::fs::File::open(new_file)?;
+            std::io::copy(&mut src, out)?;
+            Ok(())
+        },
+        |src, dst| std::fs::rename(src, dst),
+    )
+}
+
 fn atomic_swap_binary_with_rename_fn<F>(
     new_binary_bytes: &[u8],
     current_exe: &Path,
-    mut rename_fn: F,
+    rename_fn: F,
 ) -> Result<Option<PathBuf>, BroomieError>
 where
     F: FnMut(&Path, &Path) -> std::io::Result<()>,
@@ -1377,7 +1503,22 @@ where
             "cannot install empty binary payload".to_string(),
         ));
     }
+    atomic_swap_with_writer(
+        current_exe,
+        |out| out.write_all(new_binary_bytes),
+        rename_fn,
+    )
+}
 
+fn atomic_swap_with_writer<W, F>(
+    current_exe: &Path,
+    write_payload: W,
+    mut rename_fn: F,
+) -> Result<Option<PathBuf>, BroomieError>
+where
+    W: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     let orig_meta = std::fs::symlink_metadata(current_exe)?;
     if orig_meta.file_type().is_symlink() {
         return Err(BroomieError::Other(format!(
@@ -1399,7 +1540,7 @@ where
     let backup_path = append_path_suffix(current_exe, ".old");
 
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    staged.write_all(new_binary_bytes)?;
+    write_payload(staged.as_file_mut())?;
     staged.as_file().sync_all()?;
     let staged_path = staged.into_temp_path();
 
@@ -1597,6 +1738,10 @@ pub fn apply_github_release_update_for_package(
         binary_path: current_exe.to_path_buf(),
         sha256_verified: expected_sha256,
         backup_path,
+        method: crate::update_install::UpdateMethod::BinarySwap,
+        restart_required: true,
+        relaunch_path: Some(current_exe.to_path_buf()),
+        pending_installer: None,
     })
 }
 
@@ -2810,5 +2955,26 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *dist/broomie-x
         assert!(after_force.from_cache);
         assert!(after_force.update_available);
         assert_eq!(after_force.latest_version, "0.4.0");
+    }
+
+    #[test]
+    fn release_notes_excerpt_preserves_markdown_changelog_and_truncates_on_line_boundary() {
+        let md = "## What's Changed\n\n- **feat**: Auto-update ([#123](https://github.com/era-oss/broomie/pull/123))\n- *fix*: Rollback\n";
+        let kept = excerpt_release_notes(Some(md)).expect("non-empty");
+        assert_eq!(kept, md.trim());
+
+        let long_line = "- **feat**: Item with `[link](https://example.test)` and `code`";
+        let mut long_md = String::from("## Changelog\n");
+        for _ in 0..120 {
+            long_md.push_str(long_line);
+            long_md.push('\n');
+        }
+        let truncated = excerpt_release_notes(Some(&long_md)).expect("truncated");
+        assert!(truncated.ends_with("\n\n..."));
+        assert!(truncated.chars().count() <= MAX_NOTES_EXCERPT_CHARS + 5);
+        // Must not chop mid-line inside `[link](...)`.
+        let before_dots = truncated.trim_end_matches("\n\n...");
+        let last_line = before_dots.lines().last().unwrap_or("");
+        assert_eq!(last_line, long_line);
     }
 }

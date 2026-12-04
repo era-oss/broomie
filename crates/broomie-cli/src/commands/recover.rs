@@ -730,6 +730,18 @@ async fn run_drives(
             format_encryption(inspection.drive.encryption),
         )
         .into_diagnostic()?;
+        if let Some(notice) = &inspection.permission_notice {
+            writeln!(
+                out,
+                "NOTICE: {} ({})",
+                notice
+                    .access_denied_reason
+                    .as_deref()
+                    .unwrap_or("permission denied"),
+                notice.hint
+            )
+            .into_diagnostic()?;
+        }
         for w in &inspection.warnings {
             writeln!(out, "WARNING: {w}").into_diagnostic()?;
         }

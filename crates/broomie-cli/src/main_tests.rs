@@ -3086,6 +3086,10 @@ async fn wave3_update_check_apply_conflict_and_confirmation_cancellation() {
                 binary_path: exe.to_path_buf(),
                 sha256_verified: "abcd1234".to_string(),
                 backup_path: Some(PathBuf::from("/tmp/broomie-bin.bak")),
+                method: broomie_core::UpdateMethod::BinarySwap,
+                restart_required: true,
+                relaunch_path: None,
+                pending_installer: None,
             })
         },
         &mut out_yes_human,
@@ -3117,6 +3121,10 @@ async fn wave3_update_check_apply_conflict_and_confirmation_cancellation() {
                 binary_path: exe.to_path_buf(),
                 sha256_verified: "efgh5678".to_string(),
                 backup_path: None,
+                method: broomie_core::UpdateMethod::BinarySwap,
+                restart_required: true,
+                relaunch_path: None,
+                pending_installer: None,
             })
         },
         &mut out_yes_json,
@@ -3880,6 +3888,7 @@ async fn cli_update_force_flag_and_stderr_notice_guards() {
         checked_at: mock_res.checked_at,
         from_cache: true,
         next_check_at: mock_res.next_check_at,
+        assets: Vec::new(),
     };
     let mut human_out = Vec::new();
     crate::commands::status::write_update_result(&mut human_out, &cached_sample, false)

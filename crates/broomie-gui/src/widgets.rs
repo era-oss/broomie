@@ -268,7 +268,7 @@ fn insert_disk_tree_node(
         size_bytes: node.size_bytes,
         is_dir: !node.children.is_empty(),
     };
-    if node.children.is_empty() || depth >= 3 {
+    if node.children.is_empty() || depth >= 16 {
         model.insert(parent, &id, data);
     } else {
         model.insert_branch(parent, &id, data);

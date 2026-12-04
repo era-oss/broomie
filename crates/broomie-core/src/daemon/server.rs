@@ -294,6 +294,7 @@ pub fn is_background_job_allowed(cmd: &CoreCommand) -> bool {
             | CoreCommand::GetAutoStartStatus
             | CoreCommand::ListInstalledApps
             | CoreCommand::FindAppRemnants { .. }
+            | CoreCommand::ScanAppLeftovers { .. }
             | CoreCommand::ScanOrphanedAppData
             | CoreCommand::ScanOutdatedPackages
             | CoreCommand::SampleHardwareHealth

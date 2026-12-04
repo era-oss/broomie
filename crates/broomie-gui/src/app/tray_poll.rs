@@ -206,6 +206,16 @@ impl RuneAppState {
         self.sync_task_state();
     }
 
+    /// Spawns `cmd` on an in-process backend (bypassing the daemon); see
+    /// [`super::tasks::GuiTaskManager::spawn_local_command`].
+    pub(super) fn spawn_local_command(&mut self, slot: TaskSlot, cmd: CoreCommand) {
+        if self.tasks.cancel_slot(slot) {
+            on_slot_cancelled(&mut self.gui, slot);
+        }
+        self.tasks.spawn_local_command(slot, cmd);
+        self.sync_task_state();
+    }
+
     pub(super) fn fallback_to_standalone(
         &mut self,
         toast_msg: Option<String>,
@@ -263,7 +273,10 @@ impl RuneAppState {
                 rel_path: PathBuf::new(),
             });
         }
-        if let Some(src) = self.gui.recovery.selected_source_path.clone()
+        if matches!(
+            self.gui.recovery.sub_tab,
+            crate::state::RecoverySubTab::DeepScan | crate::state::RecoverySubTab::Imaging
+        ) && let Some(src) = self.gui.recovery.selected_source_path.clone()
             && self.last_auto_fetched_source.as_ref() != Some(&src)
         {
             self.last_auto_fetched_source = Some(src.clone());
@@ -272,7 +285,13 @@ impl RuneAppState {
                     source_path: src.clone(),
                 });
             }
-            if self.gui.recovery.sector_hex_bytes.is_empty() {
+            let blocked_by_perm = self
+                .gui
+                .recovery
+                .inspection
+                .as_ref()
+                .is_some_and(|i| i.permission_notice.is_some());
+            if self.gui.recovery.sector_hex_bytes.is_empty() && !blocked_by_perm {
                 cmds.push(CoreCommand::ReadRecoverySourceHex {
                     source_path: src,
                     offset: self.gui.recovery.sector_hex_offset,

@@ -46,10 +46,11 @@ pub(super) fn collect_windows_uninstall_apps(paths: &StandardPaths, out: &mut Ve
 pub(super) fn collect_windows_uninstall_apps(_paths: &StandardPaths, _out: &mut Vec<InstalledApp>) {
 }
 
-pub(super) fn windows_remnant_candidates(
+pub(super) fn windows_remnant_candidates_for(
     paths: &StandardPaths,
+    app_filtered: bool,
 ) -> Vec<(PathBuf, RemnantKind, bool, bool)> {
-    vec![
+    let mut candidates = vec![
         (
             paths.home.join("AppData").join("Roaming"),
             RemnantKind::Config,
@@ -68,7 +69,16 @@ pub(super) fn windows_remnant_candidates(
             false,
             false,
         ),
-    ]
+    ];
+    if app_filtered && is_real_home(&paths.home) {
+        let program_data = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        if program_data.is_dir() {
+            candidates.push((program_data, RemnantKind::Data, false, false));
+        }
+    }
+    candidates
 }
 
 pub(super) fn windows_orphan_candidates(

@@ -364,17 +364,23 @@ impl CoreBackend for RealCoreBackend {
             CoreCommand::FindAppRemnants { app_filter } => {
                 self.cmd_find_app_remnants(app_filter, events).await
             }
+            CoreCommand::ScanAppLeftovers { app_identifier } => {
+                self.cmd_scan_app_leftovers(app_identifier, events, cancel)
+                    .await
+            }
             CoreCommand::UninstallApp {
                 app_identifier,
                 remnants_only,
                 mode,
                 keep_data,
+                selected_remnant_paths,
             } => {
                 self.cmd_uninstall_app(
                     app_identifier,
                     remnants_only,
                     mode,
                     keep_data,
+                    selected_remnant_paths,
                     events,
                     cancel,
                 )
@@ -446,7 +452,10 @@ impl CoreBackend for RealCoreBackend {
             CoreCommand::ApplyUpdate {
                 repo,
                 target_package,
-            } => self.cmd_apply_update(repo, target_package, events).await,
+            } => {
+                self.cmd_apply_update(repo, target_package, events, cancel)
+                    .await
+            }
             CoreCommand::GetTouchIdStatus => self.cmd_get_touchid_status(events).await,
             CoreCommand::SetTouchId {
                 enabled,

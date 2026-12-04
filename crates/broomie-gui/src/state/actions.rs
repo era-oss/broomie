@@ -83,6 +83,7 @@ pub enum GuiAction {
     ToggleSelectAllCleanerItems,
     ClearCleanerSelection,
     RequestCleanCleaner,
+    DismissCleanBanner,
     SetExternalVolumeRoot(PathBuf),
     ScanExternalVolume,
     ToggleExternalItem(String),
@@ -234,6 +235,8 @@ pub enum GuiAction {
     ToggleUninstallKeepData,
     ToggleUninstallRemnantsOnly,
     RequestUninstallApp,
+    ToggleUninstallLeftover(usize),
+    SetAllUninstallLeftovers(bool),
     ScanAppFactoryReset,
     RequestCleanFactoryResetRemnants,
     ScanForcedUninstall(PathBuf),
@@ -323,7 +326,11 @@ pub enum GuiAction {
     GrantPermission(PermissionId),
     GrantAllPermissions,
     CheckForUpdates,
+    /// One-click self-update: check GitHub Releases, then open the confirm dialog if newer.
+    CheckAndUpdate,
     ApplyVerifiedUpdate,
+    /// Relaunch into the freshly installed version (runs pending installer on Windows).
+    RestartAfterUpdate,
     DismissUpdateBanner,
 
     // Daemon Background Jobs

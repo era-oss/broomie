@@ -797,6 +797,7 @@ async fn disk_refresh_populates_hidden_space_insights_and_uninstall_refs_emit_to
                 remnants_only: false,
                 mode: DeletionMode::DryRun,
                 keep_data: false,
+                selected_remnant_paths: None,
             },
         )
         .await
@@ -3367,6 +3368,7 @@ mod rune_headless_tests {
             checked_at: Some(Utc::now() - chrono::Duration::hours(2)),
             from_cache: true,
             next_check_at: Some(Utc::now() + chrono::Duration::hours(10)),
+            assets: Vec::new(),
         });
 
         let mut rt = new_headless_runtime(state, (1280.0, 960.0));
@@ -3456,21 +3458,21 @@ mod rune_headless_tests {
         assert!(rt.find("update-apply-btn").is_some());
         assert!(rt.find("update-cooldown-notice").is_some());
         let standalone_labels = collect_a11y_labels(&rt);
-        assert!(
-            standalone_labels
-                .iter()
-                .any(|l| l == "Apply Verified Update")
-        );
+        assert!(standalone_labels.iter().any(|l| l == "Update Now"));
 
+        // Packaged installs (e.g. macOS Broomie.app) now self-update in place as well:
+        // same one-click "Update Now" action, with the detected install method shown.
         rt.update(|s, _tx| {
             s.update_packaging = InstallPackaging::PackagedBundle;
+            s.update_method = broomie_core::UpdateMethod::MacAppBundle;
         });
         rt.frame(0.0);
         let packaged_labels = collect_a11y_labels(&rt);
+        assert!(packaged_labels.iter().any(|l| l == "Update Now"));
         assert!(
             packaged_labels
                 .iter()
-                .any(|l| l == "Download Latest Release")
+                .any(|l| l.contains("macOS app (verified DMG"))
         );
 
         // 4. Command Palette (`Ctrl+P`) & Daemon Jobs Drawer
@@ -3817,6 +3819,7 @@ fn state_handles_phase0_events_confirm_modal_reset_toast_ttl_and_log_clear_fence
         checked_at: Some(chrono::Utc::now()),
         from_cache: false,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
+        assets: Vec::new(),
     })));
     assert!(
         state
@@ -3831,6 +3834,10 @@ fn state_handles_phase0_events_confirm_modal_reset_toast_ttl_and_log_clear_fence
         binary_path: PathBuf::from("/usr/local/bin/broomie-gui"),
         sha256_verified: "abc123".to_string(),
         backup_path: None,
+        method: broomie_core::UpdateMethod::BinarySwap,
+        restart_required: true,
+        relaunch_path: None,
+        pending_installer: None,
     }));
     assert!(state.last_update_apply.is_some());
 
@@ -4050,6 +4057,7 @@ fn update_section_registration_and_banner_dismiss_state() {
         checked_at: Some(chrono::Utc::now()),
         from_cache: false,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
+        assets: Vec::new(),
     })));
     assert!(!state.update_banner_dismissed);
 
@@ -4067,6 +4075,7 @@ fn update_section_registration_and_banner_dismiss_state() {
         checked_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
         from_cache: true,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(11)),
+        assets: Vec::new(),
     })));
     assert!(state.update_banner_dismissed);
 
@@ -4083,8 +4092,244 @@ fn update_section_registration_and_banner_dismiss_state() {
         checked_at: Some(chrono::Utc::now()),
         from_cache: false,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
+        assets: Vec::new(),
     })));
     assert!(!state.update_banner_dismissed);
+}
+
+#[cfg(feature = "rune-ui")]
+fn self_update_release(available: bool) -> broomie_core::UpdateCheckResult {
+    broomie_core::UpdateCheckResult {
+        current_version: "0.6.0".to_string(),
+        latest_version: if available { "0.7.0" } else { "0.6.0" }.to_string(),
+        update_available: available,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v0.7.0".to_string(),
+        asset_name: Some("broomie-gui-aarch64-apple-darwin.tar.xz".to_string()),
+        asset_url: Some(
+            "https://github.com/era-oss/broomie/releases/download/v0.7.0/broomie-gui-aarch64-apple-darwin.tar.xz"
+                .to_string(),
+        ),
+        sha256_url: Some(
+            "https://github.com/era-oss/broomie/releases/download/v0.7.0/broomie-gui-aarch64-apple-darwin.tar.xz.sha256"
+                .to_string(),
+        ),
+        notes_excerpt: Some(
+            "## What's Changed\n\n- **feat**: Self-update `Broomie.app` via verified DMG ([#123](https://github.com/era-oss/broomie/pull/123))\n- *fix*: Atomic rollback on failure\n\n```sh\nxattr -dr com.apple.quarantine /Applications/Broomie.app\n```"
+                .to_string(),
+        ),
+        checked_at: Some(chrono::Utc::now()),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "rune-ui")]
+#[test]
+fn headless_self_update_check_confirm_cancel_progress_and_restart_flow() {
+    use broomie_core::{UpdateApplyResult, UpdateMethod, UpdateProgress, UpdateStage};
+    use broomie_gui::state::GuiAction;
+    use broomie_gui::{GuiConfirmAction, GuiHost, new_headless_runtime};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    state.update_method = UpdateMethod::MacAppBundle;
+    state.section = GuiSection::Update;
+    let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+    rt.frame(0.0);
+
+    // 1. No update known yet: the primary action is the one-click "Check & Update".
+    assert!(rt.find("update-check-and-update-btn").is_some());
+    assert!(rt.find("update-apply-btn").is_none());
+    rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::CheckAndUpdate));
+    rt.frame(0.0);
+    assert!(rt.state.update_checking);
+    assert!(rt.state.update_prompt_after_check);
+    assert!(rt.state.confirm_modal.is_none());
+
+    // 2. Check finds v0.7.0 -> confirmation dialog opens automatically with the version
+    //    transition, install method, and formatted Markdown changelog.
+    rt.update(|s, _tx| {
+        s.apply_event(CoreEvent::UpdateCheckReady(Box::new(self_update_release(
+            true,
+        ))));
+    });
+    rt.frame(0.0);
+    let modal = rt
+        .state
+        .confirm_modal
+        .clone()
+        .expect("confirm modal opened");
+    assert!(matches!(modal.action, GuiConfirmAction::ApplyUpdate));
+    assert_eq!(modal.title, "Confirm Self-Update");
+    assert!(modal.message.contains("v0.6.0 -> v0.7.0"));
+    assert!(modal.message.contains("macOS app (verified DMG"));
+    assert!(modal.message.contains("SHA-256"));
+    assert!(!rt.state.update_prompt_after_check);
+    assert!(rt.find("confirm-modal").is_some());
+    assert!(rt.find("confirm-update-changelog").is_some());
+    assert!(rt.find("confirm-update-changelog-md").is_some());
+    assert!(rt.find("update-notes-md").is_some());
+
+    // Formatted Markdown must strip raw markers (##, **, `, ``` and markdown links) in BOTH
+    // the Update view changelog and the Confirmation modal changelog.
+    let elements = rt.elements();
+    let rendered_texts: Vec<&str> = elements
+        .iter()
+        .flat_map(|el| el.text.as_deref().into_iter().chain(el.label.as_deref()))
+        .collect();
+    assert!(elements.iter().any(
+        |el| el.key.as_deref() == Some("confirm-update-changelog-md-b0")
+            && el.text.as_deref() == Some("What's Changed")
+    ));
+    assert!(
+        elements
+            .iter()
+            .any(|el| el.key.as_deref() == Some("update-notes-md-b0")
+                && el.text.as_deref() == Some("What's Changed"))
+    );
+    assert!(rendered_texts.contains(&"feat: Self-update Broomie.app via verified DMG (#123)"));
+    assert!(rendered_texts.contains(&"fix: Atomic rollback on failure"));
+    assert!(
+        rendered_texts
+            .iter()
+            .any(|t| t.contains("xattr -dr com.apple.quarantine"))
+    );
+    for raw_marker in ["## ", "**feat**", "`Broomie.app`", "[#123](", "```"] {
+        assert!(
+            !rendered_texts.iter().any(|t| t.contains(raw_marker)),
+            "raw markdown marker `{raw_marker}` leaked into UI elements"
+        );
+    }
+
+    // 3. Cancel -> nothing is downloaded or installed.
+    rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::ConfirmModalCancel));
+    rt.frame(0.0);
+    assert!(rt.state.confirm_modal.is_none());
+    assert!(!rt.state.update_applying);
+    assert!(rt.state.update_progress.is_none());
+    assert!(rt.find("update-apply-btn").is_some());
+
+    // 4. "Update Now" reopens the dialog; confirming starts the self-update.
+    rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::ApplyVerifiedUpdate));
+    rt.frame(0.0);
+    assert!(rt.state.confirm_modal.is_some());
+    rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::ConfirmModalExecute));
+    rt.frame(0.0);
+    assert!(rt.state.update_applying);
+    assert_eq!(
+        rt.state.update_progress.as_ref().map(|p| p.stage),
+        Some(UpdateStage::Checking)
+    );
+    // While applying, a second "Update Now" must not reopen the dialog.
+    rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::ApplyVerifiedUpdate));
+    assert!(rt.state.confirm_modal.is_none());
+
+    // 5. Live download progress renders a progress card with bytes + cancel.
+    rt.update(|s, _tx| {
+        s.apply_event(CoreEvent::UpdateProgress(UpdateProgress {
+            stage: UpdateStage::Downloading,
+            downloaded_bytes: 10 * 1024 * 1024,
+            total_bytes: Some(40 * 1024 * 1024),
+            detail: "broomie-gui-v0.7.0-aarch64-apple-darwin.dmg".to_string(),
+        }));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("update-progress-card").is_some());
+    assert!(rt.find("update-progress-bar").is_some());
+    assert!(rt.find("update-progress-bytes").is_some());
+    assert!(rt.find("update-cancel-btn").is_some());
+    let labels = collect_labels(&rt);
+    assert!(labels.iter().any(|l| l == "Downloading update"));
+    assert!(labels.iter().any(|l| l == "Cancel Update"));
+
+    rt.update(|s, _tx| {
+        s.apply_event(CoreEvent::UpdateProgress(UpdateProgress::stage(
+            UpdateStage::Verifying,
+            "SHA-256",
+        )));
+    });
+    rt.frame(0.0);
+    assert!(
+        collect_labels(&rt)
+            .iter()
+            .any(|l| l == "Verifying SHA-256 checksum")
+    );
+
+    // 6. Installed -> progress card replaced by success card with "Restart Now".
+    rt.update(|s, _tx| {
+        s.apply_event(CoreEvent::UpdateApplied(UpdateApplyResult {
+            previous_version: "0.6.0".to_string(),
+            new_version: "0.7.0".to_string(),
+            binary_path: PathBuf::from("/Applications/Broomie.app/Contents/MacOS/broomie-gui"),
+            sha256_verified: "a".repeat(64),
+            backup_path: None,
+            method: UpdateMethod::MacAppBundle,
+            restart_required: true,
+            relaunch_path: Some(PathBuf::from("/Applications/Broomie.app")),
+            pending_installer: None,
+        }));
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.update_applying);
+    assert!(rt.find("update-progress-card").is_none());
+    assert!(rt.find("update-applied-card").is_some());
+    assert!(rt.find("update-restart-btn").is_some());
+    assert!(collect_labels(&rt).iter().any(|l| l == "Restart Now"));
+    rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::RestartAfterUpdate));
+    assert!(rt.state.status_message.contains("Restarting"));
+
+    // 7. Vietnamese labels.
+    rt.update(|s, _tx| s.config.lang = broomie_core::Language::Vi);
+    rt.frame(0.0);
+    assert!(
+        collect_labels(&rt)
+            .iter()
+            .any(|l| l == "Khởi động lại ngay")
+    );
+}
+
+#[cfg(feature = "rune-ui")]
+#[test]
+fn headless_self_update_check_when_up_to_date_shows_toast_without_dialog() {
+    use broomie_gui::state::GuiAction;
+    use broomie_gui::{GuiHost, new_headless_runtime};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    state.section = GuiSection::Update;
+    let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::CheckAndUpdate));
+    let toasts_before = rt.state.toasts.len();
+    rt.update(|s, _tx| {
+        s.apply_event(CoreEvent::UpdateCheckReady(Box::new(self_update_release(
+            false,
+        ))));
+    });
+    rt.frame(0.0);
+    assert!(rt.state.confirm_modal.is_none());
+    assert!(!rt.state.update_prompt_after_check);
+    assert_eq!(rt.state.toasts.len(), toasts_before + 1);
+
+    // A failed self-update clears progress and leaves no stale modal/flags behind.
+    rt.update(|s, _tx| {
+        s.update_applying = true;
+        s.update_progress = Some(broomie_core::UpdateProgress::stage(
+            broomie_core::UpdateStage::Downloading,
+            "",
+        ));
+        s.apply_event(CoreEvent::Error("SHA-256 verification failed".to_string()));
+    });
+    assert!(!rt.state.update_applying);
+    assert!(rt.state.update_progress.is_none());
+}
+
+#[cfg(feature = "rune-ui")]
+fn collect_labels(rt: &rune::Runtime<GuiState>) -> Vec<String> {
+    rt.accessibility_tree()
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label().map(str::to_owned))
+        .collect()
 }
 
 #[cfg(feature = "rune-ui")]
@@ -4109,6 +4354,7 @@ fn headless_update_tab_banner_cooldown_and_confirm_modal() {
         checked_at: Some(chrono::Utc::now() - chrono::Duration::hours(3)),
         from_cache: true,
         next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(9)),
+        assets: Vec::new(),
     })));
 
     let mut rt = new_headless_runtime(state, (1280.0, 900.0));
@@ -4167,6 +4413,7 @@ fn headless_update_tab_banner_cooldown_and_confirm_modal() {
             checked_at: Some(chrono::Utc::now()),
             from_cache: false,
             next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
+            assets: Vec::new(),
         })));
     });
     rt.frame(0.0);
@@ -4428,6 +4675,7 @@ async fn headless_recovery_all_four_subtabs_safety_gates_and_preview() {
             header_hex: None,
             warnings: vec![],
             free_bytes_estimate: Some(128_000_000_000),
+            permission_notice: None,
         })));
     });
     rt.frame(0.0);
@@ -6847,4 +7095,588 @@ async fn headless_hidden_space_insights_confirm_execute_and_result_flow() {
     assert_eq!(rt.state.disk_subview, DiskSubView::LargeOld);
     assert_eq!(rt.state.large_age_filter, AgeThresholdFilter::Days90);
     assert_eq!(rt.state.disk_root, PathBuf::from("/Users/test/Downloads"));
+}
+
+#[cfg(feature = "rune-ui")]
+#[test]
+fn headless_space_lens_deep_drilldown_preserves_cards_and_zero_overflow() {
+    use broomie_core::analyzer::scan_disk_tree;
+    use broomie_gui::preview::audit_runtime_layout;
+    use broomie_gui::state::{DiskSubView, GuiAction};
+    use broomie_gui::{GuiHost, new_headless_runtime};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let lvl3 = root
+        .join("WorkspaceAlpha")
+        .join("ProjectsBeta")
+        .join("ArtifactsGamma");
+    let lvl6 = lvl3
+        .join("BuildsDelta")
+        .join("TargetEpsilon")
+        .join("ReleaseZeta");
+    std::fs::create_dir_all(&lvl6).expect("create 6-level directory tree");
+    std::fs::write(lvl6.join("bundle.tar"), vec![b'a'; 16 * 1024]).expect("write lvl6 file");
+    std::fs::write(lvl3.join("index.bin"), vec![b'b'; 4 * 1024]).expect("write lvl3 file");
+
+    let cancel = CancellationToken::new();
+    let initial_tree = scan_disk_tree(root, Some(3), &cancel).expect("initial max_depth=3 scan");
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    state.section = GuiSection::Disk;
+    state.disk_subview = DiskSubView::SpaceLens;
+    state.apply_event(CoreEvent::DiskTreeReady(initial_tree));
+
+    let mut rt = new_headless_runtime(state, (960.0, 620.0));
+    rt.frame(0.0);
+
+    // Drill down levels 1 -> 2 -> 3 by clicking directory cards in Space Lens.
+    for depth in 1..=3 {
+        let (dx, dy) = rt
+            .find("disk-tree-dir-0")
+            .unwrap_or_else(|| panic!("expected disk-tree-dir-0 at depth {depth}"));
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.disk_breadcrumb.len(), depth);
+    }
+
+    // At pruned depth 3 (before lazy scan arrives), cards MUST remain rendered (never vanish
+    // or degrade into a bare Tree widget without Space Lens card containers).
+    rt.update(|s, _tx| {
+        s.disk_drill_scanning_path = Some(lvl3.clone());
+    });
+    rt.frame(0.0);
+    assert!(rt.find("disk-treemap-card").is_some());
+    assert!(rt.find("disk-treemap-empty-placeholder").is_some());
+    assert!(rt.find("disk-tree-card").is_some());
+    assert!(rt.find("disk-tree-empty-card").is_some());
+    let loading_audit = audit_runtime_layout(&rt, (960.0, 620.0));
+    assert!(
+        loading_audit.overflow_elements.is_empty(),
+        "narrow loading overflow: {:?}",
+        loading_audit.overflow_elements
+    );
+
+    // Deliver lazy scan subtree for level 3 -> breadcrumbs preserved & level 4/5/6 cards appear!
+    let subtree = scan_disk_tree(&lvl3, Some(3), &cancel).expect("lazy lvl3 scan");
+    rt.update(|s, _tx| {
+        s.apply_event(CoreEvent::DiskTreeReady(subtree));
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.disk_breadcrumb.len(), 3);
+    assert!(rt.find("disk-treemap-card").is_some());
+    assert!(rt.find("disk-treemap-tile-0").is_some());
+    assert!(rt.find("disk-tree-dir-0").is_some());
+
+    // Continue drilling down levels 4 -> 5 -> 6!
+    for depth in 4..=6 {
+        let (dx, dy) = rt
+            .find("disk-tree-dir-0")
+            .unwrap_or_else(|| panic!("expected disk-tree-dir-0 at depth {depth}"));
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.disk_breadcrumb.len(), depth);
+        assert!(
+            rt.find("disk-treemap-card").is_some(),
+            "treemap card missing at depth {depth}"
+        );
+        assert!(
+            rt.find("disk-tree-card").is_some(),
+            "directory card missing at depth {depth}"
+        );
+    }
+
+    // Depth 6 was at depth 3 of the lvl3 lazy scan, so it triggers a second chained lazy scan!
+    assert_eq!(
+        rt.state.active_disk_node_needs_drill_scan(),
+        Some(lvl6.clone())
+    );
+    rt.update(|s, _tx| {
+        s.disk_drill_scanning_path = Some(lvl6.clone());
+    });
+    let subtree6 = scan_disk_tree(&lvl6, Some(3), &cancel).expect("lazy lvl6 scan");
+    rt.update(|s, _tx| {
+        s.apply_event(CoreEvent::DiskTreeReady(subtree6));
+    });
+    rt.frame(0.0);
+
+    // Verify level 6 (deepest nested folder) still shows Space Lens cards & zero overflow
+    // on both narrow (960x620) and wide (1440x900) viewports.
+    assert_eq!(rt.state.disk_breadcrumb.len(), 6);
+    assert!(rt.find("disk-breadcrumbs").is_some());
+    assert!(rt.find("disk-breadcrumb-up").is_some());
+    assert!(rt.find("disk-treemap-tile-0").is_some());
+    assert!(rt.find("disk-tree-dir-0").is_some());
+
+    let narrow_deep_audit = audit_runtime_layout(&rt, (960.0, 620.0));
+    assert!(
+        narrow_deep_audit.overflow_elements.is_empty(),
+        "narrow deep Space Lens overflow: {:?}",
+        narrow_deep_audit.overflow_elements
+    );
+
+    rt.set_viewport((1440.0, 900.0), 1.0);
+    rt.frame(0.0);
+    let wide_deep_audit = audit_runtime_layout(&rt, (1440.0, 900.0));
+    assert!(
+        wide_deep_audit.overflow_elements.is_empty(),
+        "wide deep Space Lens overflow: {:?}",
+        wide_deep_audit.overflow_elements
+    );
+
+    // Navigate back via `.. Up` button and direct breadcrumb action.
+    let (ux, uy) = rt.find("disk-breadcrumb-up").expect("disk-breadcrumb-up");
+    rt.pointer_down(ux, uy);
+    rt.pointer_up(ux, uy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.disk_breadcrumb.len(), 5);
+    assert!(rt.find("disk-treemap-card").is_some());
+    assert!(rt.find("disk-tree-dir-0").is_some());
+
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::NavigateDiskBreadcrumb(0));
+    });
+    rt.frame(0.0);
+    assert!(rt.state.disk_breadcrumb.is_empty());
+    assert!(rt.find("disk-treemap-card").is_some());
+    assert!(rt.find("disk-tree-dir-0").is_some());
+}
+
+#[cfg(feature = "rune-ui")]
+#[test]
+fn headless_uninstall_system_app_warning_and_leftover_review_modal() {
+    use broomie_core::Language;
+    use broomie_core::analyzer::{AppRemnant, AppSource, InstalledApp, RemnantKind};
+    use broomie_gui::preview::audit_runtime_layout;
+    use broomie_gui::state::GuiAction;
+    use broomie_gui::{GuiHost, new_headless_runtime};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    state.section = GuiSection::AppsStartup;
+
+    let safari = InstalledApp {
+        name: "Safari".to_string(),
+        identifier: "com.apple.Safari".to_string(),
+        version: Some("18.0".to_string()),
+        install_path: Some(PathBuf::from("/System/Applications/Safari.app")),
+        estimated_size_bytes: Some(40 * 1024 * 1024),
+        installed_at: None,
+        source: AppSource::MacAppBundle,
+    };
+    let brave = InstalledApp {
+        name: "Brave Browser".to_string(),
+        identifier: "com.brave.Browser".to_string(),
+        version: Some("1.75.0".to_string()),
+        install_path: Some(PathBuf::from("/Applications/Brave Browser.app")),
+        estimated_size_bytes: Some(250 * 1024 * 1024),
+        installed_at: None,
+        source: AppSource::MacAppBundle,
+    };
+    let remnants = vec![
+        AppRemnant {
+            app_name: "Brave Browser".to_string(),
+            path: PathBuf::from("/Users/test/Library/Application Support/BraveSoftware"),
+            size_bytes: 12 * 1024 * 1024,
+            kind: RemnantKind::Data,
+        },
+        AppRemnant {
+            app_name: "Brave Browser".to_string(),
+            path: PathBuf::from("/Users/test/Library/Caches/com.brave.Browser"),
+            size_bytes: 5 * 1024 * 1024,
+            kind: RemnantKind::Cache,
+        },
+    ];
+    state.apply_event(CoreEvent::UninstallerReady {
+        apps: vec![safari.clone(), brave.clone()],
+        remnants: Vec::new(),
+    });
+    state.selected_app_id = Some("com.apple.Safari".to_string());
+    state.widgets.inspector_pane.set_open(true);
+
+    let mut rt = new_headless_runtime(state, (1280.0, 820.0));
+    rt.frame(0.0);
+    rt.frame(0.35);
+
+    // 1. System app shows System App badge in table and inspector warning.
+    assert!(rt.find("installed-app-system-badge-1").is_some());
+    assert!(rt.find("inspector-app-system-badge").is_some());
+    assert!(rt.find("inspector-app-system-warning").is_some());
+
+    // 2. RequestUninstallApp on system app opens modal WITH system app warning callout.
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::RequestUninstallApp);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("confirm-modal").is_some());
+    assert!(rt.find("confirm-system-app-warning").is_some());
+    assert!(rt.find("confirm-uninstall-app-card").is_some());
+    assert!(rt.find("confirm-leftovers-empty").is_some());
+
+    // Simulate AppLeftoversReady for system app + verify EN & VI narrow layout has zero overflows.
+    rt.update(|s, _tx| {
+        s.apply_event(CoreEvent::AppLeftoversReady {
+            app_identifier: "com.apple.Safari".to_string(),
+            remnants: vec![AppRemnant {
+                app_name: "Safari".to_string(),
+                path: PathBuf::from("/Users/test/Library/Preferences/com.apple.Safari.plist"),
+                size_bytes: 4096,
+                kind: RemnantKind::Config,
+            }],
+        });
+    });
+    rt.frame(0.0);
+    assert!(rt.find("confirm-leftover-row-0").is_some());
+    for lang in [Language::En, Language::Vi] {
+        let mut narrow_state = rt.state.clone();
+        narrow_state.config.lang = lang;
+        let mut narrow_rt = new_headless_runtime(narrow_state, (960.0, 620.0));
+        narrow_rt.frame(0.0);
+        narrow_rt.frame(0.05);
+        assert!(narrow_rt.find("confirm-system-app-warning").is_some());
+        assert!(narrow_rt.find("confirm-leftover-row-0").is_some());
+        let audit = audit_runtime_layout(&narrow_rt, (960.0, 620.0));
+        assert!(
+            audit.overflow_elements.is_empty(),
+            "[{lang:?}] system-app uninstall modal overflow: {:?}",
+            audit.overflow_elements
+        );
+    }
+
+    // Cancel closes modal & clears uninstall_review without uninstalling.
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::ConfirmModalCancel);
+    });
+    rt.frame(0.0);
+    assert!(rt.state.confirm_modal.is_none());
+    assert!(rt.state.uninstall_review.is_none());
+
+    // 3. Regular third-party app (Brave Browser) has NO system-app warning, shows leftovers with checkboxes.
+    rt.set_viewport((1280.0, 820.0), 1.0);
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::SelectInstalledApp(Some("com.brave.Browser".to_string())),
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.find("inspector-app-system-badge").is_none());
+    assert!(rt.find("inspector-app-system-warning").is_none());
+
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::RequestUninstallApp);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("confirm-modal").is_some());
+    assert!(rt.find("confirm-system-app-warning").is_none());
+
+    rt.update(|s, _tx| {
+        s.apply_event(CoreEvent::AppLeftoversReady {
+            app_identifier: "com.brave.Browser".to_string(),
+            remnants,
+        });
+    });
+    rt.frame(0.0);
+    assert!(rt.find("confirm-leftover-row-0").is_some());
+    assert!(rt.find("confirm-leftover-row-1").is_some());
+
+    // With uninstall_keep_data = true (default), personal data row 0 is unchecked while cache row 1 is checked.
+    let review = rt
+        .state
+        .uninstall_review
+        .as_ref()
+        .expect("uninstall_review open");
+    assert_eq!(review.leftovers.len(), 2);
+    assert!(!review.leftovers[0].selected);
+    assert!(review.leftovers[1].selected);
+
+    // Select All checks both; toggling row 1 unchecks it leaving only row 0.
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::SetAllUninstallLeftovers(true));
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state
+            .uninstall_review
+            .as_ref()
+            .unwrap()
+            .selected_paths()
+            .len(),
+        2
+    );
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::ToggleUninstallLeftover(1));
+    });
+    rt.frame(0.0);
+    let selected_paths = rt.state.uninstall_review.as_ref().unwrap().selected_paths();
+    assert_eq!(
+        selected_paths,
+        vec![PathBuf::from(
+            "/Users/test/Library/Application Support/BraveSoftware"
+        )]
+    );
+    assert_eq!(rt.state.confirm_modal.as_ref().unwrap().item_count, 2);
+
+    // Confirm closes modal and clears uninstall_review.
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::ConfirmModalExecute);
+    });
+    rt.frame(0.0);
+    assert!(rt.state.confirm_modal.is_none());
+    assert!(rt.state.uninstall_review.is_none());
+    assert!(rt.state.status_message.contains("1 leftover item(s)"));
+}
+
+#[tokio::test]
+async fn adapter_recovery_permission_denied_inspect_skips_hex_and_emits_zero_error_logs() {
+    use broomie_core::recovery::{
+        DriveEntry, DriveInspection, DrivePermissionNotice, EncryptionStatus, PartitionScheme,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct DeniedDisk0Backend {
+        inner: MockCoreBackend,
+        commands: Mutex<Vec<CoreCommand>>,
+    }
+
+    impl CoreBackend for DeniedDisk0Backend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), BroomieError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.commands
+                    .lock()
+                    .expect("lock commands")
+                    .push(cmd.clone());
+                match cmd {
+                    CoreCommand::ListRecoveryDrives => {
+                        drop(
+                            events
+                                .send(CoreEvent::RecoveryDrivesReady(vec![DriveEntry {
+                                    id: "disk0".to_string(),
+                                    name: "disk0".to_string(),
+                                    device_path: PathBuf::from("/dev/disk0"),
+                                    mount_points: Vec::new(),
+                                    total_bytes: 0,
+                                    sector_size: 512,
+                                    filesystem: None,
+                                    removable: false,
+                                    is_ssd: None,
+                                    is_system_volume: false,
+                                    encryption: EncryptionStatus::Unknown,
+                                    scheme: PartitionScheme::Unknown,
+                                }]))
+                                .await,
+                        );
+                        Ok(())
+                    }
+                    CoreCommand::InspectRecoverySource { source_path } => {
+                        drop(
+                            events
+                                .send(CoreEvent::DriveInspectionReady(Box::new(DriveInspection {
+                                    drive: DriveEntry {
+                                        id: "disk0".to_string(),
+                                        name: "disk0".to_string(),
+                                        device_path: source_path.clone(),
+                                        mount_points: Vec::new(),
+                                        total_bytes: 0,
+                                        sector_size: 512,
+                                        filesystem: None,
+                                        removable: false,
+                                        is_ssd: None,
+                                        is_system_volume: false,
+                                        encryption: EncryptionStatus::Unknown,
+                                        scheme: PartitionScheme::Unknown,
+                                    },
+                                    partitions: Vec::new(),
+                                    header_hex: None,
+                                    warnings: Vec::new(),
+                                    free_bytes_estimate: None,
+                                    permission_notice: Some(DrivePermissionNotice {
+                                        path: source_path,
+                                        hint: "Raw disk nodes on macOS (/dev/disk* and /dev/rdisk*) require root elevation (sudo), and System Integrity Protection (SIP) restricts direct raw access to the active boot disk.".to_string(),
+                                        requires_elevation: true,
+                                        access_denied_reason: Some(
+                                            "permission denied opening raw block device /dev/disk0"
+                                                .to_string(),
+                                        ),
+                                    }),
+                                })))
+                                .await,
+                        );
+                        Ok(())
+                    }
+                    other => self.inner.execute(other, events, cancel).await,
+                }
+            })
+        }
+
+        fn profile(&self) -> PlatformProfile {
+            self.inner.profile()
+        }
+
+        fn config(&self) -> BroomieConfig {
+            self.inner.config()
+        }
+
+        fn paths(&self) -> StandardPaths {
+            self.inner.paths()
+        }
+    }
+
+    let backend = Arc::new(DeniedDisk0Backend {
+        inner: MockCoreBackend::new(),
+        commands: Mutex::new(Vec::new()),
+    });
+    let adapter = GuiAdapter::new(backend.clone());
+    let mut state = adapter.initial_state();
+    adapter
+        .refresh_section(&mut state, GuiSection::Recovery)
+        .await
+        .expect("refresh recovery");
+
+    let dispatched = backend.commands.lock().expect("lock commands").clone();
+    assert!(
+        dispatched
+            .iter()
+            .any(|c| matches!(c, CoreCommand::InspectRecoverySource { .. }))
+    );
+    assert!(
+        !dispatched
+            .iter()
+            .any(|c| matches!(c, CoreCommand::ReadRecoverySourceHex { .. })),
+        "ReadRecoverySourceHex must be skipped when InspectRecoverySource reports permission_notice; saw: {dispatched:?}"
+    );
+    assert!(state.recovery.active_permission_notice().is_some());
+    assert_eq!(state.diagnostic_counts().errors, 0);
+    assert!(!state.status_message.starts_with("Error:"));
+}
+
+#[cfg(feature = "rune-ui")]
+#[test]
+fn headless_recovery_drive_permission_notice_renders_inline_without_error_logs() {
+    use broomie_core::Language;
+    use broomie_core::recovery::{
+        DriveEntry, DriveInspection, DrivePermissionNotice, EncryptionStatus, PartitionScheme,
+    };
+    use broomie_gui::preview::audit_runtime_layout;
+    use broomie_gui::state::{GuiAction, RecoverySubTab};
+    use broomie_gui::{GuiHost, new_headless_runtime};
+
+    // Graceful DriveInspectionReady with permission_notice emits zero ERROR logs and renders
+    // cleanly in both DeepScan and Imaging tabs (EN + VI, narrow + wide viewports).
+    let mut state = GuiState::from_backend(&MockCoreBackend::new());
+    state.profile.os = OsKind::MacOs {
+        version: "27.2".to_string(),
+    };
+    state.section = GuiSection::Recovery;
+    state.recovery.sub_tab = RecoverySubTab::DeepScan;
+    let disk0 = PathBuf::from("/dev/disk0");
+    let drive0 = DriveEntry {
+        id: "disk0".to_string(),
+        name: "disk0".to_string(),
+        device_path: disk0.clone(),
+        mount_points: Vec::new(),
+        total_bytes: 0,
+        sector_size: 512,
+        filesystem: None,
+        removable: false,
+        is_ssd: None,
+        is_system_volume: false,
+        encryption: EncryptionStatus::Unknown,
+        scheme: PartitionScheme::Unknown,
+    };
+    state.apply_event(CoreEvent::RecoveryDrivesReady(vec![drive0.clone()]));
+    state.apply_event(CoreEvent::DriveInspectionReady(Box::new(DriveInspection {
+        drive: drive0,
+        partitions: Vec::new(),
+        header_hex: None,
+        warnings: Vec::new(),
+        free_bytes_estimate: None,
+        permission_notice: Some(DrivePermissionNotice {
+            path: disk0,
+            hint: "Raw disk nodes on macOS (/dev/disk* and /dev/rdisk*) require root elevation (sudo), and System Integrity Protection (SIP) restricts direct raw access to the active boot disk.".to_string(),
+            requires_elevation: true,
+            access_denied_reason: Some(
+                "permission denied opening raw block device /dev/disk0".to_string(),
+            ),
+        }),
+    })));
+    assert_eq!(state.diagnostic_counts().errors, 0);
+    assert!(!state.status_message.starts_with("Error:"));
+    assert!(state.recovery.active_permission_notice().is_some());
+
+    let mut rt = new_headless_runtime(state, (1280.0, 820.0));
+    rt.frame(0.0);
+    assert!(rt.find("recovery-drive-permission-banner").is_some());
+    assert!(
+        rt.find("recovery-drive-permission-banner-choose-image-btn")
+            .is_some()
+    );
+
+    let labels_en = rt
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.label().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert!(
+        labels_en
+            .iter()
+            .any(|l| l.contains("Root Elevation Required")
+                && l.contains("sudo")
+                && l.contains("SIP")),
+        "expected macOS sudo+SIP permission banner copy in EN, got: {labels_en:?}"
+    );
+
+    // Switch to Imaging sub-tab -> shows imaging permission banner too.
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::SetRecoverySubTab(RecoverySubTab::Imaging));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("imaging-drive-permission-banner").is_some());
+
+    let wide_audit = audit_runtime_layout(&rt, (1280.0, 820.0));
+    assert!(
+        wide_audit.overflow_elements.is_empty(),
+        "wide recovery permission banner overflow: {:?}",
+        wide_audit.overflow_elements
+    );
+
+    // Narrow viewport & Vietnamese localization audit -> zero overflows.
+    let mut narrow_state = rt.state.clone();
+    narrow_state.recovery.sub_tab = RecoverySubTab::DeepScan;
+    narrow_state.config.lang = Language::Vi;
+    let mut narrow_rt = new_headless_runtime(narrow_state, (960.0, 620.0));
+    narrow_rt.frame(0.0);
+    assert!(narrow_rt.find("recovery-drive-permission-banner").is_some());
+    let labels_vi = narrow_rt
+        .accessibility_tree()
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.label().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert!(
+        labels_vi
+            .iter()
+            .any(|l| l.contains("Cần quyền quản trị (Root)") && l.contains("sudo")),
+        "expected localized VI permission banner copy, got: {labels_vi:?}"
+    );
+    let narrow_audit = audit_runtime_layout(&narrow_rt, (960.0, 620.0));
+    assert!(
+        narrow_audit.overflow_elements.is_empty(),
+        "narrow recovery permission banner overflow: {:?}",
+        narrow_audit.overflow_elements
+    );
 }

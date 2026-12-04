@@ -7,15 +7,18 @@ use rune::{
     El, FieldMenuRequest, PopupEntry, PopupMenuRequest, ScrollSpec, Tx, col, el, row, spacer, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Menu, MenuItem, Progress, TextInput,
-    glyphs,
+    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Menu, MenuItem, Progress, ScrollBar,
+    TextInput, glyphs,
 };
 
-use crate::components::inspector::{copyable_command_box, kv_row, neutral_badge, status_pill};
+use crate::components::inspector::{
+    callout_banner, copyable_command_box, kv_row, neutral_badge, status_pill,
+};
+use crate::components::markdown::render_markdown_compact;
 use crate::state::{
     CommandPaletteAction, CommandPaletteEntry, GuiAction, GuiConfirmAction, GuiSection, GuiState,
-    format_bytes, format_deletion_mode, format_elapsed_secs, format_runtime_mode_badge,
-    now_epoch_ms,
+    format_bytes, format_deletion_mode, format_elapsed_secs, format_remnant_kind,
+    format_runtime_mode_badge, now_epoch_ms,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -107,7 +110,13 @@ fn mount_confirm_modal<S: GuiHost>(
         .pb(16.0)
         .gap(12.0);
 
-    if modal.is_danger {
+    let show_destructive_mode_banner = modal.is_danger
+        && (modal.mode.is_none()
+            || matches!(
+                modal.mode,
+                Some(DeletionMode::Permanent | DeletionMode::Shred)
+            ));
+    if show_destructive_mode_banner {
         let warning_key = if modal.mode == Some(DeletionMode::Shred) {
             "delete_mode.shred_warning"
         } else {
@@ -131,13 +140,337 @@ fn mount_confirm_modal<S: GuiHost>(
         );
     }
 
-    body = body.child(
-        text(&modal.message)
-            .font(k.ty.body)
-            .color(k.c.text_base)
-            .wrap()
-            .w_full(),
-    );
+    let is_uninstall_review = matches!(modal.action, GuiConfirmAction::UninstallApp { .. })
+        && state.uninstall_review.is_some();
+
+    if let (GuiConfirmAction::UninstallApp { remnants_only, .. }, Some(review)) =
+        (&modal.action, &state.uninstall_review)
+    {
+        if review.is_system_app {
+            let reason_suffix = review
+                .system_app_reason
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            body = body.child(callout_banner(
+                theme,
+                "confirm-system-app-warning",
+                format!(
+                    "{}: {} ({})",
+                    tr(lang, "gui.apps.system_app_warning_title"),
+                    review.app.name,
+                    review.app.identifier
+                ),
+                format!(
+                    "'{}' {}{reason_suffix}",
+                    review.app.name,
+                    tr(lang, "gui.apps.system_app_warning_body")
+                ),
+                k.c.danger.fg,
+                k.c.danger.bg,
+                k.c.danger.border,
+                Vec::new(),
+            ));
+        }
+
+        if let Some(official_warn) = &review.official_warning {
+            body = body.child(callout_banner(
+                theme,
+                "confirm-official-uninstaller-warning",
+                tr(lang, "gui.apps.official_uninstaller_warning_title"),
+                official_warn,
+                k.c.warning.fg,
+                k.c.warning.bg,
+                k.c.warning.border,
+                Vec::new(),
+            ));
+        }
+
+        let app_size_label = if *remnants_only {
+            tr(lang, "gui.apps.remnants_only").to_string()
+        } else {
+            review
+                .app
+                .estimated_size_bytes
+                .map(format_bytes)
+                .unwrap_or_else(|| "—".to_string())
+        };
+        let mut app_card = col()
+            .key("confirm-uninstall-app-card")
+            .w_full()
+            .min_w(0.0)
+            .padding(10.0)
+            .gap(4.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_muted)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(tr(lang, "gui.apps.uninstall_target_label"))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_muted),
+                    )
+                    .child(spacer())
+                    .child(text(app_size_label).font(k.ty.mono).color(k.c.text_accent)),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text(&review.app.name)
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .shrink(),
+                    )
+                    .child(neutral_badge(theme, format!("{:?}", review.app.source))),
+            )
+            .child(
+                text(&review.app.identifier)
+                    .font(k.ty.mono)
+                    .color(k.c.text_muted)
+                    .truncate(),
+            );
+        if let Some(inst_path) = &review.app.install_path {
+            app_card = app_card.child(
+                text(inst_path.display().to_string())
+                    .font(k.ty.mono)
+                    .color(k.c.text_faint)
+                    .truncate(),
+            );
+        }
+        body = body.child(app_card);
+
+        let (selected_cnt, selected_bytes) = review.selected_leftover_totals();
+        let total_leftovers = review.leftovers.len();
+        let all_selected = total_leftovers > 0 && selected_cnt == total_leftovers;
+
+        let mut leftovers_box = col()
+            .key("confirm-uninstall-leftovers")
+            .w_full()
+            .min_w(0.0)
+            .padding(10.0)
+            .gap(8.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_muted)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        text(format!(
+                            "{} ({selected_cnt}/{total_leftovers} · {})",
+                            tr(lang, "gui.apps.uninstall_leftovers_header"),
+                            format_bytes(selected_bytes),
+                        ))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .shrink(),
+                    )
+                    .child(
+                        Button::new(tr(lang, "gui.apps.uninstall_leftovers_select_all"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Mini)
+                            .disabled(review.scanning || total_leftovers == 0 || all_selected)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SetAllUninstallLeftovers(true));
+                            })
+                            .build(k)
+                            .key("confirm-leftovers-select-all"),
+                    )
+                    .child(
+                        Button::new(tr(lang, "gui.apps.uninstall_leftovers_deselect_all"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Mini)
+                            .disabled(review.scanning || selected_cnt == 0)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SetAllUninstallLeftovers(false));
+                            })
+                            .build(k)
+                            .key("confirm-leftovers-deselect-all"),
+                    ),
+            );
+
+        if review.scanning {
+            leftovers_box = leftovers_box.child(
+                row()
+                    .key("confirm-leftovers-scanning")
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(tr(lang, "gui.apps.uninstall_leftovers_scanning"))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full(),
+                    ),
+            );
+        } else if review.leftovers.is_empty() {
+            let empty_msg = match &review.scan_error {
+                Some(err) => format!("{} ({err})", tr(lang, "gui.apps.uninstall_leftovers_empty")),
+                None => tr(lang, "gui.apps.uninstall_leftovers_empty").to_string(),
+            };
+            leftovers_box = leftovers_box.child(
+                text(empty_msg)
+                    .key("confirm-leftovers-empty")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full(),
+            );
+        } else {
+            let mut list_col = col()
+                .key("confirm-leftovers-list")
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .max_h(210.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_bar(k);
+            for (idx, choice) in review.leftovers.iter().enumerate() {
+                let mut meta_row = row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(neutral_badge(
+                        theme,
+                        format_remnant_kind(choice.remnant.kind),
+                    ));
+                if choice.is_personal_data {
+                    meta_row = meta_row.child(status_pill(
+                        theme,
+                        tr(lang, "gui.apps.uninstall_personal_data_tag"),
+                        k.c.info.fg,
+                        k.c.info.bg,
+                        k.c.info.border,
+                    ));
+                }
+                if choice.remnant.is_system_scoped() {
+                    meta_row = meta_row.child(status_pill(
+                        theme,
+                        tr(lang, "gui.apps.uninstall_system_scoped_tag"),
+                        k.c.warning.fg,
+                        k.c.warning.bg,
+                        k.c.warning.border,
+                    ));
+                }
+                let path_str = choice.remnant.path.display().to_string();
+                let size_str = format_bytes(choice.remnant.size_bytes);
+                list_col = list_col.child(
+                    row()
+                        .key(format!("confirm-leftover-row-{idx}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .padding(6.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(k.radius.xs)
+                        .fill(k.c.layer_01)
+                        .border(1.0, k.c.border_weak)
+                        .child(
+                            Checkbox::new(choice.selected)
+                                .label("")
+                                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::ToggleUninstallLeftover(idx));
+                                })
+                                .build(k)
+                                .key(format!("confirm-leftover-check-{idx}")),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(meta_row)
+                                .child(
+                                    text(path_str)
+                                        .font(k.ty.mono)
+                                        .color(k.c.text_base)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(text(size_str).font(k.ty.mono).color(k.c.text_accent)),
+                );
+            }
+            leftovers_box = leftovers_box.child(list_col);
+        }
+        body = body.child(leftovers_box);
+    }
+
+    if !is_uninstall_review {
+        body = body.child(
+            text(&modal.message)
+                .font(k.ty.body)
+                .color(k.c.text_base)
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    let update_changelog_notes = if matches!(modal.action, GuiConfirmAction::ApplyUpdate) {
+        state
+            .update_check
+            .as_ref()
+            .and_then(|u| u.notes_excerpt.as_deref())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+    } else {
+        None
+    };
+    if let Some(notes) = update_changelog_notes {
+        body = body.child(
+            col()
+                .key("confirm-update-changelog")
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(8.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .child(
+                    text(tr(lang, "update.release_notes"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .max_h(220.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .scroll_bar(k)
+                        .child(render_markdown_compact(
+                            theme,
+                            "confirm-update-changelog-md",
+                            notes,
+                        )),
+                ),
+        );
+    }
 
     if let GuiConfirmAction::RunHiddenSpaceInsightCleanup {
         label,
@@ -274,23 +607,38 @@ fn mount_confirm_modal<S: GuiHost>(
         );
     }
 
-    let can_execute = !modal.requires_checkbox || modal.danger_acknowledged;
-    let exec_btn = Button::new(if modal.is_danger {
+    let uninstall_blocked_by_scan = matches!(modal.action, GuiConfirmAction::UninstallApp { .. })
+        && state.uninstall_review.as_ref().is_some_and(|r| {
+            r.scanning
+                || (matches!(
+                    modal.action,
+                    GuiConfirmAction::UninstallApp {
+                        remnants_only: true,
+                        ..
+                    }
+                ) && r.selected_leftover_totals().0 == 0)
+        });
+    let can_execute =
+        (!modal.requires_checkbox || modal.danger_acknowledged) && !uninstall_blocked_by_scan;
+    let exec_label = if is_uninstall_review {
+        tr(lang, "gui.apps.uninstall_confirm_btn")
+    } else if modal.is_danger {
         tr(lang, "gui.modal.btn_execute_danger")
     } else {
         tr(lang, "gui.modal.btn_run")
-    })
-    .variant(if modal.is_danger {
-        ButtonVariant::Danger
-    } else {
-        ButtonVariant::Submit
-    })
-    .disabled(!can_execute)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-        dispatch(s, tx, GuiAction::ConfirmModalExecute);
-    })
-    .build(k)
-    .key("confirm-execute-btn");
+    };
+    let exec_btn = Button::new(exec_label)
+        .variant(if modal.is_danger {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Submit
+        })
+        .disabled(!can_execute)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ConfirmModalExecute);
+        })
+        .build(k)
+        .key("confirm-execute-btn");
 
     let cancel_btn = Button::new(tr(lang, "modal.btn_cancel"))
         .variant(ButtonVariant::Ghost)
@@ -309,13 +657,21 @@ fn mount_confirm_modal<S: GuiHost>(
             .child(exec_btn),
     );
 
+    let dialog_width = if is_uninstall_review {
+        580.0
+    } else if update_changelog_notes.is_some() {
+        560.0
+    } else {
+        500.0
+    };
     Dialog::new("confirm", &modal.title)
         .open(true)
-        .width(500.0)
+        .width(dialog_width)
         .fit()
         .close_button(false)
         .on_close(|s: &mut S| {
             s.gui_mut().confirm_modal = None;
+            s.gui_mut().uninstall_review = None;
         })
         .child(body)
         .build(k, layer);

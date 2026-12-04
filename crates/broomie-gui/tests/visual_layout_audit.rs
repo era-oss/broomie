@@ -631,3 +631,246 @@ async fn recovery_trash_permission_notice_renders_actionable_banner_without_over
         );
     }
 }
+
+#[tokio::test]
+async fn cleaner_post_clean_banner_and_row_outcomes_render_without_overflow() {
+    use std::path::PathBuf;
+
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::{
+        CleanItemOutcome, CleanSummary, CoreEvent, DeletionMode, ScanProfile, ScanSummary,
+    };
+
+    fn mk_item(id: &str, label: &str) -> CleanItem {
+        CleanItem {
+            id: id.to_string(),
+            cleaner_id: "system.cache".to_string(),
+            label: label.to_string(),
+            path: PathBuf::from(format!("/tmp/{id}")),
+            allowed_root: Some(PathBuf::from("/tmp")),
+            size_bytes: 4096,
+            file_count: 2,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: true,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        }
+    }
+
+    let base = build_rich_mock_state().await;
+
+    for (name, viewport, lang, dark) in [
+        (
+            "cleaner-post-clean-narrow-en",
+            (960.0_f32, 620.0_f32),
+            broomie_core::Language::En,
+            true,
+        ),
+        (
+            "cleaner-post-clean-desktop-vi",
+            (1280.0_f32, 820.0_f32),
+            broomie_core::Language::Vi,
+            false,
+        ),
+    ] {
+        let mut st = base.clone();
+        apply_scene_preset(&mut st, "cleaner");
+        st.config.lang = lang;
+        st.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Quick,
+            items: vec![
+                mk_item("ok-1", "Cleaned Browser Cache"),
+                mk_item("skip-1", "Safari Active Cache"),
+                mk_item("fail-1", "Protected System Cache"),
+            ],
+            total_bytes: 12288,
+            selected_bytes: 12288,
+            duration_ms: 5,
+        }));
+        st.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "clean-1".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 4096,
+            succeeded_count: 1,
+            failed_count: 1,
+            skipped_count: 1,
+            outcomes: vec![
+                CleanItemOutcome {
+                    item_id: "ok-1".to_string(),
+                    path: PathBuf::from("/tmp/ok-1"),
+                    size_bytes: 4096,
+                    outcome: "Trashed".to_string(),
+                    error: None,
+                },
+                CleanItemOutcome {
+                    item_id: "skip-1".to_string(),
+                    path: PathBuf::from("/tmp/skip-1"),
+                    size_bytes: 4096,
+                    outcome: "Skipped".to_string(),
+                    error: Some("Locked by running Safari".to_string()),
+                },
+                CleanItemOutcome {
+                    item_id: "fail-1".to_string(),
+                    path: PathBuf::from("/tmp/fail-1"),
+                    size_bytes: 4096,
+                    outcome: "Failed".to_string(),
+                    error: Some("Permission denied".to_string()),
+                },
+            ],
+        }));
+
+        let mut rt = Runtime::new(
+            st,
+            view_gui,
+            viewport,
+            Env {
+                system_dark: dark,
+                scale: 2.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.frame(0.05);
+
+        let report = audit_runtime_layout(&rt, viewport);
+        assert!(
+            report.overflow_elements.is_empty(),
+            "[{name}] horizontal overflow detected: {:#?}",
+            report.overflow_elements
+        );
+        assert!(
+            rt.find("cleaner-post-clean-banner").is_some(),
+            "[{name}] missing post-clean banner"
+        );
+        assert!(
+            rt.find("cleaner-item-outcome-0").is_some(),
+            "[{name}] missing outcome badge on remaining item 0"
+        );
+        assert!(
+            rt.find("cleaner-item-outcome-1").is_some(),
+            "[{name}] missing outcome badge on remaining item 1"
+        );
+        assert_eq!(rt.state.cleaner_items().len(), 2);
+
+        let (dx, dy) = rt
+            .find("cleaner-dismiss-clean-banner-btn")
+            .expect("dismiss clean banner button");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.0);
+        assert!(
+            rt.find("cleaner-post-clean-banner").is_none(),
+            "[{name}] post-clean banner should dismiss cleanly"
+        );
+
+        // Fresh scan clears stale row outcomes and banner.
+        rt.update(|s, _tx| {
+            s.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+                profile: ScanProfile::Quick,
+                items: vec![mk_item("skip-1", "Safari Active Cache")],
+                total_bytes: 4096,
+                selected_bytes: 4096,
+                duration_ms: 3,
+            }));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("cleaner-post-clean-banner").is_none());
+        assert!(rt.find("cleaner-item-outcome-0").is_none());
+    }
+}
+
+#[tokio::test]
+async fn self_update_progress_applied_and_confirm_states_have_zero_overflows_en_vi() {
+    use broomie_core::{
+        Language, UpdateApplyResult, UpdateCheckResult, UpdateMethod, UpdateProgress, UpdateStage,
+    };
+    use broomie_gui::state::build_apply_update_confirm_modal;
+    use std::path::PathBuf;
+
+    let base = build_rich_mock_state().await;
+    let release = UpdateCheckResult {
+        current_version: "0.6.0".to_string(),
+        latest_version: "0.7.0".to_string(),
+        update_available: true,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v0.7.0".to_string(),
+        asset_name: Some("broomie-gui-aarch64-apple-darwin.tar.xz".to_string()),
+        notes_excerpt: Some(
+            "## What's Changed\n\n\
+             - **feat**: Self-update `Broomie.app` via verified DMG with atomic rollback ([#123](https://github.com/era-oss/broomie/pull/123))\n\
+             - *fix*: Live progress bar for `aarch64-apple-darwin`, `.AppImage`, and `.msi` packages\n\n\
+             > Unsigned builds can run the command below if Gatekeeper prompts:\n\n\
+             ```sh\n\
+             xattr -dr com.apple.quarantine /Applications/Broomie.app\n\
+             ```\n\n\
+             ---\n\n\
+             1. Automatic **SHA-256** verification before touching disk\n\
+             2. Clean relaunch into the upgraded version"
+                .to_string(),
+        ),
+        ..Default::default()
+    };
+
+    for lang in [Language::En, Language::Vi] {
+        for viewport in [(1280.0, 820.0), (960.0, 620.0)] {
+            // Downloading progress card.
+            let mut st = base.clone();
+            apply_scene_preset(&mut st, "settings");
+            st.config.lang = lang;
+            st.section = GuiSection::Update;
+            st.settings_tab = SettingsTab::UpdatesAbout;
+            st.update_method = UpdateMethod::MacAppBundle;
+            st.update_check = Some(release.clone());
+            st.update_applying = true;
+            st.update_progress = Some(UpdateProgress {
+                stage: UpdateStage::Downloading,
+                downloaded_bytes: 12 * 1024 * 1024,
+                total_bytes: Some(48 * 1024 * 1024),
+                detail: "broomie-gui-v0.7.0-aarch64-apple-darwin.dmg".to_string(),
+            });
+            assert_clean_layout(
+                &format!("self-update-progress-{lang:?}-{}", viewport.0),
+                st.clone(),
+                viewport,
+                true,
+            );
+
+            // Installed: success card with Restart Now.
+            st.update_applying = false;
+            st.update_progress = None;
+            st.last_update_apply = Some(UpdateApplyResult {
+                previous_version: "0.6.0".to_string(),
+                new_version: "0.7.0".to_string(),
+                binary_path: PathBuf::from("/Applications/Broomie.app/Contents/MacOS/broomie-gui"),
+                sha256_verified: "ab".repeat(32),
+                backup_path: None,
+                method: UpdateMethod::MacAppBundle,
+                restart_required: true,
+                relaunch_path: Some(PathBuf::from("/Applications/Broomie.app")),
+                pending_installer: None,
+            });
+            assert_clean_layout(
+                &format!("self-update-applied-{lang:?}-{}", viewport.0),
+                st.clone(),
+                viewport,
+                false,
+            );
+
+            // Confirmation dialog.
+            st.last_update_apply = None;
+            st.confirm_modal = Some(build_apply_update_confirm_modal(
+                lang,
+                &release,
+                UpdateMethod::MacAppBundle,
+            ));
+            assert_clean_layout(
+                &format!("self-update-confirm-{lang:?}-{}", viewport.0),
+                st,
+                viewport,
+                true,
+            );
+        }
+    }
+}

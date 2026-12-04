@@ -12,10 +12,10 @@ use super::{
     AppRemnant, ConfigReference, InstalledApp, InstalledAppIndex, RemnantKind,
     bundle_ids_share_product_prefix, entry_size_bytes, extract_app_tokens,
     extract_channel_and_base, is_system_or_self_entry, is_system_scoped_path,
-    is_target_installed_app, macos::macos_remnant_candidates, matches_app_filter,
-    matches_bundle_id_dot_boundary, normalize_token, parent_or_self_for_app_root,
-    strip_bundle_entry_suffix, strip_trailing_channel_from_bundle_id,
-    windows::windows_remnant_candidates,
+    is_target_installed_app, linux::linux_remnant_candidates, macos::macos_remnant_candidates_for,
+    matches_app_filter, matches_bundle_id_dot_boundary, normalize_token,
+    parent_or_self_for_app_root, strip_bundle_entry_suffix, strip_trailing_channel_from_bundle_id,
+    windows::windows_remnant_candidates_for,
 };
 
 struct PrecomputedSibling {
@@ -30,6 +30,7 @@ struct PrecomputedSibling {
 }
 
 pub(super) struct TargetSiblingContext {
+    target_apps: Vec<InstalledApp>,
     target_channels: HashSet<String>,
     target_bundle_ids: Vec<String>,
     target_shared_prefixes: Vec<String>,
@@ -107,6 +108,7 @@ impl TargetSiblingContext {
 
         let target_dot_index = InstalledAppIndex::new(&target_apps);
         Self {
+            target_apps,
             target_channels,
             target_bundle_ids,
             target_shared_prefixes,
@@ -453,8 +455,10 @@ pub fn find_app_remnants(
             false,
         ),
     ];
-    candidates.extend(macos_remnant_candidates(paths));
-    candidates.extend(windows_remnant_candidates(paths));
+    let app_filtered = app_filter.is_some();
+    candidates.extend(linux_remnant_candidates(paths));
+    candidates.extend(macos_remnant_candidates_for(paths, app_filtered));
+    candidates.extend(windows_remnant_candidates_for(paths, app_filtered));
 
     let installed_index = InstalledAppIndex::new(installed);
     let filter_norm = app_filter.map(normalize_token).filter(|s| !s.is_empty());
@@ -496,11 +500,34 @@ pub fn find_app_remnants(
                 let raw_filter = app_filter.map(str::trim).unwrap_or(fraw.as_str());
                 let matched = if dot_boundary_only && raw_filter.contains('.') {
                     matches_bundle_id_dot_boundary(raw_name, raw_filter)
+                        || ctx.target_dot_index.matches_dot_boundary(raw_name)
                 } else if dot_boundary_only {
                     matches_bundle_id_dot_boundary(raw_name, fraw.as_str())
                         || ctx.target_dot_index.matches_dot_boundary(raw_name)
                 } else {
                     matches_app_filter(raw_name, fraw.as_str(), fnorm.as_str())
+                        || ctx.target_apps.iter().any(|tapp| {
+                            let name_raw = tapp.name.trim().to_ascii_lowercase();
+                            let name_norm = normalize_token(&tapp.name);
+                            let id_raw = tapp.identifier.trim().to_ascii_lowercase();
+                            let id_norm = normalize_token(&tapp.identifier);
+                            (!name_norm.is_empty()
+                                && matches_app_filter(raw_name, &name_raw, &name_norm))
+                                || (!id_norm.is_empty()
+                                    && matches_app_filter(raw_name, &id_raw, &id_norm))
+                                || tapp
+                                    .install_path
+                                    .as_deref()
+                                    .and_then(|p| p.file_stem())
+                                    .and_then(|s| s.to_str())
+                                    .is_some_and(|stem| {
+                                        let stem_raw = stem.trim().to_ascii_lowercase();
+                                        let stem_norm = normalize_token(stem);
+                                        stem_raw.len() >= 3
+                                            && !stem_norm.is_empty()
+                                            && matches_app_filter(raw_name, &stem_raw, &stem_norm)
+                                    })
+                        })
                 };
                 if !matched {
                     continue;
@@ -991,4 +1018,56 @@ pub fn find_app_factory_reset_remnants(
             .then_with(|| a.path.cmp(&b.path))
     });
     reset_remnants
+}
+
+/// Discovers leftover config, cache, data, log, and LaunchAgent/LaunchDaemon files belonging to
+/// `app` across OS locations while respecting sibling-app protections and excluding the app's own
+/// primary installation path.
+pub fn find_app_leftovers(
+    paths: &StandardPaths,
+    installed: &[InstalledApp],
+    app: &InstalledApp,
+) -> Result<Vec<AppRemnant>, AnalyzerError> {
+    let mut effective_installed = installed.to_vec();
+    if !effective_installed
+        .iter()
+        .any(|a| a.identifier.eq_ignore_ascii_case(&app.identifier))
+    {
+        effective_installed.push(app.clone());
+    }
+
+    let mut candidates = find_app_remnants(paths, &effective_installed, Some(&app.identifier))?;
+    if !app.name.trim().is_empty() && !app.name.eq_ignore_ascii_case(&app.identifier) {
+        candidates.extend(find_app_remnants(
+            paths,
+            &effective_installed,
+            Some(&app.name),
+        )?);
+    }
+
+    let mut seen_paths = HashSet::new();
+    let mut leftovers = Vec::new();
+    for remnant in candidates {
+        if !seen_paths.insert(remnant.path.clone()) {
+            continue;
+        }
+        if is_protected_parent_or_personal_dir(&remnant.path, paths) {
+            continue;
+        }
+        if app
+            .install_path
+            .as_deref()
+            .is_some_and(|inst| path_overlaps_install_root(&remnant.path, inst))
+        {
+            continue;
+        }
+        leftovers.push(remnant);
+    }
+
+    leftovers.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(leftovers)
 }

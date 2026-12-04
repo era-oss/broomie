@@ -193,16 +193,43 @@ impl GuiAdapter {
                     && let Some(source_path) = state.recovery.selected_source_path.clone()
                 {
                     if state.recovery.inspection.is_none() {
-                        followups.push(CoreCommand::InspectRecoverySource {
-                            source_path: source_path.clone(),
-                        });
+                        match self
+                            .dispatch_command_cancellable(
+                                state,
+                                CoreCommand::InspectRecoverySource {
+                                    source_path: source_path.clone(),
+                                },
+                                cancel.clone(),
+                            )
+                            .await
+                        {
+                            Ok(()) => {}
+                            Err(GuiError::Cancelled) => return Err(GuiError::Cancelled),
+                            Err(_) => {}
+                        }
                     }
-                    if state.recovery.sector_hex_bytes.is_empty() {
-                        followups.push(CoreCommand::ReadRecoverySourceHex {
-                            source_path,
-                            offset: state.recovery.sector_hex_offset,
-                            length: 512,
-                        });
+                    let blocked_by_perm = state
+                        .recovery
+                        .inspection
+                        .as_ref()
+                        .is_some_and(|i| i.permission_notice.is_some());
+                    if state.recovery.sector_hex_bytes.is_empty() && !blocked_by_perm {
+                        match self
+                            .dispatch_command_cancellable(
+                                state,
+                                CoreCommand::ReadRecoverySourceHex {
+                                    source_path,
+                                    offset: state.recovery.sector_hex_offset,
+                                    length: 512,
+                                },
+                                cancel.clone(),
+                            )
+                            .await
+                        {
+                            Ok(()) => {}
+                            Err(GuiError::Cancelled) => return Err(GuiError::Cancelled),
+                            Err(_) => {}
+                        }
                     }
                 }
                 for cmd in followups {
@@ -232,7 +259,11 @@ impl GuiAdapter {
                     .await?;
             }
             GuiSection::Agents => {
-                self.dispatch_command_cancellable(state, CoreCommand::ScanAgents, cancel)
+                let mut cmds = vec![CoreCommand::ScanAgents];
+                if state.agent_storage.is_none() {
+                    cmds.push(CoreCommand::ScanAgentStorage);
+                }
+                self.dispatch_section_commands(state, "Coding Agents", cmds, cancel)
                     .await?;
             }
             GuiSection::JunkRadar => {

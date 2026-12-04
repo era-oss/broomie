@@ -16,11 +16,14 @@ const OUTPUT_SNIPPET_MAX_CHARS: usize = 512;
 
 const DISALLOWED_SHELL_BINARIES: &[&str] = &[
     "sh",
+    "sh.exe",
     "bash",
+    "bash.exe",
     "zsh",
     "dash",
     "ksh",
     "fish",
+    "env",
     "cmd",
     "cmd.exe",
     "powershell",

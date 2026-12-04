@@ -26,9 +26,10 @@ pub use state::{
     GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt, GuiHub, GuiLogFilter, GuiNavGroup,
     GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToast, GuiToastLevel,
     MonitorSubView, PermissionEntry, PermissionId, PermissionRequirement, PermissionStatus,
-    SettingsTab, SystemPermissionsSnapshot, TrayMenuSummary, format_autostart_backend,
-    format_autostart_mode, format_runtime_mode_badge, format_tray_menu_summary,
-    format_tray_tooltip, next_autostart_toggle_target,
+    SettingsTab, SystemPermissionsSnapshot, TrayMenuSummary, UninstallLeftoverChoice,
+    UninstallReviewState, format_autostart_backend, format_autostart_mode,
+    format_runtime_mode_badge, format_tray_menu_summary, format_tray_tooltip,
+    next_autostart_toggle_target,
 };
 #[cfg(feature = "rune-ui")]
 pub use theme::BroomieTheme;

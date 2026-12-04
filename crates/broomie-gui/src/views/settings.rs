@@ -10,9 +10,7 @@
 //! 6. Updates & About (Self-Updater, Environment & Safety Summary, About/License)
 
 use broomie_core::platform::OsKind;
-use broomie_core::{
-    AutoStartMode, BackendMode, InstallPackaging, Language, ScanProfile, ThemeKind,
-};
+use broomie_core::{AutoStartMode, BackendMode, Language, ScanProfile, ThemeKind};
 use broomie_i18n::tr;
 use rune::{Color, Cx, El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, SegmentedControl, Switch, TextInput, glyphs};
@@ -2045,10 +2043,7 @@ fn render_updates_about_tab<S: GuiHost>(
             .child(kv_row(
                 theme,
                 tr(lang, "settings.about_packaging"),
-                match state.update_packaging {
-                    InstallPackaging::StandaloneBinary => tr(lang, "settings.packaging_standalone"),
-                    InstallPackaging::PackagedBundle => tr(lang, "settings.packaging_bundle"),
-                },
+                tr(lang, state.update_method.i18n_key()),
                 false,
             )),
     );

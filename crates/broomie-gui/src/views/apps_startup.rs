@@ -1,7 +1,7 @@
 //! Apps & Startup view: Uninstaller & Remnants, Orphaned App Data, Outdated Packages, Startup Manager.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use broomie_core::analyzer::{
     BrowserExtensionInfo, PersistenceCategory, RemnantConfidence, StartupBackend, UpgradeDecision,
@@ -18,6 +18,7 @@ use crate::components::inspector::{
     copyable_command_box, empty_state, hub_tabs_bar, kv_row, neutral_badge, section_card,
     status_pill,
 };
+use crate::state::tools::is_dev_package_manager;
 use crate::state::{
     AppSortBy, AppsSubView, FilePickTarget, GuiAction, GuiListKind, GuiState,
     RemnantConfidenceFilter, format_bytes, format_remnant_confidence, format_remnant_kind,
@@ -318,25 +319,42 @@ fn render_uninstaller<S: GuiHost>(
                 return Cell::text("");
             };
             match col_id {
-                "name" => Cell::el(
-                    col()
-                        .key(format!("installed-app-{i}"))
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(
-                            text(&app.name)
-                                .font(theme_cell.kit.ty.ui_medium)
-                                .color(theme_cell.kit.c.text_base)
-                                .truncate(),
-                        )
-                        .child(
-                            text(&app.identifier)
-                                .font(theme_cell.kit.ty.small)
-                                .color(theme_cell.kit.c.text_faint)
-                                .truncate(),
-                        ),
-                ),
+                "name" => {
+                    let is_system = app.is_system_app();
+                    let mut name_row = row().w_full().min_w(0.0).gap(6.0).center_y().child(
+                        text(&app.name)
+                            .font(theme_cell.kit.ty.ui_medium)
+                            .color(theme_cell.kit.c.text_base)
+                            .truncate()
+                            .shrink(),
+                    );
+                    if is_system {
+                        name_row = name_row.child(
+                            status_pill(
+                                &theme_cell,
+                                tr(lang, "gui.apps.system_app_badge"),
+                                theme_cell.kit.c.warning.fg,
+                                theme_cell.kit.c.warning.bg,
+                                theme_cell.kit.c.warning.border,
+                            )
+                            .key(format!("installed-app-system-badge-{i}")),
+                        );
+                    }
+                    Cell::el(
+                        col()
+                            .key(format!("installed-app-{i}"))
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(name_row)
+                            .child(
+                                text(&app.identifier)
+                                    .font(theme_cell.kit.ty.small)
+                                    .color(theme_cell.kit.c.text_faint)
+                                    .truncate(),
+                            ),
+                    )
+                }
                 "version" => Cell::text(app.version.as_deref().unwrap_or("—"))
                     .muted()
                     .mono(),
@@ -823,6 +841,45 @@ fn render_orphans<S: GuiHost>(
         .child(list_col)
 }
 
+fn manager_display_info(manager: &str) -> (Cow<'_, str>, &'static str) {
+    match manager.to_ascii_lowercase().as_str() {
+        "brew" => (Cow::Borrowed("Homebrew"), "OS"),
+        "mas" => (Cow::Borrowed("Mac App Store"), "OS"),
+        "sparkle" => (Cow::Borrowed("Sparkle"), "App"),
+        "winget" => (Cow::Borrowed("Winget"), "OS"),
+        "scoop" => (Cow::Borrowed("Scoop"), "OS"),
+        "choco" => (Cow::Borrowed("Chocolatey"), "OS"),
+        "pacman" => (Cow::Borrowed("Pacman"), "OS"),
+        "apt" => (Cow::Borrowed("APT"), "OS"),
+        "dnf" => (Cow::Borrowed("DNF"), "OS"),
+        "flatpak" => (Cow::Borrowed("Flatpak"), "OS"),
+        "snap" => (Cow::Borrowed("Snap"), "OS"),
+        "nix" => (Cow::Borrowed("Nix"), "OS"),
+        "rustup" => (Cow::Borrowed("Rustup"), "Dev"),
+        "cargo" => (Cow::Borrowed("Cargo"), "Dev"),
+        "go" => (Cow::Borrowed("Go"), "Dev"),
+        "bun" => (Cow::Borrowed("Bun"), "Dev"),
+        "npm" => (Cow::Borrowed("npm"), "Dev"),
+        "pnpm" => (Cow::Borrowed("pnpm"), "Dev"),
+        "yarn" => (Cow::Borrowed("Yarn"), "Dev"),
+        "deno" => (Cow::Borrowed("Deno"), "Dev"),
+        "uv" => (Cow::Borrowed("uv"), "Dev"),
+        "pip" => (Cow::Borrowed("pip"), "Dev"),
+        "pipx" => (Cow::Borrowed("pipx"), "Dev"),
+        "mise" => (Cow::Borrowed("mise"), "Dev"),
+        "gem" => (Cow::Borrowed("RubyGems"), "Dev"),
+        "composer" => (Cow::Borrowed("Composer"), "Dev"),
+        _ => (
+            Cow::Owned(manager.to_string()),
+            if is_dev_package_manager(manager) {
+                "Dev"
+            } else {
+                "OS"
+            },
+        ),
+    }
+}
+
 fn render_outdated<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
@@ -834,15 +891,29 @@ fn render_outdated<S: GuiHost>(
 
     let universal_card = render_universal_upgrade_card(state, theme, dispatch);
 
-    let managers: BTreeSet<String> = state
-        .outdated_report
-        .as_ref()
-        .map(|rep| rep.packages.iter().map(|p| p.manager.clone()).collect())
-        .unwrap_or_default();
+    let mut manager_counts: BTreeMap<String, usize> = BTreeMap::new();
+    if let Some(rep) = &state.outdated_report {
+        for p in &rep.packages {
+            *manager_counts
+                .entry(p.manager.to_ascii_lowercase())
+                .or_insert(0) += 1;
+        }
+    }
+    if let Some(plan) = &state.universal_upgrade_plan {
+        for item in &plan.items {
+            *manager_counts
+                .entry(item.candidate.manager.to_ascii_lowercase())
+                .or_insert(0) += 1;
+        }
+    }
+
+    let has_os = manager_counts.keys().any(|m| !is_dev_package_manager(m));
+    let has_dev = manager_counts.keys().any(|m| is_dev_package_manager(m));
 
     let mut filter_row = row()
         .key("outdated-manager-filters")
         .w_full()
+        .min_w(0.0)
         .gap(6.0)
         .flex_wrap()
         .center_y()
@@ -852,7 +923,7 @@ fn render_outdated<S: GuiHost>(
                 .color(k.c.text_muted),
         )
         .child(
-            Button::new("All")
+            Button::new(tr(lang, "upgrade.filter_all"))
                 .variant(if state.outdated_manager_filter.is_none() {
                     ButtonVariant::Submit
                 } else {
@@ -862,16 +933,60 @@ fn render_outdated<S: GuiHost>(
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetOutdatedManagerFilter(None));
                 })
-                .build(k),
+                .build(k)
+                .key("outdated-filter-all"),
         );
-    for mgr in managers {
+    if has_os {
+        let active = state.outdated_manager_filter.as_deref() == Some("cat:os");
+        filter_row = filter_row.child(
+            Button::new(tr(lang, "upgrade.filter_os"))
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetOutdatedManagerFilter(Some("cat:os".to_string())),
+                    );
+                })
+                .build(k)
+                .key("outdated-filter-cat-os"),
+        );
+    }
+    if has_dev {
+        let active = state.outdated_manager_filter.as_deref() == Some("cat:dev");
+        filter_row = filter_row.child(
+            Button::new(tr(lang, "upgrade.filter_dev"))
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetOutdatedManagerFilter(Some("cat:dev".to_string())),
+                    );
+                })
+                .build(k)
+                .key("outdated-filter-cat-dev"),
+        );
+    }
+    for (mgr, count) in manager_counts {
         let active = state
             .outdated_manager_filter
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case(&mgr));
+        let (label, _) = manager_display_info(&mgr);
         let mgr_val = mgr.clone();
         filter_row = filter_row.child(
-            Button::new(mgr)
+            Button::new(format!("{label} ({count})"))
                 .variant(if active {
                     ButtonVariant::Submit
                 } else {
@@ -885,7 +1000,8 @@ fn render_outdated<S: GuiHost>(
                         GuiAction::SetOutdatedManagerFilter(Some(mgr_val.clone())),
                     );
                 })
-                .build(k),
+                .build(k)
+                .key(format!("outdated-filter-{mgr}")),
         );
     }
 
@@ -1017,10 +1133,8 @@ fn render_universal_upgrade_card<S: GuiHost>(
 ) -> El {
     let k = &theme.kit;
     let lang = state.config.lang;
-    let ready_count = state
-        .universal_upgrade_plan
-        .as_ref()
-        .map_or(0, |p| p.ready_count);
+    let filtered_plan = state.filtered_universal_upgrade_plan();
+    let ready_count = filtered_plan.as_ref().map_or(0, |p| p.ready_count);
     let snap_enabled = state
         .universal_upgrade_plan
         .as_ref()
@@ -1133,10 +1247,12 @@ fn render_universal_upgrade_card<S: GuiHost>(
             ),
     );
 
-    if let Some(plan) = &state.universal_upgrade_plan {
+    if let Some(plan) = &filtered_plan {
+        let full_checked = &plan.checked_managers;
         body = body.child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
                 .child(status_pill(
@@ -1172,9 +1288,43 @@ fn render_universal_upgrade_card<S: GuiHost>(
                 ))
                 .child(neutral_badge(
                     theme,
-                    format!("{} manager(s) checked", plan.checked_managers.len()),
+                    format!("{} manager(s) checked", full_checked.len()),
                 )),
         );
+
+        if !full_checked.is_empty() {
+            let mut checked_row = row()
+                .key("upgrade-checked-managers-row")
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text(format!("{}:", tr(lang, "upgrade.checked_managers")))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                );
+            for mgr in full_checked {
+                let (label, _) = manager_display_info(mgr);
+                checked_row = checked_row.child(neutral_badge(theme, label));
+            }
+            body = body.child(checked_row);
+        }
+
+        if plan.items.is_empty()
+            && state
+                .universal_upgrade_plan
+                .as_ref()
+                .is_some_and(|full| !full.items.is_empty())
+        {
+            body = body.child(
+                text(tr(lang, "upgrade.filter_empty"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            );
+        }
 
         for (idx, item) in plan.items.iter().take(30).enumerate() {
             let (dec_label, dec_role) = match &item.decision {
@@ -1200,8 +1350,9 @@ fn render_universal_upgrade_card<S: GuiHost>(
                     k.c.warning,
                 ),
             };
+            let (mgr_label, mgr_cat) = manager_display_info(&item.candidate.manager);
             body = body.child(
-                row()
+                col()
                     .key(format!("upgrade-plan-item-{idx}"))
                     .role("group")
                     .label(format!(
@@ -1212,43 +1363,69 @@ fn render_universal_upgrade_card<S: GuiHost>(
                         item.candidate.latest_version
                     ))
                     .w_full()
+                    .min_w(0.0)
                     .padding(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .flex_wrap()
+                    .gap(4.0)
                     .radius(k.radius.xs)
                     .fill(k.c.layer_02)
                     .border(1.0, k.c.border_muted)
-                    .child(neutral_badge(theme, &item.candidate.manager))
                     .child(
-                        text(&item.candidate.name)
-                            .font(k.ty.ui_medium)
-                            .color(k.c.text_base),
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .center_y()
+                            .flex_wrap()
+                            .child(neutral_badge(theme, format!("[{mgr_cat}] {mgr_label}")))
+                            .child(
+                                text(&item.candidate.name)
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base)
+                                    .wrap(),
+                            )
+                            .child(
+                                text(format!(
+                                    "{} -> {}",
+                                    item.candidate.current_version, item.candidate.latest_version
+                                ))
+                                .font(k.ty.mono)
+                                .color(k.c.text_accent),
+                            )
+                            .child(spacer())
+                            .child(status_pill(
+                                theme,
+                                dec_label,
+                                dec_role.fg,
+                                dec_role.bg,
+                                dec_role.border,
+                            )),
                     )
                     .child(
                         text(format!(
-                            "{} -> {}",
-                            item.candidate.current_version, item.candidate.latest_version
+                            "{}: {}",
+                            tr(lang, "upgrade.cmd_label"),
+                            item.candidate.update_command
                         ))
                         .font(k.ty.mono)
-                        .color(k.c.text_accent),
-                    )
-                    .child(spacer())
-                    .child(status_pill(
-                        theme,
-                        dec_label,
-                        dec_role.fg,
-                        dec_role.bg,
-                        dec_role.border,
-                    )),
+                        .color(k.c.text_muted)
+                        .wrap(),
+                    ),
             );
         }
+    } else {
+        body = body.child(
+            text(tr(lang, "upgrade.plan_empty_hint"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
     }
 
     if let Some(res) = &state.universal_upgrade_result {
         let mut res_col = col()
             .key("upgrade-apply-result")
             .w_full()
+            .min_w(0.0)
             .padding(8.0)
             .gap(4.0)
             .radius(k.radius.sm)
@@ -1256,7 +1433,7 @@ fn render_universal_upgrade_card<S: GuiHost>(
             .border(1.0, k.c.border_muted)
             .child(kv_row(
                 theme,
-                "Upgrade Result",
+                tr(lang, "upgrade.result_title"),
                 format!(
                     "{} succeeded, {} failed, {} skipped{}",
                     res.succeeded,

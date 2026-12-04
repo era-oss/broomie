@@ -41,15 +41,17 @@ use broomie_core::storage::{
 };
 use broomie_core::{
     AutoStartBackend, AutoStartMode, AutoStartStatus, BackendMode, BackendRuntimeInfo,
-    BackgroundJobInfo, BackgroundJobState, BroomieConfig, CleanSummary, CleanupPlan, CoreBackend,
-    CoreEvent, DaemonStatusInfo, DeletionMode, DevInfraInventory, DiagnosticEntry, DiagnosticLevel,
-    HiddenSpaceInsightCleanResult, InstallPackaging, Language, OptimizationApplyResult,
-    OptimizationCategory, OptimizationOutcome, OptimizationRecommendation, OptimizationReport,
-    OptimizationRisk, OptimizationSeverity, ScanProfile, ScanSummary, SlimCandidate,
-    SlimExecutionOutcome, SmartCareApplyResult, SmartCareReport, ThemeKind, TouchIdStatus,
-    UniversalUpgradeApplyResult, UpdateApplyResult, UpdateCheckResult, VirusTotalHashVerdict,
-    detect_install_packaging,
+    BackgroundJobInfo, BackgroundJobState, BroomieConfig, CleanItemOutcome, CleanSummary,
+    CleanupPlan, CoreBackend, CoreEvent, DaemonStatusInfo, DeletionMode, DevInfraInventory,
+    DiagnosticEntry, DiagnosticLevel, HiddenSpaceInsightCleanResult, InstallPackaging, Language,
+    OptimizationApplyResult, OptimizationCategory, OptimizationOutcome, OptimizationRecommendation,
+    OptimizationReport, OptimizationRisk, OptimizationSeverity, ScanProfile, ScanSummary,
+    SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult, SmartCareReport, ThemeKind,
+    TouchIdStatus, UniversalUpgradeApplyResult, UpdateApplyResult, UpdateCheckResult, UpdateMethod,
+    UpdateProgress, UpdateStage, VirusTotalHashVerdict, detect_install_packaging,
+    detect_update_install_target,
 };
+use broomie_i18n::tr;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -61,7 +63,8 @@ pub use logs::GuiLogFilter;
 pub use modals::{
     CommandPaletteAction, CommandPaletteEntry, CommandPaletteState, ElevationTarget,
     GuiCleanAction, GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt, GuiOptimizeAction,
-    GuiOptimizeConfirmOutcome, GuiToast, GuiToastLevel,
+    GuiOptimizeConfirmOutcome, GuiToast, GuiToastLevel, UninstallLeftoverChoice,
+    UninstallReviewState, build_apply_update_confirm_modal,
 };
 pub use monitor::{MONITOR_HISTORY_CAP, ProcessSort};
 pub use permissions::{
@@ -461,6 +464,8 @@ pub struct GuiState {
     // Cleaner & Dev Caches
     pub scan_summary: Option<ScanSummary>,
     pub clean_summary: Option<CleanSummary>,
+    pub cleaner_item_outcomes: BTreeMap<String, CleanItemOutcome>,
+    pub clean_banner_visible: bool,
     pub selected_clean_ids: BTreeSet<String>,
     pub cleaner_category_filter: CleanerCategoryFilter,
     pub cleaner_risk_filter: RiskFilter,
@@ -527,6 +532,8 @@ pub struct GuiState {
     pub disk_subview: DiskSubView,
     pub disk_root: PathBuf,
     pub disk_breadcrumb: Vec<String>,
+    pub disk_drill_scanning_path: Option<PathBuf>,
+    pub disk_drill_scanned_paths: BTreeSet<PathBuf>,
     pub treemap_hovered_path: Option<PathBuf>,
     pub disk_tree: Option<DiskTreeNode>,
     pub treemap_cache: disk::TreemapCache,
@@ -582,6 +589,7 @@ pub struct GuiState {
     pub apps_source_filter: Option<String>,
     pub uninstall_keep_data: bool,
     pub uninstall_remnants_only: bool,
+    pub uninstall_review: Option<UninstallReviewState>,
     pub last_uninstall_refs: Option<(String, Vec<ConfigReference>, Option<String>)>,
     pub orphaned_app_data: Vec<OrphanedAppEntry>,
     pub orphan_confidence_filter: Option<RemnantConfidenceFilter>,
@@ -623,6 +631,12 @@ pub struct GuiState {
     pub update_checking: bool,
     pub update_applying: bool,
     pub update_banner_dismissed: bool,
+    /// Install strategy detected for the running executable (DMG `.app` swap, AppImage, ...).
+    pub update_method: UpdateMethod,
+    /// Live self-update progress (download bytes / verify / install stage).
+    pub update_progress: Option<UpdateProgress>,
+    /// When `true`, the next `UpdateCheckReady` with an update opens the confirm dialog.
+    pub update_prompt_after_check: bool,
 
     // Data Recovery & Disk Imaging
     pub recovery: RecoveryState,
@@ -669,6 +683,7 @@ impl GuiState {
     pub fn new(profile: PlatformProfile, config: BroomieConfig) -> Self {
         let exe_path = std::env::current_exe().unwrap_or_default();
         let update_packaging = detect_install_packaging(&exe_path, &profile);
+        let update_method = detect_update_install_target(&exe_path, &profile).method();
         let dev_idle_days = config.idle_days;
         let settings_draft = config.clone();
         let permissions_snapshot = SystemPermissionsSnapshot::baseline_for_profile(&profile, None);
@@ -697,6 +712,8 @@ impl GuiState {
             elevation_prompt: None,
             scan_summary: None,
             clean_summary: None,
+            cleaner_item_outcomes: BTreeMap::new(),
+            clean_banner_visible: false,
             selected_clean_ids: BTreeSet::new(),
             cleaner_category_filter: CleanerCategoryFilter::All,
             cleaner_risk_filter: RiskFilter::All,
@@ -753,6 +770,8 @@ impl GuiState {
             disk_subview: DiskSubView::SpaceLens,
             disk_root: PathBuf::new(),
             disk_breadcrumb: Vec::new(),
+            disk_drill_scanning_path: None,
+            disk_drill_scanned_paths: BTreeSet::new(),
             treemap_hovered_path: None,
             disk_tree: None,
             treemap_cache: disk::TreemapCache::default(),
@@ -804,6 +823,7 @@ impl GuiState {
             apps_source_filter: None,
             uninstall_keep_data: true,
             uninstall_remnants_only: false,
+            uninstall_review: None,
             last_uninstall_refs: None,
             orphaned_app_data: Vec::new(),
             orphan_confidence_filter: None,
@@ -841,6 +861,9 @@ impl GuiState {
             update_checking: false,
             update_applying: false,
             update_banner_dismissed: false,
+            update_method,
+            update_progress: None,
+            update_prompt_after_check: false,
             recovery: RecoveryState::default(),
             install_baseline: None,
             install_diff_report: None,
@@ -927,6 +950,8 @@ impl GuiState {
                 );
             }
             CoreEvent::ScanCompleted(summary) => {
+                self.cleaner_item_outcomes.clear();
+                self.clean_banner_visible = false;
                 let merged = cleaner::merge_scan_summary(self.scan_summary.take(), summary);
                 self.sync_scan_summary(merged);
                 if let Some(scan) = &self.scan_summary {
@@ -1090,6 +1115,25 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::DiskTreeReady(tree) => {
+                if self.disk_drill_scanning_path.as_deref() == Some(tree.path.as_path())
+                    && self.merge_disk_subtree(&tree)
+                {
+                    self.disk_drill_scanning_path = None;
+                    self.disk_drill_scanned_paths.insert(tree.path.clone());
+                    self.treemap_hovered_path = None;
+                    self.treemap_cache.invalidate();
+                    #[cfg(feature = "rune-ui")]
+                    self.sync_active_disk_tree_widget();
+                    self.status_message = format!(
+                        "Disk scan ready: {} ({})",
+                        tree.name,
+                        format_bytes(tree.size_bytes)
+                    );
+                    self.busy = false;
+                    return;
+                }
+                self.disk_drill_scanning_path = None;
+                self.disk_drill_scanned_paths.clear();
                 self.status_message = format!(
                     "Disk scan ready: {} ({})",
                     tree.name,
@@ -1099,9 +1143,9 @@ impl GuiState {
                 self.disk_breadcrumb.clear();
                 self.treemap_hovered_path = None;
                 self.treemap_cache.invalidate();
-                #[cfg(feature = "rune-ui")]
-                self.widgets.sync_disk_tree(&tree);
                 self.disk_tree = Some(tree);
+                #[cfg(feature = "rune-ui")]
+                self.sync_active_disk_tree_widget();
                 self.busy = false;
             }
             CoreEvent::HiddenSpaceInsightsReady(insights) => {
@@ -1266,6 +1310,36 @@ impl GuiState {
                 }
                 self.installed_apps = apps;
                 self.app_remnants = remnants;
+                self.busy = false;
+            }
+            CoreEvent::AppLeftoversReady {
+                app_identifier,
+                remnants,
+            } => {
+                if let Some(review) = &mut self.uninstall_review
+                    && (review.app.identifier.eq_ignore_ascii_case(&app_identifier)
+                        || review.app.name.eq_ignore_ascii_case(&app_identifier))
+                {
+                    review.scanning = false;
+                    review.scan_error = None;
+                    review.leftovers = remnants
+                        .into_iter()
+                        .map(|remnant| {
+                            let is_personal_data =
+                                broomie_core::analyzer::is_personal_user_data_remnant(
+                                    &remnant.path,
+                                    remnant.kind,
+                                );
+                            let selected = !self.uninstall_keep_data || !is_personal_data;
+                            UninstallLeftoverChoice {
+                                remnant,
+                                selected,
+                                is_personal_data,
+                            }
+                        })
+                        .collect();
+                }
+                self.sync_uninstall_modal_totals();
                 self.busy = false;
             }
             CoreEvent::UninstallConfigRefsReady {
@@ -1628,6 +1702,8 @@ impl GuiState {
                 total_bytes,
                 duration_ms,
             } => {
+                self.cleaner_item_outcomes.clear();
+                self.clean_banner_visible = false;
                 self.status_message = format!(
                     "External volume {}: {} item(s) ({})",
                     root.display(),
@@ -1662,20 +1738,63 @@ impl GuiState {
                 } else {
                     format!("Up to date (v{})", res.current_version)
                 };
+                let lang = self.config.lang;
+                if std::mem::take(&mut self.update_prompt_after_check) {
+                    if res.update_available {
+                        if !self.update_applying && self.confirm_modal.is_none() {
+                            self.confirm_modal = Some(build_apply_update_confirm_modal(
+                                lang,
+                                &res,
+                                self.update_method,
+                            ));
+                        }
+                    } else {
+                        self.push_toast(
+                            GuiToastLevel::Info,
+                            "Update",
+                            format!(
+                                "{} (v{})",
+                                tr(lang, "update.up_to_date"),
+                                res.current_version
+                            ),
+                            None,
+                        );
+                    }
+                }
                 self.update_check = Some(*res);
                 self.busy = false;
             }
+            CoreEvent::UpdateProgress(progress) => {
+                self.update_applying = progress.stage != UpdateStage::Completed;
+                self.status_message = format!(
+                    "{} ({:.0}%)",
+                    tr(self.config.lang, progress.stage.i18n_key()),
+                    progress.overall_fraction() * 100.0
+                );
+                self.update_progress = Some(progress);
+            }
             CoreEvent::UpdateApplied(res) => {
+                let lang = self.config.lang;
                 self.update_applying = false;
                 self.update_banner_dismissed = true;
+                self.update_progress = Some(UpdateProgress::stage(
+                    UpdateStage::Completed,
+                    format!("v{} -> v{}", res.previous_version, res.new_version),
+                ));
                 self.status_message = format!(
-                    "Updated {} -> {} (restart Broomie to use new binary)",
-                    res.previous_version, res.new_version
+                    "{} v{} -> v{}",
+                    tr(lang, "update.applied_title"),
+                    res.previous_version,
+                    res.new_version
                 );
                 self.push_toast(
                     GuiToastLevel::Success,
                     "Update",
-                    self.status_message.clone(),
+                    format!(
+                        "{} {}",
+                        self.status_message,
+                        tr(lang, "update.restart_hint")
+                    ),
                     None,
                 );
                 self.last_update_apply = Some(res);
@@ -1806,6 +1925,12 @@ impl GuiState {
             }
             CoreEvent::DriveInspectionReady(inspection) => {
                 self.recovery.selected_source_path = Some(inspection.drive.device_path.clone());
+                if let Some(ref notice) = inspection.permission_notice {
+                    self.status_message = format!(
+                        "Recovery: {} requires elevation to inspect raw sectors",
+                        notice.path.display()
+                    );
+                }
                 self.recovery.inspection = Some(*inspection);
                 self.busy = false;
             }
@@ -2816,8 +2941,17 @@ impl GuiState {
                     prompt.submitting = false;
                     prompt.error = Some(msg.clone());
                 }
+                if let Some(review) = &mut self.uninstall_review
+                    && review.scanning
+                {
+                    review.scanning = false;
+                    review.scan_error = Some(msg.clone());
+                }
                 self.update_checking = false;
                 self.update_applying = false;
+                self.update_progress = None;
+                self.update_prompt_after_check = false;
+                self.disk_drill_scanning_path = None;
                 self.recovery.scanning = false;
                 self.recovery.imaging = false;
                 self.recovery.exporting = false;

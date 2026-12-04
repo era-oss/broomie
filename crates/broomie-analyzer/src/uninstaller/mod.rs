@@ -24,8 +24,9 @@ pub use macos::{
 };
 pub use orphans::find_orphaned_app_data;
 pub use remnants::{
-    find_app_factory_reset_remnants, find_app_remnants, find_forced_uninstall_remnants,
-    is_personal_user_data_remnant, official_uninstaller_warning, scan_config_references,
+    find_app_factory_reset_remnants, find_app_leftovers, find_app_remnants,
+    find_forced_uninstall_remnants, is_personal_user_data_remnant, official_uninstaller_warning,
+    scan_config_references,
 };
 pub use windows::{
     SilentUninstallPlan, build_windows_reg_backup_command, find_orphaned_windows_entries,
@@ -114,6 +115,264 @@ impl InstalledApp {
     pub fn official_uninstaller_warning(&self) -> Option<&'static str> {
         official_uninstaller_warning(&self.name, Some(&self.identifier))
     }
+
+    /// Returns `true` if this application is an OS-bundled or critical system component.
+    pub fn is_system_app(&self) -> bool {
+        is_system_app(self)
+    }
+
+    /// Returns a human-readable classification reason if this application is a system app.
+    pub fn system_app_reason(&self) -> Option<&'static str> {
+        system_app_reason(self)
+    }
+}
+
+/// Returns `true` if `app` is an OS-bundled or critical system application across macOS, Windows, or Linux.
+pub fn is_system_app(app: &InstalledApp) -> bool {
+    system_app_reason(app).is_some()
+}
+
+/// Returns a human-readable reason if `app` is classified as a system application, or `None` for
+/// ordinary third-party / user-installed applications.
+pub fn system_app_reason(app: &InstalledApp) -> Option<&'static str> {
+    let id_lower = app.identifier.trim().to_ascii_lowercase();
+    let name_lower = app.name.trim().to_ascii_lowercase();
+    let norm_path = app.install_path.as_ref().map(|p| {
+        let s = p.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let trimmed = s
+            .strip_prefix("//?/")
+            .or_else(|| s.strip_prefix("/??/"))
+            .unwrap_or(&s);
+        trimmed.trim_end_matches('/').to_string()
+    });
+
+    // 1. macOS system paths & Apple first-party system bundles.
+    if let Some(ref p) = norm_path
+        && (p == "/system"
+            || p.starts_with("/system/applications/")
+            || p == "/system/applications"
+            || p.starts_with("/system/library/coreservices/")
+            || p.starts_with("/system/library/applications/")
+            || p.starts_with("/system/cryptexes/")
+            || p.starts_with("/system/"))
+    {
+        return Some("macOS protected system application (/System)");
+    }
+    if app.source == AppSource::MacAppBundle && id_lower.starts_with("com.apple.") {
+        return Some("Apple system bundle (com.apple.*)");
+    }
+
+    // 2. Windows system directories, WindowsApps inbox packages, and core OS components.
+    if let Some(ref p) = norm_path {
+        let is_win_os_dir = p.starts_with("c:/windows/")
+            || p == "c:/windows"
+            || p.contains(":/windows/")
+            || p.ends_with(":/windows")
+            || p.starts_with("%systemroot%/")
+            || p.starts_with("%windir%/")
+            || p.starts_with("/windows/");
+        if is_win_os_dir {
+            return Some("Windows system directory application (Windows)");
+        }
+
+        if let Some(after_wa) = p.split("/windowsapps/").nth(1) {
+            let pkg_dir = after_wa.split('/').next().unwrap_or_default();
+            if is_windows_inbox_package_token(pkg_dir)
+                || is_windows_inbox_package_token(&id_lower)
+                || is_windows_inbox_package_token(&name_lower)
+            {
+                return Some("Windows inbox system package (WindowsApps)");
+            }
+        }
+    }
+    if app.source == AppSource::WindowsUninstall
+        && (is_windows_inbox_package_token(&id_lower)
+            || matches!(
+                name_lower.as_str(),
+                "microsoft edge"
+                    | "microsoft edge webview2 runtime"
+                    | "microsoft edge update"
+                    | "windows security"
+                    | "windows defender"
+                    | "cortana"
+            )
+            || matches!(
+                id_lower.as_str(),
+                "microsoft edge" | "microsoft edgewebview" | "microsoft edge update"
+            ))
+    {
+        return Some("Windows core system component");
+    }
+
+    // 3. Linux critical OS packages and core desktop-environment system components.
+    if matches!(
+        app.source,
+        AppSource::Pacman | AppSource::Apt | AppSource::Dnf
+    ) && (is_linux_core_package(&id_lower) || is_linux_core_package(&name_lower))
+    {
+        return Some("Core Linux OS package");
+    }
+    if app.source == AppSource::Other {
+        let in_sys_desktop_dir = norm_path.as_ref().is_none_or(|p| {
+            p.starts_with("/usr/share/applications/")
+                || p.starts_with("/usr/local/share/applications/")
+        });
+        if in_sys_desktop_dir && is_linux_core_desktop_id(&id_lower) {
+            return Some("Core Linux desktop/system application");
+        }
+    }
+
+    None
+}
+
+fn is_windows_inbox_package_token(token: &str) -> bool {
+    let t = token.trim().to_ascii_lowercase();
+    t.starts_with("microsoftwindows.")
+        || t.starts_with("microsoft.windows.")
+        || t.starts_with("microsoft.windowsstore")
+        || t.starts_with("microsoft.desktopappinstaller")
+        || t.starts_with("microsoft.storepurchaseapp")
+        || t.starts_with("microsoft.sechealth")
+        || t.starts_with("microsoft.ui.")
+        || t.starts_with("microsoft.vclibs")
+        || t.starts_with("microsoft.net.")
+        || t.starts_with("microsoft.heifimageextension")
+        || t.starts_with("microsoft.webpimageextension")
+        || t.starts_with("microsoft.av1videoextension")
+        || t.starts_with("microsoft.vp9videoextensions")
+        || t.starts_with("windows.")
+}
+
+fn is_linux_core_package(pkg: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "base",
+        "base-devel",
+        "linux",
+        "linux-lts",
+        "linux-zen",
+        "linux-hardened",
+        "glibc",
+        "libc6",
+        "libc-bin",
+        "musl",
+        "gcc-libs",
+        "libstdc++6",
+        "systemd",
+        "udev",
+        "eudev",
+        "dbus",
+        "dbus-broker",
+        "polkit",
+        "pam",
+        "shadow",
+        "sudo",
+        "su",
+        "doas",
+        "bash",
+        "sh",
+        "dash",
+        "coreutils",
+        "util-linux",
+        "findutils",
+        "grep",
+        "sed",
+        "gawk",
+        "gzip",
+        "tar",
+        "xz",
+        "zstd",
+        "pacman",
+        "apt",
+        "apt-get",
+        "dpkg",
+        "dnf",
+        "rpm",
+        "yum",
+        "zypper",
+        "openssh",
+        "openssl",
+        "ca-certificates",
+        "gnupg",
+        "gpg",
+        "tzdata",
+        "iana-etc",
+        "filesystem",
+        "grub",
+        "efibootmgr",
+        "dracut",
+        "mkinitcpio",
+        "initramfs-tools",
+        "cryptsetup",
+        "lvm2",
+        "btrfs-progs",
+        "e2fsprogs",
+        "xfsprogs",
+        "networkmanager",
+        "wpa_supplicant",
+        "iwd",
+        "iproute2",
+        "iptables",
+        "nftables",
+        "firewalld",
+        "pipewire",
+        "wireplumber",
+        "pulseaudio",
+        "alsa-lib",
+        "xorg-server",
+        "xwayland",
+        "wayland",
+        "mesa",
+        "gnome-shell",
+        "gdm",
+        "gnome-session",
+        "gnome-control-center",
+        "mutter",
+        "plasma-desktop",
+        "plasma-workspace",
+        "kwin",
+        "sddm",
+        "systemsettings",
+        "lightdm",
+        "hyprland",
+        "sway",
+    ];
+    const PREFIXES: &[&str] = &[
+        "systemd-",
+        "linux-image-",
+        "linux-headers-",
+        "linux-modules-",
+        "linux-firmware",
+        "libsystemd",
+        "dbus-",
+        "pacman-",
+        "apt-",
+        "grub-",
+    ];
+    EXACT.contains(&pkg) || PREFIXES.iter().any(|p| pkg.starts_with(p))
+}
+
+fn is_linux_core_desktop_id(id_lower: &str) -> bool {
+    matches!(
+        id_lower,
+        "org.gnome.settings"
+            | "gnome-control-center"
+            | "org.gnome.shell"
+            | "org.gnome.nautilus"
+            | "org.gnome.diskutility"
+            | "org.gnome.systemmonitor"
+            | "org.gnome.software"
+            | "systemsettings"
+            | "org.kde.systemsettings"
+            | "org.kde.plasmashell"
+            | "org.kde.dolphin"
+            | "org.kde.discover"
+            | "xfce-settings-manager"
+            | "xfce4-settings-editor"
+            | "xfce4-session-settings"
+            | "nm-connection-editor"
+            | "update-manager"
+            | "software-properties-gtk"
+    )
 }
 
 /// A reference to an uninstalled application found inside a shell or AI config file.
@@ -1151,6 +1410,217 @@ mod tests {
         assert!(
             apps.is_empty(),
             "synthetic test home must not scan host Windows Registry apps"
+        );
+    }
+
+    fn make_test_app(
+        name: &str,
+        identifier: &str,
+        install_path: Option<&str>,
+        source: AppSource,
+    ) -> InstalledApp {
+        InstalledApp {
+            name: name.to_string(),
+            identifier: identifier.to_string(),
+            version: Some("1.0.0".to_string()),
+            install_path: install_path.map(PathBuf::from),
+            estimated_size_bytes: None,
+            installed_at: None,
+            source,
+        }
+    }
+
+    #[test]
+    fn is_system_app_classifies_macos_windows_linux_and_excludes_third_party() {
+        // macOS system apps
+        let safari_sys = make_test_app(
+            "Safari",
+            "com.apple.Safari",
+            Some("/System/Applications/Safari.app"),
+            AppSource::MacAppBundle,
+        );
+        assert!(safari_sys.is_system_app());
+        assert!(safari_sys.system_app_reason().is_some());
+
+        let finder = make_test_app(
+            "Finder",
+            "com.apple.finder",
+            Some("/System/Library/CoreServices/Finder.app"),
+            AppSource::MacAppBundle,
+        );
+        assert!(finder.is_system_app());
+
+        let cryptex_safari = make_test_app(
+            "Safari",
+            "com.apple.Safari",
+            Some("/System/Cryptexes/App/System/Applications/Safari.app"),
+            AppSource::MacAppBundle,
+        );
+        assert!(cryptex_safari.is_system_app());
+
+        let apple_app_in_apps = make_test_app(
+            "Music",
+            "com.apple.Music",
+            Some("/Applications/Music.app"),
+            AppSource::MacAppBundle,
+        );
+        assert!(apple_app_in_apps.is_system_app());
+
+        // Windows system apps
+        let win_system_app = make_test_app(
+            "Shell Experience Host",
+            "Microsoft.Windows.ShellExperienceHost",
+            Some(r"C:\Windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy"),
+            AppSource::WindowsUninstall,
+        );
+        assert!(win_system_app.is_system_app());
+
+        let win_control_panel = make_test_app(
+            "Settings",
+            "windows.immersivecontrolpanel",
+            Some(r"C:\Windows\ImmersiveControlPanel"),
+            AppSource::WindowsUninstall,
+        );
+        assert!(win_control_panel.is_system_app());
+
+        let win_store_inbox = make_test_app(
+            "Microsoft Store",
+            "Microsoft.WindowsStore",
+            Some(
+                r"C:\Program Files\WindowsApps\Microsoft.WindowsStore_22401.1401.0.0_x64__8wekyb3d8bbwe",
+            ),
+            AppSource::WindowsUninstall,
+        );
+        assert!(win_store_inbox.is_system_app());
+
+        let win_edge = make_test_app(
+            "Microsoft Edge",
+            "Microsoft Edge",
+            Some(r"C:\Program Files (x86)\Microsoft\Edge\Application"),
+            AppSource::WindowsUninstall,
+        );
+        assert!(win_edge.is_system_app());
+
+        // Linux system packages & core DE apps
+        let linux_systemd = make_test_app("systemd", "systemd", None, AppSource::Pacman);
+        assert!(linux_systemd.is_system_app());
+
+        let linux_libc = make_test_app("libc6", "libc6", None, AppSource::Apt);
+        assert!(linux_libc.is_system_app());
+
+        let linux_settings = make_test_app(
+            "Settings",
+            "org.gnome.Settings",
+            Some("/usr/share/applications/org.gnome.Settings.desktop"),
+            AppSource::Other,
+        );
+        assert!(linux_settings.is_system_app());
+
+        // Normal third-party apps MUST NOT be flagged as system apps
+        let brave = make_test_app(
+            "Brave Browser",
+            "com.brave.Browser",
+            Some("/Applications/Brave Browser.app"),
+            AppSource::MacAppBundle,
+        );
+        assert!(!brave.is_system_app());
+        assert!(brave.system_app_reason().is_none());
+
+        let vscode = make_test_app(
+            "Visual Studio Code",
+            "com.microsoft.VSCode",
+            Some("/Applications/Visual Studio Code.app"),
+            AppSource::MacAppBundle,
+        );
+        assert!(!vscode.is_system_app());
+
+        let linux_firefox = make_test_app(
+            "Firefox",
+            "firefox",
+            Some("/usr/share/applications/firefox.desktop"),
+            AppSource::Other,
+        );
+        assert!(!linux_firefox.is_system_app());
+
+        let linux_code_pkg = make_test_app(
+            "visual-studio-code-bin",
+            "visual-studio-code-bin",
+            None,
+            AppSource::Pacman,
+        );
+        assert!(!linux_code_pkg.is_system_app());
+
+        let win_third_party_uwp = make_test_app(
+            "Spotify",
+            "SpotifyAB.SpotifyMusic",
+            Some(r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.2.3.0_x64__zpdnekdrzrea0"),
+            AppSource::WindowsUninstall,
+        );
+        assert!(!win_third_party_uwp.is_system_app());
+    }
+
+    #[test]
+    fn find_app_leftovers_discovers_all_app_junk_and_excludes_install_path_and_unrelated() {
+        let tmp = tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+
+        let app_bundle = tmp.path().join("Applications/GhostNote.app");
+        std::fs::create_dir_all(&app_bundle).unwrap();
+        std::fs::write(app_bundle.join("Info.plist"), b"plist").unwrap();
+
+        let sup_dir = tmp.path().join("Library/Application Support/GhostNote");
+        let cache_dir = tmp.path().join("Library/Caches/com.example.ghostnote");
+        let pref_plist = tmp
+            .path()
+            .join("Library/Preferences/com.example.ghostnote.plist");
+        let container_dir = tmp.path().join("Library/Containers/com.example.ghostnote");
+        let xdg_cfg = tmp.path().join(".config/GhostNote");
+        let appdata_roaming = tmp.path().join("AppData/Roaming/GhostNote");
+        let unrelated = tmp.path().join("Library/Application Support/GhostNotePro");
+
+        for d in [
+            &sup_dir,
+            &cache_dir,
+            &container_dir,
+            &xdg_cfg,
+            &appdata_roaming,
+            &unrelated,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("data.bin"), b"12345").unwrap();
+        }
+        std::fs::create_dir_all(pref_plist.parent().unwrap()).unwrap();
+        std::fs::write(&pref_plist, b"prefs").unwrap();
+
+        let target_app = make_test_app(
+            "GhostNote",
+            "com.example.ghostnote",
+            Some(&app_bundle.to_string_lossy()),
+            AppSource::MacAppBundle,
+        );
+        let sibling_app = make_test_app(
+            "GhostNote Pro",
+            "com.example.ghostnotepro",
+            Some("/Applications/GhostNote Pro.app"),
+            AppSource::MacAppBundle,
+        );
+
+        let leftovers =
+            find_app_leftovers(&paths, &[target_app.clone(), sibling_app], &target_app).unwrap();
+
+        assert!(leftovers.iter().any(|r| r.path == sup_dir));
+        assert!(leftovers.iter().any(|r| r.path == cache_dir));
+        assert!(leftovers.iter().any(|r| r.path == pref_plist));
+        assert!(leftovers.iter().any(|r| r.path == container_dir));
+        assert!(leftovers.iter().any(|r| r.path == xdg_cfg));
+        assert!(leftovers.iter().any(|r| r.path == appdata_roaming));
+        assert!(
+            !leftovers.iter().any(|r| r.path == app_bundle),
+            "main install bundle must not appear as a leftover"
+        );
+        assert!(
+            !leftovers.iter().any(|r| r.path == unrelated),
+            "unrelated sibling app data must not be matched"
         );
     }
 }

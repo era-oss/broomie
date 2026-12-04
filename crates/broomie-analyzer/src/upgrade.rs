@@ -398,7 +398,7 @@ pub fn parse_sparkle_appcast_xml(
 /// metacharacter injection.
 #[must_use]
 pub fn validate_safe_package_name(name: &str) -> bool {
-    if name.is_empty() || name.starts_with('-') || name.contains("..") {
+    if name.is_empty() || name.starts_with('-') || name.starts_with('/') || name.contains("..") {
         return false;
     }
     name.chars().all(|ch| {
@@ -486,14 +486,26 @@ pub fn build_upgrade_command_argv(
         "snap" => vec!["snap".into(), "refresh".into(), name.into()],
         "nix" => vec!["nix-env".into(), "-u".into(), name.into()],
         "cargo" => vec!["cargo".into(), "install-update".into(), name.into()],
-        "rustup" => vec!["rustup".into(), "update".into(), name.into()],
-        "uv" => vec![
-            "uv".into(),
-            "pip".into(),
-            "install".into(),
-            "--upgrade".into(),
-            name.into(),
-        ],
+        "rustup" => {
+            if name.eq_ignore_ascii_case("rustup") || update_command_hint.contains("self update") {
+                vec!["rustup".into(), "self".into(), "update".into()]
+            } else {
+                vec!["rustup".into(), "update".into(), name.into()]
+            }
+        }
+        "uv" => {
+            if update_command_hint.contains("uv tool") {
+                vec!["uv".into(), "tool".into(), "upgrade".into(), name.into()]
+            } else {
+                vec![
+                    "uv".into(),
+                    "pip".into(),
+                    "install".into(),
+                    "--upgrade".into(),
+                    name.into(),
+                ]
+            }
+        }
         "pip" => vec![
             "pip".into(),
             "install".into(),
@@ -507,8 +519,40 @@ pub fn build_upgrade_command_argv(
             "-g".into(),
             format!("{name}@latest"),
         ],
-        "pnpm" => vec!["pnpm".into(), "update".into(), "-g".into(), name.into()],
-        "bun" => vec!["bun".into(), "update".into(), name.into()],
+        "pnpm" => vec![
+            "pnpm".into(),
+            "update".into(),
+            "-g".into(),
+            "--latest".into(),
+            name.into(),
+        ],
+        "yarn" => vec![
+            "yarn".into(),
+            "global".into(),
+            "upgrade".into(),
+            name.into(),
+        ],
+        "bun" => {
+            if name.eq_ignore_ascii_case("bun") && update_command_hint.contains("bun upgrade") {
+                vec!["bun".into(), "upgrade".into()]
+            } else {
+                vec![
+                    "bun".into(),
+                    "update".into(),
+                    "-g".into(),
+                    "--latest".into(),
+                    name.into(),
+                ]
+            }
+        }
+        "go" => vec!["go".into(), "install".into(), format!("{name}@latest")],
+        "deno" => {
+            if name.eq_ignore_ascii_case("deno") {
+                vec!["deno".into(), "upgrade".into()]
+            } else {
+                return None;
+            }
+        }
         "mise" => vec!["mise".into(), "upgrade".into(), name.into()],
         "gem" => vec!["gem".into(), "update".into(), name.into()],
         "composer" => vec![

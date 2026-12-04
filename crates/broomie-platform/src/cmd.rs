@@ -2,6 +2,7 @@
 
 use std::ffi::OsStr;
 use std::io::Read;
+use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -78,6 +79,19 @@ pub fn run_command_bounded_os(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<BoundedCommandOutput, BoundedCommandError> {
+    run_command_bounded_os_in_dir(program, args, envs, None, timeout, max_bytes)
+}
+
+/// Variant of [`run_command_bounded_os`] that executes the child process inside `cwd` when
+/// provided.
+pub fn run_command_bounded_os_in_dir(
+    program: &str,
+    args: &[&OsStr],
+    envs: &[(&str, &str)],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<BoundedCommandOutput, BoundedCommandError> {
     if timeout.is_zero() {
         return Err(BoundedCommandError::TimedOut);
     }
@@ -87,6 +101,9 @@ pub fn run_command_bounded_os(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
     for &(k, v) in envs {
         cmd.env(k, v);
     }
@@ -158,6 +175,19 @@ pub fn run_command_bounded(
 ) -> Result<BoundedCommandOutput, BoundedCommandError> {
     let os_args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
     run_command_bounded_os(program, &os_args, envs, timeout, max_bytes)
+}
+
+/// Convenience wrapper around [`run_command_bounded_os_in_dir`] for UTF-8 string arguments.
+pub fn run_command_bounded_in_dir(
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<BoundedCommandOutput, BoundedCommandError> {
+    let os_args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    run_command_bounded_os_in_dir(program, &os_args, envs, cwd, timeout, max_bytes)
 }
 
 #[cfg(test)]

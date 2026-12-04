@@ -1841,3 +1841,222 @@ async fn vanished_targets_skip_cleanly_without_failing_while_rejecting_missing_e
         );
     }
 }
+
+#[test]
+fn dev_cache_ephemeral_git_checkouts_allowed_while_user_repos_and_env_remain_protected() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let db = StorageDb::open_in_memory().expect("db");
+    let inspector = MockProcessBackend::default();
+
+    // 1. SwiftPM `.build/checkouts/<dep>/.git` succeeds in Trash & Permanent modes.
+    for (label, mode) in [
+        ("spm-trash", DeletionMode::Trash),
+        ("spm-perm", DeletionMode::Permanent),
+    ] {
+        let project_root = home
+            .join("Projects")
+            .join(format!("bino-api-client-{label}"));
+        let build_dir = project_root.join(".build");
+        let alamofire_git = build_dir.join("checkouts/Alamofire/.git/objects/ab");
+        std::fs::create_dir_all(&alamofire_git).expect("mkdir spm git");
+        std::fs::write(alamofire_git.join("cdef"), b"git-pack").expect("write pack");
+
+        let item = make_file_item(label, build_dir.clone(), Some(project_root), 1024);
+        let sum = guard
+            .execute_clean(
+                &[item],
+                mode,
+                false,
+                &inspector,
+                Some(&db),
+                &CancellationToken::new(),
+            )
+            .unwrap_or_else(|e| panic!("SwiftPM .build clean in {mode:?} must not fail: {e:?}"));
+
+        if mode == DeletionMode::Permanent {
+            assert_eq!(sum.succeeded_count, 1);
+            assert!(!build_dir.exists());
+        } else if sum.succeeded_count == 1 {
+            assert!(!build_dir.exists());
+            #[cfg(target_os = "linux")]
+            if let Ok(items) = trash::os_limited::list() {
+                let matching: Vec<_> = items
+                    .into_iter()
+                    .filter(|t| t.name.to_string_lossy() == ".build")
+                    .collect();
+                if !matching.is_empty()
+                    && let Err(err) = trash::os_limited::purge_all(matching)
+                {
+                    eprintln!("cleanup trash warning: {err}");
+                }
+            }
+        } else {
+            assert_eq!(sum.outcomes[0].outcome, "Failed");
+        }
+    }
+
+    // 2. Xcode DerivedData SourcePackages/checkouts, Cargo .cargo/git/checkouts, Pods, and
+    //    node_modules nested `.git` checkouts succeed when cleaning those cache directories.
+    let derived_proj = home.join("Library/Developer/Xcode/DerivedData/Bino-abc123");
+    let derived_git = derived_proj.join("SourcePackages/checkouts/Kingfisher/.git/refs");
+    std::fs::create_dir_all(&derived_git).expect("mkdir DerivedData git");
+    std::fs::write(derived_git.join("HEAD"), b"ref: refs/heads/main").expect("write HEAD");
+
+    let cargo_git_cache = home.join(".cargo/git");
+    let cargo_checkout_git = cargo_git_cache.join("checkouts/my-crate-1234/abcdef/.git/objects");
+    std::fs::create_dir_all(&cargo_checkout_git).expect("mkdir cargo git");
+    std::fs::write(cargo_checkout_git.join("pack"), b"cargo").expect("write cargo");
+
+    let pods_dir = home.join("Projects/ios-app/Pods");
+    let pods_git = pods_dir.join("AFNetworking/.git");
+    std::fs::create_dir_all(&pods_git).expect("mkdir Pods git");
+    std::fs::write(pods_git.join("config"), b"[core]").expect("write pods config");
+
+    let node_modules_dir = home.join("Projects/web-app/node_modules");
+    let nm_git = node_modules_dir.join("some-pkg/.git");
+    std::fs::create_dir_all(&nm_git).expect("mkdir node_modules git");
+    std::fs::write(nm_git.join("HEAD"), b"HEAD").expect("write nm HEAD");
+
+    for (id, target, allowed_root) in [
+        (
+            "xcode-derived",
+            derived_proj.clone(),
+            derived_proj.parent().map(Path::to_path_buf),
+        ),
+        (
+            "cargo-git",
+            cargo_git_cache.clone(),
+            cargo_git_cache.parent().map(Path::to_path_buf),
+        ),
+        (
+            "pods",
+            pods_dir.clone(),
+            pods_dir.parent().map(Path::to_path_buf),
+        ),
+        (
+            "node-modules",
+            node_modules_dir.clone(),
+            node_modules_dir.parent().map(Path::to_path_buf),
+        ),
+    ] {
+        let item = make_file_item(id, target.clone(), allowed_root, 512);
+        let sum = guard
+            .execute_clean(
+                &[item],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                Some(&db),
+                &CancellationToken::new(),
+            )
+            .unwrap_or_else(|e| panic!("cache {id} clean must succeed: {e:?}"));
+        assert_eq!(sum.succeeded_count, 1);
+        assert!(!target.exists());
+    }
+
+    // 3. Real user repository `.git` (both direct target and nested inside a user project root)
+    //    MUST STILL be strictly rejected with SafetyError::ProtectedPath.
+    let user_repo = home.join("Projects/real-user-repo");
+    let user_repo_git = user_repo.join(".git");
+    std::fs::create_dir_all(user_repo_git.join("objects")).expect("mkdir user repo git");
+    std::fs::write(user_repo_git.join("HEAD"), b"ref: refs/heads/main").expect("write user HEAD");
+
+    for (id, target) in [
+        ("user-repo-root", user_repo.clone()),
+        ("user-repo-git-direct", user_repo_git.clone()),
+    ] {
+        for mode in [DeletionMode::Trash, DeletionMode::Permanent] {
+            let item = make_file_item(id, target.clone(), Some(home.join("Projects")), 256);
+            let err = guard
+                .execute_clean(
+                    &[item],
+                    mode,
+                    false,
+                    &inspector,
+                    Some(&db),
+                    &CancellationToken::new(),
+                )
+                .expect_err("real user repo .git must remain strictly protected");
+            assert!(
+                matches!(
+                    err,
+                    BroomieError::SafetyViolation(SafetyError::ProtectedPath { .. })
+                ),
+                "expected ProtectedPath for {id} in {mode:?}, got {err:?}"
+            );
+            assert!(user_repo_git.join("HEAD").exists());
+        }
+    }
+
+    // 4. `.env` or `.ssh` inside `.build/checkouts/Alamofire/` MUST STILL be rejected.
+    for (id, rel) in [
+        ("spm-env", "checkouts/Alamofire/.env"),
+        ("spm-env-local", "checkouts/Alamofire/.env.local"),
+        ("spm-ssh", "checkouts/Alamofire/.ssh/id_rsa"),
+    ] {
+        let tainted_proj = home.join("Projects").join(format!("tainted-{id}"));
+        let tainted_build = tainted_proj.join(".build");
+        let secret_file = tainted_build.join(rel);
+        std::fs::create_dir_all(secret_file.parent().expect("parent")).expect("mkdir parent");
+        std::fs::write(&secret_file, b"SECRET=keep").expect("write secret");
+
+        for mode in [DeletionMode::Trash, DeletionMode::Permanent] {
+            let item = make_file_item(id, tainted_build.clone(), Some(tainted_proj.clone()), 128);
+            let err = guard
+                .execute_clean(
+                    &[item],
+                    mode,
+                    false,
+                    &inspector,
+                    Some(&db),
+                    &CancellationToken::new(),
+                )
+                .expect_err(".env / .ssh inside .build/checkouts must remain protected");
+            assert!(
+                matches!(
+                    err,
+                    BroomieError::SafetyViolation(SafetyError::ProtectedPath { .. })
+                ),
+                "expected ProtectedPath for {id} in {mode:?}, got {err:?}"
+            );
+            assert!(secret_file.exists());
+        }
+    }
+
+    // 5. Symlink inside `.build/checkouts/Alamofire/` pointing to user repo `.git` MUST fail.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let sym_proj = home.join("Projects/sym-spm");
+        let sym_build = sym_proj.join(".build");
+        let checkout_dir = sym_build.join("checkouts/Alamofire");
+        std::fs::create_dir_all(&checkout_dir).expect("mkdir checkout");
+        symlink(&user_repo_git, checkout_dir.join(".git")).expect("symlink .git");
+
+        for mode in [DeletionMode::Trash, DeletionMode::Permanent] {
+            let item = make_file_item("sym-spm-git", sym_build.clone(), Some(sym_proj.clone()), 64);
+            let err = guard
+                .execute_clean(
+                    &[item],
+                    mode,
+                    false,
+                    &inspector,
+                    Some(&db),
+                    &CancellationToken::new(),
+                )
+                .expect_err("symlink to real repo .git inside .build/checkouts must fail");
+            assert!(
+                matches!(
+                    err,
+                    BroomieError::SafetyViolation(SafetyError::ProtectedPath { .. })
+                ),
+                "expected ProtectedPath for symlinked .git in {mode:?}, got {err:?}"
+            );
+            assert!(user_repo_git.join("HEAD").exists());
+        }
+    }
+}

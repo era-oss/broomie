@@ -436,6 +436,146 @@ fn v050_universal_upgrade_executor_enforces_decisions_safety_dry_run_snapshot_an
     assert_eq!(audits[0].path, "brew:ripgrep");
     assert_eq!(audits[0].deletion_mode, "Upgrade");
     assert_eq!(audits[0].outcome, "Upgraded");
+
+    // 3. Universal dev managers (bun, npm, pnpm, yarn, go, rustup, uv, deno) execute safely via direct argv
+    let dev_plan = UpgradePlan {
+        generated_at: now,
+        policy: UpgradePolicy::default(),
+        checked_managers: vec![
+            "bun".into(),
+            "npm".into(),
+            "pnpm".into(),
+            "yarn".into(),
+            "go".into(),
+            "rustup".into(),
+            "uv".into(),
+        ],
+        items: vec![
+            UpgradePlanItem {
+                candidate: UniversalUpgradeCandidate {
+                    manager: "bun".into(),
+                    name: "@j178/prek".into(),
+                    current_version: "0.5.9".into(),
+                    latest_version: "0.6.0".into(),
+                    update_command: "bun update -g --latest @j178/prek".into(),
+                    argv: vec![
+                        "bun".into(),
+                        "update".into(),
+                        "-g".into(),
+                        "--latest".into(),
+                        "@j178/prek".into(),
+                    ],
+                    released_at: None,
+                    release_notes_url: None,
+                    requires_elevation: false,
+                },
+                decision: UpgradeDecision::Ready,
+            },
+            UpgradePlanItem {
+                candidate: UniversalUpgradeCandidate {
+                    manager: "go".into(),
+                    name: "golang.org/x/tools/gopls".into(),
+                    current_version: "v0.16.1".into(),
+                    latest_version: "v0.17.0".into(),
+                    update_command: "go install golang.org/x/tools/gopls@latest".into(),
+                    argv: vec![
+                        "go".into(),
+                        "install".into(),
+                        "golang.org/x/tools/gopls@latest".into(),
+                    ],
+                    released_at: None,
+                    release_notes_url: None,
+                    requires_elevation: false,
+                },
+                decision: UpgradeDecision::Ready,
+            },
+            UpgradePlanItem {
+                candidate: UniversalUpgradeCandidate {
+                    manager: "yarn".into(),
+                    name: "typescript".into(),
+                    current_version: "5.4.5".into(),
+                    latest_version: "5.5.2".into(),
+                    update_command: "yarn global upgrade typescript".into(),
+                    argv: vec![
+                        "yarn".into(),
+                        "global".into(),
+                        "upgrade".into(),
+                        "typescript".into(),
+                    ],
+                    released_at: None,
+                    release_notes_url: None,
+                    requires_elevation: false,
+                },
+                decision: UpgradeDecision::Ready,
+            },
+            UpgradePlanItem {
+                candidate: UniversalUpgradeCandidate {
+                    manager: "rustup".into(),
+                    name: "stable-aarch64-apple-darwin".into(),
+                    current_version: "1.82.0".into(),
+                    latest_version: "1.83.0".into(),
+                    update_command: "rustup update stable-aarch64-apple-darwin".into(),
+                    argv: vec![
+                        "rustup".into(),
+                        "update".into(),
+                        "stable-aarch64-apple-darwin".into(),
+                    ],
+                    released_at: None,
+                    release_notes_url: None,
+                    requires_elevation: false,
+                },
+                decision: UpgradeDecision::Ready,
+            },
+            // Reject leading-slash local path injection
+            UpgradePlanItem {
+                candidate: UniversalUpgradeCandidate {
+                    manager: "go".into(),
+                    name: "/tmp/evil".into(),
+                    current_version: "0.1.0".into(),
+                    latest_version: "0.2.0".into(),
+                    update_command: "go install /tmp/evil@latest".into(),
+                    argv: vec!["go".into(), "install".into(), "/tmp/evil@latest".into()],
+                    released_at: None,
+                    release_notes_url: None,
+                    requires_elevation: false,
+                },
+                decision: UpgradeDecision::Ready,
+            },
+        ],
+        ready_count: 5,
+        skipped_pinned_count: 0,
+        skipped_cooldown_count: 0,
+        manual_only_count: 0,
+    };
+    let dev_calls: RefCell<Vec<(String, Vec<String>)>> = RefCell::new(Vec::new());
+    let dev_res = execute_universal_upgrade_plan_with_runner(
+        &dev_plan,
+        false,
+        None,
+        &cancel,
+        |prog, args| {
+            dev_calls.borrow_mut().push((
+                prog.to_string(),
+                args.iter().map(|s| (*s).to_string()).collect(),
+            ));
+            Ok("ok".to_string())
+        },
+    );
+    assert_eq!(dev_res.attempted, 4);
+    assert_eq!(dev_res.succeeded, 4);
+    assert_eq!(dev_res.skipped, 1);
+    assert!(
+        dev_calls
+            .borrow()
+            .iter()
+            .any(|(p, a)| p == "go" && a == &["install", "golang.org/x/tools/gopls@latest"])
+    );
+    assert!(
+        dev_calls
+            .borrow()
+            .iter()
+            .any(|(p, a)| p == "bun" && a == &["update", "-g", "--latest", "@j178/prek"])
+    );
 }
 
 #[tokio::test]

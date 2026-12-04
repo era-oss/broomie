@@ -6,11 +6,11 @@ use broomie_analyzer::{
     OrphanedAppEntry, OutdatedReport, StartupEntry, UpgradePlan, UpgradePolicy, audit_persistence,
     audit_privacy_permissions, audit_secret_hygiene, build_windows_reg_backup_command,
     collect_outdated_packages, diff_machine_bundles, export_machine_bundle,
-    find_app_factory_reset_remnants, find_app_remnants, find_forced_uninstall_remnants,
-    find_orphaned_app_data, infer_windows_silent_uninstall_plan, is_personal_user_data_remnant,
-    list_browser_extensions, list_installed_apps, list_startup_entries,
-    official_uninstaller_warning, plan_universal_upgrades, scan_config_references,
-    set_startup_enabled,
+    find_app_factory_reset_remnants, find_app_leftovers, find_app_remnants,
+    find_forced_uninstall_remnants, find_orphaned_app_data, infer_windows_silent_uninstall_plan,
+    is_personal_user_data_remnant, list_browser_extensions, list_installed_apps,
+    list_startup_entries, official_uninstaller_warning, plan_universal_upgrades,
+    scan_config_references, set_startup_enabled,
 };
 use broomie_cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_platform::{
@@ -45,8 +45,11 @@ use crate::touchid::{
     TouchIdStatus, build_touchid_elevation_plan, inspect_touchid_status, render_sudo_local_with_tid,
 };
 use crate::update::{
-    UpdateApplyResult, UpdatePackage, apply_github_release_update_for_package,
-    check_github_release_cached, check_github_release_for_package,
+    UpdateApplyResult, UpdatePackage, check_github_release_cached,
+    check_github_release_for_package, host_dist_target_triple,
+};
+use crate::update_install::{
+    SelfUpdateRequest, UpdateProgress, UpdateStage, detect_update_install_target, run_self_update,
 };
 use crate::upgrade::execute_universal_upgrade_plan;
 
@@ -194,12 +197,55 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    pub(super) async fn cmd_scan_app_leftovers(
+        &self,
+        app_identifier: String,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        let app_id_bg = app_identifier.clone();
+        let remnants =
+            tokio::task::spawn_blocking(move || -> Result<Vec<AppRemnant>, BroomieError> {
+                let apps = list_installed_apps(&profile, &paths)?;
+                let matched_app = apps.iter().find(|a| {
+                    a.identifier.eq_ignore_ascii_case(&app_id_bg)
+                        || a.name.eq_ignore_ascii_case(&app_id_bg)
+                });
+                if let Some(app) = matched_app {
+                    Ok(find_app_leftovers(&paths, &apps, app)?)
+                } else {
+                    Ok(find_app_remnants(&paths, &apps, Some(app_id_bg.as_str()))?)
+                }
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("scan app leftovers join error: {e}")))??;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(
+            &events,
+            CoreEvent::AppLeftoversReady {
+                app_identifier,
+                remnants,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn cmd_uninstall_app(
         &self,
         app_identifier: String,
         remnants_only: bool,
         mode: DeletionMode,
         keep_data: bool,
+        selected_remnant_paths: Option<Vec<PathBuf>>,
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
@@ -294,15 +340,29 @@ impl RealCoreBackend {
                     return Ok((summary, refs, official_warning));
                 }
 
-                let remnants = find_app_remnants(&paths, &apps, Some(app_id_for_task.as_str()))?;
-                let filtered_remnants: Vec<AppRemnant> = if keep_data {
-                    remnants
-                        .into_iter()
-                        .filter(|r| !is_personal_user_data_remnant(&r.path, r.kind))
-                        .collect()
+                let remnants = if let Some(app) = matched_app
+                    && selected_remnant_paths.is_some()
+                {
+                    find_app_leftovers(&paths, &apps, app)?
                 } else {
-                    remnants
+                    find_app_remnants(&paths, &apps, Some(app_id_for_task.as_str()))?
                 };
+                let filtered_remnants: Vec<AppRemnant> =
+                    if let Some(ref selected_paths) = selected_remnant_paths {
+                        let selected_set: std::collections::HashSet<&Path> =
+                            selected_paths.iter().map(PathBuf::as_path).collect();
+                        remnants
+                            .into_iter()
+                            .filter(|r| selected_set.contains(r.path.as_path()))
+                            .collect()
+                    } else if keep_data {
+                        remnants
+                            .into_iter()
+                            .filter(|r| !is_personal_user_data_remnant(&r.path, r.kind))
+                            .collect()
+                    } else {
+                        remnants
+                    };
 
                 let mut items: Vec<CleanItem> = filtered_remnants
                     .iter()
@@ -547,21 +607,53 @@ impl RealCoreBackend {
         repo: String,
         target_package: UpdatePackage,
         events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
         if self.read_only {
             return Err(BroomieError::Other("backend is read-only".to_string()));
         }
         let profile = self.profile.clone();
+        let staging_root = self.paths.cache_dir.join("updates");
+        let events_bg = events.clone();
         let result =
             tokio::task::spawn_blocking(move || -> Result<UpdateApplyResult, BroomieError> {
+                let mut emit = |p: UpdateProgress| {
+                    if let Err(err) = events_bg.blocking_send(CoreEvent::UpdateProgress(p)) {
+                        tracing::debug!(%err, "dropping self-update progress event");
+                    }
+                };
+                emit(UpdateProgress::stage(
+                    UpdateStage::Checking,
+                    format!("Checking {repo} releases"),
+                ));
                 let check = check_github_release_for_package(
                     &repo,
                     env!("CARGO_PKG_VERSION"),
                     &profile,
                     target_package,
                 )?;
+                if cancel.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
                 let target_exe = resolve_target_binary_for_package(target_package)?;
-                apply_github_release_update_for_package(&check, &target_exe, target_package)
+                let install_target = detect_update_install_target(&target_exe, &profile);
+                let triple = host_dist_target_triple(&profile).ok_or_else(|| {
+                    BroomieError::Other(format!(
+                        "unsupported CPU architecture `{}` for self-update",
+                        profile.arch
+                    ))
+                })?;
+                run_self_update(
+                    &SelfUpdateRequest {
+                        info: &check,
+                        target: &install_target,
+                        package: target_package,
+                        target_triple: triple,
+                        staging_root: &staging_root,
+                    },
+                    &mut emit,
+                    &cancel,
+                )
             })
             .await
             .map_err(|e| BroomieError::Other(format!("update apply join error: {e}")))??;

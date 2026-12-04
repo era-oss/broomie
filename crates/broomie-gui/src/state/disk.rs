@@ -182,31 +182,74 @@ impl GuiState {
 
     /// Returns the currently drilled-in [`DiskTreeNode`] based on [`Self::disk_breadcrumb`].
     pub fn active_disk_node(&self) -> Option<&DiskTreeNode> {
-        let mut node = self.disk_tree.as_ref()?;
-        for segment in &self.disk_breadcrumb {
-            if let Some(child) = node.children.iter().find(|c| &c.name == segment) {
-                node = child;
-            } else {
-                break;
-            }
-        }
-        Some(node)
+        resolve_active_disk_node(self.disk_tree.as_ref(), &self.disk_breadcrumb)
     }
 
     /// Rebuilds [`Self::disk_breadcrumb`] to point at `target_path` inside [`Self::disk_tree`].
+    ///
+    /// Non-directory leaf nodes are ignored so Space Lens never drills into a file and loses its
+    /// directory card view.
     pub fn drill_into_disk_path(&mut self, target_path: &Path) {
         let Some(root) = &self.disk_tree else {
             return;
         };
         let mut trail = Vec::new();
-        if find_node_trail(root, target_path, &mut trail) {
+        if find_dir_node_trail(root, target_path, &mut trail) {
             self.disk_breadcrumb = trail;
+            self.treemap_hovered_path = None;
+            self.treemap_cache.invalidate();
+            #[cfg(feature = "rune-ui")]
+            self.sync_active_disk_tree_widget();
         }
     }
 
     /// Pops [`Self::disk_breadcrumb`] back to `depth` (`0` = root).
     pub fn navigate_disk_breadcrumb(&mut self, depth: usize) {
         self.disk_breadcrumb.truncate(depth);
+        self.treemap_hovered_path = None;
+        self.treemap_cache.invalidate();
+        #[cfg(feature = "rune-ui")]
+        self.sync_active_disk_tree_widget();
+    }
+
+    /// Returns `Some(path)` when the currently active Space Lens directory was pruned by the
+    /// initial `max_depth` scan (has rolled-up files/subdirs/bytes but empty `children`) and has
+    /// not yet been lazily scanned.
+    pub fn active_disk_node_needs_drill_scan(&self) -> Option<PathBuf> {
+        let active = self.active_disk_node()?;
+        if active.is_dir
+            && active.children.is_empty()
+            && (active.file_count > 0
+                || active.dir_count > 0
+                || active.size_bytes > 0
+                || active.apparent_bytes > 0)
+            && !self.disk_drill_scanned_paths.contains(&active.path)
+        {
+            Some(active.path.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Splices a lazily scanned subdirectory [`DiskTreeNode`] into [`Self::disk_tree`] while
+    /// preserving [`Self::disk_root`] and [`Self::disk_breadcrumb`].
+    pub fn merge_disk_subtree(&mut self, subtree: &DiskTreeNode) -> bool {
+        let Some(root) = self.disk_tree.as_mut() else {
+            return false;
+        };
+        merge_subtree_recursive(root, subtree)
+    }
+
+    /// Re-synchronizes [`GuiWidgets::disk_tree_model`] to match [`Self::active_disk_node`].
+    #[cfg(feature = "rune-ui")]
+    pub(crate) fn sync_active_disk_tree_widget(&mut self) {
+        if let Some(active) =
+            resolve_active_disk_node(self.disk_tree.as_ref(), &self.disk_breadcrumb)
+        {
+            self.widgets.sync_disk_tree(active);
+        } else {
+            self.widgets.disk_tree_model.clear();
+        }
     }
 
     /// Computes squarified treemap layout rectangles for the active drilled [`DiskTreeNode`],
@@ -715,18 +758,103 @@ impl GuiState {
     }
 }
 
-fn find_node_trail(node: &DiskTreeNode, target: &Path, trail: &mut Vec<String>) -> bool {
+fn resolve_active_disk_node<'a>(
+    tree: Option<&'a DiskTreeNode>,
+    breadcrumb: &[String],
+) -> Option<&'a DiskTreeNode> {
+    let mut node = tree?;
+    for segment in breadcrumb {
+        if let Some(child) = node.children.iter().find(|c| &c.name == segment) {
+            node = child;
+        } else {
+            break;
+        }
+    }
+    Some(node)
+}
+
+fn find_dir_node_trail(node: &DiskTreeNode, target: &Path, trail: &mut Vec<String>) -> bool {
+    if !node.is_dir {
+        return false;
+    }
     if node.path == target {
         return true;
     }
     for child in &node.children {
+        if !child.is_dir {
+            continue;
+        }
         trail.push(child.name.clone());
-        if find_node_trail(child, target, trail) {
+        if find_dir_node_trail(child, target, trail) {
             return true;
         }
         trail.pop();
     }
     false
+}
+
+fn merge_subtree_recursive(node: &mut DiskTreeNode, subtree: &DiskTreeNode) -> bool {
+    if node.path == subtree.path {
+        node.size_bytes = subtree.size_bytes;
+        node.apparent_bytes = subtree.apparent_bytes;
+        node.file_count = subtree.file_count;
+        node.dir_count = subtree.dir_count;
+        node.modified_at = subtree.modified_at;
+        node.children = subtree.children.clone();
+        return true;
+    }
+    let mut merged = false;
+    // Prefer children whose path is a prefix of `subtree.path`, then fall back to any dir child
+    // in case a symlinked/non-canonical prefix was used in synthetic trees.
+    for child in &mut node.children {
+        if child.is_dir
+            && (child.path == subtree.path || subtree.path.starts_with(&child.path))
+            && merge_subtree_recursive(child, subtree)
+        {
+            merged = true;
+            break;
+        }
+    }
+    if !merged {
+        for child in &mut node.children {
+            if child.is_dir && merge_subtree_recursive(child, subtree) {
+                merged = true;
+                break;
+            }
+        }
+    }
+    if merged {
+        recompute_dir_totals_from_children(node);
+    }
+    merged
+}
+
+fn recompute_dir_totals_from_children(node: &mut DiskTreeNode) {
+    if !node.is_dir || node.children.is_empty() {
+        return;
+    }
+    let mut sz = 0u64;
+    let mut app = 0u64;
+    let mut fc = 0u64;
+    let mut dc = 0u64;
+    for child in &node.children {
+        sz = sz.saturating_add(child.size_bytes);
+        app = app.saturating_add(child.apparent_bytes);
+        fc = fc.saturating_add(child.file_count);
+        dc = dc
+            .saturating_add(child.dir_count)
+            .saturating_add(u64::from(child.is_dir));
+    }
+    node.size_bytes = sz;
+    node.apparent_bytes = app;
+    node.file_count = fc;
+    node.dir_count = dc;
+    node.children.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| b.apparent_bytes.cmp(&a.apparent_bytes))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 }
 
 #[cfg(test)]
@@ -1025,5 +1153,113 @@ mod hidden_insight_tests {
 
         state.dismiss_hidden_insight_result();
         assert!(state.last_hidden_insight_result.is_none());
+    }
+
+    #[test]
+    fn space_lens_lazy_drill_down_merges_deep_levels_and_preserves_breadcrumbs() {
+        use broomie_core::analyzer::scan_disk_tree;
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let deep = root
+            .join("lvl1")
+            .join("lvl2")
+            .join("lvl3")
+            .join("lvl4")
+            .join("lvl5")
+            .join("lvl6");
+        std::fs::create_dir_all(&deep).expect("create 6-level tree");
+        let payload = deep.join("deep_payload.bin");
+        std::fs::write(&payload, vec![b'x'; 8192]).expect("write deep payload");
+        let top_file = root.join("top_file.bin");
+        std::fs::write(&top_file, vec![b'y'; 512]).expect("write top file");
+
+        let cancel = CancellationToken::new();
+        let initial_tree =
+            scan_disk_tree(root, Some(3), &cancel).expect("initial max_depth=3 scan");
+
+        let mut state = test_state(Language::En);
+        state.apply_event(CoreEvent::DiskTreeReady(initial_tree));
+        assert_eq!(state.disk_root, root);
+        assert!(state.disk_breadcrumb.is_empty());
+
+        // Clicking a regular file must NOT drill into it and lose directory cards.
+        state.drill_into_disk_path(&top_file);
+        assert!(state.disk_breadcrumb.is_empty());
+
+        // Drill down 3 levels to lvl3 (pruned at max_depth=3).
+        let lvl3_path = root.join("lvl1").join("lvl2").join("lvl3");
+        state.drill_into_disk_path(&lvl3_path);
+        assert_eq!(
+            state.disk_breadcrumb,
+            vec!["lvl1".to_string(), "lvl2".to_string(), "lvl3".to_string()]
+        );
+        let active_lvl3 = state.active_disk_node().expect("active lvl3");
+        assert!(active_lvl3.is_dir);
+        assert!(active_lvl3.children.is_empty());
+        assert_eq!(
+            state.active_disk_node_needs_drill_scan(),
+            Some(lvl3_path.clone())
+        );
+
+        // Simulate in-flight lazy scan completing with DiskTreeReady for lvl3.
+        state.disk_drill_scanning_path = Some(lvl3_path.clone());
+        let subtree = scan_disk_tree(&lvl3_path, Some(3), &cancel).expect("lazy lvl3 scan");
+        state.apply_event(CoreEvent::DiskTreeReady(subtree));
+
+        // Breadcrumbs & root are preserved while lvl4/lvl5/lvl6 are now navigable!
+        assert_eq!(state.disk_root, root);
+        assert_eq!(
+            state.disk_breadcrumb,
+            vec!["lvl1".to_string(), "lvl2".to_string(), "lvl3".to_string()]
+        );
+        assert!(state.disk_drill_scanning_path.is_none());
+        assert!(state.active_disk_node_needs_drill_scan().is_none());
+        assert!(
+            !state
+                .active_disk_node()
+                .expect("merged lvl3")
+                .children
+                .is_empty()
+        );
+
+        // Drill down further to level 4, 5, and 6 (depth 6 is at depth 3 of the second scan,
+        // triggering a second chained lazy scan)!
+        let lvl6_path = deep.clone();
+        state.drill_into_disk_path(&lvl6_path);
+        assert_eq!(
+            state.disk_breadcrumb,
+            vec![
+                "lvl1".to_string(),
+                "lvl2".to_string(),
+                "lvl3".to_string(),
+                "lvl4".to_string(),
+                "lvl5".to_string(),
+                "lvl6".to_string(),
+            ]
+        );
+        assert_eq!(
+            state.active_disk_node_needs_drill_scan(),
+            Some(lvl6_path.clone())
+        );
+
+        state.disk_drill_scanning_path = Some(lvl6_path.clone());
+        let subtree6 = scan_disk_tree(&lvl6_path, Some(3), &cancel).expect("lazy lvl6 scan");
+        state.apply_event(CoreEvent::DiskTreeReady(subtree6));
+
+        let active_lvl6 = state.active_disk_node().expect("active lvl6");
+        assert_eq!(active_lvl6.path, lvl6_path);
+        assert_eq!(active_lvl6.children.len(), 1);
+        assert_eq!(active_lvl6.children[0].name, "deep_payload.bin");
+
+        // Navigate back via breadcrumbs.
+        state.navigate_disk_breadcrumb(2);
+        assert_eq!(
+            state.disk_breadcrumb,
+            vec!["lvl1".to_string(), "lvl2".to_string()]
+        );
+        state.navigate_disk_breadcrumb(0);
+        assert!(state.disk_breadcrumb.is_empty());
     }
 }

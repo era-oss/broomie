@@ -1,19 +1,26 @@
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use broomie_platform::{PackageManager, PlatformProfile, run_command_bounded};
+use broomie_platform::{
+    PackageManager, PlatformProfile, run_command_bounded_in_dir, run_command_bounded_os,
+};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 const OUTDATED_CMD_TIMEOUT: Duration = Duration::from_secs(4);
+const QUICK_CMD_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_OUTDATED_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GO_BINARIES: usize = 24;
+const MAX_GO_LOOKUP_MODULES: usize = 16;
 
-/// Canonical identifiers for all 20+ supported package managers in [`collect_outdated_packages`]
+/// Canonical identifiers for all 25+ supported package managers in [`collect_outdated_packages`]
 /// and universal upgrade planning.
 pub const SUPPORTED_UPGRADE_MANAGERS: &[&str] = &[
     "brew", "mas", "sparkle", "winget", "scoop", "choco", "pacman", "apt", "dnf", "flatpak",
-    "snap", "nix", "cargo", "rustup", "uv", "pip", "pipx", "npm", "pnpm", "bun", "mise", "gem",
-    "composer",
+    "snap", "nix", "cargo", "rustup", "uv", "pip", "pipx", "npm", "pnpm", "yarn", "bun", "go",
+    "deno", "mise", "gem", "composer",
 ];
 
 /// An outdated application or tool package detected from a system or runtime package manager.
@@ -904,9 +911,15 @@ pub fn parse_cargo_install_update(raw: &str) -> Vec<OutdatedPackage> {
 /// Parses `rustup check` output into [`OutdatedPackage`] entries.
 pub fn parse_rustup_check(raw: &str) -> Vec<OutdatedPackage> {
     let mut packages = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        let Some((toolchain, rest)) = trimmed.split_once(" - Update available :") else {
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let Some(marker_pos) = lower.find(" - update available") else {
+            continue;
+        };
+        let toolchain = trimmed[..marker_pos].trim();
+        let after_marker = trimmed[marker_pos + " - update available".len()..].trim_start();
+        let Some(rest) = after_marker.strip_prefix(':') else {
             continue;
         };
         let Some((cur_part, lat_part)) = rest.split_once("->") else {
@@ -915,15 +928,20 @@ pub fn parse_rustup_check(raw: &str) -> Vec<OutdatedPackage> {
         let name = toolchain.trim();
         let current_version = cur_part.split_whitespace().next().unwrap_or("").trim();
         let latest_version = lat_part.split_whitespace().next().unwrap_or("").trim();
-        if name.is_empty() || latest_version.is_empty() {
+        if name.is_empty() || latest_version.is_empty() || current_version == latest_version {
             continue;
         }
+        let update_command = if name.eq_ignore_ascii_case("rustup") {
+            "rustup self update".to_string()
+        } else {
+            format!("rustup update {name}")
+        };
         packages.push(OutdatedPackage {
             manager: "rustup".to_string(),
             name: name.to_string(),
             current_version: current_version.to_string(),
             latest_version: latest_version.to_string(),
-            update_command: format!("rustup update {name}"),
+            update_command,
         });
     }
     packages
@@ -979,6 +997,46 @@ fn parse_py_pip_outdated_json(raw: &str, manager: &str, cmd_prefix: &str) -> Vec
 /// Parses `uv pip list --outdated --format=json` output into [`OutdatedPackage`] entries.
 pub fn parse_uv_outdated_json(raw: &str) -> Vec<OutdatedPackage> {
     parse_py_pip_outdated_json(raw, "uv", "uv pip install --upgrade")
+}
+
+/// Parses `uv tool list --outdated` output into [`OutdatedPackage`] entries.
+pub fn parse_uv_tool_outdated(raw: &str) -> Vec<OutdatedPackage> {
+    let mut packages = Vec::new();
+    for line in raw.lines() {
+        if line.starts_with(char::is_whitespace) || line.starts_with('-') {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((left, bracket_part)) = trimmed.split_once("[latest:") else {
+            continue;
+        };
+        let Some(latest_raw) = bracket_part.split(']').next() else {
+            continue;
+        };
+        let latest_version = latest_raw.trim().trim_start_matches(['v', 'V']);
+        let mut parts = left.split_whitespace();
+        let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let current_version = parts
+            .next()
+            .map(|v| v.trim().trim_start_matches(['v', 'V']))
+            .unwrap_or_default();
+        if latest_version.is_empty() || latest_version == current_version {
+            continue;
+        }
+        packages.push(OutdatedPackage {
+            manager: "uv".to_string(),
+            name: name.to_string(),
+            current_version: current_version.to_string(),
+            latest_version: latest_version.to_string(),
+            update_command: format!("uv tool upgrade {name}"),
+        });
+    }
+    packages
 }
 
 /// Parses `pip list --outdated --format=json` output into [`OutdatedPackage`] entries.
@@ -1147,23 +1205,31 @@ pub fn parse_pnpm_outdated_json(raw: &str) -> Vec<OutdatedPackage> {
     parse_js_outdated_map_or_array(raw, "pnpm", |name| format!("pnpm update -g {name}"))
 }
 
-/// Parses `bun outdated` table output into [`OutdatedPackage`] entries.
+/// Parses `bun outdated -g` table output (both Unicode box-drawing `│` and ASCII `|` tables)
+/// into [`OutdatedPackage`] entries.
 pub fn parse_bun_outdated(raw: &str) -> Vec<OutdatedPackage> {
     let mut packages = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.contains('|') {
+    for raw_line in raw.lines() {
+        let segment = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim();
+        let Some(table_start) = segment.find(['│', '|']) else {
             continue;
-        }
-        let cols: Vec<&str> = trimmed
-            .split('|')
+        };
+        let table_slice = &segment[table_start..];
+        let cols: Vec<&str> = table_slice
+            .split(['│', '|'])
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
         if cols.len() < 4 {
             continue;
         }
-        if cols[0].eq_ignore_ascii_case("package") || cols[0].chars().all(|c| c == '-') {
+        let is_border = cols[0].chars().all(|c| {
+            matches!(
+                c,
+                '-' | '─' | '=' | '┼' | '┬' | '┴' | '├' | '┤' | '┌' | '┐' | '└' | '┘'
+            )
+        });
+        if cols[0].eq_ignore_ascii_case("package") || is_border {
             continue;
         }
         let name = cols[0];
@@ -1177,10 +1243,256 @@ pub fn parse_bun_outdated(raw: &str) -> Vec<OutdatedPackage> {
             name: name.to_string(),
             current_version: current_version.to_string(),
             latest_version: latest_version.to_string(),
-            update_command: format!("bun update {name}"),
+            update_command: format!("bun update -g --latest {name}"),
         });
     }
     packages
+}
+
+/// Parses Yarn Classic `yarn outdated --json` NDJSON or text table output into [`OutdatedPackage`]
+/// entries while cleanly ignoring Yarn Berry error messages.
+pub fn parse_yarn_outdated(raw: &str) -> Vec<OutdatedPackage> {
+    let mut packages = Vec::new();
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Usage Error:")
+            || trimmed.contains("'yarn global' commands have been removed")
+        {
+            continue;
+        }
+        if trimmed.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            if val.get("type").and_then(|v| v.as_str()) == Some("table")
+                && let Some(data) = val.get("data")
+                && let Some(body) = data.get("body").and_then(|v| v.as_array())
+            {
+                let head = data.get("head").and_then(|v| v.as_array());
+                let find_col = |needle: &str, default_idx: usize| -> usize {
+                    head.and_then(|cols| {
+                        cols.iter().position(|c| {
+                            c.as_str()
+                                .is_some_and(|s| s.trim().eq_ignore_ascii_case(needle))
+                        })
+                    })
+                    .unwrap_or(default_idx)
+                };
+                let name_idx = find_col("package", 0);
+                let cur_idx = find_col("current", 1);
+                let lat_idx = find_col("latest", 3);
+
+                for row in body {
+                    let Some(cells) = row.as_array() else {
+                        continue;
+                    };
+                    let name = cells
+                        .get(name_idx)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or_default();
+                    let current_version = cells
+                        .get(cur_idx)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or_default();
+                    let latest_version = cells
+                        .get(lat_idx)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or_default();
+                    if name.is_empty()
+                        || latest_version.is_empty()
+                        || current_version == latest_version
+                    {
+                        continue;
+                    }
+                    packages.push(OutdatedPackage {
+                        manager: "yarn".to_string(),
+                        name: name.to_string(),
+                        current_version: current_version.to_string(),
+                        latest_version: latest_version.to_string(),
+                        update_command: format!("yarn global upgrade {name}"),
+                    });
+                }
+            }
+            continue;
+        }
+
+        // Plain-text Yarn Classic table fallback:
+        // `Package  Current  Wanted  Latest  Package Type  URL`
+        let cols: Vec<&str> = if trimmed.contains('|') {
+            trimmed
+                .split('|')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            trimmed.split_whitespace().collect()
+        };
+        if cols.len() < 4 {
+            continue;
+        }
+        if cols[0].eq_ignore_ascii_case("package")
+            || cols[0].eq_ignore_ascii_case("info")
+            || cols[0].eq_ignore_ascii_case("warning")
+            || cols[0].eq_ignore_ascii_case("error")
+            || cols[0].chars().all(|c| c == '-' || c == '=')
+        {
+            continue;
+        }
+        let name = cols[0];
+        let current_version = cols[1];
+        let latest_version = cols[3];
+        if !name.is_empty()
+            && !latest_version.is_empty()
+            && current_version != latest_version
+            && (current_version
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+                || current_version.starts_with('v'))
+        {
+            packages.push(OutdatedPackage {
+                manager: "yarn".to_string(),
+                name: name.to_string(),
+                current_version: current_version.to_string(),
+                latest_version: latest_version.to_string(),
+                update_command: format!("yarn global upgrade {name}"),
+            });
+        }
+    }
+    packages
+}
+
+/// Embedded module metadata extracted from a compiled Go binary via `go version -m`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoBinaryModule {
+    /// Main package import path used for `go install <pkg_path>@latest`.
+    pub pkg_path: String,
+    /// Root Go module path used for `go list -m <mod_path>@latest`.
+    pub mod_path: String,
+    /// Currently embedded module version (e.g. `v1.6.0`).
+    pub current_version: String,
+}
+
+/// Parses `go version -m` text output into deduplicated [`GoBinaryModule`] records, skipping
+/// unversioned `(devel)` builds.
+pub fn parse_go_version_m(raw: &str) -> Vec<GoBinaryModule> {
+    let mut entries = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+    let mut cur_pkg = String::new();
+    let mut cur_mod = String::new();
+    let mut cur_ver = String::new();
+
+    let mut flush_current =
+        |pkg: &mut String, mod_p: &mut String, ver: &mut String, out: &mut Vec<GoBinaryModule>| {
+            if !pkg.is_empty()
+                && !mod_p.is_empty()
+                && !ver.is_empty()
+                && ver != "(devel)"
+                && seen_paths.insert(pkg.clone())
+            {
+                out.push(GoBinaryModule {
+                    pkg_path: std::mem::take(pkg),
+                    mod_path: std::mem::take(mod_p),
+                    current_version: std::mem::take(ver),
+                });
+            } else {
+                pkg.clear();
+                mod_p.clear();
+                ver.clear();
+            }
+        };
+
+    for line in raw.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            flush_current(&mut cur_pkg, &mut cur_mod, &mut cur_ver, &mut entries);
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 2 && cols[0] == "path" {
+            cur_pkg = cols[1].trim().to_string();
+        } else if cols.len() >= 3 && cols[0] == "mod" {
+            cur_mod = cols[1].trim().to_string();
+            cur_ver = cols[2].trim().to_string();
+        }
+    }
+    flush_current(&mut cur_pkg, &mut cur_mod, &mut cur_ver, &mut entries);
+    entries
+}
+
+/// Constructs a Go [`OutdatedPackage`] entry when `latest_version` differs from
+/// `bin.current_version`.
+#[must_use]
+pub fn build_go_outdated_package(
+    bin: &GoBinaryModule,
+    latest_version: &str,
+) -> Option<OutdatedPackage> {
+    let latest = latest_version.trim();
+    if latest.is_empty() || latest == "(devel)" || latest == bin.current_version {
+        return None;
+    }
+    Some(OutdatedPackage {
+        manager: "go".to_string(),
+        name: bin.pkg_path.clone(),
+        current_version: bin.current_version.clone(),
+        latest_version: latest.to_string(),
+        update_command: format!("go install {}@latest", bin.pkg_path),
+    })
+}
+
+/// Parses `deno upgrade --dry-run` output into [`OutdatedPackage`] entries.
+pub fn parse_deno_upgrade_dry_run(raw: &str) -> Vec<OutdatedPackage> {
+    let mut current = String::new();
+    let mut latest = String::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some((_, rest)) = trimmed.split_once("->") {
+            let left_ver = trimmed
+                .split("->")
+                .next()
+                .and_then(|l| l.split_whitespace().last())
+                .map(|v| v.trim().trim_start_matches('v'))
+                .unwrap_or_default();
+            let right_ver = rest
+                .split_whitespace()
+                .next()
+                .map(|v| v.trim().trim_start_matches('v'))
+                .unwrap_or_default();
+            if !right_ver.is_empty() {
+                current = left_ver.to_string();
+                latest = right_ver.to_string();
+                break;
+            }
+        }
+        if lower.contains("local deno version")
+            && let Some(ver) = trimmed
+                .split_whitespace()
+                .find(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        {
+            current = ver.trim_start_matches('v').to_string();
+        }
+        if (lower.contains("found latest version") || lower.contains("newer version is available"))
+            && let Some(ver) = trimmed.split_whitespace().last()
+        {
+            let cleaned = ver.trim().trim_end_matches('.').trim_start_matches('v');
+            if cleaned.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                latest = cleaned.to_string();
+            }
+        }
+    }
+    if latest.is_empty() || latest == current {
+        return Vec::new();
+    }
+    vec![OutdatedPackage {
+        manager: "deno".to_string(),
+        name: "deno".to_string(),
+        current_version: current,
+        latest_version: latest,
+        update_command: "deno upgrade".to_string(),
+    }]
 }
 
 /// Parses `gem outdated` output (`<name> (<current> < <latest>)`) into [`OutdatedPackage`] entries.
@@ -1312,16 +1624,19 @@ struct CommandCapture {
     stderr: String,
 }
 
-fn run_read_only_bounded(
+fn run_read_only_bounded_in_dir(
     program: &str,
     args: &[&str],
+    cwd: Option<&Path>,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Option<CommandCapture> {
     if cancel.is_cancelled() {
         return None;
     }
-    let out = run_command_bounded(program, args, &[], timeout, MAX_OUTDATED_STDOUT_BYTES).ok()?;
+    let out =
+        run_command_bounded_in_dir(program, args, &[], cwd, timeout, MAX_OUTDATED_STDOUT_BYTES)
+            .ok()?;
     if cancel.is_cancelled() {
         return None;
     }
@@ -1449,10 +1764,10 @@ const MANAGER_PROBES: &[ManagerProbeSpec] = &[
     ManagerProbeSpec {
         id: "uv",
         bin: "uv",
-        args: &["pip", "list", "--outdated", "--format=json"],
+        args: &["tool", "list", "--outdated"],
         accept_exit_codes: &[0],
         combine_stderr: false,
-        parser: parse_uv_outdated_json,
+        parser: parse_uv_tool_outdated,
     },
     ManagerProbeSpec {
         id: "pip",
@@ -1489,10 +1804,18 @@ const MANAGER_PROBES: &[ManagerProbeSpec] = &[
     ManagerProbeSpec {
         id: "bun",
         bin: "bun",
-        args: &["outdated"],
+        args: &["outdated", "-g", "--no-progress"],
         accept_exit_codes: &[0, 1],
         combine_stderr: false,
         parser: parse_bun_outdated,
+    },
+    ManagerProbeSpec {
+        id: "deno",
+        bin: "deno",
+        args: &["upgrade", "--dry-run"],
+        accept_exit_codes: &[0],
+        combine_stderr: true,
+        parser: parse_deno_upgrade_dry_run,
     },
     ManagerProbeSpec {
         id: "mise",
@@ -1519,6 +1842,205 @@ const MANAGER_PROBES: &[ManagerProbeSpec] = &[
         parser: parse_composer_outdated_json,
     },
 ];
+
+fn probe_yarn_global_outdated(cancel: &CancellationToken) -> Option<Vec<OutdatedPackage>> {
+    if cancel.is_cancelled() || !binary_exists_in_path("yarn") {
+        return None;
+    }
+    let ver_cap =
+        run_read_only_bounded_in_dir("yarn", &["--version"], None, QUICK_CMD_TIMEOUT, cancel)?;
+    if ver_cap.exit_code != Some(0) {
+        return None;
+    }
+    let major = ver_cap
+        .stdout
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    // Yarn Berry (2+) removed `yarn global`; skip cleanly without failing.
+    if major >= 2 {
+        return Some(Vec::new());
+    }
+
+    let dir_cap =
+        run_read_only_bounded_in_dir("yarn", &["global", "dir"], None, QUICK_CMD_TIMEOUT, cancel)?;
+    if dir_cap.exit_code != Some(0) {
+        return Some(Vec::new());
+    }
+    let global_dir = PathBuf::from(dir_cap.stdout.trim());
+    if !global_dir.is_dir() || !global_dir.join("package.json").is_file() {
+        return Some(Vec::new());
+    }
+
+    let out_cap = run_read_only_bounded_in_dir(
+        "yarn",
+        &["outdated", "--json"],
+        Some(&global_dir),
+        OUTDATED_CMD_TIMEOUT,
+        cancel,
+    )?;
+    if !matches!(out_cap.exit_code, Some(0 | 1)) {
+        return None;
+    }
+    Some(parse_yarn_outdated(&out_cap.stdout))
+}
+
+fn resolve_go_bin_dirs(cancel: &CancellationToken) -> Option<Vec<PathBuf>> {
+    let cap = run_read_only_bounded_in_dir(
+        "go",
+        &["env", "GOBIN", "GOPATH"],
+        None,
+        QUICK_CMD_TIMEOUT,
+        cancel,
+    )?;
+    if cap.exit_code != Some(0) {
+        return None;
+    }
+    let mut dirs = Vec::new();
+    let mut lines = cap.stdout.lines();
+    if let Some(gobin) = lines.next().map(str::trim).filter(|s| !s.is_empty()) {
+        dirs.push(PathBuf::from(gobin));
+    }
+    if let Some(gopath) = lines.next().map(str::trim).filter(|s| !s.is_empty()) {
+        for base in std::env::split_paths(gopath) {
+            dirs.push(base.join("bin"));
+        }
+    }
+    if let Some(gobin) = std::env::var_os("GOBIN").filter(|s| !s.is_empty()) {
+        dirs.push(PathBuf::from(gobin));
+    }
+    if let Some(gopath) = std::env::var_os("GOPATH").filter(|s| !s.is_empty()) {
+        for base in std::env::split_paths(&gopath) {
+            dirs.push(base.join("bin"));
+        }
+    }
+    let mut deduped = Vec::new();
+    for d in dirs {
+        if d.is_dir() && !deduped.contains(&d) {
+            deduped.push(d);
+        }
+    }
+    Some(deduped)
+}
+
+fn collect_go_bin_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if files.len() >= MAX_GO_BINARIES {
+                return files;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with('.'))
+            {
+                continue;
+            }
+            files.push(path);
+        }
+    }
+    files
+}
+
+fn probe_go_outdated(cancel: &CancellationToken) -> Option<Vec<OutdatedPackage>> {
+    if cancel.is_cancelled() || !binary_exists_in_path("go") {
+        return None;
+    }
+    let bin_dirs = resolve_go_bin_dirs(cancel)?;
+    let bin_files = collect_go_bin_files(&bin_dirs);
+    if bin_files.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let mut os_args: Vec<&OsStr> = Vec::with_capacity(bin_files.len() + 2);
+    os_args.push(OsStr::new("version"));
+    os_args.push(OsStr::new("-m"));
+    for f in &bin_files {
+        os_args.push(f.as_os_str());
+    }
+    let ver_out = run_command_bounded_os(
+        "go",
+        &os_args,
+        &[],
+        OUTDATED_CMD_TIMEOUT,
+        MAX_OUTDATED_STDOUT_BYTES,
+    )
+    .ok()?;
+    if cancel.is_cancelled() || !ver_out.status.success() {
+        return None;
+    }
+
+    let raw_m = String::from_utf8_lossy(&ver_out.stdout);
+    let modules: Vec<GoBinaryModule> = parse_go_version_m(&raw_m)
+        .into_iter()
+        .take(MAX_GO_LOOKUP_MODULES)
+        .collect();
+    if modules.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let unique_mods: Vec<String> = modules
+        .iter()
+        .map(|m| m.mod_path.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let latest_by_mod: std::collections::BTreeMap<String, String> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(unique_mods.len());
+        for mod_path in unique_mods {
+            handles.push(s.spawn(move || {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                let target = format!("{mod_path}@latest");
+                let cap = run_read_only_bounded_in_dir(
+                    "go",
+                    &["list", "-m", "-f", "{{.Version}}", &target],
+                    None,
+                    OUTDATED_CMD_TIMEOUT,
+                    cancel,
+                )?;
+                if cap.exit_code != Some(0) {
+                    return None;
+                }
+                let latest = cap.stdout.lines().next().map(str::trim).unwrap_or_default();
+                if latest.is_empty() {
+                    None
+                } else {
+                    Some((mod_path, latest.to_string()))
+                }
+            }));
+        }
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    });
+
+    let packages = modules
+        .iter()
+        .filter_map(|bin| {
+            let latest = latest_by_mod.get(&bin.mod_path)?;
+            build_go_outdated_package(bin, latest)
+        })
+        .collect();
+    Some(packages)
+}
 
 fn should_probe_manager(profile: &PlatformProfile, spec: &ManagerProbeSpec) -> bool {
     let detected = match spec.id {
@@ -1590,15 +2112,25 @@ pub fn collect_outdated_packages_filtered(
                 && should_probe_manager(profile, spec)
         })
         .collect();
+    let probe_yarn = manager_selected_by_filter("yarn", included_managers, excluded_managers)
+        && binary_exists_in_path("yarn");
+    let probe_go = manager_selected_by_filter("go", included_managers, excluded_managers)
+        && binary_exists_in_path("go");
 
-    let probe_results: Vec<(&'static str, Vec<OutdatedPackage>)> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(active_specs.len());
+    let mut probe_results: Vec<(&'static str, Vec<OutdatedPackage>)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(active_specs.len() + 2);
         for spec in active_specs {
             handles.push(s.spawn(move || {
                 if cancel.is_cancelled() {
                     return None;
                 }
-                let cap = run_read_only_bounded(spec.bin, spec.args, OUTDATED_CMD_TIMEOUT, cancel)?;
+                let cap = run_read_only_bounded_in_dir(
+                    spec.bin,
+                    spec.args,
+                    None,
+                    OUTDATED_CMD_TIMEOUT,
+                    cancel,
+                )?;
                 let code = cap.exit_code?;
                 if !spec.accept_exit_codes.contains(&code) {
                     return None;
@@ -1613,14 +2145,45 @@ pub fn collect_outdated_packages_filtered(
                 } else {
                     cap.stdout
                 };
-                Some((spec.id, (spec.parser)(&raw)))
+                let mut parsed = (spec.parser)(&raw);
+                // When inside an active Python virtualenv, also collect `uv pip` outdated packages.
+                if spec.id == "uv"
+                    && std::env::var_os("VIRTUAL_ENV").is_some()
+                    && let Some(pip_cap) = run_read_only_bounded_in_dir(
+                        "uv",
+                        &["pip", "list", "--outdated", "--format=json"],
+                        None,
+                        OUTDATED_CMD_TIMEOUT,
+                        cancel,
+                    )
+                    && pip_cap.exit_code == Some(0)
+                {
+                    for pkg in parse_uv_outdated_json(&pip_cap.stdout) {
+                        if !parsed
+                            .iter()
+                            .any(|existing| existing.name.eq_ignore_ascii_case(&pkg.name))
+                        {
+                            parsed.push(pkg);
+                        }
+                    }
+                }
+                Some((spec.id, parsed))
             }));
+        }
+        if probe_yarn {
+            handles.push(
+                s.spawn(move || probe_yarn_global_outdated(cancel).map(|pkgs| ("yarn", pkgs))),
+            );
+        }
+        if probe_go {
+            handles.push(s.spawn(move || probe_go_outdated(cancel).map(|pkgs| ("go", pkgs))));
         }
         handles
             .into_iter()
             .filter_map(|h| h.join().ok().flatten())
             .collect()
     });
+    probe_results.retain(|(_, _)| !cancel.is_cancelled());
 
     if cancel.is_cancelled() {
         return OutdatedReport {

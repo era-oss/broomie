@@ -624,7 +624,9 @@ impl TaskKind {
     pub(super) fn from_command(cmd: &CoreCommand) -> Self {
         match cmd {
             CoreCommand::DetectPlatform => Self::DetectPlatform,
-            CoreCommand::FindAppRemnants { .. } => Self::ToolsApps,
+            CoreCommand::FindAppRemnants { .. } | CoreCommand::ScanAppLeftovers { .. } => {
+                Self::ToolsApps
+            }
             CoreCommand::ListInstalledApps => Self::ToolsInstalledApps,
             CoreCommand::ScanOrphanedAppData => Self::ToolsOrphans,
             CoreCommand::ScanOutdatedPackages => Self::ToolsOutdated,

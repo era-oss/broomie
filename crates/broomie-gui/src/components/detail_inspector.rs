@@ -180,26 +180,64 @@ fn render_app_inspector<S: GuiHost>(
         .map(|dt| dt.format("%Y-%m-%d").to_string())
         .unwrap_or_else(|| "—".to_string());
 
-    let mut content = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(10.0)
+    let is_system_app = app.is_system_app();
+    let system_reason = app.system_app_reason();
+
+    let mut title_col = col()
+        .gap(4.0)
         .child(
-            col()
-                .gap(2.0)
-                .child(
-                    text(&app.name)
-                        .font(theme.ty_page_title)
-                        .color(k.c.text_base)
-                        .wrap(),
-                )
-                .child(
-                    text(&app.identifier)
-                        .font(k.ty.mono)
-                        .color(k.c.text_muted)
-                        .wrap(),
-                ),
+            text(&app.name)
+                .font(theme.ty_page_title)
+                .color(k.c.text_base)
+                .wrap(),
         )
+        .child(
+            text(&app.identifier)
+                .font(k.ty.mono)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    if is_system_app {
+        title_col = title_col.child(
+            status_pill(
+                theme,
+                tr(lang, "gui.apps.system_app_badge"),
+                k.c.warning.fg,
+                k.c.warning.bg,
+                k.c.warning.border,
+            )
+            .key("inspector-app-system-badge"),
+        );
+    }
+
+    let mut content = col().w_full().min_w(0.0).gap(10.0).child(title_col);
+
+    if is_system_app {
+        let detail = match system_reason {
+            Some(reason) => format!(
+                "'{}' {} ({reason})",
+                app.name,
+                tr(lang, "gui.apps.system_app_warning_body")
+            ),
+            None => format!(
+                "'{}' {}",
+                app.name,
+                tr(lang, "gui.apps.system_app_warning_body")
+            ),
+        };
+        content = content.child(crate::components::inspector::callout_banner(
+            theme,
+            "inspector-app-system-warning",
+            tr(lang, "gui.apps.system_app_warning_title"),
+            detail,
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+            Vec::new(),
+        ));
+    }
+
+    content = content
         .child(
             row()
                 .w_full()

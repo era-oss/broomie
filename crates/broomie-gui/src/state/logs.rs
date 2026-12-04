@@ -251,6 +251,8 @@ impl GuiState {
         }
         self.update_checking = false;
         self.update_applying = false;
+        self.update_progress = None;
+        self.update_prompt_after_check = false;
         self.recovery.scanning = false;
         self.recovery.imaging = false;
         self.recovery.exporting = false;

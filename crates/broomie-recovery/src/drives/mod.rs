@@ -71,14 +71,60 @@ pub fn open_source_readonly(path: &Path) -> Result<File, RecoveryError> {
     }
 }
 
-fn map_open_error(path: &Path, err: std::io::Error) -> RecoveryError {
+/// Returns `true` when `path` refers to an OS raw disk / block / volume device node
+/// (e.g. `/dev/disk0`, `/dev/rdisk0`, `/dev/sda`, `/dev/nvme0n1`, `\\.\PhysicalDrive0`, `\\.\C:`)
+/// rather than a regular `.img` file.
+#[must_use]
+pub fn is_raw_block_device_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            let ft = meta.file_type();
+            if ft.is_block_device() || ft.is_char_device() {
+                return true;
+            }
+        }
+        const UNIX_RAW_PREFIXES: &[&str] = &[
+            "/dev/disk",
+            "/dev/rdisk",
+            "/dev/sd",
+            "/dev/nvme",
+            "/dev/hd",
+            "/dev/vd",
+            "/dev/xvd",
+            "/dev/mmcblk",
+            "/dev/dm-",
+            "/dev/mapper/",
+            "/dev/md",
+            "/dev/loop",
+        ];
+        UNIX_RAW_PREFIXES
+            .iter()
+            .any(|prefix| raw.starts_with(prefix))
+    }
+    #[cfg(windows)]
+    {
+        raw.starts_with(r"\\.\")
+            || raw.starts_with(r"\\?\GLOBALROOT\")
+            || raw.starts_with(r"\\?\Volume")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = raw;
+        false
+    }
+}
+
+pub(crate) fn map_open_error(path: &Path, err: std::io::Error) -> RecoveryError {
     if err.kind() == std::io::ErrorKind::PermissionDenied {
         #[cfg(target_os = "linux")]
-        let hint = "Raw block devices require read permission (via UDisks2 polkit authorization, 'disk' group, or elevated helper), or scan a user-readable .img file.".to_string();
+        let hint = "Raw block devices require root elevation (sudo), 'disk' group membership, or UDisks2/polkit authorization, or scan a user-readable .img disk image.".to_string();
         #[cfg(target_os = "macos")]
-        let hint = "Raw disk nodes on macOS (/dev/rdisk*) require Full Disk Access or root elevation, or scan a user-readable .img file.".to_string();
+        let hint = "Raw disk nodes on macOS (/dev/disk* and /dev/rdisk*) require root elevation (sudo), and System Integrity Protection (SIP) restricts direct raw access to the active boot disk. Elevate or inspect/scan a user-readable .img disk image or external volume.".to_string();
         #[cfg(target_os = "windows")]
-        let hint = "Raw volume access on Windows (\\\\.\\X:) requires Administrator privileges, or scan a user-readable .img file.".to_string();
+        let hint = "Raw volume access on Windows (\\\\.\\X:) requires Administrator privileges, or scan a user-readable .img disk image.".to_string();
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let hint = "Insufficient permissions to open source read-only.".to_string();
 

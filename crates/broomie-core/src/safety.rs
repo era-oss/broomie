@@ -134,6 +134,20 @@ impl SafetyGuard {
 
     /// Returns `true` if `path` is unconditionally protected from automated or manual cleaning.
     pub fn is_protected_path(&self, path: &Path) -> bool {
+        self.is_protected_path_inner(path, false)
+    }
+
+    /// Variant of [`Self::is_protected_path`] used exclusively when inspecting or removing
+    /// descendants *inside* an already-validated directory target. Allows ephemeral `.git`
+    /// checkouts nested strictly inside recognized build/dependency caches (e.g.
+    /// `.build/checkouts/<dep>/.git`, `DerivedData/.../SourcePackages/checkouts/<dep>/.git`,
+    /// `.cargo/git/checkouts/.../.git`, `Pods/.../.git`, `node_modules/.../.git`) while still
+    /// strictly rejecting user repository `.git` directories and all `.env`/credential/OS paths.
+    fn is_protected_descendant_path(&self, path: &Path) -> bool {
+        self.is_protected_path_inner(path, true)
+    }
+
+    fn is_protected_path_inner(&self, path: &Path, allow_ephemeral_cache_git: bool) -> bool {
         if path.as_os_str().is_empty() {
             return true;
         }
@@ -146,7 +160,9 @@ impl SafetyGuard {
         }
 
         let lex = lexical_normalize(path);
-        if self.matches_protected_components(&lex) || self.matches_protected_roots(&lex) {
+        if self.matches_protected_components(&lex, allow_ephemeral_cache_git)
+            || self.matches_protected_roots(&lex)
+        {
             return true;
         }
 
@@ -155,7 +171,7 @@ impl SafetyGuard {
         if let Ok(canon) = std::fs::canonicalize(path) {
             let canon_slash = normalize_slashes_lower(&canon);
             if self.matches_windows_or_case_insensitive_roots(&canon_slash)
-                || self.matches_protected_components(&canon)
+                || self.matches_protected_components(&canon, allow_ephemeral_cache_git)
                 || self.matches_protected_roots(&canon)
             {
                 return true;
@@ -213,13 +229,30 @@ impl SafetyGuard {
         false
     }
 
-    fn matches_protected_components(&self, path: &Path) -> bool {
-        for comp in path.components() {
-            if let Component::Normal(seg) = comp {
-                let s = seg.to_string_lossy();
-                if is_protected_component_name(&s, cfg!(windows)) {
+    fn matches_protected_components(&self, path: &Path, allow_ephemeral_cache_git: bool) -> bool {
+        let segments: Vec<String> = path
+            .components()
+            .filter_map(|comp| match comp {
+                Component::Normal(seg) => {
+                    let raw = seg.to_string_lossy();
+                    let trimmed = if cfg!(windows) {
+                        raw.trim_end_matches(['.', ' '])
+                    } else {
+                        raw.as_ref()
+                    };
+                    Some(trimmed.to_string())
+                }
+                _ => None,
+            })
+            .collect();
+
+        for (idx, seg) in segments.iter().enumerate() {
+            if seg.eq_ignore_ascii_case(".git") {
+                if !allow_ephemeral_cache_git || !is_ephemeral_cache_git_at(&segments, idx) {
                     return true;
                 }
+            } else if is_protected_credential_or_env_component_name(seg) {
+                return true;
             }
         }
         false
@@ -1228,7 +1261,7 @@ impl SafetyGuard {
                     }
                 };
                 let child = entry.path();
-                if self.is_protected_path(&child) {
+                if self.is_protected_descendant_path(&child) {
                     return Err(SafetyError::ProtectedPath {
                         path: child,
                         reason: "protected entry encountered inside trash target".to_string(),
@@ -1279,7 +1312,7 @@ impl SafetyGuard {
         for name in collect_dir_entry_names(&mut dir, dir_path)? {
             let child_name = OsStr::from_bytes(name.to_bytes());
             let child = dir_path.join(child_name);
-            if self.is_protected_path(&child) {
+            if self.is_protected_descendant_path(&child) {
                 return Err(SafetyError::ProtectedPath {
                     path: child,
                     reason: "protected entry encountered inside trash target".to_string(),
@@ -1348,7 +1381,23 @@ impl SafetyGuard {
         symlink_path: &Path,
         first_raw_target: Option<PathBuf>,
     ) -> Result<(), SafetyError> {
-        if self.is_protected_path(symlink_path) {
+        let is_git_leaf = symlink_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| {
+                let s = if cfg!(windows) {
+                    n.trim_end_matches(['.', ' '])
+                } else {
+                    n
+                };
+                s.eq_ignore_ascii_case(".git")
+            });
+        let leaf_protected = if is_git_leaf {
+            self.is_protected_path(symlink_path)
+        } else {
+            self.is_protected_descendant_path(symlink_path)
+        };
+        if leaf_protected {
             return Err(SafetyError::ProtectedPath {
                 path: symlink_path.to_path_buf(),
                 reason: "protected entry encountered during cleanup".to_string(),
@@ -1549,7 +1598,7 @@ impl SafetyGuard {
         for name in collect_dir_entry_names(&mut dir, dir_path)? {
             let child_name = OsStr::from_bytes(name.to_bytes());
             let child = dir_path.join(child_name);
-            if self.is_protected_path(&child) {
+            if self.is_protected_descendant_path(&child) {
                 return Err(SafetyError::ProtectedPath {
                     path: child,
                     reason: "protected entry encountered during recursive removal".to_string(),
@@ -1720,7 +1769,7 @@ impl SafetyGuard {
                 }
             };
             let child = entry.path();
-            if self.is_protected_path(&child) {
+            if self.is_protected_descendant_path(&child) {
                 return Err(SafetyError::ProtectedPath {
                     path: child,
                     reason: "protected entry encountered during recursive removal".to_string(),
@@ -2412,17 +2461,114 @@ fn elevated_paths_match(a: &Path, b: &Path) -> bool {
     a == b || canonicalize_or_lexical(a) == canonicalize_or_lexical(b)
 }
 
+fn is_protected_credential_or_env_component_name(s: &str) -> bool {
+    s.eq_ignore_ascii_case(".ssh")
+        || s.eq_ignore_ascii_case(".gnupg")
+        || s.eq_ignore_ascii_case(".aws")
+        || s.eq_ignore_ascii_case(".env")
+        || (s.len() >= 5
+            && s.get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env.")))
+}
+
+#[cfg(test)]
 fn is_protected_component_name(name: &str, strip_win_trailing: bool) -> bool {
     let s = if strip_win_trailing {
         name.trim_end_matches(['.', ' '])
     } else {
         name
     };
-    s.eq_ignore_ascii_case(".git")
-        || s.eq_ignore_ascii_case(".env")
-        || (s.len() >= 5
-            && s.get(..5)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env.")))
+    s.eq_ignore_ascii_case(".git") || is_protected_credential_or_env_component_name(s)
+}
+
+/// Returns `true` when `segments[git_idx]` (`.git`) resides strictly inside a recognized
+/// ephemeral dependency checkout or build-cache subtree (e.g. SwiftPM `.build/checkouts/<dep>/.git`,
+/// Xcode `DerivedData/.../SourcePackages/checkouts/<dep>/.git`, Cargo `.cargo/git/checkouts/.../.git`
+/// or `target/<sub...>/<dep>/.git`, CocoaPods `Pods/<pod>/.git`, Node `node_modules/<pkg>/.git`).
+fn is_ephemeral_cache_git_at(segments: &[String], git_idx: usize) -> bool {
+    if git_idx < 2 {
+        return false;
+    }
+    for i in 0..git_idx {
+        let cur = segments[i].as_str();
+        let next = segments.get(i + 1).map(String::as_str);
+        let third = segments.get(i + 2).map(String::as_str);
+
+        // Swift Package Manager: `.build/checkouts/<dep>/.../.git`
+        if cur == ".build"
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("checkouts"))
+            && i + 2 < git_idx
+        {
+            return true;
+        }
+        // Xcode DerivedData / SwiftPM SourcePackages:
+        // `DerivedData/.../SourcePackages/checkouts/<dep>/.../.git` or `SourcePackages/checkouts/<dep>/.../.git`
+        if cur.eq_ignore_ascii_case("SourcePackages")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("checkouts"))
+            && i + 2 < git_idx
+        {
+            return true;
+        }
+        if cur.eq_ignore_ascii_case("DerivedData")
+            && i + 3 < git_idx
+            && segments[i + 1..git_idx].windows(2).any(|w| {
+                w[0].eq_ignore_ascii_case("SourcePackages")
+                    && w[1].eq_ignore_ascii_case("checkouts")
+            })
+        {
+            return true;
+        }
+        // Cargo git cache: `.cargo/git/{checkouts,db}/<dep>/.../.git`
+        if cur == ".cargo"
+            && next == Some("git")
+            && third.is_some_and(|t| t == "checkouts" || t == "db")
+            && i + 3 < git_idx
+        {
+            return true;
+        }
+        // Cargo/Rust build directory: `target/<profile_or_dir>/.../.git` (never `target/.git`)
+        if cur == "target" && i + 1 < git_idx {
+            return true;
+        }
+        // Node.js / CocoaPods / Elixir / Haskell / Dart / Zig / Terragrunt caches
+        if (cur == "node_modules"
+            || cur.eq_ignore_ascii_case("Pods")
+            || cur.eq_ignore_ascii_case("CocoaPods")
+            || cur == "_build"
+            || cur == "deps"
+            || cur == ".stack-work"
+            || cur == "dist-newstyle"
+            || cur == ".dart_tool"
+            || cur == ".zig-cache"
+            || cur == ".terragrunt-cache")
+            && i + 1 < git_idx
+        {
+            return true;
+        }
+        // Python virtualenvs: `.venv/{src,lib,build}/<pkg>/.../.git`
+        if (cur == ".venv" || cur == "venv")
+            && next.is_some_and(|n| matches!(n, "src" | "lib" | "build"))
+            && i + 2 < git_idx
+        {
+            return true;
+        }
+        // Terraform: `.terraform/{modules,providers}/<mod>/.../.git`
+        if cur == ".terraform"
+            && next.is_some_and(|n| matches!(n, "modules" | "providers"))
+            && i + 2 < git_idx
+        {
+            return true;
+        }
+        // Composer vendor: `vendor/<org>/<pkg>/.../.git`
+        if cur == "vendor" && i + 2 < git_idx {
+            return true;
+        }
+        // Go module cache: `pkg/mod/<mod>/.../.git`
+        if cur == "pkg" && next == Some("mod") && i + 2 < git_idx {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -2482,14 +2628,19 @@ fn resolve_symlink_chain(
     let mut current = symlink_path.to_path_buf();
     let mut pending_raw_target = first_raw_target;
 
-    for _ in 0..MAX_SYMLINK_HOPS {
-        if let Some(g) = guard
-            && g.is_protected_path(&current)
-        {
-            return Err(SafetyError::ProtectedPath {
-                path: current,
-                reason: "symlink resolves into a protected path".to_string(),
-            });
+    for hop in 0..MAX_SYMLINK_HOPS {
+        if let Some(g) = guard {
+            let protected = if hop == 0 {
+                g.is_protected_descendant_path(&current)
+            } else {
+                g.is_protected_path(&current)
+            };
+            if protected {
+                return Err(SafetyError::ProtectedPath {
+                    path: current,
+                    reason: "symlink resolves into a protected path".to_string(),
+                });
+            }
         }
         if pending_raw_target.is_none()
             && let Ok(canon) = std::fs::canonicalize(&current)
@@ -2497,13 +2648,18 @@ fn resolve_symlink_chain(
             return Ok(SymlinkChainOutcome::Resolved(canon));
         }
         let visit_key = canonicalize_with_existing_prefix(&current);
-        if let Some(g) = guard
-            && g.is_protected_path(&visit_key)
-        {
-            return Err(SafetyError::ProtectedPath {
-                path: visit_key,
-                reason: "symlink resolves into a protected path".to_string(),
-            });
+        if let Some(g) = guard {
+            let protected = if hop == 0 {
+                g.is_protected_descendant_path(&visit_key)
+            } else {
+                g.is_protected_path(&visit_key)
+            };
+            if protected {
+                return Err(SafetyError::ProtectedPath {
+                    path: visit_key,
+                    reason: "symlink resolves into a protected path".to_string(),
+                });
+            }
         }
         if !visited.insert(visit_key) {
             return Ok(SymlinkChainOutcome::Cycle);

@@ -411,6 +411,7 @@ fn recovery_core_commands_and_events_serde_roundtrip() -> TestResult {
             header_hex: Some("0000".to_string()),
             warnings: Vec::new(),
             free_bytes_estimate: None,
+            permission_notice: None,
         })),
         CoreEvent::RecoverySourceHexReady {
             source_path: PathBuf::from("/tmp/disk.img"),
@@ -1456,5 +1457,53 @@ async fn inspect_then_scan_and_modified_image_handle_cache_freshness_cleanly() -
         ))
     ));
 
+    Ok(())
+}
+
+#[test]
+fn drive_inspection_permission_notice_roundtrips_with_serde_backward_compatibility()
+-> Result<(), Box<dyn std::error::Error>> {
+    use broomie_recovery::{
+        DriveEntry, DriveInspection, DrivePermissionNotice, EncryptionStatus, PartitionScheme,
+    };
+
+    let notice = DrivePermissionNotice {
+        path: PathBuf::from("/dev/disk0"),
+        hint: "Raw disk nodes on macOS (/dev/disk* and /dev/rdisk*) require root elevation (sudo), and System Integrity Protection (SIP) restricts direct raw access to the active boot disk.".to_string(),
+        requires_elevation: true,
+        access_denied_reason: Some("permission denied opening raw block device /dev/disk0".to_string()),
+    };
+    let inspection = DriveInspection {
+        drive: DriveEntry {
+            id: "disk0".to_string(),
+            name: "disk0".to_string(),
+            device_path: PathBuf::from("/dev/disk0"),
+            mount_points: Vec::new(),
+            total_bytes: 0,
+            sector_size: 512,
+            filesystem: None,
+            removable: false,
+            is_ssd: None,
+            is_system_volume: false,
+            encryption: EncryptionStatus::Unknown,
+            scheme: PartitionScheme::Unknown,
+        },
+        partitions: Vec::new(),
+        header_hex: None,
+        warnings: Vec::new(),
+        free_bytes_estimate: None,
+        permission_notice: Some(notice.clone()),
+    };
+    let ev = CoreEvent::DriveInspectionReady(Box::new(inspection.clone()));
+    let json = serde_json::to_string(&ev)?;
+    let decoded: CoreEvent = serde_json::from_str(&json)?;
+    match decoded {
+        CoreEvent::DriveInspectionReady(insp) => {
+            assert_eq!(*insp, inspection);
+            assert!(insp.requires_elevation());
+            assert_eq!(insp.permission_notice.as_ref(), Some(&notice));
+        }
+        other => return Err(format!("unexpected event: {other:?}").into()),
+    }
     Ok(())
 }

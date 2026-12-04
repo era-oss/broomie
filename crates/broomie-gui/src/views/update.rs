@@ -1,17 +1,19 @@
-//! Update view: 12-hour cached GitHub Releases check, SHA-256 verification status,
-//! packaging detection (Standalone Binary vs Packaged Bundle), and release notes.
+//! Update view: one-click self-update (Check & Update -> confirm -> download with live
+//! progress -> SHA-256 verify -> atomic install -> Restart Now), 12-hour cached GitHub
+//! Releases check, install-method detection, and release notes.
 
-use broomie_core::{InstallPackaging, UpdateCheckResult};
+use broomie_core::{UpdateCheckResult, UpdateStage};
 use broomie_i18n::tr;
 use chrono::Utc;
 use rune::{Cx, El, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, glyphs};
+use rune_kit::{Button, ButtonVariant, ControlSize, Progress, glyphs};
 
 use crate::components::inspector::{
     copyable_command_box, empty_state, kv_row, metric_tile, neutral_badge, section_card,
     status_pill,
 };
-use crate::state::{GuiAction, GuiState};
+use crate::components::markdown::render_markdown;
+use crate::state::{GuiAction, GuiState, TaskSlot, format_bytes};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
 
@@ -40,6 +42,12 @@ pub fn render<S: GuiHost>(
     let k = &theme.kit;
     let lang = state.config.lang;
 
+    let update_known = state
+        .update_check
+        .as_ref()
+        .is_some_and(|u| u.update_available);
+    let busy = state.update_checking || state.update_applying;
+
     let mut hero_actions = vec![
         Button::new(if state.update_checking {
             tr(lang, "update.checking")
@@ -48,7 +56,7 @@ pub fn render<S: GuiHost>(
         })
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .disabled(state.update_checking)
+        .disabled(busy)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::CheckForUpdates);
         })
@@ -56,23 +64,29 @@ pub fn render<S: GuiHost>(
         .key("update-check-btn"),
     ];
 
-    if let Some(upd) = &state.update_check
-        && upd.update_available
-    {
-        let label = match state.update_packaging {
-            InstallPackaging::StandaloneBinary => tr(lang, "update.apply_btn"),
-            InstallPackaging::PackagedBundle => tr(lang, "update.download_btn"),
-        };
+    if update_known {
         hero_actions.push(
-            Button::new(label)
+            Button::new(tr(lang, "update.apply_btn"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .disabled(state.update_applying)
+                .disabled(busy)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ApplyVerifiedUpdate);
                 })
                 .build(k)
                 .key("update-apply-btn"),
+        );
+    } else {
+        hero_actions.push(
+            Button::new(tr(lang, "update.check_and_update_btn"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(busy)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CheckAndUpdate);
+                })
+                .build(k)
+                .key("update-check-and-update-btn"),
         );
     }
 
@@ -204,16 +218,129 @@ pub fn render<S: GuiHost>(
         .gap(14.0)
         .child(hero_card);
 
+    if let Some(progress) = &state.update_progress
+        && (state.update_applying || progress.stage != UpdateStage::Completed)
+    {
+        let frac = progress.overall_fraction().clamp(0.0, 1.0);
+        let bytes_line = match progress.total_bytes {
+            Some(total) if progress.stage == UpdateStage::Downloading => format!(
+                "{} / {}",
+                format_bytes(progress.downloaded_bytes),
+                format_bytes(total)
+            ),
+            _ if progress.downloaded_bytes > 0 => format_bytes(progress.downloaded_bytes),
+            _ => String::new(),
+        };
+        let mut prog_col = col()
+            .key("update-progress-body")
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        status_pill(
+                            theme,
+                            tr(lang, progress.stage.i18n_key()),
+                            k.c.info.fg,
+                            k.c.info.bg,
+                            k.c.info.border,
+                        )
+                        .key("update-progress-stage"),
+                    )
+                    .child(
+                        text(format!("{:.0}%", frac * 100.0))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    ),
+            )
+            .child(
+                Progress::new(Some(frac))
+                    .build(k)
+                    .key("update-progress-bar"),
+            );
+        if !bytes_line.is_empty() {
+            prog_col = prog_col.child(
+                text(bytes_line)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .key("update-progress-bytes"),
+            );
+        }
+        if !progress.detail.is_empty() {
+            prog_col = prog_col.child(
+                text(progress.detail.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        let cancel_allowed = matches!(
+            progress.stage,
+            UpdateStage::Checking | UpdateStage::Downloading
+        );
+        let actions = vec![
+            Button::new(tr(lang, "update.cancel_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(!cancel_allowed)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CancelRunningTask(TaskSlot::Update));
+                })
+                .build(k)
+                .key("update-cancel-btn"),
+        ];
+        content = content.child(section_card(
+            theme,
+            "update-progress-card",
+            tr(lang, "update.progress_title"),
+            Some(tr(lang, "update.sha256_verified_note").to_string()),
+            Some(k.c.info.fg),
+            Some(&glyphs::SPARKLE),
+            actions,
+            prog_col,
+        ));
+    }
+
     if let Some(applied) = &state.last_update_apply {
+        let restart_label = if applied.pending_installer.is_some() {
+            tr(lang, "update.install_restart_btn")
+        } else {
+            tr(lang, "update.restart_now_btn")
+        };
+        let restart_actions = vec![
+            Button::new(restart_label)
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(applied.relaunch_path.is_none() && applied.pending_installer.is_none())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RestartAfterUpdate);
+                })
+                .build(k)
+                .key("update-restart-btn"),
+        ];
         let applied_col = col()
             .w_full()
             .min_w(0.0)
             .gap(6.0)
             .child(kv_row(
                 theme,
-                tr(lang, "update.applied_restart"),
+                tr(lang, "update.applied_title"),
                 format!("v{} -> v{}", applied.previous_version, applied.new_version),
                 true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "update.method_label"),
+                tr(lang, applied.method.i18n_key()),
+                false,
             ))
             .child(kv_row(
                 theme,
@@ -221,7 +348,14 @@ pub fn render<S: GuiHost>(
                 applied.binary_path.display().to_string(),
                 true,
             ))
-            .child(kv_row(theme, "SHA-256", &applied.sha256_verified, true));
+            .child(kv_row(theme, "SHA-256", &applied.sha256_verified, true))
+            .child(
+                text(tr(lang, "update.restart_hint"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full(),
+            );
         content = content.child(section_card(
             theme,
             "update-applied-card",
@@ -229,7 +363,7 @@ pub fn render<S: GuiHost>(
             None,
             Some(k.c.success.fg),
             Some(&glyphs::CHECK),
-            Vec::new(),
+            restart_actions,
             applied_col,
         ));
     }
@@ -330,20 +464,18 @@ pub fn render<S: GuiHost>(
             rate_col,
         ));
 
-        let packaging_label = match state.update_packaging {
-            InstallPackaging::StandaloneBinary => {
-                "Standalone Binary (in-place verified update supported)"
-            }
-            InstallPackaging::PackagedBundle => {
-                "Packaged Bundle (.app / .AppImage / .msi — download installer from GitHub Releases)"
-            }
-        };
+        let packaging_label = tr(lang, state.update_method.i18n_key());
 
         let mut pkg_col = col()
             .w_full()
             .min_w(0.0)
             .gap(6.0)
-            .child(kv_row(theme, "Packaging", packaging_label, false))
+            .child(kv_row(
+                theme,
+                tr(lang, "update.method_label"),
+                packaging_label,
+                false,
+            ))
             .child(kv_row(
                 theme,
                 "Verification",
@@ -387,17 +519,16 @@ pub fn render<S: GuiHost>(
         let notes_body = if let Some(notes) = &upd.notes_excerpt
             && !notes.trim().is_empty()
         {
-            text(notes)
-                .font(k.ty.body)
-                .color(k.c.text_base)
-                .wrap()
-                .w_full()
+            render_markdown(theme, "update-notes-md", notes)
         } else {
-            text("No release notes excerpt attached for this release.")
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full()
+            text(match lang {
+                broomie_core::Language::En => "No release notes attached for this release.",
+                broomie_core::Language::Vi => "Không có ghi chú phát hành cho phiên bản này.",
+            })
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full()
         };
 
         content = content.child(section_card(

@@ -3312,3 +3312,96 @@ fn preview_header_first_bounds_reads_for_non_images_and_dimension_bombs() -> Tes
 
     Ok(())
 }
+
+#[test]
+fn inspect_source_raw_block_device_permission_denied_returns_graceful_notice() -> TestResult {
+    use broomie_recovery::drives::partition::inspect_source_with;
+    use broomie_recovery::{DriveEntry, PartitionScheme, is_raw_block_device_path};
+
+    assert!(is_raw_block_device_path(Path::new("/dev/disk0")));
+    assert!(is_raw_block_device_path(Path::new("/dev/rdisk0")));
+    assert!(is_raw_block_device_path(Path::new("/dev/sda")));
+    assert!(is_raw_block_device_path(Path::new("/dev/nvme0n1")));
+    assert!(!is_raw_block_device_path(Path::new("/tmp/backup.img")));
+
+    let disk0 = PathBuf::from("/dev/disk0");
+    let listed = DriveEntry {
+        id: "disk0".to_string(),
+        name: "Apple Fabric SSD".to_string(),
+        device_path: disk0.clone(),
+        mount_points: vec![PathBuf::from("/")],
+        total_bytes: 512_000_000_000,
+        sector_size: 4096,
+        filesystem: Some("APFS".to_string()),
+        removable: false,
+        is_ssd: Some(true),
+        is_system_volume: true,
+        encryption: EncryptionStatus::FileVault,
+        scheme: PartitionScheme::Gpt,
+    };
+
+    let hint = "Raw disk nodes on macOS (/dev/disk* and /dev/rdisk*) require root elevation (sudo), and System Integrity Protection (SIP) restricts direct raw access to the active boot disk.".to_string();
+    let insp = inspect_source_with(
+        &disk0,
+        |p| {
+            Err(RecoveryError::PermissionDenied {
+                path: p.to_path_buf(),
+                hint: hint.clone(),
+            })
+        },
+        || Ok(vec![listed.clone()]),
+    )?;
+
+    assert_eq!(insp.drive, listed);
+    assert!(insp.partitions.is_empty());
+    assert!(insp.header_hex.is_none());
+    assert!(insp.requires_elevation());
+    assert!(
+        insp.access_denied_reason()
+            .is_some_and(|r| r.contains("/dev/disk0"))
+    );
+    let notice = insp
+        .permission_notice
+        .as_ref()
+        .expect("permission_notice must be populated");
+    assert_eq!(notice.path, disk0);
+    assert!(notice.requires_elevation);
+    assert_eq!(notice.hint, hint);
+    // Hardware/safety warnings from non-privileged metadata are still preserved.
+    assert!(insp.warnings.iter().any(|w| w.contains("SSD/NVMe")));
+    assert!(
+        insp.warnings
+            .iter()
+            .any(|w| w.contains("Active system volume"))
+    );
+
+    // Non-raw .img files must still propagate PermissionDenied as an error.
+    let img_path = PathBuf::from("/tmp/unreadable_backup.img");
+    let err = inspect_source_with(
+        &img_path,
+        |p| {
+            Err(RecoveryError::PermissionDenied {
+                path: p.to_path_buf(),
+                hint: "chmod 000".to_string(),
+            })
+        },
+        || Ok(Vec::new()),
+    )
+    .expect_err("non-raw image PermissionDenied must remain an error");
+    assert!(matches!(err, RecoveryError::PermissionDenied { .. }));
+
+    // Serde backward compatibility: legacy DriveInspection JSON without `permission_notice`
+    // deserializes cleanly with `permission_notice: None`.
+    let legacy_json = serde_json::json!({
+        "drive": listed,
+        "partitions": [],
+        "header_hex": null,
+        "warnings": [],
+        "free_bytes_estimate": null
+    });
+    let decoded: broomie_recovery::DriveInspection = serde_json::from_value(legacy_json)?;
+    assert!(decoded.permission_notice.is_none());
+    assert!(!decoded.requires_elevation());
+
+    Ok(())
+}

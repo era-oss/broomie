@@ -9,7 +9,7 @@ use broomie_i18n::tr;
 use rune::{El, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Progress, Switch, TextInput};
 
-use super::safety_banner;
+use super::{drive_permission_banner, safety_banner};
 use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
 use crate::state::{FilePickTarget, GuiAction, GuiState, format_bytes, format_sector_hex_dump};
 use crate::theme::BroomieTheme;
@@ -79,6 +79,16 @@ pub(super) fn render_imaging<S: GuiHost>(
             }
         }
         let mut pcol = col().w_full().gap(6.0).child(badges);
+        if let Some(notice) = &insp.permission_notice {
+            pcol = pcol.child(drive_permission_banner(
+                state,
+                theme,
+                lang,
+                "imaging-drive-permission-banner",
+                notice,
+                dispatch,
+            ));
+        }
         if let Some((rep, _)) = smart_match
             && (rep.grade == SmartHealthGrade::Failing || rep.recommend_image_first)
         {
